@@ -415,7 +415,11 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                 device,
             )
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-            Some(helios_core::grammar_delivery::Binding { controller, event })
+            Some(helios_core::grammar_delivery::Binding {
+                controller,
+                rank: 0,
+                event,
+            })
         }
         Ok(_) => None,
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => None,

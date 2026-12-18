@@ -227,15 +227,50 @@ fn validate_grammar_delivery_topology(
     cores: &[Core],
     cluster: Option<&ClusterRank>,
 ) -> Result<()> {
-    let has_grammar_delivery = cores.iter().any(|core| {
-        core.execution
-            .as_ref()
-            .is_some_and(|execution| execution.grammar_delivery.is_some())
-    });
-    if has_grammar_delivery && (cores.len() > 1 || cluster.is_some()) {
+    let Some(first_core) = cores.first() else {
+        return Ok(());
+    };
+    let first_exec = first_core.execution.as_ref();
+    let first_gd = first_exec.and_then(|execution| execution.grammar_delivery.as_ref());
+    if first_gd.is_some() && cluster.is_some() && cores.len() > 1 {
         return Err(invalid(
-            "grammar_delivery is only supported on single-rank cores",
+            "multi-host grammar_delivery requires one local rank per host",
         ));
+    }
+    for core in cores.iter().skip(1) {
+        let exec = core.execution.as_ref();
+        let gd = exec.and_then(|execution| execution.grammar_delivery.as_ref());
+        match (first_gd, gd) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                if a.max_packed_rows != b.max_packed_rows
+                    || a.mask_words != b.mask_words
+                    || a.commit_token_capacity != b.commit_token_capacity
+                    || a.readiness_interval != b.readiness_interval
+                {
+                    return Err(invalid(
+                        "rank grammar_delivery descriptors differ across tensor-parallel ranks",
+                    ));
+                }
+                let graphs_a = first_exec.map(|e| e.graphs.as_slice()).unwrap_or(&[]);
+                let graphs_b = exec.map(|e| e.graphs.as_slice()).unwrap_or(&[]);
+                if graphs_a.len() != graphs_b.len()
+                    || graphs_a
+                        .iter()
+                        .zip(graphs_b)
+                        .any(|(ga, gb)| ga.grammar_delivery != gb.grammar_delivery)
+                {
+                    return Err(invalid(
+                        "rank graph grammar_delivery flags differ across tensor-parallel ranks",
+                    ));
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "grammar_delivery must be declared consistently across all tensor-parallel ranks",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1169,6 +1204,33 @@ impl NativeModel {
         self.parallel(cores, files, |rank, core, files| unsafe {
             rank.prepare_graphs(files, core, &phase)
         })?;
+        if self.ranks.first().is_some_and(|rank| rank.grammar_delivery.is_none())
+            && let Some((descriptor, req_cap, completion_cap)) =
+                NativeResources::grammar_delivery_spec(&cores[0])?
+        {
+            if self.cluster.as_ref().is_some_and(|cluster| cluster.rank > 0) {
+                let controller = crate::grammar_delivery::Controller::new_remote_peer(
+                    descriptor,
+                    req_cap,
+                    completion_cap,
+                    self.ranks[0].execution_context() as usize,
+                    self.ranks[0].device,
+                )?;
+                self.ranks[0].attach_grammar_delivery(&cores[0], controller, 0)?;
+            } else {
+                let controller = crate::grammar_delivery::Controller::new_with_ranks(
+                    descriptor,
+                    req_cap,
+                    completion_cap,
+                    self.ranks.len(),
+                    self.ranks[0].execution_context() as usize,
+                    self.ranks[0].device,
+                )?;
+                for (index, (rank, core)) in self.ranks.iter_mut().zip(cores.iter()).enumerate() {
+                    rank.attach_grammar_delivery(core, std::sync::Arc::clone(&controller), index)?;
+                }
+            }
+        }
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
         phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
         Ok(())
@@ -5588,8 +5650,8 @@ mod identity_tests {
     }
 
     #[test]
-    fn grammar_delivery_topology_rejects_multi_rank_topologies() {
-        let make_core = |gd: Option<protobuf::wire::GrammarDelivery>| Core {
+    fn grammar_delivery_topology_validates_multi_rank_consistency() {
+        let make_core = |gd: Option<protobuf::wire::GrammarDelivery>, graph_gd: bool| Core {
             resources: std::collections::HashMap::new(),
             events: vec![],
             architecture: [12, 0],
@@ -5600,6 +5662,11 @@ mod identity_tests {
             reservations: vec![],
             execution: Some(protobuf::wire::Execution {
                 grammar_delivery: gd,
+                graphs: vec![protobuf::wire::ExecutionGraph {
+                    name: "decode".into(),
+                    grammar_delivery: graph_gd,
+                    ..Default::default()
+                }],
                 ..Default::default()
             }),
             context: super::super::format::Context::default(),
@@ -5618,25 +5685,57 @@ mod identity_tests {
         };
 
         // Single-rank cores accept grammar_delivery.
-        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))], None)
+        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()), true)], None)
             .unwrap();
 
         // Multi-rank cores without grammar_delivery continue to succeed.
-        validate_grammar_delivery_topology(&[make_core(None), make_core(None)], None).unwrap();
+        validate_grammar_delivery_topology(
+            &[make_core(None, false), make_core(None, false)],
+            None,
+        )
+        .unwrap();
 
-        // Single-host multi-GPU TP rejects grammar_delivery on rank 0 or peer ranks.
+        // Single-host multi-GPU TP accepts matching grammar_delivery across all ranks.
+        validate_grammar_delivery_topology(
+            &[
+                make_core(Some(replicated_gd.clone()), true),
+                make_core(Some(replicated_gd.clone()), true),
+            ],
+            None,
+        )
+        .unwrap();
+
+        // Mismatched presence, geometry, or per-graph flags across local TP ranks are rejected.
         assert!(validate_grammar_delivery_topology(
-            &[make_core(Some(replicated_gd.clone())), make_core(None)],
+            &[make_core(Some(replicated_gd.clone()), true), make_core(None, false)],
             None,
         )
         .is_err());
         assert!(validate_grammar_delivery_topology(
-            &[make_core(None), make_core(Some(replicated_gd.clone()))],
+            &[make_core(None, false), make_core(Some(replicated_gd.clone()), true)],
+            None,
+        )
+        .is_err());
+        let mut different_gd = replicated_gd.clone();
+        different_gd.max_packed_rows = 16;
+        assert!(validate_grammar_delivery_topology(
+            &[
+                make_core(Some(replicated_gd.clone()), true),
+                make_core(Some(different_gd), true),
+            ],
+            None,
+        )
+        .is_err());
+        assert!(validate_grammar_delivery_topology(
+            &[
+                make_core(Some(replicated_gd.clone()), true),
+                make_core(Some(replicated_gd.clone()), false),
+            ],
             None,
         )
         .is_err());
 
-        // Multi-host cluster rejects grammar_delivery on every rank.
+        // Multi-host cluster accepts one local rank per host on both rank 0 and peer ranks.
         let rank0 = ClusterRank {
             world: 2,
             rank: 0,
@@ -5647,16 +5746,26 @@ mod identity_tests {
             rank: 1,
             export_id: "cluster-export".into(),
         };
-        validate_grammar_delivery_topology(&[make_core(None)], Some(&rank0)).unwrap();
+        validate_grammar_delivery_topology(&[make_core(None, false)], Some(&rank0)).unwrap();
+        validate_grammar_delivery_topology(
+            &[make_core(Some(replicated_gd.clone()), true)],
+            Some(&rank0),
+        )
+        .unwrap();
+        validate_grammar_delivery_topology(
+            &[make_core(Some(replicated_gd.clone()), true)],
+            Some(&rank1),
+        )
+        .unwrap();
+        // Multi-host with multiple local ranks per host is rejected.
         assert!(validate_grammar_delivery_topology(
-            &[make_core(Some(replicated_gd.clone()))],
+            &[
+                make_core(Some(replicated_gd.clone()), true),
+                make_core(Some(replicated_gd), true),
+            ],
             Some(&rank0),
         )
         .is_err());
-        assert!(
-            validate_grammar_delivery_topology(&[make_core(Some(replicated_gd))], Some(&rank1))
-                .is_err()
-        );
     }
 
     #[test]

@@ -31,6 +31,8 @@ pub const MAILBOX_HEADER_WORDS: usize = 4;
 pub const LANE_HEADER_WORDS: usize = 6;
 /// Two-frame staging count matching `GraphExecutor`'s submission pipeline depth.
 pub const STAGING_FRAMES: usize = 2;
+/// Maximum tensor-parallel ranks supported by one local grammar controller.
+const MAX_RANKS: usize = 16;
 
 /// Number of int64 words occupied by one lane record in the proposal mailbox.
 pub const fn lane_stride_words(commit_token_capacity: usize) -> Option<usize> {
@@ -877,18 +879,54 @@ unsafe impl Sync for Staging {}
 struct FrameState {
     sequence: u64,
     generation: u32,
+    dma_rows: usize,
+    submitted_mask: usize,
+    completed_mask: usize,
+    published_remote: bool,
     active: bool,
 }
 
-#[derive(Default)]
 struct FrameTable {
+    ranks: usize,
     frames: [FrameState; STAGING_FRAMES],
 }
 
 impl FrameTable {
-    fn validate_start(&self, sequence: u64) -> Result<()> {
+    fn new(ranks: usize) -> Result<Self> {
+        if ranks == 0 || ranks > MAX_RANKS {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar delivery rank count must lie in 1..=16",
+            ));
+        }
+        Ok(Self {
+            ranks,
+            frames: std::array::from_fn(|_| FrameState::default()),
+        })
+    }
+
+    fn all_ranks_mask(&self) -> usize {
+        (1usize << self.ranks) - 1
+    }
+
+    fn validate_rank(&self, rank: usize) -> Result<()> {
+        if rank >= self.ranks {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "grammar delivery rank index out of range",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_start(&self, rank: usize, sequence: u64) -> Result<()> {
+        self.validate_rank(rank)?;
         let frame = sequence as usize % STAGING_FRAMES;
-        if self.frames[frame].active {
+        let slot = &self.frames[frame];
+        if slot.active {
+            if slot.sequence == sequence && (slot.submitted_mask & (1usize << rank)) == 0 {
+                return Ok(());
+            }
             return Err(Error::execution(
                 ExecutionError::State,
                 "grammar delivery staging frame reused before prior submission finished",
@@ -897,33 +935,84 @@ impl FrameTable {
         Ok(())
     }
 
-    fn begin_frame(&mut self, sequence: u64) -> Result<(usize, u32)> {
+    fn begin_frame(
+        &mut self,
+        rank: usize,
+        sequence: u64,
+        resolve_dma_rows: impl FnOnce() -> usize,
+    ) -> Result<(usize, u32, usize, bool)> {
+        self.validate_rank(rank)?;
         let frame = sequence as usize % STAGING_FRAMES;
-        if self.frames[frame].active {
+        let slot = &mut self.frames[frame];
+        if slot.active {
+            if slot.sequence == sequence {
+                if (slot.submitted_mask & (1usize << rank)) != 0 {
+                    return Err(Error::execution(
+                        ExecutionError::State,
+                        "rank submitted grammar delivery staging frame twice",
+                    ));
+                }
+                slot.submitted_mask |= 1usize << rank;
+                return Ok((frame, slot.generation, slot.dma_rows, false));
+            }
             return Err(Error::execution(
                 ExecutionError::State,
                 "grammar delivery staging frame reused before prior submission finished",
             ));
         }
-        let next = self.frames[frame].generation.wrapping_add(1);
+        let next = slot.generation.wrapping_add(1);
         let generation = if next == 0 { 1 } else { next };
-        self.frames[frame] = FrameState {
+        let dma_rows = resolve_dma_rows();
+        *slot = FrameState {
             sequence,
             generation,
+            dma_rows,
+            submitted_mask: 1usize << rank,
+            completed_mask: 0,
+            published_remote: false,
             active: true,
         };
-        Ok((frame, generation))
+        Ok((frame, generation, dma_rows, true))
     }
 
-    fn finish_frame(&mut self, sequence: u64) -> Result<()> {
+    fn abort_frame(&mut self, rank: usize, sequence: u64) {
+        if rank >= self.ranks {
+            return;
+        }
         let frame = sequence as usize % STAGING_FRAMES;
-        if !self.frames[frame].active || self.frames[frame].sequence != sequence {
+        let slot = &mut self.frames[frame];
+        if slot.active && slot.sequence == sequence {
+            slot.submitted_mask &= !(1usize << rank);
+            if slot.submitted_mask == 0 {
+                slot.active = false;
+            }
+        }
+    }
+
+    fn finish_frame(&mut self, rank: usize, sequence: u64) -> Result<()> {
+        self.validate_rank(rank)?;
+        let frame = sequence as usize % STAGING_FRAMES;
+        let all_ranks = self.all_ranks_mask();
+        let slot = &mut self.frames[frame];
+        if !slot.active
+            || slot.sequence != sequence
+            || (slot.submitted_mask & (1usize << rank)) == 0
+        {
             return Err(Error::execution(
                 ExecutionError::State,
                 "grammar delivery completion does not match its active staging frame",
             ));
         }
-        self.frames[frame].active = false;
+        if (slot.completed_mask & (1usize << rank)) != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "rank completed grammar delivery staging frame twice",
+            ));
+        }
+        slot.completed_mask |= 1usize << rank;
+        if slot.completed_mask == all_ranks {
+            slot.active = false;
+        }
         Ok(())
     }
 }
@@ -1059,14 +1148,38 @@ enum Command {
     Shutdown,
 }
 
+/// Compact grammar bitmask payload forwarded from rank zero to multi-host peer ranks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BroadcastFrame {
+    pub sequence: u64,
+    pub dma_rows: usize,
+    pub row_mask_index: Vec<u8>,
+    pub masks: Vec<u8>,
+}
+
+type BroadcastSink = Arc<Mutex<Option<(mpsc::Sender<BroadcastFrame>, Arc<AtomicBool>)>>>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestRemoteDelivery {
+    delivered: Vec<BroadcastFrame>,
+    cancelled_generations: Vec<(usize, u32)>,
+}
+
 /// Shared host controller and background `flare-grammar` worker for one rank group.
 pub struct Controller {
     descriptor: Descriptor,
     request_capacity: usize,
+    ranks: usize,
+    remote_peer: bool,
     staging: Option<Arc<[Staging; STAGING_FRAMES]>>,
     unconstrained_index: Option<PinnedHost>,
     frames: Mutex<FrameTable>,
     step_hints: Mutex<HashMap<u64, usize>>,
+    planned_remote_dma: Mutex<HashMap<u64, usize>>,
+    broadcast_sink: BroadcastSink,
+    #[cfg(test)]
+    test_remote_delivery: Option<Arc<Mutex<TestRemoteDelivery>>>,
     slot_generations: Mutex<[u64; REQUEST_LANES]>,
     active_slots: AtomicU64,
     cancelled: Arc<AtomicBool>,
@@ -1090,8 +1203,40 @@ impl Drop for Controller {
     }
 }
 
+fn allocate_staging_buffers(
+    descriptor: &Descriptor,
+    context: usize,
+    device: i32,
+) -> Result<(Arc<[Staging; STAGING_FRAMES]>, PinnedHost)> {
+    let stream = Stream::open(context, device)?;
+    let index_bytes = descriptor.row_mask_index_bytes().unwrap();
+    let masks_bytes = descriptor.masks_bytes().unwrap();
+    let make_staging = || -> Result<Staging> {
+        let mut row_mask_index = stream.mapped_host_buffer(index_bytes)?;
+        for chunk in row_mask_index.bytes_mut().chunks_exact_mut(4) {
+            chunk.copy_from_slice(&(-1i32).to_ne_bytes());
+        }
+        let mut masks = stream.mapped_host_buffer(masks_bytes)?;
+        masks.bytes_mut().fill(0xff);
+        let mut ready = stream.mapped_host_buffer(size_of::<u32>())?;
+        ready.bytes_mut().fill(0);
+        Ok(Staging {
+            row_mask_index,
+            masks,
+            ready,
+        })
+    };
+    let staging = Arc::new([make_staging()?, make_staging()?]);
+    let mut unconstrained_index = stream.mapped_host_buffer(index_bytes)?;
+    for chunk in unconstrained_index.bytes_mut().chunks_exact_mut(4) {
+        chunk.copy_from_slice(&(-1i32).to_ne_bytes());
+    }
+    Ok((staging, unconstrained_index))
+}
+
 impl Controller {
-    /// Allocate two-frame pinned staging buffers and spawn the `flare-grammar` worker thread.
+    /// Allocate two-frame pinned staging buffers and spawn the `flare-grammar` worker thread
+    /// for a single local rank.
     pub fn new(
         descriptor: Descriptor,
         request_capacity: usize,
@@ -1099,34 +1244,35 @@ impl Controller {
         context: usize,
         device: i32,
     ) -> Result<Arc<Self>> {
+        Self::new_with_ranks(
+            descriptor,
+            request_capacity,
+            completion_token_capacity,
+            1,
+            context,
+            device,
+        )
+    }
+
+    /// Allocate two-frame portable pinned staging buffers and spawn one `flare-grammar` worker
+    /// shared across `ranks` local tensor-parallel GPUs.
+    pub fn new_with_ranks(
+        descriptor: Descriptor,
+        request_capacity: usize,
+        completion_token_capacity: usize,
+        ranks: usize,
+        context: usize,
+        device: i32,
+    ) -> Result<Arc<Self>> {
         descriptor.validate(request_capacity, completion_token_capacity)?;
-        let stream = Stream::open(context, device)?;
-        let index_bytes = descriptor.row_mask_index_bytes().unwrap();
-        let masks_bytes = descriptor.masks_bytes().unwrap();
-        let make_staging = || -> Result<Staging> {
-            let mut row_mask_index = stream.mapped_host_buffer(index_bytes)?;
-            for chunk in row_mask_index.bytes_mut().chunks_exact_mut(4) {
-                chunk.copy_from_slice(&(-1i32).to_ne_bytes());
-            }
-            let mut masks = stream.mapped_host_buffer(masks_bytes)?;
-            masks.bytes_mut().fill(0xff);
-            let mut ready = stream.mapped_host_buffer(size_of::<u32>())?;
-            ready.bytes_mut().fill(0);
-            Ok(Staging {
-                row_mask_index,
-                masks,
-                ready,
-            })
-        };
-        let staging = Arc::new([make_staging()?, make_staging()?]);
-        let mut unconstrained_index = stream.mapped_host_buffer(index_bytes)?;
-        for chunk in unconstrained_index.bytes_mut().chunks_exact_mut(4) {
-            chunk.copy_from_slice(&(-1i32).to_ne_bytes());
-        }
+        let frames = FrameTable::new(ranks)?;
+        let (staging, unconstrained_index) = allocate_staging_buffers(&descriptor, context, device)?;
         let cancelled = Arc::new(AtomicBool::new(false));
+        let broadcast_sink: BroadcastSink = Arc::new(Mutex::new(None));
         let (sender, receiver) = mpsc::channel();
         let worker_staging = Some(Arc::clone(&staging));
         let worker_cancelled = Arc::clone(&cancelled);
+        let worker_broadcast = Arc::clone(&broadcast_sink);
         let worker_descriptor = descriptor.clone();
         let worker = thread::Builder::new()
             .name("flare-grammar".into())
@@ -1135,6 +1281,7 @@ impl Controller {
                     receiver,
                     worker_staging,
                     worker_cancelled,
+                    worker_broadcast,
                     worker_descriptor,
                     request_capacity,
                 );
@@ -1148,15 +1295,54 @@ impl Controller {
         Ok(Arc::new(Self {
             descriptor,
             request_capacity,
+            ranks,
+            remote_peer: false,
             staging: Some(staging),
             unconstrained_index: Some(unconstrained_index),
-            frames: Mutex::new(FrameTable::default()),
+            frames: Mutex::new(frames),
             step_hints: Mutex::new(HashMap::new()),
+            planned_remote_dma: Mutex::new(HashMap::new()),
+            broadcast_sink,
+            #[cfg(test)]
+            test_remote_delivery: None,
             slot_generations: Mutex::new([0; REQUEST_LANES]),
             active_slots: AtomicU64::new(0),
             cancelled,
             sender: Mutex::new(Some(sender)),
             worker: Mutex::new(Some(worker)),
+        }))
+    }
+
+    /// Allocate two-frame pinned staging buffers for a multi-host peer rank that receives
+    /// evaluated compact masks over the rank control channel from rank zero.
+    pub fn new_remote_peer(
+        descriptor: Descriptor,
+        request_capacity: usize,
+        completion_token_capacity: usize,
+        context: usize,
+        device: i32,
+    ) -> Result<Arc<Self>> {
+        descriptor.validate(request_capacity, completion_token_capacity)?;
+        let frames = FrameTable::new(1)?;
+        let (staging, unconstrained_index) = allocate_staging_buffers(&descriptor, context, device)?;
+        Ok(Arc::new(Self {
+            descriptor,
+            request_capacity,
+            ranks: 1,
+            remote_peer: true,
+            staging: Some(staging),
+            unconstrained_index: Some(unconstrained_index),
+            frames: Mutex::new(frames),
+            step_hints: Mutex::new(HashMap::new()),
+            planned_remote_dma: Mutex::new(HashMap::new()),
+            broadcast_sink: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_remote_delivery: None,
+            slot_generations: Mutex::new([0; REQUEST_LANES]),
+            active_slots: AtomicU64::new(0),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            sender: Mutex::new(None),
+            worker: Mutex::new(None),
         }))
     }
 
@@ -1166,10 +1352,23 @@ impl Controller {
         request_capacity: usize,
         completion_token_capacity: usize,
     ) -> Result<Arc<Self>> {
+        Self::new_for_test_with_ranks(descriptor, request_capacity, completion_token_capacity, 1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_ranks(
+        descriptor: Descriptor,
+        request_capacity: usize,
+        completion_token_capacity: usize,
+        ranks: usize,
+    ) -> Result<Arc<Self>> {
         descriptor.validate(request_capacity, completion_token_capacity)?;
+        let frames = FrameTable::new(ranks)?;
         let cancelled = Arc::new(AtomicBool::new(false));
+        let broadcast_sink: BroadcastSink = Arc::new(Mutex::new(None));
         let (sender, receiver) = mpsc::channel();
         let worker_cancelled = Arc::clone(&cancelled);
+        let worker_broadcast = Arc::clone(&broadcast_sink);
         let worker_descriptor = descriptor.clone();
         let worker = thread::Builder::new()
             .name("flare-grammar-test".into())
@@ -1178,6 +1377,7 @@ impl Controller {
                     receiver,
                     None,
                     worker_cancelled,
+                    worker_broadcast,
                     worker_descriptor,
                     request_capacity,
                 );
@@ -1191,16 +1391,104 @@ impl Controller {
         Ok(Arc::new(Self {
             descriptor,
             request_capacity,
+            ranks,
+            remote_peer: false,
             staging: None,
             unconstrained_index: None,
-            frames: Mutex::new(FrameTable::default()),
+            frames: Mutex::new(frames),
             step_hints: Mutex::new(HashMap::new()),
+            planned_remote_dma: Mutex::new(HashMap::new()),
+            broadcast_sink,
+            test_remote_delivery: None,
             slot_generations: Mutex::new([0; REQUEST_LANES]),
             active_slots: AtomicU64::new(0),
             cancelled,
             sender: Mutex::new(Some(sender)),
             worker: Mutex::new(Some(worker)),
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_remote_peer_for_test(
+        descriptor: Descriptor,
+        request_capacity: usize,
+        completion_token_capacity: usize,
+    ) -> Result<Arc<Self>> {
+        descriptor.validate(request_capacity, completion_token_capacity)?;
+        let frames = FrameTable::new(1)?;
+        Ok(Arc::new(Self {
+            descriptor,
+            request_capacity,
+            ranks: 1,
+            remote_peer: true,
+            staging: None,
+            unconstrained_index: None,
+            frames: Mutex::new(frames),
+            step_hints: Mutex::new(HashMap::new()),
+            planned_remote_dma: Mutex::new(HashMap::new()),
+            broadcast_sink: Arc::new(Mutex::new(None)),
+            test_remote_delivery: Some(Arc::new(Mutex::new(TestRemoteDelivery::default()))),
+            slot_generations: Mutex::new([0; REQUEST_LANES]),
+            active_slots: AtomicU64::new(0),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            sender: Mutex::new(None),
+            worker: Mutex::new(None),
+        }))
+    }
+
+    pub(crate) fn rank_count(&self) -> usize {
+        self.ranks
+    }
+
+    pub(crate) fn is_remote_peer(&self) -> bool {
+        self.remote_peer
+    }
+
+    pub(crate) fn attach_remote_broadcast(&self) -> (mpsc::Receiver<BroadcastFrame>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::channel();
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut sink = self
+            .broadcast_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *sink = Some((tx, Arc::clone(&ready)));
+        (rx, ready)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_test_broadcast(&self, frame: BroadcastFrame) {
+        emit_broadcast_frame(&self.broadcast_sink, frame);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_begin_frame(&self, rank: usize, sequence: u64, fallback_packed_rows: usize) -> Result<(usize, u32, usize, bool)> {
+        self.begin_frame(rank, sequence, fallback_packed_rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_finish_frame(&self, rank: usize, sequence: u64) -> Result<()> {
+        self.finish_frame(rank, sequence)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_delivered_remote_frames(&self) -> Vec<BroadcastFrame> {
+        self.test_remote_delivery
+            .as_ref()
+            .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).delivered.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cancelled_remote_generations(&self) -> Vec<(usize, u32)> {
+        self.test_remote_delivery
+            .as_ref()
+            .map(|d| {
+                d.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancelled_generations
+                    .clone()
+            })
+            .unwrap_or_default()
     }
 
     pub fn descriptor(&self) -> &Descriptor {
@@ -1434,9 +1722,33 @@ impl Controller {
     pub fn clear_step_hint(&self, sequence: u64) {
         let mut hints = self.step_hints.lock().unwrap_or_else(|e| e.into_inner());
         hints.remove(&sequence);
+        let mut planned = self
+            .planned_remote_dma
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        planned.remove(&sequence);
+    }
+
+    /// Resolve and record the exact `dma_rows` for a distributed commit before broadcasting
+    /// `COMMIT` to multi-host peers so rank zero and every peer agree on the DMA row count.
+    pub(crate) fn plan_remote_step(&self, sequence: u64, fallback_packed_rows: usize) -> usize {
+        let dma_rows = self.take_step_hint(sequence, fallback_packed_rows);
+        self.planned_remote_dma
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sequence, dma_rows);
+        dma_rows
     }
 
     fn take_step_hint(&self, sequence: u64, fallback_packed_rows: usize) -> usize {
+        if let Some(rows) = self
+            .planned_remote_dma
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sequence)
+        {
+            return rows;
+        }
         let mut hints = self.step_hints.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rows) = hints.remove(&sequence) {
             rows
@@ -1445,6 +1757,100 @@ impl Controller {
         } else {
             fallback_packed_rows.min(self.descriptor.max_packed_rows)
         }
+    }
+
+    /// Copy rank zero's evaluated compact grammar masks into this peer's active staging frame
+    /// and release the mapped ready flag awaited by the peer GPU transfer stream.
+    pub(crate) fn deliver_remote_frame(
+        &self,
+        sequence: u64,
+        dma_rows: usize,
+        row_mask_index: &[u8],
+        masks: &[u8],
+    ) -> Result<()> {
+        if !self.remote_peer {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "remote grammar delivery arrived on a non-peer controller",
+            ));
+        }
+        let expected_index = self.descriptor.row_mask_index_bytes().unwrap();
+        let expected_masks = dma_rows
+            .checked_mul(self.descriptor.mask_row_bytes().unwrap())
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "remote grammar mask payload size overflow",
+                )
+            })?;
+        if dma_rows == 0
+            || dma_rows > self.descriptor.max_packed_rows
+            || row_mask_index.len() != expected_index
+            || masks.len() != expected_masks
+        {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "remote grammar payload geometry differs from descriptor",
+            ));
+        }
+        let frame = sequence as usize % STAGING_FRAMES;
+        let mut table = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut table.frames[frame];
+        if !slot.active
+            || slot.sequence != sequence
+            || slot.dma_rows != dma_rows
+            || slot.published_remote
+        {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "remote grammar payload does not match an active pending peer frame",
+            ));
+        }
+        let generation = slot.generation;
+        if let Some(frames) = self.staging.as_ref() {
+            let staging = &frames[frame];
+            // SAFETY: The staging frame is active for `sequence`, its GPU `wait_value` has not
+            // been released yet, and `self.frames` serializes publication against `cancel()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    row_mask_index.as_ptr(),
+                    staging.row_mask_index.address() as *mut u8,
+                    expected_index,
+                );
+                std::ptr::copy_nonoverlapping(
+                    masks.as_ptr(),
+                    staging.masks.address() as *mut u8,
+                    expected_masks,
+                );
+            }
+            publish_staging_ready(staging, generation);
+        }
+        #[cfg(test)]
+        if let Some(delivery) = &self.test_remote_delivery {
+            delivery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delivered
+                .push(BroadcastFrame {
+                    sequence,
+                    dma_rows,
+                    row_mask_index: row_mask_index.to_vec(),
+                    masks: masks.to_vec(),
+                });
+        }
+        slot.published_remote = true;
+        Ok(())
+    }
+
+    pub(crate) fn has_pending_remote_frame(&self) -> bool {
+        if !self.remote_peer {
+            return false;
+        }
+        let table = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .frames
+            .iter()
+            .any(|slot| slot.active && slot.dma_rows > 0 && !slot.published_remote)
     }
 
     fn send(&self, command: Command) -> Result<()> {
@@ -1462,27 +1868,93 @@ impl Controller {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        if self.remote_peer {
+            let mut table = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            for (frame, slot) in table.frames.iter_mut().enumerate() {
+                if slot.active && slot.dma_rows > 0 && !slot.published_remote {
+                    if let Some(frames) = self.staging.as_ref() {
+                        write_fail_closed_staging(&frames[frame], &self.descriptor, slot.dma_rows);
+                        publish_staging_ready(&frames[frame], slot.generation);
+                    }
+                    #[cfg(test)]
+                    if let Some(delivery) = &self.test_remote_delivery {
+                        delivery
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .cancelled_generations
+                            .push((frame, slot.generation));
+                    }
+                    slot.published_remote = true;
+                }
+            }
+        }
     }
 
-    fn validate_start(&self, sequence: u64) -> Result<()> {
+    fn validate_start(&self, rank: usize, sequence: u64) -> Result<()> {
         self.frames
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .validate_start(sequence)
+            .validate_start(rank, sequence)
     }
 
-    fn begin_frame(&self, sequence: u64) -> Result<(usize, u32)> {
+    fn begin_frame(
+        &self,
+        rank: usize,
+        sequence: u64,
+        fallback_packed_rows: usize,
+    ) -> Result<(usize, u32, usize, bool)> {
         self.frames
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .begin_frame(sequence)
+            .begin_frame(rank, sequence, || {
+                self.take_step_hint(sequence, fallback_packed_rows)
+            })
     }
 
-    fn finish_frame(&self, sequence: u64) -> Result<()> {
+    fn abort_frame(&self, rank: usize, sequence: u64) {
         self.frames
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .finish_frame(sequence)
+            .abort_frame(rank, sequence);
+    }
+
+    fn finish_frame(&self, rank: usize, sequence: u64) -> Result<()> {
+        self.frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish_frame(rank, sequence)
+    }
+}
+
+fn emit_broadcast_frame(sink: &BroadcastSink, frame: BroadcastFrame) {
+    let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((tx, ready)) = guard.as_ref() {
+        let _ = tx.send(frame);
+        ready.store(true, Ordering::SeqCst);
+    }
+}
+
+fn copy_staging_to_broadcast(
+    staging: &Staging,
+    descriptor: &Descriptor,
+    sequence: u64,
+    dma_rows: usize,
+) -> BroadcastFrame {
+    let index_bytes = descriptor.row_mask_index_bytes().unwrap();
+    let mask_bytes = dma_rows * descriptor.mask_row_bytes().unwrap();
+    let row_mask_index = unsafe {
+        std::slice::from_raw_parts(staging.row_mask_index.address() as *const u8, index_bytes)
+    }
+    .to_vec();
+    let masks = unsafe {
+        std::slice::from_raw_parts(staging.masks.address() as *const u8, mask_bytes)
+    }
+    .to_vec();
+    BroadcastFrame {
+        sequence,
+        dma_rows,
+        row_mask_index,
+        masks,
     }
 }
 
@@ -1490,6 +1962,7 @@ fn run_grammar_worker(
     receiver: mpsc::Receiver<Command>,
     staging: Option<Arc<[Staging; STAGING_FRAMES]>>,
     cancelled: Arc<AtomicBool>,
+    broadcast_sink: BroadcastSink,
     descriptor: Descriptor,
     request_capacity: usize,
 ) {
@@ -1553,6 +2026,7 @@ fn run_grammar_worker(
                         &mut scratch,
                         &frames[job.frame],
                         &cancelled,
+                        &broadcast_sink,
                         &descriptor,
                         request_capacity,
                     );
@@ -1633,6 +2107,7 @@ fn process_frame_job(
     scratch: &mut WorkerScratch,
     staging: &Staging,
     cancelled: &AtomicBool,
+    broadcast_sink: &BroadcastSink,
     descriptor: &Descriptor,
     request_capacity: usize,
 ) {
@@ -1644,6 +2119,12 @@ fn process_frame_job(
         // failing closed to zeroed row 0 whenever DMA rows are staged.
         write_fail_closed_staging(staging, descriptor, job.dma_rows);
         publish_staging_ready(staging, job.generation);
+        if broadcast_sink.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            emit_broadcast_frame(
+                broadcast_sink,
+                copy_staging_to_broadcast(staging, descriptor, job.sequence, job.dma_rows),
+            );
+        }
         return;
     }
 
@@ -1694,18 +2175,26 @@ fn process_frame_job(
         }
     }
     publish_staging_ready(staging, job.generation);
+    if broadcast_sink.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        emit_broadcast_frame(
+            broadcast_sink,
+            copy_staging_to_broadcast(staging, descriptor, job.sequence, job.dma_rows),
+        );
+    }
 }
 
 /// Rank-bound handle stored on `ExecutionManifest` linking a core's CUDA event and controller.
 #[derive(Clone)]
 pub struct Binding {
     pub controller: Arc<Controller>,
+    pub rank: usize,
     pub event: usize,
 }
 
 impl std::fmt::Debug for Binding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GrammarDeliveryBinding")
+            .field("rank", &self.rank)
             .field("descriptor", self.controller.descriptor())
             .finish()
     }
@@ -1806,7 +2295,7 @@ impl Transfers {
     }
 
     pub fn validate(&self, sequence: u64) -> Result<()> {
-        self.binding.controller.validate_start(sequence)
+        self.binding.controller.validate_start(self.binding.rank, sequence)
     }
 
     pub fn enqueue(
@@ -1816,11 +2305,10 @@ impl Transfers {
         inputs_ready: &Event,
         compute: Option<&crate::queued_copy::QueuedCopy>,
     ) -> Result<()> {
-        let (frame, generation) = self.binding.controller.begin_frame(sequence)?;
-        let dma_rows = self
-            .binding
-            .controller
-            .take_step_hint(sequence, packed_tokens);
+        let (frame, generation, dma_rows, _is_first) =
+            self.binding
+                .controller
+                .begin_frame(self.binding.rank, sequence, packed_tokens)?;
         let desc = self.binding.controller.descriptor();
         let index_bytes = desc.row_mask_index_bytes().unwrap();
 
@@ -1856,7 +2344,7 @@ impl Transfers {
                 Ok(())
             })();
             if let Err(error) = result {
-                let _ = self.binding.controller.finish_frame(sequence);
+                self.binding.controller.abort_frame(self.binding.rank, sequence);
                 return Err(error);
             }
             return Ok(());
@@ -1888,25 +2376,35 @@ impl Transfers {
             Ok(())
         })();
         if let Err(error) = wait_result {
-            let _ = self.binding.controller.finish_frame(sequence);
+            if self.binding.rank == 0 && self.binding.controller.rank_count() > 1 {
+                // Release peer GPUs that may already have queued `wait_value` on this frame.
+                write_fail_closed_staging(staging, desc, dma_rows);
+                publish_staging_ready(staging, generation);
+            }
+            self.binding.controller.abort_frame(self.binding.rank, sequence);
             return Err(error);
         }
 
-        let job = FrameJob {
-            sequence,
-            frame,
-            generation,
-            mailbox_host: self.mailbox_host,
-            mailbox_words: self.mailbox_words,
-            dma_rows,
-        };
-        if let Err(error) = self.binding.controller.send(Command::ProcessFrame(job)) {
-            // The worker channel is already disconnected; satisfy the queued stream wait with
-            // a fail-closed mask so `self.stream.synchronize()` cannot hang on teardown.
-            write_fail_closed_staging(staging, desc, dma_rows);
-            publish_staging_ready(staging, generation);
-            let _ = self.binding.controller.finish_frame(sequence);
-            return Err(error);
+        // Only rank zero of a non-peer controller polls its mailbox and drives `flare-grammar`.
+        // Local single-host peers wait on the same portable `staging[frame].ready` flag, while
+        // multi-host peers receive `GRAMMAR` payloads over the rank control socket.
+        if self.binding.rank == 0 && !self.binding.controller.is_remote_peer() {
+            let job = FrameJob {
+                sequence,
+                frame,
+                generation,
+                mailbox_host: self.mailbox_host,
+                mailbox_words: self.mailbox_words,
+                dma_rows,
+            };
+            if let Err(error) = self.binding.controller.send(Command::ProcessFrame(job)) {
+                // The worker channel is already disconnected; satisfy the queued stream wait with
+                // a fail-closed mask so `self.stream.synchronize()` cannot hang on teardown.
+                write_fail_closed_staging(staging, desc, dma_rows);
+                publish_staging_ready(staging, generation);
+                self.binding.controller.abort_frame(self.binding.rank, sequence);
+                return Err(error);
+            }
         }
 
         let transfer_result = unsafe {
@@ -1942,17 +2440,17 @@ impl Transfers {
             .and_then(|()| self.stream.record_borrowed(self.binding.event))
         };
         if let Err(error) = transfer_result {
-            // Wake `flare-grammar` so it writes the fail-closed mask and releases the queued
-            // stream wait before returning the submission error.
+            // Wake `flare-grammar` (or release peer staging) so queued stream waits drain cleanly
+            // before returning the submission error.
             self.binding.controller.cancel();
-            let _ = self.binding.controller.finish_frame(sequence);
+            self.binding.controller.abort_frame(self.binding.rank, sequence);
             return Err(error);
         }
         Ok(())
     }
 
     pub fn finish(&self, sequence: u64) -> Result<()> {
-        self.binding.controller.finish_frame(sequence)
+        self.binding.controller.finish_frame(self.binding.rank, sequence)
     }
 
     pub fn cancel(&self) {
@@ -2784,7 +3282,7 @@ mod lifecycle_tests {
         fn new() -> Self {
             let words = mailbox_words(Self::REQ_CAP, Self::COMMIT_CAP).unwrap();
             Self {
-                frames: FrameTable::default(),
+                frames: FrameTable::new(1).unwrap(),
                 slots: std::array::from_fn(|_| None),
                 slot_gen: [0, 0],
                 submitted: 0,
@@ -2863,7 +3361,8 @@ mod lifecycle_tests {
             let seq = self.submitted + 1;
             let mut parity = 0;
             self.record([3, i64::from(constrained), 0], |h| {
-                let (p, _gen) = h.frames.begin_frame(seq).unwrap();
+                let (p, _gen, _rows, _first) =
+                    h.frames.begin_frame(0, seq, || usize::from(constrained)).unwrap();
                 h.submitted = seq;
                 h.constrained[p] = constrained;
                 h.stage[p] = if constrained { 1 } else { 3 };
@@ -2948,7 +3447,7 @@ mod lifecycle_tests {
         fn finish_frame(&mut self, parity: usize) {
             self.record([8, parity as i64, 0], |h| {
                 let seq = h.frames.frames[parity].sequence;
-                h.frames.finish_frame(seq).unwrap();
+                h.frames.finish_frame(0, seq).unwrap();
                 h.completed = seq;
                 h.stage[parity] = 0;
                 h.constrained[parity] = false;
@@ -2985,7 +3484,7 @@ mod lifecycle_tests {
         h1.register(0, false);
         h1.register(1, false);
         let p1 = h1.begin_frame(true); // seq 1, parity 1
-        assert!(h1.frames.validate_start(3).is_err());
+        assert!(h1.frames.validate_start(0, 3).is_err());
         let p2 = h1.begin_frame(true); // seq 2, parity 0 (pipelined!)
         h1.gpu_publish(p1, &[(0, 0, &[], &[1]), (1, 0, &[], &[1])]);
         h1.worker_evaluate(p1, 0, 0);
@@ -3062,6 +3561,106 @@ mod lifecycle_tests {
         });
         assert!(!unsafe { wait_for_mailbox_flag(Arc::as_ptr(&flag), 99, &cancelled) });
         killer.join().unwrap();
+    }
+
+    #[test]
+    fn multi_rank_frame_table_coordinates_all_ranks_and_blocks_premature_reuse() {
+        let desc = Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        };
+        let ctrl = Controller::new_for_test_with_ranks(desc, 4, 8, 2).unwrap();
+        ctrl.stage_step_hint(1, 3);
+
+        // Peer rank 1 arriving before rank 0 consumes the hint once and assigns generation.
+        ctrl.validate_start(1, 1).unwrap();
+        let (f1, g1, rows1, first1) = ctrl.begin_frame(1, 1, 8).unwrap();
+        assert_eq!((f1, rows1, first1), (1, 3, true));
+        assert_ne!(g1, 0);
+
+        // Rank 0 joins the same frame with identical generation and dma_rows.
+        ctrl.validate_start(0, 1).unwrap();
+        let (f0, g0, rows0, first0) = ctrl.begin_frame(0, 1, 8).unwrap();
+        assert_eq!((f0, g0, rows0, first0), (f1, g1, 3, false));
+
+        // Duplicate submission by rank 0 on the same sequence is rejected.
+        assert!(ctrl.begin_frame(0, 1, 8).is_err());
+
+        // Finishing only rank 0 keeps the parity slot active so sequence 3 cannot overwrite staging.
+        ctrl.finish_frame(0, 1).unwrap();
+        assert!(ctrl.validate_start(0, 3).is_err());
+        assert!(ctrl.begin_frame(0, 3, 8).is_err());
+
+        // Finishing rank 1 releases the parity slot for sequence 3.
+        ctrl.finish_frame(1, 1).unwrap();
+        ctrl.stage_step_hint(3, 0);
+        let (f3, g3, rows3, first3) = ctrl.begin_frame(0, 3, 8).unwrap();
+        assert_eq!((f3, rows3, first3), (1, 0, true));
+        assert_ne!(g3, g1);
+    }
+
+    #[test]
+    fn remote_peer_controller_delivers_payload_and_cancels_fail_closed() {
+        let desc = Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 4,
+            mask_words: 2,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        };
+        let peer = Controller::new_remote_peer_for_test(desc.clone(), 4, 8).unwrap();
+        assert!(peer.is_remote_peer());
+        assert!(!peer.has_pending_remote_frame());
+
+        // Step 1: constrained remote frame awaits delivery, then accepts exact payload bytes.
+        peer.stage_step_hint(1, 2);
+        let (frame1, _gen1, rows1, _) = peer.begin_frame(0, 1, 4).unwrap();
+        assert_eq!((frame1, rows1), (1, 2));
+        assert!(peer.has_pending_remote_frame());
+
+        let rmi = vec![0i32, 1, -1, -1]
+            .into_iter()
+            .flat_map(i32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        let masks = vec![0x11i32, 0x22, 0x33, 0x44]
+            .into_iter()
+            .flat_map(i32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        // Wrong geometry or wrong sequence is rejected.
+        assert!(peer.deliver_remote_frame(2, 2, &rmi, &masks).is_err());
+        assert!(peer.deliver_remote_frame(1, 1, &rmi, &masks[..8]).is_err());
+        peer.deliver_remote_frame(1, 2, &rmi, &masks).unwrap();
+        assert!(!peer.has_pending_remote_frame());
+        // Duplicate delivery for the same frame is rejected.
+        assert!(peer.deliver_remote_frame(1, 2, &rmi, &masks).is_err());
+        assert_eq!(peer.test_delivered_remote_frames().len(), 1);
+        assert_eq!(peer.test_delivered_remote_frames()[0].masks, masks);
+        peer.finish_frame(0, 1).unwrap();
+
+        // Step 2: unconstrained remote frame (`dma_rows == 0`) never blocks waiting for GRAMMAR.
+        peer.stage_step_hint(2, 0);
+        let (_, _, rows2, _) = peer.begin_frame(0, 2, 4).unwrap();
+        assert_eq!(rows2, 0);
+        assert!(!peer.has_pending_remote_frame());
+        peer.finish_frame(0, 2).unwrap();
+
+        // Step 3: cancellation while a constrained remote frame is pending releases its generation.
+        peer.stage_step_hint(3, 1);
+        let (frame3, gen3, rows3, _) = peer.begin_frame(0, 3, 4).unwrap();
+        assert_eq!((frame3, rows3), (1, 1));
+        assert!(peer.has_pending_remote_frame());
+        peer.cancel();
+        assert!(!peer.has_pending_remote_frame());
+        assert_eq!(peer.test_cancelled_remote_generations(), vec![(frame3, gen3)]);
     }
 }
 
@@ -3236,6 +3835,7 @@ mod cuda_tests {
         let controller = Controller::new(desc, req_cap, commit_cap, ctx_usize, device).unwrap();
         let binding = Binding {
             controller: Arc::clone(&controller),
+            rank: 0,
             event: ready_event as usize,
         };
         let manifest = ExecutionManifest {
@@ -3459,6 +4059,577 @@ mod cuda_tests {
             let _ = (driver.free)(snap_masks);
             let _ = (driver.event_destroy)(ready_event);
             let _ = (driver.context_destroy)(context);
+        }
+    }
+
+    #[test]
+    fn live_cuda_grammar_delivery_multi_rank_and_remote_peer_end_to_end() {
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(OsStr::new("1")) {
+            return;
+        }
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let mut device = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+        }
+        let tokenizer = crate::grammar::tests::byte_tokenizer();
+        let model_vocab = 288usize;
+        let mask_words = model_vocab.div_ceil(32);
+        let compiler = GrammarCompiler::new(&tokenizer, model_vocab, &[256], &[]).unwrap();
+        let schema = json!({"const": {"a": 12}});
+
+        let req_cap = 2usize;
+        let max_packed_rows = 8usize;
+        let commit_cap = 8usize;
+        let mb_words = mailbox_words(req_cap, commit_cap).unwrap();
+        let mb_bytes = mb_words * size_of::<i64>();
+        let rmi_bytes = max_packed_rows * size_of::<i32>();
+        let masks_bytes = max_packed_rows * mask_words * size_of::<i32>();
+
+        struct RankCudaHarness {
+            driver: Arc<Driver>,
+            context: *mut c_void,
+            model_stream: Stream,
+            mailbox_host_buf: PinnedHost,
+            inputs_ready: Event,
+            ready_event: *mut c_void,
+            dev_rmi: u64,
+            dev_masks: u64,
+            snap_rmi: u64,
+            snap_masks: u64,
+            graph: *mut c_void,
+            graph_exec: *mut c_void,
+            manifest: ExecutionManifest,
+            transfers: Transfers,
+        }
+        impl RankCudaHarness {
+            fn new(
+                driver: Arc<Driver>,
+                device: i32,
+                controller: Arc<Controller>,
+                rank: usize,
+                req_cap: usize,
+                max_packed_rows: usize,
+                mask_words: usize,
+                commit_cap: usize,
+                mb_words: usize,
+                mb_bytes: usize,
+                rmi_bytes: usize,
+                masks_bytes: usize,
+            ) -> Self {
+                let mut context = null_mut();
+                unsafe {
+                    driver
+                        .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                        .unwrap();
+                }
+                let ctx_usize = context as usize;
+                let model_stream = Stream::open(ctx_usize, device).unwrap();
+                let mailbox_host_buf = model_stream.mapped_host_buffer(mb_bytes).unwrap();
+                let mailbox_dev_addr = model_stream.mapped_address(&mailbox_host_buf).unwrap();
+                let inputs_ready = model_stream.event().unwrap();
+
+                let mut ready_event = null_mut();
+                let mut dev_rmi = 0u64;
+                let mut dev_masks = 0u64;
+                let mut snap_rmi = 0u64;
+                let mut snap_masks = 0u64;
+                let mut graph = null_mut();
+                let mut wait_node = null_mut();
+                let mut copy_rmi_node = null_mut();
+                let mut copy_masks_node = null_mut();
+                let mut graph_exec = null_mut();
+                unsafe {
+                    driver
+                        .check("cuEventCreate", (driver.event_create)(&mut ready_event, 0x2))
+                        .unwrap();
+                    driver.check("cuMemAlloc", (driver.allocate)(&mut dev_rmi, rmi_bytes)).unwrap();
+                    driver.check("cuMemAlloc", (driver.allocate)(&mut dev_masks, masks_bytes)).unwrap();
+                    driver.check("cuMemAlloc", (driver.allocate)(&mut snap_rmi, rmi_bytes)).unwrap();
+                    driver.check("cuMemAlloc", (driver.allocate)(&mut snap_masks, masks_bytes)).unwrap();
+                    driver.check("cuMemsetD8", (driver.zero)(dev_rmi, 0, rmi_bytes)).unwrap();
+                    driver.check("cuMemsetD8", (driver.zero)(dev_masks, 0, masks_bytes)).unwrap();
+                    driver.check("cuGraphCreate", (driver.graph_create)(&mut graph, 0)).unwrap();
+                    driver
+                        .check(
+                            "cuGraphAddEventWaitNode",
+                            (driver.graph_event_wait)(
+                                &mut wait_node,
+                                graph,
+                                std::ptr::null(),
+                                0,
+                                ready_event,
+                            ),
+                        )
+                        .unwrap();
+                    let dev_ep = |ptr: u64| CopyEndpoint {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        lod: 0,
+                        memory_type: 2,
+                        host: null_mut(),
+                        device: ptr,
+                        array: null_mut(),
+                        reserved: null_mut(),
+                        pitch: 0,
+                        height: 0,
+                    };
+                    let rmi_copy = CopyParams {
+                        source: dev_ep(dev_rmi),
+                        destination: dev_ep(snap_rmi),
+                        width: rmi_bytes,
+                        height: 1,
+                        depth: 1,
+                    };
+                    let masks_copy = CopyParams {
+                        source: dev_ep(dev_masks),
+                        destination: dev_ep(snap_masks),
+                        width: masks_bytes,
+                        height: 1,
+                        depth: 1,
+                    };
+                    driver
+                        .check(
+                            "cuGraphAddMemcpyNode(rmi)",
+                            (driver.graph_copy)(
+                                &mut copy_rmi_node,
+                                graph,
+                                &wait_node,
+                                1,
+                                &rmi_copy,
+                                context,
+                            ),
+                        )
+                        .unwrap();
+                    driver
+                        .check(
+                            "cuGraphAddMemcpyNode(masks)",
+                            (driver.graph_copy)(
+                                &mut copy_masks_node,
+                                graph,
+                                &wait_node,
+                                1,
+                                &masks_copy,
+                                context,
+                            ),
+                        )
+                        .unwrap();
+                    driver
+                        .check(
+                            "cuGraphInstantiateWithFlags",
+                            (driver.graph_instantiate)(&mut graph_exec, graph, 0),
+                        )
+                        .unwrap();
+                }
+                let binding = Binding {
+                    controller,
+                    rank,
+                    event: ready_event as usize,
+                };
+                let manifest = ExecutionManifest {
+                    abi_version: 6,
+                    completion_token_capacity: commit_cap,
+                    context: ctx_usize,
+                    device,
+                    max_active: req_cap,
+                    input_frame_bytes: 16,
+                    buffers: vec![
+                        BufferDescriptor {
+                            name: "grammar_mailbox".into(),
+                            address: mailbox_dev_addr,
+                            nbytes: mb_bytes,
+                            dtype: Dtype::Int64,
+                            shape: vec![mb_words],
+                            strides: vec![1],
+                        },
+                        BufferDescriptor {
+                            name: "grammar_row_mask_index".into(),
+                            address: dev_rmi as usize,
+                            nbytes: rmi_bytes,
+                            dtype: Dtype::Int32,
+                            shape: vec![max_packed_rows],
+                            strides: vec![1],
+                        },
+                        BufferDescriptor {
+                            name: "grammar_masks".into(),
+                            address: dev_masks as usize,
+                            nbytes: masks_bytes,
+                            dtype: Dtype::Int32,
+                            shape: vec![max_packed_rows, mask_words],
+                            strides: vec![mask_words, 1],
+                        },
+                    ],
+                    graphs: vec![GraphDescriptor {
+                        name: "spec".into(),
+                        kind: GraphKind::Speculative,
+                        sampling_mode: SamplingMode::General,
+                        handle: graph_exec as usize,
+                        batch_capacity: 1,
+                        token_capacity: 4,
+                        packed_token_capacity: 4,
+                        prefill_capacity: 0,
+                        draft_tokens: 3,
+                        confidence_width: 0,
+                        estimated_duration_ns: 0,
+                        input_bindings: vec![],
+                        output_bindings: vec![],
+                        tuned_bindings: vec![],
+                        grammar_delivery: true,
+                    }],
+                    collectives: None,
+                    async_transfers: None,
+                    engram: None,
+                    grammar_delivery: Some(binding.clone()),
+                    cache: None,
+                    shared_host_kv: None,
+                    copy_gate: None,
+                    offload: None,
+                    async_transfer_channels: 0,
+                    queued_upload_module: None,
+                    peer_copy_graphs: vec![],
+                    audio_output_graphs: vec![],
+                    video_outputs: vec![],
+                    persistent_workers: vec![],
+                    tuning_graphs: vec![],
+                };
+                let transfers = Transfers::new(binding, &manifest, false).unwrap();
+                Self {
+                    driver,
+                    context,
+                    model_stream,
+                    mailbox_host_buf,
+                    inputs_ready,
+                    ready_event,
+                    dev_rmi,
+                    dev_masks,
+                    snap_rmi,
+                    snap_masks,
+                    graph,
+                    graph_exec,
+                    manifest,
+                    transfers,
+                }
+            }
+
+            fn bind(&self) {
+                unsafe {
+                    self.driver
+                        .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))
+                        .unwrap();
+                }
+            }
+
+            fn submit_and_launch(&mut self, sequence: u64, packed_tokens: usize) {
+                self.bind();
+                self.model_stream.record(&self.inputs_ready).unwrap();
+                self.transfers
+                    .enqueue(sequence, packed_tokens, &self.inputs_ready, None)
+                    .unwrap();
+                self.model_stream.launch(self.graph_exec as usize).unwrap();
+            }
+
+            fn sync_and_finish(&self, sequence: u64) {
+                self.bind();
+                self.model_stream.synchronize().unwrap();
+                self.transfers.finish(sequence).unwrap();
+            }
+
+            fn read_snapshots(&self, max_packed_rows: usize, mask_words: usize) -> (Vec<i32>, Vec<i32>) {
+                let mut host_rmi = vec![-99i32; max_packed_rows];
+                let mut host_masks = vec![0i32; max_packed_rows * mask_words];
+                self.bind();
+                unsafe {
+                    self.driver
+                        .check(
+                            "cuMemcpyDtoH(rmi)",
+                            (self.driver.download)(
+                                host_rmi.as_mut_ptr() as *mut c_void,
+                                self.snap_rmi,
+                                max_packed_rows * size_of::<i32>(),
+                            ),
+                        )
+                        .unwrap();
+                    self.driver
+                        .check(
+                            "cuMemcpyDtoH(masks)",
+                            (self.driver.download)(
+                                host_masks.as_mut_ptr() as *mut c_void,
+                                self.snap_masks,
+                                max_packed_rows * mask_words * size_of::<i32>(),
+                            ),
+                        )
+                        .unwrap();
+                }
+                (host_rmi, host_masks)
+            }
+
+            fn destroy(self) {
+                let Self {
+                    driver,
+                    context,
+                    model_stream,
+                    mailbox_host_buf,
+                    inputs_ready,
+                    ready_event,
+                    dev_rmi,
+                    dev_masks,
+                    snap_rmi,
+                    snap_masks,
+                    graph,
+                    graph_exec,
+                    manifest,
+                    transfers,
+                } = self;
+                unsafe {
+                    let _ = (driver.context_set)(context);
+                }
+                drop(transfers);
+                drop(manifest);
+                drop(inputs_ready);
+                drop(mailbox_host_buf);
+                drop(model_stream);
+                unsafe {
+                    let _ = (driver.context_set)(context);
+                    let _ = (driver.executable_destroy)(graph_exec);
+                    let _ = (driver.graph_destroy)(graph);
+                    let _ = (driver.free)(dev_rmi);
+                    let _ = (driver.free)(dev_masks);
+                    let _ = (driver.free)(snap_rmi);
+                    let _ = (driver.free)(snap_masks);
+                    let _ = (driver.event_destroy)(ready_event);
+                    let _ = (driver.context_destroy)(context);
+                }
+            }
+        }
+
+        let desc = Descriptor {
+            mailbox_buffer: "grammar_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows,
+            mask_words,
+            commit_token_capacity: commit_cap,
+            readiness_interval: None,
+        };
+
+        // Part 1: Single-host multi-rank shared portable staging across two distinct CUDA contexts.
+        {
+            let mut root_ctx_seed = null_mut();
+            unsafe {
+                driver
+                    .check("cuCtxCreate_v2", (driver.context_create)(&mut root_ctx_seed, 0, device))
+                    .unwrap();
+            }
+            let shared_ctrl = Controller::new_with_ranks(
+                desc.clone(),
+                req_cap,
+                commit_cap,
+                2,
+                root_ctx_seed as usize,
+                device,
+            )
+            .unwrap();
+            let mut r0 = RankCudaHarness::new(
+                Arc::clone(&driver),
+                device,
+                Arc::clone(&shared_ctrl),
+                0,
+                req_cap,
+                max_packed_rows,
+                mask_words,
+                commit_cap,
+                mb_words,
+                mb_bytes,
+                rmi_bytes,
+                masks_bytes,
+            );
+            let mut r1 = RankCudaHarness::new(
+                Arc::clone(&driver),
+                device,
+                Arc::clone(&shared_ctrl),
+                1,
+                req_cap,
+                max_packed_rows,
+                mask_words,
+                commit_cap,
+                mb_words,
+                mb_bytes,
+                rmi_bytes,
+                masks_bytes,
+            );
+            shared_ctrl
+                .register_slot(0, 1, Box::new(compiler.compile_json_schema(&schema).unwrap()))
+                .unwrap();
+
+            // Peer rank 1 enqueues BEFORE rank 0; rank 0 drives flare-grammar and both contexts
+            // observe bit-exact masks via portable mapped staging.
+            shared_ctrl.stage_step_hint(1, 4);
+            r1.submit_and_launch(1, 4);
+            r0.submit_and_launch(1, 4);
+
+            write_mailbox(
+                r0.mailbox_host_buf.address() as *mut i64,
+                mb_words,
+                commit_cap,
+                1,
+                0,
+                1,
+                4,
+                0,
+                &[],
+                &[b'{' as u32, b'"' as u32, b'a' as u32],
+            );
+            r0.sync_and_finish(1);
+            r1.sync_and_finish(1);
+
+            let (rmi0, masks0) = r0.read_snapshots(max_packed_rows, mask_words);
+            let (rmi1, masks1) = r1.read_snapshots(max_packed_rows, mask_words);
+            assert_eq!(rmi0, rmi1);
+            assert_eq!(masks0, masks1);
+            assert_eq!(&rmi0[..4], &[0, 1, 2, 3]);
+            let brace_word = b'{' as usize / 32;
+            let brace_bit = 1i32 << (b'{' as usize % 32);
+            assert_eq!(masks0[brace_word] & brace_bit, brace_bit);
+
+            // Unconstrained step (dma_rows == 0) sets all -1 on both ranks.
+            shared_ctrl.stage_step_hint(2, 0);
+            r0.submit_and_launch(2, 4);
+            r1.submit_and_launch(2, 4);
+            r0.sync_and_finish(2);
+            r1.sync_and_finish(2);
+            let (rmi0_u, _) = r0.read_snapshots(max_packed_rows, mask_words);
+            let (rmi1_u, _) = r1.read_snapshots(max_packed_rows, mask_words);
+            assert!(rmi0_u.iter().all(|&v| v == -1));
+            assert!(rmi1_u.iter().all(|&v| v == -1));
+
+            // Destroy in LIFO context-creation order so `cuCtxDestroy` pops live contexts.
+            r1.destroy();
+            r0.destroy();
+            drop(shared_ctrl);
+            unsafe {
+                let _ = (driver.context_set)(root_ctx_seed);
+                let _ = (driver.context_destroy)(root_ctx_seed);
+            }
+        }
+
+        // Part 2: Multi-host broadcast root -> remote peer CUDA delivery and mid-wait cancel drain.
+        {
+            let mut ctx0_seed = null_mut();
+            let mut ctx1_seed = null_mut();
+            unsafe {
+                driver
+                    .check("cuCtxCreate_v2", (driver.context_create)(&mut ctx0_seed, 0, device))
+                    .unwrap();
+                driver
+                    .check("cuCtxCreate_v2", (driver.context_create)(&mut ctx1_seed, 0, device))
+                    .unwrap();
+            }
+            let root_ctrl =
+                Controller::new(desc.clone(), req_cap, commit_cap, ctx0_seed as usize, device)
+                    .unwrap();
+            let (rx, ready_flag) = root_ctrl.attach_remote_broadcast();
+            let peer_ctrl = Controller::new_remote_peer(
+                desc,
+                req_cap,
+                commit_cap,
+                ctx1_seed as usize,
+                device,
+            )
+            .unwrap();
+            let mut root = RankCudaHarness::new(
+                Arc::clone(&driver),
+                device,
+                Arc::clone(&root_ctrl),
+                0,
+                req_cap,
+                max_packed_rows,
+                mask_words,
+                commit_cap,
+                mb_words,
+                mb_bytes,
+                rmi_bytes,
+                masks_bytes,
+            );
+            let mut peer = RankCudaHarness::new(
+                Arc::clone(&driver),
+                device,
+                Arc::clone(&peer_ctrl),
+                0,
+                req_cap,
+                max_packed_rows,
+                mask_words,
+                commit_cap,
+                mb_words,
+                mb_bytes,
+                rmi_bytes,
+                masks_bytes,
+            );
+            root_ctrl
+                .register_slot(0, 1, Box::new(compiler.compile_json_schema(&schema).unwrap()))
+                .unwrap();
+
+            root_ctrl.stage_step_hint(1, 4);
+            let dma_rows = root_ctrl.plan_remote_step(1, 4);
+            assert_eq!(dma_rows, 4);
+            peer_ctrl.stage_step_hint(1, dma_rows);
+
+            root.submit_and_launch(1, 4);
+            peer.submit_and_launch(1, 4);
+
+            write_mailbox(
+                root.mailbox_host_buf.address() as *mut i64,
+                mb_words,
+                commit_cap,
+                1,
+                0,
+                1,
+                4,
+                0,
+                &[],
+                &[b'{' as u32, b'"' as u32, b'a' as u32],
+            );
+            let frame = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(ready_flag.load(Ordering::Acquire));
+            peer_ctrl
+                .deliver_remote_frame(
+                    frame.sequence,
+                    frame.dma_rows,
+                    &frame.row_mask_index,
+                    &frame.masks,
+                )
+                .unwrap();
+
+            root.sync_and_finish(1);
+            peer.sync_and_finish(1);
+
+            let (rmi_root, masks_root) = root.read_snapshots(max_packed_rows, mask_words);
+            let (rmi_peer, masks_peer) = peer.read_snapshots(max_packed_rows, mask_words);
+            assert_eq!(rmi_root, rmi_peer);
+            assert_eq!(masks_root, masks_peer);
+            assert_eq!(&rmi_peer[..4], &[0, 1, 2, 3]);
+
+            // Mid-wait peer cancel unblocks queued wait_value and drains cleanly.
+            peer_ctrl.stage_step_hint(2, 4);
+            peer.submit_and_launch(2, 4);
+            peer.bind();
+            peer.transfers.cancel();
+            peer.transfers.drain().unwrap();
+            peer.sync_and_finish(2);
+
+            // Destroy in LIFO context-creation order so `cuCtxDestroy` pops live contexts.
+            peer.destroy();
+            root.destroy();
+            drop(peer_ctrl);
+            drop(root_ctrl);
+            unsafe {
+                let _ = (driver.context_set)(ctx1_seed);
+                let _ = (driver.context_destroy)(ctx1_seed);
+                let _ = (driver.context_set)(ctx0_seed);
+                let _ = (driver.context_destroy)(ctx0_seed);
+            }
         }
     }
 }

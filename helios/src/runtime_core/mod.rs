@@ -1441,6 +1441,18 @@ impl NativeResources {
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;
+            if let Some((descriptor, req_cap, completion_cap)) =
+                Self::grammar_delivery_spec(&core)?
+            {
+                let controller = crate::grammar_delivery::Controller::new(
+                    descriptor,
+                    req_cap,
+                    completion_cap,
+                    owner.execution_context() as usize,
+                    owner.device,
+                )?;
+                owner.attach_grammar_delivery(&core, controller, 0)?;
+            }
             owner.functions.clear();
         }
         phase.finish("");
@@ -3026,40 +3038,58 @@ impl NativeResources {
                     metrics_count,
                 ));
             }
-            if let Some(execution) = core.execution.as_ref()
-                && let Some(gd) = execution.grammar_delivery.as_ref()
-            {
-                let event = *self
-                    .events
-                    .get(&gd.ready_event)
-                    .ok_or_else(|| invalid("grammar delivery ready_event missing"))?
-                    as usize;
-                let req_cap = protobuf::size(execution.max_active)?
-                    .checked_next_power_of_two()
-                    .ok_or_else(|| invalid("execution max_active overflow"))?;
-                let completion_cap = crate::execution::resolve_completion_token_capacity(
-                    execution.completion_token_capacity,
-                );
-                let descriptor = crate::grammar_delivery::Descriptor {
-                    mailbox_buffer: gd.mailbox_buffer.clone(),
-                    row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
-                    masks_buffer: gd.masks_buffer.clone(),
-                    ready_event: gd.ready_event.clone(),
-                    max_packed_rows: gd.max_packed_rows as usize,
-                    mask_words: gd.mask_words as usize,
-                    commit_token_capacity: gd.commit_token_capacity as usize,
-                    readiness_interval: gd.readiness_interval.map(|v| v as usize),
-                };
-                let controller = crate::grammar_delivery::Controller::new(
-                    descriptor,
-                    req_cap,
-                    completion_cap,
-                    self.execution_context() as usize,
-                    self.device,
-                )?;
-                self.grammar_delivery = Some(crate::grammar_delivery::Binding { controller, event });
-            }
         }
+        Ok(())
+    }
+
+    pub(in crate::runtime_core) fn grammar_delivery_spec(
+        core: &Core,
+    ) -> Result<Option<(crate::grammar_delivery::Descriptor, usize, usize)>> {
+        let Some(execution) = core.execution.as_ref() else {
+            return Ok(None);
+        };
+        let Some(gd) = execution.grammar_delivery.as_ref() else {
+            return Ok(None);
+        };
+        let req_cap = protobuf::size(execution.max_active)?
+            .checked_next_power_of_two()
+            .ok_or_else(|| invalid("execution max_active overflow"))?;
+        let completion_cap =
+            crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
+        let descriptor = crate::grammar_delivery::Descriptor {
+            mailbox_buffer: gd.mailbox_buffer.clone(),
+            row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
+            masks_buffer: gd.masks_buffer.clone(),
+            ready_event: gd.ready_event.clone(),
+            max_packed_rows: gd.max_packed_rows as usize,
+            mask_words: gd.mask_words as usize,
+            commit_token_capacity: gd.commit_token_capacity as usize,
+            readiness_interval: gd.readiness_interval.map(|v| v as usize),
+        };
+        Ok(Some((descriptor, req_cap, completion_cap)))
+    }
+
+    pub(in crate::runtime_core) fn attach_grammar_delivery(
+        &mut self,
+        core: &Core,
+        controller: Arc<crate::grammar_delivery::Controller>,
+        rank: usize,
+    ) -> Result<()> {
+        let gd = core
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.grammar_delivery.as_ref())
+            .ok_or_else(|| invalid("rank core lacks Execution.grammar_delivery"))?;
+        let event = *self
+            .events
+            .get(&gd.ready_event)
+            .ok_or_else(|| invalid("grammar delivery ready_event missing"))?
+            as usize;
+        self.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller,
+            rank,
+            event,
+        });
         Ok(())
     }
 
