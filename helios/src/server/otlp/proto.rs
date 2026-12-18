@@ -13,6 +13,9 @@ pub const STATUS_CODE_UNSET: i32 = 0;
 #[cfg(test)]
 pub const STATUS_CODE_OK: i32 = 1;
 pub const STATUS_CODE_ERROR: i32 = 2;
+pub const SPAN_FLAGS_SAMPLED: u32 = 0x01;
+pub const SPAN_FLAGS_CONTEXT_HAS_IS_REMOTE_MASK: u32 = 0x100;
+pub const SPAN_FLAGS_CONTEXT_IS_REMOTE_MASK: u32 = 0x200;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct ExportTraceServiceRequest {

@@ -79,7 +79,7 @@ pub fn parse_otlp_protocol(text: &str) -> std::result::Result<OtlpProtocol, Stri
     text.parse()
 }
 
-pub fn validate_header_pair(key: &str, value: &str) -> std::result::Result<(), String> {
+pub(crate) fn validate_header_pair(key: &str, value: &str) -> std::result::Result<(), String> {
     if key.is_empty() {
         return Err("OTLP trace header key must not be empty".into());
     }
@@ -131,7 +131,7 @@ pub fn upsert_otlp_header(
     Ok(())
 }
 
-pub fn parse_otlp_header(text: &str) -> std::result::Result<(String, String), String> {
+pub(crate) fn parse_otlp_header(text: &str) -> std::result::Result<(String, String), String> {
     let (key, value) = text
         .split_once('=')
         .ok_or_else(|| "OTLP trace header must be KEY=VALUE".to_owned())?;
@@ -209,6 +209,22 @@ fn parse_port(authority: &str) -> std::result::Result<Option<u16>, String> {
 }
 
 impl OtlpTraceConfig {
+    pub fn apply_to_server_config(&self, config: &mut serde_json::Value) {
+        config["otlp_traces_endpoint"] = self.endpoint.clone().into();
+        if let Some(protocol) = self.protocol {
+            config["otlp_traces_protocol"] = protocol.to_string().into();
+        }
+        config["otlp_service_name"] = self.service_name.clone().into();
+        config["otlp_traces_capture_content"] = self.capture_content.into();
+        if !self.headers.is_empty() {
+            let mut headers = serde_json::Map::new();
+            for (key, value) in &self.headers {
+                headers.insert(key.clone(), serde_json::Value::String(value.clone()));
+            }
+            config["otlp_traces_headers"] = serde_json::Value::Object(headers);
+        }
+    }
+
     pub fn validate(&self) -> Result<ResolvedOtlpConfig> {
         let endpoint = self.endpoint.trim();
         if endpoint.is_empty() {

@@ -902,32 +902,38 @@ impl Encoder {
             .sum()
     }
 
-    pub(crate) fn trace_summary(&self) -> TraceOutputSummary {
+    pub(crate) fn trace_summary(&self, capture_content: bool) -> TraceOutputSummary {
         let choices = self
             .outputs
             .iter()
             .enumerate()
             .map(|(index, output)| {
-                let blocks = output
-                    .blocks
-                    .iter()
-                    .map(|block| match block {
-                        Block::Text(text) => TraceOutputBlock::Text(text.clone()),
-                        Block::Reasoning(text) => TraceOutputBlock::Reasoning(text.clone()),
-                        Block::Tool {
-                            id,
-                            name,
-                            arguments,
-                            ..
-                        } => TraceOutputBlock::ToolCall {
-                            id: id.clone(),
-                            name: name.clone(),
-                            arguments: arguments.clone(),
-                        },
-                    })
-                    .collect();
+                let has_output = !output.blocks.is_empty();
+                let blocks = if capture_content {
+                    output
+                        .blocks
+                        .iter()
+                        .map(|block| match block {
+                            Block::Text(text) => TraceOutputBlock::Text(text.clone()),
+                            Block::Reasoning(text) => TraceOutputBlock::Reasoning(text.clone()),
+                            Block::Tool {
+                                id,
+                                name,
+                                arguments,
+                                ..
+                            } => TraceOutputBlock::ToolCall {
+                                id: id.clone(),
+                                name: name.clone(),
+                                arguments: arguments.clone(),
+                            },
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 TraceChoiceOutput {
                     blocks,
+                    has_output,
                     finish_reason: self.reasons.get(index).copied().flatten(),
                 }
             })

@@ -9,6 +9,7 @@ use super::{
     TraceOutputSummary, content, context, export, proto, test_support,
 };
 use crate::{
+    output::{Event, Termination},
     server::{
         inference::{
             Input, Message, Options, Part, RawPrompt, Request, Role, Sampling, Tool, ToolChoice,
@@ -379,6 +380,7 @@ fn context_extracts_valid_traceparent_and_rejects_malformed() {
         extracted.trace_state.as_deref(),
         Some("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")
     );
+    assert_eq!(extracted.trace_flags, 0x01);
 
     let mut trimmed = HeaderMap::new();
     trimmed.insert(
@@ -390,6 +392,7 @@ fn context_extracts_valid_traceparent_and_rejects_malformed() {
     trimmed.insert("tracestate", HeaderValue::from_static("bad\tstate"));
     let extracted = context::extract_from_headers(&trimmed).unwrap();
     assert_eq!(extracted.trace_state, None);
+    assert_eq!(extracted.trace_flags, 0x00);
 
     let malformed = [
         "",
@@ -440,6 +443,7 @@ fn context_handles_traceparent_versions_duplicates_and_multiple_tracestate_heade
     let extracted = context::extract_from_headers(&headers).unwrap();
     assert_eq!(extracted.trace_id[0], 0x4b);
     assert_eq!(extracted.parent_span_id[0], 0x00);
+    assert_eq!(extracted.trace_flags, 0x01);
 
     let invalid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra";
     let mut headers = HeaderMap::new();
@@ -466,6 +470,7 @@ fn context_ids_are_nonzero_and_unique() {
         trace_id: [7; 16],
         parent_span_id: [9; 8],
         trace_state: Some("state=1".into()),
+        trace_flags: 0x01,
     };
     let (trace_id, first_span, parent, state) =
         context::resolve_trace_ids(Some(&incoming));
@@ -607,6 +612,7 @@ fn content_serializes_output_messages_and_truncates_utf8() {
                 arguments: "not-json".into(),
             },
         ],
+        has_output: true,
         finish_reason: Some("tool_calls"),
     }];
     let (serialized, truncated) = content::serialize_output_messages(&choices);
@@ -696,6 +702,7 @@ fn span_attributes_cover_request_usage_timings_and_cancellation() {
         trace_id: [7; 16],
         parent_span_id: [9; 8],
         trace_state: Some("rojo=abc".into()),
+        trace_flags: 0x01,
     };
     let mut trace = ActiveRequestTrace::new(
         tracer_with_capture(true),
@@ -703,7 +710,7 @@ fn span_attributes_cover_request_usage_timings_and_cancellation() {
         false,
         "/v1/messages",
         "POST",
-        false,
+        Some(false),
         0,
         "served-model".into(),
         Some(&incoming),
@@ -721,6 +728,7 @@ fn span_attributes_cover_request_usage_timings_and_cancellation() {
                     arguments: "{\"n\":42}".into(),
                 },
             ],
+            has_output: true,
             finish_reason: Some("tool_calls"),
         }],
         prompt_tokens: 100,
@@ -745,7 +753,7 @@ fn span_attributes_cover_request_usage_timings_and_cancellation() {
                 code: proto::STATUS_CODE_UNSET,
             },
             finish_reasons: Some(vec!["tool_calls".into()]),
-            summary: Some(&summary),
+            summary: Some(summary),
             http_status: 200,
             error_type: None,
             cancelled: false,
@@ -857,7 +865,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
         false,
         "/v1/chat/completions",
         "POST",
-        true,
+        Some(true),
         1_000,
         "model".into(),
         None,
@@ -867,6 +875,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
     let huge_output = TraceOutputSummary {
         choices: vec![TraceChoiceOutput {
             blocks: vec![TraceOutputBlock::Text("x".repeat(content::MAX_CONTENT_ATTR_BYTES + 10))],
+            has_output: true,
             finish_reason: Some("stop"),
         }],
         prompt_tokens: 1,
@@ -885,7 +894,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
                 code: proto::STATUS_CODE_UNSET,
             },
             finish_reasons: Some(vec!["cancelled".into()]),
-            summary: Some(&huge_output),
+            summary: Some(huge_output),
             http_status: 200,
             error_type: None,
             cancelled: true,
@@ -920,6 +929,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
     let partial = TraceOutputSummary {
         choices: vec![TraceChoiceOutput {
             blocks: vec![TraceOutputBlock::Text("partial".into())],
+            has_output: true,
             finish_reason: None,
         }],
         prompt_tokens: 5,
@@ -935,7 +945,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
         true,
         "/v1/responses",
         "GET",
-        true,
+        Some(true),
         2_000,
         "model".into(),
         None,
@@ -949,7 +959,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
                 code: proto::STATUS_CODE_ERROR,
             },
             finish_reasons: None,
-            summary: Some(&partial),
+            summary: Some(partial),
             http_status: 400,
             error_type: Some("invalid_request"),
             cancelled: false,
@@ -991,7 +1001,7 @@ fn finish_methods_mark_traces_finished_for_drop() {
         false,
         "/v1/chat/completions",
         "POST",
-        false,
+        Some(false),
         0,
         "model".into(),
         None,
@@ -1008,7 +1018,7 @@ fn finish_methods_mark_traces_finished_for_drop() {
         false,
         "/v1/chat/completions",
         "POST",
-        false,
+        Some(false),
         0,
         "model".into(),
         None,
@@ -1024,7 +1034,7 @@ fn finish_methods_mark_traces_finished_for_drop() {
         false,
         "/v1/responses",
         "POST",
-        true,
+        Some(true),
         0,
         "model".into(),
         None,
@@ -1040,7 +1050,7 @@ fn finish_methods_mark_traces_finished_for_drop() {
         false,
         "/v1/chat/completions",
         "POST",
-        false,
+        Some(false),
         0,
         "model".into(),
         None,
@@ -1671,12 +1681,12 @@ fn encoder_trace_summary_emits_timings_for_single_choice_and_omits_for_multi_cho
     };
     let mut single = make_encoder(1);
     single.report_timings(0, timings);
-    assert_eq!(single.trace_summary().timings, timings);
+    assert_eq!(single.trace_summary(false).timings, timings);
 
     let mut multi = make_encoder(2);
     multi.report_timings(0, timings);
     multi.report_timings(1, timings);
-    assert_eq!(multi.trace_summary().timings, RequestTimings::default());
+    assert_eq!(multi.trace_summary(false).timings, RequestTimings::default());
 }
 
 #[test]
@@ -1696,7 +1706,7 @@ fn default_capture_content_false_omits_message_and_tool_attributes() {
         false,
         "/v1/chat/completions",
         "POST",
-        false,
+        Some(false),
         0,
         "served-model".into(),
         None,
@@ -1706,6 +1716,7 @@ fn default_capture_content_false_omits_message_and_tool_attributes() {
     let summary = TraceOutputSummary {
         choices: vec![TraceChoiceOutput {
             blocks: vec![TraceOutputBlock::Text("secret reply".into())],
+            has_output: true,
             finish_reason: Some("stop"),
         }],
         prompt_tokens: 12,
@@ -1730,7 +1741,7 @@ fn default_capture_content_false_omits_message_and_tool_attributes() {
                 code: proto::STATUS_CODE_UNSET,
             },
             finish_reasons: Some(vec!["stop".into()]),
-            summary: Some(&summary),
+            summary: Some(summary),
             http_status: 200,
             error_type: None,
             cancelled: false,
@@ -1781,7 +1792,7 @@ async fn truncate_json_preserves_tool_schema_and_offloaded_output_export() {
         false,
         "/v1/chat/completions",
         "POST",
-        false,
+        Some(false),
         0,
         "served-model".into(),
         None,
@@ -1789,6 +1800,7 @@ async fn truncate_json_preserves_tool_schema_and_offloaded_output_export() {
     trace.finish_ok(TraceOutputSummary {
         choices: vec![TraceChoiceOutput {
             blocks: vec![TraceOutputBlock::Text("x".repeat(content::MAX_CONTENT_ATTR_BYTES + 32))],
+            has_output: true,
             finish_reason: Some("length"),
         }],
         prompt_tokens: 3,
@@ -1815,4 +1827,351 @@ async fn truncate_json_preserves_tool_schema_and_offloaded_output_export() {
         test_support::attr_bool(span, "flare.trace.content_truncated"),
         Some(true)
     );
+}
+
+#[test]
+fn encoder_trace_summary_omits_blocks_when_content_capture_disabled() {
+    use crate::server::protocol::{Encoder, PromptUsage};
+    let mut encoder = Encoder::new(
+        Protocol::Chat,
+        "resp-1".into(),
+        "model".into(),
+        1,
+        1,
+        vec![PromptUsage {
+            tokens: 8,
+            image_tokens: 0,
+        }],
+        Vec::new(),
+        crate::server::inference::ToolChoice::Auto,
+        true,
+        false,
+        serde_json::Value::Null,
+    );
+    encoder
+        .apply(0, vec![Event::Content("answer".into())])
+        .unwrap();
+    encoder.finish(0, Termination::Eos, 7, 2, None).unwrap();
+    let timings = RequestTimings {
+        first_step_ns: Some(1_000),
+        first_token_ns: Some(2_000),
+        last_token_ns: Some(3_000),
+        offered_drafts: 4,
+        accepted_drafts: 2,
+    };
+    encoder.report_timings(0, timings);
+
+    let redacted = encoder.trace_summary(false);
+    assert_eq!(redacted.choices.len(), 1);
+    assert!(redacted.choices[0].blocks.is_empty());
+    assert!(redacted.choices[0].has_output);
+    assert_eq!(redacted.choices[0].finish_reason, Some("stop"));
+    assert_eq!(redacted.prompt_tokens, 8);
+    assert_eq!(redacted.output_tokens, 7);
+    assert_eq!(redacted.cached_tokens, 2);
+    assert_eq!(redacted.timings, timings);
+
+    let captured = encoder.trace_summary(true);
+    assert_eq!(captured.choices.len(), 1);
+    assert!(captured.choices[0].has_output);
+    assert_eq!(captured.choices[0].blocks.len(), 1);
+    assert!(matches!(
+        &captured.choices[0].blocks[0],
+        TraceOutputBlock::Text(text) if text == "answer"
+    ));
+}
+
+#[test]
+fn cancelled_partial_span_with_empty_blocks_emits_usage_without_output_content() {
+    let mut trace = ActiveRequestTrace::new(
+        dummy_tracer(),
+        Protocol::Chat,
+        false,
+        "/v1/chat/completions",
+        "POST",
+        Some(false),
+        0,
+        "model".into(),
+        None,
+    );
+    let partial = TraceOutputSummary {
+        choices: vec![TraceChoiceOutput {
+            blocks: Vec::new(),
+            has_output: true,
+            finish_reason: None,
+        }],
+        prompt_tokens: 5,
+        image_tokens: 0,
+        output_tokens: 1,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        timings: RequestTimings::default(),
+    };
+    let span = export::finalize_pending_span(trace.build_span(
+        10_000,
+        trace.start_unix_ns + 10_000,
+        SpanOutcome {
+            status: proto::Status {
+                message: String::new(),
+                code: proto::STATUS_CODE_UNSET,
+            },
+            finish_reasons: Some(vec!["cancelled".into()]),
+            summary: Some(partial),
+            http_status: 200,
+            error_type: None,
+            cancelled: true,
+            completed: false,
+        },
+    ));
+    assert_eq!(
+        test_support::attr_i64(&span, "gen_ai.usage.input_tokens"),
+        Some(5)
+    );
+    assert_eq!(
+        test_support::attr_i64(&span, "gen_ai.usage.output_tokens"),
+        Some(1)
+    );
+    assert_eq!(test_support::attr_string(&span, "gen_ai.output.messages"), None);
+
+    // Zero token counters with `has_output = true` and empty `blocks` still emit usage via `has_output`.
+    let mut zero_token_trace = ActiveRequestTrace::new(
+        dummy_tracer(),
+        Protocol::Chat,
+        false,
+        "/v1/chat/completions",
+        "POST",
+        Some(false),
+        0,
+        "model".into(),
+        None,
+    );
+    let zero_token_partial = TraceOutputSummary {
+        choices: vec![TraceChoiceOutput {
+            blocks: Vec::new(),
+            has_output: true,
+            finish_reason: None,
+        }],
+        prompt_tokens: 0,
+        image_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        timings: RequestTimings::default(),
+    };
+    let zero_token_span = export::finalize_pending_span(zero_token_trace.build_span(
+        10_000,
+        zero_token_trace.start_unix_ns + 10_000,
+        SpanOutcome {
+            status: proto::Status {
+                message: String::new(),
+                code: proto::STATUS_CODE_UNSET,
+            },
+            finish_reasons: Some(vec!["cancelled".into()]),
+            summary: Some(zero_token_partial),
+            http_status: 200,
+            error_type: None,
+            cancelled: true,
+            completed: false,
+        },
+    ));
+    assert_eq!(
+        test_support::attr_i64(&zero_token_span, "gen_ai.usage.input_tokens"),
+        Some(0)
+    );
+    assert_eq!(
+        test_support::attr_i64(&zero_token_span, "gen_ai.usage.output_tokens"),
+        Some(0)
+    );
+    assert_eq!(
+        test_support::attr_string(&zero_token_span, "gen_ai.output.messages"),
+        None
+    );
+}
+
+#[test]
+fn predecode_error_spans_omit_stream_attribute_while_decoded_spans_record_it() {
+    let mut predecode = ActiveRequestTrace::new(
+        dummy_tracer(),
+        Protocol::Chat,
+        false,
+        "/v1/chat/completions",
+        "POST",
+        None,
+        0,
+        "model".into(),
+        None,
+    );
+    let predecode_span = export::finalize_pending_span(predecode.build_span(
+        10_000,
+        predecode.start_unix_ns + 10_000,
+        SpanOutcome {
+            status: proto::Status {
+                message: "malformed".into(),
+                code: proto::STATUS_CODE_ERROR,
+            },
+            finish_reasons: None,
+            summary: None,
+            http_status: 400,
+            error_type: Some("invalid_request"),
+            cancelled: false,
+            completed: false,
+        },
+    ));
+    assert_eq!(test_support::attr_bool(&predecode_span, "flare.stream"), None);
+
+    let mut decoded = decoded_request(
+        Input::Conversation(vec![Message {
+            role: Role::User,
+            parts: vec![Part::Text("hello".into())],
+            phase: None,
+        }]),
+        Vec::new(),
+        1,
+    );
+    decoded.stream = false;
+    let mut trace = ActiveRequestTrace::new(
+        dummy_tracer(),
+        Protocol::Chat,
+        false,
+        "/v1/chat/completions",
+        "POST",
+        Some(true),
+        0,
+        "model".into(),
+        None,
+    );
+    trace.set_request_details("req-stream".into(), &decoded);
+    let span = export::finalize_pending_span(trace.build_span(
+        10_000,
+        trace.start_unix_ns + 10_000,
+        SpanOutcome {
+            status: proto::Status {
+                message: String::new(),
+                code: proto::STATUS_CODE_UNSET,
+            },
+            finish_reasons: Some(vec!["stop".into()]),
+            summary: Some(TraceOutputSummary::default()),
+            http_status: 200,
+            error_type: None,
+            cancelled: false,
+            completed: true,
+        },
+    ));
+    assert_eq!(test_support::attr_bool(&span, "flare.stream"), Some(false));
+}
+
+#[test]
+fn span_flags_propagate_sampling_and_remote_parent_context() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "traceparent",
+        HeaderValue::from_static(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03",
+        ),
+    );
+    assert_eq!(context::extract_from_headers(&headers).unwrap().trace_flags, 0x03);
+
+    let mut root = ActiveRequestTrace::new(
+        dummy_tracer(),
+        Protocol::Chat,
+        false,
+        "/v1/chat/completions",
+        "POST",
+        Some(false),
+        0,
+        "model".into(),
+        None,
+    );
+    let root_span = export::finalize_pending_span(root.build_span(
+        10_000,
+        root.start_unix_ns + 10_000,
+        SpanOutcome {
+            status: proto::Status {
+                message: String::new(),
+                code: proto::STATUS_CODE_UNSET,
+            },
+            finish_reasons: Some(vec!["stop".into()]),
+            summary: Some(TraceOutputSummary::default()),
+            http_status: 200,
+            error_type: None,
+            cancelled: false,
+            completed: true,
+        },
+    ));
+    assert_eq!(root_span.flags, 0x101);
+
+    for trace_flags in [0x00u8, 0x01, 0x03] {
+        let incoming = context::IncomingTraceContext {
+            trace_id: [7; 16],
+            parent_span_id: [9; 8],
+            trace_state: None,
+            trace_flags,
+        };
+        let mut remote = ActiveRequestTrace::new(
+            dummy_tracer(),
+            Protocol::Chat,
+            false,
+            "/v1/chat/completions",
+            "POST",
+            Some(false),
+            0,
+            "model".into(),
+            Some(&incoming),
+        );
+        let remote_span = export::finalize_pending_span(remote.build_span(
+            10_000,
+            remote.start_unix_ns + 10_000,
+            SpanOutcome {
+                status: proto::Status {
+                    message: String::new(),
+                    code: proto::STATUS_CODE_UNSET,
+                },
+                finish_reasons: Some(vec!["stop".into()]),
+                summary: Some(TraceOutputSummary::default()),
+                http_status: 200,
+                error_type: None,
+                cancelled: false,
+                completed: true,
+            },
+        ));
+        assert_eq!(
+            remote_span.flags,
+            0x300 | u32::from(trace_flags) | 0x01,
+            "trace_flags {trace_flags:#04x}"
+        );
+    }
+}
+
+#[test]
+fn otlp_trace_config_applies_server_json_fields_and_omits_unset_options() {
+    let mut full = json!({});
+    let config = export::OtlpTraceConfig {
+        endpoint: "http://collector.test:4318".into(),
+        protocol: Some(export::OtlpProtocol::HttpProtobuf),
+        service_name: "svc".into(),
+        headers: vec![("X-Test".into(), "yes".into())],
+        capture_content: true,
+    };
+    config.apply_to_server_config(&mut full);
+    assert_eq!(
+        full["otlp_traces_endpoint"],
+        json!("http://collector.test:4318")
+    );
+    assert_eq!(full["otlp_traces_protocol"], json!("http/protobuf"));
+    assert_eq!(full["otlp_service_name"], json!("svc"));
+    assert_eq!(full["otlp_traces_capture_content"], json!(true));
+    assert_eq!(full["otlp_traces_headers"], json!({"X-Test": "yes"}));
+
+    let mut minimal = json!({"preserved": "value"});
+    otlp_config("http://collector.test:4318", None, "svc", Vec::new())
+        .apply_to_server_config(&mut minimal);
+    assert_eq!(
+        minimal["otlp_traces_endpoint"],
+        json!("http://collector.test:4318")
+    );
+    assert_eq!(minimal["otlp_service_name"], json!("svc"));
+    assert_eq!(minimal["otlp_traces_capture_content"], json!(false));
+    assert!(minimal.get("otlp_traces_protocol").is_none());
+    assert!(minimal.get("otlp_traces_headers").is_none());
+    assert_eq!(minimal["preserved"], json!("value"));
 }

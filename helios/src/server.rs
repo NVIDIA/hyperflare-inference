@@ -50,8 +50,7 @@ pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
 pub use otlp::{
     DEFAULT_OTLP_SERVICE_NAME, OtlpProtocol, OtlpTraceConfig, ResolvedOtlpConfig,
-    load_otlp_headers_file, parse_otlp_header, parse_otlp_protocol, upsert_otlp_header,
-    validate_header_pair,
+    load_otlp_headers_file, parse_otlp_protocol, upsert_otlp_header,
 };
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{

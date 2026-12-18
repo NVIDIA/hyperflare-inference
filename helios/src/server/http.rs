@@ -273,20 +273,22 @@ impl TracedEncoder {
     }
 
     fn finish_ok(&mut self) {
-        if self.trace.is_none() {
+        let Some(trace) = self.trace.as_ref() else {
             return;
-        }
-        let summary = self.encoder.trace_summary();
+        };
+        let capture_content = trace.capture_content();
+        let summary = self.encoder.trace_summary(capture_content);
         if let Some(trace) = self.trace.as_mut() {
             trace.finish_ok(summary);
         }
     }
 
     fn finish_error(&mut self, status: u16, error_type: &str, message: &str) {
-        if self.trace.is_none() {
+        let Some(trace) = self.trace.as_ref() else {
             return;
-        }
-        let summary = self.encoder.trace_summary();
+        };
+        let capture_content = trace.capture_content();
+        let summary = self.encoder.trace_summary(capture_content);
         if let Some(trace) = self.trace.as_mut() {
             trace.finish_error(status, error_type, message, Some(summary));
         }
@@ -309,10 +311,14 @@ impl DerefMut for TracedEncoder {
 
 impl Drop for TracedEncoder {
     fn drop(&mut self) {
-        if self.trace.as_ref().is_none_or(|trace| trace.is_finished()) {
+        let Some(trace) = self.trace.as_ref() else {
+            return;
+        };
+        if trace.is_finished() {
             return;
         }
-        let summary = self.encoder.trace_summary();
+        let capture_content = trace.capture_content();
+        let summary = self.encoder.trace_summary(capture_content);
         if let Some(trace) = self.trace.as_mut() {
             trace.finish_cancelled(summary);
         }
@@ -1374,7 +1380,7 @@ pub(super) async fn generate(
                 false,
                 request.uri().path(),
                 "POST",
-                false,
+                None,
                 ingress_ns,
                 state.response_model.clone(),
                 trace_context.as_ref(),

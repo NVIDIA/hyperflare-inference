@@ -1932,19 +1932,7 @@ fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json:
         config["wake_on_request_from_config"] = true.into();
     }
     if let Some(otlp) = &settings.otlp_traces {
-        config["otlp_traces_endpoint"] = otlp.endpoint.clone().into();
-        if let Some(protocol) = otlp.protocol {
-            config["otlp_traces_protocol"] = protocol.to_string().into();
-        }
-        config["otlp_service_name"] = otlp.service_name.clone().into();
-        config["otlp_traces_capture_content"] = otlp.capture_content.into();
-        if !otlp.headers.is_empty() {
-            let mut headers = serde_json::Map::new();
-            for (key, value) in &otlp.headers {
-                headers.insert(key.clone(), serde_json::Value::String(value.clone()));
-            }
-            config["otlp_traces_headers"] = serde_json::Value::Object(headers);
-        }
+        otlp.apply_to_server_config(config);
     }
 }
 

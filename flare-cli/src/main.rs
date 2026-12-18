@@ -704,19 +704,7 @@ fn apply_otlp_config(
         capture_content: configuration.otlp_traces_capture_content(),
     };
     otlp.validate().map_err(|error| error.to_string())?;
-    config["otlp_traces_endpoint"] = otlp.endpoint.into();
-    if let Some(protocol) = otlp.protocol {
-        config["otlp_traces_protocol"] = protocol.to_string().into();
-    }
-    config["otlp_service_name"] = otlp.service_name.into();
-    config["otlp_traces_capture_content"] = otlp.capture_content.into();
-    if !otlp.headers.is_empty() {
-        let mut map = serde_json::Map::new();
-        for (key, value) in otlp.headers {
-            map.insert(key, serde_json::Value::String(value));
-        }
-        config["otlp_traces_headers"] = serde_json::Value::Object(map);
-    }
+    otlp.apply_to_server_config(config);
     Ok(())
 }
 

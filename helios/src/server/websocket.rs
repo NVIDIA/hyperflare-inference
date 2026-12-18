@@ -270,7 +270,7 @@ async fn handle_text_frame(
             true,
             "/v1/responses",
             "GET",
-            true,
+            Some(true),
             ingress_ns,
             state.response_model.clone(),
             trace_context,

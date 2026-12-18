@@ -6,6 +6,7 @@
 
 //! W3C Trace Context Level 1 extraction and identifier generation.
 
+use super::proto;
 use std::{
     collections::hash_map::RandomState,
     hash::{BuildHasher, Hasher},
@@ -18,6 +19,7 @@ pub struct IncomingTraceContext {
     pub trace_id: [u8; 16],
     pub parent_span_id: [u8; 8],
     pub trace_state: Option<String>,
+    pub trace_flags: u8,
 }
 
 fn trim_ascii_whitespace(value: &str) -> &str {
@@ -69,6 +71,7 @@ pub fn extract_from_headers(headers: &axum::http::HeaderMap) -> Option<IncomingT
     {
         return None;
     }
+    let trace_flags = u8::from_str_radix(flags_hex, 16).ok()?;
     if version == "00" {
         if raw.len() != 55 {
             return None;
@@ -112,6 +115,7 @@ pub fn extract_from_headers(headers: &axum::http::HeaderMap) -> Option<IncomingT
         trace_id,
         parent_span_id,
         trace_state,
+        trace_flags,
     })
 }
 
@@ -158,5 +162,17 @@ pub fn resolve_trace_ids(
             context.trace_state.clone().unwrap_or_default(),
         ),
         None => (fresh_id::<16>(), span_id, None, String::new()),
+    }
+}
+
+pub(crate) fn span_flags(incoming: Option<&IncomingTraceContext>) -> u32 {
+    match incoming {
+        Some(context) => {
+            proto::SPAN_FLAGS_CONTEXT_HAS_IS_REMOTE_MASK
+                | proto::SPAN_FLAGS_CONTEXT_IS_REMOTE_MASK
+                | u32::from(context.trace_flags)
+                | proto::SPAN_FLAGS_SAMPLED
+        }
+        None => proto::SPAN_FLAGS_CONTEXT_HAS_IS_REMOTE_MASK | proto::SPAN_FLAGS_SAMPLED,
     }
 }

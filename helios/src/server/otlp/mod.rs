@@ -15,8 +15,7 @@ pub(crate) use context::{IncomingTraceContext, extract_from_headers, resolve_tra
 pub(crate) use export::{OtlpTracer, PendingSpan};
 pub use export::{
     DEFAULT_OTLP_SERVICE_NAME, OtlpProtocol, OtlpTraceConfig, ResolvedOtlpConfig,
-    load_otlp_headers_file, parse_otlp_header, parse_otlp_protocol, upsert_otlp_header,
-    validate_header_pair,
+    load_otlp_headers_file, parse_otlp_protocol, upsert_otlp_header,
 };
 
 use super::observation;
@@ -41,6 +40,7 @@ pub enum TraceOutputBlock {
 #[derive(Clone, Debug)]
 pub struct TraceChoiceOutput {
     pub blocks: Vec<TraceOutputBlock>,
+    pub has_output: bool,
     pub finish_reason: Option<&'static str>,
 }
 
@@ -106,6 +106,7 @@ pub struct ActiveRequestTrace {
     trace_id: [u8; 16],
     span_id: [u8; 8],
     parent_span_id: Option<[u8; 8]>,
+    span_flags: u32,
     trace_state: String,
     start_unix_ns: u64,
     ingress_ns: u64,
@@ -114,7 +115,7 @@ pub struct ActiveRequestTrace {
     websocket: bool,
     route: String,
     method: String,
-    stream: bool,
+    stream: Option<bool>,
     request_id: Option<String>,
     requested_model: Option<String>,
     response_model: String,
@@ -136,7 +137,7 @@ pub struct ActiveRequestTrace {
 struct SpanOutcome<'a> {
     status: proto::Status,
     finish_reasons: Option<Vec<String>>,
-    summary: Option<&'a TraceOutputSummary>,
+    summary: Option<TraceOutputSummary>,
     http_status: u16,
     error_type: Option<&'a str>,
     cancelled: bool,
@@ -151,17 +152,19 @@ impl ActiveRequestTrace {
         websocket: bool,
         route: &str,
         method: &str,
-        stream: bool,
+        stream: Option<bool>,
         ingress_ns: u64,
         response_model: String,
         incoming: Option<&IncomingTraceContext>,
     ) -> Self {
         let (trace_id, span_id, parent_span_id, trace_state) = resolve_trace_ids(incoming);
+        let span_flags = context::span_flags(incoming);
         Self {
             tracer,
             trace_id,
             span_id,
             parent_span_id,
+            span_flags,
             trace_state,
             start_unix_ns: unix_now_ns(),
             ingress_ns,
@@ -210,7 +213,7 @@ impl ActiveRequestTrace {
         serialized: Option<SerializedTraceInput>,
     ) {
         self.request_id = Some(request_id);
-        self.stream = decoded.stream;
+        self.stream = Some(decoded.stream);
         self.requested_model = decoded.requested_model.clone();
         if let Some(serialized) = serialized {
             let (input_json, input_truncated) = serialized.input_messages;
@@ -263,7 +266,7 @@ impl ActiveRequestTrace {
                 code: proto::STATUS_CODE_UNSET,
             },
             finish_reasons: Some(finish_reasons),
-            summary: Some(&summary),
+            summary: Some(summary),
             http_status: self.response_status(),
             error_type: None,
             cancelled: false,
@@ -302,7 +305,7 @@ impl ActiveRequestTrace {
                 code: proto::STATUS_CODE_ERROR,
             },
             finish_reasons,
-            summary: partial.as_ref(),
+            summary: partial,
             http_status,
             error_type: Some(error_type),
             cancelled: false,
@@ -327,7 +330,7 @@ impl ActiveRequestTrace {
                 code: proto::STATUS_CODE_UNSET,
             },
             finish_reasons: Some(vec!["cancelled".into()]),
-            summary: Some(&partial),
+            summary: Some(partial),
             http_status: self.response_status(),
             error_type: None,
             cancelled: true,
@@ -389,54 +392,59 @@ impl ActiveRequestTrace {
         let mut content_truncated = self.content_truncated;
         let mut output_choices = None;
         if let Some(summary) = outcome.summary {
+            let prompt_tokens = summary.prompt_tokens;
+            let image_tokens = summary.image_tokens;
+            let output_tokens = summary.output_tokens;
+            let cached_tokens = summary.cached_tokens;
+            let reasoning_tokens = summary.reasoning_tokens;
+            let timings = summary.timings;
+            let has_choice_output = summary
+                .choices
+                .iter()
+                .any(|choice| choice.has_output || !choice.blocks.is_empty());
             let has_usage = outcome.completed
-                || summary.prompt_tokens > 0
-                || summary.output_tokens > 0
-                || summary.image_tokens > 0
-                || summary.cached_tokens > 0
-                || summary.reasoning_tokens > 0
-                || summary.choices.iter().any(|choice| !choice.blocks.is_empty());
+                || prompt_tokens > 0
+                || output_tokens > 0
+                || image_tokens > 0
+                || cached_tokens > 0
+                || reasoning_tokens > 0
+                || has_choice_output;
             if has_usage {
                 attributes.push(proto::kv_i64(
                     "gen_ai.usage.input_tokens",
-                    saturating_i64(summary.prompt_tokens),
+                    saturating_i64(prompt_tokens),
                 ));
                 attributes.push(proto::kv_i64(
                     "gen_ai.usage.output_tokens",
-                    saturating_i64(summary.output_tokens),
+                    saturating_i64(output_tokens),
                 ));
-                if summary.cached_tokens > 0 {
+                if cached_tokens > 0 {
                     attributes.push(proto::kv_i64(
                         "gen_ai.usage.cache_read.input_tokens",
-                        saturating_i64(summary.cached_tokens),
+                        saturating_i64(cached_tokens),
                     ));
                     attributes.push(proto::kv_i64(
                         "flare.cache.reused_prompt_tokens",
-                        saturating_i64(summary.cached_tokens),
+                        saturating_i64(cached_tokens),
                     ));
                 }
-                if summary.reasoning_tokens > 0 {
+                if reasoning_tokens > 0 {
                     attributes.push(proto::kv_i64(
                         "gen_ai.usage.reasoning_tokens",
-                        saturating_i64(summary.reasoning_tokens),
+                        saturating_i64(reasoning_tokens),
                     ));
                 }
-                if summary.image_tokens > 0 {
+                if image_tokens > 0 {
                     attributes.push(proto::kv_i64(
                         "flare.usage.image_tokens",
-                        saturating_i64(summary.image_tokens),
+                        saturating_i64(image_tokens),
                     ));
                 }
             }
-            let include_output = outcome.completed
-                || summary
-                    .choices
-                    .iter()
-                    .any(|choice| !choice.blocks.is_empty());
+            let include_output = outcome.completed || has_choice_output;
             if include_output && self.tracer.capture_content() {
-                output_choices = Some(summary.choices.clone());
+                output_choices = Some(summary.choices);
             }
-            let timings = summary.timings;
             if let Some(first_token_ns) = timings.first_token_ns {
                 if first_token_ns >= self.ingress_ns {
                     let seconds = (first_token_ns - self.ingress_ns) as f64 / 1_000_000_000.0;
@@ -473,7 +481,7 @@ impl ActiveRequestTrace {
                 _ => None,
             };
             if let Some(prompt_ms) = prompt_ms {
-                let uncached = summary.prompt_tokens.saturating_sub(summary.cached_tokens);
+                let uncached = prompt_tokens.saturating_sub(cached_tokens);
                 if prompt_ms > 0.0 && uncached > 0 {
                     let rate = uncached as f64 * 1000.0 / prompt_ms;
                     if rate.is_finite() {
@@ -485,7 +493,7 @@ impl ActiveRequestTrace {
                 }
             }
             if let Some(decode_ms) = decode_ms {
-                let intervals = summary.output_tokens.saturating_sub(1);
+                let intervals = output_tokens.saturating_sub(1);
                 if decode_ms > 0.0 && intervals > 0 {
                     let rate = intervals as f64 * 1000.0 / decode_ms;
                     if rate.is_finite() {
@@ -573,7 +581,9 @@ impl ActiveRequestTrace {
             i64::from(outcome.http_status),
         ));
         attributes.push(proto::kv_str("flare.protocol", self.protocol_name()));
-        attributes.push(proto::kv_bool("flare.stream", self.stream));
+        if let Some(stream) = self.stream {
+            attributes.push(proto::kv_bool("flare.stream", stream));
+        }
         if content_truncated {
             attributes.push(proto::kv_bool("flare.trace.content_truncated", true));
         }
@@ -598,7 +608,7 @@ impl ActiveRequestTrace {
             attributes,
             dropped_attributes_count: 0,
             status: Some(outcome.status),
-            flags: 0,
+            flags: self.span_flags,
         };
         PendingSpan {
             span,

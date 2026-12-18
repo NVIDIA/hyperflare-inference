@@ -214,8 +214,9 @@ reasons, token usage (`gen_ai.usage.input_tokens`, `output_tokens`,
 `presence_penalty`, saturated `seed`, `stop_sequences`, and choice count), and
 `gen_ai.server.time_to_first_token`. `flare.*` attributes record protocol
 (`chat`, `completions`, `messages`, `responses`, or `responses_websocket`),
-streaming mode, image tokens, reused prompt tokens, queue/prompt/decode/total
-timing and throughput, speculative draft and accepted token counts, content
+streaming mode (omitted if a request fails before JSON decoding), image tokens,
+reused prompt tokens, queue/prompt/decode/total timing and throughput,
+speculative draft and accepted token counts, content
 truncation, and cancellation. Per-generation timing and speculation attributes
 (`gen_ai.server.time_to_first_token`, `flare.timing.queue_ms`, `prompt_ms`,
 `decode_ms`, `prompt_tokens_per_second`, `decode_tokens_per_second`, and
@@ -224,8 +225,8 @@ requests; `flare.timing.total_ms` is emitted for every traced request. Failure
 spans set OTLP status `ERROR` with the
 error message plus `error.type` and `http.response.status_code`; cancelled
 spans (explicit `response.cancel`, WebSocket disconnect, or HTTP stream drop)
-set `flare.cancelled = true` and finish reason `cancelled` with partial output
-and usage.
+set `flare.cancelled = true` and finish reason `cancelled` with partial usage
+(and partial output when content capture is enabled).
 
 Message and tool content attributes (`gen_ai.input.messages`,
 `gen_ai.output.messages`, and `gen_ai.tool.definitions`) are omitted by default
@@ -240,7 +241,9 @@ attribute is truncated at `1 MiB` of UTF-8 while preserving valid JSON and
 intact structural keys (shrinking payload strings and dropping trailing array
 elements if needed); `flare.trace.content_truncated` is `true` when truncation
 occurs. A single valid W3C `traceparent` header
-supplies the trace ID, parent span ID, and optional `tracestate`: duplicate
+supplies the trace ID, parent span ID, trace flags, and optional `tracestate`,
+propagating W3C trace flags and remote-parent context flags into OTLP
+`Span.flags`: duplicate
 header lines, version `ff`, and all-zero trace or parent IDs are rejected,
 while versions `01` through `fe` may carry `-`-separated extensions; multiple
 `tracestate` header lines join with `,`. Malformed headers do not fail the
