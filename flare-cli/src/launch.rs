@@ -398,6 +398,7 @@ mod tests {
                         download_progress: true,
                         roce_hairpin: false,
                         sleep: false,
+                        balloon: false,
                         sparse_transfer: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {

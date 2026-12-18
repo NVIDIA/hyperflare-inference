@@ -677,6 +677,65 @@ runtime eviction, retention, and host-tier restores, see
 [GPU prefix cache](gpu-prefix-cache.md) and
 [prefix-cache offload](prefix-cache-offload.md).
 
+**Live VMM KV ballooning.** On single-host discrete-GPU loads, cache placement
+subdivides every device KV chunk that has no `STATE_ROWS` alias into
+alignment-sized VMM segments, at most 64 per KV plane, so a balloon can unmap
+upper pages without unmapping the pages below them. Only each plane's bytes
+below `device_pages` are subdivided: host-tier pages and the upper range of
+`Sizing.pin_in_device` planes are never unmapped, so they stay whole and do
+not count toward the segment size. Segment boundaries fall on multiples of
+one page stride shared by every KV plane: the smallest page count that spans
+a whole number of alignment granules on every plane and covers the device
+page range in at most 64 strides. A balloon boundary on a stride boundary
+therefore cuts no segment on any plane. When no stride shorter than the device
+page range exists, each chunk is cut independently into at most 64
+alignment-rounded segments. Every segment costs its own VMM handle;
+when the estimated handle total, fixed allocations included, reaches the Linux
+handle limit, placement halves the segment count until it fits and otherwise
+keeps the layout unsplit. Multi-host clusters and integrated GPUs, which
+reject ballooning, keep the unsplit layout. Each local rank's VMM controller
+then derives a balloon plan from its cache layout
+(`BalloonPlan` in `helios/src/runtime_core/sleep.rs`) so
+`POST /v1/memory/balloon` ([API](api.md#administration-vmm-sleep-wake-kv-ballooning-and-cache-reset))
+can unmap and remap device KV backing while the server keeps serving. A device
+KV chunk lying wholly below `device_pages` is balloonable when its physical
+allocation has exactly one KV-plane mapping covering the whole allocation, plus
+at most one `STATE_ROWS` alias that starts inside the snapshot rows, and every
+snapshot row that alias overlaps publishes a KV page range intersecting the
+chunk's pages. Chunks with other aliases, aliases into execution rows, or
+aliases covering a snapshot row backed only by KV alignment padding (whose
+empty page range the scheduler would never withhold) stay mapped: such a chunk
+covering page `0` raises the lowest page a hole may start at, and any other
+caps the balloonable band, keeping every device page above it mapped.
+`Sizing.pin_in_device` chunks in the host page range and chunks straddling
+`device_pages` also stay mapped. The hole always starts at or above the chunk
+holding page `0`, which captured graphs use as the padded page-table target,
+and at or above one full chunk granule, and every local rank rounds the hole
+start up to a boundary that splits no chunk on any rank. Shrinking pauses
+persistent workers and async-transfer channels, synchronizes every rank's
+context, and unmaps every alias of each chunk in the hole so the driver frees
+its physical allocation. Growing creates one physical allocation per chunk,
+maps it behind every alias at offset zero, grants device and peer access, and
+zeroes it through the KV mapping; a grow that runs out of device memory
+unmaps every staged alias and leaves the pool unchanged, and any other CUDA
+failure poisons the controller. A layout whose balloon floor equals its device
+page count has no chunk to unmap and reports no balloon geometry. The
+scheduler keeps the hole's pages and every
+snapshot whose page range intersects the hole out of allocation
+([scheduling runtime](scheduling-runtime-design.md#live-vmm-kv-ballooning)),
+so no captured graph addresses unmapped backing; captured graphs, virtual
+reservations, the core, and the manifest are unchanged. Sleep and wake keep
+ballooned chunks unmapped. Integrated GPUs and multi-host clusters report no
+balloon geometry, so the server rejects ballooning there.
+
+On one SM120 GPU, the CUDA test shrank a synthetic snapshot-aliased layout
+to its floor and grew it back. On four SM120 GPUs on one host, `flare run`
+served an exported DeepSeek-V4.1-Flash core with tensor parallelism (TP=4).
+During active decode, the device KV pool shrank from 169,699 to 90,112 pages
+and grew back to 169,699. Two paired runs with and without segmented backing
+also compared startup and level-2 wake times. Neither multi-host nor
+replicated-host ballooning has been tested.
+
 **Loader I/O and cooperative grid clamping.** Loaded physical row and page
 counts write to `memory_capacity`, and the runtime sequence limit is the
 smaller of prepared context extent and loaded KV capacity after per-request

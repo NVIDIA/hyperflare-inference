@@ -2041,6 +2041,7 @@ impl DiffusionWorker {
             host_backup_bytes,
             evicted_checkpoints: 0,
             evicted_pages: 0,
+            warm_preserved_checkpoints: 0,
         }
     }
 
@@ -2067,6 +2068,7 @@ impl DiffusionWorker {
                     host_backup_bytes: status.host_backup_bytes,
                     evicted_checkpoints: 0,
                     evicted_pages: 0,
+                    warm_preserved_checkpoints: 0,
                 });
             }
             if current == SleepLevel::Level2 && level == SleepLevel::Level1 {
@@ -2218,7 +2220,7 @@ impl DiffusionWorker {
     ) -> Result<super::runtime::WakeReport> {
         let controller = require_sleep_controller(&self.sleep_controller)?;
         let Some(current_level) = self.sleeping_level() else {
-            return Ok(super::runtime::WakeReport { restored_bytes: 0 });
+            return Ok(super::runtime::WakeReport { restored_bytes: 0, warm_preserved_checkpoints: 0 });
         };
         super::runtime::check_async_transfers_fatal_only(&self.metrics)?;
         let wake_timeout = Duration::from_secs(600);
@@ -2261,7 +2263,7 @@ impl DiffusionWorker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .accepting = true;
-        Ok(super::runtime::WakeReport { restored_bytes })
+        Ok(super::runtime::WakeReport { restored_bytes, warm_preserved_checkpoints: 0 })
     }
 
     fn sleep_step<E: DiffusionExecutor>(&mut self, executor: &mut E) -> Result<ControlFlow<()>> {

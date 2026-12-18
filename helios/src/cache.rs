@@ -8,7 +8,7 @@
 
 mod hash;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use crate::Result;
@@ -334,6 +334,10 @@ impl PrefixCheckpointCache {
 
     pub fn completed(&self) -> Fence {
         self.completed
+    }
+
+    pub(crate) fn page_capacity(&self) -> u32 {
+        self.page_capacity
     }
 
     pub fn checkpoint(&self, id: CheckpointId) -> Result<&Checkpoint> {
@@ -941,6 +945,236 @@ impl PrefixCheckpointCache {
         chain
     }
 
+    /// Returns idle, unpinned, GPU-quiescent checkpoints owning at least one page in
+    /// `[start_page, end_page)`, ordered lowest-retention-value first for zero-drain live VMM
+    /// balloon evacuation.
+    pub fn evacuatable_checkpoints_in_range(
+        &self,
+        start_page: u32,
+        end_page: u32,
+    ) -> Vec<CheckpointId> {
+        if start_page >= end_page {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(u64, CheckpointId)> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                let eligible = node.ready
+                    && node.pins == 0
+                    && node.last_use <= self.completed
+                    && node
+                        .tail_pages
+                        .iter()
+                        .any(|p| p.0 >= start_page && p.0 < end_page);
+                eligible.then_some((node.last_use.0, id))
+            })
+            .collect();
+        candidates.sort_unstable();
+        candidates.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Counts pages in `[start_page, end_page)` currently owned by ready/pending checkpoints,
+    /// split into `(evacuatable_idle_pages, pinned_or_in_flight_pages)`.
+    pub fn checkpoint_page_occupancy_in_range(
+        &self,
+        start_page: u32,
+        end_page: u32,
+    ) -> (usize, usize) {
+        if start_page >= end_page {
+            return (0, 0);
+        }
+        let mut evacuatable = 0usize;
+        let mut pinned_or_active = 0usize;
+        for node in self.nodes.values() {
+            let count = node
+                .tail_pages
+                .iter()
+                .filter(|p| p.0 >= start_page && p.0 < end_page)
+                .count();
+            if count == 0 {
+                continue;
+            }
+            if node.ready && node.pins == 0 && node.last_use <= self.completed {
+                evacuatable += count;
+            } else {
+                pinned_or_active += count;
+            }
+        }
+        (evacuatable, pinned_or_active)
+    }
+
+    /// Returns the `PrefixKey` of every ready checkpoint currently resident in the GPU prefix
+    /// cache (in deterministic checkpoint-ID order).
+    pub fn resident_prefix_keys(&self) -> Vec<PrefixKey> {
+        let mut keys: Vec<(CheckpointId, PrefixKey)> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| node.ready.then_some((id, node.prefix)))
+            .collect();
+        keys.sort_unstable_by_key(|(id, _)| *id);
+        keys.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Counts ready checkpoints confirmed stored in the attached host prefix store
+    /// (`host_restore_ns.is_some()`) for warm-index sleep reporting.
+    pub fn host_resident_checkpoint_count(&self) -> usize {
+        self.nodes
+            .values()
+            .filter(|node| node.ready && node.host_restore_ns.is_some())
+            .count()
+    }
+
+    /// Evict every unpinned, GPU-quiescent checkpoint owning pages in `[start_page, end_page)`
+    /// together with its unpinned idle descendant subtree (bottom-up leaf retirement), allowing
+    /// branching upper-page subtrees to drain without touching pinned branches or unrelated
+    /// lower-page cache entries.
+    pub fn evict_unpinned_subtrees_in_range(
+        &mut self,
+        start_page: u32,
+        end_page: u32,
+    ) -> EvictionReport {
+        if start_page >= end_page || self.nodes.is_empty() {
+            return EvictionReport::default();
+        }
+        self.evict_idle_subtrees_where(|node| {
+            node.tail_pages
+                .iter()
+                .any(|p| p.0 >= start_page && p.0 < end_page)
+        })
+    }
+
+    /// Evict idle, GPU-quiescent checkpoints whose snapshot satisfies `holds` so a live VMM
+    /// balloon can unmap the `STATE_ROWS` rows those snapshots alias. Single-node eviction or
+    /// ancestor compaction runs first, repeating while it exposes new eligible holders; holders
+    /// with several children then retire together with their idle subtree. Pinned holders and
+    /// holders with pinned or in-flight descendants stay cached.
+    pub fn evict_snapshot_holders(
+        &mut self,
+        mut holds: impl FnMut(SnapshotId) -> bool,
+    ) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        // A checkpoint's snapshot never changes, so the holder set is fixed for this call.
+        let holders: Vec<CheckpointId> = self
+            .nodes
+            .values()
+            .filter(|node| node.ready && holds(node.snapshot))
+            .map(|node| node.id)
+            .collect();
+        if holders.is_empty() {
+            return report;
+        }
+        let single_node_evictable = |node: &Checkpoint, completed: Fence| {
+            Self::is_eviction_candidate(node) && node.last_use.max(node.ready_after) <= completed
+        };
+        // Holders that might be evictable alone, retired lowest checkpoint ID first. Entries
+        // are revalidated when popped; a holder becomes evictable alone only when retiring its
+        // child leaf lowers its child count, which re-enqueues it.
+        let mut queue: BTreeSet<CheckpointId> = holders
+            .iter()
+            .copied()
+            .filter(|id| single_node_evictable(&self.nodes[id], self.completed))
+            .collect();
+        while let Some(id) = queue.pop_first() {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if !single_node_evictable(node, self.completed) {
+                continue;
+            }
+            let parent = (node.child_count == 0).then_some(node.parent).flatten();
+            let retired = self
+                .evict_checkpoint(id)
+                .expect("eviction candidate must be evictable");
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+            if let Some(parent) = parent
+                && self
+                    .nodes
+                    .get(&parent)
+                    .is_some_and(|node| node.ready && holds(node.snapshot))
+            {
+                queue.insert(parent);
+            }
+        }
+        // Holders with several children retire with their idle subtree; skip the subtree scan
+        // when no remaining holder is idle.
+        let completed = self.completed;
+        if !holders.iter().any(|id| {
+            self.nodes
+                .get(id)
+                .is_some_and(|node| node.pins == 0 && node.last_use <= completed)
+        }) {
+            return report;
+        }
+        let subtrees = self.evict_idle_subtrees_where(|node| holds(node.snapshot));
+        report.pages_scheduled += subtrees.pages_scheduled;
+        report.snapshots_scheduled += subtrees.snapshots_scheduled;
+        report.retired.extend(subtrees.retired);
+        report
+    }
+
+    /// Evict every ready, unpinned, GPU-quiescent checkpoint matching `root` together with its
+    /// descendant subtree when every descendant is also ready, unpinned, and quiescent, retiring
+    /// leaves bottom-up.
+    fn evict_idle_subtrees_where(
+        &mut self,
+        mut root: impl FnMut(&Checkpoint) -> bool,
+    ) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        // Parents have smaller IDs. Propagate blockers upward before accepting a root,
+        // so overlapping roots never have to walk the same blocked subtree repeatedly.
+        let mut blocked = HashSet::new();
+        let mut targets = BTreeSet::new();
+        for node in self.nodes.values().rev() {
+            if blocked.remove(&node.id)
+                || !node.ready
+                || node.pins != 0
+                || node.last_use > self.completed
+            {
+                if let Some(parent) = node.parent {
+                    blocked.insert(parent);
+                }
+            } else if root(node) {
+                targets.insert(node.id);
+            }
+        }
+        if targets.is_empty() {
+            return report;
+        }
+
+        // Expand selected roots in parent-first order. Track which child will be left
+        // when a parent drops to one child: a survivor, or the lowest ID if all retire.
+        let mut last_child = HashMap::new();
+        for node in self.nodes.values() {
+            let Some(parent) = node.parent else {
+                continue;
+            };
+            debug_assert!(parent < node.id);
+            if targets.contains(&parent) {
+                targets.insert(node.id);
+            }
+            if targets.contains(&node.id) {
+                last_child.entry(parent).or_insert(node.id);
+            } else {
+                last_child.insert(parent, node.id);
+            }
+        }
+        for id in targets.into_iter().rev() {
+            let node = &self.nodes[&id];
+            debug_assert_eq!(node.child_count, 0);
+            let only_child = node.parent.and_then(|parent| {
+                (self.nodes[&parent].child_count == 2).then(|| last_child[&parent])
+            });
+            let retired = self.retire_leaf_with_only_child(id, Some(only_child), None);
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+        }
+        report
+    }
+
     /// Counts host VMM pages (`page_id >= device_pages`) held by idle, unpinned, GPU-quiescent
     /// checkpoints along `leaf`'s ancestor chain.
     pub fn promotable_host_page_count(&self, leaf: CheckpointId, device_pages: u32) -> usize {
@@ -1150,11 +1384,17 @@ impl PrefixCheckpointCache {
     }
 
     fn eviction_candidates(&self) -> impl Iterator<Item = &Checkpoint> {
-        self.nodes.values().filter(|node| {
-            node.ready
-                && ((node.pins == 0 && node.child_count == 0)
-                    || (node.direct_pins == 0 && node.child_count == 1))
-        })
+        self.nodes
+            .values()
+            .filter(|node| Self::is_eviction_candidate(node))
+    }
+
+    /// True when `node` can retire alone: an unpinned ready leaf, or a ready single-child
+    /// ancestor without direct pins that compacts into its heir.
+    fn is_eviction_candidate(node: &Checkpoint) -> bool {
+        node.ready
+            && ((node.pins == 0 && node.child_count == 0)
+                || (node.direct_pins == 0 && node.child_count == 1))
     }
 
     fn age_discounted_protected_cost_ns(&self, node: &Checkpoint, rank: RetentionRank) -> u64 {
@@ -1296,7 +1536,7 @@ impl PrefixCheckpointCache {
         id: CheckpointId,
         freeable_snapshot_pages: Option<usize>,
     ) -> Result<RetiredResources> {
-        if !self.eviction_candidates().any(|node| node.id == id) {
+        if !self.nodes.get(&id).is_some_and(Self::is_eviction_candidate) {
             return Err("checkpoint is pinned or required by cache branches".into());
         }
         Ok(if self.nodes[&id].child_count == 0 {

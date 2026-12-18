@@ -621,6 +621,32 @@ pub enum OrbitCommand {
         #[arg(value_name = "GROUP")]
         group: Option<String>,
     },
+    /// Shrink or grow live device KV VRAM on VMM granule boundaries without draining active streams.
+    #[command(group(
+        clap::ArgGroup::new("balloon_target")
+            .required(true)
+            .multiple(false)
+            .args(["target_kv_bytes", "delta_bytes", "target_device_pages"])
+    ))]
+    Balloon {
+        #[arg(long, value_name = "NAME")]
+        cluster: Option<String>,
+        /// Target active device KV cache footprint in bytes.
+        #[arg(long, value_name = "BYTES")]
+        target_kv_bytes: Option<u64>,
+        /// Relative change in active device KV bytes (negative shrinks, positive grows).
+        #[arg(long, value_name = "BYTES", allow_hyphen_values = true)]
+        delta_bytes: Option<i64>,
+        /// Target active device KV page ceiling.
+        #[arg(long, value_name = "PAGES")]
+        target_device_pages: Option<u32>,
+        /// Seconds to wait for upper KV pages to evacuate before rolling back.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout: u64,
+        /// Only the group with this name or identifier.
+        #[arg(value_name = "GROUP")]
+        group: Option<String>,
+    },
     /// Remove a stopped group's saved definition and retained run history.
     Rm {
         /// Group name or exact launch identifier; a launch identifier keeps its saved definition.
@@ -3932,5 +3958,57 @@ mod cache_cli_tests {
                 .windows(2)
                 .any(|w| w == ["--embedding-table-storage", "auto"])
         );
+    }
+
+    #[test]
+    fn orbit_balloon_cli_enforces_exactly_one_target_flag() {
+        // Missing target flag must fail clap validation.
+        assert!(Cli::try_parse_from(["flare", "orbit", "balloon"]).is_err());
+        // Multiple target flags must fail clap validation.
+        assert!(Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "balloon",
+            "--target-kv-bytes",
+            "1048576",
+            "--delta-bytes",
+            "-1048576",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "balloon",
+            "--target-kv-bytes",
+            "1048576",
+            "--target-device-pages",
+            "4",
+        ])
+        .is_err());
+        // Single target flags parse cleanly.
+        assert!(Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "balloon",
+            "--target-kv-bytes",
+            "1048576",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "balloon",
+            "--delta-bytes",
+            "-1048576",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "balloon",
+            "--target-device-pages",
+            "4",
+        ])
+        .is_ok());
     }
 }

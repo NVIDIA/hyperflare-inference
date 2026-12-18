@@ -68,9 +68,17 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 - Multi-host (Unix only; Windows rejects them): `agent` (`install`, `pair`,
   `reset`; `--no-mdns` suppresses `_flare-agent._tcp.local.` broadcast), `orbit`
   (`discover`, `pair`, `controllers`, `check`, `prepare`, `apply`, `status`,
-  `run`, `attach`, `stop`, `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`,
-  `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
+  `run`, `attach`, `stop`, `sleep`, `wake`, `balloon`, `rm`, `forget`, `push`, `cores` aliasing
+  `packages`, `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
   [Orbit](orbit.md).
+- `flare orbit balloon [--cluster NAME] (--target-kv-bytes BYTES | --delta-bytes
+  BYTES | --target-device-pages PAGES) [--timeout SECS] [GROUP]` shrinks or
+  grows the device KV VRAM of each matching running group through rank zero's
+  `POST /v1/memory/balloon` ([API](api.md#administration-vmm-sleep-wake-kv-ballooning-and-cache-reset)).
+  Exactly one target flag is required; `--delta-bytes` accepts negative values
+  to shrink, and `--timeout` (`1..=3600`, default `30`) bounds the drain before
+  rollback. The command prints each group's resulting active and maximum
+  device pages ([Orbit](orbit.md#gpus-and-groups)).
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options (excluding
 rank 0's local `[memory] limit` and `[memory] reserve`) to paired peers; when `--hosts` is omitted on

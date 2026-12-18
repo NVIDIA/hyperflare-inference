@@ -11799,7 +11799,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
 
         // With only a retiring KV page (0 retiring snapshots), waiting cannot unlock a
         // 2nd snapshot for lane 1, so checkpoint_anchor_waiting must stay false.
-        let held_page = s.free_pages.pop_first().unwrap();
+        let held_page = s.pop_free_page().unwrap();
         s.retired.push(RetiredRequest {
             image_slot: None,
             audio_slot: None,

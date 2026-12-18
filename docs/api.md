@@ -366,7 +366,7 @@ offload, and async-transfer series. Key invariants:
   referenced by active requests appear in both `flare_request_kv_pages` and
   `flare_cached_kv_pages_pinned`.
 
-## Administration: VMM sleep, wake, and cache reset
+## Administration: VMM sleep, wake, KV ballooning, and cache reset
 
 Administration routes require `Authorization: Bearer KEY` when a serving key is
 configured and bypass generation admission limits so operators can manage a
@@ -374,18 +374,33 @@ paused or sleeping server (`helios/src/server.rs`,
 `helios/src/runtime_core/sleep.rs`):
 
 - `GET /v1/sleep`: returns `{"is_sleeping", "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes"}` (HTTP 503 if the runtime is unavailable).
-- `POST /v1/sleep`: accepts optional `level` (`1` or `2`, default `1`) and
-  `timeout_seconds` (`1..=3600`, default `30`) in query parameters or JSON body.
-  Pauses HTTP admission, waits up to `timeout_seconds` for in-flight requests and
-  any attached Selene offload transfers to drain (returning HTTP 409 Conflict
-  and resuming admission on drain timeout or pinned-checkpoint conflict), evicts
+- `POST /v1/sleep`: accepts optional `level` (`1` or `2`, default `1`),
+  `timeout_seconds` (`1..=3600`, default `30`), and `warm_index` (boolean,
+  default `false`) in query parameters or JSON body; a parameter given in both
+  places must agree. Pauses HTTP admission, waits up to `timeout_seconds` for
+  in-flight requests and any attached Selene offload transfers to drain
+  (returning HTTP 409 Conflict and resuming admission on drain timeout or
+  pinned-checkpoint conflict). With `warm_index` false (the default), or
+  without a host store, sleep discards publications not yet submitted to the
+  host store and records no keys. With `warm_index` true and a Selene host
+  store attached, sleep first submits pending prefix checkpoints to the host
+  store, refuses new exports, and waits within the same timeout until no store
+  transfer or export remains in flight (HTTP 409 Conflict on timeout);
+  publications the host store keeps deferring once no transfer is in flight
+  (for example, while the store is full) are discarded rather than awaited.
+  It then records the prefix keys of the ready checkpoints the host store has
+  confirmed storing; checkpoints whose host copy is unconfirmed are not
+  counted. `--sleep-on-idle` and `flare orbit sleep` use the `warm_index`
+  default. After the drain, sleep evicts
   GPU prefix-cache checkpoints, pauses persistent workers and
   `Execution.async_transfers` channels, synchronizes CUDA contexts across ranks,
   and unmaps unpinned CUDA VMM physical allocations while preserving fixed
   device virtual address reservations, captured `CUgraphExec` instances,
   mapped-host buffers (including RoCE RDMA memory regions and async-transfer
   control regions), pinned host pools, and RoCE device counters. Returns
-  `{"is_sleeping": true, "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes", "evicted_checkpoints", "evicted_pages", "elapsed_ms"}`.
+  `{"is_sleeping": true, "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes", "evicted_checkpoints", "evicted_pages", "warm_preserved_checkpoints", "elapsed_ms"}`,
+  where `warm_preserved_checkpoints` counts the recorded host-stored prefix
+  keys.
   Level `1` backs up payload-backed fixed device slabs (excluding reloadable
   `Capacity::DEVICE_POOL` / async-transfer device pools) to host RAM for H2D
   restore on wake, preflighting available host RAM plus service headroom and
@@ -421,8 +436,64 @@ paused or sleeping server (`helios/src/server.rs`,
   persistent workers, and resumes HTTP admission if sleep paused it (preserving
   any explicit `Server::pause_admission()`). If CUDA memory allocation fails
   with OOM during wake, newly mapped ranges roll back cleanly and backups stay
-  intact so `POST /v1/wake_up` can be retried once VRAM is free. Idempotent
-  when already awake.
+  intact so `POST /v1/wake_up` can be retried once VRAM is free. Returns
+  `{"is_sleeping": false, "level": null, "restored_bytes", "warm_preserved_checkpoints", "elapsed_ms"}`,
+  reporting and then clearing the prefix keys recorded at sleep. Idempotent
+  when already awake. Device KV chunks unmapped by live ballooning stay
+  unmapped across sleep and wake.
+- `GET /v1/memory/balloon`: returns the live VMM KV balloon state
+  `{"supported", "active_device_pages", "max_device_pages", "active_device_bytes", "max_device_bytes", "reclaimed_bytes", "page_bytes", "granule_pages", "warm_sleep_prefixes"}`
+  (HTTP 503 if the runtime is unavailable). Byte fields sum over local ranks;
+  `page_bytes` is the device KV bytes of one page across all ranks and planes;
+  `granule_pages` is the widest device VMM chunk, in pages, that ballooning
+  maps or unmaps as a unit; `warm_sleep_prefixes` is the number of
+  host-stored prefix checkpoints a warm-index sleep found on entering sleep
+  (`0` while awake). `supported` is true when the attached VMM controller reports
+  balloonable device KV chunks on every local rank; it is false, with zero
+  page and byte fields, on diffusion runtimes, integrated GPUs, multi-host
+  clusters, cores without such a chunk, and after a CUDA failure poisons the
+  VMM controller.
+- `POST /v1/memory/balloon`: shrinks or grows the device VRAM backing the KV
+  page pool while generation continues, without pausing HTTP admission or
+  recapturing CUDA graphs. Accepts exactly one of `target_kv_bytes` (absolute
+  device KV bytes across local ranks), `delta_bytes` (signed change; negative
+  shrinks, positive grows), or `target_device_pages` (absolute active device
+  page count), plus optional `timeout_seconds` (`1..=3600`, default `30`), in
+  query parameters or JSON body (a parameter given in both places must agree;
+  zero or several targets return HTTP 400). Byte targets round up to whole
+  pages, and every target rounds up to the next VMM chunk boundary that is
+  valid on every local rank. Page `0`, which captured graphs use as the padded
+  page-table target, the lowest chunk granule, device chunks that cannot be
+  unmapped, and the device pages above them stay mapped
+  ([scheduling runtime](scheduling-runtime-design.md#live-vmm-kv-ballooning)).
+  A shrink withholds the pages being unmapped (the balloon hole) and snapshot
+  rows aliasing them from new allocations, then, while serving continues,
+  migrates idle checkpoints out of the hole to lower device or host-VMM pages,
+  evicts idle checkpoints that cannot move (including checkpoints whose
+  snapshot rows alias the hole), and waits for active requests holding hole
+  pages to release them. Once the hole is empty, it waits for submitted graph
+  steps, KV migrations, and host-store transfers to finish, pauses persistent
+  workers and async-transfer channels, and unmaps the hole's physical
+  allocations on every local rank. A grow maps, grants peer access to, and
+  zeroes new physical allocations before returning the pages to the pool.
+  Returns
+  `{"previous_device_pages", "active_device_pages", "max_device_pages", "active_device_bytes", "max_device_bytes", "reclaimed_bytes", "restored_bytes", "migrated_pages", "evicted_pages", "elapsed_ms"}`.
+  A shrink that does not empty the hole within `timeout_seconds` returns HTTP
+  409 Conflict and restores the previous pool; a shutdown during the drain
+  returns HTTP 503. Ballooning while sleeping returns HTTP 409 Conflict.
+  Multi-host clusters, diffusion runtimes, integrated GPUs, and cores without
+  a balloonable device KV chunk return HTTP 400 (`unsupported_feature` or
+  `invalid_request`), as do targets above the startup device KV capacity. A
+  grow that runs out of device memory unmaps what it had mapped on every rank,
+  keeps the previous pool, and returns HTTP 503 (`capacity_exhausted`); any
+  other CUDA failure while unmapping or mapping poisons the VMM controller and
+  returns HTTP 500. Ballooning requests serialize with sleep, wake, and other
+  administration requests. Errors from both balloon routes use the body
+  `{"error": {"message", "type", "param": null, "code"}}`, where `type` is
+  `invalid_request_error` for HTTP 4xx and `server_error` for HTTP 5xx, and
+  `code` is `invalid_request` or `unsupported_feature` (HTTP 400), `conflict`
+  (HTTP 409), `capacity_exhausted` or `server_unavailable` (HTTP 503), or
+  `server_error` (HTTP 500).
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
   notifies any attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.

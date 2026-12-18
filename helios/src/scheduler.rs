@@ -74,6 +74,14 @@ pub struct KvPageMigrationBatch {
     pub required_fence: Fence,
 }
 
+/// Only a lack of destinations warrants a fallback eviction scan.
+#[derive(Debug)]
+pub enum BalloonEvacuation {
+    NoCandidates,
+    NoDestinations,
+    Batch(KvPageMigrationBatch),
+}
+
 /// Copy direction of an inter-tier KV page migration batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KvMigrationDirection {
@@ -81,6 +89,25 @@ enum KvMigrationDirection {
     Demote,
     /// Host VMM pages move into device VRAM.
     Promote,
+}
+
+/// Live occupancy snapshot of upper device KV pages `[ceiling, max_device_pages)` during a
+/// zero-drain VMM balloon shrink transition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BalloonOccupancy {
+    pub total_upper_pages: usize,
+    pub parked_pages: usize,
+    pub evacuatable_checkpoint_pages: usize,
+    pub active_or_pinned_pages: usize,
+    pub snapshot_aliased_pages: usize,
+}
+
+impl BalloonOccupancy {
+    /// True once every upper page in `[ceiling, max_device_pages)` is unreferenced and parked
+    /// in `ballooned_device_pages`, ready for physical `cuMemUnmap`.
+    pub fn is_drained(self) -> bool {
+        self.parked_pages == self.total_upper_pages
+    }
 }
 
 /// Low-watermark ratio (10% free device pages) triggering proactive background demotion.
@@ -901,10 +928,28 @@ pub struct RequestScheduler {
     diffusion: Option<diffusion::DiffusionState>,
     free_pages: BTreeSet<PageId>,
     /// Physical page boundary separating device VRAM pages (`0..device_pages`) from
-    /// host VMM pages (`device_pages..limits.pages`).
+    /// host VMM pages (`device_pages..limits.pages`). Fixed for the life of the pool.
     device_pages: u32,
-    /// Incremental count of pages in `free_pages` with `page.0 < device_pages`, kept in sync
-    /// on every `free_pages` mutation so `stats()` and `free_device_page_count()` stay O(1).
+    /// Exclusive range `[balloon_hole_start, balloon_hole_end)` inside `0..device_pages`
+    /// currently parked/unmapped by live VMM ballooning. When empty
+    /// (`balloon_hole_start == balloon_hole_end`), all `0..device_pages` are active. Device
+    /// pages in `[balloon_hole_end, device_pages)` that the runtime cannot unmap stay mapped.
+    balloon_hole_start: u32,
+    balloon_hole_end: u32,
+    /// True while a provisional balloon shrink is draining upper pages before physical `cuMemUnmap`.
+    /// Prevents active growable decoders from being terminally truncated against a shrink target
+    /// that may still time out and roll back.
+    balloon_shrinking: bool,
+    /// Device VRAM pages currently parked/unmapped by live VMM ballooning.
+    ballooned_device_pages: BTreeSet<PageId>,
+    /// Unreserved snapshot ids whose alias page range intersects the balloon hole. Their
+    /// `STATE_ROWS` rows share physical memory with hole pages and may be unmapped, so they stay
+    /// out of `free_snapshots` until the hole no longer intersects their range. Disjoint from
+    /// `free_snapshots`; every free snapshot touching the hole lives here instead.
+    ballooned_snapshots: BTreeSet<SnapshotId>,
+    /// Incremental count of pages in `free_pages` that are active mapped device pages
+    /// (`page.0 < device_pages && !is_ballooned_page(page)`), kept in sync on every `free_pages`
+    /// mutation so `stats()` and `free_device_page_count()` stay O(1).
     free_device_pages: usize,
     /// True when host-tier KV pages (`page_id >= device_pages`) are backed by cross-rank shared
     /// physical host memory mapped read-only (`PROT_READ`) on peer local ranks. When enabled,
@@ -1033,6 +1078,11 @@ impl RequestScheduler {
             diffusion: None,
             free_pages: (0..limits.pages).map(PageId).collect(),
             device_pages: limits.pages,
+            balloon_hole_start: limits.pages,
+            balloon_hole_end: limits.pages,
+            balloon_shrinking: false,
+            ballooned_device_pages: BTreeSet::new(),
+            ballooned_snapshots: BTreeSet::new(),
             free_device_pages: limits.pages as usize,
             shared_host_kv: false,
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
@@ -1997,26 +2047,113 @@ impl RequestScheduler {
     /// first via `BTreeSet::pop_first`, so device VRAM pages are consumed first and host VMM
     /// pages absorb overflow and parked snapshot aliases.
     pub fn set_device_pages(&mut self, device_pages: u32) {
-        self.device_pages = device_pages.min(self.limits.pages);
-        self.free_device_pages = if self.device_pages >= self.limits.pages {
-            self.free_pages.len()
-        } else {
-            self.free_pages.range(..PageId(self.device_pages)).count()
-        };
+        let capped = device_pages.min(self.limits.pages);
+        for page in std::mem::take(&mut self.ballooned_device_pages) {
+            self.free_pages.insert(page);
+        }
+        let parked = std::mem::take(&mut self.ballooned_snapshots);
+        self.free_snapshots.extend(parked);
+        self.device_pages = capped;
+        self.balloon_hole_start = capped;
+        self.balloon_hole_end = capped;
+        self.balloon_shrinking = false;
+        self.recompute_free_device_pages();
     }
+    #[inline]
+    fn recompute_free_device_pages(&mut self) {
+        self.free_device_pages = self
+            .free_pages
+            .range(..PageId(self.device_pages))
+            .filter(|&&p| !self.is_ballooned_page(p))
+            .count();
+    }
+    /// Current active mapped device VRAM page count (`<= max_device_page_capacity()`).
     pub fn device_page_capacity(&self) -> u32 {
         self.device_pages
+            .saturating_sub(self.balloon_hole_end.saturating_sub(self.balloon_hole_start))
     }
-    pub fn free_device_page_count(&self) -> usize {
-        if self.device_pages >= self.limits.pages {
-            self.free_pages.len()
-        } else {
-            self.free_device_pages
+    /// Current parked/unmapped device balloon hole `(hole_start, hole_end)`.
+    pub fn balloon_hole(&self) -> (u32, u32) {
+        (self.balloon_hole_start, self.balloon_hole_end)
+    }
+    /// Maximum physical device VRAM page capacity configured at startup (before ballooning).
+    pub fn max_device_page_capacity(&self) -> u32 {
+        self.device_pages
+    }
+    /// Number of device pages currently parked/unmapped by live VMM ballooning.
+    pub fn ballooned_device_page_count(&self) -> usize {
+        self.ballooned_device_pages.len()
+    }
+    /// Number of unreserved snapshot ids withheld because their alias pages intersect the
+    /// balloon hole.
+    pub fn ballooned_snapshot_count(&self) -> usize {
+        self.ballooned_snapshots.len()
+    }
+    /// True when `snapshot`'s alias page range intersects a non-empty balloon hole, so its
+    /// `STATE_ROWS` row may lose its physical backing.
+    #[inline]
+    fn snapshot_touches_balloon_hole(&self, snapshot: SnapshotId) -> bool {
+        self.balloon_hole_start < self.balloon_hole_end
+            && self
+                .snapshot_pages
+                .get(snapshot.0 as usize)
+                .is_some_and(|range| {
+                    range.start < range.end
+                        && range.start < self.balloon_hole_end
+                        && self.balloon_hole_start < range.end
+                })
+    }
+    /// Moves free snapshots whose alias range intersects the current hole into
+    /// `ballooned_snapshots` and returns parked snapshots that no longer intersect it to
+    /// `free_snapshots`.
+    fn rebalance_ballooned_snapshots(&mut self) {
+        let unparked: Vec<SnapshotId> = self
+            .ballooned_snapshots
+            .iter()
+            .copied()
+            .filter(|&id| !self.snapshot_touches_balloon_hole(id))
+            .collect();
+        for id in unparked {
+            self.ballooned_snapshots.remove(&id);
+            self.free_snapshots.insert(id);
+        }
+        let parked: Vec<SnapshotId> = self
+            .free_snapshots
+            .iter()
+            .copied()
+            .filter(|&id| self.snapshot_touches_balloon_hole(id))
+            .collect();
+        for id in parked {
+            self.free_snapshots.remove(&id);
+            self.ballooned_snapshots.insert(id);
         }
     }
+    #[inline]
+    fn ballooned_hole_pages(&self) -> usize {
+        self.balloon_hole_end.saturating_sub(self.balloon_hole_start) as usize
+    }
+    /// Total currently mapped KV page capacity across device and host tiers (excluding any
+    /// balloon-parked/unmapped hole).
+    pub(super) fn effective_total_page_limit(&self) -> usize {
+        (self.limits.pages as usize).saturating_sub(self.ballooned_hole_pages())
+    }
+    pub fn free_device_page_count(&self) -> usize {
+        self.free_device_pages
+    }
+    #[inline]
+    fn is_ballooned_page(&self, page: PageId) -> bool {
+        page.0 >= self.balloon_hole_start && page.0 < self.balloon_hole_end
+    }
+    #[inline]
+    fn is_active_device_page(&self, page: PageId) -> bool {
+        page.0 < self.device_pages && !self.is_ballooned_page(page)
+    }
     pub(super) fn insert_free_page(&mut self, page: PageId) -> bool {
+        if self.is_ballooned_page(page) {
+            return self.ballooned_device_pages.insert(page);
+        }
         let inserted = self.free_pages.insert(page);
-        if inserted && page.0 < self.device_pages {
+        if inserted && self.is_active_device_page(page) {
             self.free_device_pages += 1;
         }
         inserted
@@ -2028,14 +2165,14 @@ impl RequestScheduler {
     }
     pub(super) fn remove_free_page(&mut self, page: PageId) -> bool {
         let removed = self.free_pages.remove(&page);
-        if removed && page.0 < self.device_pages {
+        if removed && self.is_active_device_page(page) {
             self.free_device_pages -= 1;
         }
         removed
     }
     /// Enables or disables single-writer shared host-VMM mode, restricting all writable page
-    /// allocations to `0..device_pages` so peer ranks never execute GPU writes into `PROT_READ`
-    /// shared physical host-VMM mappings.
+    /// allocations to active mapped device pages so peer ranks never execute GPU writes
+    /// into `PROT_READ` shared physical host-VMM mappings.
     pub fn set_shared_host_kv(&mut self, enabled: bool) {
         self.shared_host_kv = enabled;
     }
@@ -2044,8 +2181,22 @@ impl RequestScheduler {
         self.shared_host_kv && self.device_pages < self.limits.pages
     }
 
-    /// Upper bound (exclusive) on page IDs eligible for writable request/inbound allocation.
-    pub(super) fn writable_page_limit(&self) -> usize {
+    /// Number of mapped KV pages eligible for writable request/inbound allocation (active device
+    /// pages under shared host-VMM, else every mapped page): the most writable pages one demand
+    /// can hold. A page count, not a page-ID bound; see `writable_page_id_end`.
+    pub(super) fn writable_page_capacity(&self) -> usize {
+        if self.has_shared_host_kv() {
+            self.device_page_capacity() as usize
+        } else {
+            self.effective_total_page_limit()
+        }
+    }
+
+    /// Exclusive upper bound on page IDs eligible for writable request/inbound allocation
+    /// (`device_pages` under shared host-VMM, else every page). Balloon-hole pages below the
+    /// bound are parked outside `free_pages`, so ID-indexed scans over free backing up to this
+    /// bound never count them, while active pages above the hole stay inside it.
+    pub(super) fn writable_page_id_end(&self) -> usize {
         if self.has_shared_host_kv() {
             self.device_pages as usize
         } else {
@@ -2053,7 +2204,8 @@ impl RequestScheduler {
         }
     }
 
-    /// Free pages eligible for writable allocation (`0..device_pages` under shared host-VMM).
+    /// Free pages eligible for writable allocation (active mapped device pages under shared
+    /// host-VMM).
     pub fn free_writable_page_count(&self) -> usize {
         if self.has_shared_host_kv() {
             self.free_device_page_count()
@@ -2064,7 +2216,7 @@ impl RequestScheduler {
 
     pub(super) fn pop_free_page(&mut self) -> Option<PageId> {
         let page = self.free_pages.pop_first()?;
-        if page.0 < self.device_pages {
+        if self.is_active_device_page(page) {
             self.free_device_pages -= 1;
         }
         Some(page)
@@ -2084,6 +2236,302 @@ impl RequestScheduler {
         } else {
             self.pop_free_page()
         }
+    }
+
+    /// Park free pages in `[hole_start, hole_end)` inside `0..device_pages` without draining
+    /// active requests, withholding them from allocation while remaining pages in that band drain.
+    /// Free snapshots whose alias range intersects the hole are withheld as well; reserved ones
+    /// are withheld when released. Pages in `[hole_end, device_pages)` remain active.
+    pub fn begin_balloon_shrink_range(&mut self, hole_start: u32, hole_end: u32) -> Result<usize> {
+        if hole_start > hole_end || hole_end > self.device_pages {
+            return Err("invalid balloon shrink range".into());
+        }
+        let target_active = self.device_pages.saturating_sub(hole_end - hole_start);
+        if target_active > self.device_page_capacity() {
+            return Err("balloon shrink ceiling must not exceed current active ceiling".into());
+        }
+        self.balloon_hole_start = hole_start;
+        self.balloon_hole_end = hole_end;
+        self.balloon_shrinking = true;
+        let to_park: Vec<PageId> = self
+            .free_pages
+            .range(PageId(hole_start)..PageId(hole_end))
+            .copied()
+            .collect();
+        let parked = to_park.len();
+        for page in to_park {
+            self.free_pages.remove(&page);
+            self.ballooned_device_pages.insert(page);
+        }
+        self.rebalance_ballooned_snapshots();
+        self.recompute_free_device_pages();
+        Ok(parked)
+    }
+
+    /// Convenience wrapper shrinking `[new_ceiling, max_device_pages)`.
+    pub fn begin_balloon_shrink(&mut self, new_ceiling: u32) -> Result<usize> {
+        self.begin_balloon_shrink_range(new_ceiling, self.device_pages)
+    }
+
+    /// Mark an in-progress balloon shrink committed once physical `cuMemUnmap` succeeds and
+    /// immediately re-evaluate decode reservations for any growable decoders held back while
+    /// shrinking.
+    pub fn commit_balloon_shrink(&mut self) -> Result<()> {
+        self.balloon_shrinking = false;
+        self.refill_reservations()
+    }
+
+    /// True once every device page in `[hole_start, hole_end)` is parked in
+    /// `ballooned_device_pages`; matches `upper_balloon_occupancy_range(..).is_drained()`.
+    /// Parked pages lie inside the hole, so while the parked count is below the hole width
+    /// this answers without walking the hole.
+    pub fn balloon_hole_drained(&self, hole_start: u32, hole_end: u32) -> bool {
+        let end = hole_end.min(self.device_pages);
+        let start = hole_start.min(end);
+        let width = (end - start) as usize;
+        self.ballooned_device_pages.len() >= width
+            && self
+                .ballooned_device_pages
+                .range(PageId(start)..PageId(end))
+                .count()
+                == width
+    }
+
+    /// Inspect live occupancy of device KV pages in `[hole_start, hole_end)`.
+    pub fn upper_balloon_occupancy_range(&self, hole_start: u32, hole_end: u32) -> BalloonOccupancy {
+        let clamped_end = hole_end.min(self.device_pages);
+        let clamped_start = hole_start.min(clamped_end);
+        let total_upper_pages = (clamped_end - clamped_start) as usize;
+        if total_upper_pages == 0 {
+            return BalloonOccupancy::default();
+        }
+        let parked_pages = self
+            .ballooned_device_pages
+            .range(PageId(clamped_start)..PageId(clamped_end))
+            .count();
+        let free_unparked = self
+            .free_pages
+            .range(PageId(clamped_start)..PageId(clamped_end))
+            .count();
+        let (evacuatable_checkpoint_pages, pinned_cp_pages) = self
+            .cache
+            .checkpoint_page_occupancy_in_range(clamped_start, clamped_end);
+        let snapshot_aliased_pages = (clamped_start..clamped_end)
+            .filter(|&p| self.page_snapshot_refs.get(p as usize).copied().unwrap_or(0) > 0)
+            .count();
+        // Snapshot aliases describe backing, not a separate class of available pages.
+        let accounted = parked_pages
+            .saturating_add(free_unparked)
+            .saturating_add(evacuatable_checkpoint_pages);
+        let active_or_pinned_pages = total_upper_pages
+            .saturating_sub(accounted)
+            .max(pinned_cp_pages);
+        BalloonOccupancy {
+            total_upper_pages,
+            parked_pages,
+            evacuatable_checkpoint_pages,
+            active_or_pinned_pages,
+            snapshot_aliased_pages,
+        }
+    }
+
+    /// Inspect live occupancy of upper device KV pages `[ceiling, max_device_pages)`.
+    pub fn upper_balloon_occupancy(&self, ceiling: u32) -> BalloonOccupancy {
+        self.upper_balloon_occupancy_range(ceiling, self.device_pages)
+    }
+
+    /// Pin idle GPU-quiescent checkpoints owning pages in `[hole_start, hole_end)` and reserve
+    /// disjoint active device (`< hole_start` or `[hole_end, device_pages)`) or host-VMM
+    /// (`>= device_pages`) destination pages so the async KV migration worker can evacuate them
+    /// while active requests continue decoding.
+    pub fn begin_balloon_evacuation_range(
+        &mut self,
+        hole_start: u32,
+        hole_end: u32,
+        max_pages: usize,
+    ) -> Result<BalloonEvacuation> {
+        let clamped_end = hole_end.min(self.device_pages);
+        let clamped_start = hole_start.min(clamped_end);
+        if max_pages == 0 || clamped_start >= clamped_end {
+            return Ok(BalloonEvacuation::NoCandidates);
+        }
+        let mut destinations: Vec<PageId> = self
+            .free_pages
+            .range(..PageId(clamped_start))
+            .copied()
+            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .take(max_pages)
+            .collect();
+        if destinations.len() < max_pages && clamped_end < self.device_pages {
+            let remaining = max_pages - destinations.len();
+            destinations.extend(
+                self.free_pages
+                    .range(PageId(clamped_end)..PageId(self.device_pages))
+                    .copied()
+                    .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+                    .take(remaining),
+            );
+        }
+        if destinations.len() < max_pages && self.device_pages < self.limits.pages {
+            let remaining = max_pages - destinations.len();
+            destinations.extend(
+                self.free_pages
+                    .range(PageId(self.device_pages)..)
+                    .copied()
+                    .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+                    .take(remaining),
+            );
+        }
+        if destinations.is_empty() {
+            return Ok(BalloonEvacuation::NoDestinations);
+        }
+        // Collected after destinations so a full pool skips the checkpoint scan and sort.
+        let candidates = self
+            .cache
+            .evacuatable_checkpoints_in_range(clamped_start, clamped_end);
+        Ok(self
+            .reserve_kv_migration_batch(candidates, destinations, clamped_start..clamped_end)?
+            .map_or(BalloonEvacuation::NoCandidates, BalloonEvacuation::Batch))
+    }
+
+    pub fn begin_balloon_evacuation(
+        &mut self,
+        ceiling: u32,
+        max_pages: usize,
+    ) -> Result<BalloonEvacuation> {
+        self.begin_balloon_evacuation_range(ceiling, self.device_pages, max_pages)
+    }
+
+    /// Evict unpinned GPU-quiescent checkpoints (and their unpinned idle descendant subtrees)
+    /// owning pages in `[hole_start, hole_end)` when no destination pages are available to
+    /// evacuate them, reclaiming their upper pages directly into `ballooned_device_pages`.
+    pub fn evict_cold_balloon_checkpoints_range(
+        &mut self,
+        hole_start: u32,
+        hole_end: u32,
+    ) -> Result<usize> {
+        let clamped_end = hole_end.min(self.device_pages);
+        let clamped_start = hole_start.min(clamped_end);
+        if clamped_start >= clamped_end {
+            return Ok(0);
+        }
+        let report = self
+            .cache
+            .evict_unpinned_subtrees_in_range(clamped_start, clamped_end);
+        if report.retired.is_empty() {
+            return Ok(0);
+        }
+        self.record_evictions(&report);
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        Ok(report.pages_scheduled)
+    }
+
+    pub fn evict_cold_balloon_checkpoints(&mut self, ceiling: u32) -> Result<usize> {
+        self.evict_cold_balloon_checkpoints_range(ceiling, self.device_pages)
+    }
+
+    /// Evict idle, GPU-quiescent checkpoints whose snapshot alias range intersects
+    /// `[hole_start, hole_end)`. A snapshot row cannot migrate with its KV pages, so its owner
+    /// must retire before the hole drains; single-node eviction or ancestor compaction runs
+    /// first and multi-child owners retire together with their idle subtree. Released
+    /// snapshots and alias pages are parked by `release_snapshot`. Returns the number of
+    /// retired checkpoints and their scheduled tail pages.
+    pub fn evict_balloon_snapshot_holders_range(
+        &mut self,
+        hole_start: u32,
+        hole_end: u32,
+    ) -> Result<(usize, usize)> {
+        let clamped_end = hole_end.min(self.device_pages);
+        let clamped_start = hole_start.min(clamped_end);
+        if clamped_start >= clamped_end || self.snapshot_pages.is_empty() {
+            return Ok((0, 0));
+        }
+        let snapshot_pages = &self.snapshot_pages;
+        let report = self.cache.evict_snapshot_holders(|snapshot| {
+            snapshot_pages
+                .get(snapshot.0 as usize)
+                .is_some_and(|range| {
+                    range.start < range.end
+                        && range.start < clamped_end
+                        && clamped_start < range.end
+                })
+        });
+        if report.retired.is_empty() {
+            return Ok((0, 0));
+        }
+        self.record_evictions(&report);
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        Ok((report.retired.len(), report.pages_scheduled))
+    }
+
+    /// Restore the balloon hole back to `[prev_hole_start, prev_hole_end)` after a shrink
+    /// timeout or failure, returning all parked pages outside the restored hole to `free_pages`
+    /// with zero dropped active requests and zero page leaks.
+    pub fn rollback_balloon_shrink_range(
+        &mut self,
+        prev_hole_start: u32,
+        prev_hole_end: u32,
+    ) -> usize {
+        let end = prev_hole_end.min(self.device_pages);
+        let start = prev_hole_start.min(end);
+        self.balloon_hole_start = start;
+        self.balloon_hole_end = end;
+        self.balloon_shrinking = false;
+        let to_restore: Vec<PageId> = self
+            .ballooned_device_pages
+            .iter()
+            .copied()
+            .filter(|p| p.0 < start || p.0 >= end)
+            .collect();
+        let count = to_restore.len();
+        for page in to_restore {
+            self.ballooned_device_pages.remove(&page);
+            self.insert_free_page(page);
+        }
+        self.rebalance_ballooned_snapshots();
+        self.recompute_free_device_pages();
+        let _ = self.refill_reservations();
+        count
+    }
+
+    pub fn rollback_balloon_shrink(&mut self, previous_ceiling: u32) -> usize {
+        self.rollback_balloon_shrink_range(previous_ceiling, self.device_pages)
+    }
+
+    /// Shrink the parked balloon hole to `[new_hole_start, hole_end)` after VMM grow has mapped
+    /// and zeroed the newly restored physical pages, returning them to `free_pages`.
+    pub fn commit_balloon_grow_range(
+        &mut self,
+        new_hole_start: u32,
+        hole_end: u32,
+    ) -> Result<usize> {
+        if new_hole_start > hole_end || hole_end > self.device_pages {
+            return Err("balloon grow ceiling exceeds physical device page capacity".into());
+        }
+        Ok(self.rollback_balloon_shrink_range(new_hole_start, hole_end))
+    }
+
+    /// Raise active device pages to `new_ceiling` (for layouts with `hole_end == device_pages`).
+    pub fn commit_balloon_grow(&mut self, new_ceiling: u32) -> Result<usize> {
+        if new_ceiling > self.device_pages {
+            return Err("balloon grow ceiling exceeds physical device page capacity".into());
+        }
+        if new_ceiling <= self.device_page_capacity() {
+            return Ok(0);
+        }
+        self.commit_balloon_grow_range(new_ceiling, self.device_pages)
+    }
+
+    /// Return all ready checkpoint `PrefixKey`s currently resident in the GPU prefix cache.
+    pub fn resident_prefix_keys(&self) -> Vec<PrefixKey> {
+        self.cache.resident_prefix_keys()
+    }
+
+    /// Number of ready checkpoints confirmed stored in the attached host store.
+    pub fn host_resident_checkpoint_count(&self) -> usize {
+        self.cache.host_resident_checkpoint_count()
     }
 
     /// Returns true when `ancestor` is `leaf` itself or any parent in `leaf`'s prefix chain.
@@ -2136,7 +2584,7 @@ impl RequestScheduler {
             spec.growable_output,
             consumed,
         );
-        if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
+        if reserved_count + (consumed / page_tokens) as usize > self.effective_total_page_limit() {
             return false;
         }
         if spec.growable_output && self.has_starved_request() {
@@ -2147,7 +2595,7 @@ impl RequestScheduler {
             _ => (0, 0),
         };
         let needed_pages = reserved_count + ticket_pages;
-        if needed_pages > self.writable_page_limit() {
+        if needed_pages > self.writable_page_capacity() {
             return false;
         }
         let snapshot_ok = ticket_snapshots == 0 || self.available_snapshot(needed_pages).is_some();
@@ -2319,7 +2767,11 @@ impl RequestScheduler {
             .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
             .take(max_pages)
             .collect();
-        self.reserve_kv_migration_batch(candidates, destinations, KvMigrationDirection::Promote)
+        self.reserve_kv_migration_batch(
+            candidates,
+            destinations,
+            self.device_pages..self.limits.pages,
+        )
     }
     /// Completes an asynchronous promotion batch after GPU copy completion, committing every
     /// quiescent plan while releasing destination pages cleanly for any plan concurrently
@@ -2338,10 +2790,11 @@ impl RequestScheduler {
     }
 
     pub fn proactive_demotion_pages(&self) -> usize {
-        if self.device_pages >= self.limits.pages || self.device_pages == 0 {
+        let active_device = self.device_page_capacity();
+        if self.device_pages >= self.limits.pages || active_device == 0 {
             return 0;
         }
-        let device_cap = self.device_pages as usize;
+        let device_cap = active_device as usize;
         let low_watermark = (device_cap / PROACTIVE_DEMOTION_LOW_WATERMARK_DEN).max(1);
         if self.free_device_pages >= low_watermark {
             return 0;
@@ -2408,78 +2861,63 @@ impl RequestScheduler {
             .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
             .take(max_pages)
             .collect();
-        self.reserve_kv_migration_batch(candidates, destinations, KvMigrationDirection::Demote)
+        self.reserve_kv_migration_batch(candidates, destinations, 0..self.device_pages)
     }
-    /// Pins each checkpoint in `candidates` (in order) that holds source-tier pages and pairs
-    /// its source pages with `destinations` until they run out, removing every assigned
-    /// destination from `free_pages`. On a pin failure every prior reservation is rolled back.
+    /// Pair pages in the source range with destinations in candidate order. Plan before
+    /// pinning, then reserve destinations only after every pin succeeds.
     fn reserve_kv_migration_batch(
         &mut self,
         candidates: Vec<CheckpointId>,
         destinations: Vec<PageId>,
-        direction: KvMigrationDirection,
+        source_range: std::ops::Range<u32>,
     ) -> Result<Option<KvPageMigrationBatch>> {
-        if destinations.is_empty() {
-            return Ok(None);
-        }
-        let device_pages = self.device_pages;
-        let mut dst_iter = destinations.into_iter();
-        let mut remaining = dst_iter.len();
-        let mut plans: Vec<KvPageMigrationPlan> = Vec::new();
+        let mut plans = Vec::new();
         let mut all_pairs = Vec::new();
+        let mut required_fence = Fence(0);
         for checkpoint in candidates {
-            if remaining == 0 {
+            let remaining = &destinations[all_pairs.len()..];
+            if remaining.is_empty() {
                 break;
             }
-            let tail = self.cache.checkpoint(checkpoint)?.tail_pages();
-            let sources: Vec<PageId> = match direction {
-                KvMigrationDirection::Demote => tail
-                    .iter()
-                    .copied()
-                    .filter(|p| p.0 < device_pages)
-                    .take(remaining)
-                    .collect(),
-                KvMigrationDirection::Promote => tail
-                    .iter()
-                    .rev()
-                    .copied()
-                    .filter(|p| p.0 >= device_pages)
-                    .take(remaining)
-                    .collect(),
+            let cp = self.cache.checkpoint(checkpoint)?;
+            let sources = cp
+                .tail_pages()
+                .iter()
+                .copied()
+                .filter(|page| source_range.contains(&page.0));
+            // Promote the most recent host pages first. Device demotion and balloon
+            // evacuation preserve the checkpoint's logical page order.
+            let destinations = remaining.iter().copied();
+            let pairs: Vec<_> = if source_range.start >= self.device_pages {
+                sources.rev().take(remaining.len()).zip(destinations).collect()
+            } else {
+                sources.take(remaining.len()).zip(destinations).collect()
             };
-            if sources.is_empty() {
+            if pairs.is_empty() {
                 continue;
             }
-            if let Err(error) = self.cache.pin(checkpoint) {
-                for prior in &plans {
-                    let _ = self.cache.unpin(prior.checkpoint);
-                    self.release_unaliased_destinations(&prior.pairs);
-                }
-                return Err(error);
-            }
-            let required_fence = self.cache.checkpoint(checkpoint)?.last_write_fence();
-            let mut pairs = Vec::with_capacity(sources.len());
-            for src in sources {
-                let dst = dst_iter.next().expect("remaining bounded by dst_iter length");
-                self.remove_free_page(dst);
-                pairs.push((src, dst));
-                all_pairs.push((src, dst));
-                remaining -= 1;
-            }
+            required_fence = required_fence.max(cp.last_write_fence());
+            all_pairs.extend_from_slice(&pairs);
             plans.push(KvPageMigrationPlan {
                 checkpoint,
                 pairs,
-                required_fence,
+                required_fence: cp.last_write_fence(),
             });
         }
         if plans.is_empty() {
             return Ok(None);
         }
-        let required_fence = plans
-            .iter()
-            .map(|p| p.required_fence)
-            .max()
-            .unwrap_or(Fence(0));
+        for (index, plan) in plans.iter().enumerate() {
+            if let Err(error) = self.cache.pin(plan.checkpoint) {
+                for prior in &plans[..index] {
+                    self.cache.unpin(prior.checkpoint)?;
+                }
+                return Err(error);
+            }
+        }
+        for &(_, dst) in &all_pairs {
+            self.remove_free_page(dst);
+        }
         Ok(Some(KvPageMigrationBatch {
             plans,
             pairs: all_pairs,
@@ -2686,7 +3124,7 @@ impl RequestScheduler {
     fn ensure_resources(&mut self, pages: usize, snapshots: usize) -> Result<()> {
         // Eviction cannot raise free writable pages above the writable range, so an oversized
         // demand fails before evicting any checkpoint.
-        if pages > self.writable_page_limit() {
+        if pages > self.writable_page_capacity() {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Capacity,
                 "request resources exceed the writable KV page range",
@@ -2860,25 +3298,32 @@ impl RequestScheduler {
             let held = request.shared_pages.len()
                 + request.private_pages.len()
                 + request.reserved_pages.len();
-            let writable_limit = self.writable_page_limit();
-            let writable_held = request
-                .shared_pages
-                .iter()
-                .filter(|p| (p.0 as usize) < writable_limit)
-                .count()
-                + request.private_pages.len()
-                + request.reserved_pages.len();
+            let effective_total = self.effective_total_page_limit();
+            let writable_limit = self.writable_page_capacity();
+            let writable_held = if self.has_shared_host_kv() {
+                request
+                    .shared_pages
+                    .iter()
+                    .filter(|p| p.0 < self.device_pages)
+                    .count()
+                    + request.private_pages.len()
+                    + request.reserved_pages.len()
+            } else {
+                held
+            };
             let missing = self
                 .pages_through(request, request.scheduled_consumed + self.decode_horizon())
                 - request.reserved_pages.len();
-            if held + missing <= self.limits.pages as usize
-                && writable_held + missing <= writable_limit
-            {
+            if held + missing <= effective_total && writable_held + missing <= writable_limit {
                 if self.pending_page_count() < missing {
                     starved = true;
                 }
-            } else if request.pending == 0 {
+            } else if request.pending == 0
+                && (!self.balloon_shrinking || held + missing > self.limits.pages as usize)
+            {
                 // No other request's pages would let it continue: finish it at this length.
+                // While a provisional balloon shrink is draining, avoid terminally truncating
+                // decoders that still fit in the pre-shrink physical pool in case shrink rolls back.
                 let handle = request.handle;
                 self.finish_early(handle, false)?;
             }
@@ -3158,11 +3603,26 @@ impl RequestScheduler {
             spec.growable_output,
             consumed,
         );
-        if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize
-            || reserved_count > self.writable_page_limit()
+        let total_needed_pages = reserved_count + (consumed / page_tokens) as usize;
+        if total_needed_pages > self.effective_total_page_limit()
+            || reserved_count > self.writable_page_capacity()
         {
             if let Some(id) = pinned {
                 self.cache.unpin(id)?;
+            }
+            let pre_shrink_writable = if self.has_shared_host_kv() {
+                self.device_pages as usize
+            } else {
+                self.limits.pages as usize
+            };
+            if self.balloon_shrinking
+                && total_needed_pages <= self.limits.pages as usize
+                && reserved_count <= pre_shrink_writable
+            {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Capacity,
+                    "live KV balloon shrink in progress; capacity is provisionally reduced",
+                ));
             }
             return Err(crate::Error::admission(
                 crate::AdmissionError::Context,

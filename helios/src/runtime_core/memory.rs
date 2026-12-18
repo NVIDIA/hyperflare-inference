@@ -4646,6 +4646,7 @@ impl NativeModel {
         let mut capacity_targets = Vec::with_capacity(self.ranks.len());
         for (rank, core) in self.ranks.iter_mut().zip(cores.iter_mut()) {
             rank.cache = None;
+            rank.device_pages = None;
             let binding = core
                 .execution
                 .as_ref()
@@ -4737,20 +4738,40 @@ impl NativeModel {
             .zip(&geometry)
             .map(|(core, g)| super::cache_memory::pinned_kv_planes(core, g))
             .collect::<Result<Vec<_>>>()?;
+        let handle_limit =
+            super::cache_memory::local_handle_limit(std::env::consts::OS, self.cluster().is_some());
         let (original, planned) = super::cache_memory::compact_cache_layouts(
             &self.ranks,
             &geometry,
             &mut layouts,
             execution,
-            super::cache_memory::local_handle_limit(std::env::consts::OS, self.cluster().is_some()),
+            handle_limit,
             (local_device_pages < pages).then_some(local_device_pages),
             &pinned_planes,
         )?;
-        if original != planned {
-            progress.phase("Place cache backing", None).finish(format!(
-                "{original} → {planned} estimated VMM handles across {} local GPUs",
-                self.ranks.len(),
-            ));
+        let balloon_handles = super::cache_memory::split_balloon_granules_within_budget(
+            &self.ranks,
+            self.cluster().is_some(),
+            &geometry,
+            &mut layouts,
+            local_device_pages,
+            handle_limit,
+        )?;
+        let gpus = self.ranks.len();
+        let summary = match (original != planned, balloon_handles) {
+            (true, Some(split)) => Some(format!(
+                "{original} → {planned} estimated VMM handles across {gpus} local GPUs, {split} after live-balloon segmentation"
+            )),
+            (true, None) => Some(format!(
+                "{original} → {planned} estimated VMM handles across {gpus} local GPUs"
+            )),
+            (false, Some(split)) => Some(format!(
+                "{split} estimated VMM handles across {gpus} local GPUs after live-balloon segmentation"
+            )),
+            (false, None) => None,
+        };
+        if let Some(summary) = summary {
+            progress.phase("Place cache backing", None).finish(summary);
         }
         let mut aliases = vec![u32::MAX..0; snapshots as usize];
         for layout in &layouts {
@@ -4864,8 +4885,10 @@ impl NativeModel {
         // the 16-byte `[rows, pages]` upload runs in `publish_cache_capacities` after
         // payload readers have joined and relocations have completed.
         let mut capacity_targets = Vec::with_capacity(self.ranks.len());
+        let local_device_pages_u32 = u32::try_from(local_device_pages).unwrap_or(u32::MAX);
         for ((rank, core), geometry) in self.ranks.iter_mut().zip(cores.iter_mut()).zip(geometry) {
             rank.cache = Some(geometry);
+            rank.device_pages = Some(local_device_pages_u32);
             let binding = core
                 .execution
                 .as_ref()

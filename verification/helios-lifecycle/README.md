@@ -548,6 +548,27 @@ The invariants require exact physical page conservation and disjointness across 
 
 The invariants require disjoint page ownership across checkpoints, active snapshot aliases, `free_pages`, active requests, host restores, and in-flight migrations (`PagePartition`), state-only read-side masking safety consulting `junkMask` (`ReaderMaskingSafe`: complete-page checkpoints and full-page requests carry no residual junk bit, active read extents satisfy `reqReadExtent <= reqValid`, and no read on any page in `Bits(junkMask)` exposes unwritten tail bytes via `JunkTailExposedAt`), and consistent migration tier directions (`MigrationAndRestoreConsistency`). `scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model` drives production `RequestScheduler` transitions through depth 12 to verify page-ownership partitioning under unzeroed reuse, asserts on every active partial junk page and partial dirty host restore that the unwritten tail retains `0xFF` bytes and an unmasked `0.0 * decode_fp8_e4m3fn` reduction over that same buffer produces `NaN` while the masked read matches `1.0f32`, and emits 10-integer observed edges checked against `ReclaimedPageMasking.tla`. Kernel-side read masking itself is enforced and tested against shipping SM120 `b12x` kernels in `local-inference-lab/flashinfer` (with SM103 `inkling2` TMA V-tile masking tracked open under `#116`); `execution::threaded::cuda_tests::two_gpu_reclaimed_kv_masking_cuda_tests::two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place` exercises a synthetic PTX FP8 masked reader across Helios's `Local`, `Threaded`, and `Parallel` executors and `HostStore` (scheduled in `.github/workflows/gpu-tests.yml`'s `gpu-2` job). Model and Rust mutations in `check.py --mutations` verify detection of unmasked out-of-range reads (`ReaderMaskingSafe`), stale destination `junkMask` on complete-page demotion (`ReaderMaskingSafe`), alias/free-page partition faults (`PagePartition`), tier mismatches (`MigrationAndRestoreConsistency`), and missing `release_snapshot`/`reserve_snapshot_id` free-page updates.
 
+### Boundary of the balloon hole partition
+
+`ReclaimedPageMasking.tla` and `KvMigration.tla` model a fully mapped pool. Their
+`PagePartition` invariants do not cover a live balloon hole. In Rust, the scheduler
+withholds free pages in `[balloon_hole_start, balloon_hole_end)` in
+`ballooned_device_pages` and free snapshot rows whose backing intersects that
+interval in `ballooned_snapshots`. The Rust `release_snapshot` routes the row and
+any pages losing their last reference to the withheld sets if they intersect the hole,
+not to the allocatable pool. Grow and rollback restore only resources outside the
+remaining hole. A hole reduces capacity without renumbering higher page IDs.
+
+`check.py --mutations` exercises 11 Rust guards outside that model boundary:
+
+| Operation | Faults introduced by the mutations |
+|---|---|
+| Snapshot partition | Omit withholding at shrink, ignore aliases installed after shrink, withhold across an empty hole, or return a released hole row to the free set. |
+| VMM plan | Unmap a chunk whose aliased snapshot rows lack a corresponding KV conflict. |
+| Reservation | Reuse a withheld row in a quote or count a retiring hole row in a projection. |
+| Page eligibility | Bound snapshot selection or shared host KV projection by capacity instead of page ID, or credit released hole pages toward reclaim. |
+| Drain | Skip eviction of idle checkpoints holding snapshot rows in the hole. |
+
 ## Mutation coverage with cargo-mutants
 
 Install `cargo-mutants` `27.1.0`. Run from the repository root with `TMPDIR="$PWD"` so the copied crate sits beside `eos/`, `selene/`, and `selene-manager/` (preserving relative dev/target dependency paths that `cargo-mutants` does not rewrite):

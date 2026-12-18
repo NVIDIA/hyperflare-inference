@@ -115,6 +115,7 @@ impl Client {
             download_progress: true,
             roce_hairpin: true,
             sleep: true,
+            balloon: true,
             sparse_transfer: true,
         };
         let hello = exchange_hello(&mut session, &mine)?;
