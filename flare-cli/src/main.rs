@@ -717,12 +717,13 @@ fn apply_otlp_config(
         None => None,
     };
     if let Some(endpoint) = endpoint {
+        let resolved_service_name = service_name
+            .clone()
+            .expect("service_name defaults whenever endpoint is set");
         let otlp = flare_helios::server::OtlpTraceConfig {
             endpoint: endpoint.to_owned(),
             protocol,
-            service_name: service_name
-                .clone()
-                .unwrap_or_else(|| flare_helios::server::DEFAULT_OTLP_SERVICE_NAME.to_owned()),
+            service_name: resolved_service_name,
             headers: headers.clone(),
         };
         otlp.validate().map_err(|error| error.to_string())?;

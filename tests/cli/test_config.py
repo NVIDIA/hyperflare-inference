@@ -282,6 +282,17 @@ def test_otlp_trace_settings_defaults_and_validation(tmp_path):
         '[server]\notlp_traces_endpoint = "grpc://collector.test:4317"\n'
         'otlp_traces_protocol = "grpc"\n',
     )
+    load(
+        tmp_path,
+        '[server]\notlp_traces_endpoint = "grpc://collector.test:4317/opentelemetry.proto.collector.trace.v1.TraceService/Export"\n',
+    )
+    for bad_grpc_toml in (
+        '[server]\notlp_traces_endpoint = "grpc://collector.test:4317/custom"\n',
+        '[server]\notlp_traces_endpoint = "grpcs://collector.test:4317/v1/traces"\n',
+        '[server]\notlp_traces_endpoint = "http://collector.test:4318/v1/traces"\notlp_traces_protocol = "grpc"\n',
+    ):
+        with pytest.raises(UsageError, match="otlp_traces_endpoint"):
+            load(tmp_path, bad_grpc_toml)
 
 
 @pytest.mark.parametrize(
@@ -292,7 +303,7 @@ def test_otlp_trace_reserved_headers_are_rejected(tmp_path, header):
         load(tmp_path, f'[server]\notlp_traces_headers = {{ "{header}" = "x" }}\n')
 
 
-@pytest.mark.parametrize("escape", ["\\u0000", "\\u001f", "\\u007f"])
+@pytest.mark.parametrize("escape", ["\\u0000", "\\u001f", "\\u007f", "\\u00e9"])
 def test_otlp_trace_header_values_reject_control_characters(tmp_path, escape):
     with pytest.raises(UsageError, match="otlp_traces_headers"):
         load(tmp_path, f'[server]\notlp_traces_headers = {{ Authorization = "bad{escape}value" }}\n')

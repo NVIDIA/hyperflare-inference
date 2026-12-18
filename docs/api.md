@@ -217,7 +217,12 @@ and `gen_ai.server.time_to_first_token`. `flare.*` attributes record protocol
 (`chat`, `completions`, `messages`, `responses`, or `responses_websocket`),
 streaming mode, image tokens, reused prompt tokens, queue/prompt/decode/total
 timing and throughput, speculative draft and accepted token counts, content
-truncation, and cancellation. Failure spans set OTLP status `ERROR` with the
+truncation, and cancellation. Per-generation timing and speculation attributes
+(`gen_ai.server.time_to_first_token`, `flare.timing.queue_ms`, `prompt_ms`,
+`decode_ms`, `prompt_tokens_per_second`, `decode_tokens_per_second`, and
+`flare.speculation.*`) are emitted on single-prompt, single-choice (`n = 1`)
+requests; `flare.timing.total_ms` is emitted for every traced request. Failure
+spans set OTLP status `ERROR` with the
 error message plus `error.type` and `http.response.status_code`; cancelled
 spans (explicit `response.cancel`, WebSocket disconnect, or HTTP stream drop)
 set `flare.cancelled = true` and finish reason `cancelled` with partial output
@@ -229,7 +234,9 @@ keep parsed JSON arguments (or the raw string when parsing fails), tool results
 keep the tool response and error flag, data-URI images export as `blob`
 descriptors with MIME type and estimated decoded byte size rather than raw
 base64 payloads, and other image references export as URIs. Each content
-attribute is truncated at `1 MiB` of UTF-8; `flare.trace.content_truncated` is
+attribute is truncated at `1 MiB` of UTF-8 while preserving valid JSON (shrinking
+string leaves and dropping trailing array elements if needed);
+`flare.trace.content_truncated` is
 `true` when truncation occurs. A single valid W3C `traceparent` header
 supplies the trace ID, parent span ID, and optional `tracestate`: duplicate
 header lines, version `ff`, and all-zero trace or parent IDs are rejected,

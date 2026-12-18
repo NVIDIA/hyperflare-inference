@@ -274,12 +274,13 @@ const TIMING_NONE: u64 = u64::MAX;
 
 /// Lock-free single-writer timing snapshot shared between the model worker
 /// (`Incoming`) and the response consumer (`Generation`).
+/// `drafts` packs `(offered_drafts << 32) | accepted_drafts` so mid-generation
+/// snapshots never tear `accepted_drafts > offered_drafts` on weakly ordered CPUs.
 struct AtomicRequestTimings {
     first_step_ns: AtomicU64,
     first_token_ns: AtomicU64,
     last_token_ns: AtomicU64,
-    offered_drafts: AtomicU64,
-    accepted_drafts: AtomicU64,
+    drafts: AtomicU64,
 }
 
 impl Default for AtomicRequestTimings {
@@ -288,8 +289,7 @@ impl Default for AtomicRequestTimings {
             first_step_ns: AtomicU64::new(TIMING_NONE),
             first_token_ns: AtomicU64::new(TIMING_NONE),
             last_token_ns: AtomicU64::new(TIMING_NONE),
-            offered_drafts: AtomicU64::new(0),
-            accepted_drafts: AtomicU64::new(0),
+            drafts: AtomicU64::new(0),
         }
     }
 }
@@ -301,12 +301,13 @@ impl AtomicRequestTimings {
 
     fn snapshot(&self) -> RequestTimings {
         let last_token_ns = Self::decode(self.last_token_ns.load(Ordering::Acquire));
+        let drafts = self.drafts.load(Ordering::Relaxed);
         RequestTimings {
             first_step_ns: Self::decode(self.first_step_ns.load(Ordering::Relaxed)),
             first_token_ns: Self::decode(self.first_token_ns.load(Ordering::Relaxed)),
             last_token_ns,
-            offered_drafts: self.offered_drafts.load(Ordering::Relaxed),
-            accepted_drafts: self.accepted_drafts.load(Ordering::Relaxed),
+            offered_drafts: drafts >> 32,
+            accepted_drafts: drafts & 0xffff_ffff,
         }
     }
 }
@@ -922,16 +923,16 @@ impl Incoming {
 
     fn record_drafts(&self, offered: u64, accepted: u64) {
         let timings = &self.outcome.state.timings;
-        let next_offered = timings
-            .offered_drafts
-            .load(Ordering::Relaxed)
-            .saturating_add(offered);
-        let next_accepted = timings
-            .accepted_drafts
-            .load(Ordering::Relaxed)
-            .saturating_add(accepted);
-        timings.offered_drafts.store(next_offered, Ordering::Relaxed);
-        timings.accepted_drafts.store(next_accepted, Ordering::Relaxed);
+        let packed = timings.drafts.load(Ordering::Relaxed);
+        let next_offered = (packed >> 32)
+            .saturating_add(offered)
+            .min(u64::from(u32::MAX));
+        let next_accepted = (packed & 0xffff_ffff)
+            .saturating_add(accepted)
+            .min(u64::from(u32::MAX));
+        timings
+            .drafts
+            .store((next_offered << 32) | next_accepted, Ordering::Relaxed);
     }
 
     fn effective_cache_salt(&self) -> Option<&str> {

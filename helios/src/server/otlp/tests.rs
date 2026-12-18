@@ -873,8 +873,16 @@ fn span_content_truncation_error_and_cancellation_attributes() {
     );
     let input_attr = test_support::attr_string(&span, "gen_ai.input.messages").unwrap();
     assert!(input_attr.len() <= content::MAX_CONTENT_ATTR_BYTES);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(input_attr).is_ok(),
+        "truncated input messages must remain valid JSON"
+    );
     let output_attr = test_support::attr_string(&span, "gen_ai.output.messages").unwrap();
     assert!(output_attr.len() <= content::MAX_CONTENT_ATTR_BYTES);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(output_attr).is_ok(),
+        "truncated output messages must remain valid JSON"
+    );
     assert_eq!(
         test_support::attr_bool(&span, "flare.trace.content_truncated"),
         Some(true)
@@ -1517,4 +1525,61 @@ fn tracer_drops_spans_when_queue_byte_budget_exceeds_limit() {
     tracer.record(span.clone());
     tracer.record(span);
     assert_eq!(tracer.dropped_spans(), 1);
+}
+
+#[test]
+fn truncate_json_preserves_valid_json_for_large_arrays() {
+    let many_messages: Vec<Message> = (0..30_000)
+        .map(|i| Message {
+            role: Role::User,
+            parts: vec![Part::Text(format!("msg-{i}"))],
+            phase: None,
+        })
+        .collect();
+    let (json_text, truncated) =
+        content::serialize_input_messages(&Input::Conversation(many_messages));
+    assert!(truncated);
+    assert!(json_text.len() <= content::MAX_CONTENT_ATTR_BYTES);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_text).expect("truncated message array must remain valid JSON");
+    assert!(parsed.is_array());
+    assert!(!parsed.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn encoder_trace_summary_emits_timings_for_single_choice_and_omits_for_multi_choice() {
+    use crate::server::protocol::{Encoder, PromptUsage};
+    let make_encoder = |choices: usize| {
+        Encoder::new(
+            Protocol::Chat,
+            "resp-1".into(),
+            "model".into(),
+            1,
+            choices,
+            vec![PromptUsage {
+                tokens: 8,
+                image_tokens: 0,
+            }],
+            Vec::new(),
+            crate::server::inference::ToolChoice::Auto,
+            true,
+            false,
+            serde_json::Value::Null,
+        )
+    };
+    let timings = RequestTimings {
+        first_step_ns: Some(1_000),
+        first_token_ns: Some(2_000),
+        last_token_ns: Some(3_000),
+        offered_drafts: 4,
+        accepted_drafts: 2,
+    };
+    let mut single = make_encoder(1);
+    single.report_timings(0, timings);
+    assert_eq!(single.trace_summary().timings, timings);
+
+    let mut multi = make_encoder(2);
+    multi.report_timings(0, timings);
+    multi.report_timings(1, timings);
+    assert_eq!(multi.trace_summary().timings, RequestTimings::default());
 }

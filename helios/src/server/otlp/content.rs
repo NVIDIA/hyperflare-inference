@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 pub const MAX_CONTENT_ATTR_BYTES: usize = 1024 * 1024;
 
+#[cfg(test)]
 pub fn truncate_utf8(mut text: String, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text, false);
@@ -22,8 +23,85 @@ pub fn truncate_utf8(mut text: String, max_bytes: usize) -> (String, bool) {
     (text, true)
 }
 
+fn truncate_value_strings(value: &mut Value, max_leaf_bytes: usize) {
+    match value {
+        Value::String(text) => {
+            if text.len() > max_leaf_bytes {
+                let boundary = crate::floor_char_boundary(text, max_leaf_bytes);
+                text.truncate(boundary);
+                text.shrink_to_fit();
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                truncate_value_strings(item, max_leaf_bytes);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                truncate_value_strings(item, max_leaf_bytes);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (String, bool) {
+    let serialized = value.to_string();
+    if serialized.len() <= max_bytes {
+        return (serialized, false);
+    }
+    drop(serialized);
+
+    // First check whether truncating string leaves alone can fit within max_bytes.
+    let mut zero_leaves = value.clone();
+    truncate_value_strings(&mut zero_leaves, 0);
+    if zero_leaves.to_string().len() <= max_bytes {
+        let mut lo = 0usize;
+        let mut hi = max_bytes;
+        let mut best = zero_leaves.to_string();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let mut candidate = value.clone();
+            truncate_value_strings(&mut candidate, mid);
+            let encoded = candidate.to_string();
+            if encoded.len() <= max_bytes {
+                lo = mid;
+                best = encoded;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        best.shrink_to_fit();
+        return (best, true);
+    }
+
+    // Too many elements even with empty string leaves: keep the longest valid array prefix.
+    if let Value::Array(items) = &zero_leaves {
+        let mut lo = 0usize;
+        let mut hi = items.len();
+        let mut best = "[]".to_owned();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let encoded = Value::Array(items[..mid].to_vec()).to_string();
+            if encoded.len() <= max_bytes {
+                lo = mid;
+                best = encoded;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        best.shrink_to_fit();
+        return (best, true);
+    }
+
+    let mut fallback = "{}".to_owned();
+    fallback.shrink_to_fit();
+    (fallback, true)
+}
+
 fn truncate_json(value: &Value) -> (String, bool) {
-    truncate_utf8(value.to_string(), MAX_CONTENT_ATTR_BYTES)
+    truncate_json_with_limit(value, MAX_CONTENT_ATTR_BYTES)
 }
 
 fn role_name(role: Role) -> &'static str {

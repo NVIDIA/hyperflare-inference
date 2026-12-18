@@ -133,6 +133,22 @@ def _validate_otlp_endpoint(endpoint: str, protocol: str) -> None:
         raise UsageError(f"{prefix} port is outside 1 through 65535")
     if scheme in ("grpc", "grpcs") and protocol in ("http/protobuf", "http"):
         raise UsageError(f"{prefix} with grpc:// or grpcs:// cannot use http/protobuf")
+    effective_protocol = (
+        "grpc"
+        if scheme in ("grpc", "grpcs")
+        or protocol == "grpc"
+        or (not protocol and port == 4317 and parsed.path in ("", "/"))
+        else "http/protobuf"
+    )
+    if effective_protocol == "grpc" and parsed.path not in (
+        "",
+        "/",
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+    ):
+        raise UsageError(
+            f"{prefix} gRPC path must be empty, '/', or "
+            "'/opentelemetry.proto.collector.trace.v1.TraceService/Export'"
+        )
 
 
 def parse_size(text: str, what: str = "memory size") -> int:
@@ -350,10 +366,10 @@ class Configuration:
                     f"server.otlp_traces_headers in [server] key {header_key!r} is not a "
                     "valid HTTP header name"
                 )
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value):
                 raise UsageError(
-                    "server.otlp_traces_headers in [server] values must not contain control "
-                    "characters"
+                    "server.otlp_traces_headers in [server] values must contain printable ASCII "
+                    "characters without control bytes"
                 )
         _validate_otlp_endpoint(configuration.get("server.otlp_traces_endpoint").value, protocol)
         return configuration

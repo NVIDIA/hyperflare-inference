@@ -175,7 +175,6 @@ impl Configuration {
         }
         configuration.memory_limit()?;
         configuration.kv_cache_limit()?;
-        size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
         if let Some(value) = nonempty(configuration.memory.pool_vram.as_deref()) {
             value
                 .parse::<PoolMemoryLimit>()

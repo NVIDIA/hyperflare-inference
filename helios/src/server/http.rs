@@ -1087,13 +1087,15 @@ pub(super) async fn start_generation(
                     let result = decoders[index]
                         .push_logprob(value)
                         .and_then(|events| encoder.apply(index, events));
-                    refresh_trace_choice(
-                        &mut encoder,
-                        &mut generations,
-                        &mut decoders,
-                        &mut pending_cached,
-                        index,
-                    );
+                    if !continuous_usage {
+                        refresh_trace_choice(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                            index,
+                        );
+                    }
                     result
                 }
                 GenerationEvent::Token(token) => {
@@ -1103,13 +1105,15 @@ pub(super) async fn start_generation(
                     let result = decoders[index]
                         .push(token)
                         .and_then(|events| encoder.apply(index, events));
-                    refresh_trace_choice(
-                        &mut encoder,
-                        &mut generations,
-                        &mut decoders,
-                        &mut pending_cached,
-                        index,
-                    );
+                    if !continuous_usage {
+                        refresh_trace_choice(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                            index,
+                        );
+                    }
                     result
                 }
                 GenerationEvent::Protocol(pieces) => {
@@ -1123,13 +1127,15 @@ pub(super) async fn start_generation(
                     let result = decoders[index]
                         .push_protocol(pieces)
                         .and_then(|events| encoder.apply(index, events));
-                    refresh_trace_choice(
-                        &mut encoder,
-                        &mut generations,
-                        &mut decoders,
-                        &mut pending_cached,
-                        index,
-                    );
+                    if !continuous_usage {
+                        refresh_trace_choice(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                            index,
+                        );
+                    }
                     result
                 }
                 GenerationEvent::ObservedToken {
@@ -1144,14 +1150,20 @@ pub(super) async fn start_generation(
                         );
                         encoder.observe_generated_token(index);
                         encoder.report_reasoning_tokens(index, decoders[index].reasoning_tokens());
+                        if encoder.is_tracing()
+                            && let Some(generation) = generations.get(index).and_then(Option::as_ref)
+                        {
+                            encoder.report_timings(index, generation.request_timings());
+                        }
+                    } else {
+                        refresh_trace_choice(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                            index,
+                        );
                     }
-                    refresh_trace_choice(
-                        &mut encoder,
-                        &mut generations,
-                        &mut decoders,
-                        &mut pending_cached,
-                        index,
-                    );
                     if observation.token_ids {
                         raw_tokens[index].push(token);
                         if let Some(timestamp) = timestamp_ns {
