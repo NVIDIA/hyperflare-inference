@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use super::{
     Allocation, Argument, CaptureRequest, DeviceIdentity, ExportResult, FilePart, FileSource,
     Kernel, RankOutput, Relocation, WeightPayloadGroup, WeightPayloadSourceSpan,
-    WeightPayloadSources, cubin, invalid, weight_payload,
+    WeightPayloadSources, cubin, cubin::CubinLinker, invalid, weight_payload,
     reachability::{Reachability, merge_ranges, subtract_ranges},
     recorder::Recorder,
     wire,
@@ -3588,8 +3588,6 @@ fn validate_external_extents(
     Ok(())
 }
 
-type FunctionSignature = (Vec<u64>, Vec<(i32, i32)>);
-
 fn next_unique_module_name(
     modules: &BTreeMap<String, Arc<[u8]>>,
     next_module_index: &mut usize,
@@ -3625,20 +3623,6 @@ where
     Ok(name)
 }
 
-/// Load-time `CUfunction` attributes that `helios::runtime_core` applies sequentially
-/// without per-node recovery. Attribute `8` (`MAX_DYNAMIC_SHARED_SIZE_BYTES`) is raised
-/// per graph node in `prepare_graphs`, while `[9, 14, 15]` (and any future attributes)
-/// remain sticky on the shared `CUfunction` handle.
-fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i32, i32)> {
-    let mut sticky: Vec<(i32, i32)> = attributes
-        .iter()
-        .filter(|attr| attr.id != 8)
-        .map(|attr| (attr.id, attr.value))
-        .collect();
-    sticky.sort_unstable();
-    sticky
-}
-
 /// Deduplicate auto-discovered cubin modules that declare no module-level state
 /// (`cubin::inspect_module_state` reports empty `global_symbols` and no state sections such as
 /// `.nv.global*`, `.nv.texref*`, `.nv.surfref*`, `.nv.samplerref*`, non-parameter
@@ -3661,25 +3645,10 @@ fn deduplicate_discovered_modules(
     struct CanonicalModule {
         name: String,
         image: Arc<[u8]>,
-        symbol_sigs: HashMap<String, FunctionSignature>,
+        symbol_sigs: HashMap<String, cubin::FunctionSignature>,
     }
 
-    let mut module_symbols: HashMap<&str, HashMap<String, FunctionSignature>> = HashMap::new();
-    let mut self_conflicting: HashSet<&str> = HashSet::new();
-    for function in functions.iter() {
-        let sig = (
-            function.parameter_sizes.clone(),
-            sticky_function_attributes(&function.attributes),
-        );
-        let entry = module_symbols.entry(function.module.as_str()).or_default();
-        if let Some(existing) = entry.get(&function.symbol) {
-            if existing != &sig {
-                self_conflicting.insert(function.module.as_str());
-            }
-        } else {
-            entry.insert(function.symbol.clone(), sig);
-        }
-    }
+    let (module_symbols, self_conflicting) = cubin::module_function_signatures(functions);
 
     let mut by_digest: HashMap<[u8; 32], Vec<CanonicalModule>> = HashMap::new();
     let mut remap: HashMap<String, String> = HashMap::new();
@@ -4230,6 +4199,17 @@ pub(crate) fn capture_rank(
         &mut kernels,
         &mut output.index.ranks[0].functions,
     )?;
+    let linker = cubin::NvJitLinkBackend::load();
+    let consolidation = match &linker {
+        Some(linker) => cubin::consolidate_stateless_modules(
+            &discovered_modules,
+            &mut stripped_modules,
+            &mut kernels,
+            &mut output.index.ranks[0].functions,
+            linker,
+        ),
+        None => cubin::ConsolidationStats::default(),
+    };
     for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
         let global_symbols = cubin::global_symbols(&exported)?;
@@ -4254,14 +4234,19 @@ pub(crate) fn capture_rank(
         module_bytes += exported.len() as u64;
         module_phase.advance_bytes(exported.len() as u64);
         fs::write(stage.path.join(&file), exported.as_ref())?;
+        // A fat cubin's kernels keep `CUfunction` handles from their pre-consolidation modules,
+        // so the module lookup is skipped for stateless modules, which have no globals to
+        // download.
         let mut module = std::ptr::null_mut();
-        cu!(
-            &cuda,
-            "cuFuncGetModule",
-            (*mut Handle, Handle),
-            &mut module,
-            kernel.function as Handle
-        )?;
+        if !global_symbols.is_empty() {
+            cu!(
+                &cuda,
+                "cuFuncGetModule",
+                (*mut Handle, Handle),
+                &mut module,
+                kernel.function as Handle
+            )?;
+        }
         for symbol in global_symbols {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
@@ -4340,8 +4325,27 @@ pub(crate) fn capture_rank(
     } else {
         String::new()
     };
+    let consolidation_note = match linker {
+        None => ", no offline cubin linker found (stateless modules stay standalone)".to_owned(),
+        Some(linker) if consolidation.eligible_modules > 0 => format!(
+            ", {} of {} eligible stateless modules linked into {} fat cubins with {} ({} without a link partner and {} in {} failed link buckets stay standalone{})",
+            consolidation.consolidated_modules,
+            consolidation.eligible_modules,
+            consolidation.fat_cubins,
+            linker.label(),
+            consolidation.singleton_modules,
+            consolidation.fallback_modules,
+            consolidation.failed_buckets,
+            consolidation
+                .first_failure
+                .as_deref()
+                .map(|reason| format!("; first failure: {reason}"))
+                .unwrap_or_default(),
+        ),
+        Some(_) => String::new(),
+    };
     module_phase.finish(format!(
-        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}",
+        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}{consolidation_note}",
         downloader.downloaded
     ));
     let storage_phase = progress.phase(
@@ -7301,6 +7305,45 @@ mod tests {
         for (kernel, function) in kernels.iter().zip(&functions) {
             assert_eq!(kernel.module, function.module);
             assert!(stripped.contains_key(&kernel.module));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn consolidation_remaps_functions_of_deduplicated_modules() -> ExportResult<()> {
+        use cubin::tests::{FixedLinker, executable, two_module_fixture};
+
+        let (mut discovered, mut modules, mut kernels, mut functions) =
+            two_module_fixture(executable(&["ka"]), executable(&["kb"]));
+        discovered.push("duplicate".into());
+        modules.insert("duplicate".into(), Arc::clone(&modules["m0"]));
+        kernels.push(Kernel {
+            function: 3,
+            module: "duplicate".into(),
+            arguments: vec![],
+        });
+        functions.push(wire::Function {
+            module: "duplicate".into(),
+            ..functions[0].clone()
+        });
+
+        deduplicate_discovered_modules(&discovered, &mut modules, &mut kernels, &mut functions)?;
+        assert!(!modules.contains_key("duplicate"));
+        let stats = cubin::consolidate_stateless_modules(
+            &discovered,
+            &mut modules,
+            &mut kernels,
+            &mut functions,
+            &FixedLinker(executable(&["ka", "kb"])),
+        );
+        assert_eq!(stats.consolidated_modules, 2);
+        assert_eq!(modules.len(), 1);
+        let (name, image) = modules.first_key_value().unwrap();
+        let info = cubin::inspect_for_consolidation(image)?;
+        for (kernel, function) in kernels.iter().zip(&functions) {
+            assert_eq!(&kernel.module, name);
+            assert_eq!(&function.module, name);
+            assert!(info.defined_global_functions.contains(&function.symbol));
         }
         Ok(())
     }

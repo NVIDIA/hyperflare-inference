@@ -70,6 +70,28 @@ pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> cr
 pub fn validate_core_parameter_declarations(value: &wire::ModelContract) -> crate::Result<()> {
     protobuf::validate_core_parameter_declarations(value)
 }
+/// Per-thread stack bytes of every function symbol in one ELF64 cubin, computed by the static
+/// analysis core loading applies before sizing `CU_LIMIT_STACK_SIZE`. `None` marks a symbol
+/// whose call tree is not statically bounded; `Err` marks a module core loading rejects as a
+/// whole. Preparation uses it to keep rewritten cubins loadable.
+pub fn cubin_kernel_stack_needs(
+    image: &[u8],
+) -> std::result::Result<std::collections::HashMap<String, Option<u64>>, String> {
+    stack_limit::kernel_stack_needs(image).map(|needs| {
+        needs
+            .into_iter()
+            .map(|(symbol, need)| {
+                (
+                    symbol,
+                    need.filter(|need| !need.uses_vprintf).map(|need| need.bytes),
+                )
+            })
+            .collect()
+    })
+}
+/// Largest per-thread stack bytes of one kernel that automatic `CU_LIMIT_STACK_SIZE` sizing in
+/// core loading accepts; a larger statically bounded requirement fails core loading.
+pub const MAX_KERNEL_STACK_BYTES: u64 = stack_limit::MAX_STACK_LIMIT as u64;
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
 mod publishers;

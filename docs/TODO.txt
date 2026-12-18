@@ -376,3 +376,11 @@
     programmatic edge annotations, compare token ids against the same model
     exported without the option, and record the nsys same-stream overlap. Close
     when the overlap is above the run-to-run noise and the token ids match.
+
+[ ] Qualify export-time fat-cubin linking (docs/core-format-design.md) beyond
+    SM120 TP1: multi-rank exports, SM103 and SM121 exports, and Windows
+    `libnvJitLink` discovery. Only a gemma-4-e2b SM120 TP1 export served by
+    `flare run` and the SM120 linker tests with libnvJitLink 13.2 through 13.5
+    have run. Close when each configuration exports a core whose fat cubins
+    load and serve through `flare run`, or when the configuration is excluded
+    from linking.
