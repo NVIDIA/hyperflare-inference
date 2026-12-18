@@ -50,6 +50,10 @@ impl RequestScheduler {
     }
 
     pub(super) fn record_evictions(&mut self, report: &EvictionReport) {
+        if report.retired.is_empty() {
+            return;
+        }
+        self.bump_planning_revision();
         // A child can itself be compacted later in this report. Resolve later
         // compactions first so lineage and notices name the same descendant.
         let mut retired_heir = HashMap::new();
