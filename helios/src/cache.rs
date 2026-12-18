@@ -895,6 +895,26 @@ impl PrefixCheckpointCache {
         candidates.into_iter().map(|(_, id)| id).collect()
     }
 
+    /// Counts device-VRAM pages (`page_id < device_pages`) held by ready, pinned checkpoints
+    /// outside `exclude_leaf` and its ancestor chain.
+    pub fn pinned_device_pages_excluding(
+        &self,
+        device_pages: u32,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> usize {
+        let excluded = self.demotion_excluded(exclude_leaf);
+        self.nodes
+            .values()
+            .filter(|node| node.ready && node.pins > 0 && !excluded.contains(&node.id))
+            .map(|node| {
+                node.tail_pages
+                    .iter()
+                    .filter(|page| page.0 < device_pages)
+                    .count()
+            })
+            .sum()
+    }
+
     /// Selects the lowest-priority idle, unpinned, GPU-quiescent checkpoint that still holds at
     /// least one device-VRAM page (`page_id < device_pages`), excluding `exclude_leaf` and its
     /// ancestor chain when specified.

@@ -423,9 +423,16 @@ paused or sleeping server (`helios/src/server.rs`,
   with OOM during wake, newly mapped ranges roll back cleanly and backups stay
   intact so `POST /v1/wake_up` can be retried once VRAM is free. Idempotent
   when already awake.
-- `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
-  notifies any attached host store, and returns
+- `POST /v1/cache/reset`: when no requests are active, parked, queued, or
+  preparing images and a host store is attached, discards pending outbound
+  publications and deferred copy-outs,
+  refuses new pool exports with `ExportRefusal::Busy`, and drains active outbound
+  GPU pins and exports for up to 5 s while polling any retiring GPU frames; it
+  then evicts all unpinned GPU prefix-cache checkpoints, notifies any attached
+  host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
+  When requests are active, parked, queued, or preparing images, it skips the
+  outbound-publication discard and blocking drain so live traffic is not stalled.
 
 ## mDNS advertisement
 

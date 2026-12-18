@@ -75,6 +75,9 @@ pub struct ReasoningCut {
 
 const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
 const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
+const CACHE_RESET_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DEVICE_PIN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DEVICE_PIN_WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_micros(250);
 
 fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -675,6 +678,9 @@ struct Incoming {
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
     restore_wait: RestoreWait,
+    /// Deadline for deferring admission while an outbound store copy still holds
+    /// device-VRAM pages that a VRAM-fitting request could otherwise spill to host RAM.
+    device_pin_wait_deadline: Option<std::time::Instant>,
     /// Single-step vocabulary bitmask requested by `prompt.tml_guard` after a
     /// multi-token header/protocol violation. Consumed on the next generated token
     /// so the request immediately returns to unconstrained pipelined decoding.
@@ -692,6 +698,9 @@ enum AdmissionBlock {
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
+    /// Waiting for outbound store copy-out pins to release device-VRAM pages before
+    /// falling back to host-RAM allocation at the deadline.
+    DevicePinWait,
     /// Waiting for an intra-batch shared-prompt leader to finish prompt preparation
     /// and publish its prompt-end checkpoint before admitting into `Restore`.
     GroupLeader(u64),
@@ -703,18 +712,24 @@ impl AdmissionBlock {
     fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
-            Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
+            Self::StoreInbound | Self::DevicePinWait | Self::GroupLeader(_) | Self::KvMigration => {
+                true
+            }
         }
     }
 
     fn is_resource_pressure(self) -> bool {
-        matches!(self, Self::Capacity(_) | Self::StoreInbound | Self::KvMigration)
+        matches!(
+            self,
+            Self::Capacity(_) | Self::StoreInbound | Self::DevicePinWait | Self::KvMigration
+        )
     }
 }
 
 enum AsyncKvMigrationStep {
     Proceed { moved: bool },
     Deferred { moved: bool },
+    WaitForPins { moved: bool },
 }
 
 enum InFlightKvMigration {
@@ -938,6 +953,17 @@ impl Incoming {
             if !self.is_group_follower() {
                 self.blocked = None;
             }
+        }
+    }
+
+    fn poll_device_pin_wait(&mut self, now: std::time::Instant) {
+        if matches!(self.blocked, Some(AdmissionBlock::DevicePinWait))
+            && self
+                .device_pin_wait_deadline
+                .is_some_and(|deadline| now >= deadline)
+            && !self.is_group_follower()
+        {
+            self.blocked = None;
         }
     }
 
@@ -2616,6 +2642,7 @@ impl ModelRuntime {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                device_pin_wait_deadline: None,
                 one_shot_mask: None,
                 fanout_leader: None,
             };
@@ -2820,6 +2847,14 @@ impl CopyoutResources {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OutboundPinCounts {
+    /// Outbound store publications currently holding a GPU checkpoint pin.
+    pinned: usize,
+    /// Early `StoreEvent::SourceReleased` unpins awaiting their matching `StoreEvent::Stored`.
+    released: usize,
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -2832,6 +2867,7 @@ struct Worker<'a> {
     worker_health: Option<&'a AtomicBool>,
     sleep_transitioning: Option<&'a AtomicBool>,
     draining_for_sleep: bool,
+    draining_for_cache_reset: bool,
     scheduler: RequestScheduler,
     omni: Option<OmniDiffusion>,
     admit_diffusion_next: bool,
@@ -2870,7 +2906,9 @@ struct Worker<'a> {
     async_grammar_covers_standard: bool,
     async_grammar_covers_scored: bool,
     store_outbound_in_flight: usize,
+    store_outbound_pins: HashMap<crate::cache::CheckpointId, OutboundPinCounts>,
     offload_background_urgent: bool,
+    device_pin_wait_timeout: std::time::Duration,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     graph_cost_cache: Option<cost_cache::Cache>,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -3013,6 +3051,7 @@ impl<'a> Worker<'a> {
             worker_health: None,
             sleep_transitioning: None,
             draining_for_sleep: false,
+            draining_for_cache_reset: false,
             queue_capacity,
             store: None,
             store_pooled: false,
@@ -3043,7 +3082,9 @@ impl<'a> Worker<'a> {
             async_grammar_covers_standard: false,
             async_grammar_covers_scored: false,
             store_outbound_in_flight: 0,
+            store_outbound_pins: HashMap::new(),
             offload_background_urgent: false,
+            device_pin_wait_timeout: DEVICE_PIN_WAIT_TIMEOUT,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
             graph_cost_cache: None,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -3109,6 +3150,116 @@ impl<'a> Worker<'a> {
             self.offload_background_urgent = urgent;
             executor.set_offload_background_urgent(urgent);
         }
+    }
+
+    fn record_store_outbound_pin(&mut self, checkpoint: crate::cache::CheckpointId) {
+        self.store_outbound_pins.entry(checkpoint).or_default().pinned += 1;
+    }
+
+    fn release_store_source_pin(&mut self, checkpoint: crate::cache::CheckpointId) -> bool {
+        let Some(entry) = self.store_outbound_pins.get_mut(&checkpoint) else {
+            return false;
+        };
+        if entry.pinned == 0 {
+            return false;
+        }
+        entry.pinned -= 1;
+        entry.released += 1;
+        true
+    }
+
+    fn finish_store_outbound_pin(&mut self, checkpoint: crate::cache::CheckpointId) -> bool {
+        let Some(entry) = self.store_outbound_pins.get_mut(&checkpoint) else {
+            return true;
+        };
+        let needs_unpin = if entry.released > 0 {
+            entry.released -= 1;
+            false
+        } else {
+            entry.pinned = entry.pinned.saturating_sub(1);
+            true
+        };
+        if entry.pinned == 0 && entry.released == 0 {
+            self.store_outbound_pins.remove(&checkpoint);
+        }
+        needs_unpin
+    }
+
+    fn clear_store_outbound_pin(&mut self, checkpoint: crate::cache::CheckpointId) {
+        if let Some(entry) = self.store_outbound_pins.get_mut(&checkpoint) {
+            entry.pinned = entry.pinned.saturating_sub(1);
+            if entry.pinned == 0 && entry.released == 0 {
+                self.store_outbound_pins.remove(&checkpoint);
+            }
+        }
+    }
+
+    fn has_outbound_gpu_pins(&self) -> bool {
+        self.store_outbound_pins.values().any(|counts| counts.pinned > 0)
+            || !self.exports.is_empty()
+    }
+
+    fn has_active_work(&self) -> bool {
+        !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.preparing_image.is_some()
+            || self.scheduler.active_request_count() > 0
+            || self.active.iter().any(Option::is_some)
+            || self.scheduler.diffusion_active_count() > 0
+            || self.scheduler.diffusion_retiring_count() > 0
+            || self.omni.as_ref().is_some_and(|omni| {
+                !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
+            })
+    }
+
+    fn drain_outbound_pins_for_cache_reset<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        let mut result = Ok(());
+        if self.has_outbound_gpu_pins() {
+            self.draining_for_cache_reset = true;
+            if executor.has_copy_gate() && !self.offload_background_urgent {
+                self.offload_background_urgent = true;
+                executor.set_offload_background_urgent(true);
+            }
+            let started = std::time::Instant::now();
+            loop {
+                let step_result = (|| -> Result<()> {
+                    while let Some(completion) = executor.poll()? {
+                        if self.scheduler.is_diffusion_submission(completion.fence) {
+                            self.complete_diffusion(completion)?;
+                        } else {
+                            let kind = executor.manifest().graphs[completion.graph_index].kind;
+                            self.complete(kind, completion)?;
+                        }
+                    }
+                    self.poll_kv_migration(executor)?;
+                    self.publish()?;
+                    self.service_store()?;
+                    Ok(())
+                })();
+                if let Err(error) = step_result {
+                    result = Err(error);
+                    break;
+                }
+                if !self.has_outbound_gpu_pins()
+                    || self.stop.load(Ordering::Acquire)
+                    || started.elapsed() >= timeout
+                {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.draining_for_cache_reset = false;
+            self.update_offload_gate_urgency(executor);
+        }
+        self.deferred_stores.clear();
+        self.queue_retry_seq.clear();
+        self.deferred_copyouts.clear();
+        self.yield_capture_priority = false;
+        result
     }
 
     fn check_async_transfers(&self) -> Result<()> {
@@ -3211,8 +3362,9 @@ impl<'a> Worker<'a> {
             if changed_after_demotion_attempt {
                 self.proactive_demotion_exhausted = false;
             }
-            if defer_store {
-                progress |= self.service_store()?;
+            if defer_store && self.service_store()? {
+                progress = true;
+                self.proactive_demotion_exhausted = false;
             }
             if progress {
                 self.update_metrics();
@@ -3321,11 +3473,22 @@ impl<'a> Worker<'a> {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     return Ok(());
                 }
-                let result = self.scheduler.reset_prefix_cache();
-                self.flush_store_evictions();
-                self.update_metrics();
-                let _ = reply.send(result);
-                Ok(())
+                let result = self.handle_cache_reset(executor);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                // Clear worker health BEFORE sending a fatal reply so HTTP handlers never
+                // observe stale healthy=true during unwind.
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result.map(|_| ())
+                } else {
+                    Ok(())
+                }
             }
             AdminCommand::Sleep {
                 level,
@@ -3379,6 +3542,23 @@ impl<'a> Worker<'a> {
             self.draining_for_sleep = false;
         }
         result
+    }
+
+    fn handle_cache_reset<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<crate::execution::CacheResetReport> {
+        // Only discard pending outbound publications and drain outbound GPU pins when no
+        // requests are active, parked, queued, or preparing images, so live traffic is never
+        // frozen and active peer-copy frames cannot stall CopyEngineGate during cache reset.
+        if self.store.is_some() && !self.has_active_work() {
+            let _ = self.scheduler.take_publications();
+            self.drain_outbound_pins_for_cache_reset(executor, CACHE_RESET_DRAIN_TIMEOUT)?;
+        }
+        let report = self.scheduler.reset_prefix_cache()?;
+        self.flush_store_evictions();
+        self.update_metrics();
+        Ok(report)
     }
 
     fn handle_sleep_inner<E: RuntimeExecutor>(
@@ -3744,9 +3924,9 @@ impl<'a> Worker<'a> {
         if self
             .store
             .as_ref()
-            .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            .is_some_and(|store| store.inbound_in_flight() > 0)
             || self.preparing_image.is_some()
-            || self.scheduler.stats().inbound_waiting > 0
+            || self.scheduler.has_inbound_waiting()
             || self.omni.as_ref().is_some_and(|omni| !omni.waiting.is_empty())
             || self.scheduler.diffusion_active_count() > 0
             || self.scheduler.diffusion_retiring_count() > 0
@@ -3764,6 +3944,16 @@ impl<'a> Worker<'a> {
                 .any(|(incoming, _)| incoming.awaits_pool(now))
         {
             std::time::Duration::from_micros(100)
+        } else if self
+            .pending
+            .iter()
+            .any(|request| matches!(request.blocked, Some(AdmissionBlock::DevicePinWait)))
+            || self
+                .parked
+                .iter()
+                .any(|(request, _)| matches!(request.blocked, Some(AdmissionBlock::DevicePinWait)))
+        {
+            DEVICE_PIN_WAIT_POLL_INTERVAL
         } else {
             std::time::Duration::from_millis(2)
         }
@@ -3772,6 +3962,8 @@ impl<'a> Worker<'a> {
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
         self.store_pooled = store.as_ref().is_some_and(|store| store.pooled());
         self.store_in_flight = false;
+        self.store_outbound_in_flight = 0;
+        self.store_outbound_pins.clear();
         if store.is_some() {
             self.scheduler.enable_publications();
             self.scheduler.enable_evictions();
@@ -4283,6 +4475,7 @@ impl<'a> Worker<'a> {
         executor: &mut E,
         spec: &RequestSpec,
         incoming: &Incoming,
+        allow_device_pin_wait: bool,
     ) -> Result<AsyncKvMigrationStep> {
         const PROMOTE_BATCH_PAGES: usize = 256;
         let mut moved_any = false;
@@ -4394,6 +4587,17 @@ impl<'a> Worker<'a> {
                         return Err(error);
                     }
                 }
+            }
+
+            if allow_device_pin_wait
+                && demand.tail_pages <= device_capacity
+                && self.scheduler.free_device_page_count() < demand.tail_pages
+                && self
+                    .scheduler
+                    .pinned_device_page_count_excluding(demand.hit_checkpoint)
+                    > 0
+            {
+                return Ok(AsyncKvMigrationStep::WaitForPins { moved: moved_any });
             }
 
             if promote_possible && let Some(hit_leaf) = demand.hit_checkpoint {
@@ -4522,6 +4726,7 @@ impl<'a> Worker<'a> {
                 }
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
+                incoming.poll_device_pin_wait(now);
             }
             // Full scheduler stats would scan every cached checkpoint on each pass.
             let resources = (
@@ -4607,6 +4812,10 @@ impl<'a> Worker<'a> {
             let grammar_mask_active = incoming.prompt.grammar.is_some() && !use_async_grammar;
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
+            let allow_device_pin_wait = self.has_outbound_gpu_pins()
+                && incoming
+                    .device_pin_wait_deadline
+                    .is_none_or(|deadline| now < deadline);
             let mut moved_any = false;
             if let Some(exec) = executor
                 .as_deref_mut()
@@ -4620,6 +4829,7 @@ impl<'a> Worker<'a> {
                     exec,
                     &spec,
                     &incoming,
+                    allow_device_pin_wait,
                 )? {
                     AsyncKvMigrationStep::Proceed { moved } => {
                         moved_any |= moved;
@@ -4633,6 +4843,25 @@ impl<'a> Worker<'a> {
                     AsyncKvMigrationStep::Deferred { moved } => {
                         progress |= moved;
                         incoming.blocked = Some(AdmissionBlock::KvMigration);
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                        continue;
+                    }
+                    AsyncKvMigrationStep::WaitForPins { moved } => {
+                        progress |= moved;
+                        let newly_blocked =
+                            !matches!(incoming.blocked, Some(AdmissionBlock::DevicePinWait));
+                        incoming
+                            .device_pin_wait_deadline
+                            .get_or_insert_with(|| {
+                                std::time::Instant::now() + self.device_pin_wait_timeout
+                            });
+                        incoming.blocked = Some(AdmissionBlock::DevicePinWait);
+                        if newly_blocked {
+                            progress = true;
+                        }
                         match parked {
                             Some(parked) => self.parked.insert(position, (incoming, parked)),
                             None => self.pending.insert(position, incoming),
@@ -4708,6 +4937,7 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
+            incoming.device_pin_wait_deadline = None;
             if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
                 self.store_in_flight = true;
             }
@@ -4882,6 +5112,7 @@ impl<'a> Worker<'a> {
                 incoming.clear_pool_lookup();
             }
             incoming.restore_wait = RestoreWait::default();
+            incoming.device_pin_wait_deadline = None;
             incoming.notify_admission(Ok(()));
             self.active[slot] = Some(Active {
                 request: handle,
@@ -6175,6 +6406,7 @@ impl<'a> Worker<'a> {
         incoming.fanout_leader = None;
         incoming.clear_pool_lookup();
         incoming.restore_wait = RestoreWait::default();
+        incoming.device_pin_wait_deadline = None;
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
@@ -6503,11 +6735,21 @@ impl<'a> Worker<'a> {
     /// Copy newly ready checkpoints out and apply finished host transfers.
     /// Re-admit the waiters of a failed restore without the host store.
     fn service_store(&mut self) -> Result<bool> {
+        if self.store.is_none() {
+            return Ok(false);
+        }
+        let mut store = self.store.take().expect("store presence checked above");
+        let result = self.service_store_attached(store.as_mut());
+        self.store = Some(store);
+        result
+    }
+
+    fn service_store_attached(
+        &mut self,
+        store: &mut dyn flare_selene::HostStore,
+    ) -> Result<bool> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        let Some(store) = self.store.as_mut() else {
-            return Ok(false);
-        };
         use flare_selene::{PublishedCheckpoint, StoreEvent, StoreOutcome, StoreReason};
         let mut events = Vec::new();
         store.poll(&mut events)?;
@@ -6541,6 +6783,12 @@ impl<'a> Worker<'a> {
         let mut fetched = false;
         for event in events {
             match event {
+                StoreEvent::SourceReleased { checkpoint } => {
+                    if self.release_store_source_pin(checkpoint) {
+                        self.scheduler.unpin_checkpoint(checkpoint)?;
+                        released = true;
+                    }
+                }
                 StoreEvent::Stored {
                     checkpoint, result, ..
                 } => {
@@ -6560,10 +6808,13 @@ impl<'a> Worker<'a> {
                     }
                     self.metrics.host_retry_abandoned[5]
                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
-                    self.scheduler.unpin_checkpoint(checkpoint)?;
-                    released = true;
+                    if self.finish_store_outbound_pin(checkpoint) {
+                        self.scheduler.unpin_checkpoint(checkpoint)?;
+                        released = true;
+                    }
                 }
                 StoreEvent::Deferred { checkpoint, reason } => {
+                    self.clear_store_outbound_pin(checkpoint);
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
                     if let Some((_, existing)) = self
@@ -6602,13 +6853,13 @@ impl<'a> Worker<'a> {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .is_sleeping;
-                    if self.draining_for_sleep || is_sleeping {
+                    if self.draining_for_sleep || self.draining_for_cache_reset || is_sleeping {
                         store.export_refused(export, flare_selene::ExportRefusal::Busy);
                     } else {
                         let next = next_admission(&self.scheduler, &self.parked, &self.pending);
                         serve_export(
                             &mut self.scheduler,
-                            store.as_mut(),
+                            store,
                             &mut self.exports,
                             next,
                             export,
@@ -6643,7 +6894,9 @@ impl<'a> Worker<'a> {
                 .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
             {
                 let clear = match incoming.blocked {
-                    Some(AdmissionBlock::Capacity(_)) => released,
+                    Some(AdmissionBlock::Capacity(_)) | Some(AdmissionBlock::DevicePinWait) => {
+                        released
+                    }
                     Some(AdmissionBlock::StoreInbound) => fetched,
                     Some(AdmissionBlock::GroupLeader(_) | AdmissionBlock::KvMigration) | None => false,
                 };
@@ -6701,9 +6954,11 @@ impl<'a> Worker<'a> {
         self.store_outbound_in_flight = store_stats.outbound_in_flight;
         let retry = current_progress != self.store_progress;
         self.store_progress = current_progress;
-        if self.draining_for_sleep {
+        if self.draining_for_sleep || self.draining_for_cache_reset {
             let _ = self.scheduler.take_publications();
-            self.metrics.store(store.stats());
+            self.store_in_flight =
+                store_stats.inbound_in_flight > 0 || store_stats.outbound_in_flight > 0;
+            self.metrics.store(store_stats);
             for handle in requeued {
                 self.requeue(handle, false);
             }
@@ -6979,6 +7234,7 @@ impl<'a> Worker<'a> {
                         // ordinary publication previously bumped into deferred_stores)
                         // so the latch can never stick true.
                         self.yield_capture_priority = promoted == Some(publication.id);
+                        self.record_store_outbound_pin(publication.id);
                         self.store_outbound_in_flight += 1;
                         progress = true;
                     }
@@ -7719,9 +7975,9 @@ fn admit_with_host_store(
             }
             Err(error) => return Err(error),
         };
-        record_cost_samples(&cost_samples);
-        scheduler.record_host_lookup();
         let Some(ticket) = admitted.ticket else {
+            record_cost_samples(&cost_samples);
+            scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(
                 admitted.handle,
                 Some(LookupOutcome::Admitted),
@@ -7740,15 +7996,22 @@ fn admit_with_host_store(
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
-            return admit_with_checkpoint_accounting(
+            let handle = admit_with_checkpoint_accounting(
                 scheduler,
                 spec,
                 core_parameters,
                 cache_salt,
                 Some(admitted_accounting),
-            )
-            .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
+            )?;
+            record_cost_samples(&cost_samples);
+            scheduler.record_host_lookup();
+            return Ok(HostAdmission::Admitted(
+                handle,
+                Some(LookupOutcome::EnqueueRejected),
+            ));
         }
+        record_cost_samples(&cost_samples);
+        scheduler.record_host_lookup();
         Ok(HostAdmission::Admitted(
             admitted.handle,
             Some(LookupOutcome::Admitted),
@@ -8157,6 +8420,7 @@ mod tests {
             host_lookup_outcome: None,
             pool_plan: None,
             restore_wait: RestoreWait::default(),
+            device_pin_wait_deadline: None,
             one_shot_mask: None,
             fanout_leader: None,
         };

@@ -209,7 +209,10 @@ compaction heirs with refreshed descendant offers. A `PublishedCheckpoint`
 carries up to 256 offered ancestors (nearest first, strictly decreasing tokens),
 complete page chain, tail count, bucket digest, and row slot.
 
-- `Queued` holds one GPU pin until `Stored` or `Deferred`; `Present` requires a
+- `Queued` holds one GPU pin until `SourceReleased`, `Stored`, or `Deferred`
+  (stores that run asynchronous host-side compression emit `SourceReleased` once
+  GPU D2H copy-out finishes so the GPU pin releases before `Stored` arrives);
+  `Present` requires a
   committed local copy (lookup hints never suffice); `Unprofitable` is a
   terminal skip for a disk-only store; `Oversize` covers records (with required
   ancestors) that cannot fit the disk limit.
