@@ -3369,6 +3369,163 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
     }
 
     #[test]
+    fn responses_custom_lark_tools_stop_and_emit_completed_custom_calls() {
+        use crate::{
+            output::{OutputPipeline, Termination},
+            server::protocol::{Encoder, PromptUsage},
+        };
+        const SIMPLE_EXEC_LARK: &str = r"start: /[\s\S]+/";
+        const CODEX_EXEC_LARK: &str = r#"start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/
+"#;
+        const CODEX_BODY: &str = "// @exec:timeout=10\nconsole.log('</div>');\n";
+        let (ds_frontend, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV41);
+        let dsml_id = ds_frontend.tokenizer().token_to_id("｜DSML｜").unwrap();
+        let think_end_id = ds_frontend.tokenizer().token_to_id("</think>").unwrap();
+        for (definition, body) in [
+            (SIMPLE_EXEC_LARK, "echo HELLO"),
+            (CODEX_EXEC_LARK, CODEX_BODY),
+        ] {
+            let decoded = decode(
+                Protocol::Responses,
+                json!({
+                    "input": "Run the command",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "exec_command",
+                            "strict": false,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"cmd": {"type": "string"}}
+                            }
+                        },
+                        {
+                            "type": "custom",
+                            "name": "exec",
+                            "description": "Run a command.",
+                            "format": {
+                                "type": "grammar",
+                                "syntax": "lark",
+                                "definition": definition
+                            }
+                        }
+                    ],
+                    "tool_choice": "auto",
+                    "parallel_tool_calls": false
+                }),
+                false,
+            )
+            .unwrap();
+            let mut prepared = crate::server::request::prepare_inference(
+                &ds_frontend,
+                None,
+                &ds_compiler,
+                &ds_config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            let mut grammar = prepared
+                .prompt
+                .grammar
+                .take()
+                .expect("custom exec Lark tool must compile a generation grammar");
+            let wire = format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"exec\"><｜DSML｜ parameter name=\"input\" string=\"true\">{body}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            );
+            let mut ids = ds_frontend.encode("thought", false).unwrap();
+            ids.push(think_end_id);
+            for (index, part) in wire.split("｜DSML｜").enumerate() {
+                if index > 0 {
+                    ids.push(dsml_id);
+                }
+                if !part.is_empty() {
+                    ids.extend(ds_frontend.encode(part, false).unwrap());
+                }
+            }
+            let eos = *ds_config.eos_token_ids.first().unwrap();
+            for &id in &ids {
+                assert!(
+                    grammar.try_advance_unmasked(id).unwrap(),
+                    "grammar rejected valid custom tool token {id}"
+                );
+            }
+            grammar.sync_mask().unwrap();
+            assert!(
+                grammar.allows(eos),
+                "grammar kept EOS masked after closing </｜DSML｜ calls>"
+            );
+            assert!(
+                grammar.try_advance_unmasked(eos).unwrap() && grammar.is_stopped(),
+                "grammar did not stop on EOS after closing </｜DSML｜ calls>"
+            );
+            let mut decoder = crate::server::output::Decoder::<OutputPipeline>::new(
+                &ds_frontend,
+                &ds_config.eos_token_ids,
+                Some(prepared.output.clone().unwrap()),
+            );
+            let mut encoder = Encoder::new(
+                Protocol::Responses,
+                "resp_1231".into(),
+                "model".into(),
+                1,
+                1,
+                vec![PromptUsage {
+                    tokens: prepared.prompt.tokens.len(),
+                    image_tokens: 0,
+                }],
+                decoded.request.tools.clone(),
+                decoded.request.tool_choice.clone(),
+                decoded.request.parallel_tool_calls,
+                true,
+                decoded.metadata.clone(),
+            );
+            encoder.set_tool_grammars(std::collections::HashMap::from([(
+                "exec".to_owned(),
+                ds_compiler.compile_text("lark", definition).unwrap(),
+            )]));
+            let mut frames = encoder.start();
+            for &id in &ids {
+                let events = decoder.push(id).unwrap();
+                frames.extend(encoder.apply(0, events).unwrap());
+            }
+            let events = decoder.finish(Termination::Eos).unwrap();
+            frames.extend(encoder.apply(0, events).unwrap());
+            frames.extend(
+                encoder
+                    .finish(0, Termination::Eos, ids.len() as u32, 0, None)
+                    .unwrap(),
+            );
+            let event_names: Vec<&str> =
+                frames.iter().filter_map(|frame| frame.event.as_deref()).collect();
+            assert!(
+                event_names.contains(&"response.custom_tool_call_input.done"),
+                "missing custom tool input done event: {event_names:?}"
+            );
+            assert!(
+                event_names.contains(&"response.output_item.done"),
+                "missing output item done event: {event_names:?}"
+            );
+            assert!(
+                event_names.contains(&"response.completed"),
+                "missing response completed event: {event_names:?}"
+            );
+            let output = encoder.response()["output"].as_array().unwrap().clone();
+            let custom_call = output
+                .iter()
+                .find(|item| item["type"] == "custom_tool_call")
+                .expect("missing custom_tool_call output item");
+            assert_eq!(custom_call["input"], body);
+        }
+    }
+
+    #[test]
     fn token_segments_json_schema_and_delimited_args_pipeline_end_to_end() {
         use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding};
         use sha2::{Digest, Sha256};

@@ -608,13 +608,26 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   like `0.20` for `maximum: 0.25`). Under active strict tools, TMLv0 and
   `DELIMITED_ARGS_JSON` recognize declared tool names only.
   Reserved delimiters in top-level raw string parameters are rejected in
-  `const`/`enum` and excluded by generation grammar:
+  `const`/`enum` and excluded by generation grammars, including
+  generation-compiled custom tool regex and Lark terminals (`%import` aliases
+  and `%ignore` spans included):
 
 | Tool syntax | Reserved delimiters in top-level raw string parameters |
 | --- | --- |
-| DeepSeek DSML | `｜DSML｜` control token (schema literals also exclude `｜DSML｜` text) |
+| DeepSeek DSML | `｜DSML｜` control token (schema literals and custom tool regex/Lark terminals also exclude literal `｜DSML｜` text) |
 | Qwen function tags | `</parameter>`, `<parameter=`, `</function>`, `</tool_call>` |
 | GLM argument tags | `</arg_value>`, `</tool_call>` |
+
+  On DSML, Qwen/ChatML, and GLM, generation-compiled custom tool Lark
+  grammars are rewritten so the right frontier of `start` consumes the
+  closing parameter delimiter; syntaxes that only post-validate custom tool
+  grammars keep full `llguidance` Lark compilation. Constructs outside that
+  rewrite subset—`@subgrammar` references, `<special_token>` references, rule
+  attributes (`[stop=...]`, `[suffix=...]`, `[max_tokens=...]`, `[capture]`),
+  `%json`/`%llguidance`/`%override`/`%regex`/`%lark`/`%if` directives,
+  parametric rules or templates, nesting deeper than 64 levels, and rewritten
+  grammars exceeding the 256 KiB composed grammar budget—return HTTP 400
+  (`invalid_grammar`).
 
   Strict calls buffer until validated (no partial SSE; limit/stop omits
   incomplete calls, EOS inside errors). Active strict tools, generation-compiled
