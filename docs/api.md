@@ -793,11 +793,18 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   `unsupported_feature`), `output_format` (`png`, `jpeg`, `webp`; PNG and WebP
   preserve RGBA alpha when the core emits `IMAGE_RGBA_U8`, while JPEG drops
   alpha), `output_compression` (`1..=100`), `stream` (progress/completion SSE),
-  `seed`, `num_inference_steps`, and core-declared `core_parameters` (plus
-  top-level numeric aliases for any declared parameter name, such as
-  `guidance_scale` and `true_cfg_scale`). Unsupported OpenAI Images fields
-  (`quality`, `style`, `background`, `moderation`, `partial_images`,
-  `input_fidelity`) return HTTP 400 `unsupported_feature`.
+  `partial_images` (`0..=3`, requires `stream: true` and a core advertising
+  `flare.preview_images`, emitting `image_generation.partial_image` SSE frames
+  with `partial_image_index` `0..min(partial_images, num_inference_steps)`),
+  `seed`,
+  `num_inference_steps`, and core-declared `core_parameters` (plus top-level
+  numeric aliases for any declared parameter name, such as `guidance_scale` and
+  `true_cfg_scale`). Unsupported OpenAI Images fields (`quality`, `style`,
+  `background`, `moderation`, `input_fidelity`) return HTTP 400
+  `unsupported_feature`; `partial_images > 0` returns HTTP 400
+  `unsupported_feature` on cores without `flare.preview_images` and HTTP 400
+  `invalid_request` when `stream` is not `true` or the value is outside
+  `0..=3`.
 - **`POST /v1/images/edits`.** Enabled when `flare.image_editing` is `true`
   (structural vision support paired with a `DIFFUSION_ENCODE` graph binding
   `IMAGE_FEATURE_SLOT` populated by `VISION` graphs; cores binding direct
@@ -810,9 +817,11 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   prepared resolution nearest the first input image's dimensions. Input images
   exceeding prepared vision patch capacity or the remaining diffusion prompt
   token budget are bicubically downscaled while preserving aspect ratio.
-  Nonempty `mask` inputs and unsupported OpenAI Images fields (`quality`,
-  `style`, `background`, `moderation`, `partial_images`, `input_fidelity`)
-  return HTTP 400 `unsupported_feature`.
+  Supports `partial_images` (`0..=3`) under the same streaming and
+  `flare.preview_images` rules as `/v1/images/generations`, emitting
+  `image_edit.partial_image` SSE frames. Nonempty `mask` inputs and unsupported
+  OpenAI Images fields (`quality`, `style`, `background`, `moderation`,
+  `input_fidelity`) return HTTP 400 `unsupported_feature`.
 - **Negative prompts.** User-supplied `negative_prompt` is intentionally
   unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
   `null`, or empty-string (`""`) `negative_prompt` values are accepted; a

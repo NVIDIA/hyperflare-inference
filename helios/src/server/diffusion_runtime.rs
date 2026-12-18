@@ -727,6 +727,29 @@ pub struct DiffusionRequest {
     pub total_steps: u32,
     pub seed: u64,
     pub core_parameters: CoreParameters,
+    pub partial_images: u8,
+}
+
+/// Maximum number of intermediate preview images permitted per streaming image request.
+pub const MAX_PARTIAL_IMAGES: u8 = 3;
+
+/// Return the 0-based `partial_image_index` when completed denoise `step` (`1..=total_steps`)
+/// should emit a preview for a request asking for `partial_images` (`0..=3`) intermediate images.
+///
+/// For `k = partial_images.min(total_steps)` in `1..=3`, targets
+/// `((i + 1) * total_steps + k) / (k + 1)` are strictly increasing within `1..=total_steps`.
+pub(crate) fn preview_step_index(step: u32, total_steps: u32, partial_images: u8) -> Option<u8> {
+    if partial_images == 0 || total_steps == 0 || step == 0 || step > total_steps {
+        return None;
+    }
+    let k = u32::from(partial_images.min(MAX_PARTIAL_IMAGES)).min(total_steps);
+    for i in 0..k {
+        let target = ((i + 1) * total_steps + k) / (k + 1);
+        if target == step {
+            return Some(i as u8);
+        }
+    }
+    None
 }
 
 /// Decoded `uint8[H, W, C]` (`C = 3` RGB8 or `C = 4` RGBA8) image bytes produced by a `DiffusionDecode` graph.
@@ -756,7 +779,16 @@ pub struct DecodedVideo {
 /// Progress and completion events delivered for one image or video generation item.
 #[derive(Debug)]
 pub enum DiffusionEvent {
-    Progress { step: u32, total_steps: u32 },
+    Progress {
+        step: u32,
+        total_steps: u32,
+    },
+    Preview {
+        step: u32,
+        total_steps: u32,
+        partial_image_index: u8,
+        image: DecodedImage,
+    },
     Completed(DecodedImage),
     CompletedVideo(DecodedVideo),
     Error(Error),
@@ -857,6 +889,21 @@ pub(super) fn validate_diffusion_requests(
                     "num_inference_steps {} is outside supported range {}..={}",
                     req.total_steps, catalog.min_steps, catalog.max_steps
                 ),
+            ));
+        }
+        if req.partial_images > MAX_PARTIAL_IMAGES {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "partial_images {} must be between 0 and {MAX_PARTIAL_IMAGES}",
+                    req.partial_images
+                ),
+            ));
+        }
+        if req.partial_images > 0 && !catalog.supports_preview_for_resolution(req.resolution_index) {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "partial_images is not supported by this model core",
             ));
         }
         if req.prompt_tokens.is_empty() {
@@ -1152,11 +1199,109 @@ pub(super) fn apply_diffusion_completion(
                 if let Some(entry) = active[slot].as_ref()
                     && !entry.incoming.is_cancelled()
                 {
-                    entry.incoming.emit(DiffusionEvent::Progress {
-                        step: event.completed_steps,
-                        total_steps: event.total_steps,
-                    });
-                    scheduler.published_diffusion_output(event.handle, completion.fence)?;
+                    let partial_images = entry.incoming.request.partial_images;
+                    let preview_index = preview_step_index(
+                        event.completed_steps,
+                        event.total_steps,
+                        partial_images,
+                    );
+                    if let Some(partial_image_index) = preview_index {
+                        let preview_result: std::result::Result<DecodedImage, Error> = (|| {
+                            let catalog = scheduler
+                                .diffusion_catalog()
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Completion,
+                                        "completed diffusion lane lacks a diffusion catalog",
+                                    )
+                                })?;
+                            let spec = catalog.preview_output(completion.graph_index).ok_or_else(|| {
+                                Error::execution(
+                                    ExecutionError::Completion,
+                                    "diffusion_denoise completed without declared preview output",
+                                )
+                            })?;
+                            let readback = completion
+                                .outputs
+                                .iter()
+                                .find(|out| out.buffer_name == spec.buffer)
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Completion,
+                                        "diffusion_denoise completed without bound preview output readback",
+                                    )
+                                })?;
+                            let row_bytes = (spec.width as usize)
+                                .checked_mul(spec.height as usize)
+                                .and_then(|px| px.checked_mul(3))
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Completion,
+                                        "diffusion preview image byte length overflow",
+                                    )
+                                })?;
+                            let expected_shape = [
+                                spec.batch_capacity,
+                                spec.height as usize,
+                                spec.width as usize,
+                                3,
+                            ];
+                            let expected_total = spec
+                                .batch_capacity
+                                .checked_mul(row_bytes)
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Completion,
+                                        "diffusion preview buffer byte length overflow",
+                                    )
+                                })?;
+                            if readback.dtype != Dtype::Uint8
+                                || readback.shape != expected_shape
+                                || readback.bytes.len() != expected_total
+                                || event.row >= spec.batch_capacity
+                            {
+                                return Err(Error::execution(
+                                    ExecutionError::Completion,
+                                    "diffusion_denoise preview layout does not match declared contract",
+                                ));
+                            }
+                            let start = event.row * row_bytes;
+                            let end = start + row_bytes;
+                            Ok(DecodedImage {
+                                width: spec.width,
+                                height: spec.height,
+                                channels: 3,
+                                bytes: readback.bytes[start..end].to_vec(),
+                            })
+                        })();
+                        match preview_result {
+                            Ok(image) => {
+                                entry.incoming.emit(DiffusionEvent::Progress {
+                                    step: event.completed_steps,
+                                    total_steps: event.total_steps,
+                                });
+                                entry.incoming.emit(DiffusionEvent::Preview {
+                                    step: event.completed_steps,
+                                    total_steps: event.total_steps,
+                                    partial_image_index,
+                                    image,
+                                });
+                                scheduler.published_diffusion_output(event.handle, completion.fence)?;
+                            }
+                            Err(err) => {
+                                let entry = active[slot].take().unwrap();
+                                let _ = scheduler.cancel_diffusion(entry.handle);
+                                entry.incoming.fail(err);
+                                metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        entry.incoming.emit(DiffusionEvent::Progress {
+                            step: event.completed_steps,
+                            total_steps: event.total_steps,
+                        });
+                        scheduler.published_diffusion_output(event.handle, completion.fence)?;
+                    }
                 }
             }
             GraphKind::DiffusionDecode => {
@@ -3190,9 +3335,22 @@ pub(crate) mod tests {
                             }
                             out
                         } else {
+                            let batch = buf.shape[0];
                             let height = buf.shape[1] as u32;
                             let width = buf.shape[2] as u32;
-                            (self.rgb_generator)(width, height, seed)
+                            if batch <= 1 {
+                                (self.rgb_generator)(width, height, seed)
+                            } else {
+                                let mut out = Vec::with_capacity(buf.nbytes);
+                                for row in 0..batch {
+                                    let row_seed = lanes
+                                        .get(row)
+                                        .and_then(|(s, _)| self.slot_seeds.get(s).copied())
+                                        .unwrap_or(0);
+                                    out.extend_from_slice(&(self.rgb_generator)(width, height, row_seed));
+                                }
+                                out
+                            }
                         };
                         outputs.push(BufferReadback {
                             buffer_name: binding.buffer_name.clone(),
@@ -3673,6 +3831,7 @@ pub(crate) mod tests {
             total_steps: 4,
             seed: 987_654_321,
             core_parameters,
+            partial_images: 0,
         };
 
         // Pack Encode
@@ -3833,6 +3992,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed: 7,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap();
         let event = gens[0].events.recv().await.unwrap();
@@ -4014,6 +4174,7 @@ pub(crate) mod tests {
             total_steps: 4,
             seed: 42,
             core_parameters: BTreeMap::new(),
+            partial_images: 0,
         };
         let active_edit: Vec<Option<&DiffusionRequest>> = vec![Some(&edit_req), None];
         let image_slots = vec![Some(1), None];
@@ -4060,6 +4221,7 @@ pub(crate) mod tests {
             total_steps: 4,
             seed: 43,
             core_parameters: BTreeMap::new(),
+            partial_images: 0,
         };
         let active_t2i: Vec<Option<&DiffusionRequest>> = vec![Some(&t2i_req), None];
         let no_slots = vec![None, None];
@@ -4432,6 +4594,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed: 51,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap();
 
@@ -4443,6 +4606,7 @@ pub(crate) mod tests {
                     assert_eq!(total_steps, 2);
                     progress_steps.push(step);
                 }
+                DiffusionEvent::Preview { .. } => {}
                 DiffusionEvent::Completed(img) => {
                     decoded = Some(img);
                     break;
@@ -4526,6 +4690,7 @@ pub(crate) mod tests {
                 total_steps: 1,
                 seed: 73,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap();
         let mut t2i_decoded = None;
@@ -4613,6 +4778,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }
         };
 
@@ -4693,7 +4859,7 @@ pub(crate) mod tests {
                         done = Some(img);
                         break;
                     }
-                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Progress { .. } | DiffusionEvent::Preview { .. } => {}
                     DiffusionEvent::Error(err) => panic!("unexpected error on req {idx}: {err}"),
                     DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
                 }
@@ -4778,6 +4944,7 @@ pub(crate) mod tests {
                 total_steps: 1,
                 seed,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }
         };
 
@@ -4818,7 +4985,7 @@ pub(crate) mod tests {
                     completed = Some(img);
                     break;
                 }
-                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Progress { .. } | DiffusionEvent::Preview { .. } => {}
                 DiffusionEvent::Error(err) => panic!("survivor failed: {err}"),
                 DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
             }
@@ -4921,6 +5088,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed: 19,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap();
 
@@ -4931,7 +5099,7 @@ pub(crate) mod tests {
                     completed = Some(img);
                     break;
                 }
-                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Progress { .. } | DiffusionEvent::Preview { .. } => {}
                 DiffusionEvent::Error(err) => panic!("unexpected RGBA8 diffusion error: {err}"),
                 DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
             }
@@ -5024,6 +5192,7 @@ pub(crate) mod tests {
             total_steps: 2,
             seed,
             core_parameters: BTreeMap::new(),
+            partial_images: 0,
         }
     }
 
@@ -5808,5 +5977,195 @@ pub(crate) mod tests {
             ));
             let _ = runtime.close();
         }
+    }
+
+    pub(crate) fn test_preview_diffusion_manifest_and_config(
+        core_parameters: Vec<CoreParameter>,
+    ) -> (ExecutionManifest, ModelConfig) {
+        let (mut manifest, mut config) = test_diffusion_manifest_and_config(core_parameters);
+        // Attach IMAGE_PREVIEW_RGB_U8 ([B, 8, 8, 3]) to both 16x16 denoise graphs (indices 1 & 2).
+        for (graph_idx, buf_name, addr) in [
+            (1usize, "preview_16x16_b1", 0x0600_0000usize),
+            (2usize, "preview_16x16_b2", 0x0700_0000usize),
+        ] {
+            let batch = manifest.graphs[graph_idx].batch_capacity;
+            manifest.buffers.push(BufferDescriptor {
+                name: buf_name.into(),
+                address: addr,
+                nbytes: batch * 8 * 8 * 3,
+                dtype: Dtype::Uint8,
+                shape: vec![batch, 8, 8, 3],
+                strides: vec![8 * 8 * 3, 8 * 3, 3, 1],
+            });
+            manifest.graphs[graph_idx].output_bindings.push(OutputReadback {
+                buffer_name: buf_name.into(),
+                rank_zero_only: true,
+            });
+            config.contract.graphs[graph_idx].outputs.push(OutputBinding {
+                buffer: buf_name.into(),
+                kind: OutputKind::ImagePreviewRgbU8,
+                rate_hz: 0,
+                default_variant: false,
+            });
+        }
+        (manifest, config)
+    }
+
+    #[test]
+    fn preview_step_index_is_strictly_increasing_across_step_and_partial_counts() {
+        for total_steps in 1..=64u32 {
+            assert_eq!(preview_step_index(1, total_steps, 0), None);
+            for partial in 1..=MAX_PARTIAL_IMAGES {
+                let mut emitted = Vec::new();
+                for step in 1..=total_steps {
+                    if let Some(idx) = preview_step_index(step, total_steps, partial) {
+                        emitted.push((step, idx));
+                    }
+                }
+                let expected_count = usize::from(partial).min(total_steps as usize);
+                assert_eq!(emitted.len(), expected_count, "total={total_steps} partial={partial}");
+                for (pos, &(step, idx)) in emitted.iter().enumerate() {
+                    assert_eq!(usize::from(idx), pos);
+                    if pos > 0 {
+                        assert!(step > emitted[pos - 1].0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn image_preview_rgb_catalog_validation_and_batched_per_row_delivery() {
+        let (manifest, config) = test_preview_diffusion_manifest_and_config(Vec::new());
+        let caps = CoreCapabilities::from_contract(&config.contract, &manifest).unwrap();
+        assert!(caps.preview_images);
+        let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
+        assert!(catalog.supports_preview_for_resolution(0));
+        assert!(!catalog.supports_preview_for_resolution(1));
+
+        // Inconsistent preview across batch sizes of the same profile must fail catalog creation.
+        let mut bad_manifest = manifest.clone();
+        let mut bad_config = config.clone();
+        bad_manifest.graphs[2].output_bindings.clear();
+        bad_config.contract.graphs[2].outputs.clear();
+        assert!(DiffusionCatalog::from_contract(&bad_manifest, &bad_config.contract).is_err());
+
+        // Declaring IMAGE_PREVIEW_RGB_U8 on a DiffusionDecode graph must be rejected.
+        let mut bad_decode_manifest = manifest.clone();
+        let mut bad_decode_config = config.clone();
+        bad_decode_manifest.buffers.push(BufferDescriptor {
+            name: "bad_decode_preview".into(),
+            address: 0x0800_0000,
+            nbytes: 8 * 8 * 3,
+            dtype: Dtype::Uint8,
+            shape: vec![1, 8, 8, 3],
+            strides: vec![8 * 8 * 3, 8 * 3, 3, 1],
+        });
+        bad_decode_manifest.graphs[4].output_bindings.push(OutputReadback {
+            buffer_name: "bad_decode_preview".into(),
+            rank_zero_only: true,
+        });
+        bad_decode_config.contract.graphs[4].outputs.push(OutputBinding {
+            buffer: "bad_decode_preview".into(),
+            kind: OutputKind::ImagePreviewRgbU8,
+            rate_hz: 0,
+            default_variant: false,
+        });
+        assert!(CoreCapabilities::from_contract(&bad_decode_config.contract, &bad_decode_manifest).is_err());
+
+        let exec_manifest = manifest.clone();
+        let runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            8,
+            64,
+            DiffusionPolicyConfig::default(),
+            move || {
+                Ok(MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(|w, h, seed| vec![(seed & 0xff) as u8; (w * h * 3) as usize]),
+                ))
+            },
+        )
+        .unwrap();
+
+        // Requesting partial_images on resolution 1 (which has no preview output) fails with Feature.
+        let err = runtime
+            .generate(vec![DiffusionRequest {
+                prompt_tokens: vec![1, 2],
+                prompt_positions: Vec::new(),
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 1,
+                total_steps: 2,
+                seed: 5,
+                core_parameters: BTreeMap::new(),
+                partial_images: 1,
+            }])
+            .err()
+            .expect("expected Feature error on resolution without preview");
+        assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
+
+        // Batched n=2 generation with partial_images=2 delivers distinct per-row preview bytes.
+        let mut gens = runtime
+            .generate(vec![
+                DiffusionRequest {
+                    prompt_tokens: vec![1, 2],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 4,
+                    seed: 0x21,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 2,
+                },
+                DiffusionRequest {
+                    prompt_tokens: vec![3, 4],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 4,
+                    seed: 0x42,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 2,
+                },
+            ])
+            .unwrap();
+        for (expected_seed, handle) in [0x21u8, 0x42u8].into_iter().zip(gens.iter_mut()) {
+            let mut previews = Vec::new();
+            let mut final_img = None;
+            while let Some(ev) = handle.events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Preview {
+                        step,
+                        total_steps,
+                        partial_image_index,
+                        image,
+                    } => {
+                        assert_eq!(total_steps, 4);
+                        assert_eq!((image.width, image.height, image.channels), (8, 8, 3));
+                        assert!(image.bytes.iter().all(|&b| b == expected_seed));
+                        previews.push((step, partial_image_index));
+                    }
+                    DiffusionEvent::Completed(img) => {
+                        assert_eq!((img.width, img.height, img.channels), (16, 16, 3));
+                        assert!(img.bytes.iter().all(|&b| b == expected_seed));
+                        final_img = Some(img);
+                        break;
+                    }
+                    DiffusionEvent::CompletedVideo(_) => panic!("unexpected video"),
+                    DiffusionEvent::Error(e) => panic!("unexpected error: {e}"),
+                }
+            }
+            assert_eq!(previews, vec![(2, 0), (3, 1)]);
+            assert!(final_img.is_some());
+        }
+
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
     }
 }

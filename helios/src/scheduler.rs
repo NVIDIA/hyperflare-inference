@@ -5992,6 +5992,7 @@ mod tail_balance_tests {
             }],
             output_buffers: vec!["image".into()],
             audio_outputs: vec![None],
+            preview_outputs: std::collections::HashMap::new(),
             image_variant_count: 1,
             min_steps: 1,
             max_steps: 16,

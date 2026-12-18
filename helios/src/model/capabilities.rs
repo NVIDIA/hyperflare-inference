@@ -171,6 +171,7 @@ impl CoreCapabilities {
             }
             let mut graph_video_idx: Option<usize> = None;
             let mut graph_audio: Option<(AudioOutputSpec, bool)> = None;
+            let mut graph_preview_seen = false;
             for output in &semantics.outputs {
                 match output.kind {
                     OutputKind::TextTokens => {
@@ -208,6 +209,18 @@ impl CoreCapabilities {
                         });
                     }
                     OutputKind::ImagePreviewRgbU8 => {
+                        if descriptor.kind != crate::execution::GraphKind::DiffusionDenoise {
+                            return Err(
+                                "IMAGE_PREVIEW_RGB_U8 output is only valid on diffusion_denoise graphs"
+                                    .into(),
+                            );
+                        }
+                        if graph_preview_seen {
+                            return Err(
+                                "a diffusion_denoise graph may declare at most one IMAGE_PREVIEW_RGB_U8 output"
+                                    .into(),
+                            );
+                        }
                         let buffer = manifest.buffer(&output.buffer)?;
                         output.kind.validate_buffer_layout(
                             descriptor.batch_capacity,
@@ -216,6 +229,11 @@ impl CoreCapabilities {
                             buffer.nbytes,
                             output.rate_hz,
                         )?;
+                        let _ = output
+                            .kind
+                            .image_dimensions(&buffer.shape)
+                            .ok_or("invalid IMAGE_PREVIEW_RGB_U8 output buffer shape")?;
+                        graph_preview_seen = true;
                         preview_images = true;
                     }
                     OutputKind::VideoRgbU8 => {
