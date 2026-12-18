@@ -297,6 +297,9 @@ pub(crate) struct Resident {
     file: Option<File>,
     skip: usize,
     nbytes: usize,
+    // Release the table mapping and file before withdrawing its publication.
+    #[cfg(target_os = "linux")]
+    publication: Option<super::shared_resident::Publication>,
 }
 
 #[cfg(unix)]
@@ -368,9 +371,10 @@ impl ResidentMapping {
             format!("map resident embedding table: {error}")
         })?;
         let mapping = Self { address, nbytes };
-        if writable {
-            mapping.apply_thp_advice(thp)?;
-        }
+        // The advice has to reach the read-only remap too: `MADV_POPULATE_READ`
+        // below builds that remap's page tables, and without the hint here the
+        // population is served by 4 KiB PTEs and the 2 MiB pages are never used.
+        mapping.apply_thp_advice(thp)?;
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
         if !writable
@@ -523,6 +527,47 @@ fn has_resident_seals(seals: i32) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn has_strict_resident_seals(seals: i32) -> bool {
+    seals & RESIDENT_SEALS == RESIDENT_SEALS
+}
+
+/// The one text every Engram loader uses for a cancellation propagated
+/// between workers. Producers and `is_load_cancelled` share this constant so
+/// rewording the message can never silently degrade the originating-error
+/// guarantee that `preferred_load_error` relies on.
+pub(crate) const LOAD_CANCELLED: &str = "resident Engram load cancelled";
+
+fn is_load_cancelled(error: &crate::Error) -> bool {
+    error.to_string().contains(LOAD_CANCELLED)
+}
+
+/// Record the most informative load failure: keep the first error, but let a
+/// real failure replace a propagated cancellation regardless of arrival order.
+pub(crate) fn preferred_load_error(
+    current: &mut Option<crate::Error>,
+    candidate: crate::Error,
+) {
+    if current.as_ref().is_none_or(|existing| {
+        is_load_cancelled(existing) && !is_load_cancelled(&candidate)
+    }) {
+        *current = Some(candidate);
+    }
+}
+
+/// The write-seal strength a descriptor receiver requires from a shared plane.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SealPolicy {
+    /// Strict `F_SEAL_WRITE`. Receivers in independent processes must never
+    /// obtain a writable alias of the memory backing their immutable slice;
+    /// `F_SEAL_FUTURE_WRITE` would leave pre-existing writable aliases live.
+    StrictWriteSealed,
+    /// `F_SEAL_WRITE` or `F_SEAL_FUTURE_WRITE`. In-process receivers share
+    /// planes whose writable mappings were already unmapped before sealing.
+    ResidentSealed,
+}
+
 impl Resident {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_plane_cancel(
@@ -534,6 +579,7 @@ impl Resident {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
     ) -> Result<Self> {
         let readers = readers.clamp(1, MAX_LOAD_READERS);
         let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
@@ -563,6 +609,12 @@ impl Resident {
                 )
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(sharing) = sharing {
+            return Self::load_shared(
+                files, plane, thp, progress_phase, progress_bytes, cancel, sharing, fill,
+            );
+        }
         Self::initialize_private(plane, thp, fill)
     }
 
@@ -592,7 +644,7 @@ impl Resident {
             let run_worker = |reader: usize| -> Result<()> {
                 let _permit = budget.map(LoaderBudget::acquire);
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err("resident Engram load cancelled".into());
+                    return Err(LOAD_CANCELLED.into());
                 }
                 // Direct I/O requires BLOCK-aligned buffers, offsets, and read lengths.
                 let bounce = Aligned::new(LOAD_CHUNK + 2 * BLOCK)?;
@@ -600,7 +652,7 @@ impl Resident {
                     (reader * LOAD_CHUNK..seg_nbytes).step_by(worker_count * LOAD_CHUNK)
                 {
                     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                        return Err("resident Engram load cancelled".into());
+                        return Err(LOAD_CANCELLED.into());
                     }
                     let needed = LOAD_CHUNK.min(seg_nbytes - begin);
                     let raw_start = seg_offset
@@ -654,8 +706,35 @@ impl Resident {
                         workers.push(
                             std::thread::Builder::new()
                                 .name(format!("flare-table-loader-{reader}"))
-                                .spawn_scoped(scope, move || run_worker(reader))
-                                .map_err(|e| format!("start resident Engram loader: {e}"))?,
+                                .spawn_scoped(scope, move || {
+                                    // Store cancellation the moment a worker fails or
+                                    // panics so neither the sibling workers nor the
+                                    // other plane wait for an in-order join to learn
+                                    // about it.
+                                    let result = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| run_worker(reader)),
+                                    )
+                                    .unwrap_or_else(|_| {
+                                        if let Some(flag) = cancel {
+                                            flag.store(true, Ordering::Release);
+                                        }
+                                        Err("resident Engram loader panicked".into())
+                                    });
+                                    if result.is_err() {
+                                        if let Some(flag) = cancel {
+                                            flag.store(true, Ordering::Release);
+                                        }
+                                    }
+                                    result
+                                })
+                                .map_err(|e| {
+                                    // A spawn failure must cancel the workers already
+                                    // started before the scope joins them.
+                                    if let Some(flag) = cancel {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                    format!("start resident Engram loader: {e}")
+                                })?,
                         );
                     }
                     let mut first_err: Option<crate::Error> = None;
@@ -666,17 +745,16 @@ impl Resident {
                                 if let Some(c) = cancel {
                                     c.store(true, Ordering::Release);
                                 }
-                                if first_err.is_none() {
-                                    first_err = Some(err);
-                                }
+                                preferred_load_error(&mut first_err, err);
                             }
                             Err(_) => {
                                 if let Some(c) = cancel {
                                     c.store(true, Ordering::Release);
                                 }
-                                if first_err.is_none() {
-                                    first_err = Some("resident Engram loader panicked".into());
-                                }
+                                preferred_load_error(
+                                    &mut first_err,
+                                    "resident Engram loader panicked".into(),
+                                );
                             }
                         }
                     }
@@ -738,7 +816,7 @@ impl Resident {
             let _permit = budget.map(LoaderBudget::acquire);
             for begin in (reader * LOAD_CHUNK..extent).step_by(worker_count * LOAD_CHUNK) {
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err("resident Engram load cancelled".into());
+                    return Err(LOAD_CANCELLED.into());
                 }
                 let nbytes = LOAD_CHUNK.min(extent - begin);
                 let source = offset
@@ -774,8 +852,34 @@ impl Resident {
                 workers.push(
                     std::thread::Builder::new()
                         .name(format!("flare-table-loader-{reader}"))
-                        .spawn_scoped(scope, move || run_worker(reader))
-                        .map_err(|e| format!("start resident Engram loader: {e}"))?,
+                        .spawn_scoped(scope, move || {
+                            // Store cancellation the moment a worker fails or panics
+                            // so neither the sibling workers nor the other plane wait
+                            // for an in-order join to learn about it.
+                            let result = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| run_worker(reader)),
+                            )
+                            .unwrap_or_else(|_| {
+                                if let Some(flag) = cancel {
+                                    flag.store(true, Ordering::Release);
+                                }
+                                Err("resident Engram loader panicked".into())
+                            });
+                            if result.is_err() {
+                                if let Some(flag) = cancel {
+                                    flag.store(true, Ordering::Release);
+                                }
+                            }
+                            result
+                        })
+                        .map_err(|e| {
+                            // A spawn failure must cancel the workers already
+                            // started before the scope joins them.
+                            if let Some(flag) = cancel {
+                                flag.store(true, Ordering::Release);
+                            }
+                            format!("start resident Engram loader: {e}")
+                        })?,
                 );
             }
             let mut first_err: Option<crate::Error> = None;
@@ -786,17 +890,16 @@ impl Resident {
                         if let Some(c) = cancel {
                             c.store(true, Ordering::Release);
                         }
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
+                        preferred_load_error(&mut first_err, err);
                     }
                     Err(_) => {
                         if let Some(c) = cancel {
                             c.store(true, Ordering::Release);
                         }
-                        if first_err.is_none() {
-                            first_err = Some("resident Engram loader panicked".into());
-                        }
+                        preferred_load_error(
+                            &mut first_err,
+                            "resident Engram loader panicked".into(),
+                        );
                     }
                 }
             }
@@ -849,6 +952,60 @@ impl Resident {
         })
     }
 
+    /// Create the exclusive memfd backing for a resident plane.
+    #[cfg(unix)]
+    fn create_backing(extent: usize) -> Result<File> {
+        let descriptor = unsafe {
+            libc::memfd_create(
+                c"flare-embedding-table".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if descriptor < 0 {
+            return Err(format!(
+                "create resident embedding table: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        // The descriptor is newly created and owned exclusively until published.
+        let backing = unsafe { File::from_raw_fd(descriptor) };
+        backing
+            .set_len(extent as u64)
+            .map_err(|e| format!("size resident embedding table: {e}"))?;
+        Ok(backing)
+    }
+
+    /// Fill, unmap and strictly seal a shared plane's memfd under the caller's
+    /// population lock, returning the sealed descriptor before any read-only
+    /// mapping. Publication and the publisher's own page-table populate happen
+    /// in the caller after the lock is released, mirroring the attach path.
+    #[cfg(target_os = "linux")]
+    fn seal_shared_plane(
+        plane: &Plane,
+        thp: ThpAdvice,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<File> {
+        let skip = plane.resident_skip();
+        let required = skip
+            .checked_add(plane.nbytes)
+            .ok_or("resident Engram plane exceeds host range")?;
+        let extent = plane.resident_bytes()?;
+        let backing = Self::create_backing(extent)?;
+        let storage = ResidentMapping::new(&backing, extent, true, thp)?;
+        fill(storage.address, extent, required)?;
+        // F_SEAL_WRITE excludes writable aliases in every process. Unmap
+        // before sealing; the sealed read-only remap below rebuilds the
+        // publisher's own page tables once the population lock is released.
+        drop(storage);
+        seal_resident_seals(&backing, RESIDENT_SEALS)?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(LOAD_CANCELLED.into());
+        }
+        Ok(backing)
+    }
+
     fn initialize(
         plane: &Plane,
         thp: ThpAdvice,
@@ -883,24 +1040,7 @@ impl Resident {
         let (storage, backing) = if private {
             (ResidentMapping::anonymous(extent, thp)?, None)
         } else {
-            let descriptor = unsafe {
-                libc::memfd_create(
-                    c"flare-embedding-table".as_ptr(),
-                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-                )
-            };
-            if descriptor < 0 {
-                return Err(format!(
-                    "create resident embedding table: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into());
-            }
-            // The descriptor is newly created and owned exclusively until published.
-            let backing = unsafe { File::from_raw_fd(descriptor) };
-            backing
-                .set_len(extent as u64)
-                .map_err(|e| format!("size resident embedding table: {e}"))?;
+            let backing = Self::create_backing(extent)?;
             let storage = ResidentMapping::new(&backing, extent, true, thp)?;
             (storage, Some(backing))
         };
@@ -916,6 +1056,8 @@ impl Resident {
             None => {
                 storage.make_read_only()?;
                 Ok(Self {
+                    #[cfg(target_os = "linux")]
+                    publication: None,
                     storage,
                     file: None,
                     skip,
@@ -931,6 +1073,7 @@ impl Resident {
                     storage.make_read_only()?;
                     seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
                     Ok(Self {
+                        publication: None,
                         storage,
                         file: Some(backing),
                         skip,
@@ -957,11 +1100,34 @@ impl Resident {
 
     #[cfg(unix)]
     pub(super) fn from_shared(file: File, plane: &Plane) -> Result<Self> {
+        Self::map_resident_descriptor(
+            file,
+            plane,
+            ThpAdvice::Default,
+            SealPolicy::ResidentSealed,
+        )
+    }
+
+    /// Verify a received descriptor's seal policy and extent without mapping
+    /// it. Callers that release the population lock before mapping run this
+    /// first: the kernel-held seals keep the attached bytes immutable for the
+    /// remaining lifetime of the descriptor, so the check stays valid outside
+    /// the lock.
+    #[cfg(unix)]
+    fn verify_resident_descriptor(
+        file: &File,
+        plane: &Plane,
+        policy: SealPolicy,
+    ) -> Result<usize> {
+        // SAFETY: File owns the live descriptor and F_GET_SEALS takes no third argument.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals < 0 || !has_resident_seals(seals) {
+        let sealed = match policy {
+            SealPolicy::StrictWriteSealed => has_strict_resident_seals(seals),
+            SealPolicy::ResidentSealed => has_resident_seals(seals),
+        };
+        if seals < 0 || !sealed {
             return Err("resident embedding table must have immutable size and contents".into());
         }
-        let skip = plane.resident_skip();
         let extent = plane.resident_bytes()?;
         if file
             .metadata()
@@ -971,12 +1137,90 @@ impl Resident {
         {
             return Err("shared resident embedding table extent differs from its plane".into());
         }
+        Ok(extent)
+    }
+
+    #[cfg(unix)]
+    fn map_resident_descriptor(
+        file: File,
+        plane: &Plane,
+        thp: ThpAdvice,
+        policy: SealPolicy,
+    ) -> Result<Self> {
+        let extent = Self::verify_resident_descriptor(&file, plane, policy)?;
+        let skip = plane.resident_skip();
         Ok(Self {
-            storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
+            #[cfg(target_os = "linux")]
+            publication: None,
+            storage: ResidentMapping::new(&file, extent, false, thp)?,
             file: Some(file),
             skip,
             nbytes: plane.nbytes,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn load_shared(
+        files: &[Arc<File>],
+        plane: &Plane,
+        thp: ThpAdvice,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        sharing: &super::SharedResident,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
+        let directory = sharing
+            .plane(files, plane, cancel)
+            .map_err(|error| format!("lock shared embedding plane: {error}"))?;
+        let shared = directory
+            .discover(cancel)
+            .map_err(|error| format!("find shared embedding plane: {error}"))?;
+        // Any live mapping can serve the descriptor to a later replica.
+        let resident = if let Some(file) = shared {
+            // The kernel-held seals survive the descriptor transfer, so only
+            // the identity check and endpoint publication need the lock.
+            // Releasing it before mapping lets concurrent attaching replicas
+            // populate their page tables in parallel.
+            Self::verify_resident_descriptor(&file, plane, SealPolicy::StrictWriteSealed)?;
+            let publication = directory
+                .publish(&file)
+                .map_err(|error| format!("publish shared embedding plane: {error}"))?;
+            drop(directory);
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(LOAD_CANCELLED.into());
+            }
+            let mut resident =
+                Self::map_resident_descriptor(file, plane, thp, SealPolicy::StrictWriteSealed)?;
+            let extent = plane.resident_bytes()? as u64;
+            if let Some(phase) = progress_phase {
+                phase.advance_bytes(extent);
+            }
+            if let Some(bytes) = progress_bytes {
+                bytes.fetch_add(extent, Ordering::Relaxed);
+            }
+            resident.publication = Some(publication);
+            resident
+        } else {
+            // Same lock discipline as the attach branch: fill, unmap and seal
+            // under the exclusive lock, publish, release the lock, and only
+            // then populate the publisher's own page tables, so a sibling's
+            // failure never waits on a populate held behind the flock.
+            let file = Self::seal_shared_plane(plane, thp, cancel, fill)?;
+            let publication = directory
+                .publish(&file)
+                .map_err(|error| format!("publish shared embedding plane: {error}"))?;
+            drop(directory);
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(LOAD_CANCELLED.into());
+            }
+            let mut resident =
+                Self::map_resident_descriptor(file, plane, thp, SealPolicy::StrictWriteSealed)?;
+            resident.publication = Some(publication);
+            resident
+        };
+        Ok(resident)
     }
 
     /// The shareable memfd of this plane, or `None` for a process-private plane.
@@ -3020,6 +3264,8 @@ impl Reader {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
     }
 
@@ -3052,6 +3298,8 @@ impl Reader {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
     }
 
@@ -3071,6 +3319,7 @@ impl Reader {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
     ) -> Result<Self> {
         Self::from_files_impl(
             files,
@@ -3088,6 +3337,8 @@ impl Reader {
             progress_phase,
             progress_bytes,
             cancel,
+            #[cfg(target_os = "linux")]
+            sharing,
         )
     }
 
@@ -3108,6 +3359,7 @@ impl Reader {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
     ) -> Result<Self> {
         if resident && !matches!(row_cache, RowCacheInit::Disabled) {
             return Err("embedding row cache requires disk table storage".into());
@@ -3125,38 +3377,69 @@ impl Reader {
                 // Load weights and scales planes concurrently while respecting the shared
                 // aggregate loader concurrency budget.
                 let plane_readers = (load_readers / 2).max(1);
-                let (weights, scales) =
-                    std::thread::scope(|scope| -> Result<(Resident, Resident)> {
-                        let scale_handle = std::thread::Builder::new()
-                            .name("flare-table-scales".into())
-                            .spawn_scoped(scope, move || {
-                                Resident::load_plane_cancel(
-                                    files,
-                                    scale_plane,
-                                    thp,
-                                    plane_readers,
-                                    budget,
-                                    progress_phase,
-                                    progress_bytes,
-                                    cancel,
-                                )
-                            })
-                            .map_err(|e| format!("start resident Engram scales loader: {e}"))?;
-                        let weights = Resident::load_plane_cancel(
+                let local_cancel = std::sync::atomic::AtomicBool::new(false);
+                let cancel = cancel.unwrap_or(&local_cancel);
+                let first_failure = std::sync::OnceLock::new();
+                let load_plane = |plane: &Plane, name| {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Resident::load_plane_cancel(
                             files,
-                            &planes.weights,
+                            plane,
                             thp,
                             plane_readers,
                             budget,
                             progress_phase,
                             progress_bytes,
-                            cancel,
-                        );
-                        let scales = scale_handle
-                            .join()
-                            .map_err(|_| "resident Engram scales loader panicked")?;
+                            Some(cancel),
+                            #[cfg(target_os = "linux")]
+                            sharing,
+                        )
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(format!("resident Engram {name} loader panicked").into())
+                    });
+                    if result.is_err() {
+                        first_failure.get_or_init(|| name);
+                        cancel.store(true, Ordering::Release);
+                    }
+                    result
+                };
+                let (weights, scales) = std::thread::scope(|scope| -> Result<_> {
+                    let scale_handle = std::thread::Builder::new()
+                        .name("flare-table-scales".into())
+                        .spawn_scoped(scope, || load_plane(scale_plane, "scales"))
+                        .map_err(|e| {
+                            // A spawn failure must cancel the weights plane
+                            // and every sibling loader before the scope joins.
+                            cancel.store(true, Ordering::Release);
+                            format!("start resident Engram scales loader: {e}")
+                        })?;
+                    let weights = load_plane(&planes.weights, "weights");
+                    let scales = scale_handle
+                        .join()
+                        .map_err(|_| "resident Engram scales loader panicked")?;
+                    // Report the originating failure rather than a sibling
+                    // interrupted by its cancellation; the plane that failed on
+                    // its own merits is the origin, with first registration as
+                    // the tie-breaker when both failed independently.
+                    let self_failed = |result: &Result<Resident>| {
+                        result
+                            .as_ref()
+                            .err()
+                            .is_some_and(|error| !is_load_cancelled(error))
+                    };
+                    let report_scales = if self_failed(&scales) != self_failed(&weights) {
+                        self_failed(&scales)
+                    } else {
+                        first_failure.get() == Some(&"scales")
+                    };
+                    if report_scales {
+                        let scales = scales?;
+                        Ok((weights?, scales))
+                    } else {
                         Ok((weights?, scales?))
-                    })?;
+                    }
+                })?;
                 Data::Ram(Arc::new(weights), Some(Arc::new(scales)))
             } else {
                 let weights = Resident::load_plane_cancel(
@@ -3168,7 +3451,18 @@ impl Reader {
                     progress_phase,
                     progress_bytes,
                     cancel,
-                )?;
+                    #[cfg(target_os = "linux")]
+                    sharing,
+                )
+                .map_err(|error| {
+                    // A weights-only table must cancel sibling tables and rank
+                    // groups as soon as it fails, not only when its handle is
+                    // joined by the coordinator.
+                    if let Some(flag) = cancel {
+                        flag.store(true, Ordering::Release);
+                    }
+                    error
+                })?;
                 Data::Ram(Arc::new(weights), None)
             }
         } else {
@@ -3185,6 +3479,8 @@ impl Reader {
                         progress_phase,
                         progress_bytes,
                         cancel,
+                        #[cfg(target_os = "linux")]
+                        None,
                     )?);
                     stats.resident_scale_bytes.fetch_add(
                         scale_plane.resident_bytes()? as u64,
@@ -3727,6 +4023,497 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preferred_load_error_prefers_real_failures_over_cancellation() {
+        use super::preferred_load_error;
+        let cancelled: crate::Error = LOAD_CANCELLED.into();
+        let disk: crate::Error = "resident Engram read at 0: Input/output error".into();
+        let mut first: Option<crate::Error> = None;
+        preferred_load_error(&mut first, cancelled);
+        preferred_load_error(&mut first, disk.clone());
+        assert_eq!(
+            first.unwrap().to_string(),
+            "resident Engram read at 0: Input/output error"
+        );
+        let mut first: Option<crate::Error> = None;
+        preferred_load_error(&mut first, disk);
+        preferred_load_error(&mut first, LOAD_CANCELLED.into());
+        assert_eq!(
+            first.unwrap().to_string(),
+            "resident Engram read at 0: Input/output error"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod shared_process {
+        use super::*;
+        use std::{
+            io::Read,
+            os::unix::{
+                fs::{DirBuilderExt, MetadataExt},
+                net::UnixListener,
+            },
+            process::{Child, Command, Stdio},
+            time::{Duration, Instant, SystemTime},
+        };
+
+        // These variables select a child test harness role. Serving never reads them.
+        const CHILD_DIRECTORY: &str = "FLARE_TEST_SHARED_EMBEDDING_DIRECTORY";
+        const CHILD_ID: &str = "FLARE_TEST_SHARED_EMBEDDING_CHILD";
+        const TIMEOUT: Duration = Duration::from_secs(15);
+
+        struct Fixture {
+            path: std::path::PathBuf,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let timestamp = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let path =
+                    Path::new("/tmp").join(format!("fl-{:x}-{timestamp:x}", std::process::id()));
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .unwrap();
+                let mut bytes = vec![42; 2 * BLOCK];
+                bytes[BLOCK..].fill(17);
+                std::fs::write(path.join("core"), bytes).unwrap();
+                Self { path }
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn inputs(path: &Path) -> (Vec<Arc<File>>, Planes, super::super::super::SharedResident) {
+            let files = vec![Arc::new(File::open(path.join("core")).unwrap())];
+            let planes = Planes::two(
+                Plane::single(0, 0, 32, 8),
+                Plane::single(0, BLOCK as u64, 16, 4),
+            );
+            let sharing = super::super::super::SharedResident::new(path, [37; 32]).unwrap();
+            (files, planes, sharing)
+        }
+
+        fn load(path: &Path) -> (Reader, String) {
+            let (files, planes, sharing) = inputs(path);
+            let mut reader = Reader::from_files_with_progress_cancel(
+                &files,
+                &planes,
+                true,
+                RowCacheInit::Disabled,
+                3,
+                Arc::default(),
+                1,
+                false,
+                ThpAdvice::Default,
+                2,
+                None,
+                None,
+                None,
+                None,
+                Some(&sharing),
+            )
+            .unwrap();
+            let mut bytes = [0; 24];
+            reader.gather(&planes, &[0, 2], &mut bytes).unwrap();
+            assert_eq!(&bytes[..16], &[42; 16]);
+            assert_eq!(&bytes[16..], &[17; 8]);
+            let Data::Ram(weights, Some(scales)) = &reader.data else {
+                panic!("expected resident weight and scale planes");
+            };
+            let identity = [weights, scales].map(|plane| {
+                let metadata = plane
+                    .file
+                    .as_ref()
+                    .expect("memfd-backed plane")
+                    .metadata()
+                    .unwrap();
+                (metadata.dev(), metadata.ino())
+            });
+            assert_ne!(identity[0], identity[1]);
+            (reader, format!("{identity:?}"))
+        }
+
+        fn start(path: &Path, id: &str) -> Child {
+            let name = concat!(
+                module_path!(),
+                "::independent_replicas_share_after_publisher_exit"
+            )
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .unwrap();
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD_DIRECTORY, path)
+                .env(CHILD_ID, id)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        }
+
+        fn ready(path: &Path, id: &str, child: &mut Child) -> String {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                match std::fs::read_to_string(path.join(id)) {
+                    Ok(identity) => return identity,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("read replica result: {error}"),
+                }
+                assert!(child.try_wait().unwrap().is_none(), "replica {id} exited");
+                assert!(Instant::now() < deadline, "replica {id} did not attach");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[derive(Default)]
+        struct ObservedReplicas {
+            generations: Vec<String>,
+            mapped: [usize; 3],
+        }
+
+        impl ObservedReplicas {
+            fn transition(&mut self, replica: usize, identity: Option<&str>) {
+                let before = self.projection();
+                let action = if let Some(identity) = identity {
+                    let generation = self.generations.iter().position(|known| known == identity);
+                    self.mapped[replica] = if let Some(index) = generation {
+                        index + 1
+                    } else {
+                        self.generations.push(identity.to_owned());
+                        self.generations.len()
+                    };
+                    1
+                } else {
+                    self.mapped[replica] = 0;
+                    2
+                };
+                println!(
+                    "SHARED_RESIDENT_EDGE [{before:?}, [{action}, {}, 0], {:?}]",
+                    replica + 1,
+                    self.projection()
+                );
+            }
+
+            fn projection(&self) -> [usize; 4] {
+                let [first, second, replacement] = self.mapped;
+                [self.generations.len(), first, second, replacement]
+            }
+        }
+
+        #[test]
+        fn independent_replicas_share_after_publisher_exit() {
+            if let Some(path) = std::env::var_os(CHILD_DIRECTORY) {
+                let path = Path::new(&path);
+                let id = std::env::var(CHILD_ID).unwrap();
+                let deadline = Instant::now() + TIMEOUT;
+                while !path.join("start").exists() {
+                    assert!(Instant::now() < deadline, "missing replica start signal");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let (reader, identity) = load(path);
+                let result = path.join(format!("{id}.tmp"));
+                std::fs::write(&result, identity).unwrap();
+                std::fs::rename(result, path.join(id)).unwrap();
+                let _ = std::io::stdin().read(&mut [0]);
+                drop(reader);
+                return;
+            }
+
+            let fixture = Fixture::new();
+            let mut observed = ObservedReplicas::default();
+            let mut first = start(&fixture.path, "first");
+            std::fs::write(fixture.path.join("start"), []).unwrap();
+            let identity = ready(&fixture.path, "first", &mut first);
+            observed.transition(0, Some(&identity));
+            let mut second = start(&fixture.path, "second");
+            let second_identity = ready(&fixture.path, "second", &mut second);
+            observed.transition(1, Some(&second_identity));
+            assert_eq!(identity, second_identity);
+
+            first.kill().unwrap();
+            assert!(!first.wait().unwrap().success());
+            observed.transition(0, None);
+            let mut replacement = start(&fixture.path, "replacement");
+            let replacement_identity = ready(&fixture.path, "replacement", &mut replacement);
+            observed.transition(2, Some(&replacement_identity));
+            assert_eq!(identity, replacement_identity);
+            assert!(second.try_wait().unwrap().is_none());
+            drop(replacement.stdin.take());
+            assert!(replacement.wait().unwrap().success());
+            observed.transition(2, None);
+            drop(second.stdin.take());
+            assert!(second.wait().unwrap().success());
+            observed.transition(1, None);
+        }
+
+        #[test]
+        fn concurrent_cold_replicas_share_both_planes() {
+            let fixture = Fixture::new();
+            let mut first = start(&fixture.path, "first");
+            let mut second = start(&fixture.path, "second");
+            std::fs::write(fixture.path.join("start"), []).unwrap();
+            let identity = ready(&fixture.path, "first", &mut first);
+            assert_eq!(identity, ready(&fixture.path, "second", &mut second));
+
+            drop(first.stdin.take());
+            drop(second.stdin.take());
+            assert!(first.wait().unwrap().success());
+            assert!(second.wait().unwrap().success());
+        }
+
+        #[test]
+        fn stalled_peer_allows_reuse_but_never_a_duplicate_table() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            // The unresponsive socket sorts before real publishers.
+            let stalled = UnixListener::bind(directory.path().join("0.sock")).unwrap();
+            assert!(matches!(directory.discover(None), Err(error) if
+                matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)));
+            drop(directory);
+            drop(stalled);
+
+            let (owner, identity) = load(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            let stalled = UnixListener::bind(directory.path().join("0.sock")).unwrap();
+            drop(directory);
+            let (_follower, follower_identity) = load(&fixture.path);
+            assert_eq!(follower_identity, identity);
+            drop((stalled, owner));
+        }
+
+        #[test]
+        fn peer_exit_during_descriptor_exchange_allows_population() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            let path = directory.path().join("departing.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    drop(listener);
+                    drop(stream);
+                });
+                assert!(directory.discover(None).unwrap().is_none());
+            });
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn unsealed_published_plane_is_rejected() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            // Publish an unsealed file of exactly the plane's resident extent
+            // so the seal check is the only rejection reason: a mutation that
+            // bypasses the guard must be caught by the guard itself, not by
+            // the extent validation that follows it.
+            let unsealed = File::create(fixture.path.join("unsealed-plane")).unwrap();
+            unsealed
+                .set_len(planes.weights.resident_bytes().unwrap() as u64)
+                .unwrap();
+            let _bad_publication = directory.publish(&unsealed).unwrap();
+            drop(directory);
+            let result = Reader::from_files_with_progress_cancel(
+                &files,
+                &planes,
+                true,
+                RowCacheInit::Disabled,
+                3,
+                Arc::default(),
+                1,
+                false,
+                ThpAdvice::Default,
+                2,
+                None,
+                None,
+                None,
+                None,
+                Some(&sharing),
+            );
+            assert!(
+                matches!(result, Err(error) if error.to_string().contains("immutable size and contents")),
+                "shared descriptor must be rejected by the immutable seal check"
+            );
+        }
+
+        #[test]
+        fn partially_sealed_published_plane_is_rejected() {
+            use std::os::fd::FromRawFd;
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            // A memfd sealed with everything except F_SEAL_WRITE: fcntl
+            // F_GET_SEALS succeeds, so this rejection can only come from the
+            // seal-bit arm rather than the fcntl-error arm that the unsealed
+            // publication exercises.
+            let descriptor = unsafe {
+                libc::memfd_create(
+                    c"helios-partial-seal-test".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            assert!(descriptor >= 0);
+            let partial = unsafe { File::from_raw_fd(descriptor) };
+            partial
+                .set_len(planes.weights.resident_bytes().unwrap() as u64)
+                .unwrap();
+            const PARTIAL_SEALS: i32 = libc::F_SEAL_FUTURE_WRITE
+                | libc::F_SEAL_GROW
+                | libc::F_SEAL_SHRINK
+                | libc::F_SEAL_SEAL;
+            assert_eq!(
+                unsafe { libc::fcntl(partial.as_raw_fd(), libc::F_ADD_SEALS, PARTIAL_SEALS) },
+                0
+            );
+            let seals = unsafe { libc::fcntl(partial.as_raw_fd(), libc::F_GET_SEALS) };
+            assert!(
+                seals >= 0 && seals & RESIDENT_SEALS != RESIDENT_SEALS,
+                "partial seals: {seals:#b}"
+            );
+            let _bad_publication = directory.publish(&partial).unwrap();
+            drop(directory);
+            let result = Reader::from_files_with_progress_cancel(
+                &files,
+                &planes,
+                true,
+                RowCacheInit::Disabled,
+                3,
+                Arc::default(),
+                1,
+                false,
+                ThpAdvice::Default,
+                2,
+                None,
+                None,
+                None,
+                None,
+                Some(&sharing),
+            );
+            assert!(
+                matches!(result, Err(error) if error.to_string().contains("immutable size and contents")),
+                "partially sealed descriptor must be rejected by the seal-bit check"
+            );
+        }
+
+        #[test]
+        fn plane_failure_cancels_the_sibling_population_lock() {
+            for fail_weights in [true, false] {
+                let fixture = Fixture::new();
+                let (files, planes, sharing) = inputs(&fixture.path);
+                let mut table_planes = [&planes.weights, planes.scales.as_ref().unwrap()];
+                if !fail_weights {
+                    table_planes.swap(0, 1);
+                }
+                let [failing, waiting] = table_planes;
+                let directory = sharing.plane(&files, failing, None).unwrap();
+                let _unsealed = directory.publish(&files[0]).unwrap();
+                drop(directory);
+                let waiting_lock = sharing.plane(&files, waiting, None).unwrap();
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let expired = std::sync::atomic::AtomicBool::new(false);
+                let (done, completion) = std::sync::mpsc::channel();
+                std::thread::scope(|scope| {
+                    let expired = &expired;
+                    let cancel = &cancel;
+                    scope.spawn(move || {
+                        if completion.recv_timeout(TIMEOUT).is_err() {
+                            expired.store(true, Ordering::Release);
+                            cancel.store(true, Ordering::Release);
+                        }
+                    });
+                    let result = Reader::from_files_with_progress_cancel(
+                        &files,
+                        &planes,
+                        true,
+                        RowCacheInit::Disabled,
+                        3,
+                        Arc::default(),
+                        1,
+                        false,
+                        ThpAdvice::Default,
+                        2,
+                        None,
+                        None,
+                        None,
+                        Some(cancel),
+                        Some(&sharing),
+                    );
+                    done.send(()).unwrap();
+                    assert!(matches!(result, Err(error) if
+                        error.to_string().contains("immutable size and contents")));
+                });
+                assert!(
+                    !expired.load(Ordering::Acquire),
+                    "sibling did not release promptly"
+                );
+                drop(waiting_lock);
+            }
+        }
+
+        #[test]
+        fn shared_read_only_mappings_preserve_thp_advice() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let load = |advice| {
+                Resident::load_plane_cancel(
+                    &files,
+                    &planes.weights,
+                    advice,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&sharing),
+                )
+                .unwrap()
+            };
+            let publisher = load(ThpAdvice::Huge);
+            let follower = load(ThpAdvice::NoHuge);
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            for (resident, flag) in [(&publisher, "hg"), (&follower, "nh")] {
+                let address = resident.storage.address;
+                let flags = smaps
+                    .lines()
+                    .skip_while(|line| {
+                        line.split_once('-')
+                            .and_then(|(start, _)| usize::from_str_radix(start, 16).ok())
+                            != Some(address)
+                    })
+                    .find_map(|line| line.strip_prefix("VmFlags:"))
+                    .unwrap();
+                assert!(
+                    flags.split_whitespace().any(|entry| entry == flag),
+                    "{flags}"
+                );
+            }
+            assert_eq!(
+                publisher
+                    .file
+                    .as_ref()
+                    .expect("memfd-backed plane")
+                    .metadata()
+                    .unwrap()
+                    .ino(),
+                follower
+                    .file
+                    .as_ref()
+                    .expect("memfd-backed plane")
+                    .metadata()
+                    .unwrap()
+                    .ino()
+            );
+        }
+    }
+
     use super::*;
     use std::fs::OpenOptions;
 
@@ -5004,6 +5791,8 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap();
         assert!(
@@ -5066,6 +5855,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                #[cfg(target_os = "linux")]
                 None,
             )
             .unwrap();

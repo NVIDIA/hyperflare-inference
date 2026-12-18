@@ -668,6 +668,15 @@ impl DeploymentCapabilities {
                 self.deployment_id
             ));
         }
+        if options.embedding_table_share_directory.is_some()
+            && !self.engram.has_tables
+            && !options.embedding_table_share_from_config
+        {
+            return Err(format!(
+                "{}: no embedding table catalog for --embedding-table-share-directory",
+                self.deployment_id
+            ));
+        }
         if options.embedding_table_resident_scales == Some(true) {
             if !self.engram.has_tables {
                 return Err(format!(
@@ -4155,6 +4164,26 @@ mod tests {
                     ..Default::default()
                 })
                 .is_err()
+        );
+        assert!(
+            no_engram
+                .check_requested_capabilities(&LoadOptions {
+                    embedding_table_share_directory: Some("/run/flare-tables".into()),
+                    ..Default::default()
+                })
+                .unwrap_err()
+                .contains("no embedding table catalog for --embedding-table-share-directory")
+        );
+        // A host `[paths] embedding_table_share` key is advisory: unrelated catalog-less models
+        // must select normally (the load falls back to private tables).
+        assert!(
+            no_engram
+                .check_requested_capabilities(&LoadOptions {
+                    embedding_table_share_directory: Some("/run/flare-tables".into()),
+                    embedding_table_share_from_config: true,
+                    ..Default::default()
+                })
+                .is_ok()
         );
         assert!(
             no_engram

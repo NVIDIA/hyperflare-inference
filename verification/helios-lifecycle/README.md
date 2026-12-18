@@ -30,6 +30,25 @@ Additional model faults check early rank commitment, early queue removal, and
 ownership release after partial dispatch failure, lost inherited fences, and
 speculative pending bounds, and publication before checkpoint-copy completion.
 
+## Resident embedding table publication
+
+`SharedResident.tla` checks one plane key with three replicas and up to
+three backing-file generations. It models the exclusive loader lock,
+descriptor acquisition, publication, an unresponsive endpoint, and
+process exit. The invariants require at most one mapped generation and
+an endpoint for each mapped replica after it releases the loader lock.
+The mutation bypasses the endpoint guard and must violate
+`SingleGeneration`.
+
+The Linux subprocess tests exercise descriptor transfer, synchronized
+cold starts, and replacement after the initial publisher is killed.
+They verify the backing file identities and gathered bytes of both weight
+and scale planes. The replacement test projects observed backing-file pairs
+to generations and emits state transitions at completed starts and exits.
+The conformance check matches a start against lock acquisition, population
+or attachment, and publication as a single observed step. Kernel socket
+behavior, peer credentials, and GPU replay are outside the model.
+
 ## Scheduler ownership
 
 `Lifecycle.tla` checks two request slots, two queued submissions, four submission
@@ -318,7 +337,13 @@ In an idle worktree, add `--mutations` to verify deliberate model and Rust guard
 
 ## TLA+ models and Rust conformance
 
-Each model is checked exhaustively by TLC under its `.cfg` bounds, and a Rust test drives the corresponding production entry points, emits integer state projections for observed edges, and checks every observed edge with TLC against the model's `AllowedEdge` relation and invariants (see `verification/helios-lifecycle/*.{tla,cfg}` and `check.py` for exact bounds and integer projection layouts):
+Each model is checked exhaustively by TLC under its `.cfg` bounds, and a Rust test
+drives the corresponding production entry points, emits integer state projections,
+and checks every observed edge against the model's `AllowedEdge` relation and
+invariants. The exceptions are the `RankDispatch` model and, on platforms where the
+Linux descriptor-exchange subprocess tests cannot run, `SharedResident`, which are
+checked by TLC only. See the model configurations and `check.py` for bounds and
+integer projection layouts.
 
 The Rust fixture drives `RequestScheduler::plan`, `commit`, and `complete` across
 one/two lanes, widths one through eight plus nine and sixteen, page sizes

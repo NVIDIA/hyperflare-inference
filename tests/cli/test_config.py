@@ -96,6 +96,12 @@ max_concurrency = 2
     assert configuration.max_concurrency("qwen3.8-flash", 4, 9) == Setting(9, "flag")
 
 
+def test_paths_embedding_table_share_setting(tmp_path):
+    configuration = load(tmp_path, '[paths]\nembedding_table_share = "/run/flare-tables"\n')
+    assert configuration.get("paths.embedding_table_share") == Setting("/run/flare-tables", "[paths]")
+    assert load(tmp_path, "").get("paths.embedding_table_share") == Setting("", "default")
+
+
 def test_prefix_cache_settings_validate(tmp_path):
     configuration = load(tmp_path, "[prefix_cache]\nmemory = \"4G\"\n")
     assert configuration.get("prefix_cache.memory") == Setting("4G", "[prefix_cache]")
@@ -382,6 +388,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("paths", "hub_cache"): '"/tmp/hub"',
         ("paths", "video_dir"): '"/tmp/videos"',
         ("paths", "audio_voices_dir"): '"/tmp/voices"',
+        ("paths", "embedding_table_share"): '"/tmp/flare-tables"',
         ("roce", "devices"): '["rocep1s0f1", "roceP2p1s0f1"]',
         ("roce", "traffic_class"): "106",
         ("preparation", "checkout"): '"/tmp/recipes"',

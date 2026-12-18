@@ -69,6 +69,8 @@ struct LoadCatalog {
     engram: Option<protobuf::wire::Engram>,
     options: LoadOptions,
     prepared_active: usize,
+    #[cfg(target_os = "linux")]
+    embedding_table_sharing: Option<crate::engram::SharedResident>,
 }
 
 struct StagedCatalog {
@@ -522,7 +524,54 @@ impl LoadCatalog {
     ) -> Result<(Self, crate::startup::Phase)> {
         authorized.require_loadable()?;
         let core_envelope_digest = authorized.envelope_digest();
-        let options = options.clone();
+        let mut options = options.clone();
+        if options.embedding_table_share_directory.is_some() {
+            let missing = if !cfg!(target_os = "linux") {
+                Some("Linux")
+            } else if options.embedding_table_storage != Some(crate::engram::Storage::Ram) {
+                Some("RAM table storage")
+            } else {
+                None
+            };
+            if let Some(requirement) = missing {
+                if options.embedding_table_share_from_config {
+                    // A host-wide `config.toml` key is advisory: loads that cannot share (other
+                    // models, per-invocation storage overrides, non-Linux hosts) fall back to
+                    // private tables instead of failing. An explicit CLI flag stays fail-closed.
+                    ignore_advisory_embedding_table_share(
+                        &mut options.embedding_table_share_directory,
+                        &mut options.embedding_table_share_from_config,
+                        format_args!("shared embedding tables require {requirement}."),
+                    );
+                } else if cfg!(target_os = "linux") {
+                    return Err(invalid("shared embedding tables require RAM table storage"));
+                } else {
+                    return Err(invalid("shared resident embedding tables require Linux"));
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let embedding_table_sharing = match options
+            .embedding_table_share_directory
+            .as_deref()
+            .map(|path| crate::engram::SharedResident::new(path, core_envelope_digest))
+        {
+            Some(Ok(sharing)) => Some(sharing),
+            Some(Err(error)) if options.embedding_table_share_from_config => {
+                ignore_advisory_embedding_table_share(
+                    &mut options.embedding_table_share_directory,
+                    &mut options.embedding_table_share_from_config,
+                    format_args!("cannot open the shared embedding directory: {error}"),
+                );
+                None
+            }
+            Some(Err(error)) => {
+                return Err(invalid(format!(
+                    "open this rank's host-local shared embedding directory: {error}"
+                )));
+            }
+            None => None,
+        };
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
@@ -679,6 +728,8 @@ impl LoadCatalog {
             engram: descriptor.engram,
             options,
             prepared_active,
+            #[cfg(target_os = "linux")]
+            embedding_table_sharing,
         };
         Ok((catalog, phase))
     }
@@ -733,6 +784,15 @@ impl LoadCatalog {
             .flat_map(|(index, _)| &index.tables)
             .any(|table| table.planes.scales.is_some());
         options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
+        if options.embedding_table_share_directory.is_some() && engram.is_empty() {
+            if !options.embedding_table_share_from_config {
+                return Err(invalid(
+                    "shared resident embedding tables require an embedding table catalog",
+                ));
+            }
+            // Advisory host key with no planes to share: load_catalog drops the inert
+            // share context with a startup note, so the load is provably private-tables.
+        }
         let engram_tokens = engram.iter().map(|(_, ranks)| {
             ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
                 .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
@@ -888,9 +948,24 @@ impl LoadCatalog {
     }
 }
 
+/// Drop an advisory `[paths] embedding_table_share` this load cannot honor and note why,
+/// leaving the load provably private-tables. Only host-configured keys reach this: an
+/// explicit `--embedding-table-share-directory` keeps the fail-closed contract and never
+/// calls it. Clearing both fields together also keeps cold retries from repeating the note.
+fn ignore_advisory_embedding_table_share(
+    directory: &mut Option<std::path::PathBuf>,
+    from_config: &mut bool,
+    reason: impl std::fmt::Display,
+) {
+    *directory = None;
+    *from_config = false;
+    eprintln!("Ignoring [paths] embedding_table_share for this load: {reason}");
+}
+
 struct EngramStartupSummary {
     storage: crate::engram::Storage,
     resident_scales: bool,
+    shared: bool,
     promotion: crate::engram::EngramPromotionSummary,
     resident_bytes: u64,
     cache_bytes: u64,
@@ -901,6 +976,7 @@ fn format_engram_startup_summary(summary: &EngramStartupSummary) -> String {
     let resident_tables = summary.promotion.resident_tables;
     let total_tables = summary.promotion.total_tables;
     let label = match summary.storage {
+        crate::engram::Storage::Ram if summary.shared => "shared RAM".to_string(),
         crate::engram::Storage::Ram => "RAM".to_string(),
         crate::engram::Storage::Disk if total_tables > 0 && resident_tables == total_tables => {
             "disk (all tables RAM)".to_string()
@@ -1194,12 +1270,30 @@ impl NativeModel {
             roce,
             options,
             prepared_active,
+            #[cfg(target_os = "linux")]
+            embedding_table_sharing,
             ..
         } = catalog;
         let core_envelope_digest = *core_envelope_digest;
         let prepared_active = *prepared_active;
         let files = &*files;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
+        let mut embedding_table_shared =
+            options.embedding_table_share_directory.is_some() && !engram.is_empty();
+        if !embedding_table_shared && options.embedding_table_share_from_config {
+            // An advisory host key that this catalog cannot honor (no planes to share):
+            // drop it so the load is provably private-tables, matching the startup note.
+            // The explicit-flag path already failed closed in `stage`.
+            #[cfg(target_os = "linux")]
+            {
+                *embedding_table_sharing = None;
+            }
+            ignore_advisory_embedding_table_share(
+                &mut options.embedding_table_share_directory,
+                &mut options.embedding_table_share_from_config,
+                "shared resident embedding tables require an embedding table catalog.",
+            );
+        }
         let mut va_guard = Some(super::va_guard::acquire(cores));
         // Distribution and verification can fill shared DRAM before CUDA creates its context.
         Files::release_page_cache(files);
@@ -1269,6 +1363,7 @@ impl NativeModel {
         );
         // Keep ownership outside the fallible load so cancellation can report
         // whether every rank drained after the scoped loaders joined.
+        let mut share_downgraded = false;
         let result = (|| unsafe {
             progress.check_cancelled()?;
             let phase = progress.phase(
@@ -1301,6 +1396,29 @@ impl NativeModel {
                     *device,
                     reserve_codec_partition,
                 )?);
+            }
+            if options.embedding_table_share_directory.is_some()
+                && model.ranks.iter().any(|rank| rank.integrated)
+            {
+                if options.embedding_table_share_from_config {
+                    // Sharing is qualified on discrete GPUs only; a host-wide key must not
+                    // break integrated loads, so it degrades to private tables here. The
+                    // option fields clear just after this closure (its borrows forbid a
+                    // mutation in place), which keeps cold retries from repeating the note.
+                    #[cfg(target_os = "linux")]
+                    {
+                        *embedding_table_sharing = None;
+                    }
+                    eprintln!(
+                        "Ignoring [paths] embedding_table_share for this load: shared resident embedding tables require discrete GPUs."
+                    );
+                    share_downgraded = true;
+                    embedding_table_shared = false;
+                } else {
+                    return Err(invalid(
+                        "shared resident embedding tables require discrete GPUs",
+                    ));
+                }
             }
             let rank_devices: Vec<_> = model.ranks.iter().map(|rank| rank.device).collect();
             for (owner, rank) in model.ranks.iter_mut().enumerate() {
@@ -1693,6 +1811,12 @@ impl NativeModel {
             #[cfg(target_os = "linux")]
             let embedding_thp = if resident_bytes == 0 {
                 ThpAdvice::Default
+            } else if embedding_table_shared {
+                // A shared plane is a sealed memfd, so its pages follow the
+                // host's shmem huge-page policy; the anonymous policy is the
+                // one that prices the process-private mappings of
+                // `initialize_private`.
+                crate::os::shmem_thp_advice(resident_bytes as usize)
             } else {
                 crate::os::anon_thp_advice(resident_bytes as usize)
             };
@@ -1763,6 +1887,8 @@ impl NativeModel {
                         }
                     }
                 }
+                #[cfg(target_os = "linux")]
+                let sharing = embedding_table_sharing.clone();
                 let bg_loaded_bytes = engram_loaded_bytes.clone();
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let bg_cancel = cancel.clone();
@@ -1782,6 +1908,8 @@ impl NativeModel {
                         let direct_files = &direct_files;
                         let loaded_bytes = bg_loaded_bytes.as_ref();
                         let cancel_ref = bg_cancel.as_ref();
+                        #[cfg(target_os = "linux")]
+                        let sharing = sharing.as_ref();
                         let budget_ref = loader_budget.as_ref();
                         thread::scope(|scope| {
                             let mut handles = Vec::with_capacity(groups.len());
@@ -1792,48 +1920,81 @@ impl NativeModel {
                                     thread::Builder::new()
                                         .name(format!("flare-engram-rank-{position}"))
                                         .spawn_scoped(scope, move || {
-                                            crate::engram::Shared::load_readers_with_plans(
-                                                index,
-                                                direct_files,
-                                                tokens,
-                                                &table_plans,
-                                                defer_engram_row_cache,
-                                                workers,
-                                                gather_threads,
-                                                embedding_table_resident_scales,
-                                                embedding_thp,
-                                                group_readers,
-                                                Some(budget_ref),
-                                                None,
-                                                Some(loaded_bytes),
-                                                Some(cancel_ref),
+                                            // Tell the sibling rank groups the
+                                            // moment this one fails or panics
+                                            // anywhere in its body, not only
+                                            // when the coordinator joins this
+                                            // handle in creation order.
+                                            let result = std::panic::catch_unwind(
+                                                std::panic::AssertUnwindSafe(|| {
+                                                    crate::engram::Shared::load_readers_with_plans(
+                                                        index,
+                                                        direct_files,
+                                                        tokens,
+                                                        &table_plans,
+                                                        defer_engram_row_cache,
+                                                        workers,
+                                                        gather_threads,
+                                                        embedding_table_resident_scales,
+                                                        embedding_thp,
+                                                        group_readers,
+                                                        Some(budget_ref),
+                                                        None,
+                                                        Some(loaded_bytes),
+                                                        Some(cancel_ref),
+                                                        #[cfg(target_os = "linux")]
+                                                        sharing,
+                                                    )
+                                                    .map(|prepared| (ranks, tokens, prepared))
+                                                }),
                                             )
-                                            .map(|prepared| (ranks, tokens, prepared))
+                                            .unwrap_or_else(|_| {
+                                                Err(invalid("Engram rank loader panicked"))
+                                            });
+                                            if result.is_err() {
+                                                cancel_ref.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
+                                            }
+                                            result
                                         })
                                         .map_err(|e| {
+                                            // A spawn failure must cancel the
+                                            // rank loaders already started
+                                            // before the scope joins them.
+                                            cancel_ref.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
                                             invalid(format!("start Engram rank loader: {e}"))
                                         })?,
                                 );
                             }
                             let mut loaded = Vec::with_capacity(handles.len());
-                            let mut first_err = None;
+                            let mut first_err: Option<crate::Error> = None;
                             for handle in handles {
                                 match handle.join() {
                                     Ok(Ok(item)) => loaded.push(item),
                                     Ok(Err(err)) => {
-                                        cancel_ref
-                                            .store(true, std::sync::atomic::Ordering::Release);
-                                        if first_err.is_none() {
-                                            first_err = Some(err);
-                                        }
+                                        cancel_ref.store(
+                                            true,
+                                            std::sync::atomic::Ordering::Release,
+                                        );
+                                        crate::engram::preferred_load_error(
+                                            &mut first_err,
+                                            err,
+                                        );
                                     }
                                     Err(_) => {
-                                        cancel_ref
-                                            .store(true, std::sync::atomic::Ordering::Release);
-                                        if first_err.is_none() {
-                                            first_err =
-                                                Some(invalid("Engram rank loader panicked"));
-                                        }
+                                        cancel_ref.store(
+                                            true,
+                                            std::sync::atomic::Ordering::Release,
+                                        );
+                                        crate::engram::preferred_load_error(
+                                            &mut first_err,
+                                            invalid("Engram rank loader panicked"),
+                                        );
                                     }
                                 }
                             }
@@ -2104,6 +2265,7 @@ impl NativeModel {
                 phase.finish(format_engram_startup_summary(&EngramStartupSummary {
                     storage: embedding_table_storage,
                     resident_scales: embedding_table_resident_scales,
+                    shared: embedding_table_shared,
                     promotion: engram_promotion,
                     resident_bytes,
                     cache_bytes,
@@ -2579,6 +2741,13 @@ impl NativeModel {
             progress.check_cancelled()?;
             Ok(ControlFlow::Break(()))
         })();
+        if share_downgraded {
+            // Deferred from the integrated-GPU advisory arm inside the load closure above:
+            // its captures of `options` forbid mutating it in place. Clearing the advisory
+            // key here keeps a cold retry from printing the startup note a second time.
+            options.embedding_table_share_directory = None;
+            options.embedding_table_share_from_config = false;
+        }
         match result {
             Ok(ControlFlow::Break(())) => {}
             Ok(ControlFlow::Continue(smaller)) => {
@@ -5507,6 +5676,7 @@ mod identity_tests {
             format_engram_startup_summary(&EngramStartupSummary {
                 storage: Storage::Ram,
                 resident_scales: false,
+                shared: false,
                 promotion: EngramPromotionSummary {
                     resident_tables: 2,
                     total_tables: 2,
@@ -5520,12 +5690,32 @@ mod identity_tests {
             "47.0 GiB · RAM"
         );
 
+        // Shared RAM planes (share directory active with an embedding catalog) label honestly.
+        assert_eq!(
+            format_engram_startup_summary(&EngramStartupSummary {
+                storage: Storage::Ram,
+                resident_scales: false,
+                shared: true,
+                promotion: EngramPromotionSummary {
+                    resident_tables: 2,
+                    total_tables: 2,
+                    next_promotion_bytes: None,
+                    all_tables_ram_bytes: 47 << 30,
+                },
+                resident_bytes: 47 << 30,
+                cache_bytes: 0,
+                prefetch_active: false,
+            }),
+            "47.0 GiB · shared RAM"
+        );
+
         // Disk storage with 0 tables promoted keeps the established label and appends the next
         // promotion threshold rounded up so copying the value reaches promotion.
         assert_eq!(
             format_engram_startup_summary(&EngramStartupSummary {
                 storage: Storage::Disk,
                 resident_scales: true,
+                shared: false,
                 promotion: EngramPromotionSummary {
                     resident_tables: 0,
                     total_tables: 2,
@@ -5542,6 +5732,7 @@ mod identity_tests {
             format_engram_startup_summary(&EngramStartupSummary {
                 storage: Storage::Disk,
                 resident_scales: false,
+                shared: false,
                 promotion: EngramPromotionSummary {
                     resident_tables: 0,
                     total_tables: 2,
@@ -5560,6 +5751,7 @@ mod identity_tests {
             format_engram_startup_summary(&EngramStartupSummary {
                 storage: Storage::Disk,
                 resident_scales: true,
+                shared: false,
                 promotion: EngramPromotionSummary {
                     resident_tables: 1,
                     total_tables: 2,
@@ -5576,6 +5768,7 @@ mod identity_tests {
             format_engram_startup_summary(&EngramStartupSummary {
                 storage: Storage::Disk,
                 resident_scales: false,
+                shared: false,
                 promotion: EngramPromotionSummary {
                     resident_tables: 1,
                     total_tables: 2,
@@ -5594,6 +5787,7 @@ mod identity_tests {
             format_engram_startup_summary(&EngramStartupSummary {
                 storage: Storage::Disk,
                 resident_scales: true,
+                shared: false,
                 promotion: EngramPromotionSummary {
                     resident_tables: 2,
                     total_tables: 2,

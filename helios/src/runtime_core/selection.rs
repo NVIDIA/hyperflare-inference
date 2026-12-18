@@ -25,6 +25,15 @@ pub struct LoadOptions {
     pub pool_ram_limit: Option<super::PoolMemoryLimit>,
     /// Auxiliary embedding-table storage; defaults to disk when absent.
     pub embedding_table_storage: Option<crate::engram::Storage>,
+    /// Private Linux directory for sharing resident planes with replicas of the same core.
+    pub embedding_table_share_directory: Option<std::path::PathBuf>,
+    /// The share directory arrived from `[paths] embedding_table_share` in `config.toml`
+    /// (host-wide, advisory): loads that cannot share — no embedding catalog, non-RAM storage,
+    /// integrated GPUs, non-Linux hosts, an unopenable directory — fall back to private tables
+    /// with a startup note instead of failing, so a provisioned host key never breaks unrelated
+    /// models or per-invocation overrides. An explicit `--embedding-table-share-directory`
+    /// keeps the fail-closed contract.
+    pub embedding_table_share_from_config: bool,
     /// Per-host RAM budget for disk-backed embedding tables: complete tables promote to host RAM
     /// in ascending layer order while they fit, and remaining budget backs the disk row cache;
     /// zero disables, absent selects by memory topology.

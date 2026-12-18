@@ -62,6 +62,15 @@ cluster fabric, and any rank registration failure aborts startup. See
 [ranks on separate hosts](prefix-cache-offload.md#214-ranks-on-separate-hosts) and
 [sharing through a pool](prefix-cache-offload.md#215-sharing-through-a-pool).
 
+For RAM-backed resident embedding tables, `--embedding-table-share-directory`
+is forwarded verbatim by `flare run --hosts` and `flare orbit run`, and
+preserved in saved groups. The host key `[paths] embedding_table_share` is
+never forwarded and never frozen into saved groups: `flare run` reads it from
+each host's own `config.toml`, so every rank resolves its own host's advisory
+path. Provision the same short absolute path
+on each rank host as a separate node-local directory owned by the serving
+UID with mode `0700`. Replica sharing is local to each host.
+
 ### Network connections and fabric routing
 
 | Connection | Destination | Port and trust boundary |
