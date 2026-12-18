@@ -53,11 +53,32 @@ fn responses_tool_entry(tool: &Tool) -> Value {
     }
     entry
 }
-fn build_responses_tools(tools: &[Tool]) -> Value {
+fn build_responses_tools(tools: &[Tool], client_tool_search: bool) -> Value {
     let mut out: Vec<Value> = Vec::new();
     let mut namespaces: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for tool in tools {
-        let entry = responses_tool_entry(tool);
+        if tool.defer_loading {
+            continue;
+        }
+        let entry = if client_tool_search
+            && tool.namespace.is_none()
+            && !tool.custom
+            && tool.name == "tool_search"
+        {
+            let mut entry = json!({
+                "type": "tool_search",
+                "execution": "client",
+            });
+            if !tool.description.is_empty() {
+                entry["description"] = json!(tool.description);
+            }
+            if tool.declared_parameters {
+                entry["parameters"] = tool.parameters.clone();
+            }
+            entry
+        } else {
+            responses_tool_entry(tool)
+        };
         if let Some(ns) = tool.namespace.as_deref() {
             if let Some(&index) = namespaces.get(ns) {
                 out[index]["tools"].as_array_mut().unwrap().push(entry);
@@ -198,7 +219,7 @@ impl Encoder {
     ) -> Self {
         let choices = prompts.len() * choices_per_prompt;
         let responses_tools = if protocol == Protocol::Responses {
-            build_responses_tools(&tools)
+            build_responses_tools(&tools, false)
         } else {
             Value::Null
         };
@@ -257,6 +278,9 @@ impl Encoder {
     }
     pub fn set_client_tool_search(&mut self, enabled: bool) {
         self.client_tool_search = enabled;
+        if self.protocol == Protocol::Responses {
+            self.responses_tools = build_responses_tools(&self.tools, enabled);
+        }
     }
     pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
         use crate::server::inference::{Message, Part, Role};

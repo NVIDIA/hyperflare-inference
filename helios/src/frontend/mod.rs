@@ -164,6 +164,12 @@ impl PromptEncoder {
     pub fn renders_tool_errors(self) -> bool {
         matches!(self, Self::TmlV0)
     }
+
+    /// Whether the encoder natively withholds `defer_loading: true` tools from
+    /// initial schemas and renders mid-conversation `_added_tools` blocks.
+    pub fn renders_deferred_tools(self) -> bool {
+        matches!(self, Self::DeepseekV41)
+    }
 }
 
 impl From<PromptEncoder> for i32 {

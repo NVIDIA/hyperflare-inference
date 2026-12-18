@@ -244,13 +244,6 @@ impl Configuration {
             },
             cli::Command::Orbit(args) => match &mut args.command {
                 cli::OrbitCommand::Run(run) => {
-                    if !run.drop_hosted_tools && !run.no_drop_hosted_tools {
-                        match self.server.drop_hosted_tools {
-                            Some(true) => run.drop_hosted_tools = true,
-                            Some(false) => run.no_drop_hosted_tools = true,
-                            None => {}
-                        }
-                    }
                     if run.serving.memory_limit.is_none() {
                         run.config_memory_limit = self.memory_limit()?;
                     }
@@ -1533,6 +1526,30 @@ embedding_table_storage = "ram"
             .unwrap()
             .apply(&mut parsed, &matches, Path::new("/home/test"))
             .unwrap();
+        let cli::Command::Orbit(cli::OrbitArgs {
+            command: cli::OrbitCommand::Run(orbit_run),
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected orbit run");
+        };
+        assert!(!orbit_run.drop_hosted_tools);
+        assert!(!orbit_run.no_drop_hosted_tools);
+        assert!(
+            !orbit_run
+                .rank_zero_options()
+                .iter()
+                .any(|arg| arg == "--drop-hosted-tools")
+        );
+
+        let parsed = <cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--drop-hosted-tools",
+        ])
+        .unwrap();
         let cli::Command::Orbit(cli::OrbitArgs {
             command: cli::OrbitCommand::Run(orbit_run),
             ..

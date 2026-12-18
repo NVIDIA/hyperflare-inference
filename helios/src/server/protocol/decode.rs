@@ -44,20 +44,77 @@ fn flag(v: &Value, key: &str, default: bool) -> Result<bool> {
 fn present(v: &Value, key: &str) -> bool {
     v.get(key).is_some_and(|v| !v.is_null())
 }
-fn is_client_tool_search(v: &Value) -> bool {
-    v.get("type").and_then(Value::as_str) == Some("tool_search")
-        && v.get("execution").and_then(Value::as_str) == Some("client")
+fn is_client_tool_search_type(kind: &str, execution: Option<&str>) -> bool {
+    kind == "tool_search" && execution == Some("client")
 }
-fn is_hosted_tool(protocol: Protocol, v: &Value) -> bool {
+fn is_hosted_tool_type(protocol: Protocol, kind: &str, execution: Option<&str>) -> bool {
     match protocol {
-        Protocol::Messages => present(v, "type") && v["type"] != "custom",
+        Protocol::Messages => {
+            matches!(
+                kind,
+                "web_search"
+                    | "web_fetch"
+                    | "bash"
+                    | "code_execution"
+                    | "computer"
+                    | "text_editor"
+                    | "memory"
+                    | "tool_search"
+            ) || kind.starts_with("web_search_")
+                || kind.starts_with("web_fetch_")
+                || kind.starts_with("bash_")
+                || kind.starts_with("code_execution_")
+                || kind.starts_with("computer_")
+                || kind.starts_with("text_editor_")
+                || kind.starts_with("memory_")
+                || kind.starts_with("tool_search_tool_")
+                || kind.starts_with("str_replace_editor")
+                || kind.starts_with("str_replace_based_edit_tool")
+        }
         Protocol::Responses => {
-            present(v, "type")
-                && !matches!(v["type"].as_str(), Some("function" | "custom" | "namespace"))
-                && !is_client_tool_search(v)
+            matches!(
+                kind,
+                "web_search"
+                    | "web_search_preview"
+                    | "file_search"
+                    | "code_interpreter"
+                    | "computer_use_preview"
+                    | "image_generation"
+                    | "mcp"
+                    | "shell"
+                    | "local_shell"
+                    | "apply_patch"
+            ) || kind.starts_with("web_search_")
+                || kind.starts_with("web_search_preview_")
+                || (kind == "tool_search" && matches!(execution, None | Some("server")))
         }
         Protocol::Chat | Protocol::Completions => false,
     }
+}
+fn tool_execution(v: &Value) -> Option<Option<&str>> {
+    match v.get("execution") {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => Some(Some(s.as_str())),
+        Some(_) => None,
+    }
+}
+fn is_client_tool_search(v: &Value) -> bool {
+    let Some(kind) = v.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(execution) = tool_execution(v) else {
+        return false;
+    };
+    is_client_tool_search_type(kind, execution)
+}
+fn is_hosted_tool(protocol: Protocol, v: &Value) -> bool {
+    let Some(kind) = v.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(execution) = tool_execution(v) else {
+        return false;
+    };
+    is_hosted_tool_type(protocol, kind, execution)
 }
 fn reject(v: &Value, keys: &[&str]) -> Result<()> {
     for key in keys {
@@ -252,6 +309,7 @@ fn tool_addition(
     block: &Value,
     tool_by_name: &HashMap<&str, &Tool>,
     added_tools: &mut Vec<Tool>,
+    loaded_so_far: &mut HashSet<String>,
 ) -> Result<()> {
     let reference = &block["tool"];
     if !reference.is_object() {
@@ -266,13 +324,16 @@ fn tool_addition(
         .ok_or_else(|| format!("tool_addition references unknown tool '{name}'"))?;
     let mut loaded = (*tool).clone();
     loaded.defer_loading = false;
-    added_tools.push(loaded);
+    if loaded_so_far.insert(loaded.native_name()) {
+        added_tools.push(loaded);
+    }
     Ok(())
 }
 fn tool_result_content(
     block: &Value,
     tool_by_name: &HashMap<&str, &Tool>,
     referenced_tools: &mut Vec<Tool>,
+    loaded_so_far: &mut HashSet<String>,
 ) -> Result<Vec<Part>> {
     let Some(elements) = block.get("content").and_then(Value::as_array) else {
         return plain_parts(&block["content"], Protocol::Messages);
@@ -290,7 +351,9 @@ fn tool_result_content(
             parts.push(Part::Text(tool_name.to_owned()));
             let mut loaded = (*tool).clone();
             loaded.defer_loading = false;
-            referenced_tools.push(loaded);
+            if loaded_so_far.insert(loaded.native_name()) {
+                referenced_tools.push(loaded);
+            }
         } else {
             parts.extend(plain_parts(&json!([element]), Protocol::Messages)?);
         }
@@ -301,11 +364,17 @@ fn anthropic_messages(
     body: &Value,
     hints: &mut Vec<(usize, usize)>,
     tools: &[Tool],
-    drop_hosted_tools: bool,
+    decode_options: DecodeOptions,
+    dropped_hosted_tools_count: &mut usize,
 ) -> Result<Vec<Message>> {
     let tool_by_name: HashMap<&str, &Tool> = tools
         .iter()
         .map(|tool| (tool.name.as_str(), tool))
+        .collect();
+    let mut loaded_so_far: HashSet<String> = tools
+        .iter()
+        .filter(|tool| !tool.defer_loading)
+        .map(Tool::native_name)
         .collect();
     let mut messages = vec![];
     if present(body, "system") {
@@ -315,7 +384,12 @@ fn anthropic_messages(
         if let Some(blocks) = system.as_array() {
             for block in blocks {
                 if field(block, "type")? == "tool_addition" {
-                    tool_addition(block, &tool_by_name, &mut added_tools)?;
+                    tool_addition(
+                        block,
+                        &tool_by_name,
+                        &mut added_tools,
+                        &mut loaded_so_far,
+                    )?;
                 } else {
                     parts.extend(plain_parts(&json!([block]), Protocol::Messages)?);
                 }
@@ -343,7 +417,10 @@ fn anthropic_messages(
         if let Some(blocks) = v["content"].as_array() {
             for block in blocks {
                 let kind = field(block, "type")?;
-                if drop_hosted_tools && matches!(kind, "server_tool_use" | "web_search_tool_result") {
+                if decode_options.drop_hosted_tools
+                    && matches!(kind, "server_tool_use" | "web_search_tool_result")
+                {
+                    *dropped_hosted_tools_count += 1;
                     continue;
                 }
                 parts.extend(match kind {
@@ -365,6 +442,7 @@ fn anthropic_messages(
                                 block,
                                 &tool_by_name,
                                 &mut referenced_tools,
+                                &mut loaded_so_far,
                             )?,
                             is_error: flag(block, "is_error", false)?,
                         }]
@@ -373,7 +451,12 @@ fn anthropic_messages(
                         if role != Role::System {
                             return Err("tool_addition blocks can only be in system messages".into());
                         }
-                        tool_addition(block, &tool_by_name, &mut added_tools)?;
+                        tool_addition(
+                            block,
+                            &tool_by_name,
+                            &mut added_tools,
+                            &mut loaded_so_far,
+                        )?;
                         vec![]
                     }
                     _ => plain_parts(&json!([block]), Protocol::Messages)?,
@@ -418,21 +501,28 @@ fn anthropic_messages(
     }
     Ok(messages)
 }
-fn parse_responses_discovered_tools(
-    raw_discovered: &[Value],
-    drop_hosted_tools: bool,
+fn tools_conflict(existing: &Tool, candidate: &Tool) -> bool {
+    existing.name != candidate.name
+        || existing.namespace != candidate.namespace
+        || existing.namespace_description != candidate.namespace_description
+        || existing.description != candidate.description
+        || existing.parameters != candidate.parameters
+        || existing.declared_parameters != candidate.declared_parameters
+        || existing.strict != candidate.strict
+        || existing.custom != candidate.custom
+        || existing.grammar != candidate.grammar
+}
+fn parse_responses_tool_entries(
+    entries: &[Value],
+    decode_options: DecodeOptions,
+    dropped_hosted_tools: &mut HashSet<String>,
+    dropped_hosted_tools_count: &mut usize,
+    client_tool_search: &mut bool,
+    allow_client_tool_search: bool,
 ) -> Result<Vec<Tool>> {
     let mut parsed = Vec::new();
     let mut namespaces = HashSet::new();
-    for entry in raw_discovered {
-        if is_hosted_tool(Protocol::Responses, entry) {
-            if drop_hosted_tools {
-                continue;
-            }
-            return Err(unsupported(
-                "only client function and text custom tools are supported",
-            ));
-        }
+    for entry in entries {
         if entry["type"] == "namespace" {
             let namespace = field(entry, "name")?;
             if !namespaces.insert(namespace.to_owned()) {
@@ -444,23 +534,51 @@ fn parse_responses_discovered_tools(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             for nested in array(entry, "tools")? {
-                if is_hosted_tool(Protocol::Responses, nested) {
-                    if drop_hosted_tools {
-                        continue;
-                    }
-                    return Err(unsupported(
-                        "only client function and text custom tools are supported",
-                    ));
+                if let Some(mut t) = parse_tool_entry(
+                    nested,
+                    Protocol::Responses,
+                    Some(namespace),
+                    decode_options,
+                    dropped_hosted_tools,
+                    dropped_hosted_tools_count,
+                )? {
+                    t.namespace_description = namespace_description.clone();
+                    parsed.push(t);
                 }
-                let mut t = tool(nested, Protocol::Responses, Some(namespace))?;
-                t.namespace_description = namespace_description.clone();
+            }
+        } else if allow_client_tool_search && is_client_tool_search(entry) {
+            *client_tool_search = true;
+            parsed.push(tool_search_tool(entry));
+        } else {
+            if let Some(t) = parse_tool_entry(
+                entry,
+                Protocol::Responses,
+                None,
+                decode_options,
+                dropped_hosted_tools,
+                dropped_hosted_tools_count,
+            )? {
                 parsed.push(t);
             }
-        } else {
-            parsed.push(tool(entry, Protocol::Responses, None)?);
         }
     }
     Ok(parsed)
+}
+fn parse_responses_discovered_tools(
+    raw_discovered: &[Value],
+    decode_options: DecodeOptions,
+    dropped_hosted_tools: &mut HashSet<String>,
+    dropped_hosted_tools_count: &mut usize,
+) -> Result<Vec<Tool>> {
+    let mut client_tool_search = false;
+    parse_responses_tool_entries(
+        raw_discovered,
+        decode_options,
+        dropped_hosted_tools,
+        dropped_hosted_tools_count,
+        &mut client_tool_search,
+        false,
+    )
 }
 fn flush_pending_discovered_tools(messages: &mut Vec<Message>, pending: &mut Vec<Tool>) {
     if !pending.is_empty() {
@@ -476,7 +594,9 @@ fn responses_messages(
     body: &Value,
     allow_empty_input: bool,
     tools: &mut Vec<Tool>,
-    drop_hosted_tools: bool,
+    decode_options: DecodeOptions,
+    dropped_hosted_tools: &mut HashSet<String>,
+    dropped_hosted_tools_count: &mut usize,
 ) -> Result<(Option<String>, Vec<Message>)> {
     let instructions = if present(body, "instructions") {
         Some(field(body, "instructions")?.to_owned())
@@ -485,6 +605,11 @@ fn responses_messages(
     };
     let mut messages: Vec<Message> = vec![];
     let mut pending_discovered_tools: Vec<Tool> = vec![];
+    let mut loaded_so_far: HashSet<String> = tools
+        .iter()
+        .filter(|tool| !tool.defer_loading)
+        .map(Tool::native_name)
+        .collect();
     let items = if let Some(text) = body["input"].as_str() {
         vec![json!({"role":"user","content":text})]
     } else if allow_empty_input && !present(body, "input") {
@@ -497,7 +622,8 @@ fn responses_messages(
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("message");
-        if drop_hosted_tools && kind == "web_search_call" {
+        if decode_options.drop_hosted_tools && kind == "web_search_call" {
+            *dropped_hosted_tools_count += 1;
             flush_pending_discovered_tools(&mut messages, &mut pending_discovered_tools);
             continue;
         }
@@ -568,21 +694,34 @@ fn responses_messages(
                         .clone(),
                     None => Vec::new(),
                 };
-                let parsed =
-                    parse_responses_discovered_tools(&raw_discovered, drop_hosted_tools)?;
+                let parsed = parse_responses_discovered_tools(
+                    &raw_discovered,
+                    decode_options,
+                    dropped_hosted_tools,
+                    dropped_hosted_tools_count,
+                )?;
                 for discovered in parsed {
                     let native_name = discovered.native_name();
-                    if !tools
+                    if let Some(existing) = tools
                         .iter()
-                        .any(|existing| existing.native_name() == native_name)
+                        .find(|existing| existing.native_name() == native_name)
                     {
+                        if tools_conflict(existing, &discovered) {
+                            return Err(format!(
+                                "tool_search_output redefines tool {native_name:?} with a conflicting definition"
+                            )
+                            .into());
+                        }
+                    } else {
                         let mut deferred = discovered.clone();
                         deferred.defer_loading = true;
                         tools.push(deferred);
                     }
-                    let mut loaded = discovered;
-                    loaded.defer_loading = false;
-                    pending_discovered_tools.push(loaded);
+                    if loaded_so_far.insert(native_name) {
+                        let mut loaded = discovered;
+                        loaded.defer_loading = false;
+                        pending_discovered_tools.push(loaded);
+                    }
                 }
                 let rendered_json = serde_json::to_string(&Value::Array(raw_discovered))
                     .map_err(|error| {
@@ -702,6 +841,7 @@ fn parse_tool_entry(
     namespace: Option<&str>,
     decode_options: DecodeOptions,
     dropped_hosted_tools: &mut HashSet<String>,
+    dropped_hosted_tools_count: &mut usize,
 ) -> Result<Option<Tool>> {
     if is_hosted_tool(protocol, v) {
         if decode_options.drop_hosted_tools {
@@ -712,6 +852,7 @@ fn parse_tool_entry(
             {
                 dropped_hosted_tools.insert(name.to_owned());
             }
+            *dropped_hosted_tools_count += 1;
             return Ok(None);
         }
         let message = match protocol {
@@ -1288,49 +1429,45 @@ pub(crate) fn decode_with_options(
     let mut tools = vec![];
     let mut client_tool_search = false;
     let mut dropped_hosted_tools = HashSet::new();
+    let mut dropped_hosted_tools_count = 0usize;
     if present(&body, "tools") {
-        let mut namespaces = HashSet::new();
-        for v in array(&body, "tools")? {
-            if protocol == Protocol::Responses && v["type"] == "namespace" {
-                let namespace = field(v, "name")?;
-                if !namespaces.insert(namespace.to_owned()) {
-                    return Err(format!("duplicate tool namespace {namespace:?}").into());
-                }
-                let namespace_description = v
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                for nested in array(v, "tools")? {
-                    if let Some(mut t) = parse_tool_entry(
-                        nested,
-                        protocol,
-                        Some(namespace),
-                        decode_options,
-                        &mut dropped_hosted_tools,
-                    )? {
-                        t.namespace_description = namespace_description.clone();
-                        tools.push(t);
-                    }
-                }
-            } else if protocol == Protocol::Responses && is_client_tool_search(v) {
-                client_tool_search = true;
-                tools.push(tool_search_tool(v));
-            } else {
+        if protocol == Protocol::Responses {
+            tools.extend(parse_responses_tool_entries(
+                array(&body, "tools")?,
+                decode_options,
+                &mut dropped_hosted_tools,
+                &mut dropped_hosted_tools_count,
+                &mut client_tool_search,
+                true,
+            )?);
+        } else {
+            for v in array(&body, "tools")? {
                 if let Some(t) = parse_tool_entry(
                     v,
                     protocol,
                     None,
                     decode_options,
                     &mut dropped_hosted_tools,
+                    &mut dropped_hosted_tools_count,
                 )? {
                     tools.push(t);
                 }
             }
         }
     }
+    if !tools.is_empty() && tools.iter().all(|tool| tool.defer_loading) {
+        return Err(
+            "at least one tool must have defer_loading=false; all tools cannot be deferred"
+                .into(),
+        );
+    }
     if decode_options.drop_hosted_tools
-        && matches!(&tool_choice, ToolChoice::Named(name) if dropped_hosted_tools.contains(name))
+        && matches!(
+            &tool_choice,
+            ToolChoice::Named(name)
+                if dropped_hosted_tools.contains(name)
+                    && !tools.iter().any(|t| t.native_name() == *name)
+        )
     {
         tool_choice = ToolChoice::Auto;
     }
@@ -1347,7 +1484,8 @@ pub(crate) fn decode_with_options(
                 &body,
                 &mut checkpoint_hints,
                 &tools,
-                decode_options.drop_hosted_tools,
+                decode_options,
+                &mut dropped_hosted_tools_count,
             )?;
             if messages.last().is_some_and(|m| m.role == Role::Assistant) {
                 options
@@ -1362,7 +1500,9 @@ pub(crate) fn decode_with_options(
                 &body,
                 previous_response_id.is_some(),
                 &mut tools,
-                decode_options.drop_hosted_tools,
+                decode_options,
+                &mut dropped_hosted_tools,
+                &mut dropped_hosted_tools_count,
             )?;
             if previous_response_id.is_none()
                 && let Some(ref text) = inst
@@ -1422,6 +1562,7 @@ pub(crate) fn decode_with_options(
         store,
         generate,
         instructions,
+        dropped_hosted_tools: dropped_hosted_tools_count,
     })
 }
 
@@ -1445,29 +1586,32 @@ fn raw_entry_string(entry: &HashMap<String, &str>, key: &str) -> Option<String> 
         .and_then(|raw| serde_json::from_str::<String>(raw).ok())
 }
 
-fn raw_is_hosted_tool(protocol: Protocol, entry: &HashMap<String, &str>) -> bool {
-    let Some(type_raw) = entry.get("type").filter(|raw| **raw != "null") else {
-        return false;
-    };
-    let type_string = serde_json::from_str::<String>(type_raw).ok();
-    match protocol {
-        Protocol::Messages => type_string.as_deref() != Some("custom"),
-        Protocol::Responses => {
-            let execution = raw_entry_string(entry, "execution");
-            let client_tool_search = type_string.as_deref() == Some("tool_search")
-                && execution.as_deref() == Some("client");
-            !matches!(
-                type_string.as_deref(),
-                Some("function" | "custom" | "namespace")
-            ) && !client_tool_search
-        }
-        Protocol::Chat | Protocol::Completions => false,
+fn raw_optional_string(entry: &HashMap<String, &str>, key: &str) -> Option<Option<String>> {
+    match entry.get(key) {
+        None => Some(None),
+        Some(raw) if *raw == "null" => Some(None),
+        Some(raw) => serde_json::from_str::<String>(raw).ok().map(Some),
     }
 }
 
+fn raw_is_hosted_tool(protocol: Protocol, entry: &HashMap<String, &str>) -> bool {
+    let Some(kind) = raw_entry_string(entry, "type") else {
+        return false;
+    };
+    let Some(execution) = raw_optional_string(entry, "execution") else {
+        return false;
+    };
+    is_hosted_tool_type(protocol, &kind, execution.as_deref())
+}
+
 fn raw_is_client_tool_search(entry: &HashMap<String, &str>) -> bool {
-    raw_entry_string(entry, "type").as_deref() == Some("tool_search")
-        && raw_entry_string(entry, "execution").as_deref() == Some("client")
+    let Some(kind) = raw_entry_string(entry, "type") else {
+        return false;
+    };
+    let Some(execution) = raw_optional_string(entry, "execution") else {
+        return false;
+    };
+    is_client_tool_search_type(&kind, execution.as_deref())
 }
 
 fn attach_raw_tool_parameters(
@@ -5004,5 +5148,368 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
             }),
         );
         assert!(discovered.prompt.grammar.is_some());
+    }
+
+    #[test]
+    fn deferred_and_discovered_tools_compile_grammars_across_non_native_encoders() {
+        use crate::model::contract::{ToolParser, ToolParserKind};
+        let strict_schema = json!({
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+            "required": ["q"],
+            "additionalProperties": false
+        });
+        let loaded = json!({
+            "name": "loaded",
+            "description": "Loaded tool",
+            "input_schema": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}}
+            }
+        });
+        let deferred_strict = json!({
+            "name": "later",
+            "description": "Later strict tool",
+            "strict": true,
+            "defer_loading": true,
+            "input_schema": strict_schema
+        });
+        let deferred_free = json!({
+            "name": "later_free",
+            "description": "Later free tool",
+            "defer_loading": true,
+            "input_schema": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}}
+            }
+        });
+        let check = |frontend: &Frontend,
+                     compiler: &GrammarCompiler,
+                     config: &crate::model::ModelConfig,
+                     recipient_envelope: bool| {
+            let cases = [
+                (
+                    Protocol::Messages,
+                    json!({
+                        "max_tokens": 64,
+                        "messages": [
+                            {"role":"user","content":"Hi"},
+                            {"role":"assistant","content":[
+                                {"type":"tool_use","id":"c","name":"loaded","input":{}}
+                            ]},
+                            {"role":"user","content":[
+                                {"type":"tool_result","tool_use_id":"c","content":[
+                                    {"type":"tool_reference","tool_name":"later"},
+                                    {"type":"text","text":"ok"}
+                                ]}
+                            ]}
+                        ],
+                        "tools": [loaded.clone(), deferred_strict.clone()]
+                    }),
+                    "later",
+                    true,
+                ),
+                (
+                    Protocol::Messages,
+                    json!({
+                        "max_tokens": 64,
+                        "messages": [
+                            {"role":"user","content":"Hi"},
+                            {"role":"assistant","content":[
+                                {"type":"tool_use","id":"c","name":"loaded","input":{}}
+                            ]},
+                            {"role":"user","content":[
+                                {"type":"tool_result","tool_use_id":"c","content":[
+                                    {"type":"tool_reference","tool_name":"later_free"},
+                                    {"type":"text","text":"ok"}
+                                ]}
+                            ]}
+                        ],
+                        "tools": [loaded.clone(), deferred_free.clone()]
+                    }),
+                    "later_free",
+                    false,
+                ),
+                (
+                    Protocol::Responses,
+                    json!({
+                        "input": [
+                            {"role":"user","content":"Find"},
+                            {"type":"tool_search_call","call_id":"c"},
+                            {"type":"tool_search_output","call_id":"c","tools":[
+                                {"type":"function","name":"later",
+                                 "description":"Later strict tool",
+                                 "strict":true,"parameters":strict_schema}
+                            ]}
+                        ],
+                        "tools": [{"type":"tool_search","execution":"client"}]
+                    }),
+                    "later",
+                    true,
+                ),
+                (
+                    Protocol::Responses,
+                    json!({
+                        "input": [
+                            {"role":"user","content":"Find"},
+                            {"type":"tool_search_call","call_id":"c"},
+                            {"type":"tool_search_output","call_id":"c","tools":[
+                                {"type":"function","name":"later_free",
+                                 "description":"Later free tool",
+                                 "parameters":{
+                                     "type":"object",
+                                     "properties":{"q":{"type":"string"}}
+                                 }}
+                            ]}
+                        ],
+                        "tools": [{"type":"tool_search","execution":"client"}]
+                    }),
+                    "later_free",
+                    false,
+                ),
+            ];
+            for (protocol, body, name, expect_grammar) in cases {
+                let decoded = decode(protocol, body, false).unwrap();
+                let prepared = crate::server::request::prepare_inference(
+                    frontend,
+                    None,
+                    compiler,
+                    config,
+                    &decoded.request,
+                    0,
+                    false,
+                )
+                .unwrap_or_else(|error| panic!("prepare failed for {name}: {error}"));
+                let output = prepared.output.as_ref().expect("conversation output");
+                assert!(
+                    output
+                        .content
+                        .tools
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == name),
+                    "output.content.tools missing {name}: {:?}",
+                    output.content.tools
+                );
+                let envelope =
+                    crate::output::OutputPipeline::grammar_envelope(output).expect("envelope");
+                if recipient_envelope {
+                    assert!(
+                        envelope.recipient.as_ref().is_some_and(|recipient| {
+                            recipient.tools.iter().any(|tool| tool == name)
+                        }),
+                        "recipient envelope missing {name}"
+                    );
+                } else {
+                    assert!(envelope.tool.is_some(), "tool envelope missing for {name}");
+                }
+                assert_eq!(
+                    prepared.prompt.grammar.is_some(),
+                    expect_grammar,
+                    "grammar presence for {name}"
+                );
+            }
+        };
+
+        let template = concat!(
+            "T={{ tools | default([]) | tojson }}{% mark %}",
+            "{% for m in messages %}<{{ m.role }}>",
+            "{% if m.content is string %}{{ m.content }}{% else %}",
+            "{% for block in m.content %}{{ block.text }}",
+            "{% if not loop.last %}{{ '\\n\\n' }}{% endif %}{% endfor %}",
+            "{% endif %}</{{ m.role }}>{% mark %}{% endfor %}<assistant>"
+        );
+        for kind in [
+            ToolParserKind::QwenCoder,
+            ToolParserKind::GlmArgumentTags,
+        ] {
+            let (frontend, compiler, mut config) = renderer(
+                PromptEncoder::Jinja,
+                Some(template),
+                TemplateEncoding::Text,
+            );
+            config.contract.frontend.rejected_tokens.clear();
+            config.contract.frontend.reasoning = None;
+            config.contract.frontend.tools = Some(ToolParser {
+                kind,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            });
+            check(&frontend, &compiler, &config, false);
+        }
+
+        let tml_frontend = tml_frontend(false);
+        let tml_eos = tml_frontend
+            .tokenizer()
+            .token_to_id("<|content_model_end_sampling|>")
+            .unwrap();
+        let mut tml_config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        tml_config.contract.vocabulary = tml_frontend.tokenizer().get_vocab_size(true);
+        tml_config.contract.input_vocabulary = tml_config.contract.vocabulary;
+        let contracts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/contracts/inkling2_frontend.json");
+        let contracts: Value =
+            serde_json::from_slice(&std::fs::read(contracts_path).unwrap()).unwrap();
+        tml_config.contract.frontend = serde_json::from_value(contracts["text"].clone()).unwrap();
+        tml_config.eos_token_ids = vec![tml_eos];
+        let tml_compiler = GrammarCompiler::new(
+            tml_frontend.tokenizer(),
+            tml_config.contract.vocabulary,
+            &tml_config.eos_token_ids,
+            &crate::model::reasoning_delimiter_tokens(&tml_frontend, &tml_config.contract.frontend)
+                .unwrap(),
+        )
+        .unwrap();
+        check(&tml_frontend, &tml_compiler, &tml_config, true);
+
+        let (ds_frontend, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV4);
+        check(&ds_frontend, &ds_compiler, &ds_config, false);
+    }
+
+    #[test]
+    fn deepseek_v41_named_deferred_tool_choice_renders_available_schema() {
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+        let loaded = json!({
+            "name": "loaded",
+            "description": "Loaded tool",
+            "input_schema": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}}
+            }
+        });
+        let deferred = json!({
+            "name": "deferred",
+            "description": "Deferred schema",
+            "input_schema": {
+                "type": "object",
+                "properties": {"secret": {"type": "string"}}
+            },
+            "defer_loading": true
+        });
+        let decoded = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 64,
+                "messages": [{"role":"user","content":"Hello"}],
+                "tools": [loaded, deferred],
+                "tool_choice": {"type":"tool","name":"deferred"}
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.request.tool_choice,
+            ToolChoice::Named("deferred".into())
+        );
+        let prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(prepared.rendered_prompt.contains("### Available Tool Schemas"));
+        assert!(prepared.rendered_prompt.contains("Deferred schema"));
+        assert!(prepared.rendered_prompt.contains("secret"));
+        assert!(!prepared.rendered_prompt.contains("### Updated Tool Schemas"));
+        assert!(
+            prepared
+                .output
+                .as_ref()
+                .unwrap()
+                .content
+                .tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "deferred")
+        );
+    }
+
+    #[test]
+    fn tmlv0_undeclared_parameters_are_omitted_from_mid_conversation_added_tools() {
+        let frontend = tml_frontend(false);
+        let eos = frontend
+            .tokenizer()
+            .token_to_id("<|content_model_end_sampling|>")
+            .unwrap();
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        let contracts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/contracts/inkling2_frontend.json");
+        let contracts: Value =
+            serde_json::from_slice(&std::fs::read(contracts_path).unwrap()).unwrap();
+        config.contract.frontend = serde_json::from_value(contracts["text"].clone()).unwrap();
+        config.eos_token_ids = vec![eos];
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &config.eos_token_ids,
+            &crate::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend).unwrap(),
+        )
+        .unwrap();
+        let decoded = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 64,
+                "messages": [
+                    {"role":"user","content":"Hi"},
+                    {"role":"system","content":[
+                        {"type":"tool_addition",
+                         "tool":{"type":"tool_reference","name":"undeclared"}}
+                    ]}
+                ],
+                "tools": [
+                    {"name":"loaded","input_schema":{"type":"object"}},
+                    {"name":"undeclared","description":"Undeclared schema",
+                     "defer_loading":true}
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let (normalized, raw, options) =
+            crate::server::request::template_inputs(&frontend, &decoded.request, 0).unwrap();
+        assert!(raw.is_none());
+        assert_eq!(options["tools"].as_array().unwrap().len(), 1);
+        assert!(options["tools"][0]["function"].get("parameters").is_some());
+        let content = normalized
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .find(|content| content.contains("### Updated Tool Schemas"))
+            .expect("inline updated tools block");
+        let block = content
+            .split_once("### Updated Tool Schemas\n\n")
+            .unwrap()
+            .1;
+        let added: Value = serde_json::from_str(block).unwrap();
+        assert_eq!(added[0]["function"]["name"], "undeclared");
+        assert!(added[0]["function"].get("parameters").is_none());
+
+        let prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        let output = prepared.output.unwrap();
+        let undeclared = output
+            .content
+            .tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "undeclared")
+            .expect("undeclared tool must be presented to the output grammar");
+        assert!(undeclared["function"].get("parameters").is_none());
     }
 }

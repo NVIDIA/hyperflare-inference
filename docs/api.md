@@ -159,8 +159,10 @@ and Messages reject `prompt_logprobs`.
 
 Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
 `GET /v1/responses`. Non-WebSocket `GET /v1/responses` returns HTTP 400
-`invalid_request_error`; background execution, `conversation`, and hosted tools
-are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
+`invalid_request_error`; background execution and `conversation` are
+unsupported, and hosted tools are rejected by default unless opt-in
+`[server] drop_hosted_tools = true` / `--drop-hosted-tools` is enabled.
+Anthropic requires `anthropic-version: 2023-06-01`.
 When a serving key is configured (`--api-key-file` overrides `[server]
 api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
 Bearer and/or `x-api-key: KEY` (if both are present, both must match).
@@ -581,12 +583,15 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   schemas stay out of the initial prompt and active strict/custom grammar set
   until loaded. A `tool_result` content array may include
   `{"type":"tool_reference","tool_name":"..."}` entries, which render the tool
-  name as result text and emit a trailing mid-conversation system message
-  carrying the referenced client tool (unknown or empty names return HTTP
-  400). A `system` role message or top-level `system` block array may include
+  name as result text and, when that tool is not already loaded, emit a
+  trailing mid-conversation system message carrying the referenced client tool
+  (unknown or empty names return HTTP 400; repeated references to already-loaded
+  tools do not emit duplicate messages). A `system` role message or top-level
+  `system` block array may include
   `{"type":"tool_addition","tool":{"type":"tool_reference","name":"..."}}`
   entries, which load the named client tool the same way; `tool_addition` in
-  user or assistant messages or naming an unknown tool returns HTTP 400.
+  user or assistant messages or naming an unknown tool returns HTTP 400, and
+  repeating an already-loaded tool does not emit duplicate `added_tools`.
   DeepSeek V4.1 renders loaded schemas under `### Updated Tool Schemas` at
   that conversation position, while Jinja/TMLv0/DeepSeek V4 render the update
   inline in system message content and omit deferred schemas from initial
@@ -609,16 +614,28 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   `.done` events when client tool search is enabled; ordinary function calls
   retain `function_call` items and argument events.
 - **Hosted tool declarations.** Unsupported hosted declarations (Messages
-  `web_search_20250305`, `bash_*`, `code_execution_*`, `computer_*`,
-  `text_editor_*`, and Responses `web_search` or server `tool_search`) return
-  HTTP 400 by default; client tools remain accepted. With opt-in
-  `--drop-hosted-tools` / `--no-drop-hosted-tools` or
-  `[server] drop_hosted_tools = true` (default `false`), hosted declarations are
-  dropped, a named `tool_choice` selecting a dropped hosted tool becomes
-  `auto`, and hosted history blocks (`server_tool_use`,
-  `web_search_tool_result`, Responses `web_search_call`) are skipped instead
-  of rejected. Raw strict-parameter alignment also skips dropped hosted
-  entries and client `tool_search` declarations, and walks
+  `web_search_20250305`, `web_search`, `web_fetch_*`, `bash_*`,
+  `code_execution_*`, `computer_*`, `text_editor_*`, `memory_*`,
+  `tool_search*`, and `str_replace_*`; Responses `web_search`,
+  `web_search_preview`, `file_search`, `code_interpreter`,
+  `computer_use_preview`, `image_generation`, `mcp`, `shell`, `local_shell`,
+  `apply_patch`, and server `tool_search`) return HTTP 400 by default; client
+  tools remain accepted. Unknown or malformed `type` values (such as typo'd
+  type names, non-string types, or non-string `tool_search` `execution`) are
+  not treated as hosted and return HTTP 400 even when dropping is enabled. With
+  opt-in `--drop-hosted-tools` / `--no-drop-hosted-tools` or
+  `[server] drop_hosted_tools = true` (default `false`), only known hosted
+  declarations and hosted history blocks (`server_tool_use`,
+  `web_search_tool_result`, Responses `web_search_call`) are dropped and
+  counted, with the dropped count logged to stderr when server stderr logging
+  is enabled. A named `tool_choice` selecting a dropped hosted tool becomes
+  `auto` unless a surviving client tool shares that name. Responses
+  `response.tools` echoes client `tool_search` as
+  `{"type":"tool_search","execution":"client",...}` and omits
+  `tool_search_output` discovered tools; conflicting redefinitions in
+  `tool_search_output` return HTTP 400 while repeated references to
+  already-loaded tools are deduplicated. Raw strict-parameter alignment also
+  skips dropped hosted entries and client `tool_search` declarations, and walks
   `tool_search_output` tool arrays for discovered strict tools.
 - **Strict function tools (`strict: true`) and custom tool grammars.**
   `strict: true` is supported on Chat Completions, Responses function tools, and

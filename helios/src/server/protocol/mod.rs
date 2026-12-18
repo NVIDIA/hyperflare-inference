@@ -85,6 +85,7 @@ pub(super) struct Decoded {
     pub store: bool,
     pub generate: bool,
     pub instructions: Option<String>,
+    pub dropped_hosted_tools: usize,
 }
 
 #[cfg(test)]

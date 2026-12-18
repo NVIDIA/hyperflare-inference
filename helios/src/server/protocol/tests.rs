@@ -5254,22 +5254,26 @@ fn messages_tool_addition_requires_system_messages_and_known_tools() {
         "max_tokens": 64,
         "system": [
             {"type":"text","text":"Top policy"},
-            {"type":"tool_addition","tool":{"type":"tool_reference","name":"later"}}
+            {"type":"tool_addition","tool":{"type":"tool_reference","name":"later_1"}}
         ],
         "messages": [
             {"role":"user","content":"Hi"},
             {"role":"system","content":[
-                {"type":"tool_addition","tool":{"type":"tool_reference","name":"later"}}
+                {"type":"tool_addition","tool":{"type":"tool_reference","name":"later_2"}}
             ]},
             {"role":"system","content":[
                 {"type":"text","text":"Note"},
-                {"type":"tool_addition","tool":{"type":"tool_reference","name":"later"}}
+                {"type":"tool_addition","tool":{"type":"tool_reference","name":"later_3"}}
             ]},
             {"role":"system","content":"Plain system"}
         ],
         "tools": [
             {"name":"loaded","input_schema":{"type":"object"}},
-            {"name":"later","description":"Later tool",
+            {"name":"later_1","description":"Later tool one",
+             "input_schema":{"type":"object"},"defer_loading":true},
+            {"name":"later_2","description":"Later tool two",
+             "input_schema":{"type":"object"},"defer_loading":true},
+            {"name":"later_3","description":"Later tool three",
              "input_schema":{"type":"object"},"defer_loading":true}
         ]
     });
@@ -5283,26 +5287,112 @@ fn messages_tool_addition_requires_system_messages_and_known_tools() {
     assert_eq!(messages[0].role, inference::Role::System);
     assert_eq!(messages[0].parts, vec![inference::Part::Text("Top policy".into())]);
     assert_eq!(messages[0].added_tools.len(), 1);
-    assert_eq!(messages[0].added_tools[0].name, "later");
+    assert_eq!(messages[0].added_tools[0].name, "later_1");
     assert!(!messages[0].added_tools[0].defer_loading);
     assert_eq!(messages[1].role, inference::Role::User);
     assert_eq!(messages[2].role, inference::Role::System);
     assert!(messages[2].parts.is_empty());
     assert_eq!(messages[2].added_tools.len(), 1);
+    assert_eq!(messages[2].added_tools[0].name, "later_2");
     assert_eq!(messages[3].role, inference::Role::System);
     assert_eq!(messages[3].parts, vec![inference::Part::Text("Note".into())]);
     assert_eq!(messages[3].added_tools.len(), 1);
+    assert_eq!(messages[3].added_tools[0].name, "later_3");
     assert_eq!(messages[4].role, inference::Role::System);
     assert_eq!(messages[4].parts, vec![inference::Part::Text("Plain system".into())]);
     assert!(messages[4].added_tools.is_empty());
-    assert!(request.loaded_tool_names().contains("later"));
+    let loaded_names = request.loaded_tool_names();
+    for name in ["later_1", "later_2", "later_3"] {
+        assert!(loaded_names.contains(name));
+    }
+
+    let mut repeated = body.clone();
+    repeated["messages"].as_array_mut().unwrap().push(json!({
+        "role": "system",
+        "content": [
+            {"type":"tool_addition","tool":{"type":"tool_reference","name":"later_1"}}
+        ]
+    }));
+    let repeated_request = decode(Protocol::Messages, repeated, false)
+        .unwrap()
+        .request;
+    let Input::Conversation(repeated_messages) = &repeated_request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(repeated_messages.len(), 5);
+    assert_eq!(
+        repeated_messages
+            .iter()
+            .flat_map(|message| message.added_tools.iter())
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["later_1", "later_2", "later_3"]
+    );
+
+    let duplicate_reference = json!({
+        "max_tokens": 64,
+        "messages": [
+            {"role":"user","content":"Hi"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"c1","name":"loaded","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"c1","content":[
+                    {"type":"tool_reference","tool_name":"later_1"},
+                    {"type":"text","text":"first"}
+                ]}
+            ]},
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"c2","name":"loaded","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"c2","content":[
+                    {"type":"tool_reference","tool_name":"later_1"},
+                    {"type":"text","text":"second"}
+                ]}
+            ]}
+        ],
+        "tools": [
+            {"name":"loaded","input_schema":{"type":"object"}},
+            {"name":"later_1","description":"Later tool one",
+             "input_schema":{"type":"object"},"defer_loading":true}
+        ]
+    });
+    let duplicate_request = decode(Protocol::Messages, duplicate_reference, false)
+        .unwrap()
+        .request;
+    let Input::Conversation(duplicate_messages) = &duplicate_request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(
+        duplicate_messages
+            .iter()
+            .flat_map(|message| message.added_tools.iter())
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["later_1"]
+    );
+    assert_eq!(duplicate_messages.len(), 6);
+    let last = duplicate_messages.last().unwrap();
+    match &last.parts[0] {
+        inference::Part::ToolResult { content, .. } => {
+            assert_eq!(
+                content,
+                &vec![
+                    inference::Part::Text("later_1".into()),
+                    inference::Part::Text("second".into())
+                ]
+            );
+        }
+        other => panic!("expected tool result, got {other:?}"),
+    }
 
     for role in ["user", "assistant"] {
         let mut misplaced = body.clone();
         misplaced["system"] = json!("Policy");
         misplaced["messages"] = json!([
             {"role": role, "content": [
-                {"type":"tool_addition","tool":{"type":"tool_reference","name":"later"}}
+                {"type":"tool_addition","tool":{"type":"tool_reference","name":"later_1"}}
             ]}
         ]);
         let error = decode(Protocol::Messages, misplaced, false)
@@ -5519,15 +5609,19 @@ fn responses_tool_search_outputs_append_deferred_tools_and_flush_loaded_groups()
         }
     }
 
-    // Duplicate discovered names stay out of tools but join the loaded group.
+    // Already-loaded discovered names are not re-emitted in the loaded group.
     let duplicate = decode(
         Protocol::Responses,
         json!({
             "input":[
                 {"role":"user","content":"Hi"},
-                {"type":"tool_search_call","call_id":"c"},
-                {"type":"tool_search_output","call_id":"c","tools":[
+                {"type":"tool_search_call","call_id":"c1"},
+                {"type":"tool_search_call","call_id":"c2"},
+                {"type":"tool_search_output","call_id":"c1","tools":[
                     {"type":"function","name":"declared","parameters":{"type":"object"}},
+                    {"type":"function","name":"new_tool","parameters":{"type":"object"}}
+                ]},
+                {"type":"tool_search_output","call_id":"c2","tools":[
                     {"type":"function","name":"new_tool","parameters":{"type":"object"}}
                 ]}
             ],
@@ -5552,8 +5646,85 @@ fn responses_tool_search_outputs_append_deferred_tools_and_flush_loaded_groups()
         messages.last().unwrap().added_tools.iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["declared", "new_tool"]
+        vec!["new_tool"]
     );
+    assert_eq!(
+        messages
+            .iter()
+            .flat_map(|message| message.added_tools.iter())
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new_tool"]
+    );
+
+    // Conflicting redefinitions of existing tools return HTTP 400.
+    let conflicting_base = json!({
+        "input": [
+            {"role":"user","content":"Hi"},
+            {"type":"tool_search_call","call_id":"c"},
+            {"type":"tool_search_output","call_id":"c","tools":[]}
+        ],
+        "tools": [
+            {"type":"function","name":"declared","description":"Declared",
+             "parameters":{"type":"object"}},
+            {"type":"function","name":"strict_tool","strict":false,
+             "parameters":{"type":"object","properties":{"q":{"type":"string"}}}},
+            {"type":"custom","name":"notes","format":{"type":"text"}}
+        ]
+    });
+    for (candidate, name) in [
+        (
+            json!({"type":"function","name":"declared","description":"Declared",
+                "parameters":{"type":"object","properties":{"x":{"type":"string"}}}}),
+            "declared",
+        ),
+        (
+            json!({"type":"function","name":"strict_tool","strict":true,
+                "parameters":{"type":"object","properties":{"q":{"type":"string"}}}}),
+            "strict_tool",
+        ),
+        (
+            json!({"type":"function","name":"declared","description":"Changed",
+                "parameters":{"type":"object"}}),
+            "declared",
+        ),
+        (
+            json!({"type":"custom","name":"declared","format":{"type":"text"}}),
+            "declared",
+        ),
+        (
+            json!({"type":"custom","name":"notes",
+                "format":{"type":"grammar","syntax":"regex","definition":"[a-z]+"}}),
+            "notes",
+        ),
+    ] {
+        let mut body = conflicting_base.clone();
+        body["input"][2]["tools"] = json!([candidate]);
+        let error = decode(Protocol::Responses, body, false)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("tool_search_output redefines tool {name:?} with a conflicting definition")
+        );
+        match crate::server::http::preparation_error(error) {
+            crate::server::http::PreparationError::Http(status, message) => {
+                assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    message,
+                    format!(
+                        "tool_search_output redefines tool {name:?} with a conflicting definition"
+                    )
+                );
+            }
+            crate::server::http::PreparationError::Failure(failure) => {
+                panic!("expected HTTP 400, got typed failure: {failure}");
+            }
+            crate::server::http::PreparationError::PreviousResponseNotFound(id) => {
+                panic!("unexpected previous_response_not_found: {id}");
+            }
+        }
+    }
 
     // The loaded-tool group is emitted before the next non-tool item.
     let boundary = decode(
@@ -5666,6 +5837,59 @@ fn responses_tool_search_outputs_append_deferred_tools_and_flush_loaded_groups()
 
 #[test]
 fn responses_encoder_emits_client_tool_search_items_without_argument_events() {
+    let body = json!({
+        "input": [
+            {"role":"user","content":"Find tools"},
+            {"type":"tool_search_call","call_id":"c1","arguments":"{}"},
+            {"type":"tool_search_output","call_id":"c1","tools":[
+                {"type":"function","name":"discovered","parameters":{"type":"object"}}
+            ]}
+        ],
+        "tools": [
+            {"type":"tool_search","execution":"client","description":"Find tools",
+             "parameters":{"type":"object","properties":{"query":{"type":"string"}}}},
+            {"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}
+        ]
+    });
+    let decoded = decode(Protocol::Responses, body.clone(), false).unwrap();
+    let mut echo_encoder = Encoder::new(
+        Protocol::Responses,
+        "resp_search_echo".into(),
+        "model".into(),
+        1,
+        1,
+        vec![PromptUsage::default()],
+        decoded.request.tools.clone(),
+        decoded.request.tool_choice.clone(),
+        decoded.request.parallel_tool_calls,
+        false,
+        json!({}),
+    );
+    echo_encoder.set_client_tool_search(decoded.request.client_tool_search);
+    assert_eq!(
+        echo_encoder.response()["tools"],
+        json!([
+            {
+                "type": "tool_search",
+                "execution": "client",
+                "description": "Find tools",
+                "parameters": {"type":"object","properties":{"query":{"type":"string"}}}
+            },
+            {
+                "type": "function",
+                "name": "lookup",
+                "parameters": {"type":"object","properties":{}},
+                "strict": false
+            }
+        ])
+    );
+    assert_eq!(decoded.request.tools.len(), 3);
+    assert!(decoded.request.tools[2].defer_loading);
+    let mut round_trip_body = body.clone();
+    round_trip_body["tools"] = echo_encoder.response()["tools"].clone();
+    let round_tripped = decode(Protocol::Responses, round_trip_body, false).unwrap();
+    assert_eq!(round_tripped.request, decoded.request);
+
     let search = protocol_tool("tool_search", false);
     let lookup = protocol_tool("lookup", false);
     let encoder = |client_tool_search: bool| {
@@ -6086,4 +6310,171 @@ fn raw_strict_parameters_align_with_dropped_hosted_tools_and_discovered_tools() 
     assert!(decoded.request.tools[1].raw_parameters.is_none());
     let raw = decoded.request.tools[2].raw_parameters.as_deref().unwrap();
     assert!(raw.contains("9007199254740993"), "{raw}");
+}
+
+#[test]
+fn unknown_tool_types_and_malformed_execution_return_bad_request_when_dropping() {
+    for (protocol, body) in [
+        (
+            Protocol::Responses,
+            json!({"input":"Hi","tools":[
+                {"type":"fucntion","name":"lookup","parameters":{"type":"object"}}
+            ]}),
+        ),
+        (
+            Protocol::Responses,
+            json!({"input":"Hi","tools":[
+                {"type":"web_serach_20250305","name":"web_search"}
+            ]}),
+        ),
+        (
+            Protocol::Messages,
+            json!({"max_tokens":32,"messages":[{"role":"user","content":"Hi"}],
+                "tools":[
+                    {"type":"function","name":"lookup","input_schema":{"type":"object"}}
+                ]}),
+        ),
+        (
+            Protocol::Responses,
+            json!({"input":"Hi","tools":[
+                {"type":123,"name":"lookup","parameters":{"type":"object"}}
+            ]}),
+        ),
+        (
+            Protocol::Messages,
+            json!({"max_tokens":32,"messages":[{"role":"user","content":"Hi"}],
+                "tools":[
+                    {"type":123,"name":"lookup","input_schema":{"type":"object"}}
+                ]}),
+        ),
+        (
+            Protocol::Responses,
+            json!({"input":"Hi","tools":[
+                {"type":"tool_search","execution":"bogus"}
+            ]}),
+        ),
+        (
+            Protocol::Responses,
+            json!({"input":"Hi","tools":[
+                {"type":"tool_search","execution":5}
+            ]}),
+        ),
+    ] {
+        let error = decode_with(protocol, body.clone(), true)
+            .err()
+            .unwrap_or_else(|| panic!("malformed tool declaration must fail: {body}"));
+        assert_eq!(
+            crate::server::status(&error),
+            axum::http::StatusCode::BAD_REQUEST,
+            "{body}: {error}"
+        );
+    }
+}
+
+#[test]
+fn surviving_client_tool_with_dropped_hosted_name_retains_named_tool_choice() {
+    let responses = json!({
+        "input": "Hi",
+        "tools": [
+            {"type":"web_search","name":"lookup"},
+            {"type":"function","name":"lookup","parameters":{"type":"object"}}
+        ],
+        "tool_choice": {"type":"function","name":"lookup"}
+    });
+    let decoded = decode_with(Protocol::Responses, responses, true).unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 1);
+    assert_eq!(decoded.request.tools.len(), 1);
+    assert_eq!(decoded.request.tools[0].name, "lookup");
+    assert_eq!(
+        decoded.request.tool_choice,
+        ToolChoice::Named("lookup".into())
+    );
+
+    let responses_dropped_only = json!({
+        "input": "Hi",
+        "tools": [{"type":"web_search","name":"ghost"}],
+        "tool_choice": {"type":"function","name":"ghost"}
+    });
+    let decoded = decode_with(Protocol::Responses, responses_dropped_only, true).unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 1);
+    assert!(decoded.request.tools.is_empty());
+    assert_eq!(decoded.request.tool_choice, ToolChoice::Auto);
+
+    let messages = json!({
+        "max_tokens": 32,
+        "messages": [{"role":"user","content":"Hi"}],
+        "tools": [
+            {"type":"web_search_20250305","name":"search"},
+            {"type":"custom","name":"search","input_schema":{"type":"object"}}
+        ],
+        "tool_choice": {"type":"tool","name":"search"}
+    });
+    let decoded = decode_with(Protocol::Messages, messages, true).unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 1);
+    assert_eq!(decoded.request.tools.len(), 1);
+    assert_eq!(decoded.request.tools[0].name, "search");
+    assert_eq!(
+        decoded.request.tool_choice,
+        ToolChoice::Named("search".into())
+    );
+}
+
+#[test]
+fn dropped_hosted_tools_count_declarations_and_skipped_history() {
+    let messages = json!({
+        "max_tokens": 32,
+        "messages": [
+            {"role":"assistant","content":[
+                {"type":"text","text":"Searching"},
+                {"type":"server_tool_use","id":"s1","name":"web_search","input":{}},
+                {"type":"web_search_tool_result","tool_use_id":"s1","content":[]}
+            ]},
+            {"role":"user","content":"Result"}
+        ],
+        "tools": [
+            {"type":"web_search_20250305","name":"web_search"},
+            {"type":"bash_20250124","name":"bash"},
+            {"name":"lookup","input_schema":{"type":"object"}}
+        ]
+    });
+    let decoded = decode_with(Protocol::Messages, messages, true).unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 4);
+    assert_eq!(decoded.request.tools.len(), 1);
+    assert_eq!(decoded.request.tools[0].name, "lookup");
+    let Input::Conversation(messages) = decoded.request.input else {
+        panic!()
+    };
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].parts, vec![inference::Part::Text("Searching".into())]);
+    assert_eq!(messages[1].parts, vec![inference::Part::Text("Result".into())]);
+
+    let responses = json!({
+        "input": [
+            {"role":"user","content":"Hi"},
+            {"type":"web_search_call","id":"ws1"},
+            {"type":"tool_search_call","call_id":"c"},
+            {"type":"tool_search_output","call_id":"c","tools":[
+                {"type":"web_search"},
+                {"type":"function","name":"discovered","parameters":{"type":"object"}}
+            ]}
+        ],
+        "tools": [
+            {"type":"web_search"},
+            {"type":"tool_search","execution":"server"},
+            {"type":"namespace","name":"helpers","tools":[
+                {"type":"web_search_preview"},
+                {"type":"function","name":"q","parameters":{"type":"object"}}
+            ]}
+        ]
+    });
+    let decoded = decode_with(Protocol::Responses, responses, true).unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 5);
+    assert_eq!(
+        decoded.request.tools
+            .iter()
+            .map(|tool| (tool.native_name(), tool.defer_loading))
+            .collect::<Vec<_>>(),
+        vec![("helpers__q".into(), false), ("discovered".into(), true)]
+    );
+    assert!(decoded.request.loaded_tool_names().contains("discovered"));
 }

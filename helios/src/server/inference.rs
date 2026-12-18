@@ -196,7 +196,7 @@ impl Request {
                 );
             }
         }
-        if !self.tools.is_empty() && self.tools.iter().all(|tool| tool.defer_loading) {
+        if !self.tools.is_empty() && self.loaded_tool_names().is_empty() {
             return Err(
                 "at least one tool must have defer_loading=false; all tools cannot be deferred"
                     .into(),
@@ -278,9 +278,6 @@ pub(super) fn tool_template_value(tool: &Tool, omit_undeclared_params: bool) -> 
     if tool.defer_loading {
         function["defer_loading"] = json!(true);
     }
-    if tool.strict {
-        function["strict"] = json!(true);
-    }
     json!({"type": "function", "function": function})
 }
 
@@ -311,6 +308,18 @@ pub fn template_messages(
     tool_choice: ToolChoice,
     hints: &[(usize, usize)],
     failure_text: bool,
+) -> Result<Vec<Value>> {
+    template_messages_with_tool_options(messages, tool_choice, hints, failure_text, false)
+}
+
+/// Converts semantic parts to template messages, optionally omitting declared
+/// parameters that a client did not supply.
+pub(super) fn template_messages_with_tool_options(
+    messages: &[Message],
+    tool_choice: ToolChoice,
+    hints: &[(usize, usize)],
+    failure_text: bool,
+    omit_undeclared_params: bool,
 ) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     let lower_instructions = messages
@@ -372,7 +381,7 @@ pub fn template_messages(
                     .map(|tool| {
                         let mut loaded = tool.clone();
                         loaded.defer_loading = false;
-                        tool_template_value(&loaded, false)
+                        tool_template_value(&loaded, omit_undeclared_params)
                     })
                     .collect::<Vec<_>>()
             );
@@ -540,7 +549,9 @@ pub(super) fn append_system_instruction(
     if let Some(message) = messages.first_mut().filter(|m| m["role"] == "system") {
         match &mut message["content"] {
             Value::String(text) => {
-                text.push_str("\n\n");
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
                 text.push_str(instruction);
             }
             Value::Array(parts) => parts.push(json!({"type":"text","text":instruction})),
@@ -862,13 +873,16 @@ mod tool_result_order_tests {
         let omitted = tool_template_value(&declared, true);
         assert_eq!(omitted["type"], "function");
         assert_eq!(omitted["function"]["name"], "lookup");
-        assert_eq!(omitted["function"]["strict"], true);
+        assert!(omitted["function"].get("strict").is_none());
         assert!(omitted["function"].get("defer_loading").is_none());
         assert!(omitted["function"]["description"]
             .as_str()
             .unwrap()
             .starts_with("Database\nlookup description\nPut the complete tool input"));
         assert!(omitted["function"].get("parameters").is_some());
+        assert!(omitted["function"].get("strict").is_none());
+        let retained_params = tool_template_value(&declared, false);
+        assert!(retained_params["function"].get("strict").is_none());
 
         let mut undeclared = tool("open", true);
         undeclared.declared_parameters = false;
@@ -882,6 +896,17 @@ mod tool_result_order_tests {
             retained["function"]["parameters"],
             json!({"type":"object","properties":{}})
         );
+    }
+
+    #[test]
+    fn append_system_instruction_skips_separator_for_empty_system_content() {
+        let mut empty = vec![json!({"role":"system","content":""})];
+        append_system_instruction(&mut empty, "Use a tool.").unwrap();
+        assert_eq!(empty[0]["content"], "Use a tool.");
+
+        let mut nonempty = vec![json!({"role":"system","content":"Policy"})];
+        append_system_instruction(&mut nonempty, "Use a tool.").unwrap();
+        assert_eq!(nonempty[0]["content"], "Policy\n\nUse a tool.");
     }
 
     #[test]

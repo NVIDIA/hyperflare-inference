@@ -173,6 +173,27 @@ fn decode_request(
         )
         .map_err(preparation_error)?;
     }
+    if let inference::Input::Conversation(messages) = &mut decoded.request.input {
+        let raw_by_name: std::collections::HashMap<String, &str> = decoded
+            .request
+            .tools
+            .iter()
+            .filter_map(|tool| {
+                tool.raw_parameters
+                    .as_deref()
+                    .map(|raw| (tool.native_name(), raw))
+            })
+            .collect();
+        if !raw_by_name.is_empty() {
+            for message in messages {
+                for tool in &mut message.added_tools {
+                    if let Some(&raw) = raw_by_name.get(&tool.native_name()) {
+                        tool.raw_parameters = Some(raw.to_owned());
+                    }
+                }
+            }
+        }
+    }
     Ok(decoded)
 }
 pub(super) enum PreparationError {
@@ -278,6 +299,24 @@ fn splice_responses_conversation(
     (canonical, with_instructions)
 }
 
+fn merge_prior_discovered_tools(
+    tools: &mut Vec<inference::Tool>,
+    previous: &[inference::Message],
+) {
+    let mut known: std::collections::HashSet<String> =
+        tools.iter().map(inference::Tool::native_name).collect();
+    for message in previous {
+        for added in &message.added_tools {
+            let name = added.native_name();
+            if known.insert(name) {
+                let mut deferred = added.clone();
+                deferred.defer_loading = true;
+                tools.push(deferred);
+            }
+        }
+    }
+}
+
 fn finalize_cached_response(
     id: &str,
     capture_state: bool,
@@ -360,6 +399,14 @@ pub(super) async fn start_generation(
             count,
             decode_options,
         )?;
+        if prepare_state.log_to_stderr && decoded.dropped_hosted_tools > 0 {
+            eprintln!(
+                "[{}] stage=decode protocol={:?} dropped_hosted_tools={}",
+                httpdate::fmt_http_date(SystemTime::now()),
+                protocol,
+                decoded.dropped_hosted_tools,
+            );
+        }
         if is_websocket {
             decoded.stream = true;
         }
@@ -389,6 +436,7 @@ pub(super) async fn start_generation(
                 canonical_conversation = canonical;
                 decoded.request.input = inference::Input::Conversation(full);
                 previous_prefix = found.prefix.clone();
+                merge_prior_discovered_tools(&mut decoded.request.tools, &found.conversation);
             } else if capture_state {
                 if let inference::Input::Conversation(messages) = &decoded.request.input {
                     let skip = usize::from(decoded.instructions.is_some());
@@ -1219,6 +1267,8 @@ pub(super) async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::{Event, Termination};
+    use crate::server::inference::ToolChoice;
     use std::io::Write;
     #[test]
     fn failure_logs_include_utc_time_request_stage_and_typed_code() {
@@ -1597,5 +1647,339 @@ mod tests {
         .expect("dropped hosted declaration must decode");
         assert_eq!(decoded.request.tools.len(), 1);
         assert_eq!(decoded.request.tools[0].name, "lookup");
+    }
+
+    #[test]
+    fn decode_request_aligns_discovered_strict_tools_with_omitted_or_dropped_top_level_tools() {
+        let compiler = crate::grammar::GrammarCompiler::new(
+            &crate::grammar::tests::byte_tokenizer(),
+            320,
+            &[256, 257],
+            &[],
+        )
+        .unwrap();
+        let discovered_raw = r#"{
+            "input": [
+                {"role": "user", "content": "find"},
+                {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+                {"type": "tool_search_output", "call_id": "c1", "tools": [
+                    {"type": "function", "name": "bounded", "strict": true, "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["price"],
+                        "properties": {"price": {"type": "number", "minimum": 0.30}}
+                    }}
+                ]}
+            ]
+        }"#;
+        let check = |drop_hosted_tools: bool| {
+            let decoded = decode_request(
+                Protocol::Responses,
+                discovered_raw.as_bytes(),
+                "identity",
+                65_536,
+                false,
+                protocol::DecodeOptions { drop_hosted_tools },
+            )
+            .ok()
+            .expect("discovered strict tool must decode");
+            assert_eq!(decoded.request.tools.len(), 1);
+            let tool = &decoded.request.tools[0];
+            assert_eq!(tool.name, "bounded");
+            assert!(tool.defer_loading);
+            assert!(tool.strict);
+            let raw = tool.raw_parameters.as_deref().unwrap();
+            assert!(raw.contains("0.30"), "{raw}");
+            let inference::Input::Conversation(messages) = &decoded.request.input else {
+                panic!("expected conversation input");
+            };
+            let added = messages
+                .iter()
+                .flat_map(|message| message.added_tools.iter())
+                .find(|added| added.name == "bounded")
+                .expect("discovered tool must be loaded");
+            assert_eq!(added.raw_parameters.as_deref(), Some(raw));
+            request::compile_strict_validators_requiring_raw(&compiler, &decoded.request)
+                .unwrap();
+            decoded
+        };
+        let decoded = check(false);
+        assert_eq!(decoded.dropped_hosted_tools, 0);
+
+        let hosted_raw = r#"{
+            "input": [
+                {"role": "user", "content": "find"},
+                {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+                {"type": "tool_search_output", "call_id": "c1", "tools": [
+                    {"type": "function", "name": "bounded", "strict": true, "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["price"],
+                        "properties": {"price": {"type": "number", "minimum": 0.30}}
+                    }}
+                ]}
+            ],
+            "tools": [{"type": "web_search"}]
+        }"#;
+        let decoded = decode_request(
+            Protocol::Responses,
+            hosted_raw.as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions {
+                drop_hosted_tools: true,
+            },
+        )
+        .ok()
+        .expect("dropped hosted declaration must decode");
+        assert_eq!(decoded.dropped_hosted_tools, 1);
+        assert_eq!(decoded.request.tools.len(), 1);
+        assert_eq!(decoded.request.tools[0].name, "bounded");
+        assert!(decoded.request.tools[0].raw_parameters.as_deref().unwrap().contains("0.30"));
+        let inference::Input::Conversation(messages) = &decoded.request.input else {
+            panic!("expected conversation input");
+        };
+        let added = messages
+            .iter()
+            .flat_map(|message| message.added_tools.iter())
+            .find(|added| added.name == "bounded")
+            .expect("discovered tool must be loaded");
+        assert_eq!(
+            added.raw_parameters.as_deref(),
+            decoded.request.tools[0].raw_parameters.as_deref()
+        );
+        request::compile_strict_validators_requiring_raw(&compiler, &decoded.request).unwrap();
+    }
+
+    #[test]
+    fn merge_prior_discovered_tools_restores_turn_two_validators_encoder_and_strict_tools() {
+        let compiler = crate::grammar::GrammarCompiler::new(
+            &crate::grammar::tests::byte_tokenizer(),
+            320,
+            &[256, 257],
+            &[],
+        )
+        .unwrap();
+        let raw_parameters = r#"{"type":"object","additionalProperties":false,"required":["price"],"properties":{"price":{"type":"number","minimum":0.30}}}"#;
+        let strict_tool = inference::Tool {
+            name: "bounded".into(),
+            namespace: None,
+            namespace_description: None,
+            description: "Bounded lookup".into(),
+            parameters: serde_json::from_str(raw_parameters).unwrap(),
+            raw_parameters: Some(raw_parameters.into()),
+            declared_parameters: true,
+            strict: true,
+            custom: false,
+            defer_loading: false,
+            grammar: None,
+        };
+        let custom_tool = inference::Tool {
+            name: "notes".into(),
+            namespace: None,
+            namespace_description: None,
+            description: "Update notes".into(),
+            parameters: json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: true,
+            defer_loading: false,
+            grammar: Some(inference::ToolGrammar {
+                syntax: "regex".into(),
+                source: "^[a-z]+$".into(),
+            }),
+        };
+        let namespaced_tool = inference::Tool {
+            name: "query".into(),
+            namespace: Some("db".into()),
+            namespace_description: Some("Database helpers".into()),
+            description: "Run SQL".into(),
+            parameters: json!({"type":"object","properties":{"sql":{"type":"string"}}}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            defer_loading: false,
+            grammar: None,
+        };
+        let duplicate_tool = inference::Tool {
+            name: "already".into(),
+            namespace: None,
+            namespace_description: None,
+            description: "Previously seen".into(),
+            parameters: json!({"type":"object"}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            defer_loading: false,
+            grammar: None,
+        };
+        let previous = vec![inference::Message {
+            role: inference::Role::System,
+            parts: Vec::new(),
+            phase: None,
+            added_tools: vec![strict_tool, custom_tool, namespaced_tool, duplicate_tool],
+        }];
+        let mut tools = vec![
+            inference::Tool {
+                name: "tool_search".into(),
+                namespace: None,
+                namespace_description: None,
+                description: "Find tools".into(),
+                parameters: json!({"type":"object","properties":{"query":{"type":"string"}}}),
+                raw_parameters: None,
+                declared_parameters: true,
+                strict: false,
+                custom: false,
+                defer_loading: false,
+                grammar: None,
+            },
+            inference::Tool {
+                name: "already".into(),
+                namespace: None,
+                namespace_description: None,
+                description: "Turn-two declaration".into(),
+                parameters: json!({"type":"object"}),
+                raw_parameters: None,
+                declared_parameters: true,
+                strict: false,
+                custom: false,
+                defer_loading: false,
+                grammar: None,
+            },
+        ];
+        merge_prior_discovered_tools(&mut tools, &previous);
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| (tool.native_name(), tool.defer_loading))
+                .collect::<Vec<_>>(),
+            vec![
+                ("tool_search".into(), false),
+                ("already".into(), false),
+                ("bounded".into(), true),
+                ("notes".into(), true),
+                ("db__query".into(), true),
+            ]
+        );
+        assert_eq!(
+            tools[3].grammar.as_ref().map(|grammar| grammar.syntax.as_str()),
+            Some("regex")
+        );
+        assert_eq!(tools[4].namespace_description.as_deref(), Some("Database helpers"));
+        assert_eq!(tools[2].raw_parameters.as_deref(), Some(raw_parameters));
+        assert_eq!(tools[1].description, "Turn-two declaration");
+
+        let request = inference::Request {
+            input: inference::Input::Conversation(Vec::new()),
+            checkpoint_hints: Vec::new(),
+            options: inference::Options::default(),
+            tools: tools.clone(),
+            tool_choice: ToolChoice::Required,
+            parallel_tool_calls: true,
+            client_tool_search: true,
+            choices: 1,
+        };
+        let validators =
+            request::compile_strict_validators_requiring_raw(&compiler, &request).unwrap();
+        assert!(validators.contains_key("bounded"));
+        let notes_grammar = compiler
+            .compile_text("regex", "^[a-z]+$")
+            .unwrap();
+        let mut tool_grammars = std::collections::HashMap::new();
+        tool_grammars.insert("notes".into(), notes_grammar);
+
+        let mut encoder = Encoder::new(
+            Protocol::Responses,
+            "resp_merge".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage::default()],
+            tools,
+            ToolChoice::Required,
+            true,
+            false,
+            json!({}),
+        );
+        encoder.set_client_tool_search(true);
+        encoder.set_strict_validators(validators);
+        encoder.set_tool_grammars(tool_grammars);
+        encoder.start();
+        encoder
+            .apply(
+                0,
+                vec![
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "bounded".into(),
+                        id: Some("call_strict".into()),
+                    },
+                    Event::ToolArguments {
+                        index: 0,
+                        text: r#"{"price":0.3}"#.into(),
+                    },
+                    Event::ToolEnd { index: 0 },
+                    Event::ToolBegin {
+                        index: 1,
+                        name: "notes".into(),
+                        id: Some("call_custom".into()),
+                    },
+                    Event::ToolArguments {
+                        index: 1,
+                        text: r#"{"input":"ok"}"#.into(),
+                    },
+                    Event::ToolEnd { index: 1 },
+                    Event::ToolBegin {
+                        index: 2,
+                        name: "db__query".into(),
+                        id: Some("call_ns".into()),
+                    },
+                    Event::ToolArguments {
+                        index: 2,
+                        text: r#"{"sql":"select 1"}"#.into(),
+                    },
+                    Event::ToolEnd { index: 2 },
+                ],
+            )
+            .unwrap();
+        encoder.finish(0, Termination::Eos, 20, 0, None).unwrap();
+        let response = encoder.response();
+        assert_eq!(response["tool_choice"], "required");
+        let output = response["output"].as_array().unwrap();
+        assert!(output.iter().any(|item| {
+            item["type"] == "function_call"
+                && item["name"] == "bounded"
+                && item["arguments"] == r#"{"price":0.3}"#
+        }));
+        assert!(output.iter().any(|item| {
+            item["type"] == "custom_tool_call" && item["name"] == "notes" && item["input"] == "ok"
+        }));
+        assert!(output.iter().any(|item| {
+            item["type"] == "function_call"
+                && item["name"] == "query"
+                && item["namespace"] == "db"
+        }));
+        assert_eq!(
+            response["tools"],
+            json!([
+                {
+                    "type": "tool_search",
+                    "execution": "client",
+                    "description": "Find tools",
+                    "parameters": {"type":"object","properties":{"query":{"type":"string"}}}
+                },
+                {
+                    "type": "function",
+                    "name": "already",
+                    "description": "Turn-two declaration",
+                    "parameters": {"type":"object"},
+                    "strict": false
+                }
+            ])
+        );
     }
 }
