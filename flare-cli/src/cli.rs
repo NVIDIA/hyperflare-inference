@@ -1401,6 +1401,33 @@ pub struct ServingOptions {
             }))]
     pub embedding_table_storage: Option<EmbeddingStorageArg>,
 
+    /// Private Linux directory shared by discrete-GPU replicas using the same core and RAM tables.
+    /// Explicit `ram` storage is required, from this flag's pair, `config.toml` `[defaults]`, or
+    /// `[models.<name>]`; the load fails explicitly otherwise. Configurable host-wide as
+    /// `[paths] embedding_table_share`, which is advisory (loads that cannot share fall back to
+    /// private tables); this flag stays fail-closed. Suppress the host key for one launch with
+    /// `--no-embedding-table-share-directory`.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options",
+          overrides_with = "no_embedding_table_share_directory",
+          // Rank and Orbit forwarding carries arguments as UTF-8 strings; parsing as
+          // &str rejects a path that forwarding would otherwise mangle lossily.
+          value_parser = |raw: &str| -> Result<PathBuf, String> { Ok(PathBuf::from(raw)) })]
+    pub embedding_table_share_directory: Option<PathBuf>,
+
+    /// Disable host-configured embedding-table sharing for this launch: private tables even when
+    /// `config.toml` sets `[paths] embedding_table_share`.
+    #[arg(
+        long,
+        help_heading = "Serving options",
+        overrides_with = "embedding_table_share_directory"
+    )]
+    pub no_embedding_table_share_directory: bool,
+
+    /// Set when `[paths] embedding_table_share` supplied the directory (advisory provenance;
+    /// see `LoadOptions::embedding_table_share_from_config`). Never a flag.
+    #[arg(skip)]
+    pub embedding_table_share_from_config: bool,
+
     /// Per-host RAM budget in `disk` mode: whole embedding tables promote to RAM while they fit
     /// and any remaining budget backs the row cache for tables left on disk (including index,
     /// counters, and miss workspace; 0 disables) [default: derived from available host RAM,
@@ -1624,6 +1651,9 @@ impl Run {
                 roce: Selection::default(),
                 max_concurrency: None,
                 embedding_table_storage: None,
+                embedding_table_share_directory: None,
+                no_embedding_table_share_directory: false,
+                embedding_table_share_from_config: false,
                 embedding_table_cache_size: None,
                 embedding_table_resident_scales: false,
                 no_embedding_table_resident_scales: false,
@@ -1736,6 +1766,22 @@ impl ServingOptions {
                 storage.as_str().into(),
             ]);
         }
+        // A `[paths] embedding_table_share` read from rank 0's own `config.toml` is advisory
+        // and host-local: peers apply their own host's key when their `flare run` parses
+        // their config, so it must not ride along as an explicit fail-closed flag. Only an
+        // explicitly requested directory forwards verbatim, like the other fail-closed
+        // serving flags; host-wide `[memory]`-style keys stay out of forwarding the same way.
+        if !self.embedding_table_share_from_config
+            && let Some(path) = &self.embedding_table_share_directory
+        {
+            options.extend([
+                "--embedding-table-share-directory".into(),
+                path.to_string_lossy().into_owned(),
+            ]);
+        }
+        if self.no_embedding_table_share_directory {
+            options.push("--no-embedding-table-share-directory".into());
+        }
         if let Some(workers) = self.embedding_table_workers {
             options.extend(["--embedding-table-workers".into(), workers.to_string()]);
         }
@@ -1805,6 +1851,8 @@ impl ServingOptions {
             embedding_table_storage: self
                 .embedding_table_storage
                 .and_then(EmbeddingStorageArg::to_storage),
+            embedding_table_share_directory: self.embedding_table_share_directory.clone(),
+            embedding_table_share_from_config: self.embedding_table_share_from_config,
             embedding_table_cache_bytes: self.embedding_table_cache_size,
             embedding_table_resident_scales: if self.embedding_table_resident_scales {
                 Some(true)
@@ -2317,6 +2365,24 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn share_directory_rejects_non_utf8_for_forwarding() {
+        let mut args: Vec<std::ffi::OsString> = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-storage",
+            "ram",
+            "--embedding-table-share-directory",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        args.push(std::os::unix::ffi::OsStringExt::from_vec(b"/run/flare-\xff".to_vec()));
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
     #[test]
     fn explicit_options_reach_the_loader() {
         let args = run(&[
@@ -2336,6 +2402,8 @@ mod tests {
             "--mtp-draft-tokens=0",
             "--embedding-table-storage",
             "ram",
+            "--embedding-table-share-directory",
+            "/run/flare-tables",
             "--prefix-cache-memory",
             "1.5GiB",
             "--prefix-cache-disk",
@@ -2349,6 +2417,13 @@ mod tests {
         let options = args.load_options();
         assert_eq!(options.device_labels, Some(vec![2, 0]));
         assert_eq!(options.embedding_table_storage, Some(Storage::Ram));
+        assert_eq!(
+            options.embedding_table_share_directory.as_deref(),
+            Some(std::path::Path::new("/run/flare-tables")),
+        );
+        assert!(args.rank_options().windows(2).any(|pair| {
+            pair[0] == "--embedding-table-share-directory" && pair[1] == "/run/flare-tables"
+        }));
         assert_eq!(options.max_concurrency, Some(3));
         assert_eq!(options.mtp_draft_tokens, Some(0));
 
@@ -2394,6 +2469,69 @@ mod tests {
                 pool: None,
             }
         );
+    }
+
+    #[test]
+    fn shared_embedding_directory_parses_without_explicit_storage() {
+        // `config.toml` supplies `embedding_table_storage` only after clap parsing, and saved
+        // Orbit groups merge their flags the same way, so the share directory must parse on its
+        // own; the load-time check in `runtime_core/model.rs` rejects any non-RAM resolution
+        // explicitly instead of a clap-level `requires`.
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-share-directory",
+            "/run/flare-tables",
+        ]);
+        assert_eq!(args.embedding_table_storage, None);
+        assert_eq!(
+            args.load_options().embedding_table_share_directory.as_deref(),
+            Some(std::path::Path::new("/run/flare-tables")),
+        );
+        assert!(args.rank_options().windows(2).any(|pair| {
+            pair[0] == "--embedding-table-share-directory" && pair[1] == "/run/flare-tables"
+        }));
+    }
+
+    #[test]
+    fn no_shared_embedding_directory_opt_out_overrides_and_forwards() {
+        // `--no-embedding-table-share-directory` suppresses the host `[paths]` key (config
+        // suppression is covered in config.rs) and last-flag-wins holds between the pair.
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-share-directory",
+            "/run/a",
+            "--no-embedding-table-share-directory",
+        ]);
+        assert_eq!(args.embedding_table_share_directory, None);
+        assert!(args.no_embedding_table_share_directory);
+        assert!(
+            args.rank_options()
+                .iter()
+                .any(|flag| flag == "--no-embedding-table-share-directory")
+        );
+        assert!(
+            !args
+                .rank_options()
+                .windows(2)
+                .any(|pair| pair[0] == "--embedding-table-share-directory")
+        );
+        let last_wins = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--no-embedding-table-share-directory",
+            "--embedding-table-share-directory",
+            "/run/b",
+        ]);
+        assert_eq!(
+            last_wins.embedding_table_share_directory.as_deref(),
+            Some(std::path::Path::new("/run/b")),
+        );
+        assert!(!last_wins.no_embedding_table_share_directory);
     }
 
     #[test]

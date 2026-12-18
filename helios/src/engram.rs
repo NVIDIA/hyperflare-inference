@@ -10,6 +10,10 @@ mod cache;
 #[cfg(unix)]
 mod prepared;
 mod reader;
+#[cfg(target_os = "linux")]
+mod shared_resident;
+#[cfg(target_os = "linux")]
+pub(crate) use shared_resident::SharedResident;
 use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
@@ -19,7 +23,9 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-pub(crate) use reader::{LoaderBudget, MAX_LOAD_READERS, Plane, PlaneSegment, Planes};
+pub(crate) use reader::{
+    preferred_load_error, LoaderBudget, MAX_LOAD_READERS, Plane, PlaneSegment, Planes,
+};
 pub use reader::default_gather_threads;
 #[cfg(feature = "server")]
 use std::fmt::Write;
@@ -2728,6 +2734,7 @@ impl Shared {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&SharedResident>,
     ) -> Result<PreparedReaders> {
         let table_storage =
             plan_table_storage(&index.tables, max_tokens, storage, cache_bytes, resident_scales)?;
@@ -2746,6 +2753,8 @@ impl Shared {
             progress_phase,
             progress_bytes,
             cancel,
+            #[cfg(target_os = "linux")]
+            sharing,
         )
     }
 
@@ -2765,6 +2774,7 @@ impl Shared {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&SharedResident>,
     ) -> Result<PreparedReaders> {
         if table_storage.len() != index.tables.len() {
             return Err("embedding table plan count mismatch".into());
@@ -2772,6 +2782,10 @@ impl Shared {
         let index = Arc::new(index);
         let stats = Arc::new(Stats::default());
         let table_readers = (load_readers / index.tables.len().max(1)).max(1);
+        // Compute every per-table fallible budget and row-cache plan before
+        // starting any loader thread, so no failure can occur after sibling
+        // tables are already loading and the scope must join them before
+        // propagating.
         let mut table_plans = Vec::with_capacity(index.tables.len());
         let mut deferred_caches = Vec::with_capacity(index.tables.len());
         for (table, storage_plan) in index.tables.iter().zip(table_storage) {
@@ -2796,40 +2810,89 @@ impl Shared {
             deferred_caches.push(deferred);
         }
         let readers = if index.tables.len() > 1 {
-            let tasks = index
-                .tables
-                .iter()
-                .zip(&table_plans)
-                .enumerate()
-                .map(|(table_idx, (table, &(table_ram, row_cache, rows)))| {
+            // Not `run_scoped_indexed`: this scope signals the sibling tables
+            // the moment one fails or panics, from inside the worker rather
+            // than when the coordinator joins handles in creation order, and
+            // keeps the originating error over a propagated cancellation.
+            std::thread::scope(|scope| -> Result<Vec<_>> {
+                let mut handles = Vec::with_capacity(index.tables.len());
+                for (table_idx, (table, &(table_ram, row_cache, rows))) in
+                    index.tables.iter().zip(&table_plans).enumerate()
+                {
                     let stats = stats.clone();
-                    let work: Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_> =
-                        Box::new(move || {
-                            reader::Reader::from_files_with_progress_cancel(
-                                files,
-                                &table.planes,
-                                table_ram,
-                                row_cache,
-                                rows,
-                                stats,
-                                workers,
-                                resident_scales && !table_ram,
-                                thp,
-                                table_readers,
-                                budget,
-                                progress_phase,
-                                progress_bytes,
-                                cancel,
-                            )
-                            .map(|reader| reader.with_gather_threads(gather_threads))
-                        });
-                    (table_idx, work)
-                })
-                .collect();
-            run_scoped_indexed("flare-engram-table", "Engram table loader", cancel, tasks)?
-                .into_iter()
-                .map(|(_, reader)| reader)
-                .collect()
+                    handles.push(
+                        std::thread::Builder::new()
+                            .name(format!("flare-engram-table-{table_idx}"))
+                            .spawn_scoped(scope, move || {
+                                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    || {
+                                        reader::Reader::from_files_with_progress_cancel(
+                                            files,
+                                            &table.planes,
+                                            table_ram,
+                                            row_cache,
+                                            rows,
+                                            stats,
+                                            workers,
+                                            resident_scales && !table_ram,
+                                            thp,
+                                            table_readers,
+                                            budget,
+                                            progress_phase,
+                                            progress_bytes,
+                                            cancel,
+                                            #[cfg(target_os = "linux")]
+                                            sharing,
+                                        )
+                                        .map(|reader| reader.with_gather_threads(gather_threads))
+                                    },
+                                ))
+                                .unwrap_or_else(|_| Err("Engram table loader panicked".into()));
+                                if result.is_err() {
+                                    if let Some(flag) = cancel {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                }
+                                result
+                            })
+                            .map_err(|e| {
+                                // A spawn failure must cancel the table
+                                // loaders already started before the scope
+                                // joins them.
+                                if let Some(flag) = cancel {
+                                    flag.store(true, Ordering::Release);
+                                }
+                                format!("start Engram table loader: {e}")
+                            })?,
+                    );
+                }
+                let mut readers = Vec::with_capacity(handles.len());
+                let mut first_err: Option<Error> = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(reader)) => readers.push(reader),
+                        Ok(Err(err)) => {
+                            if let Some(c) = cancel {
+                                c.store(true, Ordering::Release);
+                            }
+                            reader::preferred_load_error(&mut first_err, err);
+                        }
+                        Err(_) => {
+                            if let Some(c) = cancel {
+                                c.store(true, Ordering::Release);
+                            }
+                            reader::preferred_load_error(
+                                &mut first_err,
+                                "Engram table loader panicked".into(),
+                            );
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(readers)
+            })?
         } else {
             index
                 .tables
@@ -2851,6 +2914,8 @@ impl Shared {
                         progress_phase,
                         progress_bytes,
                         cancel,
+                        #[cfg(target_os = "linux")]
+                        sharing,
                     )
                     .map(|reader| reader.with_gather_threads(gather_threads))
                 })
@@ -2920,6 +2985,8 @@ impl Shared {
             None,
             progress,
             None,
+            None,
+            #[cfg(target_os = "linux")]
             None,
         )?;
         Self::attach_readers(prepared, ranks, max_tokens, context, device, None, prefetch)
@@ -5692,6 +5759,8 @@ mod tests {
                         None,
                         None,
                         None,
+                        #[cfg(target_os = "linux")]
+                        None,
                     )
                     .unwrap()
                 }));
@@ -6234,6 +6303,8 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap();
         let expected_capacity = immediate.stats.capacity_rows.load(Ordering::Relaxed);
@@ -6256,6 +6327,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            #[cfg(target_os = "linux")]
             None,
         )
         .unwrap();
@@ -6475,6 +6548,8 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap();
         assert!(!prepared_clamped.has_deferred_caches());
@@ -6500,6 +6575,8 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         );
         assert!(tiny_unpromoted.is_err());
 
@@ -6518,6 +6595,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            #[cfg(target_os = "linux")]
             None,
         )
         .unwrap();

@@ -109,6 +109,8 @@ pub struct Paths {
     pub hub_cache: Option<String>,
     pub video_dir: Option<String>,
     pub audio_voices_dir: Option<String>,
+    /// Private host directory through which local replicas share RAM-resident embedding tables.
+    pub embedding_table_share: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -255,6 +257,12 @@ impl Configuration {
     /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
     pub fn audio_voices_dir(&self, home: &Path) -> Option<PathBuf> {
         nonempty(self.paths.audio_voices_dir.as_deref()).map(|path| expand(home, Path::new(path)))
+    }
+    /// Host directory through which local replicas share RAM-resident embedding tables
+    /// (`--embedding-table-share-directory`).
+    pub fn embedding_table_share(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.paths.embedding_table_share.as_deref())
+            .map(|path| expand(home, Path::new(path)))
     }
 
     pub fn api_key(&self, file: Option<&Path>) -> Result<String, Failure> {

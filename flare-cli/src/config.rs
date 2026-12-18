@@ -180,6 +180,17 @@ impl Configuration {
                     serving.prefix_cache_disk = nonempty(self.paths.prefix_cache.as_deref())
                         .map(|path| expand(home, Path::new(path)));
                 }
+                if serving.no_embedding_table_share_directory {
+                    serving.embedding_table_share_directory = None;
+                    serving.embedding_table_share_from_config = false;
+                } else if serving.embedding_table_share_directory.is_none() {
+                    if let Some(path) = nonempty(self.paths.embedding_table_share.as_deref())
+                        .map(|path| expand(home, Path::new(path)))
+                    {
+                        serving.embedding_table_share_directory = Some(path);
+                        serving.embedding_table_share_from_config = true;
+                    }
+                }
                 if serving.prefix_cache_pool.is_none() {
                     if let Some(pool) = self.prefix_cache_pool(home)? {
                         serving.prefix_cache_pool = Some(pool.address);
@@ -833,6 +844,112 @@ namespace = "publisher"
             panic!()
         };
         assert_eq!(peer.memory_limit, Some(MemoryLimit::Fraction(0.8)));
+    }
+
+    #[test]
+    fn embedding_table_share_directory_from_config_toml_and_cli_precedence() {
+        // Storage can arrive only from `config.toml`, which is applied after clap parsing, so
+        // the share directory must resolve against the merged serving options rather than
+        // through a clap-level `requires`; explicit flags reach rank forwarding, the
+        // advisory config-sourced path stays host-local.
+        let text = "[defaults]\nembedding_table_storage = \"ram\"\n\n[paths]\nembedding_table_share = \"~/flare-tables\"\n";
+        let (_, defaulted) = configured(text, &["flare", "run", "model"], &["recipe"]);
+        assert_eq!(
+            defaulted.load_options().embedding_table_storage,
+            Some(flare_helios::engram::Storage::Ram)
+        );
+        assert_eq!(
+            defaulted.load_options().embedding_table_share_directory.as_deref(),
+            Some(Path::new("/home/test/flare-tables"))
+        );
+        assert!(defaulted.load_options().embedding_table_share_from_config);
+        // A per-invocation storage override stays possible: the advisory host key rides along
+        // and the load degrades to private tables instead of failing.
+        let (_, overridden) = configured(
+            text,
+            &["flare", "run", "model", "--embedding-table-storage", "disk"],
+            &["recipe"],
+        );
+        assert_eq!(
+            overridden.load_options().embedding_table_storage,
+            Some(flare_helios::engram::Storage::Disk)
+        );
+        assert_eq!(
+            overridden
+                .load_options()
+                .embedding_table_share_directory
+                .as_deref(),
+            Some(Path::new("/home/test/flare-tables"))
+        );
+        assert!(overridden.load_options().embedding_table_share_from_config);
+        // The explicit opt-out suppresses the host key for one launch.
+        let (_, opted_out) = configured(
+            text,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--no-embedding-table-share-directory",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(
+            opted_out.load_options().embedding_table_share_directory,
+            None
+        );
+        assert!(!opted_out.load_options().embedding_table_share_from_config);
+        let (_, cli) = configured(
+            text,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--embedding-table-share-directory",
+                "/run/tables",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(
+            cli.load_options()
+                .embedding_table_share_directory
+                .as_deref(),
+            Some(Path::new("/run/tables"))
+        );
+        assert!(!cli.load_options().embedding_table_share_from_config);
+        let forwarded = cli.rank_options();
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|pair| pair[0] == "--embedding-table-storage" && pair[1] == "ram")
+        );
+        assert!(forwarded.windows(2).any(|pair| {
+            pair[0] == "--embedding-table-share-directory" && pair[1] == "/run/tables"
+        }));
+        // The advisory host key is host-local and never rides rank forwarding as an
+        // explicit flag (that would make it fail-closed on peers, whose own `config.toml`
+        // supplies the key); explicit choices forward verbatim, including the opt-out.
+        let forwarded = defaulted.rank_options();
+        assert!(
+            !forwarded
+                .iter()
+                .any(|arg| arg == "--embedding-table-share-directory"),
+            "{forwarded:?}"
+        );
+        let forwarded = overridden.rank_options();
+        assert!(
+            !forwarded
+                .iter()
+                .any(|arg| arg == "--embedding-table-share-directory"),
+            "{forwarded:?}"
+        );
+        assert!(overridden
+            .rank_options()
+            .iter()
+            .any(|arg| arg == "--embedding-table-storage"));
+        assert!(opted_out
+            .rank_options()
+            .iter()
+            .any(|arg| arg == "--no-embedding-table-share-directory"));
     }
 
     #[test]

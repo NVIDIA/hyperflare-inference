@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -47,7 +48,14 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("GrammarDelivery",
            "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
            "GRAMMAR_DELIVERY_EDGE ", 20)]
-MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
+SHARED_RESIDENT_CHECK = (
+    "SharedResident",
+    "engram::reader::tests::shared_process::independent_replicas_share_after_publisher_exit",
+    "SHARED_RESIDENT_EDGE ", 4,
+)
+MODELS = [check[0] for check in CHECKS] + ["RankDispatch", SHARED_RESIDENT_CHECK[0]]
+if sys.platform == "linux":
+    CHECKS.append(SHARED_RESIDENT_CHECK)
 
 OBSERVED_BRIDGES = {
     "DiffusionLifecycle": (
@@ -435,6 +443,16 @@ def main():
             "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
             "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
         ]
+        if sys.platform == "linux":
+            aux_tests += [
+                "engram::reader::tests::shared_process::concurrent_cold_replicas_share_both_planes",
+                "engram::reader::tests::shared_process::stalled_peer_allows_reuse_but_never_a_duplicate_table",
+                "engram::reader::tests::shared_process::peer_exit_during_descriptor_exchange_allows_population",
+                "engram::reader::tests::shared_process::unsealed_published_plane_is_rejected",
+                "engram::reader::tests::shared_process::partially_sealed_published_plane_is_rejected",
+                "engram::reader::tests::shared_process::plane_failure_cancels_the_sibling_population_lock",
+                "engram::reader::tests::shared_process::shared_read_only_mappings_preserve_thp_advice",
+            ]
         def run_aux(test):
             output = run([str(test_bin), test, "--exact"])
             if "1 passed; 0 failed" not in output:
@@ -445,6 +463,7 @@ def main():
                 future.result()
         if args.mutations:
             model_mutations = [
+                ("SharedResident", "before.endpoints = {}", "TRUE", "SingleGeneration"),
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
                 ("Lifecycle",
@@ -1384,6 +1403,18 @@ def main():
                         "--features", "runtime-core,server"]
             if args.target_dir:
                 cargo_rc.extend(["--target-dir", str(args.target_dir.resolve())])
+            if sys.platform == "linux":
+                check_mutations(
+                    cargo_rc,
+                    ROOT / "helios/src/engram/reader.rs",
+                    "engram::reader::tests::shared_process::partially_sealed_published_plane_is_rejected",
+                    [
+                        ("resident descriptor seal check bypass",
+                         "        if seals < 0 || !sealed {",
+                         "        if false {",
+                         "partially sealed descriptor must be rejected by the seal-bit check"),
+                    ],
+                )
             check_mutations(
                 cargo_rc,
                 ROOT / "helios/src/async_transfer/worker.rs",

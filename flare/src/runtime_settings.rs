@@ -142,6 +142,12 @@ impl RuntimeSettings {
         {
             return Err("Embedding row cache requires disk table storage".into());
         }
+        if base.embedding_table_storage != Some(Storage::Ram) {
+            // The host `[paths] embedding_table_share` only shares RAM-backed tables: with the
+            // dropdown on any other mode the key is inert instead of failing the load.
+            base.embedding_table_share_directory = None;
+            base.embedding_table_share_from_config = false;
+        }
         if let Some(bytes) = budget(&self.prefix_cache_memory, "Prefix memory")? {
             base.prefix_cache.memory_bytes = Some(bytes);
         }
@@ -191,6 +197,7 @@ pub(crate) struct RuntimeIdentity {
     mtp_draft_tokens: Option<usize>,
     adaptive_verification: Option<bool>,
     embedding_table_storage: Option<Storage>,
+    embedding_table_share_directory: Option<std::path::PathBuf>,
     embedding_table_cache_bytes: Option<u64>,
     prefix_cache: flare_helios::offload::PrefixCacheOffload,
     prefix_cache_background_batch_bytes: usize,
@@ -210,6 +217,7 @@ impl RuntimeIdentity {
             mtp_draft_tokens: options.mtp_draft_tokens,
             adaptive_verification: options.adaptive_verification,
             embedding_table_storage: options.embedding_table_storage,
+            embedding_table_share_directory: options.embedding_table_share_directory.clone(),
             embedding_table_cache_bytes: options.embedding_table_cache_bytes,
             prefix_cache: options.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: options
@@ -233,6 +241,43 @@ mod tests {
         assert_ne!(initial, RuntimeIdentity::new(&runtime, &options).unwrap());
         runtime.gpu = -1;
         assert!(runtime.validate().is_err());
+    }
+    #[test]
+    fn share_directory_is_advisory_under_the_dropdown_and_changes_runtime_identity() {
+        let runtime: RuntimeSettings = serde_json::from_str("{}").unwrap();
+        let base = LoadOptions {
+            embedding_table_share_directory: Some(PathBuf::from("/run/flare-tables")),
+            embedding_table_share_from_config: true,
+            ..Default::default()
+        };
+        // The default dropdown (`auto`) drops the advisory host key instead of failing the load.
+        let applied = runtime
+            .apply(base.clone(), PathBuf::from("prefix-cache"))
+            .unwrap();
+        assert_eq!(applied.embedding_table_share_directory, None);
+        assert!(!applied.embedding_table_share_from_config);
+        // A `ram` dropdown keeps it, and the runtime identity tracks the directory so a
+        // share-directory change prompts a restart instead of loading the wrong tables.
+        let ram: RuntimeSettings =
+            serde_json::from_str(r#"{"embedding_table_storage":"ram"}"#).unwrap();
+        let applied = ram.apply(base, PathBuf::from("prefix-cache")).unwrap();
+        assert_eq!(
+            applied.embedding_table_share_directory.as_deref(),
+            Some(std::path::Path::new("/run/flare-tables"))
+        );
+        assert!(applied.embedding_table_share_from_config);
+        let initial = RuntimeIdentity::new(&ram, &applied).unwrap();
+        let other = ram
+            .apply(
+                LoadOptions {
+                    embedding_table_share_directory: Some(PathBuf::from("/run/other-tables")),
+                    embedding_table_share_from_config: true,
+                    ..Default::default()
+                },
+                PathBuf::from("prefix-cache"),
+            )
+            .unwrap();
+        assert_ne!(initial, RuntimeIdentity::new(&ram, &other).unwrap());
     }
     #[test]
     fn desktop_defaults_apply_auto_kv_and_disable_disk_and_weight_verification() {

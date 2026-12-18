@@ -281,6 +281,43 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   uncached from disk. Low-level `--[no-]embedding-table-resident-scales`,
   `--no-embedding-table-prefetch`, and `--embedding-table-workers` stay hidden
   until auto-derivation is qualified across all hardware.
+  On Linux with discrete GPUs, `--embedding-table-share-directory PATH` with
+  `--embedding-table-storage ram` (or `embedding_table_storage = "ram"` in
+  `[defaults]` or `[models.<name>]`) shares immutable weight and scale planes
+  across serving processes that load the same signed core from the same
+  source inodes. The explicit flag is fail-closed: the load rejects it unless
+  the model has an embedding table catalog and storage is explicitly `ram` on
+  discrete GPUs. The host key `[paths] embedding_table_share` in `config.toml`
+  is advisory: loads that cannot share — catalog-less models, `disk`/`auto`
+  storage, integrated GPUs, non-Linux hosts, an unprovisioned directory — print one
+  startup note and use private tables, so a provisioned host key never breaks
+  unrelated models or per-invocation overrides; `--no-embedding-table-share-directory`
+  opts a single launch out. Use a node-local directory and mount it into participating
+  containers on that node. Multi-host launches and Orbit forward the path
+  verbatim to each rank and preserve it in saved groups. Provision the same
+  absolute path as a separate node-local directory on each rank host.
+  Use only with a serving UID trusted by all participants. The UID owns the
+  directory with mode `0700` and is checked on both ends of each Unix socket.
+  All processes running as that UID can publish descriptors. Use a short path
+  such as `/run/flare-tables` for Unix sockets. The canonical directory path
+  must fit the Linux Unix socket path budget, which also includes a
+  plane-specific subdirectory and socket filename: with the 108-byte
+  `sun_path`, 38 bytes remain for the directory itself.
+  One replica populates each sealed memory file. Every attached replica can
+  pass its descriptor to later starters, including after the first replica
+  exits. The final replica releases the memory. Inactive plane directories
+  and locks can be removed while all replicas are stopped. A loader waits up
+  to five minutes for another process to release a plane population lock.
+  During a mixed-version rollout with publishers that unlink their sockets
+  before releasing the table, keep a responsive publisher for both planes
+  throughout each replacement.
+  The publisher remaps the plane after sealing it against writes across
+  processes and populates page tables for its read-only view. Attached replicas
+  prepare their own page tables. For a core with multiple deployments, the
+  host RAM feasibility check budgets a full resident table per process. A
+  later replica can fail that check even when it would reuse a resident copy.
+  Allow the first loader's memory cgroup to hold the table.
+  A rolling change to a different core can temporarily hold both tables.
 - **Served names, listener, video/audio storage, and mDNS.** Cores embed the
   recipe's canonical name; `--served-model-name` (`[models.<name>]
   served_model_name`) replaces advertised aliases while keeping the canonical ID
@@ -521,7 +558,7 @@ below; additional optional keys are accepted when added manually:
 | `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
-| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir` (and alias `package_cache` only when `core_cache` is absent) |
+| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
@@ -529,11 +566,12 @@ keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
 (`max_concurrency`, `embedding_table_storage`), `[models.<name>]`
 (`max_concurrency`, `served_model_name`, `embedding_table_storage`),
 `[prefix_cache]`, `[paths]` (`prefix_cache`, `core_cache`, `video_dir`,
-`audio_voices_dir`, read-only `hub_cache`), and `[roce]`, ignoring unused keys
+`audio_voices_dir`, `embedding_table_share`, read-only `hub_cache`), and `[roce]`, ignoring unused keys
 everywhere except `[prefix_cache]` and `[roce]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
-`[memory]` and `[defaults] embedding_table_storage`, while desktop forwarding of
+`[memory]`, `[defaults] embedding_table_storage`, and the advisory
+`[paths] embedding_table_share` (attached only under the `ram` dropdown), while desktop forwarding of
 `[server] scheduler_policy`, `[models.<name>] served_model_name`, and
 `[models.<name>] embedding_table_storage` remains tracked in
 [TODO.txt](TODO.txt). `[roce]` applies to multi-host serving ranks, core
