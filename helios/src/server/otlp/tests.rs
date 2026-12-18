@@ -614,22 +614,14 @@ fn content_serializes_output_messages_and_truncates_utf8() {
     assert_eq!(parsed[0]["parts"][2]["arguments"], json!({"n": "value"}));
     assert_eq!(parsed[0]["parts"][3]["arguments"], "not-json");
 
-    assert_eq!(
-        content::truncate_utf8("aé".into(), 2),
-        ("a".into(), true)
-    );
-    assert_eq!(
-        content::truncate_utf8("aé".into(), 3),
-        ("aé".into(), false)
-    );
-    assert_eq!(
-        content::truncate_utf8("abc".into(), 0),
-        (String::new(), true)
-    );
-    assert_eq!(
-        content::truncate_utf8(String::new(), 0),
-        (String::new(), false)
-    );
+    let utf8_msg = json!([{"role": "assistant", "parts": [{"type": "text", "content": "aé"}]}]);
+    let (truncated_utf8, did_truncate) =
+        content::truncate_json_with_limit(&utf8_msg, utf8_msg.to_string().len() - 1);
+    assert!(did_truncate);
+    let parsed_utf8: Value = serde_json::from_str(&truncated_utf8).unwrap();
+    assert_eq!(parsed_utf8[0]["role"], "assistant");
+    assert_eq!(parsed_utf8[0]["parts"][0]["type"], "text");
+    assert_eq!(parsed_utf8[0]["parts"][0]["content"], "a");
 }
 
 #[test]
@@ -873,16 +865,18 @@ fn span_content_truncation_error_and_cancellation_attributes() {
     );
     let input_attr = test_support::attr_string(&span, "gen_ai.input.messages").unwrap();
     assert!(input_attr.len() <= content::MAX_CONTENT_ATTR_BYTES);
-    assert!(
-        serde_json::from_str::<serde_json::Value>(input_attr).is_ok(),
-        "truncated input messages must remain valid JSON"
-    );
+    let parsed_input: serde_json::Value =
+        serde_json::from_str(input_attr).expect("truncated input messages must remain valid JSON");
+    assert_eq!(parsed_input[0]["role"], "user");
+    assert_eq!(parsed_input[0]["parts"][0]["type"], "text");
+    assert!(!parsed_input[0]["parts"][0]["content"].as_str().unwrap().is_empty());
     let output_attr = test_support::attr_string(&span, "gen_ai.output.messages").unwrap();
     assert!(output_attr.len() <= content::MAX_CONTENT_ATTR_BYTES);
-    assert!(
-        serde_json::from_str::<serde_json::Value>(output_attr).is_ok(),
-        "truncated output messages must remain valid JSON"
-    );
+    let parsed_output: serde_json::Value = serde_json::from_str(output_attr)
+        .expect("truncated output messages must remain valid JSON");
+    assert_eq!(parsed_output[0]["role"], "assistant");
+    assert_eq!(parsed_output[0]["parts"][0]["type"], "text");
+    assert!(!parsed_output[0]["parts"][0]["content"].as_str().unwrap().is_empty());
     assert_eq!(
         test_support::attr_bool(&span, "flare.trace.content_truncated"),
         Some(true)
@@ -1542,8 +1536,25 @@ fn truncate_json_preserves_valid_json_for_large_arrays() {
     assert!(json_text.len() <= content::MAX_CONTENT_ATTR_BYTES);
     let parsed: serde_json::Value =
         serde_json::from_str(&json_text).expect("truncated message array must remain valid JSON");
-    assert!(parsed.is_array());
-    assert!(!parsed.as_array().unwrap().is_empty());
+    let items = parsed.as_array().unwrap();
+    assert!(!items.is_empty());
+    assert_eq!(items[0]["role"], "user");
+    assert_eq!(items[0]["parts"][0]["type"], "text");
+    assert_eq!(items[0]["parts"][0]["content"], "msg-0");
+    assert_eq!(items[1]["parts"][0]["content"], "msg-1");
+}
+
+#[test]
+fn header_validation_rejects_non_ascii_and_leading_trailing_control_bytes() {
+    assert!(export::validate_header_pair("Authorization", "Bearer \u{00e9}").is_err());
+    let mut headers = Vec::new();
+    assert!(export::upsert_otlp_header(&mut headers, "Authorization", "\tBearer tok").is_err());
+    assert!(export::upsert_otlp_header(&mut headers, "Authorization", "Bearer tok\n").is_err());
+    assert!(export::upsert_otlp_header(&mut headers, "Authorization", "Bearer tok\r").is_err());
+    assert!(export::parse_otlp_header("Authorization=Bearer \u{00e9}").is_err());
+    assert!(export::parse_otlp_header("Authorization=\tBearer tok").is_err());
+    export::upsert_otlp_header(&mut headers, "Authorization", "  Bearer tok  ").unwrap();
+    assert_eq!(headers, vec![("Authorization".into(), "Bearer tok".into())]);
 }
 
 #[test]

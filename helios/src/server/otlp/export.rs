@@ -104,8 +104,11 @@ pub fn validate_header_pair(key: &str, value: &str) -> std::result::Result<(), S
     }
     HeaderName::from_bytes(key.as_bytes())
         .map_err(|_| format!("OTLP trace header name {key:?} is not valid"))?;
-    if value.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
-        return Err("OTLP trace header value must not contain control characters".into());
+    if value.bytes().any(|byte| !(0x20..=0x7e).contains(&byte)) {
+        return Err(
+            "OTLP trace header value must contain printable ASCII characters without control bytes"
+                .into(),
+        );
     }
     HeaderValue::from_str(value).map_err(|_| "OTLP trace header value is not valid".to_owned())?;
     Ok(())
@@ -117,8 +120,8 @@ pub fn upsert_otlp_header(
     value: &str,
 ) -> std::result::Result<(), String> {
     let key = key.trim();
-    let value = value.trim();
     validate_header_pair(key, value)?;
+    let value = value.trim_matches(' ');
     if let Some(position) = headers
         .iter()
         .position(|(existing, _): &(String, String)| existing.eq_ignore_ascii_case(key))
@@ -135,8 +138,8 @@ pub fn parse_otlp_header(text: &str) -> std::result::Result<(String, String), St
         .split_once('=')
         .ok_or_else(|| "OTLP trace header must be KEY=VALUE".to_owned())?;
     let key = key.trim();
-    let value = value.trim();
     validate_header_pair(key, value)?;
+    let value = value.trim_matches(' ');
     Ok((key.to_owned(), value.to_owned()))
 }
 

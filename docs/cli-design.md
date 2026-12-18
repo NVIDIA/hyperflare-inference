@@ -332,9 +332,10 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `--otlp-traces-headers-file`, then `--otlp-traces-header`. No `OTEL_*`
   environment variables are read. `flare orbit run` accepts
   `--otlp-traces-endpoint`, `--otlp-traces-protocol`, `--otlp-service-name`,
-  and `--otlp-traces-headers-file` and forwards them to rank zero; the headers
-  file path is read on rank zero's node, matching `--api-key-file`, and Orbit
-  rejects inline `--otlp-traces-header`. Span fields, W3C
+  and `--otlp-traces-headers-file` and forwards them to rank zero; `[server]
+  otlp_*` defaults and `--otlp-traces-headers-file` paths resolve from rank
+  zero's `config.toml` and filesystem, matching `sleep_on_idle` and
+  `--api-key-file`, and Orbit rejects inline `--otlp-traces-header`. Span fields, W3C
   `traceparent`/`tracestate` propagation, and export buffering are specified in
   [OTLP LLM trace export](api.md#otlp-llm-trace-export).
 - **Host prefix cache and pool.** See

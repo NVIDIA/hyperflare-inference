@@ -711,28 +711,28 @@ fn apply_otlp_config(
             }
             Some(trimmed.to_owned())
         }
-        None if endpoint.is_some() => {
-            Some(flare_helios::server::DEFAULT_OTLP_SERVICE_NAME.to_owned())
-        }
         None => None,
     };
-    if let Some(endpoint) = endpoint {
-        let resolved_service_name = service_name
+    let effective_service_name = if let Some(endpoint) = endpoint {
+        let resolved = service_name
             .clone()
-            .expect("service_name defaults whenever endpoint is set");
+            .unwrap_or_else(|| flare_helios::server::DEFAULT_OTLP_SERVICE_NAME.to_owned());
         let otlp = flare_helios::server::OtlpTraceConfig {
             endpoint: endpoint.to_owned(),
             protocol,
-            service_name: resolved_service_name,
+            service_name: resolved.clone(),
             headers: headers.clone(),
         };
         otlp.validate().map_err(|error| error.to_string())?;
         config["otlp_traces_endpoint"] = endpoint.into();
-    }
+        Some(resolved)
+    } else {
+        service_name
+    };
     if let Some(protocol) = protocol {
         config["otlp_traces_protocol"] = protocol.to_string().into();
     }
-    if let Some(service_name) = service_name {
+    if let Some(service_name) = effective_service_name {
         config["otlp_service_name"] = service_name.into();
     }
     if !headers.is_empty() {

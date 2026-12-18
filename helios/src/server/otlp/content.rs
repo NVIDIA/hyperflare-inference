@@ -10,89 +10,129 @@ use super::{TraceChoiceOutput, TraceOutputBlock};
 use crate::server::inference::{Input, Part, RawPrompt, Role, Tool};
 use serde_json::{Map, Value, json};
 
+use std::io::{self, Write};
+
 pub const MAX_CONTENT_ATTR_BYTES: usize = 1024 * 1024;
 
-#[cfg(test)]
-pub fn truncate_utf8(mut text: String, max_bytes: usize) -> (String, bool) {
-    if text.len() <= max_bytes {
-        return (text, false);
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
     }
-    let boundary = crate::floor_char_boundary(&text, max_bytes);
-    text.truncate(boundary);
-    text.shrink_to_fit();
-    (text, true)
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-fn truncate_value_strings(value: &mut Value, max_leaf_bytes: usize) {
+fn json_encoded_len(value: &Value) -> usize {
+    let mut counter = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+fn is_payload_key(key: &str) -> bool {
+    matches!(
+        key,
+        "content" | "response" | "description" | "arguments" | "parameters" | "uri"
+    )
+}
+
+fn max_payload_string_len(value: &Value, inside_payload: bool) -> usize {
     match value {
-        Value::String(text) => {
+        Value::String(text) if inside_payload => text.len(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| max_payload_string_len(item, inside_payload))
+            .max()
+            .unwrap_or(0),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, item)| {
+                max_payload_string_len(item, inside_payload || is_payload_key(key))
+            })
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn truncate_payload_strings(value: &mut Value, inside_payload: bool, max_leaf_bytes: usize) {
+    match value {
+        Value::String(text) if inside_payload => {
             if text.len() > max_leaf_bytes {
                 let boundary = crate::floor_char_boundary(text, max_leaf_bytes);
                 text.truncate(boundary);
-                text.shrink_to_fit();
             }
         }
         Value::Array(items) => {
             for item in items {
-                truncate_value_strings(item, max_leaf_bytes);
+                truncate_payload_strings(item, inside_payload, max_leaf_bytes);
             }
         }
         Value::Object(map) => {
-            for item in map.values_mut() {
-                truncate_value_strings(item, max_leaf_bytes);
+            for (key, item) in map.iter_mut() {
+                truncate_payload_strings(item, inside_payload || is_payload_key(key), max_leaf_bytes);
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        _ => {}
     }
 }
 
-fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (String, bool) {
-    let serialized = value.to_string();
-    if serialized.len() <= max_bytes {
-        return (serialized, false);
-    }
-    drop(serialized);
-
-    // First check whether truncating string leaves alone can fit within max_bytes.
-    let mut zero_leaves = value.clone();
-    truncate_value_strings(&mut zero_leaves, 0);
-    if zero_leaves.to_string().len() <= max_bytes {
-        let mut lo = 0usize;
-        let mut hi = max_bytes;
-        let mut best = zero_leaves.to_string();
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            let mut candidate = value.clone();
-            truncate_value_strings(&mut candidate, mid);
-            let encoded = candidate.to_string();
-            if encoded.len() <= max_bytes {
-                lo = mid;
-                best = encoded;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        best.shrink_to_fit();
-        return (best, true);
+pub(super) fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (String, bool) {
+    let total_len = json_encoded_len(value);
+    if total_len <= max_bytes {
+        return (value.to_string(), false);
     }
 
-    // Too many elements even with empty string leaves: keep the longest valid array prefix.
-    if let Value::Array(items) = &zero_leaves {
-        let mut lo = 0usize;
-        let mut hi = items.len();
-        let mut best = "[]".to_owned();
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            let encoded = Value::Array(items[..mid].to_vec()).to_string();
-            if encoded.len() <= max_bytes {
-                lo = mid;
-                best = encoded;
-            } else {
-                hi = mid - 1;
+    if let Value::Array(items) = value {
+        let mut out = Vec::with_capacity(max_bytes.min(total_len));
+        out.push(b'[');
+        let mut first = true;
+        for item in items {
+            let sep = usize::from(!first);
+            let item_len = json_encoded_len(item);
+            if out.len() + sep + item_len + 1 <= max_bytes {
+                if !first {
+                    out.push(b',');
+                }
+                let _ = serde_json::to_writer(&mut out, item);
+                first = false;
+                continue;
             }
+            let remaining = max_bytes.saturating_sub(out.len() + sep + 1);
+            let max_str = max_payload_string_len(item, false);
+            if remaining >= 2 && max_str > 0 {
+                let mut zero = item.clone();
+                truncate_payload_strings(&mut zero, false, 0);
+                if json_encoded_len(&zero) <= remaining {
+                    let mut lo = 0usize;
+                    let mut hi = max_str.min(remaining);
+                    while lo < hi {
+                        let mid = lo + (hi - lo).div_ceil(2);
+                        let mut candidate = item.clone();
+                        truncate_payload_strings(&mut candidate, false, mid);
+                        if json_encoded_len(&candidate) <= remaining {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    let mut fitted = item.clone();
+                    truncate_payload_strings(&mut fitted, false, lo);
+                    if !first {
+                        out.push(b',');
+                    }
+                    let _ = serde_json::to_writer(&mut out, &fitted);
+                }
+            }
+            break;
         }
-        best.shrink_to_fit();
-        return (best, true);
+        out.push(b']');
+        out.shrink_to_fit();
+        return (String::from_utf8(out).expect("JSON output is valid UTF-8"), true);
     }
 
     let mut fallback = "{}".to_owned();
