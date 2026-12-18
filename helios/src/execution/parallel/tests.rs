@@ -351,7 +351,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 12);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 13);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -767,6 +767,7 @@ fn two_frame_window_retains_preparing_and_unconsumed_completions() {
     let frame = |sequence| Pending {
         fence: Fence(sequence), graph: 0, requires_empty_queue: false, blocks_following: false, uploads: Vec::new(),
         dispatched: Instant::now(), committed: false, queued: sequence > 1,
+        awaiting_grammar_send: false,
         ready: vec![false; 3], completions: (0..4).map(|_| None).collect(),
         peer_output_digests: vec![Vec::new(); 3],
     };
@@ -893,44 +894,280 @@ fn socket_parallel_execution_rejects_persistent_workers() {
 }
 
 #[test]
-fn socket_parallel_execution_rejects_grammar_delivery() {
-    let mut manifest = crate::execution::tests::manifest();
-    let controller = crate::grammar_delivery::Controller::new_for_test(
-        crate::grammar_delivery::Descriptor {
-            mailbox_buffer: "grammar_proposal_mailbox".into(),
-            row_mask_index_buffer: "grammar_row_mask_index".into(),
-            masks_buffer: "grammar_masks".into(),
-            ready_event: "grammar_ready".into(),
-            max_packed_rows: 8,
-            mask_words: 4,
-            commit_token_capacity: 16,
-            readiness_interval: None,
-        },
-        manifest.request_capacity(),
-        manifest.completion_token_capacity,
-    )
-    .unwrap();
-    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
-        controller,
-        event: 0x1234,
-    });
+fn socket_parallel_execution_validates_grammar_delivery_roles_and_delivers_remote_frames() {
+    let make_manifest_with_gd = |controller: Arc<crate::grammar_delivery::Controller>| {
+        let mut m = crate::execution::tests::manifest();
+        let req_cap = m.request_capacity();
+        let commit_cap = m.completion_token_capacity;
+        let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
+        m.buffers.push(crate::execution::BufferDescriptor {
+            name: "grammar_proposal_mailbox".into(),
+            address: 0x40_0000,
+            nbytes: mb_words * 8,
+            dtype: Dtype::Int64,
+            shape: vec![mb_words],
+            strides: vec![1],
+        });
+        m.buffers.push(crate::execution::BufferDescriptor {
+            name: "grammar_row_mask_index".into(),
+            address: 0x50_0000,
+            nbytes: 8 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![8],
+            strides: vec![1],
+        });
+        m.buffers.push(crate::execution::BufferDescriptor {
+            name: "grammar_masks".into(),
+            address: 0x60_0000,
+            nbytes: 8 * 4 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![8, 4],
+            strides: vec![4, 1],
+        });
+        m.graphs[0].grammar_delivery = true;
+        m.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller,
+            rank: 0,
+            event: 0x1234,
+        });
+        m
+    };
+    let base = crate::execution::tests::manifest();
+    let req_cap = base.request_capacity();
+    let commit_cap = base.completion_token_capacity;
+    let desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "grammar_proposal_mailbox".into(),
+        row_mask_index_buffer: "grammar_row_mask_index".into(),
+        masks_buffer: "grammar_masks".into(),
+        ready_event: "grammar_ready".into(),
+        max_packed_rows: 8,
+        mask_words: 4,
+        commit_token_capacity: commit_cap,
+        readiness_interval: None,
+    };
+
+    // Role checks: root rejects a remote-peer controller; peer rejects a local root controller.
+    let wrong_root_ctrl =
+        crate::grammar_delivery::Controller::new_remote_peer_for_test(desc.clone(), req_cap, commit_cap)
+            .unwrap();
+    let wrong_peer_ctrl =
+        crate::grammar_delivery::Controller::new_for_test(desc.clone(), req_cap, commit_cap)
+            .unwrap();
     let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
-    let root_err = unsafe { TensorParallelExecutor::new(manifest.clone(), vec![root_stream]) }
-        .err()
-        .expect("TensorParallelExecutor::new must reject grammar_delivery");
     assert!(
-        root_err.to_string().contains("single-rank"),
-        "unexpected error: {root_err}"
+        unsafe {
+            TensorParallelExecutor::new(make_manifest_with_gd(wrong_root_ctrl), vec![root_stream])
+        }
+        .is_err()
     );
-    let shutdown = unsafe { serve_rank(manifest, peer_stream, 1, 2) };
+    let shutdown = unsafe { serve_rank(make_manifest_with_gd(wrong_peer_ctrl), peer_stream, 1, 2) };
     assert!(shutdown.drained);
-    let peer_err = shutdown
-        .error
-        .expect("serve_rank must reject grammar_delivery");
-    assert!(
-        peer_err.to_string().contains("single-rank"),
-        "unexpected error: {peer_err}"
-    );
+    assert!(shutdown.error.is_some());
+
+    // Layout agreement detects descriptor and per-graph grammar_delivery differences.
+    let root_ctrl =
+        crate::grammar_delivery::Controller::new_for_test(desc.clone(), req_cap, commit_cap)
+            .unwrap();
+    let peer_ctrl =
+        crate::grammar_delivery::Controller::new_remote_peer_for_test(desc.clone(), req_cap, commit_cap)
+            .unwrap();
+    let root_manifest = make_manifest_with_gd(Arc::clone(&root_ctrl));
+    let peer_manifest = make_manifest_with_gd(Arc::clone(&peer_ctrl));
+    assert_eq!(layout(&root_manifest), layout(&peer_manifest));
+    let mut mismatch = peer_manifest.clone();
+    mismatch.graphs[0].grammar_delivery = false;
+    assert_ne!(layout(&root_manifest), layout(&mismatch));
+
+    // End-to-end loopback socket test exercising unconstrained fast path (dma_rows == 0) and
+    // constrained mid-step GRAMMAR mask delivery (dma_rows == 2) where peer completion blocks
+    // until GRAMMAR arrives over the socket.
+    struct GrammarSocketEngine {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        in_flight: VecDeque<(Fence, usize)>,
+        is_peer: bool,
+        commit_barrier: Arc<std::sync::Barrier>,
+        broadcast_to_emit: Option<crate::grammar_delivery::BroadcastFrame>,
+    }
+    impl ParallelRankEngine for GrammarSocketEngine {
+        fn manifest(&self) -> &ExecutionManifest { &self.manifest }
+        fn outstanding(&self) -> usize { self.in_flight.len() }
+        fn park(&self) -> bool { false }
+        fn can_submit(&self, _grammar: bool) -> bool { self.in_flight.len() < 2 }
+        fn can_submit_step(&self, _g: usize, req_empty: bool, _b: bool) -> bool {
+            self.in_flight.len() < 2 && (!req_empty || self.in_flight.is_empty())
+        }
+        fn next_fence(&self) -> Result<Fence> { Ok(Fence(self.next_fence)) }
+        fn validate_submission_step(&mut self, graph: usize, _u: &[Upload<'_>], r: bool, b: bool) -> Result<Option<Fence>> {
+            if !self.can_submit_step(graph, r, b) {
+                return Ok(None);
+            }
+            Ok(Some(Fence(self.next_fence)))
+        }
+        fn submit_step(&mut self, graph: usize, _u: &[Upload<'_>], r: bool, b: bool) -> Result<Option<Fence>> {
+            if !self.can_submit_step(graph, r, b) {
+                return Ok(None);
+            }
+            // Couple rank-zero local submission and peer COMMIT handling through a blocking
+            // cross-rank barrier so rank-zero launch before peer COMMIT would deadlock.
+            self.commit_barrier.wait();
+            let fence = Fence(self.next_fence);
+            self.next_fence += 1;
+            if let Some(gd) = &self.manifest.grammar_delivery {
+                let (_, _, dma_rows, _) = gd
+                    .controller
+                    .test_begin_frame(gd.rank, fence.0, self.manifest.graphs[graph].sampling_rows())?;
+                if !self.is_peer && dma_rows > 0
+                    && let Some(frame) = self.broadcast_to_emit.take()
+                {
+                    gd.controller.emit_test_broadcast(frame);
+                }
+            }
+            self.in_flight.push_back((fence, graph));
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            let Some(&(fence, graph)) = self.in_flight.front() else {
+                return Ok(None);
+            };
+            if self.is_peer
+                && self
+                    .manifest
+                    .grammar_delivery
+                    .as_ref()
+                    .is_some_and(|gd| gd.controller.has_pending_remote_frame())
+            {
+                return Ok(None);
+            }
+            self.in_flight.pop_front();
+            if let Some(gd) = &self.manifest.grammar_delivery {
+                gd.controller.test_finish_frame(gd.rank, fence.0)?;
+            }
+            Ok(Some(FrameCompletion {
+                fence,
+                graph_index: graph,
+                timing: Default::default(),
+                records: vec![
+                    CompletionRecord {
+                        vector: Some(crate::execution::TokenVector {
+                            tokens: vec![-1; self.manifest.completion_token_capacity],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    self.manifest.request_capacity()
+                ]
+                .into(),
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                outputs: Vec::new(),
+                video_outputs: Vec::new(),
+            }))
+        }
+        fn run_tuning_graph(&mut self, _index: usize) -> Result<()> { Ok(()) }
+        fn finish_startup(&mut self) -> Result<()> { Ok(()) }
+        fn close(&mut self) -> Shutdown {
+            if let Some(gd) = &self.manifest.grammar_delivery {
+                gd.controller.cancel();
+            }
+            Shutdown { drained: true, error: None }
+        }
+        fn abandon(&mut self, error: Error) -> Shutdown {
+            if let Some(gd) = &self.manifest.grammar_delivery {
+                gd.controller.cancel();
+            }
+            Shutdown { drained: false, error: Some(error) }
+        }
+    }
+
+    let expected_rmi: Vec<u8> = [0i32, 1, -1, -1, -1, -1, -1, -1]
+        .into_iter()
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let expected_masks: Vec<u8> = [0x1111i32, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888]
+        .into_iter()
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let broadcast = crate::grammar_delivery::BroadcastFrame {
+        sequence: 2,
+        dma_rows: 2,
+        row_mask_index: expected_rmi.clone(),
+        masks: expected_masks.clone(),
+    };
+
+    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let commit_barrier = Arc::new(std::sync::Barrier::new(2));
+    let peer_barrier = Arc::clone(&commit_barrier);
+    let peer_ctrl_for_assert = Arc::clone(&peer_ctrl);
+    let peer_thread = std::thread::spawn(move || {
+        let peer_engine = GrammarSocketEngine {
+            manifest: peer_manifest,
+            next_fence: 1,
+            in_flight: VecDeque::new(),
+            is_peer: true,
+            commit_barrier: peer_barrier,
+            broadcast_to_emit: None,
+        };
+        serve_rank_with(
+            peer_stream,
+            1,
+            2,
+            crate::offload::PeerGraphLeases::new(None, vec![false]),
+            peer_engine,
+        )
+    });
+
+    let mut coord = ParallelCoordinator::new_with(root_manifest, vec![root_stream], |m| {
+        Ok(GrammarSocketEngine {
+            manifest: m,
+            next_fence: 1,
+            in_flight: VecDeque::new(),
+            is_peer: false,
+            commit_barrier,
+            broadcast_to_emit: Some(broadcast),
+        })
+    })
+    .unwrap();
+
+    // Frame 1: unconstrained (dma_rows == 0) completes without sending any GRAMMAR frame.
+    root_ctrl.stage_step_hint(1, 0);
+    assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(1)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(done) = coord.poll().unwrap() {
+            assert_eq!(done.fence, Fence(1));
+            break;
+        }
+        assert!(Instant::now() < deadline, "unconstrained frame timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(peer_ctrl_for_assert.test_delivered_remote_frames().is_empty());
+
+    // Frame 2: constrained (dma_rows == 2) pumps GRAMMAR over socket, unblocking peer completion.
+    root_ctrl.stage_step_hint(2, 2);
+    assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(2)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(done) = coord.poll().unwrap() {
+            assert_eq!(done.fence, Fence(2));
+            break;
+        }
+        assert!(Instant::now() < deadline, "constrained GRAMMAR frame timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let delivered = peer_ctrl_for_assert.test_delivered_remote_frames();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].sequence, 2);
+    assert_eq!(delivered[0].dma_rows, 2);
+    assert_eq!(delivered[0].row_mask_index, expected_rmi);
+    assert_eq!(delivered[0].masks, expected_masks);
+
+    let root_shutdown = coord.close();
+    assert!(root_shutdown.drained && root_shutdown.error.is_none());
+    let peer_shutdown = peer_thread.join().unwrap();
+    assert!(peer_shutdown.drained && peer_shutdown.error.is_none());
 }
 
 #[test]
@@ -1173,6 +1410,8 @@ mod coordinator_tests {
                 .collect(),
             pending: VecDeque::with_capacity(2),
             prepare_buf: Vec::new(),
+            grammar_rx: None,
+            grammar_ready: None,
             #[cfg(unix)]
             last_activity: Instant::now(),
             watchdog_state: Arc::new(WatchdogState::new()),

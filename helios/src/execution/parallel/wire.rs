@@ -37,6 +37,7 @@ pub(super) const PAUSE_ROCE: u8 = 20;
 pub(super) const PAUSED_ROCE: u8 = 21;
 pub(super) const RESET_ROCE: u8 = 22;
 pub(super) const RESUMED_ROCE: u8 = 23;
+pub(super) const GRAMMAR: u8 = 24;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -485,7 +486,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        12,
+        13,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -522,6 +523,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         if graph.kind == super::super::GraphKind::Speculative {
             number(&mut bytes, graph.draft_tokens);
         }
+        number(&mut bytes, usize::from(graph.grammar_delivery));
         number(&mut bytes, graph.output_bindings.len());
         for binding in &graph.output_bindings {
             string(&mut bytes, &binding.buffer_name);
@@ -562,7 +564,74 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             number(&mut bytes, range.end as usize);
         }
     }
+    number(&mut bytes, usize::from(manifest.grammar_delivery.is_some()));
+    if let Some(gd) = &manifest.grammar_delivery {
+        let desc = gd.controller.descriptor();
+        for value in [
+            desc.max_packed_rows,
+            desc.mask_words,
+            desc.commit_token_capacity,
+            desc.readiness_interval.map_or(0, |idx| idx + 1),
+        ] {
+            number(&mut bytes, value);
+        }
+    }
     bytes
+}
+
+pub(super) fn commit_payload(fence: Fence, graph: usize, grammar_dma_rows: Option<usize>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(if grammar_dma_rows.is_some() { 24 } else { 16 });
+    number(&mut bytes, fence.0 as usize);
+    number(&mut bytes, graph);
+    if let Some(dma_rows) = grammar_dma_rows {
+        number(&mut bytes, dma_rows);
+    }
+    bytes
+}
+
+pub(super) fn read_commit_payload(
+    bytes: &[u8],
+    manifest: &ExecutionManifest,
+) -> Result<(Fence, usize, Option<usize>)> {
+    let mut reader = Reader(bytes);
+    let fence = Fence(reader.number()? as u64);
+    let graph = reader.number()?;
+    let has_grammar = manifest
+        .graphs
+        .get(graph)
+        .is_some_and(|descriptor| descriptor.grammar_delivery);
+    let dma_rows = if has_grammar {
+        Some(reader.number()?)
+    } else {
+        None
+    };
+    reader.end()?;
+    Ok((fence, graph, dma_rows))
+}
+
+pub(super) fn encode_grammar_frame(
+    frame: &crate::grammar_delivery::BroadcastFrame,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(32 + frame.row_mask_index.len() + frame.masks.len());
+    number(&mut bytes, frame.sequence as usize);
+    number(&mut bytes, frame.dma_rows);
+    number(&mut bytes, frame.row_mask_index.len());
+    bytes.extend_from_slice(&frame.row_mask_index);
+    number(&mut bytes, frame.masks.len());
+    bytes.extend_from_slice(&frame.masks);
+    bytes
+}
+
+pub(super) fn decode_grammar_frame(bytes: &[u8]) -> Result<(u64, usize, &[u8], &[u8])> {
+    let mut reader = Reader(bytes);
+    let sequence = reader.number()? as u64;
+    let dma_rows = reader.number()?;
+    let index_len = reader.number()?;
+    let row_mask_index = reader.bytes(index_len)?;
+    let masks_len = reader.number()?;
+    let masks = reader.bytes(masks_len)?;
+    reader.end()?;
+    Ok((sequence, dma_rows, row_mask_index, masks))
 }
 
 /// Split validated uploads into bounded packets while preserving element alignment,

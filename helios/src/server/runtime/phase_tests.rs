@@ -9958,6 +9958,7 @@ fn partial_grammar_delivery_core_disables_async_grammar_for_uncovered_requests()
     let mut manifest = crate::model::testing::manifest(&fixture.config);
     manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
         controller: controller.clone(),
+        rank: 0,
         event: 0x1,
     });
     for g in &mut manifest.graphs {
