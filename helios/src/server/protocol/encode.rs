@@ -422,7 +422,21 @@ impl Encoder {
         }
     }
     fn tool(&self, name: &str) -> Option<&Tool> {
-        self.tools.iter().find(|t| t.native_name() == name)
+        self.tools
+            .iter()
+            .find(|t| t.native_name() == name)
+            .or_else(|| {
+                // The model sometimes calls a namespaced tool by its bare name
+                // (for example `exec` for a namespaced custom tool declared as
+                // `functions__exec`). Accept that spelling when exactly one
+                // declared tool answers to it, so the call is still reported as
+                // that tool's custom_tool_call/function_call item instead of
+                // falling through to an undeclared function_call the client
+                // cannot execute.
+                let mut matches = self.tools.iter().filter(|t| t.name == name);
+                let tool = matches.next()?;
+                matches.next().is_none().then_some(tool)
+            })
     }
     fn item_id(&self, index: usize) -> String {
         format!("item_{}_{index}", self.id)
