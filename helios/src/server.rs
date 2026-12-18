@@ -533,35 +533,19 @@ impl HttpState {
         })
     }
 
-    fn diffusion_catalog(&self) -> Option<&crate::scheduler::DiffusionCatalog> {
-        match &self.runtime {
-            ServingRuntime::Diffusion(diffusion) => Some(diffusion.catalog()),
-            ServingRuntime::Text { model, .. } => model.diffusion_catalog(),
-        }
-    }
-
     fn supports_audio_diffusion(&self) -> std::result::Result<(), Error> {
-        if self.capabilities.default_diffusion_audio_output().is_none() {
-            return Err(Error::admission(
+        if self.capabilities.default_diffusion_audio_output().is_some()
+            && self
+                .runtime
+                .diffusion_catalog()
+                .is_some_and(|catalog| catalog.has_audio_variants())
+        {
+            Ok(())
+        } else {
+            Err(Error::admission(
                 AdmissionError::Feature,
                 "diffusion audio generation is not supported by this model core",
-            ));
-        }
-        match &self.runtime {
-            ServingRuntime::Diffusion(diffusion) if diffusion.catalog().has_audio_variants() => {
-                Ok(())
-            }
-            ServingRuntime::Text { model, .. }
-                if model
-                    .diffusion_catalog()
-                    .is_some_and(|catalog| catalog.has_audio_variants()) =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::admission(
-                AdmissionError::Feature,
-                "diffusion audio generation is not supported by this model core",
-            )),
+            ))
         }
     }
 

@@ -909,12 +909,18 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   SHA-256 digest of the prepared `audio_reference` PCM. On standalone diffusion
   `AUDIO_PCM_F32` cores, requests run the core's `DIFFUSION_ENCODE` ->
   `DIFFUSION_DENOISE` (`default_steps`) -> `DIFFUSION_DECODE` schedule with
-  optional `seed` and `core_parameters` (including `"speed"` when declared),
-  delivering the decoded buffer in one shot or as a single streamed/SSE payload;
-  autoregressive-only parameters (`temperature`, `top_p`, `top_k`,
-  `repetition_penalty`, `max_tokens`), `language`, `ref_audio`, and `voice`
-  return HTTP 400. `instructions`, `ref_text`, and non-unit `speed` (when the
-  core declares no `"speed"` core parameter) return HTTP 400 when unsupported.
+  optional `seed` (defaulting to OS entropy) and `core_parameters` (including
+  `"speed"` when declared; conflicting top-level `speed` and
+  `core_parameters.speed` or unknown/non-finite `core_parameters` return HTTP
+  400), delivering the decoded buffer in one shot or as a single streamed/SSE
+  payload; autoregressive-only parameters (`temperature`, `top_p`, `top_k`,
+  `repetition_penalty`, `max_tokens`), `language`, `instructions`, `ref_audio`,
+  `ref_text`, and `voice` return HTTP 400, and non-unit `speed` returns HTTP 400
+  when the core declares no `"speed"` core parameter. On standalone diffusion
+  audio cores without an autoregressive streaming audio output,
+  `GET /v1/audio/voices` reports `voice_cloning: false`,
+  `supports_instructions: false`, `supports_ref_text: false`, and empty
+  `languages`/`default_language`, and `POST /v1/audio/voices` returns HTTP 400.
 - **`GET /v1/audio/voices`, `POST /v1/audio/voices`, and
   `DELETE /v1/audio/voices/{id}`.** `GET` returns registered reference `voices`
   (stored under `--audio-voices-dir`), `languages`, `default_language`,

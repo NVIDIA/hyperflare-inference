@@ -457,12 +457,9 @@ impl CoreCapabilities {
 
     /// Default standalone diffusion `AUDIO_PCM_F32` output variant, if any.
     pub fn default_diffusion_audio_output(&self) -> Option<&AudioOutputVariant> {
-        let mut iter = self.diffusion_audio_outputs();
-        let first = iter.next()?;
-        if first.default_variant {
-            return Some(first);
-        }
-        iter.find(|v| v.default_variant).or(Some(first))
+        self.diffusion_audio_outputs()
+            .find(|v| v.default_variant)
+            .or_else(|| self.diffusion_audio_outputs().next())
     }
 
     /// Verify every standalone diffusion `AUDIO_PCM_F32` variant has a unique

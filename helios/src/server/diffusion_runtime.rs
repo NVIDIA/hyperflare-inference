@@ -872,6 +872,20 @@ pub(super) fn validate_diffusion_requests(
                 format!("prompt exceeds prepared diffusion token capacity of {max_prompt}"),
             ));
         }
+        let input_vocab = config.contract.input_vocabulary;
+        if req.prompt_tokens.iter().any(|&t| (t as usize) >= input_vocab) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "prompt token exceeds model input vocabulary",
+            ));
+        }
+        let rejected_tokens = &config.contract.frontend.rejected_tokens;
+        if req.prompt_tokens.iter().any(|t| rejected_tokens.contains(t)) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "prompt contains an input token outside the prepared frontend contract",
+            ));
+        }
         if !req.prompt_positions.is_empty()
             && req.prompt_positions.len() != req.prompt_tokens.len()
         {
@@ -1108,7 +1122,7 @@ pub(super) fn apply_diffusion_completion(
     if completion.records.iter().any(|record| record.reserved != 0) {
         return Err(Error::execution(
             ExecutionError::Completion,
-            "non-audio diffusion completion record reserved field must be zero",
+            "diffusion completion record reserved field must be zero",
         ));
     }
     scheduler.advance_to(now_ns)?;
@@ -5928,11 +5942,49 @@ pub(crate) mod tests {
         let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
         assert!(catalog.has_audio_variants());
         assert_eq!(catalog.image_variant_count, 0);
-        assert_eq!(catalog.video_variant_count, 0);
         assert_eq!(catalog.default_audio_resolution, Some(0));
         assert_eq!(catalog.resolutions.len(), 2);
         assert!(catalog.resolutions[0].is_audio());
         assert!(catalog.resolutions[1].is_audio());
+
+        // validate_diffusion_requests rejects out-of-vocabulary and rejected_tokens centrally.
+        let mut guard_config = config.clone();
+        guard_config.contract.input_vocabulary = 100;
+        guard_config.contract.frontend.rejected_tokens.push(7);
+        assert!(matches!(
+            validate_diffusion_requests(
+                &catalog,
+                &guard_config,
+                &[DiffusionRequest {
+                    prompt_tokens: vec![1, 100],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 2,
+                    seed: 1,
+                    core_parameters: BTreeMap::new(),
+                }],
+            ),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+        assert!(matches!(
+            validate_diffusion_requests(
+                &catalog,
+                &guard_config,
+                &[DiffusionRequest {
+                    prompt_tokens: vec![1, 7],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 2,
+                    seed: 1,
+                    core_parameters: BTreeMap::new(),
+                }],
+            ),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
 
         // Duplicate diffusion audio variant geometry at the same batch_capacity must be rejected.
         let mut dup_manifest = manifest.clone();

@@ -5993,7 +5993,6 @@ mod tail_balance_tests {
             output_buffers: vec!["image".into()],
             audio_outputs: vec![None],
             image_variant_count: 1,
-            video_variant_count: 0,
             min_steps: 1,
             max_steps: 16,
             default_steps: 4,
