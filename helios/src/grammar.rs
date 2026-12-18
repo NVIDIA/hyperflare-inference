@@ -19,6 +19,8 @@ use crate::{AdmissionError, Error, Failure, Result};
 
 #[cfg(feature = "server")]
 pub(crate) mod strict;
+#[cfg(feature = "server")]
+mod lark_close;
 
 const MAX_GRAMMAR_BYTES: usize = 262_144;
 const MAX_SCHEMA_NODES: usize = 8_192;
