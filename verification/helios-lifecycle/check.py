@@ -46,7 +46,10 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "DIFFUSION_LIFECYCLE_EDGE ", 37),
           ("GrammarDelivery",
            "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
-           "GRAMMAR_DELIVERY_EDGE ", 20)]
+           "GRAMMAR_DELIVERY_EDGE ", 20),
+          ("MultiRankGrammarDelivery",
+           "grammar_delivery::lifecycle_tests::multi_rank_grammar_delivery_matches_tla_model",
+           "MULTI_RANK_GRAMMAR_EDGE ", 19)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 OBSERVED_BRIDGES = {
@@ -659,6 +662,21 @@ def main():
                  "    /\\ seq <= before.submitted\n"
                  "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
                  "CommitSeqMonotonic"),
+                ("MultiRankGrammarDelivery",
+                 "       IN after = [before EXCEPT\n"
+                 "            !.submitted[p] = ClearBit(@, rank),\n"
+                 "            !.aborted[p] = TRUE,",
+                 "       IN after = [before EXCEPT\n"
+                 "            !.frameActive[p] = FALSE,\n"
+                 "            !.submitted[p] = ClearBit(@, rank),\n"
+                 "            !.aborted[p] = TRUE,",
+                 "AbortedFrameRetainsSlot"),
+                ("MultiRankGrammarDelivery",
+                 "        !.released = [p \\in Parities |->\n"
+                 "            IF before.frameActive[p] /\\ before.frameConstrained[p] /\\ ~before.released[p] /\\ ~before.dispatched[p]\n"
+                 "            THEN TRUE ELSE before.released[p]],",
+                 "        !.released = before.released,",
+                 "CancelReleasesUndispatched"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
@@ -1716,6 +1734,31 @@ def main():
                      "                continue;\n"
                      "            }",
                      "draining errored speculative lane must not pollute forecast population"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/grammar_delivery.rs",
+                "grammar_delivery::lifecycle_tests::multi_rank_frame_table_coordinates_all_ranks_and_blocks_premature_reuse",
+                [
+                    ("multi-rank abort deactivates staging slot",
+                     "        if self.ranks == 1 {\n"
+                     "            if slot.submitted_mask == 0 {\n"
+                     "                slot.active = false;\n"
+                     "            }\n"
+                     "            return None;\n"
+                     "        }",
+                     "        if self.ranks >= 1 {\n"
+                     "            if slot.submitted_mask == 0 {\n"
+                     "                slot.active = false;\n"
+                     "            }\n"
+                     "            return None;\n"
+                     "        }",
+                     "multi-rank abort must retain aborted slot"),
+                    ("local multi-rank cancel skips undispatched peer staging release",
+                     "                && (self.remote_peer || !slot.dispatched_worker)",
+                     "                && self.remote_peer",
+                     "multi-rank cancel must release undispatched peer staging"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

@@ -462,7 +462,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
         .and_then(|n| n.checked_mul(8))
         .and_then(|n| manifest.request_capacity().checked_mul(manifest.completion_token_capacity - 1)
             .and_then(|sidecar| sidecar.checked_mul(4 * sidecars)).and_then(|sidecar| n.checked_add(sidecar)))
-        .and_then(|n| n.checked_add((9 + 2 * readiness) * 8));
+        .and_then(|n| n.checked_add((11 + 2 * readiness) * 8));
     let too_large = || invalid("prepared completion frame exceeds the tensor-parallel control packet capacity");
     let room = bytes.and_then(|n| MAX_PACKET.checked_sub(n)).ok_or_else(too_large)?;
     // Only the completing graph contributes a trailer: an 8-byte count word plus 40 bytes
@@ -478,6 +478,23 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
                 return Err(too_large());
             }
         }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_grammar_packet(manifest: &ExecutionManifest) -> Result<()> {
+    let Some(gd) = &manifest.grammar_delivery else {
+        return Ok(());
+    };
+    let desc = gd.controller.descriptor();
+    let max_bytes = desc
+        .row_mask_index_bytes()
+        .and_then(|index| desc.masks_bytes().and_then(|masks| index.checked_add(masks)))
+        .and_then(|payload| payload.checked_add(32));
+    if max_bytes.is_none_or(|n| n > MAX_PACKET) {
+        return Err(invalid(
+            "prepared grammar_delivery frame exceeds the tensor-parallel control packet capacity",
+        ));
     }
     Ok(())
 }
@@ -797,6 +814,8 @@ pub(super) fn completion_into(value: &FrameCompletion, bytes: &mut Vec<u8>) {
             number(bytes, pair[1] as usize);
         }
     }
+    number(bytes, usize::from(value.timing.grammar_wait_ns.is_some()));
+    number(bytes, value.timing.grammar_wait_ns.unwrap_or(0) as usize);
     number(bytes, usize::from(value.proposal_confidence.is_some()));
     if let Some(rows) = &value.proposal_confidence {
         for value in rows.iter().flatten() {
@@ -866,9 +885,14 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
         }
         Some(samples)
     };
+    let grammar_wait_present = reader.number()?;
+    let grammar_wait_value = reader.number()? as u64;
+    if grammar_wait_present > 1 || (grammar_wait_present == 0 && grammar_wait_value != 0) {
+        return Err(invalid("invalid rank grammar wait timing"));
+    }
     Ok(super::super::ExecutionTiming {
         readiness,
-        grammar_wait_ns: None,
+        grammar_wait_ns: (grammar_wait_present == 1).then_some(grammar_wait_value),
         gpu_ns: [
             (present == 1).then_some(gpu_ns),
             None,

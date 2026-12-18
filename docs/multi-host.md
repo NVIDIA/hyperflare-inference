@@ -18,13 +18,18 @@ All modes share the same native core receiver and ConnectX-7 (CX7) transport; se
 Graph input uploads use rank-control packets of at most 64 MiB. Larger input sets split on
 tensor-element boundaries within the prepared input-frame extent; small inputs fit in one
 packet. Peers validate the complete upload set before acknowledging readiness, and graph
-replay begins only after every rank is ready. Each peer's `COMPLETE` (`5`) packet carries
-its completion records and, for a graph that declares an `OutputReadback` with
+replay begins only after every rank is ready. When a committed graph declares
+`Execution.grammar_delivery`, `COMMIT` (`3`) carries the step's `grammar_dma_rows`
+(`0` skips extra socket traffic on unconstrained steps), and rank zero forwards evaluated
+compact masks to every peer over `GRAMMAR` (`24`); worst-case `GRAMMAR` packet size
+(`32 + row_mask_index_bytes + masks_bytes`) must fit the 64 MiB control packet limit and
+is validated at coordinator and peer startup. Each peer's `COMPLETE` (`5`) packet carries
+its completion records, timing (including `grammar_wait_ns` when present), and, for a graph that declares an `OutputReadback` with
 `rank_zero_only = false`, a compact `(nbytes, 32-byte Blake2b-256 digest)` entry (40 bytes
 per binding, preceded by an 8-byte count word) so rank zero can verify cross-rank output
 agreement without shipping raw payloads over the control socket; the records and digest
 trailer of one frame must fit the 64 MiB packet. Ranks must match the rank-control protocol
-version (`12`); packet-framing changes do not require core re-export. When idle (no
+version (`13`); packet-framing changes do not require core re-export. When idle (no
 outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
 `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
 peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and

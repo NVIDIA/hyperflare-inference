@@ -882,7 +882,13 @@ struct FrameState {
     dma_rows: usize,
     submitted_mask: usize,
     completed_mask: usize,
-    published_remote: bool,
+    /// True once rank zero queued `Command::ProcessFrame` onto `flare-grammar`.
+    dispatched_worker: bool,
+    /// True once `staging[frame].ready` has been released via remote `GRAMMAR`,
+    /// fail-closed `abort_frame`, or `cancel()`.
+    released_ready: bool,
+    /// True once a multi-rank frame failed during enqueue and must reject late peers.
+    aborted: bool,
     active: bool,
 }
 
@@ -924,6 +930,12 @@ impl FrameTable {
         let frame = sequence as usize % STAGING_FRAMES;
         let slot = &self.frames[frame];
         if slot.active {
+            if slot.aborted {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "grammar delivery staging frame was aborted",
+                ));
+            }
             if slot.sequence == sequence && (slot.submitted_mask & (1usize << rank)) == 0 {
                 return Ok(());
             }
@@ -940,11 +952,17 @@ impl FrameTable {
         rank: usize,
         sequence: u64,
         resolve_dma_rows: impl FnOnce() -> usize,
-    ) -> Result<(usize, u32, usize, bool)> {
+    ) -> Result<(usize, u32, usize)> {
         self.validate_rank(rank)?;
         let frame = sequence as usize % STAGING_FRAMES;
         let slot = &mut self.frames[frame];
         if slot.active {
+            if slot.aborted {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "grammar delivery staging frame was aborted",
+                ));
+            }
             if slot.sequence == sequence {
                 if (slot.submitted_mask & (1usize << rank)) != 0 {
                     return Err(Error::execution(
@@ -953,7 +971,7 @@ impl FrameTable {
                     ));
                 }
                 slot.submitted_mask |= 1usize << rank;
-                return Ok((frame, slot.generation, slot.dma_rows, false));
+                return Ok((frame, slot.generation, slot.dma_rows));
             }
             return Err(Error::execution(
                 ExecutionError::State,
@@ -969,23 +987,41 @@ impl FrameTable {
             dma_rows,
             submitted_mask: 1usize << rank,
             completed_mask: 0,
-            published_remote: false,
+            dispatched_worker: false,
+            released_ready: false,
+            aborted: false,
             active: true,
         };
-        Ok((frame, generation, dma_rows, true))
+        Ok((frame, generation, dma_rows))
     }
 
-    fn abort_frame(&mut self, rank: usize, sequence: u64) {
+    /// Record an enqueue failure on `rank`. For single-rank frames, deactivates the slot so
+    /// subsequent steps may proceed. For multi-rank frames, keeps the slot active and marked
+    /// `aborted` so late-arriving peers fail closed without advancing `generation`, returning
+    /// `(frame, generation, dma_rows)` when the caller must publish fail-closed staging to
+    /// unblock peers that already queued `wait_value`.
+    fn abort_frame(&mut self, rank: usize, sequence: u64) -> Option<(usize, u32, usize)> {
         if rank >= self.ranks {
-            return;
+            return None;
         }
         let frame = sequence as usize % STAGING_FRAMES;
         let slot = &mut self.frames[frame];
-        if slot.active && slot.sequence == sequence {
-            slot.submitted_mask &= !(1usize << rank);
+        if !slot.active || slot.sequence != sequence {
+            return None;
+        }
+        slot.submitted_mask &= !(1usize << rank);
+        if self.ranks == 1 {
             if slot.submitted_mask == 0 {
                 slot.active = false;
             }
+            return None;
+        }
+        slot.aborted = true;
+        if slot.dma_rows > 0 && !slot.dispatched_worker && !slot.released_ready {
+            slot.released_ready = true;
+            Some((frame, slot.generation, slot.dma_rows))
+        } else {
+            None
         }
     }
 
@@ -1166,6 +1202,12 @@ struct TestRemoteDelivery {
     cancelled_generations: Vec<(usize, u32)>,
 }
 
+#[derive(Default)]
+struct StepPlans {
+    hints: HashMap<u64, usize>,
+    planned_remote_dma: HashMap<u64, usize>,
+}
+
 /// Shared host controller and background `flare-grammar` worker for one rank group.
 pub struct Controller {
     descriptor: Descriptor,
@@ -1175,8 +1217,7 @@ pub struct Controller {
     staging: Option<Arc<[Staging; STAGING_FRAMES]>>,
     unconstrained_index: Option<PinnedHost>,
     frames: Mutex<FrameTable>,
-    step_hints: Mutex<HashMap<u64, usize>>,
-    planned_remote_dma: Mutex<HashMap<u64, usize>>,
+    step_plans: Mutex<StepPlans>,
     broadcast_sink: BroadcastSink,
     #[cfg(test)]
     test_remote_delivery: Option<Arc<Mutex<TestRemoteDelivery>>>,
@@ -1254,6 +1295,41 @@ impl Controller {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        descriptor: Descriptor,
+        request_capacity: usize,
+        ranks: usize,
+        remote_peer: bool,
+        staging: Option<Arc<[Staging; STAGING_FRAMES]>>,
+        unconstrained_index: Option<PinnedHost>,
+        frames: FrameTable,
+        broadcast_sink: BroadcastSink,
+        cancelled: Arc<AtomicBool>,
+        sender: Option<mpsc::Sender<Command>>,
+        worker: Option<JoinHandle<()>>,
+        #[cfg(test)] test_remote_delivery: Option<Arc<Mutex<TestRemoteDelivery>>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            descriptor,
+            request_capacity,
+            ranks,
+            remote_peer,
+            staging,
+            unconstrained_index,
+            frames: Mutex::new(frames),
+            step_plans: Mutex::new(StepPlans::default()),
+            broadcast_sink,
+            #[cfg(test)]
+            test_remote_delivery,
+            slot_generations: Mutex::new([0; REQUEST_LANES]),
+            active_slots: AtomicU64::new(0),
+            cancelled,
+            sender: Mutex::new(sender),
+            worker: Mutex::new(worker),
+        })
+    }
+
     /// Allocate two-frame portable pinned staging buffers and spawn one `flare-grammar` worker
     /// shared across `ranks` local tensor-parallel GPUs.
     pub fn new_with_ranks(
@@ -1292,25 +1368,21 @@ impl Controller {
                     error,
                 ))
             })?;
-        Ok(Arc::new(Self {
+        Ok(Self::from_parts(
             descriptor,
             request_capacity,
             ranks,
-            remote_peer: false,
-            staging: Some(staging),
-            unconstrained_index: Some(unconstrained_index),
-            frames: Mutex::new(frames),
-            step_hints: Mutex::new(HashMap::new()),
-            planned_remote_dma: Mutex::new(HashMap::new()),
+            false,
+            Some(staging),
+            Some(unconstrained_index),
+            frames,
             broadcast_sink,
-            #[cfg(test)]
-            test_remote_delivery: None,
-            slot_generations: Mutex::new([0; REQUEST_LANES]),
-            active_slots: AtomicU64::new(0),
             cancelled,
-            sender: Mutex::new(Some(sender)),
-            worker: Mutex::new(Some(worker)),
-        }))
+            Some(sender),
+            Some(worker),
+            #[cfg(test)]
+            None,
+        ))
     }
 
     /// Allocate two-frame pinned staging buffers for a multi-host peer rank that receives
@@ -1325,25 +1397,21 @@ impl Controller {
         descriptor.validate(request_capacity, completion_token_capacity)?;
         let frames = FrameTable::new(1)?;
         let (staging, unconstrained_index) = allocate_staging_buffers(&descriptor, context, device)?;
-        Ok(Arc::new(Self {
+        Ok(Self::from_parts(
             descriptor,
             request_capacity,
-            ranks: 1,
-            remote_peer: true,
-            staging: Some(staging),
-            unconstrained_index: Some(unconstrained_index),
-            frames: Mutex::new(frames),
-            step_hints: Mutex::new(HashMap::new()),
-            planned_remote_dma: Mutex::new(HashMap::new()),
-            broadcast_sink: Arc::new(Mutex::new(None)),
+            1,
+            true,
+            Some(staging),
+            Some(unconstrained_index),
+            frames,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            None,
             #[cfg(test)]
-            test_remote_delivery: None,
-            slot_generations: Mutex::new([0; REQUEST_LANES]),
-            active_slots: AtomicU64::new(0),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            sender: Mutex::new(None),
-            worker: Mutex::new(None),
-        }))
+            None,
+        ))
     }
 
     #[cfg(test)]
@@ -1388,24 +1456,20 @@ impl Controller {
                     error,
                 ))
             })?;
-        Ok(Arc::new(Self {
+        Ok(Self::from_parts(
             descriptor,
             request_capacity,
             ranks,
-            remote_peer: false,
-            staging: None,
-            unconstrained_index: None,
-            frames: Mutex::new(frames),
-            step_hints: Mutex::new(HashMap::new()),
-            planned_remote_dma: Mutex::new(HashMap::new()),
+            false,
+            None,
+            None,
+            frames,
             broadcast_sink,
-            test_remote_delivery: None,
-            slot_generations: Mutex::new([0; REQUEST_LANES]),
-            active_slots: AtomicU64::new(0),
             cancelled,
-            sender: Mutex::new(Some(sender)),
-            worker: Mutex::new(Some(worker)),
-        }))
+            Some(sender),
+            Some(worker),
+            Some(Arc::new(Mutex::new(TestRemoteDelivery::default()))),
+        ))
     }
 
     #[cfg(test)]
@@ -1416,24 +1480,20 @@ impl Controller {
     ) -> Result<Arc<Self>> {
         descriptor.validate(request_capacity, completion_token_capacity)?;
         let frames = FrameTable::new(1)?;
-        Ok(Arc::new(Self {
+        Ok(Self::from_parts(
             descriptor,
             request_capacity,
-            ranks: 1,
-            remote_peer: true,
-            staging: None,
-            unconstrained_index: None,
-            frames: Mutex::new(frames),
-            step_hints: Mutex::new(HashMap::new()),
-            planned_remote_dma: Mutex::new(HashMap::new()),
-            broadcast_sink: Arc::new(Mutex::new(None)),
-            test_remote_delivery: Some(Arc::new(Mutex::new(TestRemoteDelivery::default()))),
-            slot_generations: Mutex::new([0; REQUEST_LANES]),
-            active_slots: AtomicU64::new(0),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            sender: Mutex::new(None),
-            worker: Mutex::new(None),
-        }))
+            1,
+            true,
+            None,
+            None,
+            frames,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            None,
+            Some(Arc::new(Mutex::new(TestRemoteDelivery::default()))),
+        ))
     }
 
     pub(crate) fn rank_count(&self) -> usize {
@@ -1461,7 +1521,12 @@ impl Controller {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_begin_frame(&self, rank: usize, sequence: u64, fallback_packed_rows: usize) -> Result<(usize, u32, usize, bool)> {
+    pub(crate) fn test_begin_frame(
+        &self,
+        rank: usize,
+        sequence: u64,
+        fallback_packed_rows: usize,
+    ) -> Result<(usize, u32, usize)> {
         self.begin_frame(rank, sequence, fallback_packed_rows)
     }
 
@@ -1714,43 +1779,43 @@ impl Controller {
     /// Supply the exact upper bound on constrained packed rows for `sequence` right before
     /// `submit_step`, allowing unconstrained frames to bypass CPU wakeup and DMA entirely.
     pub fn stage_step_hint(&self, sequence: u64, constrained_rows: usize) {
-        let mut hints = self.step_hints.lock().unwrap_or_else(|e| e.into_inner());
-        hints.insert(sequence, constrained_rows.min(self.descriptor.max_packed_rows));
+        let mut plans = self.step_plans.lock().unwrap_or_else(|e| e.into_inner());
+        plans
+            .hints
+            .insert(sequence, constrained_rows.min(self.descriptor.max_packed_rows));
     }
 
     /// Remove an unused step hint when submission returns `Ok(None)` or fails before launch.
     pub fn clear_step_hint(&self, sequence: u64) {
-        let mut hints = self.step_hints.lock().unwrap_or_else(|e| e.into_inner());
-        hints.remove(&sequence);
-        let mut planned = self
-            .planned_remote_dma
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        planned.remove(&sequence);
+        let mut plans = self.step_plans.lock().unwrap_or_else(|e| e.into_inner());
+        plans.hints.remove(&sequence);
+        plans.planned_remote_dma.remove(&sequence);
     }
 
     /// Resolve and record the exact `dma_rows` for a distributed commit before broadcasting
     /// `COMMIT` to multi-host peers so rank zero and every peer agree on the DMA row count.
     pub(crate) fn plan_remote_step(&self, sequence: u64, fallback_packed_rows: usize) -> usize {
-        let dma_rows = self.take_step_hint(sequence, fallback_packed_rows);
-        self.planned_remote_dma
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(sequence, dma_rows);
+        let mut plans = self.step_plans.lock().unwrap_or_else(|e| e.into_inner());
+        let dma_rows = self.resolve_step_hint_locked(&mut plans, sequence, fallback_packed_rows);
+        plans.planned_remote_dma.insert(sequence, dma_rows);
         dma_rows
     }
 
     fn take_step_hint(&self, sequence: u64, fallback_packed_rows: usize) -> usize {
-        if let Some(rows) = self
-            .planned_remote_dma
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&sequence)
-        {
+        let mut plans = self.step_plans.lock().unwrap_or_else(|e| e.into_inner());
+        self.resolve_step_hint_locked(&mut plans, sequence, fallback_packed_rows)
+    }
+
+    fn resolve_step_hint_locked(
+        &self,
+        plans: &mut StepPlans,
+        sequence: u64,
+        fallback_packed_rows: usize,
+    ) -> usize {
+        if let Some(rows) = plans.planned_remote_dma.remove(&sequence) {
             return rows;
         }
-        let mut hints = self.step_hints.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rows) = hints.remove(&sequence) {
+        if let Some(rows) = plans.hints.remove(&sequence) {
             rows
         } else if self.active_slot_mask() == 0 {
             0
@@ -1799,7 +1864,7 @@ impl Controller {
         if !slot.active
             || slot.sequence != sequence
             || slot.dma_rows != dma_rows
-            || slot.published_remote
+            || slot.released_ready
         {
             return Err(Error::execution(
                 ExecutionError::State,
@@ -1838,7 +1903,7 @@ impl Controller {
                     masks: masks.to_vec(),
                 });
         }
-        slot.published_remote = true;
+        slot.released_ready = true;
         Ok(())
     }
 
@@ -1850,7 +1915,7 @@ impl Controller {
         table
             .frames
             .iter()
-            .any(|slot| slot.active && slot.dma_rows > 0 && !slot.published_remote)
+            .any(|slot| slot.active && slot.dma_rows > 0 && !slot.released_ready)
     }
 
     fn send(&self, command: Command) -> Result<()> {
@@ -1866,26 +1931,80 @@ impl Controller {
         })
     }
 
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        if self.remote_peer {
-            let mut table = self.frames.lock().unwrap_or_else(|e| e.into_inner());
-            for (frame, slot) in table.frames.iter_mut().enumerate() {
-                if slot.active && slot.dma_rows > 0 && !slot.published_remote {
-                    if let Some(frames) = self.staging.as_ref() {
-                        write_fail_closed_staging(&frames[frame], &self.descriptor, slot.dma_rows);
-                        publish_staging_ready(&frames[frame], slot.generation);
-                    }
-                    #[cfg(test)]
-                    if let Some(delivery) = &self.test_remote_delivery {
-                        delivery
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .cancelled_generations
-                            .push((frame, slot.generation));
-                    }
-                    slot.published_remote = true;
+    fn release_fail_closed_locked(&self, frame: usize, generation: u32, dma_rows: usize) {
+        if let Some(frames) = self.staging.as_ref() {
+            write_fail_closed_staging(&frames[frame], &self.descriptor, dma_rows);
+            publish_staging_ready(&frames[frame], generation);
+        }
+        #[cfg(test)]
+        if let Some(delivery) = &self.test_remote_delivery {
+            delivery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancelled_generations
+                .push((frame, generation));
+        }
+    }
+
+    /// Atomically validate and dispatch `Command::ProcessFrame` under `self.frames` so
+    /// concurrent `cancel()` never races with worker staging publication.
+    fn dispatch_worker_frame(&self, job: FrameJob) -> Result<()> {
+        let mut table = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut table.frames[job.frame];
+        if self.cancelled.load(Ordering::Acquire)
+            || !slot.active
+            || slot.sequence != job.sequence
+            || slot.aborted
+            || slot.released_ready
+        {
+            if slot.active && slot.sequence == job.sequence && slot.dma_rows > 0 && !slot.released_ready {
+                let (gen_val, rows) = (slot.generation, slot.dma_rows);
+                slot.released_ready = true;
+                if self.ranks > 1 {
+                    slot.aborted = true;
                 }
+                self.release_fail_closed_locked(job.frame, gen_val, rows);
+            }
+            return Err(Error::execution(
+                ExecutionError::Closed,
+                "grammar delivery cancelled before worker dispatch",
+            ));
+        }
+        let frame = job.frame;
+        match self.send(Command::ProcessFrame(job)) {
+            Ok(()) => {
+                slot.dispatched_worker = true;
+                Ok(())
+            }
+            Err(error) => {
+                if !slot.released_ready {
+                    let (gen_val, rows) = (slot.generation, slot.dma_rows);
+                    slot.released_ready = true;
+                    if self.ranks > 1 {
+                        slot.aborted = true;
+                    }
+                    self.release_fail_closed_locked(frame, gen_val, rows);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let mut table = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        for (frame, slot) in table.frames.iter_mut().enumerate() {
+            if slot.active
+                && slot.dma_rows > 0
+                && !slot.released_ready
+                && (self.remote_peer || !slot.dispatched_worker)
+            {
+                let (gen_val, rows) = (slot.generation, slot.dma_rows);
+                slot.released_ready = true;
+                if self.ranks > 1 {
+                    slot.aborted = true;
+                }
+                self.release_fail_closed_locked(frame, gen_val, rows);
             }
         }
     }
@@ -1902,7 +2021,7 @@ impl Controller {
         rank: usize,
         sequence: u64,
         fallback_packed_rows: usize,
-    ) -> Result<(usize, u32, usize, bool)> {
+    ) -> Result<(usize, u32, usize)> {
         self.frames
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1912,10 +2031,10 @@ impl Controller {
     }
 
     fn abort_frame(&self, rank: usize, sequence: u64) {
-        self.frames
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .abort_frame(rank, sequence);
+        let mut table = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((frame, generation, dma_rows)) = table.abort_frame(rank, sequence) {
+            self.release_fail_closed_locked(frame, generation, dma_rows);
+        }
     }
 
     fn finish_frame(&self, rank: usize, sequence: u64) -> Result<()> {
@@ -1926,6 +2045,22 @@ impl Controller {
     }
 }
 
+fn maybe_broadcast_staging(
+    sink: &BroadcastSink,
+    staging: &Staging,
+    descriptor: &Descriptor,
+    sequence: u64,
+    dma_rows: usize,
+) {
+    let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((tx, ready)) = guard.as_ref() {
+        let frame = copy_staging_to_broadcast(staging, descriptor, sequence, dma_rows);
+        let _ = tx.send(frame);
+        ready.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
 fn emit_broadcast_frame(sink: &BroadcastSink, frame: BroadcastFrame) {
     let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((tx, ready)) = guard.as_ref() {
@@ -2119,12 +2254,7 @@ fn process_frame_job(
         // failing closed to zeroed row 0 whenever DMA rows are staged.
         write_fail_closed_staging(staging, descriptor, job.dma_rows);
         publish_staging_ready(staging, job.generation);
-        if broadcast_sink.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            emit_broadcast_frame(
-                broadcast_sink,
-                copy_staging_to_broadcast(staging, descriptor, job.sequence, job.dma_rows),
-            );
-        }
+        maybe_broadcast_staging(broadcast_sink, staging, descriptor, job.sequence, job.dma_rows);
         return;
     }
 
@@ -2175,12 +2305,7 @@ fn process_frame_job(
         }
     }
     publish_staging_ready(staging, job.generation);
-    if broadcast_sink.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-        emit_broadcast_frame(
-            broadcast_sink,
-            copy_staging_to_broadcast(staging, descriptor, job.sequence, job.dma_rows),
-        );
-    }
+    maybe_broadcast_staging(broadcast_sink, staging, descriptor, job.sequence, job.dma_rows);
 }
 
 /// Rank-bound handle stored on `ExecutionManifest` linking a core's CUDA event and controller.
@@ -2305,7 +2430,7 @@ impl Transfers {
         inputs_ready: &Event,
         compute: Option<&crate::queued_copy::QueuedCopy>,
     ) -> Result<()> {
-        let (frame, generation, dma_rows, _is_first) =
+        let (frame, generation, dma_rows) =
             self.binding
                 .controller
                 .begin_frame(self.binding.rank, sequence, packed_tokens)?;
@@ -2376,11 +2501,6 @@ impl Transfers {
             Ok(())
         })();
         if let Err(error) = wait_result {
-            if self.binding.rank == 0 && self.binding.controller.rank_count() > 1 {
-                // Release peer GPUs that may already have queued `wait_value` on this frame.
-                write_fail_closed_staging(staging, desc, dma_rows);
-                publish_staging_ready(staging, generation);
-            }
             self.binding.controller.abort_frame(self.binding.rank, sequence);
             return Err(error);
         }
@@ -2397,11 +2517,7 @@ impl Transfers {
                 mailbox_words: self.mailbox_words,
                 dma_rows,
             };
-            if let Err(error) = self.binding.controller.send(Command::ProcessFrame(job)) {
-                // The worker channel is already disconnected; satisfy the queued stream wait with
-                // a fail-closed mask so `self.stream.synchronize()` cannot hang on teardown.
-                write_fail_closed_staging(staging, desc, dma_rows);
-                publish_staging_ready(staging, generation);
+            if let Err(error) = self.binding.controller.dispatch_worker_frame(job) {
                 self.binding.controller.abort_frame(self.binding.rank, sequence);
                 return Err(error);
             }
@@ -3361,7 +3477,7 @@ mod lifecycle_tests {
             let seq = self.submitted + 1;
             let mut parity = 0;
             self.record([3, i64::from(constrained), 0], |h| {
-                let (p, _gen, _rows, _first) =
+                let (p, _gen, _rows) =
                     h.frames.begin_frame(0, seq, || usize::from(constrained)).unwrap();
                 h.submitted = seq;
                 h.constrained[p] = constrained;
@@ -3580,14 +3696,14 @@ mod lifecycle_tests {
 
         // Peer rank 1 arriving before rank 0 consumes the hint once and assigns generation.
         ctrl.validate_start(1, 1).unwrap();
-        let (f1, g1, rows1, first1) = ctrl.begin_frame(1, 1, 8).unwrap();
-        assert_eq!((f1, rows1, first1), (1, 3, true));
+        let (f1, g1, rows1) = ctrl.begin_frame(1, 1, 8).unwrap();
+        assert_eq!((f1, rows1), (1, 3));
         assert_ne!(g1, 0);
 
         // Rank 0 joins the same frame with identical generation and dma_rows.
         ctrl.validate_start(0, 1).unwrap();
-        let (f0, g0, rows0, first0) = ctrl.begin_frame(0, 1, 8).unwrap();
-        assert_eq!((f0, g0, rows0, first0), (f1, g1, 3, false));
+        let (f0, g0, rows0) = ctrl.begin_frame(0, 1, 8).unwrap();
+        assert_eq!((f0, g0, rows0), (f1, g1, 3));
 
         // Duplicate submission by rank 0 on the same sequence is rejected.
         assert!(ctrl.begin_frame(0, 1, 8).is_err());
@@ -3600,9 +3716,76 @@ mod lifecycle_tests {
         // Finishing rank 1 releases the parity slot for sequence 3.
         ctrl.finish_frame(1, 1).unwrap();
         ctrl.stage_step_hint(3, 0);
-        let (f3, g3, rows3, first3) = ctrl.begin_frame(0, 3, 8).unwrap();
-        assert_eq!((f3, rows3, first3), (1, 0, true));
+        let (f3, g3, rows3) = ctrl.begin_frame(0, 3, 8).unwrap();
+        assert_eq!((f3, rows3), (1, 0));
         assert_ne!(g3, g1);
+
+        // Multi-rank abort before peer arrival keeps the slot aborted and rejects the late peer
+        // without advancing generation, while releasing fail-closed staging once.
+        let abort_ctrl = Controller::new_for_test_with_ranks(
+            Descriptor {
+                mailbox_buffer: "mb".into(),
+                row_mask_index_buffer: "rmi".into(),
+                masks_buffer: "masks".into(),
+                ready_event: "ev".into(),
+                max_packed_rows: 8,
+                mask_words: 4,
+                commit_token_capacity: 8,
+                readiness_interval: None,
+            },
+            4,
+            8,
+            2,
+        )
+        .unwrap();
+        abort_ctrl.stage_step_hint(1, 2);
+        let (fa, ga, rows_a) = abort_ctrl.begin_frame(0, 1, 8).unwrap();
+        assert_eq!((fa, rows_a), (1, 2));
+        abort_ctrl.abort_frame(0, 1);
+        assert_eq!(
+            abort_ctrl.test_cancelled_remote_generations(),
+            vec![(fa, ga)],
+            "multi-rank abort must retain aborted slot and release fail-closed"
+        );
+        assert!(abort_ctrl.validate_start(1, 1).is_err());
+        assert!(
+            abort_ctrl.begin_frame(1, 1, 8).is_err(),
+            "multi-rank abort must retain aborted slot and reject late peer"
+        );
+
+        // Peer rank 1 arriving when rank 0 fails before `gd.enqueue` is released by `cancel()`.
+        let cancel_ctrl = Controller::new_for_test_with_ranks(
+            Descriptor {
+                mailbox_buffer: "mb".into(),
+                row_mask_index_buffer: "rmi".into(),
+                masks_buffer: "masks".into(),
+                ready_event: "ev".into(),
+                max_packed_rows: 8,
+                mask_words: 4,
+                commit_token_capacity: 8,
+                readiness_interval: None,
+            },
+            4,
+            8,
+            2,
+        )
+        .unwrap();
+        cancel_ctrl.stage_step_hint(1, 2);
+        let (fc, gc, rows_c) = cancel_ctrl.begin_frame(1, 1, 8).unwrap();
+        assert_eq!((fc, rows_c), (1, 2));
+        cancel_ctrl.cancel();
+        assert_eq!(
+            cancel_ctrl.test_cancelled_remote_generations(),
+            vec![(fc, gc)],
+            "multi-rank cancel must release undispatched peer staging"
+        );
+        // A second cancel must not double-publish the same generation.
+        cancel_ctrl.cancel();
+        assert_eq!(
+            cancel_ctrl.test_cancelled_remote_generations(),
+            vec![(fc, gc)],
+            "multi-rank cancel must release undispatched peer staging"
+        );
     }
 
     #[test]
@@ -3623,7 +3806,7 @@ mod lifecycle_tests {
 
         // Step 1: constrained remote frame awaits delivery, then accepts exact payload bytes.
         peer.stage_step_hint(1, 2);
-        let (frame1, _gen1, rows1, _) = peer.begin_frame(0, 1, 4).unwrap();
+        let (frame1, _gen1, rows1) = peer.begin_frame(0, 1, 4).unwrap();
         assert_eq!((frame1, rows1), (1, 2));
         assert!(peer.has_pending_remote_frame());
 
@@ -3648,19 +3831,170 @@ mod lifecycle_tests {
 
         // Step 2: unconstrained remote frame (`dma_rows == 0`) never blocks waiting for GRAMMAR.
         peer.stage_step_hint(2, 0);
-        let (_, _, rows2, _) = peer.begin_frame(0, 2, 4).unwrap();
+        let (_, _, rows2) = peer.begin_frame(0, 2, 4).unwrap();
         assert_eq!(rows2, 0);
         assert!(!peer.has_pending_remote_frame());
         peer.finish_frame(0, 2).unwrap();
 
         // Step 3: cancellation while a constrained remote frame is pending releases its generation.
         peer.stage_step_hint(3, 1);
-        let (frame3, gen3, rows3, _) = peer.begin_frame(0, 3, 4).unwrap();
+        let (frame3, gen3, rows3) = peer.begin_frame(0, 3, 4).unwrap();
         assert_eq!((frame3, rows3), (1, 1));
         assert!(peer.has_pending_remote_frame());
         peer.cancel();
         assert!(!peer.has_pending_remote_frame());
         assert_eq!(peer.test_cancelled_remote_generations(), vec![(frame3, gen3)]);
+    }
+
+    #[test]
+    fn multi_rank_grammar_delivery_matches_tla_model() {
+        let make_ctrl = || {
+            Controller::new_for_test_with_ranks(
+                Descriptor {
+                    mailbox_buffer: "mb".into(),
+                    row_mask_index_buffer: "rmi".into(),
+                    masks_buffer: "masks".into(),
+                    ready_event: "ev".into(),
+                    max_packed_rows: 8,
+                    mask_words: 4,
+                    commit_token_capacity: 8,
+                    readiness_interval: None,
+                },
+                4,
+                8,
+                2,
+            )
+            .unwrap()
+        };
+        let project = |ctrl: &Controller| -> [usize; 19] {
+            let table = ctrl.frames.lock().unwrap_or_else(|e| e.into_inner());
+            let f0 = &table.frames[0];
+            let f1 = &table.frames[1];
+            let active = |f: &FrameState| usize::from(f.active);
+            let seq = |f: &FrameState| if f.active { f.sequence as usize } else { 0 };
+            let gen_of = |f: &FrameState| f.generation as usize;
+            let constrained = |f: &FrameState| usize::from(f.active && f.dma_rows > 0);
+            let sub = |f: &FrameState| if f.active { f.submitted_mask } else { 0 };
+            let comp = |f: &FrameState| if f.active { f.completed_mask } else { 0 };
+            let disp = |f: &FrameState| usize::from(f.active && f.dispatched_worker);
+            let rel = |f: &FrameState| usize::from(f.active && (f.released_ready || f.dma_rows == 0));
+            let abr = |f: &FrameState| usize::from(f.active && f.aborted);
+            [
+                active(f0),
+                active(f1),
+                seq(f0),
+                seq(f1),
+                gen_of(f0),
+                gen_of(f1),
+                constrained(f0),
+                constrained(f1),
+                sub(f0),
+                sub(f1),
+                comp(f0),
+                comp(f1),
+                disp(f0),
+                disp(f1),
+                rel(f0),
+                rel(f1),
+                abr(f0),
+                abr(f1),
+                usize::from(ctrl.cancelled.load(Ordering::Acquire)),
+            ]
+        };
+        let emit = |before: [usize; 19], action: [usize; 3], after: [usize; 19]| {
+            println!("MULTI_RANK_GRAMMAR_EDGE [{before:?},{action:?},{after:?}]");
+        };
+
+        // Trace 1: Normal 2-rank pipelined execution (peer arrives first on seq 1, unconstrained seq 2,
+        // constrained seq 3 after both ranks finish seq 1).
+        let ctrl = make_ctrl();
+        ctrl.stage_step_hint(1, 2);
+        let b = project(&ctrl);
+        let (p1, g1, rows1) = ctrl.begin_frame(1, 1, 8).unwrap();
+        assert_eq!((p1, rows1), (1, 2));
+        emit(b, [1, 1, 1 * 2 + 1], project(&ctrl));
+
+        let b = project(&ctrl);
+        let (p1_0, g1_0, _) = ctrl.begin_frame(0, 1, 8).unwrap();
+        assert_eq!((p1_0, g1_0), (p1, g1));
+        emit(b, [1, 0, 1 * 2 + 1], project(&ctrl));
+
+        let b = project(&ctrl);
+        ctrl.dispatch_worker_frame(FrameJob {
+            sequence: 1,
+            frame: p1,
+            generation: g1,
+            mailbox_host: 0,
+            mailbox_words: 0,
+            dma_rows: 2,
+        })
+        .unwrap();
+        emit(b, [2, p1, 0], project(&ctrl));
+
+        // Simulate worker staging publication on parity p1.
+        let b = project(&ctrl);
+        {
+            let mut table = ctrl.frames.lock().unwrap_or_else(|e| e.into_inner());
+            table.frames[p1].released_ready = true;
+        }
+        emit(b, [3, p1, 0], project(&ctrl));
+
+        // Pipeline unconstrained seq 2 on parity 0 while seq 1 is still active on parity 1.
+        ctrl.stage_step_hint(2, 0);
+        let b = project(&ctrl);
+        let (p2, _, rows2) = ctrl.begin_frame(0, 2, 8).unwrap();
+        assert_eq!((p2, rows2), (0, 0));
+        emit(b, [1, 0, 2 * 2], project(&ctrl));
+
+        let b = project(&ctrl);
+        ctrl.begin_frame(1, 2, 8).unwrap();
+        emit(b, [1, 1, 2 * 2], project(&ctrl));
+
+        // Rank 0 finishes seq 1; parity 1 remains active until rank 1 also finishes.
+        let b = project(&ctrl);
+        ctrl.finish_frame(0, 1).unwrap();
+        emit(b, [4, 0, p1], project(&ctrl));
+        assert!(ctrl.begin_frame(0, 3, 8).is_err());
+
+        let b = project(&ctrl);
+        ctrl.finish_frame(1, 1).unwrap();
+        emit(b, [4, 1, p1], project(&ctrl));
+
+        // Now seq 3 can reuse parity 1, and both ranks finish seq 2 on parity 0.
+        ctrl.stage_step_hint(3, 1);
+        let b = project(&ctrl);
+        ctrl.begin_frame(0, 3, 8).unwrap();
+        emit(b, [1, 0, 3 * 2 + 1], project(&ctrl));
+
+        let b = project(&ctrl);
+        ctrl.finish_frame(0, 2).unwrap();
+        emit(b, [4, 0, p2], project(&ctrl));
+        let b = project(&ctrl);
+        ctrl.finish_frame(1, 2).unwrap();
+        emit(b, [4, 1, p2], project(&ctrl));
+
+        // Trace 2: Rank 0 aborts constrained seq 1 before peer arrives -> slot stays aborted,
+        // late peer is rejected, and staging is released fail-closed.
+        let ctrl2 = make_ctrl();
+        ctrl2.stage_step_hint(1, 2);
+        let b = project(&ctrl2);
+        let (p, _, _) = ctrl2.begin_frame(0, 1, 8).unwrap();
+        emit(b, [1, 0, 1 * 2 + 1], project(&ctrl2));
+        let b = project(&ctrl2);
+        ctrl2.abort_frame(0, 1);
+        emit(b, [5, 0, p], project(&ctrl2));
+        assert!(ctrl2.begin_frame(1, 1, 8).is_err());
+
+        // Trace 3: Peer rank 1 submits constrained seq 1 while rank 0 fails before `gd.enqueue`;
+        // `cancel()` releases the undispatched frame so peer GPU drains cleanly.
+        let ctrl3 = make_ctrl();
+        ctrl3.stage_step_hint(1, 2);
+        let b = project(&ctrl3);
+        ctrl3.begin_frame(1, 1, 8).unwrap();
+        emit(b, [1, 1, 1 * 2 + 1], project(&ctrl3));
+        let b = project(&ctrl3);
+        ctrl3.cancel();
+        emit(b, [6, 0, 0], project(&ctrl3));
     }
 }
 
@@ -4504,6 +4838,15 @@ mod cuda_tests {
             let (rmi1_u, _) = r1.read_snapshots(max_packed_rows, mask_words);
             assert!(rmi0_u.iter().all(|&v| v == -1));
             assert!(rmi1_u.iter().all(|&v| v == -1));
+
+            // Failure path: peer rank 1 submits & launches while rank 0 never enters `gd.enqueue`.
+            // `cancel()` must release fail-closed staging so rank 1's `wait_value` drains cleanly.
+            shared_ctrl.stage_step_hint(3, 4);
+            r1.submit_and_launch(3, 4);
+            shared_ctrl.cancel();
+            r1.bind();
+            r1.transfers.drain().unwrap();
+            r1.model_stream.synchronize().unwrap();
 
             // Destroy in LIFO context-creation order so `cuCtxDestroy` pops live contexts.
             r1.destroy();

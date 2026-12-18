@@ -69,6 +69,22 @@ fn decode_recoverable_status<'a>(rank: usize, reply: &'a [u8]) -> Result<&'a [u8
     }
 }
 
+fn validate_grammar_delivery_role(manifest: &ExecutionManifest, is_peer: bool) -> Result<()> {
+    if let Some(gd) = &manifest.grammar_delivery {
+        let valid_role = gd.controller.is_remote_peer() == is_peer
+            && gd.rank == 0
+            && gd.controller.rank_count() == 1;
+        if !valid_role {
+            return Err(invalid(if is_peer {
+                "multi-host peer requires a remote-peer grammar_delivery controller"
+            } else {
+                "multi-host coordinator requires a rank-zero local grammar_delivery controller"
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Short spin window before falling back to kernel socket polling, keeping
 /// fast local/LAN handoffs free of sleep wakeup latency.
 const HANDOFF_SPIN_BUDGET: Duration = Duration::from_micros(30);
@@ -363,15 +379,10 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
-        if let Some(gd) = &manifest.grammar_delivery {
-            if gd.controller.is_remote_peer() || gd.rank != 0 || gd.controller.rank_count() != 1 {
-                return Err(invalid(
-                    "multi-host coordinator requires a rank-zero local grammar_delivery controller",
-                ));
-            }
-        }
+        validate_grammar_delivery_role(&manifest, false)?;
         manifest.validate()?;
         wire::validate_completion_packet(&manifest)?;
+        wire::validate_grammar_packet(&manifest)?;
         let expected = layout(&manifest);
         let mut peers = Vec::new();
         for (index, socket) in sockets.into_iter().enumerate() {
@@ -1912,6 +1923,11 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             continue;
         }
         let waited = idle_since.get_or_insert_with(Instant::now).elapsed();
+        let awaiting_grammar = executor
+            .manifest()
+            .grammar_delivery
+            .as_ref()
+            .is_some_and(|gd| gd.controller.has_pending_remote_frame());
         if prepared.is_some() && !ready_pending && executor.outstanding() == 0 {
             // Pure handoff wait: no GPU work in flight, waiting strictly for COMMIT.
             if waited < HANDOFF_SPIN_BUDGET {
@@ -1935,7 +1951,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     std::thread::yield_now();
                 }
             }
-        } else if ready_pending {
+        } else if ready_pending && !awaiting_grammar {
             // Draining in-flight GPU work for offload leases before sending READY.
             if !executor.park() {
                 std::hint::spin_loop();
@@ -1944,11 +1960,6 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         } else {
             // Active GPU frame in flight and socket may deliver pipelined PREPARE, COMMIT,
             // or a mid-step GRAMMAR mask payload.
-            let awaiting_grammar = executor
-                .manifest()
-                .grammar_delivery
-                .as_ref()
-                .is_some_and(|gd| gd.controller.has_pending_remote_frame());
             #[cfg(unix)]
             let parked = if let Some(slice) = if awaiting_grammar {
                 Some(COORDINATOR_HANDOFF_POLL_SLICE)
@@ -2010,17 +2021,11 @@ pub unsafe fn serve_rank_with_sleep(
             )),
         };
     }
-    if let Some(gd) = &manifest.grammar_delivery
-        && (!gd.controller.is_remote_peer() || gd.rank != 0 || gd.controller.rank_count() != 1)
+    if let Err(error) = validate_grammar_delivery_role(&manifest, true)
+        .and_then(|_| manifest.validate())
+        .and_then(|_| wire::validate_completion_packet(&manifest))
+        .and_then(|_| wire::validate_grammar_packet(&manifest))
     {
-        return Shutdown {
-            drained: true,
-            error: Some(invalid(
-                "multi-host peer requires a remote-peer grammar_delivery controller",
-            )),
-        };
-    }
-    if let Err(error) = manifest.validate().and_then(|_| wire::validate_completion_packet(&manifest)) {
         return Shutdown { drained: true, error: Some(error) };
     }
     let leases = crate::offload::PeerGraphLeases::new(
@@ -2071,13 +2076,8 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
         if world < 2 || !(1..world).contains(&rank) {
             return Err(invalid("invalid tensor-parallel peer identity"));
         }
-        if let Some(gd) = &executor.manifest().grammar_delivery
-            && (!gd.controller.is_remote_peer() || gd.rank != 0 || gd.controller.rank_count() != 1)
-        {
-            return Err(invalid(
-                "multi-host peer requires a remote-peer grammar_delivery controller",
-            ));
-        }
+        validate_grammar_delivery_role(executor.manifest(), true)?;
+        wire::validate_grammar_packet(executor.manifest())?;
         let mut channel = Channel::new(socket)?;
         let result = (|| -> Result<()> {
             let mut hello = Vec::new();
