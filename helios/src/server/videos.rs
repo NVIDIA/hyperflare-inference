@@ -2363,6 +2363,7 @@ mod tests {
             sleep_on_idle: None,
             sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
             wake_on_request: false,
+            drop_hosted_tools: false,
             last_activity_ms: AtomicU64::new(0),
             shutdown_tx: tokio::sync::watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),

@@ -97,6 +97,13 @@ impl Configuration {
                         None => {}
                     }
                 }
+                if !run.drop_hosted_tools && !run.no_drop_hosted_tools {
+                    match self.server.drop_hosted_tools {
+                        Some(true) => run.drop_hosted_tools = true,
+                        Some(false) => run.no_drop_hosted_tools = true,
+                        None => {}
+                    }
+                }
                 if run.serving.memory_limit.is_none() {
                     run.config_memory_limit = self.memory_limit()?;
                 }
@@ -1473,5 +1480,117 @@ embedding_table_storage = "ram"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn drop_hosted_tools_configuration_and_flag_precedence() {
+        let args = ["flare", "run", "model.safetensors"];
+        let (_, defaults) = configured("", &args, &[]);
+        assert!(!defaults.drop_hosted_tools);
+        assert!(!defaults.no_drop_hosted_tools);
+
+        let enabled_text = "[server]\ndrop_hosted_tools = true\n";
+        let (_, from_cfg) = configured(enabled_text, &args, &[]);
+        assert!(from_cfg.drop_hosted_tools);
+        assert!(!from_cfg.no_drop_hosted_tools);
+
+        let (_, flag_enabled) = configured(
+            "",
+            &["flare", "run", "model.safetensors", "--drop-hosted-tools"],
+            &[],
+        );
+        assert!(flag_enabled.drop_hosted_tools);
+        assert!(!flag_enabled.no_drop_hosted_tools);
+
+        let (_, overridden) = configured(
+            enabled_text,
+            &["flare", "run", "model.safetensors", "--no-drop-hosted-tools"],
+            &[],
+        );
+        assert!(!overridden.drop_hosted_tools);
+        assert!(overridden.no_drop_hosted_tools);
+
+        let (_, config_disabled_flag_wins) = configured(
+            "[server]\ndrop_hosted_tools = false\n",
+            &["flare", "run", "model.safetensors", "--drop-hosted-tools"],
+            &[],
+        );
+        assert!(config_disabled_flag_wins.drop_hosted_tools);
+        assert!(!config_disabled_flag_wins.no_drop_hosted_tools);
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from(["flare", "orbit", "run", "model.safetensors"])
+            .unwrap();
+        let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        Configuration::parse(enabled_text)
+            .unwrap()
+            .apply(&mut parsed, &matches, Path::new("/home/test"))
+            .unwrap();
+        let cli::Command::Orbit(cli::OrbitArgs {
+            command: cli::OrbitCommand::Run(orbit_run),
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected orbit run");
+        };
+        assert!(!orbit_run.drop_hosted_tools);
+        assert!(!orbit_run.no_drop_hosted_tools);
+        assert!(
+            !orbit_run
+                .rank_zero_options()
+                .iter()
+                .any(|arg| arg == "--drop-hosted-tools")
+        );
+
+        let parsed = <cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--drop-hosted-tools",
+        ])
+        .unwrap();
+        let cli::Command::Orbit(cli::OrbitArgs {
+            command: cli::OrbitCommand::Run(orbit_run),
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected orbit run");
+        };
+        assert!(orbit_run.drop_hosted_tools);
+        assert!(
+            orbit_run
+                .rank_zero_options()
+                .iter()
+                .any(|arg| arg == "--drop-hosted-tools")
+        );
+
+        let parsed = <cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--no-drop-hosted-tools",
+        ])
+        .unwrap();
+        let cli::Command::Orbit(cli::OrbitArgs {
+            command: cli::OrbitCommand::Run(orbit_run),
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected orbit run");
+        };
+        assert!(!orbit_run.drop_hosted_tools);
+        assert!(orbit_run.no_drop_hosted_tools);
+        assert!(
+            orbit_run
+                .rank_zero_options()
+                .iter()
+                .any(|arg| arg == "--no-drop-hosted-tools")
+        );
+        assert_eq!(
+            orbit_run.run_args().no_drop_hosted_tools,
+            orbit_run.no_drop_hosted_tools
+        );
     }
 }

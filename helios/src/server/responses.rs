@@ -77,8 +77,20 @@ fn estimate_messages_bytes(messages: &[inference::Message]) -> usize {
             std::mem::size_of::<inference::Message>()
                 + message.phase.as_ref().map_or(0, String::len)
                 + message.parts.iter().map(estimate_part_bytes).sum::<usize>()
+                + message.added_tools.iter().map(estimate_tool_bytes).sum::<usize>()
         })
         .sum()
+}
+
+fn estimate_tool_bytes(tool: &inference::Tool) -> usize {
+    std::mem::size_of::<inference::Tool>()
+        + tool.name.len()
+        + tool.namespace.as_ref().map_or(0, String::len)
+        + tool.namespace_description.as_ref().map_or(0, String::len)
+        + tool.description.len()
+        + estimate_json_bytes(&tool.parameters)
+        + tool.raw_parameters.as_ref().map_or(0, String::len)
+        + tool.grammar.as_ref().map_or(0, |g| g.syntax.len() + g.source.len())
 }
 
 fn estimate_part_bytes(part: &inference::Part) -> usize {
@@ -347,6 +359,7 @@ mod tests {
                 role: inference::Role::User,
                 parts: vec![inference::Part::Text(text.to_owned())],
                 phase: None,
+                added_tools: Vec::new(),
             }],
             None,
             Some(json!({"id": id, "object": "response", "text": text})),
@@ -439,5 +452,51 @@ mod tests {
         // Delete on an expired entry reports false.
         assert!(store.insert_at(sample_entry("r3", "c"), t0 + Duration::from_secs(11)));
         assert!(!store.delete_at("r3", t0 + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn cached_response_byte_estimate_includes_added_tools() {
+        let tool = inference::Tool {
+            name: "discovered".into(),
+            namespace: Some("db".into()),
+            namespace_description: Some("Database helpers".into()),
+            description: "Look up rows".into(),
+            parameters: json!({"type":"object","properties":{"q":{"type":"string"}}}),
+            raw_parameters: Some(r#"{"type":"object"}"#.into()),
+            declared_parameters: true,
+            strict: true,
+            custom: true,
+            defer_loading: false,
+            grammar: Some(inference::ToolGrammar {
+                syntax: "regex".into(),
+                source: "[a-z]+".into(),
+            }),
+        };
+        let with_tool = inference::Message {
+            role: inference::Role::System,
+            parts: Vec::new(),
+            phase: None,
+            added_tools: vec![tool.clone()],
+        };
+        let without_tool = inference::Message {
+            role: inference::Role::System,
+            parts: Vec::new(),
+            phase: None,
+            added_tools: Vec::new(),
+        };
+        assert_eq!(
+            estimate_messages_bytes(&[with_tool.clone()])
+                - estimate_messages_bytes(&[without_tool.clone()]),
+            estimate_tool_bytes(&tool)
+        );
+        assert!(estimate_tool_bytes(&tool) > 0);
+
+        let cached_with = CachedResponse::new("resp_1".into(), vec![with_tool], None, None);
+        let cached_without = CachedResponse::new("resp_1".into(), vec![without_tool], None, None);
+        assert_eq!(
+            cached_with.estimated_bytes - cached_without.estimated_bytes,
+            estimate_tool_bytes(&tool)
+        );
+        assert!(cached_with.estimated_bytes > cached_without.estimated_bytes);
     }
 }

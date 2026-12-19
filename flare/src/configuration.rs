@@ -47,6 +47,7 @@ pub struct Server {
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
+    pub drop_hosted_tools: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -404,6 +405,10 @@ impl Configuration {
     pub fn wake_on_request(&self) -> bool {
         self.server.wake_on_request.unwrap_or(false)
     }
+
+    pub fn drop_hosted_tools(&self) -> bool {
+        self.server.drop_hosted_tools.unwrap_or(false)
+    }
 }
 
 pub fn parse_embedding_storage(value: &str, key: &str) -> Result<Option<Storage>, Failure> {
@@ -556,5 +561,21 @@ embedding_table_storage = "disk"
             padded_kv.kv_cache_limit().unwrap(),
             Some(KvCacheLimit::Concurrency)
         );
+    }
+
+    #[test]
+    fn drop_hosted_tools_defaults_false_and_parses_server_flag() {
+        let default = Configuration::parse("").unwrap();
+        assert_eq!(default.server.drop_hosted_tools, None);
+        assert!(!default.drop_hosted_tools());
+        let enabled =
+            Configuration::parse("[server]\ndrop_hosted_tools = true\n").unwrap();
+        assert_eq!(enabled.server.drop_hosted_tools, Some(true));
+        assert!(enabled.drop_hosted_tools());
+        let disabled =
+            Configuration::parse("[server]\ndrop_hosted_tools = false\n").unwrap();
+        assert_eq!(disabled.server.drop_hosted_tools, Some(false));
+        assert!(!disabled.drop_hosted_tools());
+        assert!(Configuration::parse("[server]\ndrop_hosted_tools = 'yes'\n").is_err());
     }
 }

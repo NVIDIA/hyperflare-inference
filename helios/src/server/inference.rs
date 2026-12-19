@@ -34,6 +34,7 @@ pub struct Message {
     pub role: Role,
     pub parts: Vec<Part>,
     pub phase: Option<String>,
+    pub added_tools: Vec<Tool>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
@@ -69,6 +70,7 @@ pub struct Tool {
     pub declared_parameters: bool,
     pub strict: bool,
     pub custom: bool,
+    pub defer_loading: bool,
     pub grammar: Option<ToolGrammar>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -172,10 +174,14 @@ pub struct Request {
     pub tools: Vec<Tool>,
     pub tool_choice: ToolChoice,
     pub parallel_tool_calls: bool,
+    pub client_tool_search: bool,
     pub choices: usize,
 }
 impl Request {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_prior_loaded(false)
+    }
+    pub(crate) fn validate_with_prior_loaded(&self, has_prior_loaded: bool) -> Result<()> {
         let mut names = std::collections::HashSet::new();
         for tool in &self.tools {
             if tool.name.is_empty()
@@ -193,6 +199,12 @@ impl Request {
                 );
             }
         }
+        if !self.tools.is_empty() && !has_prior_loaded && self.loaded_tool_names().is_empty() {
+            return Err(
+                "at least one tool must have defer_loading=false; all tools cannot be deferred"
+                    .into(),
+            );
+        }
         if self.tool_choice == ToolChoice::Required && self.tools.is_empty() {
             return Err("required tool choice needs at least one tool".into());
         }
@@ -202,6 +214,25 @@ impl Request {
             }
         }
         Ok(())
+    }
+    pub fn loaded_tool_names(&self) -> std::collections::HashSet<String> {
+        let mut names = std::collections::HashSet::new();
+        for tool in &self.tools {
+            if !tool.defer_loading {
+                names.insert(tool.native_name());
+            }
+        }
+        if let Input::Conversation(messages) = &self.input {
+            for message in messages {
+                for tool in &message.added_tools {
+                    names.insert(tool.native_name());
+                }
+            }
+        }
+        if let ToolChoice::Named(name) = &self.tool_choice {
+            names.insert(name.clone());
+        }
+        names
     }
     pub fn generation_count(&self) -> Result<usize> {
         let prompts = match &self.input {
@@ -218,6 +249,39 @@ impl Request {
 }
 pub fn unsupported(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Feature, message.into())
+}
+
+/// Serializes a tool declaration into the function-tool shape consumed by
+/// prompt templates and native DeepSeek encoders.
+pub(super) fn tool_template_value(tool: &Tool, omit_undeclared_params: bool) -> Value {
+    let base = match tool
+        .namespace_description
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some(prefix) => format!("{prefix}\n{}", tool.description),
+        None => tool.description.clone(),
+    };
+    let description = if let Some(grammar) = &tool.grammar {
+        format!(
+            "{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}",
+            grammar.syntax, grammar.source
+        )
+    } else {
+        base
+    };
+    let mut function = json!({
+        "name": tool.native_name(),
+        "description": description,
+        "parameters": tool.parameters,
+    });
+    if omit_undeclared_params && !tool.declared_parameters {
+        function.as_object_mut().unwrap().remove("parameters");
+    }
+    if tool.defer_loading {
+        function["defer_loading"] = json!(true);
+    }
+    json!({"type": "function", "function": function})
 }
 
 fn content(parts: &[Part]) -> Result<Value> {
@@ -248,13 +312,29 @@ pub fn template_messages(
     hints: &[(usize, usize)],
     failure_text: bool,
 ) -> Result<Vec<Value>> {
+    template_messages_with_tool_options(messages, tool_choice, hints, failure_text, false)
+}
+
+/// Converts semantic parts to template messages, optionally omitting declared
+/// parameters that a client did not supply.
+pub(super) fn template_messages_with_tool_options(
+    messages: &[Message],
+    tool_choice: ToolChoice,
+    hints: &[(usize, usize)],
+    failure_text: bool,
+    omit_undeclared_params: bool,
+) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     let lower_instructions = messages
         .iter()
         .any(|message| message.role == Role::Developer);
     let instructions: Vec<_> = messages
         .iter()
-        .filter(|m| lower_instructions && matches!(m.role, Role::System | Role::Developer))
+        .filter(|m| {
+            lower_instructions
+                && matches!(m.role, Role::System | Role::Developer)
+                && m.added_tools.is_empty()
+        })
         .collect();
     if !instructions.is_empty() {
         let labeled = instructions.len() > 1 || instructions[0].role == Role::Developer;
@@ -282,7 +362,10 @@ pub fn template_messages(
     }
     let mut assistant_start = None;
     for (message_index, message) in messages.iter().enumerate() {
-        if lower_instructions && matches!(message.role, Role::System | Role::Developer) {
+        if lower_instructions
+            && matches!(message.role, Role::System | Role::Developer)
+            && message.added_tools.is_empty()
+        {
             continue;
         }
         if message.role == Role::Assistant {
@@ -293,6 +376,19 @@ pub fn template_messages(
         }
         let before = out.len();
         let mut current = json!({"role": message.role, "content": ""});
+        if message.role == Role::System && !message.added_tools.is_empty() {
+            current["_added_tools"] = json!(
+                message
+                    .added_tools
+                    .iter()
+                    .map(|tool| {
+                        let mut loaded = tool.clone();
+                        loaded.defer_loading = false;
+                        tool_template_value(&loaded, omit_undeclared_params)
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
         let mut ordinary = Vec::new();
         let mut ordinary_hints = Vec::new();
         let flush = |current: &mut Value,
@@ -309,6 +405,7 @@ pub fn template_messages(
             if current["content"] != ""
                 || current.get("reasoning_content").is_some()
                 || current.get("tool_calls").is_some()
+                || current.get("_added_tools").is_some()
             {
                 out.push(current.clone());
             }
@@ -455,7 +552,9 @@ pub(super) fn append_system_instruction(
     if let Some(message) = messages.first_mut().filter(|m| m["role"] == "system") {
         match &mut message["content"] {
             Value::String(text) => {
-                text.push_str("\n\n");
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
                 text.push_str(instruction);
             }
             Value::Array(parts) => parts.push(json!({"type":"text","text":instruction})),
@@ -485,6 +584,7 @@ mod tool_result_order_tests {
                 })
                 .collect(),
             phase: None,
+            added_tools: Vec::new(),
         }
     }
 
@@ -502,6 +602,7 @@ mod tool_result_order_tests {
                 is_error: false,
             }],
             phase: None,
+            added_tools: Vec::new(),
         }
     }
 
@@ -510,6 +611,7 @@ mod tool_result_order_tests {
             role: Role::User,
             parts: vec![Part::Text(text.into())],
             phase: None,
+            added_tools: Vec::new(),
         }
     }
 
@@ -529,6 +631,7 @@ mod tool_result_order_tests {
                 Part::Image("image:user".into()),
             ],
             phase: None,
+            added_tools: Vec::new(),
         };
         let reversed = lower(&[assistant.clone(), b, text.clone(), a]);
         let expected = lower(&[
@@ -653,6 +756,7 @@ mod tool_result_order_tests {
                 role: Role::Assistant,
                 parts: vec![Part::Text("done".into())],
                 phase: None,
+                added_tools: Vec::new(),
             },
             result(Some("b"), "beta"),
             result(Some("a"), "alpha"),
@@ -700,5 +804,182 @@ mod tool_result_order_tests {
         );
         assert_eq!(expected.0.matches("\"type\":\"image\"").count(), 4);
         assert!(expected.0.find("alpha").unwrap() < expected.0.find("beta").unwrap());
+    }
+
+    fn tool(name: &str, defer_loading: bool) -> Tool {
+        Tool {
+            name: name.into(),
+            namespace: None,
+            namespace_description: None,
+            description: format!("{name} description"),
+            parameters: json!({"type":"object","properties":{}}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            defer_loading,
+            grammar: None,
+        }
+    }
+
+    #[test]
+    fn loaded_tool_names_union_declared_added_and_selected_tools() {
+        let request = Request {
+            input: Input::Conversation(vec![Message {
+                role: Role::System,
+                parts: Vec::new(),
+                phase: None,
+                added_tools: vec![tool("referenced", false)],
+            }]),
+            checkpoint_hints: Vec::new(),
+            options: Options::default(),
+            tools: vec![tool("loaded", false), tool("deferred", true)],
+            tool_choice: ToolChoice::Named("deferred".into()),
+            parallel_tool_calls: true,
+            client_tool_search: false,
+            choices: 1,
+        };
+        let names = request.loaded_tool_names();
+        assert!(names.contains("loaded"));
+        assert!(names.contains("referenced"));
+        assert!(names.contains("deferred"));
+        assert_eq!(names.len(), 3);
+    }
+
+    #[test]
+    fn validate_rejects_requests_whose_tools_are_all_deferred() {
+        let request = Request {
+            input: Input::Conversation(Vec::new()),
+            checkpoint_hints: Vec::new(),
+            options: Options::default(),
+            tools: vec![tool("first", true), tool("second", true)],
+            tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: true,
+            client_tool_search: false,
+            choices: 1,
+        };
+        assert_eq!(
+            request.validate().unwrap_err().to_string(),
+            "at least one tool must have defer_loading=false; all tools cannot be deferred"
+        );
+    }
+
+    #[test]
+    fn tool_template_value_omits_undeclared_parameters_and_false_flags() {
+        let mut declared = tool("lookup", false);
+        declared.strict = true;
+        declared.namespace_description = Some("Database".into());
+        declared.grammar = Some(ToolGrammar {
+            syntax: "regex".into(),
+            source: "SELECT [a-z]+".into(),
+        });
+        let omitted = tool_template_value(&declared, true);
+        assert_eq!(omitted["type"], "function");
+        assert_eq!(omitted["function"]["name"], "lookup");
+        assert!(omitted["function"].get("strict").is_none());
+        assert!(omitted["function"].get("defer_loading").is_none());
+        assert!(omitted["function"]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Database\nlookup description\nPut the complete tool input"));
+        assert!(omitted["function"].get("parameters").is_some());
+        assert!(omitted["function"].get("strict").is_none());
+        let retained_params = tool_template_value(&declared, false);
+        assert!(retained_params["function"].get("strict").is_none());
+
+        let mut undeclared = tool("open", true);
+        undeclared.declared_parameters = false;
+        let omitted = tool_template_value(&undeclared, true);
+        assert!(omitted["function"].get("parameters").is_none());
+        assert_eq!(omitted["function"]["defer_loading"], true);
+        assert_eq!(omitted["function"]["strict"].as_bool(), None);
+
+        let retained = tool_template_value(&undeclared, false);
+        assert_eq!(
+            retained["function"]["parameters"],
+            json!({"type":"object","properties":{}})
+        );
+    }
+
+    #[test]
+    fn append_system_instruction_skips_separator_for_empty_system_content() {
+        let mut empty = vec![json!({"role":"system","content":""})];
+        append_system_instruction(&mut empty, "Use a tool.").unwrap();
+        assert_eq!(empty[0]["content"], "Use a tool.");
+
+        let mut nonempty = vec![json!({"role":"system","content":"Policy"})];
+        append_system_instruction(&mut nonempty, "Use a tool.").unwrap();
+        assert_eq!(nonempty[0]["content"], "Policy\n\nUse a tool.");
+    }
+
+    #[test]
+    fn template_messages_preserves_loaded_system_messages_and_orders_results() {
+        let messages = vec![
+            Message {
+                role: Role::System,
+                parts: vec![Part::Text("Policy".into())],
+                phase: None,
+                added_tools: Vec::new(),
+            },
+            Message {
+                role: Role::Developer,
+                parts: vec![Part::Text("Guidance".into())],
+                phase: None,
+                added_tools: Vec::new(),
+            },
+            Message {
+                role: Role::User,
+                parts: vec![Part::Text("Hello".into())],
+                phase: None,
+                added_tools: Vec::new(),
+            },
+            Message {
+                role: Role::System,
+                parts: Vec::new(),
+                phase: None,
+                added_tools: vec![tool("deferred", false)],
+            },
+            Message {
+                role: Role::User,
+                parts: vec![Part::Text("Continue".into())],
+                phase: None,
+                added_tools: Vec::new(),
+            },
+        ];
+        let rendered = template_messages(&messages, ToolChoice::Auto, &[], true).unwrap();
+        assert_eq!(rendered.len(), 4);
+        assert_eq!(rendered[0]["role"], "system");
+        assert_eq!(
+            rendered[0]["content"],
+            "System instructions:\nPolicy\n\nDeveloper instructions:\nGuidance"
+        );
+        assert_eq!(rendered[1]["role"], "user");
+        assert_eq!(rendered[1]["content"], "Hello");
+        assert_eq!(rendered[2]["role"], "system");
+        assert_eq!(rendered[2]["content"], "");
+        assert_eq!(rendered[2]["_added_tools"][0]["function"]["name"], "deferred");
+        assert_eq!(rendered[3]["role"], "user");
+        assert_eq!(rendered[3]["content"], "Continue");
+
+        let with_results = vec![
+            calls(&[Some("a"), Some("b")]),
+            result(Some("b"), "beta"),
+            result(Some("a"), "alpha"),
+            Message {
+                role: Role::System,
+                parts: Vec::new(),
+                phase: None,
+                added_tools: vec![tool("deferred", false)],
+            },
+        ];
+        let rendered =
+            template_messages(&with_results, ToolChoice::Auto, &[], true).unwrap();
+        assert_eq!(
+            rendered.iter().map(|message| message["role"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["assistant", "tool", "tool", "system"]
+        );
+        assert_eq!(rendered[1]["tool_call_id"], "a");
+        assert_eq!(rendered[2]["tool_call_id"], "b");
+        assert_eq!(rendered[3]["_added_tools"][0]["function"]["name"], "deferred");
     }
 }
