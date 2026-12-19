@@ -171,6 +171,13 @@ impl RankExecutorInner {
         }
     }
 
+    fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(()),
+            Self::Parallel(executor) => executor.replay_wake_tuning(timeout),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -360,8 +367,8 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn is_multi_host(&self) -> bool {
-        matches!(self.inner, RankExecutorInner::Parallel(_))
+    pub(crate) fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.inner.replay_wake_tuning(timeout)
     }
 
     /// True when this executor supports copying KV pages between device VRAM and host-backed VMM tiers.
