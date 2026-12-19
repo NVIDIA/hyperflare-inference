@@ -2143,6 +2143,42 @@ mod native_prompt_tests {
     }
 
     #[test]
+    fn thinking_budget_cuts_reasoning_the_model_opens_itself() {
+        // Templates such as Mistral 5 end the prompt outside reasoning and let the model emit
+        // the open delimiter as its first token. The budget must still arm the cut, or the
+        // model reasons past the cap (NVIDIA/hyperflare-inference#1257).
+        let (frontend, compiler, config) = native(PromptEncoder::Jinja);
+        let syntax = config.contract.frontend.reasoning.clone().unwrap();
+        let decoded = decode(
+            Protocol::Chat,
+            json!({"max_tokens":32,"thinking_token_budget":16,
+            "messages":[{"role":"user","content":"Hello"}]}),
+            false,
+        )
+        .unwrap();
+        let prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.output.unwrap().content.start,
+            crate::output::tagged::OutputStart::Content
+        );
+        let rendered = prepared.rendered_prompt.trim_end();
+        assert!(!rendered.ends_with(syntax.close.as_str()));
+        let cut = prepared.prompt.reasoning_cut;
+        let cut = cut.expect("budget arms the reasoning cut");
+        assert_eq!(cut.after, 16);
+        assert_eq!(frontend.encode(&syntax.close, false).unwrap(), cut.close);
+    }
+
+    #[test]
     fn tools_without_parameters_keep_the_empty_object_schema_for_templates_and_deepseek() {
         let template = "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}{{ tools | tojson }}";
         for encoder in [PromptEncoder::Jinja, PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {

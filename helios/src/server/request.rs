@@ -523,7 +523,22 @@ fn prepare_inference_inner(
         let unsupported = "thinking_token_budget is not supported by this model's reasoning format";
         let output = output.as_ref().ok_or(unsupported)?;
         let close = if output.content.start == crate::output::tagged::OutputStart::Content {
-            None
+            // A prompt that ends outside reasoning lets the model open reasoning itself
+            // (Mistral 5 emits `[THINK]` as its first generated token), so the cut still
+            // applies unless the rendered prompt already closed reasoning (thinking-off
+            // templates end with the close delimiter). The runtime forces the close only
+            // when reasoning is open at the cap; otherwise the request resumes unchanged.
+            let closed_by_prompt = match &config.contract.frontend.reasoning {
+                Some(syntax) if !syntax.open.is_empty() => {
+                    rendered.text.trim_end().ends_with(syntax.close.as_str())
+                }
+                _ => true,
+            };
+            if closed_by_prompt {
+                None
+            } else {
+                thinking_budget_close(frontend, config, output.content.start)?
+            }
         } else {
             let close = thinking_budget_close(frontend, config, output.content.start)?;
             if close.is_none() && matches!(budget, super::inference::ThinkingBudget::Required(_)) {
