@@ -5,6 +5,7 @@
  */
 
 use super::Protocol;
+use crate::server::otlp::{TraceChoiceOutput, TraceOutputBlock, TraceOutputSummary};
 use crate::{
     Result,
     output::{Event, Termination},
@@ -781,6 +782,12 @@ impl Encoder {
         if execution_error || (!tool_limit && cause == Termination::Cancelled) {
             self.suppress_timings = true;
         }
+        self.usage[index] = Usage {
+            generated,
+            cached,
+            reasoning: self.usage[index].reasoning,
+            cancelled,
+        };
         if let Some((_, name, _, _)) = self.pending_strict_calls[index].take()
             && cause == Termination::Eos
         {
@@ -828,12 +835,6 @@ impl Encoder {
             "stop"
         };
         self.reasons[index] = Some(reason);
-        self.usage[index] = Usage {
-            generated,
-            cached,
-            reasoning: self.usage[index].reasoning,
-            cancelled,
-        };
         self.stop = stop;
         if matches!(self.protocol, Protocol::Chat | Protocol::Completions) {
             frames.push(self.chunk(
@@ -899,6 +900,66 @@ impl Encoder {
             .step_by(self.choices_per_prompt)
             .map(|u| u.cached)
             .sum()
+    }
+
+    pub(crate) fn trace_summary(&self, capture_content: bool) -> TraceOutputSummary {
+        let choices = self
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(index, output)| {
+                let has_output = !output.blocks.is_empty();
+                let blocks = if capture_content {
+                    output
+                        .blocks
+                        .iter()
+                        .map(|block| match block {
+                            Block::Text(text) => TraceOutputBlock::Text(text.clone()),
+                            Block::Reasoning(text) => TraceOutputBlock::Reasoning(text.clone()),
+                            Block::Tool {
+                                id,
+                                name,
+                                arguments,
+                                ..
+                            } => TraceOutputBlock::ToolCall {
+                                id: id.clone(),
+                                name: name.clone(),
+                                arguments: arguments.clone(),
+                            },
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                TraceChoiceOutput {
+                    blocks,
+                    has_output,
+                    finish_reason: self.reasons.get(index).copied().flatten(),
+                }
+            })
+            .collect();
+        let prompt_tokens = self.prompts.iter().map(|prompt| prompt.tokens as u64).sum();
+        let image_tokens = self
+            .prompts
+            .iter()
+            .map(|prompt| prompt.image_tokens as u64)
+            .sum();
+        let output_tokens = self.usage.iter().map(|usage| usage.generated as u64).sum();
+        let reasoning_tokens = self.usage.iter().map(|usage| usage.reasoning as u64).sum();
+        let timings = if self.prompts.len() == 1 && self.usage.len() == 1 {
+            self.timings[0]
+        } else {
+            RequestTimings::default()
+        };
+        TraceOutputSummary {
+            choices,
+            prompt_tokens,
+            image_tokens,
+            output_tokens,
+            cached_tokens: self.cached_tokens(),
+            reasoning_tokens,
+            timings,
+        }
     }
 
     fn timings_value(&self) -> Option<Value> {

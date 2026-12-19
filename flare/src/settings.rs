@@ -40,6 +40,7 @@ pub struct Settings {
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
     pub wake_on_request: bool,
+    pub otlp_traces: Option<flare_helios::server::OtlpTraceConfig>,
     pub prefix_cache: PrefixCacheOffload,
     pub prefix_cache_background_batch_bytes: Option<usize>,
     pub model_concurrency: std::collections::HashMap<String, usize>,
@@ -262,6 +263,7 @@ impl Settings {
             .wake_on_request_override()
             .unwrap_or(sleep_on_idle.is_some());
         let resolved_api_key = configuration.api_key_with_home(None, Some(home))?;
+        let otlp_traces = configuration.otlp_traces()?;
         let model_concurrency = configuration
             .models
             .into_iter()
@@ -335,6 +337,7 @@ impl Settings {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            otlp_traces,
             prefix_cache,
             prefix_cache_background_batch_bytes,
             model_concurrency,
@@ -446,5 +449,47 @@ mod runtime_tests {
         let mut settings=Settings::resolve(config,Path::new("user"),Path::new("config.toml")).unwrap();
         settings.runtime.max_concurrency=Some(1);
         assert_eq!(settings.load_options(&["first","second"]).unwrap().max_concurrency,Some(1));
+    }
+    #[test]
+    fn otlp_traces_reaches_application_settings() {
+        let default_settings = Settings::resolve(
+            Configuration::parse("").unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert!(default_settings.otlp_traces.is_none());
+
+        let configuration = Configuration::parse(
+            "[server]\notlp_traces_endpoint='http://collector:4318'\notlp_traces_protocol='http/protobuf'\notlp_service_name='flare-settings'\n[server.otlp_traces_headers]\nAuthorization='Bearer secret'\n",
+        )
+        .unwrap();
+        let settings =
+            Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
+        let otlp = settings.otlp_traces.unwrap();
+        assert_eq!(otlp.endpoint, "http://collector:4318");
+        assert_eq!(
+            otlp.protocol,
+            Some(flare_helios::server::OtlpProtocol::HttpProtobuf)
+        );
+        assert_eq!(otlp.service_name, "flare-settings");
+        assert_eq!(
+            otlp.headers,
+            vec![("Authorization".into(), "Bearer secret".into())]
+        );
+        assert!(!otlp.capture_content);
+        assert!(!serde_json::to_string(&settings.runtime).unwrap().contains("secret"));
+
+        let capture_configuration = Configuration::parse(
+            "[server]\notlp_traces_endpoint='http://collector:4318'\notlp_traces_capture_content=true\n",
+        )
+        .unwrap();
+        let capture_settings = Settings::resolve(
+            capture_configuration,
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert!(capture_settings.otlp_traces.unwrap().capture_content);
     }
 }

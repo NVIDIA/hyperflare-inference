@@ -428,6 +428,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     };
     let phase = progress.phase("Read model configuration", None);
     let mut config = owner.server_config().clone();
+    apply_otlp_config(
+        &mut config,
+        args.otlp_traces_endpoint.as_deref(),
+        args.otlp_traces_headers_file.as_deref(),
+        &configuration,
+    )?;
     config["bind"] = bind.to_string().into();
     config["scheduler_policy"] = args.scheduler_policy.into();
     if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
@@ -660,6 +666,46 @@ fn placement_min_per_gpu_bytes(
             .map(|bytes| acc.max(bytes))
         })
         .map_err(|err| err.to_string().into())
+}
+
+fn apply_otlp_config(
+    config: &mut serde_json::Value,
+    endpoint: Option<&str>,
+    headers_file: Option<&std::path::Path>,
+    configuration: &config::Configuration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut headers = configuration
+        .otlp_traces_headers()
+        .map_err(|error| error.to_string())?;
+    if let Some(path) = headers_file {
+        let file_headers = flare_helios::server::load_otlp_headers_file(path)
+            .map_err(|error| error.to_string())?;
+        for (key, value) in &file_headers {
+            flare_helios::server::upsert_otlp_header(&mut headers, key, value)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    let endpoint = endpoint
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(endpoint) = endpoint else {
+        return Ok(());
+    };
+    let otlp = flare_helios::server::OtlpTraceConfig {
+        endpoint: endpoint.to_owned(),
+        protocol: configuration
+            .otlp_traces_protocol()
+            .map_err(|error| error.to_string())?,
+        service_name: configuration
+            .otlp_service_name()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| flare_helios::server::DEFAULT_OTLP_SERVICE_NAME.to_owned()),
+        headers,
+        capture_content: configuration.otlp_traces_capture_content(),
+    };
+    otlp.validate().map_err(|error| error.to_string())?;
+    otlp.apply_to_server_config(config);
+    Ok(())
 }
 
 fn configure_core_devices(

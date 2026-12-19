@@ -7,6 +7,10 @@ use flare_helios::{
         parse_size,
     },
     runtime_core::{KvCacheExtend, KvCacheLimit, MemoryLimit, PoolMemoryLimit},
+    server::{
+        DEFAULT_OTLP_SERVICE_NAME, OtlpProtocol, OtlpTraceConfig, parse_otlp_protocol,
+        upsert_otlp_header,
+    },
 };
 use serde::Deserialize;
 use std::{
@@ -47,6 +51,11 @@ pub struct Server {
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
+    pub otlp_traces_endpoint: Option<String>,
+    pub otlp_traces_protocol: Option<String>,
+    pub otlp_service_name: Option<String>,
+    pub otlp_traces_headers: Option<HashMap<String, String>>,
+    pub otlp_traces_capture_content: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -148,6 +157,7 @@ impl Configuration {
         }
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;
+        configuration.otlp_traces()?;
         if let Some(value) = nonempty(configuration.defaults.embedding_table_storage.as_deref()) {
             parse_embedding_storage(value, "defaults.embedding_table_storage")?;
         }
@@ -404,6 +414,75 @@ impl Configuration {
     pub fn wake_on_request(&self) -> bool {
         self.server.wake_on_request.unwrap_or(false)
     }
+
+    pub fn otlp_traces_endpoint(&self) -> Option<&str> {
+        nonempty(self.server.otlp_traces_endpoint.as_deref()).map(str::trim)
+    }
+
+    pub fn otlp_traces_protocol(&self) -> Result<Option<OtlpProtocol>, Failure> {
+        nonempty(self.server.otlp_traces_protocol.as_deref())
+            .map(|value| {
+                parse_otlp_protocol(value)
+                    .map_err(|error| format!("server.otlp_traces_protocol: {error}").into())
+            })
+            .transpose()
+    }
+
+    pub fn otlp_service_name(&self) -> Result<Option<String>, Failure> {
+        match self.server.otlp_service_name.as_deref() {
+            None => Ok(None),
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("server.otlp_service_name must not be empty".into());
+                }
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+    }
+
+    pub fn otlp_traces_headers(&self) -> Result<Vec<(String, String)>, Failure> {
+        let Some(headers) = self.server.otlp_traces_headers.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut entries: Vec<(&String, &String)> = headers.iter().collect();
+        entries.sort_by(|(left_key, _), (right_key, _)| {
+            left_key
+                .to_ascii_lowercase()
+                .cmp(&right_key.to_ascii_lowercase())
+                .then(left_key.cmp(right_key))
+        });
+        let mut resolved: Vec<(String, String)> = Vec::new();
+        for (key, value) in entries {
+            upsert_otlp_header(&mut resolved, key, value)
+                .map_err(|error| format!("server.otlp_traces_headers: {error}"))?;
+        }
+        Ok(resolved)
+    }
+
+    pub fn otlp_traces_capture_content(&self) -> bool {
+        self.server.otlp_traces_capture_content.unwrap_or(false)
+    }
+
+    pub fn otlp_traces(&self) -> Result<Option<OtlpTraceConfig>, Failure> {
+        let protocol = self.otlp_traces_protocol()?;
+        let service_name = self.otlp_service_name()?;
+        let headers = self.otlp_traces_headers()?;
+        let Some(endpoint) = self.otlp_traces_endpoint() else {
+            return Ok(None);
+        };
+        let config = OtlpTraceConfig {
+            endpoint: endpoint.to_owned(),
+            protocol,
+            service_name: service_name.unwrap_or_else(|| DEFAULT_OTLP_SERVICE_NAME.to_owned()),
+            headers,
+            capture_content: self.otlp_traces_capture_content(),
+        };
+        config
+            .validate()
+            .map_err(|error| format!("server.otlp_traces_endpoint: {error}"))?;
+        Ok(Some(config))
+    }
 }
 
 pub fn parse_embedding_storage(value: &str, key: &str) -> Result<Option<Storage>, Failure> {
@@ -556,5 +635,88 @@ embedding_table_storage = "disk"
             padded_kv.kv_cache_limit().unwrap(),
             Some(KvCacheLimit::Concurrency)
         );
+    }
+
+    #[test]
+    fn otlp_trace_settings_validate_and_build_config() {
+        let config = Configuration::parse(
+            r#"
+[server]
+otlp_traces_endpoint = "http://collector:4318"
+otlp_traces_protocol = "grpc"
+otlp_service_name = "flare-test"
+otlp_traces_capture_content = true
+
+[server.otlp_traces_headers]
+Authorization = "Bearer token"
+X-Trace = "yes"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.otlp_traces_endpoint(), Some("http://collector:4318"));
+        assert_eq!(
+            config.otlp_traces_protocol().unwrap(),
+            Some(OtlpProtocol::Grpc)
+        );
+        assert_eq!(
+            config.otlp_service_name().unwrap().as_deref(),
+            Some("flare-test")
+        );
+        let headers = config.otlp_traces_headers().unwrap();
+        assert_eq!(
+            headers,
+            vec![
+                ("Authorization".into(), "Bearer token".into()),
+                ("X-Trace".into(), "yes".into()),
+            ]
+        );
+        let otlp = config.otlp_traces().unwrap().unwrap();
+        assert_eq!(otlp.endpoint, "http://collector:4318");
+        assert_eq!(otlp.protocol, Some(OtlpProtocol::Grpc));
+        assert_eq!(otlp.service_name, "flare-test");
+        assert_eq!(otlp.headers, headers);
+        assert!(config.otlp_traces_capture_content());
+        assert!(otlp.capture_content);
+
+        let default_capture = Configuration::parse(
+            "[server]\notlp_traces_endpoint = 'http://collector:4318'\n",
+        )
+        .unwrap();
+        assert!(!default_capture.otlp_traces_capture_content());
+        assert!(!default_capture.otlp_traces().unwrap().unwrap().capture_content);
+        let disabled_capture = Configuration::parse(
+            "[server]\notlp_traces_endpoint = 'http://collector:4318'\notlp_traces_capture_content = false\n",
+        )
+        .unwrap();
+        assert!(!disabled_capture.otlp_traces_capture_content());
+        assert!(!disabled_capture.otlp_traces().unwrap().unwrap().capture_content);
+
+        let independent = Configuration::parse(
+            "[server]\notlp_traces_protocol = 'http'\notlp_service_name = 'flare-other'\n",
+        )
+        .unwrap();
+        assert!(independent.otlp_traces().unwrap().is_none());
+        assert_eq!(
+            independent.otlp_traces_protocol().unwrap(),
+            Some(OtlpProtocol::HttpProtobuf)
+        );
+        assert_eq!(
+            independent.otlp_service_name().unwrap().as_deref(),
+            Some("flare-other")
+        );
+
+        for invalid in [
+            "[server]\notlp_traces_protocol = 'bogus'\n",
+            "[server]\notlp_service_name = '   '\n",
+            "[server]\notlp_traces_headers = { 'Content-Type' = 'x' }\n",
+            "[server]\notlp_traces_headers = { Authorization = \"bad\\nvalue\" }\n",
+            "[server]\notlp_traces_headers = { 'Bad Name' = 'x' }\n",
+            "[server]\notlp_traces_endpoint = 'http://collector:4318'\notlp_traces_protocol = 'grpc'\notlp_service_name = '   '\n",
+            "[server]\notlp_traces_endpoint = 'grpc://collector:4317'\notlp_traces_protocol = 'http/protobuf'\n",
+            "[server]\notlp_traces_capture_content = 'true'\n",
+            "[server]\notlp_traces_capture_content = 1\n",
+        ] {
+            assert!(Configuration::parse(invalid).is_err(), "{invalid}");
+        }
     }
 }

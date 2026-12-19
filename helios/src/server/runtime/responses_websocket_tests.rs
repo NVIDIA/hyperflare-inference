@@ -158,6 +158,27 @@ fn feed_reply(incoming: Incoming, frontend: &Frontend, reply_text: &str) {
     });
 }
 
+fn feed_reply_with_first_token(incoming: Incoming, frontend: &Frontend, reply_text: &str) {
+    let tokens = frontend.encode(reply_text, false).unwrap();
+    let prompt_tokens = incoming.prompt.tokens.len();
+    if let Some(admission) = incoming.admission.lock().unwrap().take() {
+        let _ = admission.send(Ok(()));
+    }
+    let first = tokens.first().copied().unwrap_or(0);
+    incoming.observe_token(first, 0);
+    for &tok in &tokens {
+        let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+    }
+    let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+        prompt_tokens,
+        generated_tokens: tokens.len() as u32,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        termination: crate::output::Termination::Eos,
+        stop_sequence: None,
+    });
+}
+
 fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
@@ -1633,6 +1654,384 @@ async fn failed_http_and_websocket_store_true_cross_transport_behavior() {
     drop(ws_local);
 
     worker.join().unwrap();
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn http_chat_tracing_captures_reasoning_and_tool_calls() {
+    let collector = crate::server::otlp::test_support::start_http_collector(200).await;
+    let config = crate::server::OtlpTraceConfig {
+        endpoint: format!("http://{}", collector.address),
+        protocol: None,
+        service_name: "flare-e2e".into(),
+        headers: Vec::new(),
+        capture_content: true,
+    };
+    let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
+    const TRACEPARENT: &str =
+        "00-55555555555555555555555555555555-6666666666666666-01";
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Look up weather.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }
+    }]);
+    for stream in [false, true] {
+        let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(8);
+        let state = super::http_state_for_with_tracer(
+            responses_tool_fixture(),
+            sender,
+            None,
+            &[],
+            Some(tracer.clone()),
+        );
+        let frontend = state.frontend.clone();
+        let worker = thread::spawn(move || {
+            let incoming = receiver.recv().unwrap().into_text().remove(0);
+            feed_reply_with_first_token(
+                incoming,
+                &frontend,
+                "<think>Need lookup.</think><tool_call><function=lookup><parameter=city>NYC</parameter></function></tool_call>",
+            );
+        });
+        let body = json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": tools
+        });
+        let response_task = send_http_generate_with_headers(
+            &state,
+            "/v1/chat/completions",
+            body,
+            &[("traceparent", TRACEPARENT), ("tracestate", "rojo=chat")],
+        )
+        .await;
+        let response = response_task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "stream={stream}");
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert!(!bytes.is_empty());
+        worker.join().unwrap();
+    }
+    tracer.flush(Duration::from_secs(5)).await;
+    assert_eq!(tracer.exported_spans(), 2);
+    {
+        use crate::server::otlp::test_support::{
+            attr_bool, attr_f64, attr_i64, attr_string, attr_strings, span_name,
+            span_parent_span_id, span_status_code, span_trace_id, span_trace_state,
+        };
+        let collected = collector
+            .collected
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(collected.spans.len(), 2);
+        for (index, span) in collected.spans.iter().enumerate() {
+            let stream = index == 1;
+            assert_eq!(span_name(span), "chat qwen-worker-phases");
+            assert_eq!(span_trace_id(span), vec![0x55; 16]);
+            assert_eq!(span_parent_span_id(span), vec![0x66; 8]);
+            assert_eq!(span_trace_state(span), "rojo=chat");
+            assert_eq!(span_status_code(span), Some(0));
+            assert_eq!(attr_string(span, "gen_ai.operation.name"), Some("chat"));
+            assert_eq!(
+                attr_string(span, "gen_ai.request.model"),
+                Some("qwen-worker-phases")
+            );
+            assert_eq!(
+                attr_string(span, "gen_ai.response.model"),
+                Some("qwen-worker-phases")
+            );
+            assert_eq!(attr_bool(span, "flare.stream"), Some(stream));
+            assert_eq!(attr_string(span, "flare.protocol"), Some("chat"));
+            assert_eq!(attr_string(span, "http.request.method"), Some("POST"));
+            assert_eq!(
+                attr_string(span, "url.path"),
+                Some("/v1/chat/completions")
+            );
+            assert_eq!(attr_i64(span, "http.response.status_code"), Some(200));
+            assert_eq!(
+                attr_strings(span, "gen_ai.response.finish_reasons"),
+                Some(vec!["tool_calls".into()])
+            );
+            assert!(attr_i64(span, "gen_ai.usage.input_tokens").unwrap() > 0);
+            assert!(attr_i64(span, "gen_ai.usage.output_tokens").unwrap() > 0);
+            assert!(
+                attr_i64(span, "gen_ai.usage.reasoning_tokens")
+                    .is_some_and(|tokens| tokens > 0)
+            );
+            assert!(attr_f64(span, "flare.timing.total_ms").unwrap() > 0.0);
+            let input = serde_json::from_str::<Value>(
+                attr_string(span, "gen_ai.input.messages").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(input[0]["role"], "user");
+            assert_eq!(input[0]["parts"][0]["content"], "a");
+            let tool_definitions = serde_json::from_str::<Value>(
+                attr_string(span, "gen_ai.tool.definitions").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(tool_definitions[0]["type"], "function");
+            assert_eq!(tool_definitions[0]["name"], "lookup");
+            assert_eq!(tool_definitions[0]["description"], "Look up weather.");
+            assert_eq!(
+                tool_definitions[0]["parameters"]["properties"]["city"]["type"],
+                "string"
+            );
+            let output = serde_json::from_str::<Value>(
+                attr_string(span, "gen_ai.output.messages").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(output[0]["role"], "assistant");
+            assert_eq!(output[0]["finish_reason"], "tool_calls");
+            let parts = output[0]["parts"].as_array().unwrap();
+            assert!(parts.iter().any(|part| {
+                part["type"] == "reasoning"
+                    && part["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Need lookup."))
+            }));
+            assert!(parts.iter().any(|part| {
+                part["type"] == "tool_call"
+                    && part["name"] == "lookup"
+                    && part["arguments"]["city"] == "NYC"
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn websocket_tracing_propagates_context_and_captures_cancellation() {
+    let collector = crate::server::otlp::test_support::start_http_collector(200).await;
+    let config = crate::server::OtlpTraceConfig {
+        endpoint: format!("http://{}", collector.address),
+        protocol: None,
+        service_name: "flare-e2e".into(),
+        headers: Vec::new(),
+        capture_content: true,
+    };
+    let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(8);
+    let state = super::http_state_for_with_tracer(
+        responses_tool_fixture(),
+        sender,
+        None,
+        &[],
+        Some(tracer.clone()),
+    );
+    let frontend = state.frontend.clone();
+    let worker_frontend = state.frontend.clone();
+    let app = router(state.clone(), &[], state.max_body_bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let tools = json!([{
+        "type": "function",
+        "name": "lookup",
+        "description": "Look up weather.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"]
+        }
+    }]);
+    let (turn2_tx, turn2_rx) = tokio::sync::oneshot::channel();
+    let worker = thread::spawn(move || {
+        let first = receiver.recv().unwrap().into_text().remove(0);
+        feed_reply(
+            first,
+            &worker_frontend,
+            "<think>Need lookup.</think><tool_call><function=lookup><parameter=city>NYC</parameter></function></tool_call>",
+        );
+        let second = receiver.recv().unwrap().into_text().remove(0);
+        let _ = turn2_tx.send(second);
+    });
+    let mut ws_request = format!("ws://{addr}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    ws_request.headers_mut().insert(
+        "traceparent",
+        axum::http::HeaderValue::from_static(
+            "00-77777777777777777777777777777777-8888888888888888-01",
+        ),
+    );
+    ws_request
+        .headers_mut()
+        .insert("tracestate", axum::http::HeaderValue::from_static("rojo=ws"));
+    let (mut ws, _) = connect_async(ws_request).await.unwrap();
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "response.create",
+            "model": "qwen-worker-phases",
+            "input": "Check NYC.",
+            "tools": tools
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let event = read_ws_json(&mut ws).await;
+        if event["type"] == "response.completed" {
+            break;
+        }
+    }
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "response.create",
+            "model": "qwen-worker-phases",
+            "input": "cancel me"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let second = turn2_rx.await.unwrap();
+    if let Some(admission) = second.admission.lock().unwrap().take() {
+        let _ = admission.send(Ok(()));
+    }
+    let token = frontend.encode("x", false).unwrap()[0];
+    second
+        .events
+        .send(GenerationEvent::Token(token))
+        .await
+        .unwrap();
+    loop {
+        let event = read_ws_json(&mut ws).await;
+        assert_ne!(event["type"], "error", "{event}");
+        if event["type"] == "response.output_text.delta" {
+            break;
+        }
+    }
+    ws.send(WsMessage::Text(
+        json!({"type": "response.cancel"}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let event = read_ws_json(&mut ws).await;
+        if event["type"] == "response.cancelled" {
+            break;
+        }
+    }
+    drop(ws);
+    drop(second);
+    worker.join().unwrap();
+    tracer.flush(Duration::from_secs(5)).await;
+    assert_eq!(tracer.exported_spans(), 2);
+    {
+        use crate::server::otlp::test_support::{
+            attr_bool, attr_i64, attr_string, attr_strings, attr_value, span_name,
+            span_parent_span_id, span_status_code, span_trace_id, span_trace_state,
+        };
+        let collected = collector
+            .collected
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(collected.spans.len(), 2);
+        let completed = collected
+            .spans
+            .iter()
+            .find(|span| attr_bool(span, "flare.cancelled") != Some(true))
+            .unwrap();
+        let cancelled = collected
+            .spans
+            .iter()
+            .find(|span| attr_bool(span, "flare.cancelled") == Some(true))
+            .unwrap();
+        for span in [completed, cancelled] {
+            assert_eq!(span_name(span), "chat qwen-worker-phases");
+            assert_eq!(span_trace_id(span), vec![0x77; 16]);
+            assert_eq!(span_parent_span_id(span), vec![0x88; 8]);
+            assert_eq!(span_trace_state(span), "rojo=ws");
+            assert_eq!(span_status_code(span), Some(0));
+            assert_eq!(attr_string(span, "flare.protocol"), Some("responses_websocket"));
+            assert_eq!(attr_string(span, "http.request.method"), Some("GET"));
+            assert_eq!(attr_string(span, "url.path"), Some("/v1/responses"));
+            assert_eq!(attr_i64(span, "http.response.status_code"), Some(101));
+            assert_eq!(attr_bool(span, "flare.stream"), Some(true));
+            assert_eq!(attr_string(span, "gen_ai.operation.name"), Some("chat"));
+            assert_eq!(
+                attr_string(span, "gen_ai.request.model"),
+                Some("qwen-worker-phases")
+            );
+            assert_eq!(
+                attr_string(span, "gen_ai.response.model"),
+                Some("qwen-worker-phases")
+            );
+        }
+        assert_eq!(
+            attr_strings(completed, "gen_ai.response.finish_reasons"),
+            Some(vec!["tool_calls".into()])
+        );
+        assert_eq!(attr_bool(completed, "flare.cancelled"), None);
+        assert_eq!(
+            attr_strings(cancelled, "gen_ai.response.finish_reasons"),
+            Some(vec!["cancelled".into()])
+        );
+        assert!(attr_i64(completed, "gen_ai.usage.input_tokens").unwrap() > 0);
+        assert!(attr_i64(completed, "gen_ai.usage.output_tokens").unwrap() > 0);
+        assert!(
+            attr_i64(completed, "gen_ai.usage.reasoning_tokens")
+                .is_some_and(|tokens| tokens > 0)
+        );
+        assert!(attr_i64(cancelled, "gen_ai.usage.input_tokens").unwrap() > 0);
+        assert!(attr_i64(cancelled, "gen_ai.usage.output_tokens").unwrap() > 0);
+        let input = serde_json::from_str::<Value>(
+            attr_string(completed, "gen_ai.input.messages").unwrap(),
+        )
+        .unwrap();
+        assert!(input[0]["parts"][0]["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("Check NYC.")));
+        let tool_definitions = serde_json::from_str::<Value>(
+            attr_string(completed, "gen_ai.tool.definitions").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tool_definitions[0]["name"], "lookup");
+        let output = serde_json::from_str::<Value>(
+            attr_string(completed, "gen_ai.output.messages").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output[0]["finish_reason"], "tool_calls");
+        let parts = output[0]["parts"].as_array().unwrap();
+        assert!(parts.iter().any(|part| {
+            part["type"] == "reasoning"
+                && part["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Need lookup."))
+        }));
+        assert!(parts.iter().any(|part| {
+            part["type"] == "tool_call"
+                && part["name"] == "lookup"
+                && part["arguments"]["city"] == "NYC"
+        }));
+        let cancelled_output = serde_json::from_str::<Value>(
+            attr_string(cancelled, "gen_ai.output.messages").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cancelled_output[0]["role"], "assistant");
+        assert!(cancelled_output[0]["parts"].as_array().unwrap().iter().any(|part| {
+            part["type"] == "text"
+                && part["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains('x'))
+        }));
+        assert!(attr_value(completed, "gen_ai.response.id").is_some());
+    }
     let _ = state.shutdown_tx.send(true);
     server_task.abort();
 }

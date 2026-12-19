@@ -5,6 +5,9 @@
  */
 
 use super::ServerConfig;
+use super::otlp::{
+    DEFAULT_OTLP_SERVICE_NAME, OtlpTraceConfig, parse_otlp_protocol, upsert_otlp_header,
+};
 use crate::{
     Result,
     execution::ExecutionManifest,
@@ -609,6 +612,81 @@ impl Bootstrap {
             wake_from_config,
             model.contract.is_diffusion_only(),
         )?;
+        let otlp_traces_endpoint = match object.get("otlp_traces_endpoint").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::String(value)) => {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Some(_) => {
+                return Err("server configuration otlp_traces_endpoint must be a string".into());
+            }
+        };
+        let otlp_traces_protocol = match object.get("otlp_traces_protocol").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::String(value)) => Some(
+                parse_otlp_protocol(value)
+                    .map_err(|error| format!("server configuration otlp_traces_protocol: {error}"))?,
+            ),
+            Some(_) => {
+                return Err("server configuration otlp_traces_protocol must be a string".into());
+            }
+        };
+        let otlp_service_name = match object.get("otlp_service_name").filter(|v| !v.is_null()) {
+            None => DEFAULT_OTLP_SERVICE_NAME.to_owned(),
+            Some(Value::String(value)) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("server configuration otlp_service_name must not be empty".into());
+                }
+                trimmed.to_owned()
+            }
+            Some(_) => return Err("server configuration otlp_service_name must be a string".into()),
+        };
+        let otlp_traces_headers = match object.get("otlp_traces_headers").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::Object(map)) => {
+                let mut headers = Vec::new();
+                for (key, value) in map {
+                    let Some(value) = value.as_str() else {
+                        return Err("server configuration otlp_traces_headers values must be strings".into());
+                    };
+                    upsert_otlp_header(&mut headers, key, value).map_err(|error| {
+                        format!("server configuration otlp_traces_headers: {error}")
+                    })?;
+                }
+                headers
+            }
+            Some(_) => {
+                return Err("server configuration otlp_traces_headers must be an object".into());
+            }
+        };
+        let otlp_traces_capture_content =
+            match object.get("otlp_traces_capture_content").filter(|v| !v.is_null()) {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    return Err(
+                        "server configuration otlp_traces_capture_content must be a boolean".into(),
+                    );
+                }
+            };
+        let otlp_traces = match otlp_traces_endpoint {
+            None => None,
+            Some(endpoint) => {
+                let config = OtlpTraceConfig {
+                    endpoint,
+                    protocol: otlp_traces_protocol,
+                    service_name: otlp_service_name,
+                    headers: otlp_traces_headers,
+                    capture_content: otlp_traces_capture_content,
+                };
+                config.validate().map_err(|error| {
+                    format!("server configuration otlp_traces: {error}")
+                })?;
+                Some(config)
+            }
+        };
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -616,6 +694,7 @@ impl Bootstrap {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            otlp_traces,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()

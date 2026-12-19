@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -270,12 +270,55 @@ struct StagedCompletion {
     completed: super::metrics::CompletedRequest,
 }
 
+const TIMING_NONE: u64 = u64::MAX;
+
+/// Lock-free single-writer timing snapshot shared between the model worker
+/// (`Incoming`) and the response consumer (`Generation`).
+/// `drafts` packs `(offered_drafts << 32) | accepted_drafts` so mid-generation
+/// snapshots never tear `accepted_drafts > offered_drafts` on weakly ordered CPUs.
+struct AtomicRequestTimings {
+    first_step_ns: AtomicU64,
+    first_token_ns: AtomicU64,
+    last_token_ns: AtomicU64,
+    drafts: AtomicU64,
+}
+
+impl Default for AtomicRequestTimings {
+    fn default() -> Self {
+        Self {
+            first_step_ns: AtomicU64::new(TIMING_NONE),
+            first_token_ns: AtomicU64::new(TIMING_NONE),
+            last_token_ns: AtomicU64::new(TIMING_NONE),
+            drafts: AtomicU64::new(0),
+        }
+    }
+}
+
+impl AtomicRequestTimings {
+    fn decode(raw: u64) -> Option<u64> {
+        (raw != TIMING_NONE).then_some(raw)
+    }
+
+    fn snapshot(&self) -> RequestTimings {
+        let last_token_ns = Self::decode(self.last_token_ns.load(Ordering::Acquire));
+        let drafts = self.drafts.load(Ordering::Relaxed);
+        RequestTimings {
+            first_step_ns: Self::decode(self.first_step_ns.load(Ordering::Relaxed)),
+            first_token_ns: Self::decode(self.first_token_ns.load(Ordering::Relaxed)),
+            last_token_ns,
+            offered_drafts: drafts >> 32,
+            accepted_drafts: drafts & 0xffff_ffff,
+        }
+    }
+}
+
 struct DeliveryState {
     outcome: AtomicU8,
     completion: OnceLock<(RequestTimings, FinishReason)>,
     /// Completion histogram payload staged until the single CAS transition that
     /// increments `metrics.completed`, and dropped on failure or cancellation.
     staged: Mutex<Option<StagedCompletion>>,
+    timings: AtomicRequestTimings,
 }
 
 /// Atomic outcome state shared between the model worker (`Incoming`) and the
@@ -298,6 +341,7 @@ impl RequestOutcome {
                 outcome: AtomicU8::new(OUTCOME_PENDING),
                 completion: OnceLock::new(),
                 staged: Mutex::new(None),
+                timings: AtomicRequestTimings::default(),
             }),
             metrics,
             defer_completion,
@@ -591,12 +635,10 @@ impl Generation {
     }
 
     pub(super) fn request_timings(&self) -> RequestTimings {
-        self.outcome
-            .state
-            .completion
-            .get()
-            .map(|c| c.0)
-            .unwrap_or_default()
+        if let Some((timings, _)) = self.outcome.state.completion.get() {
+            return *timings;
+        }
+        self.outcome.state.timings.snapshot()
     }
 
     pub(super) fn take_reused_prompt_tokens(&mut self) -> Option<u64> {
@@ -650,8 +692,6 @@ struct Incoming {
     outcome: RequestOutcome,
     metrics: Arc<super::metrics::Metrics>,
     observation: Option<bool>,
-    // The worker owns these counters across requeues. Publish only the final snapshot.
-    timings: std::cell::Cell<RequestTimings>,
     /// Values for the completion histograms; preserved when a preempted request is parked.
     record: super::metrics::RequestRecord,
     /// Consult the host prefix store at admission; cleared after a failed restore.
@@ -855,34 +895,44 @@ impl Drop for Incoming {
 }
 
 impl Incoming {
+    fn timings(&self) -> RequestTimings {
+        self.outcome.state.timings.snapshot()
+    }
+
     fn record_submission(&self, at_ns: u64) {
-        let mut timings = self.timings.get();
-        if timings.first_step_ns.is_none() {
-            timings.first_step_ns = Some(at_ns);
-            self.timings.set(timings);
+        let timings = &self.outcome.state.timings;
+        if timings.first_step_ns.load(Ordering::Relaxed) == TIMING_NONE {
+            timings.first_step_ns.store(at_ns, Ordering::Release);
         }
     }
 
     fn clear_pre_token_submission(&self) {
-        let mut timings = self.timings.get();
-        if timings.first_token_ns.is_none() {
-            timings.first_step_ns = None;
-            self.timings.set(timings);
+        let timings = &self.outcome.state.timings;
+        if timings.first_token_ns.load(Ordering::Relaxed) == TIMING_NONE {
+            timings.first_step_ns.store(TIMING_NONE, Ordering::Release);
         }
     }
 
     fn record_generated(&self, at_ns: u64) {
-        let mut timings = self.timings.get();
-        timings.first_token_ns.get_or_insert(at_ns);
-        timings.last_token_ns = Some(at_ns);
-        self.timings.set(timings);
+        let timings = &self.outcome.state.timings;
+        if timings.first_token_ns.load(Ordering::Relaxed) == TIMING_NONE {
+            timings.first_token_ns.store(at_ns, Ordering::Relaxed);
+        }
+        timings.last_token_ns.store(at_ns, Ordering::Release);
     }
 
     fn record_drafts(&self, offered: u64, accepted: u64) {
-        let mut timings = self.timings.get();
-        timings.offered_drafts = timings.offered_drafts.saturating_add(offered);
-        timings.accepted_drafts = timings.accepted_drafts.saturating_add(accepted);
-        self.timings.set(timings);
+        let timings = &self.outcome.state.timings;
+        let packed = timings.drafts.load(Ordering::Relaxed);
+        let next_offered = (packed >> 32)
+            .saturating_add(offered)
+            .min(u64::from(u32::MAX));
+        let next_accepted = (packed & 0xffff_ffff)
+            .saturating_add(accepted)
+            .min(u64::from(u32::MAX));
+        timings
+            .drafts
+            .store((next_offered << 32) | next_accepted, Ordering::Relaxed);
     }
 
     fn effective_cache_salt(&self) -> Option<&str> {
@@ -960,7 +1010,7 @@ impl Incoming {
             .outcome
             .state
             .completion
-            .set((self.timings.get(), FinishReason::Abort));
+            .set((self.timings(), FinishReason::Abort));
         self.outcome.record_cancelled();
         self.emit(GenerationEvent::Finished {
             prompt_tokens: carried.prompt_tokens.unwrap_or(self.prompt.tokens.len()),
@@ -1033,7 +1083,7 @@ impl Incoming {
                     .outcome
                     .state
                     .completion
-                    .set((self.timings.get(), reason));
+                    .set((self.timings(), reason));
                 self.outcome.record_generated_with(reason, staged);
                 permit.send(event);
             }
@@ -2605,7 +2655,6 @@ impl ModelRuntime {
                 outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation,
-                timings: Default::default(),
                 record: Default::default(),
                 host_lookup: true,
                 readmitted: false,
@@ -8144,7 +8193,6 @@ mod tests {
             outcome: outcome.clone(),
             metrics,
             observation: None,
-            timings: Default::default(),
             record: Default::default(),
             host_lookup: true,
             readmitted: false,
