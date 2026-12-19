@@ -8,7 +8,7 @@ import itertools
 import os
 import threading
 import weakref
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from time import monotonic
 
@@ -1016,6 +1016,28 @@ def _staged_pool_prime_sizes(compiled, *, trim_cublas):
     return tuple(sizes)
 
 
+def _collective_runtimes(collective):
+    if collective is None:
+        return ()
+    if isinstance(collective, Sequence) and not isinstance(collective, (str, bytes, bytearray)):
+        # Several roles can share one non-reentrant channel. Distinct channels may compare equal.
+        runtimes = tuple({id(runtime): runtime for runtime in collective if runtime is not None}.values())
+    else:
+        runtimes = (collective,)
+    for runtime in runtimes:
+        if not callable(getattr(runtime, "capture", None)):
+            raise TypeError(f"collective requires runtimes with a callable capture method, got {type(runtime).__name__}")
+    return runtimes
+
+
+@contextmanager
+def _enter_all(contexts):
+    with ExitStack() as stack:
+        for context in contexts:
+            stack.enter_context(context)
+        yield
+
+
 @_defer_full_collection()
 def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      collective=None, coordinator=None, compile_decoder=True, materialize=None,
@@ -1023,8 +1045,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      warmup_storage=None, capture_names=None, before_run=None,
                      report_catalog=True, retain_forwards=False, compile_options=None,
                      compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "vision")):
-    """Retain compiled resources and capture with an optional b12x IPC runtime.
+    """Retain compiled resources and capture with optional collective runtimes.
 
+    ``collective`` accepts one runtime, a sequence of runtimes, or ``None``.
+    Compiled warmup and each graph enter each distinct runtime once in first-use
+    order, skipping ``None`` and repeated references to the same runtime.
     Persistent state and graph outputs must live in caller-owned storage.
     Only graph-local intermediates may use the shared graph memory pool;
     serving replays variants serially and may choose them in any order.
@@ -1042,6 +1067,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     ``compile_options`` overrides Inductor configuration passed to ``ForwardCache``
     without mutating the module defaults.
     """
+    collectives = _collective_runtimes(collective)
     if (report_catalog and progress is not None and not getattr(session, "_graph_catalog_reported", False)
             and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)):
         graph_catalog(progress, (signatures[name] for name in functions))
@@ -1102,7 +1128,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.wait_stream(torch.cuda.current_stream(device))
                 warm.wait_stream(stream)
                 retention = nullcontext() if warmup_storage is None else warmup_storage.retain_transient_backing()
-                with retention, warmup_wait(collective, coordinator):
+                with retention, _enter_all(warmup_wait(runtime, coordinator) for runtime in collectives):
                     with torch.cuda.stream(warm):
                         prepare_kwargs = dict(progress=progress, coordinator=coordinator,
                                               materialize=materialize, warmup=warmup, before_run=before_run)
@@ -1256,7 +1282,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     stream.wait_stream(torch.cuda.current_stream(device))
                     exporting = retain_graphs and warmup_storage is not None
                     graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-                    communication = nullcontext() if collective is None else collective.capture(stream=stream)
+                    communication = _enter_all(runtime.capture(stream=stream) for runtime in collectives) if collectives else nullcontext()
                     def memory_detail():
                         free, total = torch.cuda.mem_get_info(device)
                         allocated = torch.cuda.memory_allocated(device)
