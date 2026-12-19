@@ -88,6 +88,73 @@ pub struct CacheResetReport {
     pub remaining_checkpoints: usize,
 }
 
+/// Geometry describing the live VMM-balloonable device KV cache region across local ranks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BalloonVmmGeometry {
+    pub max_device_pages: u32,
+    pub balloonable_device_end: u32,
+    pub active_device_pages: u32,
+    pub page_bytes: u64,
+    pub granule_pages: u32,
+    pub min_balloonable_page: u32,
+    pub max_device_bytes: u64,
+    pub active_device_bytes: u64,
+}
+
+/// Physical VMM transition result returned by `SleepController::balloon_device_kv`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BalloonVmmOutcome {
+    pub active_device_pages: u32,
+    pub active_device_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub restored_bytes: u64,
+}
+
+/// Current live VMM KV balloon status reported by `GET /v1/memory/balloon`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BalloonStatus {
+    pub supported: bool,
+    pub active_device_pages: u32,
+    pub max_device_pages: u32,
+    pub active_device_bytes: u64,
+    pub max_device_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub page_bytes: u64,
+    pub granule_pages: u32,
+    pub warm_sleep_prefixes: usize,
+}
+
+/// Result of a live VMM KV balloon shrink or grow transition (`POST /v1/memory/balloon`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BalloonOutcome {
+    pub previous_device_pages: u32,
+    pub active_device_pages: u32,
+    pub max_device_pages: u32,
+    pub active_device_bytes: u64,
+    pub max_device_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub restored_bytes: u64,
+    pub migrated_pages: usize,
+    pub evicted_pages: usize,
+    pub elapsed_ms: u64,
+}
+
 /// Sleep level policy for automatic idle sleep (`auto` selects level 2 on integrated GPUs and
 /// level 1 on discrete GPUs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -183,6 +250,41 @@ pub trait SleepController: Send + Sync {
     /// Callers must treat teardown as undrained and retain GPU and host resources until process exit.
     fn has_undrained_work(&self) -> bool {
         false
+    }
+
+    /// Return live VMM KV ballooning geometry when the runtime backs KV pages with fixed VMM
+    /// virtual addresses that can be unmapped and remapped without CUDA graph recapture and at
+    /// least one device KV chunk above the balloon floor (`min_balloonable_page`) can be unmapped
+    /// on every local rank. `None` reports ballooning as unsupported.
+    fn balloon_geometry(&self) -> Option<BalloonVmmGeometry> {
+        None
+    }
+
+    /// Round `target_device_pages` up to the nearest safe VMM chunk boundary across all local
+    /// ranks and KV planes so no unmapped chunk ever straddles a live page below the ceiling.
+    /// Only balloonable chunks lie in the hole: device KV chunks whose physical allocation has one
+    /// KV-plane mapping plus at most one snapshot `STATE_ROWS` alias whose every row the
+    /// scheduler withholds while the hole covers the chunk's pages. Chunks aliasing execution
+    /// rows or other allocations stay mapped.
+    fn align_balloon_pages(&self, _target_device_pages: u32) -> Result<u32> {
+        Err(Error::admission(
+            AdmissionError::Invalid,
+            "live VMM KV ballooning is not supported by this runtime",
+        ))
+    }
+
+    /// Unmap every alias of the balloonable device KV VMM chunks at or above
+    /// `target_device_pages` on shrink (the KV-plane mapping and any withheld snapshot
+    /// `STATE_ROWS` alias, so the driver frees the physical allocation), or allocate one physical
+    /// allocation per chunk, map it behind every alias, grant P2P access, and zero it on grow,
+    /// with zero graph recapture. Callers must drain all active and cached references above
+    /// `target_device_pages`, including snapshots whose aliased rows lie in the hole, before
+    /// shrinking.
+    fn balloon_device_kv(&self, _target_device_pages: u32) -> Result<BalloonVmmOutcome> {
+        Err(Error::admission(
+            AdmissionError::Invalid,
+            "live VMM KV ballooning is not supported by this runtime",
+        ))
     }
 }
 

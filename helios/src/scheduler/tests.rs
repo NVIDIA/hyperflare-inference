@@ -5794,8 +5794,8 @@ fn shared_host_kv_oversized_inbound_admission_fails_without_evicting_checkpoints
         pages: 2,
     };
     let reserved = s.admission_pages(300, 1, false, 128);
-    assert!(reserved <= s.writable_page_limit());
-    assert!(reserved + inbound.pages > s.writable_page_limit());
+    assert!(reserved <= s.writable_page_capacity());
+    assert!(reserved + inbound.pages > s.writable_page_capacity());
     assert!(!s.can_admit_planned(&inbound_spec, &plan, Some(&inbound)));
 
     let evictions_before = s.stats().snapshot_evictions;
@@ -5888,7 +5888,7 @@ fn shared_host_kv_pinned_prefix_shortfall_fails_without_evicting_unrelated_check
     // The request reuses `prefix` and needs 4 more writable pages: within the writable range,
     // but its own pinned prefix page leaves only 3 reclaimable writable pages.
     let request = spec(65, 192);
-    assert_eq!(s.admission_pages(65, 192, false, 64), s.writable_page_limit());
+    assert_eq!(s.admission_pages(65, 192, false, 64), s.writable_page_capacity());
     let evictions_before = s.stats().snapshot_evictions;
     let error = s.admit(request).unwrap_err();
     assert!(
@@ -5949,4 +5949,644 @@ fn completed_migration_clears_pinned_eviction_pressure_for_later_migrations() {
     assert!(s.has_pinned_checkpoints());
     assert!(!s.has_pinned_eviction_pressure());
     s.abort_kv_migration_batch(batch, true).unwrap();
+}
+
+#[test]
+fn migration_reservation_releases_prior_pins_when_a_later_checkpoint_is_not_ready() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(8);
+    let ready = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let mut other = PrefixHistory::new([9; 32]);
+    other.append(&[42; 64], &[]).unwrap();
+    let pending = Publication {
+        parent: None,
+        consumed_tokens: 64,
+        tail_pages: vec![s.pop_free_page().unwrap()],
+        snapshot: StateSnapshot {
+            id: s.reserve_snapshot(0).unwrap(),
+            consumed_tokens: 64,
+        },
+        ready_after: Fence(4),
+    };
+    let unready = s.cache.publish(&other, &pending).unwrap().id();
+    let free = s.free_pages.clone();
+    let error = s
+        .reserve_kv_migration_batch(vec![ready, unready], vec![PageId(8), PageId(9)], 0..8)
+        .unwrap_err();
+    assert!(matches!(error, crate::Error::Execution(crate::ExecutionError::State(_))));
+    assert_eq!(s.cache.checkpoint(ready).unwrap().pin_count(), 0);
+    assert_eq!(s.free_pages, free);
+}
+
+#[test]
+fn balloon_evacuation_moves_only_the_selected_tail_through_the_upper_device_band() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(4);
+    let cp = publish_idle_checkpoint(&mut s, spec(192, 1), 1);
+    s.begin_balloon_shrink_range(1, 3).unwrap();
+    let BalloonEvacuation::Batch(batch) = s.begin_balloon_evacuation_range(1, 3, 2).unwrap() else {
+        panic!("expected a migration into the upper device band and host tier");
+    };
+    assert_eq!(batch.pairs, [(PageId(1), PageId(3)), (PageId(2), PageId(4))]);
+    assert_eq!(
+        batch.required_fence,
+        s.cache.checkpoint(cp).unwrap().last_write_fence()
+    );
+    assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
+    assert_eq!(s.cache.page_chain(cp).unwrap(), [PageId(0), PageId(3), PageId(4)]);
+    assert!(s.balloon_hole_drained(1, 3));
+    assert!(matches!(
+        s.begin_balloon_evacuation_range(1, 3, 2).unwrap(),
+        BalloonEvacuation::NoCandidates
+    ));
+}
+
+#[test]
+fn balloon_evacuation_requires_eviction_when_all_destinations_are_occupied() {
+    let mut s = scheduler(4, 16, 4);
+    publish_idle_checkpoint(&mut s, spec(192, 1), 1);
+    s.begin_balloon_shrink(1).unwrap();
+    assert!(matches!(
+        s.begin_balloon_evacuation(1, 2).unwrap(),
+        BalloonEvacuation::NoDestinations
+    ));
+    assert_eq!(s.evict_cold_balloon_checkpoints(1).unwrap(), 3);
+    assert!(s.balloon_hole_drained(1, 16));
+}
+
+#[test]
+fn balloon_subtree_retirement_preserves_a_pinned_sibling_and_its_parent_link() {
+    let mut s = scheduler(4, 16, 8);
+    let parent = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let branch = publish_idle_checkpoint(&mut s, spec(128, 1), 4);
+    let mut other = spec(128, 1);
+    other.prompt[64] = 999;
+    let survivor = publish_idle_checkpoint(&mut s, other, 7);
+    let leaf = publish_idle_checkpoint(&mut s, spec(192, 1), 10);
+    let kept_pages = s.cache.page_chain(survivor).unwrap();
+    let page = s.cache.checkpoint(branch).unwrap().tail_pages()[0].0;
+    s.cache.pin(survivor).unwrap();
+    s.begin_balloon_shrink_range(page, page + 1).unwrap();
+    assert_eq!(
+        s.evict_cold_balloon_checkpoints_range(page, page + 1)
+            .unwrap(),
+        2
+    );
+    assert!(s.cache.checkpoint(leaf).is_err());
+    assert!(s.cache.checkpoint(branch).is_err());
+    assert_eq!(s.cache.single_child(parent), Some(survivor));
+    assert_eq!(s.cache.page_chain(survivor).unwrap(), kept_pages);
+    assert_eq!(
+        s.evict_cold_balloon_checkpoints_range(page, page + 1)
+            .unwrap(),
+        0
+    );
+    s.cache.unpin(survivor).unwrap();
+}
+
+#[test]
+fn live_balloon_shrink_evacuates_upper_pages_while_active_requests_decode_and_grows_cleanly() {
+    // 16 total pages: [0..8) device VRAM, [8..16) host-VMM.
+    let mut s = scheduler(4, 16, 8);
+    s.set_device_pages(8);
+
+    // Occupy low pages [0..4) temporarily so `cp_upper` lands on upper device page 4.
+    let mut low_holders = Vec::new();
+    for i in 0..2u32 {
+        let mut req = spec(64, 1);
+        req.prompt[0] = 100 + i;
+        low_holders.push(s.admit(req).unwrap());
+    }
+    let mut upper_req = spec(64, 1);
+    upper_req.prompt[0] = 500;
+    let h_up = s.admit(upper_req).unwrap();
+    for h in low_holders {
+        s.cancel(h).unwrap();
+    }
+    let mut fence = 1u64;
+    while let Some(plan) = s.plan() {
+        let f = Fence(fence);
+        fence += 1;
+        s.commit(&plan, f).unwrap();
+        match plan.kind {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                s.complete(f, &state_records(&s, &plan, f.0), Default::default())
+                    .unwrap();
+            }
+            GraphKind::Prefill => {
+                for out in s
+                    .complete(f, &records(h_up, f.0, 64, 1, 7, 1), Default::default())
+                    .unwrap()
+                {
+                    s.published_output(out.request, f).unwrap();
+                }
+            }
+            other => panic!("unexpected graph kind {other:?}"),
+        }
+    }
+    let cp_upper = s.finish(h_up).unwrap().unwrap();
+    assert!(
+        s.cache
+            .checkpoint(cp_upper)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .all(|p| p.0 >= 4 && p.0 < 8),
+        "cp_upper must start in upper device band [4..8)"
+    );
+
+    // Admit an active decoding request on low pages [0..2) so shrink runs with live active load.
+    let mut active_req = spec(64, 8);
+    active_req.prompt[0] = 600;
+    let h_active = s.admit(active_req).unwrap();
+    assert_eq!(s.active_request_count(), 1);
+    assert!(s.request(h_active).unwrap().reserved_pages.iter().all(|p| p.0 < 4));
+
+    // Lower active device ceiling from 8 -> 4 while active request stays live.
+    let parked = s.begin_balloon_shrink(4).unwrap();
+    assert_eq!(parked, 3, "3 free pages in [4..8) must park immediately");
+    assert_eq!(s.device_page_capacity(), 4);
+    assert_eq!(s.max_device_page_capacity(), 8);
+    let occ = s.upper_balloon_occupancy(4);
+    assert!(!occ.is_drained());
+    assert_eq!(occ.evacuatable_checkpoint_pages, 1);
+
+    // Asynchronously evacuate cp_upper from [4..8) to a lower device page (< 4).
+    let BalloonEvacuation::Batch(batch) = s.begin_balloon_evacuation(4, 16).unwrap() else {
+        panic!("expected a migration into lower device pages");
+    };
+    assert_eq!(batch.pairs.len(), 1);
+    assert!(batch.pairs[0].0.0 >= 4 && batch.pairs[0].0.0 < 8);
+    assert!(batch.pairs[0].1.0 < 4, "evacuation prefers lower free device page < 4");
+    assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+
+    // Old upper page automatically parked into ballooned_device_pages -> fully drained while
+    // active request stays live with zero interruption.
+    assert!(s.upper_balloon_occupancy(4).is_drained());
+    assert_eq!(s.ballooned_device_page_count(), 4);
+    assert_eq!(s.active_request_count(), 1);
+
+    // Grow ceiling back 4 -> 8: all 4 parked pages return to free_pages with exact conservation.
+    assert_eq!(s.commit_balloon_grow(8).unwrap(), 4);
+    assert_eq!(s.device_page_capacity(), 8);
+    assert_eq!(s.ballooned_device_page_count(), 0);
+
+    // Verify rollback on shrink timeout restores ceiling and returns all parked pages.
+    assert_eq!(s.begin_balloon_shrink(4).unwrap(), 4);
+    assert_eq!(s.rollback_balloon_shrink(8), 4);
+    assert_eq!(s.device_page_capacity(), 8);
+    assert_eq!(s.ballooned_device_page_count(), 0);
+
+    s.cancel(h_active).unwrap();
+}
+
+
+#[test]
+fn balloon_shrink_preserves_top_band_evicts_branching_subtrees_and_enforces_effective_limits() {
+    // 8 device pages, top band [6..8) permanently mapped (snapshot-aliased), balloon hole [2..6).
+    let mut s = scheduler(4, 8, 8);
+    s.set_device_pages(8);
+
+    // Park hole [2..6) while keeping [0..2) and [6..8) active -> active device pages = 4.
+    let parked = s.begin_balloon_shrink_range(2, 6).unwrap();
+    assert_eq!(parked, 4);
+    assert_eq!(s.device_page_capacity(), 4);
+    assert_eq!(s.free_device_page_count(), 4);
+    assert!(s.upper_balloon_occupancy_range(2, 6).is_drained());
+    // While provisional shrink is in progress, a request that exceeds the provisional ceiling
+    // (4) but still fits the pre-shrink physical pool (8) must receive retryable Capacity (NOT
+    // terminal Context).
+    let mut provisional_big = spec(64 * 5, 1);
+    provisional_big.prompt[0] = 700;
+    let prov_err = s.admit(provisional_big).unwrap_err();
+    assert!(
+        matches!(prov_err, crate::Error::Admission(crate::AdmissionError::Capacity(_))),
+        "provisional shrink must return retryable Capacity, got {prov_err:?}"
+    );
+    s.commit_balloon_shrink().unwrap();
+
+    // Cold request needing 5 pages exceeds effective_total_page_limit (4) -> terminal Context error!
+    let mut big = spec(64 * 5, 1);
+    big.prompt[0] = 701;
+    let err = s.admit(big).unwrap_err();
+    assert!(
+        matches!(err, crate::Error::Admission(crate::AdmissionError::Context(_))),
+        "oversized request under ballooned pool must fail terminally with Context, got {err:?}"
+    );
+
+    // Grow back [2..6) -> 8 active device pages.
+    assert_eq!(s.commit_balloon_grow_range(6, 6).unwrap(), 4);
+    assert_eq!(s.device_page_capacity(), 8);
+
+    // Build a branching idle checkpoint subtree whose shared parent owns upper pages in [2..6):
+    // reserve pages [0..2) first so parent lands in [2..4), then fork two idle children C1 and C2.
+    let mut blocker = spec(64 * 2, 1);
+    blocker.prompt[0] = 710;
+    let h_block = s.admit(blocker).unwrap();
+
+    let mut fence = 1u64;
+    let drive = |s: &mut RequestScheduler, fence: &mut u64, h: RequestHandle, prompt_len: i64| {
+        while let Some(plan) = s.plan() {
+            let f = Fence(*fence);
+            *fence += 1;
+            s.commit(&plan, f).unwrap();
+            match plan.kind {
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                    s.complete(f, &state_records(s, &plan, f.0), Default::default())
+                        .unwrap();
+                }
+                GraphKind::Prefill => {
+                    for out in s
+                        .complete(f, &records(h, f.0, prompt_len, 1, 7, 1), Default::default())
+                        .unwrap()
+                    {
+                        s.published_output(out.request, f).unwrap();
+                    }
+                }
+                other => panic!("unexpected graph kind {other:?}"),
+            }
+        }
+    };
+
+    let mut parent_req = spec(64, 1);
+    parent_req.prompt[0] = 720;
+    let h_parent = s.admit(parent_req).unwrap();
+    s.cancel(h_block).unwrap();
+    drive(&mut s, &mut fence, h_parent, 64);
+    let _cp_parent = s.finish(h_parent).unwrap().unwrap();
+
+    let mut child1 = spec(64 * 2, 1);
+    child1.prompt[0] = 720;
+    child1.prompt[64] = 11;
+    let h_c1 = s.admit(child1).unwrap();
+    drive(&mut s, &mut fence, h_c1, 128);
+    let _cp_c1 = s.finish(h_c1).unwrap().unwrap();
+
+    let mut child2 = spec(64 * 2, 1);
+    child2.prompt[0] = 720;
+    child2.prompt[64] = 22;
+    let h_c2 = s.admit(child2).unwrap();
+    drive(&mut s, &mut fence, h_c2, 128);
+    let _cp_c2 = s.finish(h_c2).unwrap().unwrap();
+
+    // Begin shrink over [2..6): cold subtree eviction must cleanly retire C1, C2, and parent
+    // even though parent had child_count == 2!
+    let _ = s.begin_balloon_shrink_range(2, 6).unwrap();
+    assert!(!s.upper_balloon_occupancy_range(2, 6).is_drained());
+    let evicted = s.evict_cold_balloon_checkpoints_range(2, 6).unwrap();
+    assert!(evicted > 0, "branching upper-page subtree must be evicted");
+    assert!(
+        s.upper_balloon_occupancy_range(2, 6).is_drained(),
+        "upper range [2..6) must drain completely after branching subtree eviction"
+    );
+    assert_eq!(s.rollback_balloon_shrink_range(6, 6), 4);
+}
+
+/// Drives every planned step to completion and returns the checkpoint published by `h`.
+fn drive_balloon_checkpoint(
+    s: &mut RequestScheduler,
+    fence: &mut u64,
+    h: RequestHandle,
+    prompt_len: i64,
+) -> CheckpointId {
+    while let Some(plan) = s.plan() {
+        let f = Fence(*fence);
+        *fence += 1;
+        s.commit(&plan, f).unwrap();
+        match plan.kind {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                s.complete(f, &state_records(s, &plan, f.0), Default::default())
+                    .unwrap();
+            }
+            GraphKind::Prefill => {
+                for out in s
+                    .complete(f, &records(h, f.0, prompt_len, 1, 7, 1), Default::default())
+                    .unwrap()
+                {
+                    s.published_output(out.request, f).unwrap();
+                }
+            }
+            other => panic!("unexpected graph kind {other:?}"),
+        }
+    }
+    s.finish(h).unwrap().unwrap()
+}
+
+#[test]
+fn balloon_shrink_withholds_hole_snapshots_from_selection_and_restores_them_on_grow() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(16);
+    s.share_snapshot_pages(&[12..14, 14..16, 8..10, 10..12]).unwrap();
+    let rank = RetentionRank { use_epoch: 1, role: RetentionRole::Endpoint, consumed_tokens: 0 };
+
+    // Hole [12..16) withholds snapshots 0 and 1 whose STATE_ROWS rows alias hole pages.
+    assert_eq!(s.begin_balloon_shrink_range(12, 16).unwrap(), 4);
+    assert_eq!(
+        s.ballooned_snapshot_count(),
+        2,
+        "free hole snapshots must be withheld when the shrink begins"
+    );
+    assert_eq!(s.free_snapshot_count(), 2);
+    assert_eq!(s.stats().free_snapshots, 2);
+    assert!(s.upper_balloon_occupancy_range(12, 16).is_drained());
+    assert!(s.quote_snapshots(3, 0, rank).is_none());
+    let mut quoted = s.quote_snapshots(2, 0, rank).unwrap().snapshots;
+    quoted.sort_unstable();
+    assert_eq!(quoted, vec![SnapshotId(2), SnapshotId(3)]);
+    assert!(!s.projected_fits_after(&Reclaimable::default(), 0, 3));
+    assert!(s.projected_fits_after(&Reclaimable::default(), 0, 2));
+    let reserved = s.reserve_snapshot(0).unwrap();
+    assert!(reserved == SnapshotId(2) || reserved == SnapshotId(3));
+    s.release_snapshot(reserved);
+    assert_eq!(s.free_snapshot_count(), 2);
+
+    // Rollback returns every withheld snapshot.
+    assert_eq!(s.rollback_balloon_shrink_range(16, 16), 4);
+    assert_eq!(s.ballooned_snapshot_count(), 0);
+    assert_eq!(s.free_snapshot_count(), 4);
+
+    // A partial grow to hole [14..16) releases snapshot 0 only.
+    assert_eq!(s.begin_balloon_shrink_range(12, 16).unwrap(), 4);
+    s.commit_balloon_shrink().unwrap();
+    assert_eq!(s.commit_balloon_grow_range(14, 16).unwrap(), 2);
+    assert_eq!(s.ballooned_snapshot_count(), 1);
+    assert_eq!(s.free_snapshot_count(), 3);
+    assert!(s.quote_snapshots(3, 0, rank).is_some());
+    assert!(s.quote_snapshots(4, 0, rank).is_none());
+
+    // Resetting the device boundary clears the hole and every withheld snapshot.
+    s.set_device_pages(16);
+    assert_eq!(s.ballooned_snapshot_count(), 0);
+    assert_eq!(s.free_snapshot_count(), 4);
+}
+
+#[test]
+fn snapshot_aliases_shared_after_balloon_shrink_withhold_rows_inside_the_hole() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(16);
+    let rank = RetentionRank { use_epoch: 1, role: RetentionRole::Endpoint, consumed_tokens: 0 };
+
+    // The hole opens before any snapshot alias is known, so no snapshot is withheld yet.
+    assert_eq!(s.begin_balloon_shrink_range(12, 16).unwrap(), 4);
+    assert_eq!(s.ballooned_snapshot_count(), 0);
+
+    // Snapshots 0 and 1 alias hole pages once their aliases are shared.
+    s.share_snapshot_pages(&[12..14, 14..16, 8..10, 10..12]).unwrap();
+    assert_eq!(
+        s.ballooned_snapshot_count(),
+        2,
+        "snapshots aliasing an existing hole must be withheld"
+    );
+    assert_eq!(s.free_snapshot_count(), 2);
+    assert!(s.quote_snapshots(3, 0, rank).is_none());
+    let reserved = s.reserve_snapshot(0).unwrap();
+    assert!(reserved == SnapshotId(2) || reserved == SnapshotId(3));
+    s.release_snapshot(reserved);
+    assert_eq!(s.free_snapshot_count(), 2);
+
+    // Replacing the aliases with ranges outside the hole returns the withheld snapshots.
+    s.share_snapshot_pages(&[0..2, 2..4, 8..10, 10..12]).unwrap();
+    assert_eq!(s.ballooned_snapshot_count(), 0);
+    assert_eq!(s.free_snapshot_count(), 4);
+
+    // Rolling the hole back returns the withheld snapshots.
+    s.share_snapshot_pages(&[12..14, 14..16, 8..10, 10..12]).unwrap();
+    assert_eq!(s.ballooned_snapshot_count(), 2);
+    assert_eq!(s.rollback_balloon_shrink_range(16, 16), 4);
+    assert_eq!(s.ballooned_snapshot_count(), 0);
+    assert_eq!(s.free_snapshot_count(), 4);
+}
+
+#[test]
+fn empty_balloon_hole_never_withholds_snapshots_spanning_its_boundary() {
+    let mut s = scheduler(4, 16, 2);
+    s.set_device_pages(16);
+    s.share_snapshot_pages(&[12..14, 4..6]).unwrap();
+
+    // An empty hole at page 13 lies strictly inside snapshot 0's range but unmaps nothing.
+    assert_eq!(s.begin_balloon_shrink_range(13, 13).unwrap(), 0);
+    assert_eq!(
+        s.ballooned_snapshot_count(),
+        0,
+        "an empty balloon hole must not withhold snapshots"
+    );
+    assert_eq!(s.free_snapshot_count(), 2);
+    let reserved = s.reserve_snapshot(0).unwrap();
+    s.release_snapshot(reserved);
+    assert_eq!(s.ballooned_snapshot_count(), 0);
+    assert_eq!(s.free_snapshot_count(), 2);
+    s.commit_balloon_shrink().unwrap();
+
+    // Rolling a real hole back to an empty one at page 13 returns the withheld snapshot.
+    assert_eq!(s.begin_balloon_shrink_range(12, 16).unwrap(), 4);
+    assert_eq!(s.ballooned_snapshot_count(), 1);
+    assert_eq!(s.rollback_balloon_shrink_range(13, 13), 4);
+    assert_eq!(s.balloon_hole(), (13, 13));
+    assert_eq!(s.ballooned_snapshot_count(), 0);
+    assert_eq!(s.free_snapshot_count(), 2);
+}
+
+#[test]
+fn balloon_snapshot_quotes_and_projections_never_reuse_rows_released_into_the_hole() {
+    let mut s = scheduler(4, 16, 2);
+    s.set_device_pages(16);
+    s.share_snapshot_pages(&[12..14, 4..6]).unwrap();
+    let mut fence = 1u64;
+    let mut first = spec(64, 1);
+    first.prompt[0] = 100;
+    let h_a = s.admit(first).unwrap();
+    let cp_a = drive_balloon_checkpoint(&mut s, &mut fence, h_a, 64);
+    let mut second = spec(64, 1);
+    second.prompt[0] = 200;
+    let h_b = s.admit(second).unwrap();
+    let cp_b = drive_balloon_checkpoint(&mut s, &mut fence, h_b, 64);
+    assert_eq!(s.cache.checkpoint(cp_a).unwrap().snapshot(), SnapshotId(0));
+    assert_eq!(s.cache.checkpoint(cp_b).unwrap().snapshot(), SnapshotId(1));
+
+    // cp_a's snapshot keeps pages 12 and 13 referenced, so the hole cannot drain yet.
+    s.begin_balloon_shrink_range(12, 16).unwrap();
+    let occ = s.upper_balloon_occupancy_range(12, 16);
+    assert!(!occ.is_drained());
+    assert_eq!(occ.snapshot_aliased_pages, 2);
+    assert_eq!(occ.active_or_pinned_pages, 2);
+
+    // Retiring snapshot 0 parks it, so it can never satisfy a projected or quoted snapshot.
+    let retiring_hole = Reclaimable { pages: vec![], snapshots: vec![SnapshotId(0)] };
+    let retiring_kept = Reclaimable { pages: vec![], snapshots: vec![SnapshotId(1)] };
+    assert!(
+        !s.projected_fits_after(&retiring_hole, 0, 1),
+        "a retiring hole snapshot must not satisfy a projection"
+    );
+    assert!(s.projected_fits_after(&retiring_kept, 0, 1));
+
+    // Touching cp_b makes the colder cp_a the first simulated victim, so the quote must look
+    // past snapshot 0, which its eviction releases into the hole, and also evict cp_b.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    s.cache.touch(cp_b, epoch).unwrap();
+    let rank = RetentionRank {
+        use_epoch: u64::MAX,
+        role: RetentionRole::Anchor,
+        consumed_tokens: u64::MAX,
+    };
+    let quote = s.quote_snapshots(1, 0, rank).unwrap();
+    assert_eq!(
+        quote.snapshots,
+        vec![SnapshotId(1)],
+        "a quote must not reuse a snapshot released into the hole"
+    );
+    assert_eq!(quote.victims, vec![cp_a, cp_b]);
+
+    // Applying the quote evicts both victims, withholds snapshot 0, and reserves snapshot 1.
+    assert_eq!(s.retain_snapshot(rank, None).unwrap(), Some(SnapshotId(1)));
+    assert!(s.cache.checkpoint(cp_a).is_err());
+    assert_eq!(s.ballooned_snapshot_count(), 1);
+    assert!(s.upper_balloon_occupancy_range(12, 16).is_drained());
+    s.release_snapshot(SnapshotId(1));
+    assert_eq!(s.free_snapshot_count(), 1);
+}
+
+#[test]
+fn balloon_snapshot_holder_eviction_retires_leaf_and_branching_holders_but_keeps_pinned_ones() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(16);
+    s.share_snapshot_pages(&[12..14, 4..6, 6..8, 14..16]).unwrap();
+    let mut fence = 1u64;
+
+    // Parent P holds snapshot 0 and branches into C1 (snapshot 1) and C2 (snapshot 2).
+    let mut parent = spec(64, 1);
+    parent.prompt[0] = 720;
+    let h_p = s.admit(parent).unwrap();
+    let cp_p = drive_balloon_checkpoint(&mut s, &mut fence, h_p, 64);
+    let mut child1 = spec(128, 1);
+    child1.prompt[0] = 720;
+    child1.prompt[64] = 11;
+    let h_c1 = s.admit(child1).unwrap();
+    let cp_c1 = drive_balloon_checkpoint(&mut s, &mut fence, h_c1, 128);
+    let mut child2 = spec(128, 1);
+    child2.prompt[0] = 720;
+    child2.prompt[64] = 22;
+    let h_c2 = s.admit(child2).unwrap();
+    let cp_c2 = drive_balloon_checkpoint(&mut s, &mut fence, h_c2, 128);
+    // Unrelated leaf Q holds snapshot 3.
+    let mut leaf = spec(64, 1);
+    leaf.prompt[0] = 900;
+    let h_q = s.admit(leaf).unwrap();
+    let cp_q = drive_balloon_checkpoint(&mut s, &mut fence, h_q, 64);
+    let snapshot_of = |s: &RequestScheduler, id| s.cache.checkpoint(id).unwrap().snapshot();
+    assert_eq!(snapshot_of(&s, cp_p), SnapshotId(0));
+    assert_eq!(snapshot_of(&s, cp_q), SnapshotId(3));
+    assert_eq!(s.cache.checkpoint(cp_p).unwrap().child_count(), 2);
+    let child_snapshots = [snapshot_of(&s, cp_c1), snapshot_of(&s, cp_c2)];
+    assert!(child_snapshots.iter().all(|id| *id == SnapshotId(1) || *id == SnapshotId(2)));
+
+    s.begin_balloon_shrink_range(12, 16).unwrap();
+    assert!(!s.upper_balloon_occupancy_range(12, 16).is_drained());
+
+    // A pinned leaf holder stays cached and keeps the hole from draining.
+    s.cache.pin(cp_q).unwrap();
+    let (retired, _) = s.evict_balloon_snapshot_holders_range(12, 16).unwrap();
+    assert_eq!(retired, 3, "branching holder P retires with its idle children");
+    for id in [cp_p, cp_c1, cp_c2] {
+        assert!(s.cache.checkpoint(id).is_err());
+    }
+    assert!(s.cache.checkpoint(cp_q).is_ok());
+    assert_eq!(
+        s.ballooned_snapshot_count(),
+        1,
+        "a released hole snapshot must be withheld"
+    );
+    assert!(!s.upper_balloon_occupancy_range(12, 16).is_drained());
+
+    // Once unpinned, the leaf holder retires and the hole drains.
+    s.cache.unpin(cp_q).unwrap();
+    assert_eq!(s.evict_balloon_snapshot_holders_range(12, 16).unwrap().0, 1);
+    assert!(s.cache.checkpoint(cp_q).is_err());
+    assert_eq!(s.ballooned_snapshot_count(), 2);
+    assert_eq!(s.free_snapshot_count(), 2);
+    assert!(s.upper_balloon_occupancy_range(12, 16).is_drained());
+    assert_eq!(s.evict_balloon_snapshot_holders_range(12, 16).unwrap(), (0, 0));
+
+    // Growing the hole away returns both withheld snapshots.
+    s.commit_balloon_shrink().unwrap();
+    assert_eq!(s.commit_balloon_grow_range(16, 16).unwrap(), 4);
+    assert_eq!(s.ballooned_snapshot_count(), 0);
+    assert_eq!(s.free_snapshot_count(), 4);
+}
+
+#[test]
+fn balloon_hole_in_two_tier_pool_keeps_host_tier_pages_writable_for_snapshot_selection() {
+    // 64 pages: device VRAM [0..32) and host-VMM [32..64). The hole [16..32) leaves 48 mapped
+    // pages whose IDs still reach 64.
+    let mut s = scheduler(4, 64, 1);
+    s.set_device_pages(32);
+    assert_eq!(s.begin_balloon_shrink_range(16, 32).unwrap(), 16);
+    s.commit_balloon_shrink().unwrap();
+    for _ in 0..16 {
+        assert!(s.pop_free_page().unwrap().0 < 16);
+    }
+    assert_eq!(s.writable_page_capacity(), 48);
+    assert_eq!(s.free_writable_page_count(), 32);
+    assert!(
+        s.available_snapshot(20).is_some(),
+        "free host-tier pages above the hole must count toward snapshot keep pages"
+    );
+    assert!(s.reclaim_fits(None, 20, 1));
+    s.ensure_resources(20, 1)
+        .expect("free pages and a free snapshot meet the demand without eviction");
+}
+
+#[test]
+fn shared_host_kv_projection_counts_active_device_pages_above_a_non_terminal_balloon_hole() {
+    // 128 pages: device VRAM [0..64) and read-only shared host-VMM [64..128). The hole
+    // [16..48) keeps the top device band [48..64) active.
+    let mut s = scheduler(4, 128, 1);
+    s.set_device_pages(64);
+    s.set_shared_host_kv(true);
+    assert!(s.has_shared_host_kv());
+    assert_eq!(s.begin_balloon_shrink_range(16, 48).unwrap(), 32);
+    s.commit_balloon_shrink().unwrap();
+    assert_eq!(s.writable_page_capacity(), 32);
+    // Pages [48..56) belong to an owner whose retirement is pending.
+    let retiring: Vec<PageId> = (48..56).map(PageId).collect();
+    for &page in &retiring {
+        assert!(s.remove_free_page(page));
+    }
+    assert_eq!(s.free_writable_page_count(), 24);
+    let extra = Reclaimable { pages: retiring, snapshots: vec![] };
+    assert!(
+        s.projected_fits_after(&extra, 32, 0),
+        "retiring active device pages above the hole must count as writable"
+    );
+    assert!(!s.projected_fits_after(&extra, 33, 0));
+}
+
+#[test]
+fn reclaim_fits_never_counts_checkpoint_pages_released_into_the_balloon_hole() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(16);
+    let mut fence = 1u64;
+    // Hold [0..4) while the checkpoint's request reserves, so its tail lands in [4..8).
+    let mut low_holders = Vec::new();
+    for i in 0..2u32 {
+        let mut req = spec(64, 1);
+        req.prompt[0] = 100 + i;
+        low_holders.push(s.admit(req).unwrap());
+    }
+    let mut upper = spec(64, 1);
+    upper.prompt[0] = 500;
+    let h = s.admit(upper).unwrap();
+    for holder in low_holders {
+        s.cancel(holder).unwrap();
+    }
+    let cp = drive_balloon_checkpoint(&mut s, &mut fence, h, 64);
+    let tail = s.cache.checkpoint(cp).unwrap().tail_pages().to_vec();
+    assert!(!tail.is_empty() && tail.iter().all(|p| (4..8).contains(&p.0)));
+
+    s.begin_balloon_shrink_range(4, 8).unwrap();
+    let free = s.free_writable_page_count();
+    assert!(
+        !s.reclaim_fits(None, free + 1, 0),
+        "evicting a checkpoint whose pages lie in the hole frees no writable page"
+    );
+    assert!(s.reclaim_fits(None, free, 0));
 }

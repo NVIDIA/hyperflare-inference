@@ -305,6 +305,21 @@
     TP4 Level-1 sleep on a host with enough free DRAM to back up all four
     ranks. Close when both configurations pass end-to-end on hardware.
 
+[ ] Qualify live VMM KV ballooning (`POST /v1/memory/balloon`,
+    `flare orbit balloon`) on exported cores served by `flare run`: a
+    snapshot-aliased MLA or hybrid-attention core and a core without
+    snapshot aliases, shrinking and growing under continuous decode load on
+    one GPU and on a single-host tensor-parallel group of two or more GPUs.
+    Record reclaimed bytes, device free-memory change, drain and VMM
+    transition times, and post-grow output parity. Close when both cores pass
+    on both topologies.
+
+[ ] Support live VMM KV ballooning on multi-host clusters
+    (`RankExecutor::Parallel`), which the server rejects with
+    `unsupported_feature`, by coordinating the balloon hole, drain, and
+    unmap or remap across hosts. Close when verified end to end on a
+    multi-host RoCE cluster.
+
 [ ] Qualify cluster placement on a count-split GB10 partition that reports
     co-scheduled alignment 2; record actual SM geometry and confirm cluster-4
     occupancy on the compute partition. Load and replay the TP4 core from #807

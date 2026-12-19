@@ -73,6 +73,8 @@ pub mod frame {
     pub const FABRIC_CHECK: u8 = 26;
     /// Agent-managed Ignition preparation (source-identity check and rank execution).
     pub const PREPARE: u8 = 27;
+    /// Shrink or grow live device KV VRAM on VMM granule boundaries for a running rank-zero group.
+    pub const BALLOON: u8 = 28;
 }
 
 pub fn hex(bytes: &[u8]) -> String {

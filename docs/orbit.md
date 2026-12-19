@@ -176,7 +176,18 @@ drain). `orbit sleep [--cluster NAME] [--level 1|2] [--timeout SECS] [GROUP]` an
 authenticated `SLEEP` and `WAKE` frames (negotiated via `Hello.sleep` within protocol 7);
 rank zero's agent forwards the request to rank zero's local HTTP `/v1/sleep` or `/v1/wake_up`
 endpoint (using rank zero's configured bearer key when present), and rank zero coordinates
-peer ranks over the serving rank channel. Because `flare-agent.service` sets no `KillMode`, systemd's default `control-group`
+peer ranks over the serving rank channel. `orbit balloon [--cluster NAME]
+(--target-kv-bytes BYTES | --delta-bytes BYTES | --target-device-pages PAGES)
+[--timeout SECS] [GROUP]` sends the authenticated `BALLOON` frame (frame 28,
+negotiated via `Hello.balloon` within protocol 7) to rank zero of each matching
+running group; rank zero's agent rejects sleeping or waking groups, validates
+that exactly one target is present and that `timeout_seconds` lies in
+`1..=3600`, and forwards the request to rank zero's local HTTP
+`/v1/memory/balloon` endpoint with an HTTP deadline 60 seconds longer than the
+drain timeout. Agents without `Hello.balloon` are rejected before the `BALLOON`
+frame is sent. `orbit sleep`, `orbit wake`, and `orbit balloon` fail without
+sending any `SLEEP`, `WAKE`, or `BALLOON` frame when any node of the cluster
+cannot report its status, naming every node that failed. Because `flare-agent.service` sets no `KillMode`, systemd's default `control-group`
 stops running ranks on service stop or restart (including `flare agent install`). Neither
 failed ranks nor saved groups auto-restart after failure or reboot. Run history is held in
 agent memory and lost on agent restart (including failed logs): successful runs expire after

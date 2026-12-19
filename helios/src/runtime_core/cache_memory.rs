@@ -27,7 +27,7 @@ pub(super) enum ChunkTier {
 }
 
 #[derive(Clone, Debug)]
-struct Chunk {
+pub(super) struct Chunk {
     plane: usize,
     offset: u64,
     bytes: u64,
@@ -784,6 +784,60 @@ pub(super) fn pinned_kv_planes(core: &Core, geometry: &CacheGeometry) -> Result<
         .collect()
 }
 
+/// One rank's VMM handle estimate inputs: its peer-reader table and the
+/// `(address, mapping_count)` of every allocation it holds before cache placement.
+type RankHandles<'a> = (&'a HashMap<u64, Vec<(usize, i32)>>, Vec<(u64, u64)>);
+
+fn rank_handles(ranks: &[NativeResources]) -> Vec<RankHandles<'_>> {
+    ranks
+        .iter()
+        .map(|rank| {
+            let fixed = rank
+                .allocations
+                .values()
+                .map(|a| (a.address, a.mappings.len() as u64))
+                .collect();
+            (&rank.peer_readers, fixed)
+        })
+        .collect()
+}
+
+/// Devices that map the allocation at `address`: its peer readers, or only the owning rank.
+fn address_readers(peer_readers: &HashMap<u64, Vec<(usize, i32)>>, address: u64) -> u64 {
+    peer_readers.get(&address).map_or(1, |r| r.len() as u64)
+}
+
+/// Handles held by allocations outside the cache: every mapping costs one backing handle plus
+/// one address mapping per reading device.
+fn fixed_handle_charge(
+    peer_readers: &HashMap<u64, Vec<(usize, i32)>>,
+    fixed_allocs: &[(u64, u64)],
+) -> Result<u64> {
+    fixed_allocs
+        .iter()
+        .try_fold(0u64, |total, &(address, mappings)| {
+            1u64.checked_add(address_readers(peer_readers, address))
+                .and_then(|per_mapping| mappings.checked_mul(per_mapping))
+                .and_then(|charge| total.checked_add(charge))
+                .ok_or_else(|| invalid("mapping handle count overflow"))
+        })
+}
+
+/// Reading-device counts of the continuation-row allocation and of each KV plane.
+fn cache_readers(
+    peer_readers: &HashMap<u64, Vec<(usize, i32)>>,
+    geometry: &CacheGeometry,
+) -> (u64, Vec<u64>) {
+    (
+        address_readers(peer_readers, geometry.row.address),
+        geometry
+            .planes
+            .iter()
+            .map(|p| address_readers(peer_readers, p.address))
+            .collect(),
+    )
+}
+
 pub(super) fn compact_cache_layouts(
     ranks: &[NativeResources],
     geometry: &[CacheGeometry],
@@ -793,19 +847,8 @@ pub(super) fn compact_cache_layouts(
     device_pages: Option<u64>,
     pinned_planes: &[Vec<bool>],
 ) -> Result<(u64, u64)> {
-    let rank_readers: Vec<_> = ranks
-        .iter()
-        .map(|rank| {
-            let fixed: Vec<_> = rank
-                .allocations
-                .values()
-                .map(|a| (a.address, a.mappings.len() as u64))
-                .collect();
-            (&rank.peer_readers, fixed)
-        })
-        .collect();
     compact_cache_layouts_with_readers(
-        &rank_readers,
+        &rank_handles(ranks),
         geometry,
         layouts,
         execution,
@@ -816,7 +859,7 @@ pub(super) fn compact_cache_layouts(
 }
 
 fn compact_cache_layouts_with_readers(
-    ranks: &[(&HashMap<u64, Vec<(usize, i32)>>, Vec<(u64, u64)>)],
+    ranks: &[RankHandles<'_>],
     geometry: &[CacheGeometry],
     layouts: &mut [Layout],
     execution: u64,
@@ -849,13 +892,8 @@ fn compact_cache_layouts_with_readers(
         if pins.len() != g.planes.len() {
             return Err(invalid("pinned plane mask length must match KV plane count"));
         }
-        let readers = |address| peer_readers.get(&address).map_or(1, |r| r.len() as u64);
-        let row = readers(g.row.address);
-        let planes: Vec<_> = g.planes.iter().map(|p| readers(p.address)).collect();
-        let fixed: u64 = fixed_allocs
-            .iter()
-            .map(|&(address, mappings)| mappings * (1 + readers(address)))
-            .sum();
+        let (row, planes) = cache_readers(peer_readers, g);
+        let fixed = fixed_handle_charge(peer_readers, fixed_allocs)?;
         let cache = layout.handle_charge(row, &planes)?;
         fixed_total = fixed_total
             .checked_add(fixed)
@@ -3852,6 +3890,141 @@ mod tests {
                 .all(|p| p.chunks.iter().all(|c| c.shared_host_group.is_none() && !c.read_only))
         );
     }
+
+    fn chunk_spans(layout: &Layout) -> Vec<(usize, u64, u64, ChunkTier)> {
+        let mut spans: Vec<_> = layout
+            .chunks
+            .iter()
+            .map(|c| (c.plane, c.offset, c.bytes, c.tier))
+            .collect();
+        spans.sort_unstable_by_key(|&(plane, offset, _, _)| (plane, offset));
+        spans
+    }
+
+    #[test]
+    fn balloon_split_skips_clusters_and_integrated_gpus_and_charges_compaction_fixed_handles() {
+        let a = 2 << 20;
+        let mut g = geometry(2 << 20, &[1 << 20, 256 << 10], 64, 4);
+        g.row.address = 0x1000;
+        g.planes[0].address = 0x2000;
+        g.planes[1].address = 0x3000;
+        let readers: HashMap<u64, Vec<(usize, i32)>> = HashMap::from([
+            (0x2000, vec![(0, 0), (1, 1)]),
+            (0x9000, vec![(0, 0), (1, 1), (2, 2)]),
+        ]);
+        // Fixed allocations outside the cache, including one read by three devices.
+        let ranks = [(&readers, vec![(0x9000u64, 3u64), (0xA000, 5)])];
+        let unsplit = Layout::new(&g, 4, &[a, a], a).unwrap();
+        for (clustered, integrated) in [(true, false), (false, true), (true, true)] {
+            let mut layouts = [unsplit.clone()];
+            let handles = split_balloon_granules_with_readers(
+                &ranks,
+                clustered,
+                integrated,
+                std::slice::from_ref(&g),
+                &mut layouts,
+                g.page_capacity,
+                None,
+            )
+            .unwrap();
+            assert_eq!(handles, None);
+            assert_eq!(chunk_spans(&layouts[0]), chunk_spans(&unsplit));
+        }
+
+        let mut layouts = [unsplit.clone()];
+        let handles = split_balloon_granules_with_readers(
+            &ranks,
+            false,
+            false,
+            std::slice::from_ref(&g),
+            &mut layouts,
+            g.page_capacity,
+            local_handle_limit("linux", false),
+        )
+        .unwrap()
+        .expect("single-host discrete GPUs split device KV chunks");
+        assert!(layouts[0].chunks.len() > unsplit.chunks.len());
+        // Compaction under a non-binding limit reports the same total for the split layout, so
+        // both estimates charge the same fixed allocations.
+        let mut compacted = layouts.clone();
+        let (before, after) = compact_cache_layouts_with_readers(
+            &ranks,
+            std::slice::from_ref(&g),
+            &mut compacted,
+            4,
+            Some(u64::MAX),
+            None,
+            &[vec![false; 2]],
+        )
+        .unwrap();
+        assert_eq!((before, after), (handles, handles));
+        // 3 * (1 + 3) + 5 * (1 + 1) fixed handles.
+        let (row, planes) = cache_readers(&readers, &g);
+        assert_eq!(
+            handles,
+            22 + layouts[0].handle_charge(row, &planes).unwrap()
+        );
+
+        // A limit below the cheapest split keeps the layout unsplit and reports its charge.
+        let unsplit_handles = 22 + unsplit.handle_charge(row, &planes).unwrap();
+        let mut layouts = [unsplit.clone()];
+        let handles = split_balloon_granules_with_readers(
+            &ranks,
+            false,
+            false,
+            std::slice::from_ref(&g),
+            &mut layouts,
+            g.page_capacity,
+            Some(unsplit_handles + 1),
+        )
+        .unwrap();
+        assert_eq!(handles, Some(unsplit_handles));
+        assert_eq!(chunk_spans(&layouts[0]), chunk_spans(&unsplit));
+    }
+
+    #[test]
+    fn balloon_split_leaves_pages_at_or_beyond_the_device_boundary_whole() {
+        let a = 2 << 20;
+        let (big, small) = (1u64 << 20, 256u64 << 10);
+        let g = geometry(2 << 20, &[big, small], 96, 4);
+        let device_pages = 48;
+        let mut layout = Layout::new(&g, 4, &[a, a], a).unwrap();
+        // Plane 1 is `pin_in_device`, so its pages [48..96) stay device-tier chunks that a
+        // balloon never unmaps; plane 0 spills them to host-backed VMM.
+        layout
+            .split_host_tier_with_pins(&g, device_pages, &[false, true])
+            .unwrap();
+        let tiered = chunk_spans(&layout);
+        layout.split_balloon_granules(&g, device_pages, 4);
+        let split = chunk_spans(&layout);
+        for (plane, unit) in [(0, big), (1, small)] {
+            let device_end = device_pages * unit;
+            let upper = |spans: &[(usize, u64, u64, ChunkTier)]| -> Vec<_> {
+                spans
+                    .iter()
+                    .filter(|s| s.0 == plane && s.1 + s.2 > device_end)
+                    .copied()
+                    .collect()
+            };
+            assert_eq!(
+                upper(&split).iter().map(|s| s.1 + s.2).collect::<Vec<_>>(),
+                upper(&tiered).iter().map(|s| s.1 + s.2).collect::<Vec<_>>(),
+                "plane {plane} must gain no cut above its device boundary"
+            );
+            assert!(upper(&split).iter().all(|s| s.1 >= device_end));
+        }
+        // Four segments over the 48 device pages give a 16-page stride. Counting plane 1's pages
+        // [48..96) would widen the stride to 24 pages.
+        let device_segments = |plane: usize, unit: u64| -> Vec<(u64, u64)> {
+            split
+                .iter()
+                .filter(|s| s.0 == plane && s.1 < device_pages * unit)
+                .map(|s| (s.1 / unit, s.2 / unit))
+                .collect()
+        };
+        assert_eq!(device_segments(0, big), [(0, 16), (16, 16), (32, 16)]);
+        assert_eq!(device_segments(1, small), [(0, 16), (16, 16), (32, 16)]);
+    }
 }
 
 /// One physical VMM allocation and every virtual address alias that maps it.
@@ -3866,6 +4039,227 @@ pub(super) struct PhysicalChunkPlan {
     /// True on peer ranks (`rank > 0`) for cross-rank shared host chunks, which map `PROT_READ`
     /// so only rank 0 writes host-tier KV bytes during demotion.
     pub(super) read_only: bool,
+}
+
+/// Maximum number of balloonable device VMM segments per KV plane.
+pub(super) const BALLOON_MAX_SEGMENTS_PER_PLANE: usize = 64;
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn lcm_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        return None;
+    }
+    let g = gcd_u64(a, b);
+    (a / g).checked_mul(b)
+}
+
+impl Layout {
+    /// Subdivides unaliased `ChunkTier::Device` KV chunks below `device_pages` into
+    /// `alignment`-aligned VMM segments, at most `max_segments_per_plane` per plane, so live VMM
+    /// ballooning can unmap and remap upper page ranges with exact `cuMemUnmap` / `cuMemMap`
+    /// calls. When one page stride spans a whole number of alignment granules on every KV plane,
+    /// every plane's segments end on multiples of that stride, so a balloon ceiling on a stride
+    /// boundary cuts no segment on any plane. Snapshot-aliased chunks and each plane's bytes at
+    /// or beyond `device_pages` (host-tier pages and the upper range of `pin_in_device` planes,
+    /// which a balloon never unmaps) are neither split nor counted toward the stride; a chunk
+    /// crossing `device_pages` keeps its upper part, from the last cut at or below the boundary,
+    /// as one chunk.
+    pub(super) fn split_balloon_granules(
+        &mut self,
+        geometry: &CacheGeometry,
+        device_pages: u64,
+        max_segments_per_plane: usize,
+    ) {
+        if max_segments_per_plane <= 1 || self.alignment == 0 {
+            return;
+        }
+        let align = self.alignment;
+        let max_segs = max_segments_per_plane as u64;
+        let device_pages = device_pages.min(geometry.page_capacity);
+        // Exclusive byte end of the device page range on each KV plane.
+        let device_ends: Vec<u64> = geometry
+            .planes
+            .iter()
+            .map(|plane| device_pages.saturating_mul(plane.unit_bytes))
+            .collect();
+
+        // Compute the smallest shared page stride whose byte span is a multiple of `align` on
+        // every KV plane, then scale by an integer multiple so the device page range holds at
+        // most `max_segments_per_plane` strides.
+        let shared_page_stride: Option<u64> = (|| {
+            if geometry.planes.is_empty() || geometry.page_capacity == 0 {
+                return None;
+            }
+            let mut base_stride = 1u64;
+            for plane in &geometry.planes {
+                if plane.unit_bytes == 0 {
+                    return None;
+                }
+                let min_pages = align / gcd_u64(align, plane.unit_bytes);
+                base_stride = lcm_u64(base_stride, min_pages)?;
+                if base_stride >= geometry.page_capacity {
+                    return None;
+                }
+            }
+            let max_end_pages = self
+                .chunks
+                .iter()
+                .filter(|c| c.tier == ChunkTier::Device && c.row_bytes == 0)
+                .filter_map(|c| {
+                    let unit = geometry.planes.get(c.plane)?.unit_bytes;
+                    let end = (c.offset + c.bytes).min(*device_ends.get(c.plane)?);
+                    (unit > 0 && c.offset < end).then(|| end.div_ceil(unit))
+                })
+                .max()
+                .unwrap_or(device_pages);
+            let min_stride = max_end_pages.div_ceil(max_segs).max(1);
+            let mult = min_stride.div_ceil(base_stride).max(1);
+            let stride = base_stride.checked_mul(mult)?;
+            (stride < max_end_pages).then_some(stride)
+        })();
+
+        let mut next = Vec::with_capacity(self.chunks.len());
+        for chunk in self.chunks.drain(..) {
+            let device_end = device_ends.get(chunk.plane).copied().unwrap_or(0);
+            if chunk.tier != ChunkTier::Device
+                || chunk.row_bytes != 0
+                || chunk.bytes <= align
+                || chunk.offset >= device_end
+            {
+                next.push(chunk);
+                continue;
+            }
+            let end = chunk.offset + chunk.bytes;
+            let seg_bytes = if let Some(stride) = shared_page_stride
+                && let Some(plane) = geometry.planes.get(chunk.plane)
+                && let Some(bytes) = stride.checked_mul(plane.unit_bytes)
+                && bytes >= align
+                && bytes % align == 0
+            {
+                bytes
+            } else {
+                (end.min(device_end) - chunk.offset)
+                    .div_ceil(max_segs)
+                    .div_ceil(align)
+                    .saturating_mul(align)
+                    .max(align)
+            };
+            if seg_bytes >= chunk.bytes {
+                next.push(chunk);
+                continue;
+            }
+            let mut offset = chunk.offset;
+            // Align internal split boundaries to global multiples of `seg_bytes` when possible so
+            // chunks starting at non-zero offsets still share page boundaries across planes.
+            // Cuts stay at or below the plane's device byte end.
+            while offset < end {
+                let next_boundary = ((offset / seg_bytes) + 1).saturating_mul(seg_bytes);
+                let boundary = if next_boundary > offset && next_boundary % align == 0 {
+                    next_boundary
+                } else {
+                    offset.saturating_add(seg_bytes)
+                };
+                let boundary = if boundary <= device_end {
+                    boundary.min(end)
+                } else {
+                    end
+                };
+                let len = boundary - offset;
+                next.push(Chunk {
+                    plane: chunk.plane,
+                    offset,
+                    bytes: len,
+                    row_offset: chunk.row_offset,
+                    row_bytes: 0,
+                    tier: ChunkTier::Device,
+                });
+                offset = boundary;
+            }
+        }
+        self.chunks = next;
+    }
+}
+
+/// Subdivides unaliased device KV chunks below `device_pages` on every local rank for live VMM
+/// ballooning. Splitting starts at `BALLOON_MAX_SEGMENTS_PER_PLANE` segments per plane and halves
+/// the segment count until the estimated VMM handle total, fixed allocations included, stays
+/// under `handle_limit`; when no count above one fits, the layouts stay unsplit. Multi-host
+/// clusters (`clustered`) and integrated GPUs reject live ballooning, so their layouts are never
+/// split.
+///
+/// Returns the estimated VMM handle total of the resulting layouts, or `None` when splitting is
+/// skipped.
+pub(super) fn split_balloon_granules_within_budget(
+    ranks: &[NativeResources],
+    clustered: bool,
+    geometries: &[CacheGeometry],
+    layouts: &mut [Layout],
+    device_pages: u64,
+    handle_limit: Option<u64>,
+) -> Result<Option<u64>> {
+    split_balloon_granules_with_readers(
+        &rank_handles(ranks),
+        clustered,
+        ranks.iter().any(|rank| rank.integrated),
+        geometries,
+        layouts,
+        device_pages,
+        handle_limit,
+    )
+}
+
+fn split_balloon_granules_with_readers(
+    ranks: &[RankHandles<'_>],
+    clustered: bool,
+    integrated: bool,
+    geometries: &[CacheGeometry],
+    layouts: &mut [Layout],
+    device_pages: u64,
+    handle_limit: Option<u64>,
+) -> Result<Option<u64>> {
+    if clustered || integrated {
+        return Ok(None);
+    }
+    let mut fixed_total = 0u64;
+    let mut readers = Vec::with_capacity(ranks.len());
+    for ((peer_readers, fixed_allocs), g) in ranks.iter().zip(geometries) {
+        fixed_total = fixed_total
+            .checked_add(fixed_handle_charge(peer_readers, fixed_allocs)?)
+            .ok_or_else(|| invalid("mapping handle count overflow"))?;
+        readers.push(cache_readers(peer_readers, g));
+    }
+    let charge_of = |candidate: &[Layout]| -> Result<u64> {
+        candidate
+            .iter()
+            .zip(&readers)
+            .try_fold(fixed_total, |total, (layout, (row, planes))| {
+                total
+                    .checked_add(layout.handle_charge(*row, planes)?)
+                    .ok_or_else(|| invalid("mapping handle count overflow"))
+            })
+    };
+    let mut segs = BALLOON_MAX_SEGMENTS_PER_PLANE;
+    while segs > 1 {
+        let mut trial: Vec<Layout> = layouts.to_vec();
+        for (layout, g) in trial.iter_mut().zip(geometries) {
+            layout.split_balloon_granules(g, device_pages, segs);
+        }
+        let charge = charge_of(&trial)?;
+        if handle_limit.is_none_or(|limit| charge < limit) {
+            layouts.clone_from_slice(&trial);
+            return Ok(Some(charge));
+        }
+        segs /= 2;
+    }
+    charge_of(layouts).map(Some)
 }
 
 /// Complete replay plan for re-backing shared KV and continuation-row cache storage on VMM wake.
@@ -3902,7 +4296,7 @@ impl SharedCachePlan {
 
 /// Subtract sorted or unsorted excluded byte intervals `[ex_start, ex_end)` from a writable
 /// zero-initialization range `[start, start + len)`.
-fn subtract_zero_range(
+pub(super) fn subtract_zero_range(
     start: u64,
     len: usize,
     excluded: &[Range<u64>],

@@ -4774,6 +4774,9 @@ fn group_runtime(
             healthy: Arc::new(AtomicBool::new(true)),
             sleep_controller: Arc::new(Mutex::new(None)),
             sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+            balloon_cancel: Arc::new(AtomicBool::new(false)),
+            balloon_transitioning: Arc::new(AtomicBool::new(false)),
             sleep_transitioning: Arc::new(AtomicBool::new(false)),
             config: Arc::new(fixture.config.clone()),
             diffusion_catalog: None,
@@ -5362,6 +5365,9 @@ fn http_state_for_manifest(
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
         sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
@@ -15453,6 +15459,9 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
         sleep_state: sleep_state.clone(),
+        balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: sleep_transitioning.clone(),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
@@ -15481,7 +15490,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
         assert!(!model.healthy());
         {
-            let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+            let _guard = VmmTransitionGuard::new(Some(&sleep_transitioning));
             assert!(model.healthy());
             let err = model
                 .generate(Fixture::prompt_for(vec![1], 1, PromptData::default()))
@@ -15503,7 +15512,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         state.store(terminal_state as u32, Ordering::Release);
         assert!(check_async_transfers_health(&fixture.metrics).is_err());
         assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
-        let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+        let _guard = VmmTransitionGuard::new(Some(&sleep_transitioning));
         assert!(!model.healthy());
     }
 
@@ -15512,6 +15521,59 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
     fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
     sleep_state.lock().unwrap().is_sleeping = true;
     assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+    assert!(!model.healthy());
+}
+
+#[tokio::test]
+async fn balloon_transition_keeps_async_transfer_health_and_idle_sleep_polling() {
+    use crate::async_transfer::{
+        ChannelState, validate_channel_health, validate_channel_health_paused,
+    };
+    use crate::execution::AsyncTransferHealth;
+    use std::time::Duration;
+
+    let mut fixture = Fixture::new();
+    let paused = Arc::new(AtomicBool::new(false));
+    let polled = Arc::new(tokio::sync::Notify::new());
+    let hook = {
+        let paused = paused.clone();
+        let polled = polled.clone();
+        AsyncTransferHealth::with_pause_mode(Arc::new(move |allow_paused| {
+            let state = if paused.load(Ordering::Acquire) {
+                ChannelState::Idle
+            } else {
+                ChannelState::Running
+            };
+            polled.notify_one();
+            if allow_paused {
+                validate_channel_health_paused("experts", 0, state, None)
+            } else {
+                validate_channel_health("experts", 0, state, None)
+            }
+        }))
+    };
+    Arc::get_mut(&mut fixture.metrics).unwrap().async_transfer_health = vec![hook];
+    let (tx, _rx) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, tx, None, &[]);
+    let model = state.runtime.as_text().unwrap();
+    let idle = super::super::idle_sleep_loop(state.clone(), Duration::from_millis(100));
+    let guard = VmmTransitionGuard::new(Some(&model.balloon_transitioning));
+    paused.store(true, Ordering::Release);
+    let transition = async {
+        polled.notified().await;
+        assert!(model.healthy());
+        assert!(!model.sleep_or_transitioning());
+        polled.notified().await; // Consume the explicit health check above.
+        paused.store(false, Ordering::Release);
+        drop(guard);
+        polled.notified().await;
+    };
+    tokio::select! {
+        _ = idle => panic!("idle sleep exited during ballooning"),
+        result = tokio::time::timeout(Duration::from_secs(2), transition) => result.unwrap(),
+    }
+    assert!(model.healthy());
+    paused.store(true, Ordering::Release);
     assert!(!model.healthy());
 }
 
@@ -15619,11 +15681,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                         remaining_checkpoints: 1,
                     }));
                 }
-                AdminCommand::Sleep {
-                    level,
-                    timeout: _,
-                    reply,
-                } => {
+                AdminCommand::Sleep { level, timeout: _, warm_index: _, reply } => {
                     let result = controller_for_worker.sleep(level).map(|outcome| {
                         let status = controller_for_worker.status();
                         *state_for_worker.lock().unwrap() = status;
@@ -15634,17 +15692,19 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                             host_backup_bytes: outcome.host_backup_bytes,
                             evicted_checkpoints: 2,
                             evicted_pages: 8,
+                            warm_preserved_checkpoints: 0,
                         }
                     });
                     let _ = reply.send(result);
+                }
+                AdminCommand::Balloon { reply, .. } => {
+                    let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "balloon unsupported in mock")));
                 }
                 AdminCommand::Wake(reply) => {
                     let result = controller_for_worker.wake().map(|outcome| {
                         let status = controller_for_worker.status();
                         *state_for_worker.lock().unwrap() = status;
-                        WakeReport {
-                            restored_bytes: outcome.restored_bytes,
-                        }
+                        WakeReport { restored_bytes: outcome.restored_bytes, warm_preserved_checkpoints: 0 }
                     });
                     let _ = reply.send(result);
                 }
@@ -15670,6 +15730,9 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
@@ -15966,11 +16029,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                 AdminCommand::CacheReset(reply) => {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                 }
-                AdminCommand::Sleep {
-                    level,
-                    timeout: _,
-                    reply,
-                } => {
+                AdminCommand::Sleep { level, timeout: _, warm_index: _, reply } => {
                     let result = ctrl_worker.sleep(level).map(|outcome| {
                         *state_worker.lock().unwrap() = ctrl_worker.status();
                         SleepReport {
@@ -15980,16 +16039,18 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                             host_backup_bytes: outcome.host_backup_bytes,
                             evicted_checkpoints: 0,
                             evicted_pages: 0,
+                            warm_preserved_checkpoints: 0,
                         }
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::Balloon { reply, .. } => {
+                    let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "balloon unsupported in mock")));
+                }
                 AdminCommand::Wake(reply) => {
                     let result = ctrl_worker.wake().map(|outcome| {
                         *state_worker.lock().unwrap() = ctrl_worker.status();
-                        WakeReport {
-                            restored_bytes: outcome.restored_bytes,
-                        }
+                        WakeReport { restored_bytes: outcome.restored_bytes, warm_preserved_checkpoints: 0 }
                     });
                     let _ = reply.send(result);
                 }
@@ -16015,6 +16076,9 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
@@ -16426,11 +16490,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                 AdminCommand::CacheReset(reply) => {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                 }
-                AdminCommand::Sleep {
-                    level,
-                    timeout: _,
-                    reply,
-                } => {
+                AdminCommand::Sleep { level, timeout: _, warm_index: _, reply } => {
                     let result = controller_for_worker.sleep(level).map(|outcome| {
                         let status = controller_for_worker.status();
                         *state_for_worker.lock().unwrap() = status;
@@ -16441,17 +16501,19 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                             host_backup_bytes: outcome.host_backup_bytes,
                             evicted_checkpoints: 0,
                             evicted_pages: 0,
+                            warm_preserved_checkpoints: 0,
                         }
                     });
                     let _ = reply.send(result);
+                }
+                AdminCommand::Balloon { reply, .. } => {
+                    let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "balloon unsupported in mock")));
                 }
                 AdminCommand::Wake(reply) => {
                     let result = controller_for_worker.wake().map(|outcome| {
                         let status = controller_for_worker.status();
                         *state_for_worker.lock().unwrap() = status;
-                        WakeReport {
-                            restored_bytes: outcome.restored_bytes,
-                        }
+                        WakeReport { restored_bytes: outcome.restored_bytes, warm_preserved_checkpoints: 0 }
                     });
                     let _ = reply.send(result);
                 }
@@ -16480,6 +16542,9 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
@@ -16620,6 +16685,57 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
 }
 
 #[test]
+fn balloon_quiesce_refuses_exports_and_preserves_publications_and_retries() {
+    use flare_selene::{ExportId, ExportRefusal, StoreOutcome, StoreReason};
+    use std::time::{Duration, Instant};
+
+    for timeout in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 8;
+        let (_tx, rx) = mpsc::sync_channel(4);
+        let mut worker = fixture.worker(rx);
+        let mut exec = SyncBalloonExecutor::new(&fixture.config);
+        let mut store = FakeStore::new(None);
+        store
+            .store_outcomes
+            .push_back(StoreOutcome::Retry(StoreReason::Slabs));
+        worker.attach_store(Some(Box::new(store)));
+        let retry = unpinned_checkpoint(&mut worker, 1, 64);
+        worker.service_store().unwrap();
+        let copyout = unpinned_checkpoint(&mut worker, 2, 64);
+        let _ = worker.scheduler.take_publications();
+        worker.deferred_copyouts.push(copyout);
+        let fresh = unpinned_checkpoint(&mut worker, 3, 64);
+        let key = worker.scheduler.cache().checkpoint(fresh).unwrap().prefix();
+        let store = fake_store(&mut worker);
+        store.stored.clear();
+        store.progress += 1;
+        store.outbound_in_flight = usize::from(timeout);
+        store.events.push_back(export_request(7, key, fresh.value(), 0));
+
+        let result = worker.quiesce_executor_for_balloon(&mut exec, Instant::now(), Duration::ZERO);
+        if timeout {
+            assert!(matches!(result, Err(Error::Admission(AdmissionError::Conflict(_)))));
+        } else {
+            assert_eq!(result.unwrap(), 0);
+        }
+        let store = fake_store(&mut worker);
+        assert_eq!(store.refused, [(ExportId(7), ExportRefusal::Busy)]);
+        assert!(store.stored.is_empty());
+        store.outbound_in_flight = 0;
+        assert_eq!(worker.deferred_stores, [(retry, StoreReason::Slabs)]);
+        assert_eq!(worker.deferred_copyouts, [copyout]);
+        assert!(worker.scheduler.has_pending_publications());
+        worker.service_store().unwrap();
+        let stored = &fake_store(&mut worker).stored;
+        assert_eq!(stored.len(), 3);
+        for id in [retry, copyout, fresh] {
+            assert!(stored.iter().any(|publication| publication.id == id));
+        }
+    }
+}
+
+#[test]
 fn sleep_drain_does_not_resubmit_deferred_stores_or_publications() {
     use flare_selene::StoreReason;
 
@@ -16741,16 +16857,18 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                             host_backup_bytes: o.host_backup_bytes,
                             evicted_checkpoints: 0,
                             evicted_pages: 0,
+                            warm_preserved_checkpoints: 0,
                         }
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::Balloon { reply, .. } => {
+                    let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "balloon unsupported in mock")));
+                }
                 AdminCommand::Wake(reply) => {
                     let result = controller_for_worker.wake().map(|o| {
                         *state_for_worker.lock().unwrap() = controller_for_worker.status();
-                        WakeReport {
-                            restored_bytes: o.restored_bytes,
-                        }
+                        WakeReport { restored_bytes: o.restored_bytes, warm_preserved_checkpoints: 0 }
                     });
                     let _ = reply.send(result);
                 }
@@ -16798,6 +16916,9 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
@@ -16970,6 +17091,9 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
         sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
@@ -17180,6 +17304,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
             AdminCommand::Sleep {
                 level: crate::execution::SleepLevel::Level1,
                 timeout: Duration::from_secs(5),
+                warm_index: true,
                 reply: reply_tx,
             },
         )
@@ -17195,6 +17320,7 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
             AdminCommand::Sleep {
                 level: crate::execution::SleepLevel::Level2,
                 timeout: Duration::from_secs(5),
+                warm_index: true,
                 reply: reply_tx,
             },
         )
@@ -17274,6 +17400,9 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
         sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
@@ -17845,11 +17974,7 @@ impl ControlledWakeHarness {
                     AdminCommand::CacheReset(reply) => {
                         let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     }
-                    AdminCommand::Sleep {
-                        level,
-                        timeout: _,
-                        reply,
-                    } => {
+                    AdminCommand::Sleep { level, timeout: _, warm_index: _, reply } => {
                         let result = controller_for_worker.sleep(level).map(|outcome| {
                             let status = controller_for_worker.status();
                             *state_for_worker.lock().unwrap() = status;
@@ -17860,17 +17985,19 @@ impl ControlledWakeHarness {
                                 host_backup_bytes: outcome.host_backup_bytes,
                                 evicted_checkpoints: 0,
                                 evicted_pages: 0,
+                                warm_preserved_checkpoints: 0,
                             }
                         });
                         let _ = reply.send(result);
+                    }
+                    AdminCommand::Balloon { reply, .. } => {
+                        let _ = reply.send(Err(crate::Error::admission(crate::AdmissionError::Feature, "balloon unsupported in mock")));
                     }
                     AdminCommand::Wake(reply) => {
                         let result = controller_for_worker.wake().map(|outcome| {
                             let status = controller_for_worker.status();
                             *state_for_worker.lock().unwrap() = status;
-                            WakeReport {
-                                restored_bytes: outcome.restored_bytes,
-                            }
+                            WakeReport { restored_bytes: outcome.restored_bytes, warm_preserved_checkpoints: 0 }
                         });
                         let _ = reply.send(result);
                     }
@@ -17899,6 +18026,9 @@ impl ControlledWakeHarness {
             healthy: Arc::new(AtomicBool::new(true)),
             sleep_controller,
             sleep_state,
+            balloon_state: Arc::new(Mutex::new(crate::execution::BalloonStatus::default())),
+            balloon_cancel: Arc::new(AtomicBool::new(false)),
+            balloon_transitioning: Arc::new(AtomicBool::new(false)),
             sleep_transitioning: Arc::new(AtomicBool::new(false)),
             config: Arc::new(fixture.config),
             diffusion_catalog: None,
@@ -20702,5 +20832,1508 @@ fn async_kv_migration_budgets_host_store_inbound_pages_before_restore_admission(
     assert!(
         store.fetched[0].1.pages.iter().all(|p| p.0 < 4),
         "host-store inbound pages must land in device VRAM"
+    );
+}
+
+
+
+struct MockBalloonController {
+    max_device_pages: u32,
+    page_bytes: u64,
+    granule_pages: u32,
+    min_balloonable_page: u32,
+    active_device_pages: Mutex<u32>,
+    sleep_status: Mutex<crate::execution::SleepStatus>,
+    calls: Mutex<Vec<(&'static str, u32)>>,
+    /// A failed VMM transition poisons the controller and invalidates its geometry.
+    fail_next_transition: AtomicBool,
+    poisoned: AtomicBool,
+}
+
+impl MockBalloonController {
+    fn new(
+        max_device_pages: u32,
+        page_bytes: u64,
+        granule_pages: u32,
+        min_balloonable_page: u32,
+    ) -> Self {
+        Self {
+            max_device_pages,
+            page_bytes,
+            granule_pages: granule_pages.max(1),
+            min_balloonable_page,
+            active_device_pages: Mutex::new(max_device_pages),
+            sleep_status: Mutex::new(crate::execution::SleepStatus::default()),
+            calls: Mutex::new(Vec::new()),
+            fail_next_transition: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
+        }
+    }
+
+    fn begin_transition(&self) -> Result<()> {
+        if self.fail_next_transition.swap(false, Ordering::AcqRel) {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(Error::execution(ExecutionError::Worker, "VMM transition failed"));
+        }
+        Ok(())
+    }
+}
+
+impl crate::execution::SleepController for MockBalloonController {
+    fn status(&self) -> crate::execution::SleepStatus {
+        *self.sleep_status.lock().unwrap()
+    }
+
+    fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+        Ok(())
+    }
+
+    fn sleep(
+        &self,
+        level: crate::execution::SleepLevel,
+    ) -> Result<crate::execution::SleepOutcome> {
+        self.begin_transition()?;
+        let active = *self.active_device_pages.lock().unwrap();
+        let reclaimed_bytes = active as u64 * self.page_bytes;
+        *self.sleep_status.lock().unwrap() = crate::execution::SleepStatus {
+            is_sleeping: true,
+            level: Some(level.as_u8()),
+            reclaimed_bytes,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+        };
+        self.calls.lock().unwrap().push(("sleep", level.as_u8() as u32));
+        Ok(crate::execution::SleepOutcome {
+            level: level.as_u8(),
+            reclaimed_bytes,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+        })
+    }
+
+    fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+        self.begin_transition()?;
+        *self.sleep_status.lock().unwrap() = crate::execution::SleepStatus::default();
+        self.calls.lock().unwrap().push(("wake", 0));
+        let active = *self.active_device_pages.lock().unwrap();
+        Ok(crate::execution::WakeOutcome {
+            restored_bytes: active as u64 * self.page_bytes,
+        })
+    }
+
+    fn balloon_geometry(&self) -> Option<crate::execution::BalloonVmmGeometry> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return None;
+        }
+        let active = *self.active_device_pages.lock().unwrap();
+        Some(crate::execution::BalloonVmmGeometry {
+            max_device_pages: self.max_device_pages,
+            balloonable_device_end: self.max_device_pages,
+            active_device_pages: active,
+            page_bytes: self.page_bytes,
+            granule_pages: self.granule_pages,
+            min_balloonable_page: self.min_balloonable_page,
+            max_device_bytes: self.max_device_pages as u64 * self.page_bytes,
+            active_device_bytes: active as u64 * self.page_bytes,
+        })
+    }
+
+    fn align_balloon_pages(&self, target_device_pages: u32) -> Result<u32> {
+        if target_device_pages > self.max_device_pages {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "target exceeds max_device_pages",
+            ));
+        }
+        let clamped = target_device_pages.max(self.min_balloonable_page);
+        let g = self.granule_pages;
+        let aligned = clamped.div_ceil(g).saturating_mul(g).min(self.max_device_pages);
+        Ok(aligned)
+    }
+
+    fn balloon_device_kv(
+        &self,
+        target_device_pages: u32,
+    ) -> Result<crate::execution::BalloonVmmOutcome> {
+        self.begin_transition()?;
+        let mut active = self.active_device_pages.lock().unwrap();
+        let prev = *active;
+        *active = target_device_pages;
+        self.calls.lock().unwrap().push(("balloon", target_device_pages));
+        let reclaimed_bytes = prev.saturating_sub(target_device_pages) as u64 * self.page_bytes;
+        let restored_bytes = target_device_pages.saturating_sub(prev) as u64 * self.page_bytes;
+        Ok(crate::execution::BalloonVmmOutcome {
+            active_device_pages: target_device_pages,
+            active_device_bytes: target_device_pages as u64 * self.page_bytes,
+            reclaimed_bytes,
+            restored_bytes,
+        })
+    }
+}
+
+struct SyncBalloonExecutor {
+    manifest: ExecutionManifest,
+    migrated_pairs: Vec<(crate::cache::PageId, crate::cache::PageId)>,
+    multi_host: bool,
+    fence: u64,
+}
+
+impl SyncBalloonExecutor {
+    fn new(config: &ModelConfig) -> Self {
+        Self {
+            manifest: crate::model::testing::manifest(config),
+            migrated_pairs: Vec::new(),
+            multi_host: false,
+            fence: 0,
+        }
+    }
+}
+
+impl RuntimeExecutor for SyncBalloonExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+    fn next_fence(&self) -> Result<crate::cache::Fence> {
+        Ok(crate::cache::Fence(self.fence + 1))
+    }
+    fn can_submit_step(
+        &self,
+        _graph: usize,
+        _requires_empty_queue: bool,
+        _blocks_following: bool,
+    ) -> bool {
+        true
+    }
+    fn submit_step(
+        &mut self,
+        _graph: usize,
+        _uploads: &[crate::execution::Upload<'_>],
+        _requires_empty_queue: bool,
+        _blocks_following: bool,
+    ) -> Result<Option<crate::cache::Fence>> {
+        self.fence += 1;
+        Ok(Some(crate::cache::Fence(self.fence)))
+    }
+    fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+        Ok(None)
+    }
+    fn park(&self) -> bool {
+        false
+    }
+    fn outstanding(&self) -> usize {
+        0
+    }
+    fn has_copy_gate(&self) -> bool {
+        true
+    }
+    fn is_multi_host(&self) -> bool {
+        self.multi_host
+    }
+    fn set_offload_background_urgent(&self, _urgent: bool) {}
+    fn supports_kv_page_migration(&self) -> bool {
+        true
+    }
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        _priority: crate::offload::OffloadPriority,
+        _required_fence: crate::cache::Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        self.migrated_pairs.extend_from_slice(pairs);
+        Ok(crate::execution::kv_migration::KvMigrationStart::Completed)
+    }
+    fn close(&mut self) -> Shutdown {
+        Shutdown {
+            drained: true,
+            error: None,
+        }
+    }
+}
+
+#[test]
+fn worker_live_balloon_shrink_grow_rollback_and_guards() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 12;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(8);
+    let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.sync_balloon_status(controller.as_ref());
+
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+    let mut next_fence = 1u64;
+
+    // Admit active `low_h` (occupying 2 pages in [0..4)) + temporary `spacer_h` (2 pages) so
+    // `hi_h` lands on upper device pages [4..8), then cancel `spacer_h` and publish `hi_h`'s
+    // checkpoint so `handle_balloon(4)` actively migrates upper checkpoint pages while `low_h`
+    // remains live.
+    let (low_inc, _low_gen) = fixture.incoming(vec![10; 64], 16);
+    worker.pending.push_back(low_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    let low_h = worker.active.iter().flatten().next().unwrap().request;
+    let spacer_h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![15; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let hi_h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![20; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    worker.scheduler.cancel(spacer_h).unwrap();
+    while let Some(plan) = worker.scheduler.plan() {
+        let f = Fence(next_fence);
+        next_fence += 1;
+        worker.scheduler.commit(&plan, f).unwrap();
+        let has_hi = plan.lanes.iter().any(|l| l.request == hi_h);
+        let recs = match plan.kind {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                completion(&worker, &plan, f.0, None).records
+            }
+            GraphKind::Prefill | GraphKind::Decode => {
+                completion(&worker, &plan, f.0, Some(9)).records
+            }
+            other => panic!("unexpected graph kind {other:?}"),
+        };
+        for out in worker
+            .scheduler
+            .complete(f, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, f).unwrap();
+        }
+        if has_hi && worker.scheduler.request(hi_h).unwrap().phase == RequestPhase::Finishing {
+            let _ = worker.scheduler.finish(hi_h).unwrap();
+            break;
+        }
+    }
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    exec.fence = next_fence;
+
+    let shrunk = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(shrunk.previous_device_pages, 8);
+    assert_eq!(shrunk.active_device_pages, 4);
+    assert_eq!(shrunk.reclaimed_bytes, 4 * (2 << 20));
+    assert_eq!(worker.scheduler.device_page_capacity(), 4);
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 4);
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+
+    // Admit a second active request through the real worker admission path occupying pages [2..4)
+    // so target=2 cannot drain within 5ms and must roll back cleanly to ceiling=4 with zero
+    // dropped active requests (SyncBalloonExecutor.poll returns None so the frame stays in-flight).
+    let (active2_inc, _active2_gen) = fixture.incoming(vec![30; 64], 16);
+    worker.pending.push_back(active2_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.scheduler.active_request_count(), 2);
+    let err = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(2),
+            std::time::Duration::from_millis(5),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Admission(AdmissionError::Conflict(_))),
+        "{err:?}"
+    );
+    assert_eq!(worker.scheduler.device_page_capacity(), 4);
+    assert_eq!(worker.scheduler.active_request_count(), 2);
+
+    let grown = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::DeltaBytes(4 * (2 << 20) as i64),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(grown.previous_device_pages, 4);
+    assert_eq!(grown.active_device_pages, 8);
+    assert_eq!(grown.restored_bytes, 4 * (2 << 20));
+    assert_eq!(worker.scheduler.device_page_capacity(), 8);
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 0);
+
+    exec.multi_host = true;
+    let mh_err = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(4),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(mh_err, Error::Admission(AdmissionError::Feature(_))),
+        "{mh_err:?}"
+    );
+    exec.multi_host = false;
+
+    worker.set_sleep_status(crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        ..Default::default()
+    });
+    let sleep_err = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(4),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(sleep_err, Error::Admission(AdmissionError::Conflict(_))),
+        "{sleep_err:?}"
+    );
+    let _ = worker.scheduler.cancel(low_h);
+}
+
+#[test]
+fn balloon_status_loses_geometry_on_sleep_downgrade_or_wake_failure() {
+    use crate::execution::SleepLevel::{Level1, Level2};
+    use std::time::Duration;
+
+    for (asleep, wake) in [(false, false), (true, false), (true, true)] {
+        let fixture = Fixture::new();
+        let (_tx, rx) = mpsc::sync_channel(4);
+        let mut worker = fixture.worker(rx);
+        let mut exec = SyncBalloonExecutor::new(&fixture.config);
+        let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+        *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+        worker.sync_balloon_status(controller.as_ref());
+        let timeout = Duration::from_secs(2);
+        if asleep {
+            worker.handle_sleep(&mut exec, Level1, timeout, false).unwrap();
+        }
+        assert!(worker.balloon_state.lock().unwrap().supported);
+        controller.fail_next_transition.store(true, Ordering::Release);
+        let err = if wake {
+            worker.handle_wake(&mut exec).unwrap_err()
+        } else {
+            worker.handle_sleep(&mut exec, Level2, timeout, false).unwrap_err()
+        };
+        assert!(matches!(err, Error::Execution(_)));
+        assert_eq!(
+            *worker.balloon_state.lock().unwrap(),
+            crate::execution::BalloonStatus::default()
+        );
+    }
+}
+
+#[test]
+fn worker_balloon_status_reports_unsupported_after_a_poisoning_vmm_failure() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 12;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(8);
+    let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.warm_sleep_prefixes = 3;
+    worker.sync_balloon_status(controller.as_ref());
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    let status = *worker.balloon_state.lock().unwrap();
+    assert!(status.supported);
+    assert_eq!(status.active_device_pages, 4);
+
+    // A grow whose VMM transition fails poisons the controller, which then reports no geometry.
+    controller.fail_next_transition.store(true, Ordering::Release);
+    let err = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(8),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Execution(_)), "{err:?}");
+    assert_eq!(
+        *worker.balloon_state.lock().unwrap(),
+        crate::execution::BalloonStatus {
+            warm_sleep_prefixes: 3,
+            ..Default::default()
+        },
+        "a poisoned controller must be reported unsupported, keeping the warm-sleep count"
+    );
+
+    let err = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Admission(AdmissionError::Feature(_))),
+        "{err:?}"
+    );
+    assert!(!worker.balloon_state.lock().unwrap().supported);
+}
+
+#[test]
+fn worker_balloon_shrink_retires_checkpoints_whose_snapshot_rows_alias_the_hole() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 12;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(8);
+    // Snapshot 0 aliases device pages [6..8); the other rows alias host-tier pages.
+    worker
+        .scheduler
+        .share_snapshot_pages(&[6..8, 8..10, 10..12, 9..11])
+        .unwrap();
+    let controller = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.sync_balloon_status(controller.as_ref());
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    let mut next_fence = 1u64;
+    let h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![40; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut checkpoint = None;
+    while let Some(plan) = worker.scheduler.plan() {
+        let f = Fence(next_fence);
+        next_fence += 1;
+        worker.scheduler.commit(&plan, f).unwrap();
+        let recs = match plan.kind {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                completion(&worker, &plan, f.0, None).records
+            }
+            GraphKind::Prefill | GraphKind::Decode => {
+                completion(&worker, &plan, f.0, Some(9)).records
+            }
+            other => panic!("unexpected graph kind {other:?}"),
+        };
+        for out in worker
+            .scheduler
+            .complete(f, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, f).unwrap();
+        }
+        if worker.scheduler.request(h).unwrap().phase == RequestPhase::Finishing {
+            checkpoint = worker.scheduler.finish(h).unwrap();
+            break;
+        }
+    }
+    let checkpoint = checkpoint.expect("request must publish a checkpoint");
+    let snapshot = worker.scheduler.cache().checkpoint(checkpoint).unwrap().snapshot();
+    assert_eq!(snapshot, crate::cache::SnapshotId(0));
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(checkpoint)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .all(|p| p.0 < 4),
+        "only the snapshot row may alias the hole"
+    );
+    exec.fence = next_fence;
+
+    // Hole [4..8) intersects snapshot 0, whose row cannot migrate: the drain must retire the
+    // owning checkpoint and withhold the snapshot before the VMM unmaps the hole.
+    let shrunk = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(shrunk.active_device_pages, 4);
+    assert!(worker.scheduler.cache().checkpoint(checkpoint).is_err());
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 4);
+    assert_eq!(worker.scheduler.ballooned_snapshot_count(), 1);
+    assert_eq!(worker.scheduler.free_snapshot_count(), 3);
+
+    let grown = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(8),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(grown.active_device_pages, 8);
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 0);
+    assert_eq!(worker.scheduler.ballooned_snapshot_count(), 0);
+    assert_eq!(worker.scheduler.free_snapshot_count(), 4);
+}
+
+#[test]
+fn worker_warm_index_sleep_flushes_publications_and_preserves_prefix_lineage() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller.clone());
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    let mut next_fence = 1u64;
+    let h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![77; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    while let Some(plan) = worker.scheduler.plan() {
+        let f = Fence(next_fence);
+        next_fence += 1;
+        worker.scheduler.commit(&plan, f).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(9);
+        let recs = completion(&worker, &plan, f.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(f, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, f).unwrap();
+        }
+    }
+    let _cp = worker.scheduler.finish(h).unwrap().unwrap();
+    assert_eq!(worker.scheduler.resident_prefix_keys().len(), 1);
+
+    let sleep_rep = worker
+        .handle_sleep(
+            &mut exec,
+            crate::execution::SleepLevel::Level1,
+            std::time::Duration::from_secs(2),
+            true,
+        )
+        .unwrap();
+    assert_eq!(sleep_rep.warm_preserved_checkpoints, 1);
+    assert_eq!(worker.balloon_state.lock().unwrap().warm_sleep_prefixes, 1);
+    assert!(
+        !fake_store(&mut worker).stored.is_empty(),
+        "warm-index sleep must flush pending publications to attached host store before unmapping VRAM"
+    );
+
+    let wake_rep = worker.handle_wake(&mut exec).unwrap();
+    assert_eq!(wake_rep.warm_preserved_checkpoints, 1);
+    assert_eq!(worker.balloon_state.lock().unwrap().warm_sleep_prefixes, 0);
+
+    let cold_rep = worker
+        .handle_sleep(
+            &mut exec,
+            crate::execution::SleepLevel::Level1,
+            std::time::Duration::from_secs(2),
+            false,
+        )
+        .unwrap();
+    assert_eq!(cold_rep.warm_preserved_checkpoints, 0);
+    let cold_wake = worker.handle_wake(&mut exec).unwrap();
+    assert_eq!(cold_wake.warm_preserved_checkpoints, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_memory_balloon_endpoint_enforces_auth_validation_and_round_trip() {
+    use crate::execution::SleepController;
+    use crate::server::HttpState;
+    use tokio::sync::Semaphore;
+
+    let fixture = Fixture::new();
+    let (sender, _rx) = mpsc::sync_channel::<WorkerMessage>(8);
+    let (admin_tx, admin_rx) = mpsc::sync_channel::<AdminCommand>(8);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let balloon_state = Arc::new(Mutex::new(crate::execution::BalloonStatus {
+        supported: true,
+        active_device_pages: 8,
+        max_device_pages: 8,
+        active_device_bytes: 16 << 20,
+        max_device_bytes: 16 << 20,
+        reclaimed_bytes: 0,
+        page_bytes: 2 << 20,
+        granule_pages: 2,
+        warm_sleep_prefixes: 0,
+    }));
+    let mock_balloon = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    let admin_balloon = Arc::clone(&mock_balloon);
+    let admin_balloon_state = Arc::clone(&balloon_state);
+    let _admin_worker = std::thread::spawn(move || {
+        while let Ok(cmd) = admin_rx.recv() {
+            match cmd {
+                AdminCommand::Balloon {
+                    target: BalloonTarget::TargetPages(6),
+                    reply,
+                    ..
+                } => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Capacity,
+                        "out of device memory while mapping balloon chunks",
+                    )));
+                }
+                AdminCommand::Balloon { target, reply, .. } => {
+                    let geom = admin_balloon.balloon_geometry().unwrap();
+                    let raw = match target {
+                        BalloonTarget::TargetPages(p) => p,
+                        BalloonTarget::TargetBytes(b) => b.div_ceil(geom.page_bytes) as u32,
+                        BalloonTarget::DeltaBytes(d) => {
+                            let desired =
+                                (geom.active_device_bytes as i128 + d as i128).max(0) as u64;
+                            desired.div_ceil(geom.page_bytes) as u32
+                        }
+                    };
+                    let res = admin_balloon.align_balloon_pages(raw).and_then(|aligned| {
+                        let vmm = admin_balloon.balloon_device_kv(aligned)?;
+                        {
+                            let mut st = admin_balloon_state.lock().unwrap();
+                            st.active_device_pages = vmm.active_device_pages;
+                            st.active_device_bytes = vmm.active_device_bytes;
+                            st.reclaimed_bytes =
+                                st.max_device_bytes.saturating_sub(vmm.active_device_bytes);
+                        }
+                        Ok(crate::execution::BalloonOutcome {
+                            previous_device_pages: geom.active_device_pages,
+                            active_device_pages: vmm.active_device_pages,
+                            max_device_pages: geom.max_device_pages,
+                            active_device_bytes: vmm.active_device_bytes,
+                            max_device_bytes: geom.max_device_bytes,
+                            reclaimed_bytes: vmm.reclaimed_bytes,
+                            restored_bytes: vmm.restored_bytes,
+                            migrated_pages: 0,
+                            evicted_pages: 0,
+                            elapsed_ms: 1,
+                        })
+                    });
+                    let _ = reply.send(res);
+                }
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::Sleep { reply, .. } => {
+                    let _ = reply.send(Ok(SleepReport::default()));
+                }
+                AdminCommand::Wake(reply) => {
+                    let _ = reply.send(Ok(WakeReport::default()));
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        balloon_state,
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(mock_balloon);
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        max_body_bytes: 65536,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: Some("secret-balloon-key".into()),
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+    });
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str,
+                     path: &'static str,
+                     auth: Option<&'static str>,
+                     body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(token) = auth {
+                req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            }
+            req.push_str("\r\n");
+            req.push_str(body);
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (status, body.to_owned())
+        })
+        .await
+        .unwrap()
+    };
+
+    assert_eq!(send("GET", "/v1/memory/balloon", None, "").await.0, 401);
+    assert_eq!(
+        send("POST", "/v1/memory/balloon", None, r#"{"target_device_pages":4}"#)
+            .await
+            .0,
+        401
+    );
+    let error_of = |(status, body): (u16, String)| {
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        (
+            status,
+            parsed["error"]["type"].as_str().unwrap().to_owned(),
+            parsed["error"]["code"].as_str().unwrap().to_owned(),
+        )
+    };
+    assert_eq!(
+        error_of(send("POST", "/v1/memory/balloon", Some("secret-balloon-key"), "{}").await),
+        (400, "invalid_request_error".to_owned(), "invalid_request".to_owned())
+    );
+    assert_eq!(
+        error_of(
+            send(
+                "POST",
+                "/v1/memory/balloon",
+                Some("secret-balloon-key"),
+                r#"{"target_device_pages":6}"#,
+            )
+            .await
+        ),
+        (503, "server_error".to_owned(), "capacity_exhausted".to_owned())
+    );
+    assert_eq!(
+        send(
+            "POST",
+            "/v1/memory/balloon",
+            Some("secret-balloon-key"),
+            r#"{"target_kv_bytes":8388608,"delta_bytes":-4194304}"#
+        )
+        .await
+        .0,
+        400
+    );
+
+    let (st, body) = send("GET", "/v1/memory/balloon", Some("secret-balloon-key"), "").await;
+    assert_eq!(st, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["supported"], true);
+    assert_eq!(parsed["active_device_pages"], 8);
+    assert_eq!(parsed["max_device_pages"], 8);
+
+    let (st, body) = send(
+        "POST",
+        "/v1/memory/balloon",
+        Some("secret-balloon-key"),
+        r#"{"target_device_pages":4}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert!(*state.accepting.lock().unwrap());
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["active_device_pages"], 4);
+    assert_eq!(parsed["reclaimed_bytes"], 8 * 1024 * 1024);
+
+    let (st, body) = send(
+        "POST",
+        "/v1/memory/balloon",
+        Some("secret-balloon-key"),
+        r#"{"delta_bytes":8388608}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["active_device_pages"], 8);
+    assert_eq!(parsed["restored_bytes"], 8 * 1024 * 1024);
+
+    serving.abort();
+}
+
+
+#[test]
+fn worker_balloon_quiesces_outstanding_work_and_credits_only_committed_async_migrations() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct AsyncQuiesceExecutor {
+        manifest: ExecutionManifest,
+        outstanding_polls: Arc<AtomicUsize>,
+        sync_idle_calls: Arc<AtomicUsize>,
+        pending_migration: Option<(Vec<(crate::cache::PageId, crate::cache::PageId)>, usize)>,
+        fail_migration_poll: bool,
+        fence: u64,
+    }
+
+    impl RuntimeExecutor for AsyncQuiesceExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn next_fence(&self) -> Result<crate::cache::Fence> {
+            Ok(crate::cache::Fence(self.fence + 1))
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            true
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<crate::cache::Fence>> {
+            self.fence += 1;
+            Ok(Some(crate::cache::Fence(self.fence)))
+        }
+        fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+            let cur = self.outstanding_polls.load(Ordering::Acquire);
+            if cur > 0 {
+                self.outstanding_polls.store(cur - 1, Ordering::Release);
+            }
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.outstanding_polls.load(Ordering::Acquire)
+        }
+        fn supports_kv_page_migration(&self) -> bool {
+            true
+        }
+        fn start_kv_migration(
+            &mut self,
+            pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+            _priority: crate::offload::OffloadPriority,
+            _required_fence: crate::cache::Fence,
+        ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+            self.pending_migration = Some((pairs.to_vec(), 1));
+            Ok(crate::execution::kv_migration::KvMigrationStart::Pending)
+        }
+        fn poll_kv_migration(
+            &mut self,
+        ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+            let Some((_, ref mut polls_left)) = self.pending_migration else {
+                return Ok(None);
+            };
+            if *polls_left > 0 {
+                *polls_left -= 1;
+                return Ok(None);
+            }
+            let _ = self.pending_migration.take();
+            if self.fail_migration_poll {
+                return Ok(Some(crate::execution::kv_migration::KvMigrationOutcome {
+                    result: Err(Error::execution(
+                        ExecutionError::Worker,
+                        "injected async KV copy failure",
+                    )),
+                    drained: true,
+                }));
+            }
+            Ok(Some(crate::execution::kv_migration::KvMigrationOutcome {
+                result: Ok(()),
+                drained: true,
+            }))
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn synchronize_idle(&self) -> Result<()> {
+            self.sync_idle_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    struct CheckingBalloonController {
+        inner: MockBalloonController,
+        transitioning: Arc<AtomicBool>,
+        outstanding_polls: Arc<AtomicUsize>,
+        sync_idle_calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::execution::SleepController for CheckingBalloonController {
+        fn validate(&self, level: crate::execution::SleepLevel) -> Result<()> {
+            self.inner.validate(level)
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            self.inner.status()
+        }
+        fn sleep(&self, level: crate::execution::SleepLevel) -> Result<crate::execution::SleepOutcome> {
+            self.inner.sleep(level)
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            self.inner.wake()
+        }
+        fn balloon_geometry(&self) -> Option<crate::execution::BalloonVmmGeometry> {
+            self.inner.balloon_geometry()
+        }
+        fn align_balloon_pages(&self, target: u32) -> Result<u32> {
+            self.inner.align_balloon_pages(target)
+        }
+        fn balloon_device_kv(&self, target: u32) -> Result<crate::execution::BalloonVmmOutcome> {
+            assert!(self.transitioning.load(Ordering::Acquire));
+            assert_eq!(
+                self.outstanding_polls.load(Ordering::Acquire),
+                0,
+                "executor must drain to outstanding()==0 before VMM balloon PTE transition"
+            );
+            assert!(
+                self.sync_idle_calls.load(Ordering::Acquire) > 0,
+                "executor.synchronize_idle() must run before VMM balloon PTE transition"
+            );
+            self.inner.balloon_device_kv(target)
+        }
+    }
+
+    // Part A: successful async Pending migration + non-zero outstanding() quiesce.
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 8;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let transitioning = Arc::new(AtomicBool::new(false));
+    let mut worker = fixture.worker(rx);
+    worker.balloon_transitioning = Some(&transitioning);
+    let outstanding = Arc::new(AtomicUsize::new(2));
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let controller = Arc::new(CheckingBalloonController {
+        inner: MockBalloonController::new(8, 2 << 20, 2, 2),
+        transitioning: transitioning.clone(),
+        outstanding_polls: Arc::clone(&outstanding),
+        sync_idle_calls: Arc::clone(&sync_calls),
+    });
+    *worker.sleep_controller.lock().unwrap() = Some(controller);
+    let mut exec = AsyncQuiesceExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        outstanding_polls: Arc::clone(&outstanding),
+        sync_idle_calls: Arc::clone(&sync_calls),
+        pending_migration: None,
+        fail_migration_poll: false,
+        fence: 0,
+    };
+
+    // Place a ready idle checkpoint on upper pages [4..6) while keeping pages [0..4) free.
+    let spacer_a = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![1; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let spacer_b = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![11; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let upper = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![2; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    worker.scheduler.cancel(spacer_a).unwrap();
+    worker.scheduler.cancel(spacer_b).unwrap();
+    let mut f = 1u64;
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let _ = worker.scheduler.finish(upper).unwrap();
+
+    let out = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(out.active_device_pages, 4);
+    assert_eq!(out.migrated_pages, 1, "must credit exact committed async pages");
+    assert!(!transitioning.load(Ordering::Acquire));
+    assert_eq!(sync_calls.load(Ordering::Acquire), 1);
+
+    // Tiny negative delta_bytes (-1 byte) must never accidentally grow mapped pages even if
+    // rounding/alignment raises raw_target_pages above current.
+    let neg_noop = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::DeltaBytes(-1),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert!(
+        neg_noop.active_device_pages <= 4 && neg_noop.restored_bytes == 0,
+        "negative delta_bytes must never grow mapped device pages: {neg_noop:?}"
+    );
+
+    // Grow back also quiesces outstanding work before calling balloon_device_kv.
+    outstanding.store(2, Ordering::Release);
+    let grow = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(8),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(grow.active_device_pages, 8);
+    assert_eq!(sync_calls.load(Ordering::Acquire), 2);
+    assert!(!transitioning.load(Ordering::Acquire));
+
+    // Part B: async migration poll error must cleanly roll back scheduler shrink ceiling.
+    exec.fail_migration_poll = true;
+    // Create another upper checkpoint so migration runs.
+    let spacer2a = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![3; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let spacer2b = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![13; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let upper2 = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![4; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    worker.scheduler.cancel(spacer2a).unwrap();
+    worker.scheduler.cancel(spacer2b).unwrap();
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(8);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let _ = worker.scheduler.finish(upper2).unwrap();
+    let err = worker
+        .handle_balloon(
+            &mut exec,
+            BalloonTarget::TargetPages(4),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Execution(ExecutionError::Worker(_))),
+        "expected migration error, got {err:?}"
+    );
+    assert_eq!(
+        worker.scheduler.device_page_capacity(),
+        8,
+        "drain-loop error must unconditionally roll back provisional shrink ceiling"
+    );
+    assert_eq!(worker.scheduler.ballooned_device_page_count(), 0);
+}
+
+#[test]
+fn worker_warm_index_sleep_fails_closed_on_timeout_and_excludes_unstored_checkpoints() {
+    struct RejectingOrStuckStore {
+        mode_stuck: bool,
+        outbound: usize,
+    }
+
+    impl flare_selene::HostStore for RejectingOrStuckStore {
+        fn lookup(
+            &mut self,
+            _history: &dyn flare_selene::History,
+            _resident: u64,
+            _before: u64,
+        ) -> Option<flare_selene::HostHit> {
+            None
+        }
+        fn store(
+            &mut self,
+            _checkpoint: &flare_selene::PublishedCheckpoint,
+        ) -> std::result::Result<flare_selene::StoreOutcome, flare_selene::Error> {
+            if self.mode_stuck {
+                self.outbound += 1;
+                Ok(flare_selene::StoreOutcome::Queued)
+            } else {
+                Ok(flare_selene::StoreOutcome::Oversize)
+            }
+        }
+        fn fetch(
+            &mut self,
+            _hit: flare_selene::HostHit,
+            _ticket: flare_selene::InboundTicket,
+        ) -> std::result::Result<(), flare_selene::Error> {
+            Ok(())
+        }
+        fn poll(
+            &mut self,
+            _events: &mut Vec<flare_selene::StoreEvent>,
+        ) -> std::result::Result<(), flare_selene::Error> {
+            Ok(())
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            flare_selene::StoreStats {
+                outbound_in_flight: self.outbound,
+                ..Default::default()
+            }
+        }
+        fn close(&mut self) -> std::result::Result<(), flare_selene::Error> {
+            Ok(())
+        }
+    }
+
+    // 1. Oversize (never stored): warm_index sleep succeeds cleanly and reports 0 preserved keys.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.limits.snapshots = 4;
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let mut worker = fixture.worker(rx);
+        let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+        *worker.sleep_controller.lock().unwrap() = Some(controller);
+        worker.attach_store(Some(Box::new(RejectingOrStuckStore {
+            mode_stuck: false,
+            outbound: 0,
+        })));
+        let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+        let h = worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: vec![88; 64],
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let mut f = 1u64;
+        while let Some(plan) = worker.scheduler.plan() {
+            let fence = Fence(f);
+            f += 1;
+            worker.scheduler.commit(&plan, fence).unwrap();
+            let tok = matches!(plan.kind, GraphKind::Prefill).then_some(5);
+            let recs = completion(&worker, &plan, fence.0, tok).records;
+            for out in worker
+                .scheduler
+                .complete(fence, &recs, Default::default())
+                .unwrap()
+            {
+                worker.scheduler.published_output(out.request, fence).unwrap();
+            }
+        }
+        let _ = worker.scheduler.finish(h).unwrap();
+        let rep = worker
+            .handle_sleep(
+                &mut exec,
+                crate::execution::SleepLevel::Level1,
+                std::time::Duration::from_secs(1),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            rep.warm_preserved_checkpoints, 0,
+            "unstored Oversize checkpoints must not be counted as warm_preserved_checkpoints"
+        );
+    }
+
+    // 2. Stuck outbound copy-out: warm_index sleep fails closed with Conflict on timeout.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.limits.snapshots = 4;
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let mut worker = fixture.worker(rx);
+        let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+        *worker.sleep_controller.lock().unwrap() = Some(controller);
+        worker.attach_store(Some(Box::new(RejectingOrStuckStore {
+            mode_stuck: true,
+            outbound: 0,
+        })));
+        let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+        let h = worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: vec![89; 64],
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let mut f = 1u64;
+        while let Some(plan) = worker.scheduler.plan() {
+            let fence = Fence(f);
+            f += 1;
+            worker.scheduler.commit(&plan, fence).unwrap();
+            let tok = matches!(plan.kind, GraphKind::Prefill).then_some(6);
+            let recs = completion(&worker, &plan, fence.0, tok).records;
+            for out in worker
+                .scheduler
+                .complete(fence, &recs, Default::default())
+                .unwrap()
+            {
+                worker.scheduler.published_output(out.request, fence).unwrap();
+            }
+        }
+        let _ = worker.scheduler.finish(h).unwrap();
+        let err = worker
+            .handle_sleep(
+                &mut exec,
+                crate::execution::SleepLevel::Level1,
+                std::time::Duration::from_millis(20),
+                true,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Conflict(_))),
+            "expected Conflict timeout when warm_index flush stalls, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn worker_warm_index_sleep_finishes_when_idle_deferred_stores_cannot_progress_and_refuses_exports() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(MockBalloonController::new(16, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller);
+    // A full host store defers every publication with `Slabs` while no transfer is in flight,
+    // so its progress counter never advances; a peer asks for an export during the flush.
+    let mut store = FakeStore::new(None);
+    store.store_outcomes = std::iter::repeat_n(
+        flare_selene::StoreOutcome::Retry(flare_selene::StoreReason::Slabs),
+        16,
+    )
+    .collect();
+    worker.attach_store(Some(Box::new(store)));
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+
+    let h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![90; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut f = 1u64;
+    while let Some(plan) = worker.scheduler.plan() {
+        let fence = Fence(f);
+        f += 1;
+        worker.scheduler.commit(&plan, fence).unwrap();
+        let tok = matches!(plan.kind, GraphKind::Prefill).then_some(7);
+        let recs = completion(&worker, &plan, fence.0, tok).records;
+        for out in worker
+            .scheduler
+            .complete(fence, &recs, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, fence).unwrap();
+        }
+    }
+    let cp = worker.scheduler.finish(h).unwrap().unwrap();
+    let key = worker.scheduler.cache().checkpoint(cp).unwrap().prefix();
+    fake_store(&mut worker)
+        .events
+        .push_back(export_request(11, key, cp.value(), 0));
+
+    let timeout = std::time::Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    let rep = worker
+        .handle_sleep(&mut exec, crate::execution::SleepLevel::Level1, timeout, true)
+        .expect("an idle flush whose deferred stores cannot progress must not time out");
+    assert!(
+        started.elapsed() < timeout / 2,
+        "warm_index flush waited {:?} on deferred stores that cannot progress",
+        started.elapsed()
+    );
+    assert_eq!(rep.warm_preserved_checkpoints, 0);
+    let store = fake_store(&mut worker);
+    assert!(!store.stored.is_empty(), "the flush must submit the pending publication");
+    assert_eq!(
+        store.refused,
+        vec![(flare_selene::ExportId(11), flare_selene::ExportRefusal::Busy)],
+        "warm_index flush must refuse exports requested while it runs"
     );
 }

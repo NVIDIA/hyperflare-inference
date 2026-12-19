@@ -46,7 +46,9 @@ pub use diffusion_runtime::{
 };
 pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
-pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
+pub use runtime::{
+    BalloonTarget, Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport,
+};
 pub use crate::execution::{
     CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot, SleepController, SleepLevel,
     SleepOutcome, SleepStatus, WakeOutcome, WorkerState,
@@ -332,8 +334,17 @@ impl ServingRuntime {
     }
 
     fn sleep(&self, level: SleepLevel, timeout: Duration) -> Result<SleepReport> {
+        self.sleep_with_warm_index(level, timeout, false)
+    }
+
+    fn sleep_with_warm_index(
+        &self,
+        level: SleepLevel,
+        timeout: Duration,
+        warm_index: bool,
+    ) -> Result<SleepReport> {
         match self {
-            Self::Text { model, .. } => model.sleep(level, timeout),
+            Self::Text { model, .. } => model.sleep_with_warm_index(level, timeout, warm_index),
             Self::Diffusion(diffusion) => diffusion.sleep(level, timeout),
         }
     }
@@ -350,6 +361,33 @@ impl ServingRuntime {
                 Ok(())
             }
             Self::Diffusion(diffusion) => diffusion.validate_wake(),
+        }
+    }
+
+    fn cancel_balloon(&self) {
+        if let Self::Text { model, .. } = self {
+            model.cancel_balloon();
+        }
+    }
+
+    fn balloon_status(&self) -> crate::execution::BalloonStatus {
+        match self {
+            Self::Text { model, .. } => model.balloon_status(),
+            Self::Diffusion(_) => crate::execution::BalloonStatus::default(),
+        }
+    }
+
+    fn balloon_memory(
+        &self,
+        target: runtime::BalloonTarget,
+        timeout: Duration,
+    ) -> Result<crate::execution::BalloonOutcome> {
+        match self {
+            Self::Text { model, .. } => model.balloon_memory(target, timeout),
+            Self::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "live VMM KV ballooning is not supported for diffusion-only runtimes",
+            )),
         }
     }
 
@@ -959,6 +997,10 @@ impl Server {
     pub fn sleep_status(&self) -> SleepStatus {
         self.runtime.sleep_status()
     }
+    /// Current live VMM KV balloon status sampled without blocking the worker loop.
+    pub fn balloon_status(&self) -> crate::execution::BalloonStatus {
+        self.runtime.balloon_status()
+    }
     /// Evict all unpinned GPU prefix-cache checkpoints and notify any attached host store.
     pub fn reset_cache(&self) -> Result<CacheResetReport> {
         self.runtime.reset_cache()
@@ -1063,6 +1105,7 @@ impl Server {
             // Closing retains admitted permits but permanently prevents resume,
             // before the HTTP worker can observe its shutdown signal.
             self.state.ingress_slots.close();
+            self.runtime.cancel_balloon();
             let _ = self.state.shutdown_tx.send(true);
         }
         if let Some(stop) = control.stop.take() {
@@ -1153,6 +1196,7 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
         .route("/v1/wake_up", post(wake_up_handler))
+        .route("/v1/memory/balloon", get(balloon_status_handler).post(balloon_handler))
         .route("/v1/cache/reset", post(cache_reset_handler))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route("/health", get(health))
@@ -1178,73 +1222,124 @@ async fn health(State(state): State<Arc<HttpState>>) -> Response {
 }
 
 const DEFAULT_SLEEP_TIMEOUT_SECS: u64 = 30;
-const MAX_SLEEP_TIMEOUT_SECS: u64 = 3600;
+/// Maximum drain timeout for sleep and KV ballooning over HTTP and Orbit.
+pub const MAX_SLEEP_TIMEOUT_SECS: u64 = 3600;
 
-#[derive(serde::Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct SleepRequestBody {
-    level: Option<u8>,
-    timeout_seconds: Option<u64>,
+/// Keep the query allowlist, JSON field types and conflict checks in one table per route.
+macro_rules! admin_params {
+    ($query:expr, $body:expr, $($field:ident: $ty:ty => $label:literal),+ $(,)?) => {{
+        #[derive(serde::Deserialize, Default)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            $($field: Option<$ty>,)+
+        }
+        let mut params = Params::default();
+        for pair in admin_query_pairs($query) {
+            let (key, value) = pair?;
+            match key {
+                $(stringify!($field) => params.$field = Some(parse_query_value($label, value)?),)+
+                other => return Err(format!("unknown query parameter {other:?}")),
+            }
+        }
+        let body: Params = parse_admin_body($body)?;
+        $(params.$field = query_or_body($label, params.$field, body.$field)?;)+
+        params
+    }};
 }
 
 fn parse_sleep_params(
     query: Option<&str>,
     body: &[u8],
-) -> std::result::Result<(SleepLevel, Duration), String> {
-    let mut query_level: Option<u8> = None;
-    let mut query_timeout: Option<u64> = None;
-    if let Some(query) = query {
-        for pair in query.split('&').filter(|s| !s.is_empty()) {
-            let (key, val) = pair
-                .split_once('=')
-                .ok_or_else(|| format!("malformed query parameter {pair:?}"))?;
-            match key {
-                "level" => {
-                    let parsed = val
-                        .parse::<u8>()
-                        .map_err(|_| format!("invalid sleep level {val:?}"))?;
-                    query_level = Some(parsed);
-                }
-                "timeout_seconds" => {
-                    let parsed = val
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid timeout_seconds {val:?}"))?;
-                    query_timeout = Some(parsed);
-                }
-                other => return Err(format!("unknown query parameter {other:?}")),
-            }
-        }
+) -> std::result::Result<(SleepLevel, Duration, bool), String> {
+    let params = admin_params!(query, body,
+        level: u8 => "sleep level",
+        timeout_seconds: u64 => "timeout_seconds",
+        warm_index: bool => "warm_index",
+    );
+    let level = SleepLevel::from_u8(params.level.unwrap_or(1)).map_err(|e| e.to_string())?;
+    Ok((
+        level,
+        admin_timeout(params.timeout_seconds)?,
+        params.warm_index.unwrap_or(false),
+    ))
+}
+
+fn parse_balloon_params(
+    query: Option<&str>,
+    body: &[u8],
+) -> std::result::Result<(runtime::BalloonTarget, Duration), String> {
+    let params = admin_params!(query, body,
+        target_kv_bytes: u64 => "target_kv_bytes",
+        delta_bytes: i64 => "delta_bytes",
+        target_device_pages: u32 => "target_device_pages",
+        timeout_seconds: u64 => "timeout_seconds",
+    );
+    let target = runtime::BalloonTarget::from_fields(
+        params.target_kv_bytes,
+        params.delta_bytes,
+        params.target_device_pages,
+    )?;
+    Ok((target, admin_timeout(params.timeout_seconds)?))
+}
+
+/// Splits an administration route's query string into `key=value` pairs.
+fn admin_query_pairs(
+    query: Option<&str>,
+) -> impl Iterator<Item = std::result::Result<(&str, &str), String>> {
+    query
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            pair.split_once('=')
+                .ok_or_else(|| format!("malformed query parameter {pair:?}"))
+        })
+}
+
+fn parse_query_value<T: std::str::FromStr>(
+    name: &str,
+    value: &str,
+) -> std::result::Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid {name} {value:?}"))
+}
+
+/// Decodes an administration route's JSON body; an empty or whitespace-only body sets no
+/// fields.
+fn parse_admin_body<T: serde::de::DeserializeOwned + Default>(
+    body: &[u8],
+) -> std::result::Result<T, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
     }
-    let body_req: SleepRequestBody = if body.iter().all(u8::is_ascii_whitespace) {
-        SleepRequestBody::default()
-    } else {
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?
-    };
-    if let (Some(q), Some(b)) = (query_level, body_req.level)
-        && q != b
-    {
-        return Err(format!(
-            "conflicting sleep level between query ({q}) and body ({b})"
-        ));
+    serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))
+}
+
+/// Merges a parameter accepted in both the query string and the JSON body, which must agree
+/// when both give it.
+fn query_or_body<T: PartialEq + std::fmt::Display>(
+    name: &str,
+    query: Option<T>,
+    body: Option<T>,
+) -> std::result::Result<Option<T>, String> {
+    match (query, body) {
+        (Some(q), Some(b)) if q != b => Err(format!(
+            "conflicting {name} between query ({q}) and body ({b})"
+        )),
+        (query, body) => Ok(query.or(body)),
     }
-    if let (Some(q), Some(b)) = (query_timeout, body_req.timeout_seconds)
-        && q != b
-    {
-        return Err(format!(
-            "conflicting timeout_seconds between query ({q}) and body ({b})"
-        ));
-    }
-    let raw_level = query_level.or(body_req.level).unwrap_or(1);
-    let level = SleepLevel::from_u8(raw_level).map_err(|e| e.to_string())?;
-    let timeout_secs = query_timeout
-        .or(body_req.timeout_seconds)
-        .unwrap_or(DEFAULT_SLEEP_TIMEOUT_SECS);
+}
+
+/// Applies the administration `timeout_seconds` default and range.
+fn admin_timeout(timeout_secs: Option<u64>) -> std::result::Result<Duration, String> {
+    let timeout_secs = timeout_secs.unwrap_or(DEFAULT_SLEEP_TIMEOUT_SECS);
     if !(1..=MAX_SLEEP_TIMEOUT_SECS).contains(&timeout_secs) {
         return Err(format!(
             "timeout_seconds must be between 1 and {MAX_SLEEP_TIMEOUT_SECS}"
         ));
     }
-    Ok((level, Duration::from_secs(timeout_secs)))
+    Ok(Duration::from_secs(timeout_secs))
 }
 
 /// Poll whether paused HTTP ingress has drained:
@@ -1336,7 +1431,7 @@ async fn sleep_handler(
     uri: Uri,
     body: axum::body::Bytes,
 ) -> Response {
-    let (level, timeout) = match parse_sleep_params(uri.query(), &body) {
+    let (level, timeout, warm_index) = match parse_sleep_params(uri.query(), &body) {
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
@@ -1379,7 +1474,11 @@ async fn sleep_handler(
     let result = tokio::spawn(async move {
         let _admin = admin;
         let runtime = sleep_state.runtime.clone();
-        match tokio::task::spawn_blocking(move || runtime.sleep(level, remaining)).await {
+        match tokio::task::spawn_blocking(move || {
+            runtime.sleep_with_warm_index(level, remaining, warm_index)
+        })
+        .await
+        {
             Ok(Ok(report)) => Ok(report),
             Ok(Err(err)) => {
                 restore_sleep_paused_admission(&sleep_state);
@@ -1404,6 +1503,7 @@ async fn sleep_handler(
             "host_backup_bytes": report.host_backup_bytes,
             "evicted_checkpoints": report.evicted_checkpoints,
             "evicted_pages": report.evicted_pages,
+            "warm_preserved_checkpoints": report.warm_preserved_checkpoints,
             "elapsed_ms": started.elapsed().as_millis() as u64,
         }))
         .into_response(),
@@ -1449,6 +1549,7 @@ async fn wake_up_handler(
             "is_sleeping": false,
             "level": Value::Null,
             "restored_bytes": report.restored_bytes,
+            "warm_preserved_checkpoints": report.warm_preserved_checkpoints,
             "elapsed_ms": elapsed.as_millis() as u64,
         }))
         .into_response(),
@@ -1458,6 +1559,58 @@ async fn wake_up_handler(
             "wake task panicked before completion",
         ),
     }
+}
+
+async fn balloon_status_handler(State(state): State<Arc<HttpState>>) -> Response {
+    if !state.runtime.healthy() {
+        return admin_failure(&Error::admission(
+            AdmissionError::Unavailable,
+            "prepared model runtime is unavailable",
+        ));
+    }
+    Json(state.runtime.balloon_status()).into_response()
+}
+
+async fn balloon_handler(
+    State(state): State<Arc<HttpState>>,
+    uri: Uri,
+    body: axum::body::Bytes,
+) -> Response {
+    let (target, timeout) = match parse_balloon_params(uri.query(), &body) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            return admin_failure(&Error::admission(AdmissionError::Invalid, message));
+        }
+    };
+    let panicked =
+        || Error::execution(ExecutionError::Worker, "balloon task panicked before completion");
+    let balloon_state = state.clone();
+    let result = tokio::spawn(async move {
+        let _admin = balloon_state.admin_lock.clone().lock_owned().await;
+        if *balloon_state.shutdown_tx.borrow() || !balloon_state.runtime.healthy() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prepared model runtime is unavailable",
+            ));
+        }
+        let runtime = balloon_state.runtime.clone();
+        tokio::task::spawn_blocking(move || runtime.balloon_memory(target, timeout))
+            .await
+            .unwrap_or_else(|_| Err(panicked()))
+    })
+    .await
+    .unwrap_or_else(|_| Err(panicked()));
+    match result {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(err) => admin_failure(&err),
+    }
+}
+
+/// Administration error response carrying the HTTP status, error `type`, and `code` that
+/// `failure` maps to (for example `invalid_request`, `unsupported_feature`, `conflict`, or
+/// `capacity_exhausted`).
+fn admin_failure(failure: &Error) -> Response {
+    (status(failure), Json(protocol::Protocol::Chat.failure(failure))).into_response()
 }
 
 async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
@@ -2317,12 +2470,15 @@ mod observation_tests {
             .unwrap_err();
         assert!(err.contains("conflicting timeout_seconds"), "{err}");
 
-        let (level, timeout) = parse_sleep_params(
+        let (level, timeout, warm_index) = parse_sleep_params(
             Some("level=2&timeout_seconds=45"),
             br#"{"level":2,"timeout_seconds":45}"#,
         )
         .unwrap();
         assert_eq!(level, SleepLevel::Level2);
         assert_eq!(timeout, Duration::from_secs(45));
+        assert!(!warm_index, "warm_index must default to false");
+        let (_, _, warm) = parse_sleep_params(Some("warm_index=true"), b"").unwrap();
+        assert!(warm);
     }
 }
