@@ -243,6 +243,24 @@ pub fn prepare_output(
     structured: bool,
     delimiters: &[(u32, String)],
 ) -> Result<crate::output::OutputConfig> {
+    prepare_output_state(
+        config, frontend, rendered, messages, options, structured, delimiters,
+    )
+    .map(|(output, _)| output)
+}
+
+/// [`prepare_output`], plus whether the open assistant turn of the prompt already closed
+/// reasoning (a thinking-off template, or a continued message past its reasoning). The flag
+/// uses the same provenance as the output start: template-written text, or control tokens.
+pub fn prepare_output_state(
+    config: &ModelConfig,
+    frontend: &Frontend,
+    rendered: &RenderedPrompt,
+    messages: &[Value],
+    options: &Map<String, Value>,
+    structured: bool,
+    delimiters: &[(u32, String)],
+) -> Result<(crate::output::OutputConfig, bool)> {
     let syntax = &config.contract.frontend;
     let effective = |name: &str| {
         options
@@ -293,6 +311,11 @@ pub fn prepare_output(
             })
         })
     });
+    let mut closed = !reasoning
+        && syntax
+            .reasoning
+            .as_ref()
+            .is_some_and(|r| resumed.is_some_and(|from| find_last(&r.close, from).is_some()));
     if let Some(r) = syntax
         .reasoning
         .as_ref()
@@ -310,9 +333,13 @@ pub fn prepare_output(
                 .rposition(|tokens| tokens == ids))
         };
         let opened = last_marker(&r.open)?;
-        let closed = last_marker(&r.close)?;
+        let closed_at = last_marker(&r.close)?;
+        let turn_closed = closed;
+        closed = open_assistant
+            && turn_closed
+            && closed_at.is_some_and(|close| opened.is_none_or(|open| close > open));
         reasoning =
-            open_assistant && opened.is_some_and(|open| closed.is_none_or(|close| open > close));
+            open_assistant && opened.is_some_and(|open| closed_at.is_none_or(|close| open > close));
     }
     let tools = options
         .get("tools")
@@ -372,14 +399,17 @@ pub fn prepare_output(
                     boundaries.push(ids);
                 }
             }
-            crate::output::delimited_args::prompt_start(
+            let (start, prompt_closed) = crate::output::delimited_args::prompt_reasoning(
                 &rendered.token_ids,
                 &control_tokens,
                 &boundaries,
                 &r.open,
                 &r.close,
-            )
+            );
+            closed = prompt_closed;
+            start
         } else {
+            closed = false;
             crate::output::tagged::OutputStart::Content
         }
     } else if recipient && !open_assistant {
@@ -410,7 +440,7 @@ pub fn prepare_output(
     } else {
         crate::output::tagged::OutputStart::Content
     };
-    Ok(crate::output::OutputConfig {
+    let output = crate::output::OutputConfig {
         syntax: syntax.clone(),
         control_tokens,
         content: crate::output::tagged::OutputConfig {
@@ -418,7 +448,11 @@ pub fn prepare_output(
             start,
             tools,
         },
-    })
+    };
+    Ok((
+        output,
+        closed && start == crate::output::tagged::OutputStart::Content,
+    ))
 }
 
 #[cfg(test)]

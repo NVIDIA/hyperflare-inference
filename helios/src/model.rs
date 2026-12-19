@@ -34,7 +34,7 @@ pub use packing::Inputs;
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;
 #[cfg(feature = "server")]
 pub use prompt::{
-    declared_control_tokens, prepare_image_inputs, prepare_input, prepare_output, reasoning_delimiter_tokens,
+    declared_control_tokens, prepare_image_inputs, prepare_input, prepare_output, prepare_output_state, reasoning_delimiter_tokens,
 };
 #[cfg(feature = "server")]
 pub(crate) use prompt::validate_conditioned_inputs;
