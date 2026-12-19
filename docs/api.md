@@ -1058,7 +1058,12 @@ Decisions protocol (`model`, text `input` or user text/`input_text` messages,
 nullable `safety_identifier` `<= 128` chars, 1–64 ordered `questions`:
 `predicate`, `choice` with 2–128 distinct string/boolean values, `score` with
 2–10 labeled levels; optional non-null `name`; 400 on unknown fields, images,
-non-user roles, or multipart). Choice/Score `confidence` is the winning label's
+non-user roles, or multipart). Question 0 runs first to seed the shared prefix
+cache, then remaining questions run in concurrent groups bounded by the model's
+active request limit and available admission slots; continuation groups wait for
+a slot while the client stays connected. Answers and errors follow question
+order, not completion order. Disconnecting cancels unfinished reads.
+Choice/Score `confidence` is the winning label's
 full-vocabulary probability (uncalibrated). Usage sums logical prompt and
 generated read tokens (`input_tokens_details.cached_tokens`,
 `output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction

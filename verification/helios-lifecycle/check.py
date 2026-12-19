@@ -434,6 +434,7 @@ def main():
             "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
             "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
             "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
+            "server::runtime::phase_tests::response_lifecycle_tests::generate_for_output_up_to_and_continuation_permit_preserve_admission_ownership",
         ]
         def run_aux(test):
             output = run([str(test_bin), test, "--exact"])
