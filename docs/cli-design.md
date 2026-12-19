@@ -600,9 +600,11 @@ Checks Linux TP readiness (`flare doctor [--gpus N[,N...]] [--json | --plain]`)
 via NVML without creating a CUDA context:
 
 - **Linux PCIe `TP > 1`** (`not_applicable` if all selected pairs have NVLink):
-  `/proc/driver/nvidia/params` (`EnablePCIERelaxedOrderingMode: 1`,
-  `EnableResizableBar: 1`, `RegistryDwords` with `ForceP2P=0x11`,
-  `RMForceP2PType=1`, `RMPcieP2PType=1` or `2`, `GrdmaPciTopoCheckOverride=1`);
+  `/proc/driver/nvidia/params` (`EnableResizableBar: 1`, `RegistryDwords` with
+  `ForceP2P=0x11`, `RMForceP2PType=1`, `RMPcieP2PType=1` or `2`,
+  `GrdmaPciTopoCheckOverride=1`; `EnablePCIERelaxedOrderingMode` is reported as
+  informational `not_applicable` because enabling PCIe Relaxed Ordering can
+  cause stale GPU-to-host reads on some platforms);
   IOMMU `off` or `identity` (`/sys/bus/pci/devices/<bdf>/iommu_group/type`,
   fallback kernel cmdline); and PCIe ACS (`0x000d`: `ReqRedir`, `CmpltRedir`,
   `UpstreamFwd`, `EgressCtrl` disabled on bridges from selected GPUs' lowest
