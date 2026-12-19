@@ -22,6 +22,72 @@ pub(crate) const ARGUMENT_MARKERS: [&str; 4] =
 
 pub struct ArgumentTags;
 impl ArgumentTags {
+    fn is_strict_call(body: &str, tools: &[Value]) -> bool {
+        let body = body.trim();
+        let split = body.find("<arg_key>").unwrap_or(body.len());
+        let name = body[..split].trim();
+        tools
+            .iter()
+            .filter_map(|tool| tool.get("function"))
+            .find(|function| function.get("name").and_then(Value::as_str) == Some(name))
+            .is_some_and(|f| f["strict"].as_bool() == Some(true))
+    }
+
+    /// True when `rest` begins a well-formed `<arg_key>...</arg_key><arg_value>` pair.
+    fn starts_next_argument(rest: &str) -> bool {
+        let Some(after_open) = rest.trim_start().strip_prefix("<arg_key>") else {
+            return false;
+        };
+        let Some((key, tail)) = after_open.split_once("</arg_key>") else {
+            return false;
+        };
+        !key.is_empty() && tail.trim_start().starts_with("<arg_value>")
+    }
+
+    /// Split a GLM argument value at its closing `</arg_value>` tag. For closed
+    /// non-strict calls, track nested `<arg_value>...</arg_value>` pairs and skip
+    /// literal `</arg_value>` occurrences inside the value when a later
+    /// `</arg_value>` cleanly ends the call or precedes the next `<arg_key>` pair,
+    /// without swallowing a subsequent malformed argument that opens `<arg_value>`
+    /// or a nested `<tool_call>`. Unclosed EOS recovery and strict calls stop at
+    /// the first `</arg_value>`.
+    fn split_arg_value_end(value: &str, strict: bool, eos: bool) -> Option<(&str, &str)> {
+        const OPEN: &str = "<arg_value>";
+        const CLOSE: &str = "</arg_value>";
+        if strict || eos {
+            return value.split_once(CLOSE);
+        }
+        let mut first = None;
+        let mut prev = 0usize;
+        let mut inner_opens = 0usize;
+        let mut skipped_outer_close = false;
+        for (at, _) in value.match_indices(CLOSE) {
+            let segment = &value[prev..at];
+            let opens = segment.matches(OPEN).count();
+            if skipped_outer_close && opens > 0 {
+                return first;
+            }
+            inner_opens += opens;
+            prev = at + CLOSE.len();
+            let after = &value[prev..];
+            if first.is_none() {
+                first = Some((&value[..at], after));
+            }
+            if after.trim_start().starts_with(Self::OPEN) {
+                return first;
+            }
+            if inner_opens > 0 {
+                inner_opens -= 1;
+                continue;
+            }
+            if after.trim().is_empty() || Self::starts_next_argument(after) {
+                return Some((&value[..at], after));
+            }
+            skipped_outer_close = true;
+        }
+        first
+    }
+
     fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Candidate> {
         let body = body.trim();
         let split = body.find("<arg_key>").unwrap_or(body.len());
@@ -82,7 +148,7 @@ impl ArgumentTags {
                 rest = next;
                 continue;
             }
-            let Some((value, tail)) = value.split_once("</arg_value>") else {
+            let Some((value, tail)) = Self::split_arg_value_end(value, strict, eos) else {
                 return Ok(Candidate::IncompleteValue);
             };
             if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
@@ -103,16 +169,27 @@ impl ToolDialect for ArgumentTags {
     const TRIM_NEWLINES: bool = false;
     const OPEN: &'static str = "<tool_call>";
     const CLOSE: &'static str = "</tool_call>";
+    const RAW_CONTENT_FALLBACK: bool = true;
 
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         match Self::parse_body(body, tools, false)? {
             Candidate::Complete(calls) => Ok(calls),
             Candidate::InJsonString => Err("incomplete JSON argument".into()),
             Candidate::IncompleteValue => Err("unterminated GLM argument value".into()),
+            Candidate::RawContent => Err("malformed GLM tool call".into()),
         }
     }
     fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
-        Self::parse_body(body, tools, false)
+        match Self::parse_body(body, tools, false) {
+            Ok(candidate) => Ok(candidate),
+            Err(error) => {
+                if Self::is_strict_call(body, tools) {
+                    Err(error)
+                } else {
+                    Ok(Candidate::RawContent)
+                }
+            }
+        }
     }
     fn scan_value_end(tail: &str) -> std::result::Result<usize, usize> {
         const CLOSE: &str = "</arg_value>";
@@ -124,7 +201,7 @@ impl ToolDialect for ArgumentTags {
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         match Self::parse_body(body, tools, true)? {
             Candidate::Complete(calls) => Ok(calls),
-            Candidate::InJsonString | Candidate::IncompleteValue => {
+            Candidate::InJsonString | Candidate::IncompleteValue | Candidate::RawContent => {
                 Err("incomplete GLM tool call".into())
             }
         }
@@ -247,6 +324,9 @@ mod tests {
             "",
             "run<arg_key></arg_key><arg_value>x</arg_value>",
             "run<arg_key>text</arg_key><arg_value>a</arg_value><arg_key>text</arg_key><arg_value>b</arg_value>",
+            "run<arg_key>text</arg_key><arg_value>a</arg_value><arg_key></arg_key><arg_value>b</arg_value>",
+            "run<arg_key>text</arg_key><arg_value>a</arg_value><arg_key>bad<arg_value>b</arg_value>",
+            "run<arg_key>text</arg_key><arg_value>a</arg_value>GARBAGE<arg_value>b</arg_value>",
             "run<arg_key>text</arg_key><arg_value>unfinished",
             "run<arg_key>x</arg_key>text",
         ] {
@@ -346,6 +426,7 @@ mod tests {
                 output
                     .apply(parser.finish(Termination::Eos).unwrap())
                     .unwrap();
+                assert_eq!(parser.consumed_bytes(), text.len(), "{text:?} split {split}");
                 output.finish().unwrap();
                 let message = output.message();
                 assert_eq!(message["content"], content, "{text:?} at {split}");
@@ -447,6 +528,7 @@ mod tests {
                 output
                     .apply(parser.finish(Termination::Eos).unwrap())
                     .unwrap();
+                assert_eq!(parser.consumed_bytes(), text.len(), "{text:?} split {split}");
                 output.finish().unwrap();
                 let message = output.message();
                 assert_eq!(
@@ -813,6 +895,7 @@ mod tests {
                 output
                     .apply(parser.finish(Termination::Eos).unwrap())
                     .unwrap();
+                assert_eq!(parser.consumed_bytes(), text.len(), "{text:?} split {split}");
                 output.finish().unwrap();
                 let message = output.message();
                 let calls = message["tool_calls"].as_array().unwrap();
@@ -933,5 +1016,167 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args["text"].as_str().unwrap(), repeated);
+    }
+
+    #[test]
+    fn non_strict_malformed_closed_calls_degrade_to_content_and_keep_streaming() {
+        let cases: &[(&str, &str, &[(&str, Value)])] = &[
+            (
+                "</think>Before.<tool_call>run<arg_key>text</arg_key>missing value tag</tool_call>After.",
+                "Before.<tool_call>run<arg_key>text</arg_key>missing value tag</tool_call>After.",
+                &[],
+            ),
+            (
+                "</think>Intro.<tool_call>run<arg_key>text</arg_key></tool_call><tool_call>run<arg_key>count</arg_key><arg_value>7</arg_value></tool_call>Tail.",
+                "Intro.<tool_call>run<arg_key>text</arg_key></tool_call>Tail.",
+                &[("run", json!({"count": 7}))],
+            ),
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>a</arg_value><arg_key>text</arg_key><arg_value>b</arg_value></tool_call>ok",
+                "<tool_call>run<arg_key>text</arg_key><arg_value>a</arg_value><arg_key>text</arg_key><arg_value>b</arg_value></tool_call>ok",
+                &[],
+            ),
+            // Valid 1st argument followed by malformed 2nd argument opening `<arg_value>` must
+            // degrade rather than swallowing the malformed 2nd argument into argument 1.
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>a</arg_value><arg_key></arg_key><arg_value>b</arg_value></tool_call>ok",
+                "<tool_call>run<arg_key>text</arg_key><arg_value>a</arg_value><arg_key></arg_key><arg_value>b</arg_value></tool_call>ok",
+                &[],
+            ),
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>a</arg_value><arg_key>bad<arg_value>b</arg_value></tool_call>ok",
+                "<tool_call>run<arg_key>text</arg_key><arg_value>a</arg_value><arg_key>bad<arg_value>b</arg_value></tool_call>ok",
+                &[],
+            ),
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>a</arg_value>GARBAGE<arg_value>b</arg_value></tool_call>ok",
+                "<tool_call>run<arg_key>text</arg_key><arg_value>a</arg_value>GARBAGE<arg_value>b</arg_value></tool_call>ok",
+                &[],
+            ),
+        ];
+        for &(text, expected_content, expected_calls) in cases {
+            for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                let mut parser = ArgumentTagOutput::new(config());
+                let mut output = Accumulator::new("fallback".into());
+                let mut composer = String::new();
+                for part in [&text[..split], &text[split..]] {
+                    composer.push_str(part);
+                    let events = parser.push(Input::Text(part)).unwrap();
+                    let mut spans = parser.content_spans().into_iter();
+                    for event in &events {
+                        if let crate::output::Event::Content(fragment) = event {
+                            let range = spans.next().flatten().expect("content span missing");
+                            assert_eq!(&composer[range], fragment, "{text:?} split {split}");
+                        }
+                    }
+                    output.apply(events).unwrap();
+                }
+                output
+                    .apply(parser.finish(Termination::Eos).unwrap())
+                    .unwrap();
+                assert_eq!(parser.consumed_bytes(), text.len(), "{text:?} split {split}");
+                output.finish().unwrap();
+                let message = output.message();
+                assert_eq!(
+                    message["content"].as_str(),
+                    Some(expected_content),
+                    "{text:?} split {split}"
+                );
+                let actual_calls = message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                assert_eq!(
+                    actual_calls.len(),
+                    expected_calls.len(),
+                    "{text:?} split {split}"
+                );
+                for ((name, expected_args), call) in expected_calls.iter().zip(actual_calls.iter())
+                {
+                    assert_eq!(call["function"]["name"], *name);
+                    let args: Value =
+                        serde_json::from_str(call["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(&args, expected_args);
+                }
+            }
+        }
+
+        // Strict tools still fail closed on malformed closed envelopes.
+        let strict_tools = vec![json!({"type":"function", "function": {
+            "name":"strict_run", "strict":true,
+            "parameters":{"type":"object", "additionalProperties":false, "required":["text"],
+                "properties":{"text":{"type":"string"}}}
+        }})];
+        let mut strict_parser = ArgumentTagOutput::new(OutputConfig {
+            tools: strict_tools,
+            ..config()
+        });
+        let strict_err = strict_parser
+            .push(Input::Text(
+                "</think><tool_call>strict_run<arg_key>text</arg_key>missing value tag</tool_call>",
+            ))
+            .unwrap_err();
+        assert!(
+            strict_err.to_string().contains("GLM argument requires a value tag"),
+            "{strict_err}"
+        );
+
+        // Finishing while still inside Mode::Tool (OutputLimit / UserStop) advances consumed_bytes().
+        for cause in [Termination::OutputLimit, Termination::UserStop] {
+            let truncated = "</think><tool_call>run<arg_key>text</arg_key><arg_value>partial";
+            let mut parser = ArgumentTagOutput::new(config());
+            let _ = parser.push(Input::Text(truncated)).unwrap();
+            assert!(parser.consumed_bytes() < truncated.len());
+            let _ = parser.finish(cause).unwrap();
+            assert_eq!(parser.consumed_bytes(), truncated.len(), "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn non_strict_literal_arg_value_close_tag_inside_payload_parses_across_splits() {
+        let cases: &[(&str, Value)] = &[
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>before </arg_value> after</arg_value></tool_call>",
+                json!({"text": "before </arg_value> after"}),
+            ),
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>snippet </arg_value> <arg_key>fake</arg_key> prose</arg_value><arg_key>count</arg_key><arg_value>3</arg_value></tool_call>",
+                json!({"text": "snippet </arg_value> <arg_key>fake</arg_key> prose", "count": 3}),
+            ),
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>balanced <arg_value>foo</arg_value> here</arg_value></tool_call>",
+                json!({"text": "balanced <arg_value>foo</arg_value> here"}),
+            ),
+            (
+                "</think><tool_call>run<arg_key>text</arg_key><arg_value>one <arg_value>a</arg_value> two <arg_value>b</arg_value></arg_value><arg_key>count</arg_key><arg_value>2</arg_value></tool_call>",
+                json!({"text": "one <arg_value>a</arg_value> two <arg_value>b</arg_value>", "count": 2}),
+            ),
+        ];
+        for &(text, ref expected_args) in cases {
+            for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                let mut parser = ArgumentTagOutput::new(config());
+                let mut output = Accumulator::new("literal-arg-close".into());
+                for part in [&text[..split], &text[split..]] {
+                    output
+                        .apply(parser.push(Input::Text(part)).unwrap())
+                        .unwrap();
+                }
+                output
+                    .apply(parser.finish(Termination::Eos).unwrap())
+                    .unwrap();
+                assert_eq!(parser.consumed_bytes(), text.len(), "{text:?} split {split}");
+                output.finish().unwrap();
+                let message = output.message();
+                let calls = message["tool_calls"].as_array().unwrap();
+                assert_eq!(calls.len(), 1, "{text:?} split {split}");
+                assert_eq!(calls[0]["function"]["name"], "run");
+                let args: Value =
+                    serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap())
+                        .unwrap();
+                assert_eq!(&args, expected_args, "{text:?} split {split}");
+            }
+        }
     }
 }

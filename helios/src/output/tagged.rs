@@ -34,6 +34,9 @@ pub enum Candidate {
     InJsonString,
     /// Apparent closing tag appeared inside an open non-JSON argument value.
     IncompleteValue,
+    /// Closed non-strict envelope could not be parsed as a tool call; emit the
+    /// raw envelope text as assistant content instead of aborting the stream.
+    RawContent,
 }
 
 pub trait ToolDialect {
@@ -46,6 +49,10 @@ pub trait ToolDialect {
     /// True when the entire tool body is a single JSON value, so `TaggedTools` tracks
     /// JSON string boundaries incrementally in O(n) rather than rescanning from byte 0.
     const JSON_BODY: bool = false;
+    /// True when `parse_candidate` may return `Candidate::RawContent` for closed
+    /// malformed non-strict envelopes so `TaggedOutput` retains byte spans while
+    /// buffering the tool envelope.
+    const RAW_CONTENT_FALLBACK: bool = false;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
     /// Evaluates whether `body` before a candidate closing tag completes a call,
     /// sits inside an open JSON string (`Candidate::InJsonString`), or sits inside
@@ -338,7 +345,7 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
         if self.buffer.len() > 1024 * 1024 {
             return Err("tool call exceeds the 1 MiB parser bound".into());
         }
-        let calls = loop {
+        let events = loop {
             if self.in_json_string {
                 while self.search_from < self.buffer.len() {
                     let b = self.buffer.as_bytes()[self.search_from];
@@ -425,14 +432,23 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                     self.in_value = false;
                     self.escaped = false;
                     self.outer_closed = outer_closed;
-                    break calls;
+                    break self.emit_calls(calls);
+                }
+                Candidate::RawContent => {
+                    let raw: String = self.buffer.drain(..self.search_from).collect();
+                    self.search_from = 0;
+                    self.in_json_string = false;
+                    self.in_value = false;
+                    self.escaped = false;
+                    self.outer_closed = outer_closed;
+                    break vec![Event::Content(raw)];
                 }
                 Candidate::InJsonString => self.in_json_string = true,
                 Candidate::IncompleteValue => self.in_value = true,
             }
         };
         Ok(Progress {
-            events: self.emit_calls(calls),
+            events,
             remainder: Some(std::mem::take(&mut self.buffer)),
         })
     }
@@ -476,6 +492,8 @@ pub struct TaggedOutput<D: ToolDialect> {
     tool_close: String,
     reasoning: ThinkReasoning<D>,
     tool: Option<TaggedTools<D>>,
+    tool_start: usize,
+    tool_open_prefix: String,
     calls: usize,
     finishing: bool,
     delimiter_tokens: Vec<(u32, String)>,
@@ -583,6 +601,8 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
                 tools: definitions,
                 index: 0,
             }),
+            tool_start: 0,
+            tool_open_prefix: String::new(),
             calls: 0,
             finishing: false,
             delimiter_tokens: vec![],
@@ -608,6 +628,9 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
         self.spans.clone()
     }
     fn consumed_bytes(&self) -> usize {
+        if D::RAW_CONTENT_FALLBACK && self.tool.is_some() {
+            return self.tool_start;
+        }
         // Nested reasoning/tool buffers cannot become content, even before their close marker.
         self.received - self.buffer.len()
     }
@@ -661,7 +684,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
             self.buffer.clear();
             return match self.mode {
                 Mode::Reasoning => self.reasoning.finish(cause),
-                Mode::Tool => self.tool.as_mut().unwrap().finish(cause),
+                Mode::Tool => self.tool.take().unwrap().finish(cause),
                 _ => Ok(vec![]),
             };
         }
@@ -671,7 +694,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
         match self.mode {
             Mode::Reasoning => output.extend(self.reasoning.finish(cause)?),
             Mode::Tool => {
-                let events = self.tool.as_mut().unwrap().finish(cause)?;
+                let events = self.tool.take().unwrap().finish(cause)?;
                 self.calls += events
                     .iter()
                     .filter(|event| matches!(event, Event::ToolBegin { .. }))
@@ -727,12 +750,30 @@ impl<D: ToolDialect> TaggedOutput<D> {
                     } else {
                         self.tool.as_mut().unwrap().push(Input::Text(&text))?
                     };
-                    self.calls += progress
-                        .events
-                        .iter()
-                        .filter(|event| matches!(event, Event::ToolBegin { .. }))
-                        .count();
-                    output.extend(progress.events);
+                    if !reasoning {
+                        for event in progress.events {
+                            match event {
+                                Event::Content(body) => {
+                                    let mut full = String::with_capacity(
+                                        self.tool_open_prefix.len() + body.len(),
+                                    );
+                                    full.push_str(&self.tool_open_prefix);
+                                    full.push_str(&body);
+                                    self.spans
+                                        .push(Some(self.tool_start..self.tool_start + full.len()));
+                                    output.push(Event::Content(full));
+                                }
+                                other => {
+                                    if matches!(other, Event::ToolBegin { .. }) {
+                                        self.calls += 1;
+                                    }
+                                    output.push(other);
+                                }
+                            }
+                        }
+                    } else {
+                        output.extend(progress.events);
+                    }
                     let Some(remainder) = progress.remainder else {
                         return Ok(output);
                     };
@@ -895,6 +936,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             self.spans.push(Some(start..start + prefix.len()));
                             output.push(Event::Content(prefix.to_owned()));
                         }
+                        let marker_start = self.received - self.buffer.len() + at;
                         self.buffer.drain(
                             ..at + if bare_function {
                                 0
@@ -906,6 +948,12 @@ impl<D: ToolDialect> TaggedOutput<D> {
                         );
                         self.mode = if tool { Mode::Tool } else { Mode::Reasoning };
                         if tool {
+                            self.tool_start = marker_start;
+                            self.tool_open_prefix = if bare_function {
+                                String::new()
+                            } else {
+                                self.tool_open.clone()
+                            };
                             self.tool = Some(TaggedTools {
                                 dialect: std::marker::PhantomData,
                                 buffer: String::new(),
