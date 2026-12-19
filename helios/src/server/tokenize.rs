@@ -99,8 +99,8 @@ fn validate_body(body: &Value, opts: &Options) -> Result<()> {
         if opts.add_special_tokens == Some(true) {
             return Err("add_special_tokens is not supported for chat requests; the chat template owns special tokens".into());
         }
-        // Only fields the shared Chat pipeline reads: `thinking`, `include`,
-        // and `max_output_tokens` belong to the Messages and Responses
+        // Only fields the shared Chat pipeline reads: `include` and
+        // `max_output_tokens` belong to the Messages and Responses
         // protocols and are rejected by name here; `metadata` is parsed by
         // the pipeline but only echoes in the response, so it never changes
         // the count.
@@ -108,7 +108,8 @@ fn validate_body(body: &Value, opts: &Options) -> Result<()> {
             if !matches!(
                 name.as_str(),
                 "model" | "messages" | "tools" | "tool_choice" | "response_format"
-                    | "thinking_token_budget" | "reasoning_effort" | "chat_template_kwargs"
+                    | "thinking_token_budget" | "reasoning_effort" | "thinking" | "reasoning"
+                    | "chat_template_kwargs"
                     | "add_generation_prompt" | "continue_final_message" | "add_special_tokens"
                     | "return_token_strs" | "max_tokens" | "max_completion_tokens" | "metadata"
                     | "chat_template" | "mm_processor_kwargs" | "media_io_kwargs" | "truncation"
