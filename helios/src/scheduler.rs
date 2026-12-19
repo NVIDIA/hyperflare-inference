@@ -191,7 +191,7 @@ pub struct SchedulerCapabilities {
 pub struct SchedulerStats {
     pub cache_lookups: u64,
     pub cache_hits: u64,
-    /// Prompt tokens of admitted requests offered to GPU prefix lookups.
+    /// Prompt tokens offered to GPU prefix lookups at scheduler slot assignment.
     pub cache_lookup_tokens: u64,
     pub reused_tokens: u64,
     pub snapshot_publications: u64,
@@ -480,6 +480,11 @@ impl LiveRequest {
     }
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
+    }
+    /// GPU match before a host restore. Prompt scoring skips the lookup.
+    #[cfg(feature = "server")]
+    pub(crate) fn admission_gpu_prefix_tokens(&self) -> Option<u64> {
+        (!self.prompt_logprobs).then_some(self.admission_reused_tokens - self.inbound_reused_tokens)
     }
     pub(super) fn initial_prefill_tokens(&self) -> usize {
         self.prompt_tokens
@@ -3118,7 +3123,7 @@ impl RequestScheduler {
             lookup,
             core_parameters,
         } = plan;
-        // Lookups count once per admitted request, not per attempt of a waiting one.
+        // Count slot assignments even if the worker later rolls one back during input setup.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let looked_up = if spec.prompt_logprobs { 0 } else { spec.prompt.len() as u64 };
         let page_tokens = self.capabilities.page_tokens as u64;
