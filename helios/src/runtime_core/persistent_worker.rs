@@ -1163,6 +1163,26 @@ impl GreenContextPartition {
         Ok(partition)
     }
 
+    /// Synchronize the worker and compute streams, each in its own green context, attempting
+    /// both even when one fails. Returns `false` when either stream fails to confirm drain. The
+    /// last synchronized green context stays current; callers restore their own context.
+    pub(super) unsafe fn synchronize_streams(&self, driver: &Driver) -> bool {
+        let mut drained = true;
+        for (context, stream) in [
+            (self.worker_context, self.worker_stream),
+            (self.compute_context, self.compute_stream),
+        ] {
+            if stream.is_null() {
+                continue;
+            }
+            // SAFETY: a non-null stream was created in its paired live green context.
+            drained &= unsafe {
+                (driver.context_set)(context) == 0 && (driver.stream_sync)(stream) == 0
+            };
+        }
+        drained
+    }
+
     /// Destroy the worker and compute streams after all work on them has drained.
     pub(super) unsafe fn destroy_streams(&mut self, driver: &Driver) {
         unsafe {
@@ -3121,6 +3141,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     address: Some(host_va),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "compute_state".into(),
@@ -3133,6 +3154,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     address: Some(device_va),
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             modules: vec![Module {
@@ -3173,6 +3195,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     functions: vec![0],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
                 Graph {
                     name: "coop_step".into(),
@@ -3183,6 +3206,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     functions: vec![1],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
                 Graph {
                     name: "cluster_step".into(),
@@ -3193,6 +3217,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     functions: vec![2],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
             ],
             // Reserve 512 MiB so CUDA honors the high fixed virtual address outside the small-VMM
@@ -3609,6 +3634,7 @@ extern "C" __global__ void step_emit_completion(
                     address: Some(host_va),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "io_buf".into(),
@@ -3621,6 +3647,7 @@ extern "C" __global__ void step_emit_completion(
                     address: Some(device_va),
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             modules: vec![Module {
@@ -3634,9 +3661,9 @@ extern "C" __global__ void step_emit_completion(
                 Function { id: 2, module: "exec_mod".into(), symbol: "step_emit_completion".into(), parameter_sizes: vec![8, 8, 8, 8], attributes: vec![] },
             ],
             graphs: vec![
-                Graph { name: "worker_spin".into(), flags: 0, resource: "g_worker".into(), node_count: 1, edge_count: 0, functions: vec![0], min_compute_sms: 0, max_cluster_size: 0 },
-                Graph { name: "startup_tune".into(), flags: 0, resource: "g_tune".into(), node_count: 1, edge_count: 0, functions: vec![1], min_compute_sms: 0, max_cluster_size: 0 },
-                Graph { name: "decode_b1".into(), flags: 0, resource: "g_decode".into(), node_count: 1, edge_count: 0, functions: vec![2], min_compute_sms: 0, max_cluster_size: 0 },
+                Graph { name: "worker_spin".into(), flags: 0, resource: "g_worker".into(), node_count: 1, edge_count: 0, functions: vec![0], min_compute_sms: 0, max_cluster_size: 0, allocations: vec![] },
+                Graph { name: "startup_tune".into(), flags: 0, resource: "g_tune".into(), node_count: 1, edge_count: 0, functions: vec![1], min_compute_sms: 0, max_cluster_size: 0, allocations: vec![] },
+                Graph { name: "decode_b1".into(), flags: 0, resource: "g_decode".into(), node_count: 1, edge_count: 0, functions: vec![2], min_compute_sms: 0, max_cluster_size: 0, allocations: vec![] },
             ],
             // Reserve 512 MiB so CUDA honors the high fixed virtual address outside the small-VMM
             // slab and va_guard's upper bookend lands outside the 512 MiB CUDA VMM granule.
@@ -3916,6 +3943,7 @@ extern "C" __global__ void worker_ignore_stop(
                 address: Some(host_va),
                 memory: Memory::MappedHost,
                 sizing: None,
+                disposable_scratch: false,
             }],
             modules: vec![Module {
                 name: "timeout_mod".into(),
@@ -3938,6 +3966,7 @@ extern "C" __global__ void worker_ignore_stop(
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             // Reserve 512 MiB so CUDA honors the high fixed virtual address outside the small-VMM
             // slab and va_guard's upper bookend lands outside the 512 MiB CUDA VMM granule.
@@ -4296,6 +4325,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     address: Some(host_va),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "compute_state".into(),
@@ -4308,6 +4338,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             modules: vec![Module {
@@ -4342,6 +4373,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     functions: [0].into_iter().collect(),
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
                 Graph {
                     name: "coop_step".into(),
@@ -4352,6 +4384,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     functions: [1].into_iter().collect(),
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
             ],
             context: Context {
@@ -4891,6 +4924,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                 address: None,
                 memory: Memory::Device,
                 sizing: None,
+                disposable_scratch: false,
             }],
             modules: vec![Module {
                 name: "compute_mod".into(),
@@ -4914,6 +4948,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                 functions: vec![0],
                 min_compute_sms,
                 max_cluster_size,
+                allocations: vec![],
             }],
             context: Context {
                 flags: 0x08,
@@ -5552,6 +5587,7 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
                         address: None,
                         memory: Memory::Device,
                         sizing: None,
+                        disposable_scratch: false,
                     }],
                     modules: vec![Module {
                         name: "m".into(),
@@ -5575,6 +5611,7 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
                         functions: vec![0],
                         min_compute_sms: min_sms,
                         max_cluster_size: max_cluster,
+                        allocations: vec![],
                     }],
                     context: Context {
                         flags: 0x08,
@@ -5672,6 +5709,267 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
         assert_eq!(slot1, 16, "fixed cooperative kernel must retain exact captured grid");
         assert!(worker.close().drained);
         drop(mixed_owner);
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU with Green Context support and nvcc"]
+    fn cuda_green_context_graph_uploads_drain_on_success_and_on_a_failed_graph() {
+        use super::super::{
+            NativeResources,
+            format::{Allocation, Context, Core, Function, Graph, Memory, Module},
+            protobuf::wire,
+        };
+        use prost::Message;
+        use std::collections::HashMap;
+
+        let driver = Driver::load().unwrap();
+        let (major, minor) = unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let attr = |code: i32| {
+                let mut val = 0;
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(&mut val, code, device),
+                    )
+                    .unwrap();
+                val
+            };
+            (attr(75), attr(76))
+        };
+        assert!(driver.green_ctx.is_some());
+        let nvcc = ["/usr/local/cuda-13.2/bin/nvcc", "/opt/cuda/bin/nvcc"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap_or("nvcc");
+        let arch = if (major, minor) == (10, 3) {
+            format!("-arch=sm_{major}{minor}a")
+        } else {
+            format!("-arch=sm_{major}{minor}")
+        };
+        let unique = format!(
+            "flare-green-upload-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let cu_path = std::env::temp_dir().join(format!("{unique}.cu"));
+        let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+        std::fs::write(
+            &cu_path,
+            r#"
+extern "C" __global__ void write_slot(int* out, int slot) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        out[slot] = slot + 100;
+    }
+}
+"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                cu_path.to_str().unwrap(),
+                "-o",
+                cubin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to execute nvcc");
+        assert!(
+            compiled.status.success(),
+            "nvcc failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let cubin_bytes = std::fs::read(&cubin_path).unwrap();
+        let _ = std::fs::remove_file(&cu_path);
+        let _ = std::fs::remove_file(&cubin_path);
+
+        let kernel_record = |slot: i32| {
+            let bytes = wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 0,
+                    grid: vec![1, 1, 1],
+                    block: vec![32, 1, 1],
+                    shared: 0,
+                    arguments: vec![
+                        wire::Blob {
+                            data: vec![0u8; 8],
+                            relocations: vec![wire::Relocation {
+                                offset: 0,
+                                target: Some(wire::Reference {
+                                    allocation: "out".into(),
+                                    offset: 0,
+                                }),
+                                kind: wire::RelocationKind::Pointer as i32,
+                            }],
+                        },
+                        wire::Blob {
+                            data: slot.to_le_bytes().to_vec(),
+                            relocations: vec![],
+                        },
+                    ],
+                    attributes: vec![],
+                    cooperative_grid_policy: 0,
+                })),
+            }
+            .encode_to_vec();
+            let mut record = (bytes.len() as u32).to_le_bytes().to_vec();
+            record.extend_from_slice(&bytes);
+            record
+        };
+        let mut blobs = HashMap::new();
+        blobs.insert("write_slot.cubin".into(), cubin_bytes);
+        blobs.insert("g_first".to_string(), kernel_record(0));
+        blobs.insert("g_second".to_string(), kernel_record(1));
+        let files = TestFiles(blobs);
+        let graph = |name: &str, resource: &str, functions: Vec<usize>| Graph {
+            name: name.into(),
+            flags: 0,
+            resource: resource.into(),
+            node_count: 1,
+            edge_count: 0,
+            functions,
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            allocations: vec![],
+        };
+        let make_core = |graphs: Vec<Graph>| Core {
+            resources: HashMap::new(),
+            architecture: [major, minor],
+            strided_initializers: vec![],
+            allocations: vec![Allocation {
+                name: "out".into(),
+                nbytes: 2 << 20,
+                alignment: 2 << 20,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: None,
+                memory: Memory::Device,
+                sizing: None,
+                disposable_scratch: false,
+            }],
+            modules: vec![Module {
+                name: "slots".into(),
+                file: "write_slot.cubin".into(),
+                globals: vec![],
+            }],
+            functions: vec![Function {
+                id: 0,
+                module: "slots".into(),
+                symbol: "write_slot".into(),
+                parameter_sizes: vec![8, 4],
+                attributes: vec![],
+            }],
+            events: vec![],
+            graphs,
+            context: Context {
+                flags: 0x08,
+                cache: 0,
+                limits: vec![],
+            },
+            reservations: vec![],
+            execution: None,
+            external_extents: vec![],
+        };
+        let load = |core: &Core| {
+            let phase = crate::startup::StartupProgress::silent().phase("Green uploads", None);
+            let mut owner =
+                unsafe { NativeResources::initialize_with_options(core, 0, true).unwrap() };
+            unsafe {
+                owner.reserve(core).unwrap();
+                owner.allocate(core, &phase).unwrap();
+                owner.load_payload(&files, core, &phase, 1).unwrap();
+                owner
+                    .prepare_kernels(&files, core, &phase, None, true)
+                    .unwrap();
+            }
+            let result = unsafe { owner.prepare_graphs(&files, core, &phase) };
+            (owner, result)
+        };
+
+        // Upload to both partitions before the third graph fails. No worker has started, so
+        // stopping a persistent worker cannot account for either stream's completion.
+        let mut broken = make_core(vec![
+            graph("first", "g_first", vec![0]),
+            graph("second", "g_second", vec![0]),
+            graph("invalid", "g_first", vec![]),
+        ]);
+        broken.allocations.push(Allocation {
+            name: "stop_flag".into(),
+            memory: Memory::MappedHost,
+            address: Some(0xc30_0000_0000),
+            nbytes: 2 << 20,
+            alignment: 2 << 20,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            sizing: None,
+            disposable_scratch: false,
+        });
+        broken.execution = Some(wire::Execution {
+            persistent_workers: vec![wire::PersistentWorker {
+                graph: "first".into(),
+                worker_sm_count: 8,
+                stop_flag: Some(wire::Reference {
+                    allocation: "stop_flag".into(),
+                    offset: 0,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (mut failed, result) = load(&broken);
+        let error = result.expect_err("graph launching an unindexed kernel must fail").to_string();
+        assert!(error.contains("absent from its dependency index"), "{error}");
+        let partition = failed.green_partition.as_ref().unwrap();
+        assert_eq!(failed.names, ["first", "second"]);
+        unsafe {
+            for stream in [partition.worker_stream, partition.compute_stream] {
+                assert!(!stream.is_null());
+                assert_eq!((driver.stream_query)(stream), 0);
+            }
+        }
+        // Teardown synchronizes the green-context streams before destroying them.
+        assert!(failed.drain_execution_context());
+        drop(failed);
+        // A failed graph can leave its partition current. Teardown must clear it before reload.
+        unsafe {
+            let mut current = std::ptr::null_mut();
+            driver
+                .check("cuCtxGetCurrent", (driver.context_get)(&mut current))
+                .unwrap();
+            assert!(current.is_null());
+        }
+
+        // Both graphs replay after reloading the valid catalog.
+        let (owner, result) = load(&make_core(vec![
+            graph("first", "g_first", vec![0]),
+            graph("second", "g_second", vec![0]),
+        ]));
+        result.unwrap();
+        let worker = unsafe { crate::ReplayWorker::new(owner.graph_bundle(), 2).unwrap() };
+        for index in 0..2 {
+            worker.submit(index, 1).unwrap();
+            let completion = worker
+                .poll(std::time::Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert!(completion.error.is_none(), "{:?}", completion.error);
+        }
+        assert!(worker.close().drained);
+        let out = owner.download("out").unwrap();
+        assert_eq!(i32::from_le_bytes(out[0..4].try_into().unwrap()), 100);
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), 101);
+        drop(owner);
     }
 
     #[test]

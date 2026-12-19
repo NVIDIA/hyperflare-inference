@@ -715,6 +715,53 @@ impl RequestScheduler {
         .and_then(|ids| ids.first().copied())
     }
 
+    pub(super) fn available_snapshot_for_permanent(
+        &self,
+        keep_writable: usize,
+        keep_permanent: usize,
+    ) -> Option<SnapshotId> {
+        if keep_permanent == 0 || self.elastic_pages == 0 {
+            return self.available_snapshot(keep_writable);
+        }
+        let free_writable = self.free_writable_page_count();
+        let free_permanent = self.free_permanent_pages;
+        if free_writable < keep_writable || free_permanent < keep_permanent {
+            return None;
+        }
+        let writable_budget = free_writable - keep_writable;
+        let permanent_budget = free_permanent - keep_permanent;
+        let writable_limit = self.writable_page_limit();
+        let perm_limit = self.permanent_device_pages as usize;
+        if self.snapshot_pages.is_empty() {
+            return self.free_snapshots.iter().next().copied();
+        }
+        let backing = self.free_backing();
+        let mut best: Option<(usize, SnapshotId)> = None;
+        for &id in &self.free_snapshots {
+            let range = self.snapshot_pages.get(id.0 as usize).cloned().unwrap_or(0..0);
+            let mut excl_writable = 0usize;
+            let mut excl_permanent = 0usize;
+            for page in range {
+                let idx = page as usize;
+                if idx < backing.len() && backing[idx] {
+                    if idx < writable_limit {
+                        excl_writable += 1;
+                    }
+                    if idx < perm_limit {
+                        excl_permanent += 1;
+                    }
+                }
+            }
+            if excl_writable <= writable_budget && excl_permanent <= permanent_budget {
+                let key = (excl_permanent.max(excl_writable), id);
+                if best.is_none_or(|b| key < b) {
+                    best = Some(key);
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
     pub(super) fn reserve_snapshot_id(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.remove(&id));
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
@@ -1078,16 +1125,165 @@ impl RequestScheduler {
 
     /// Project free backing after every already-retired owner reaches its fence.
     pub(super) fn pending_page_count(&self) -> usize {
+        self.pending_page_count_below(self.writable_page_limit() as u32)
+    }
+
+    /// Project free pages strictly below `page_limit` after every already-retired owner
+    /// reaches its fence.
+    pub(super) fn pending_page_count_below(&self, page_limit: u32) -> usize {
+        let limit = page_limit as usize;
         if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
-            return self.free_writable_page_count();
+            return if limit >= self.limits.pages as usize {
+                self.free_pages.len()
+            } else if page_limit == self.permanent_device_pages {
+                self.free_permanent_pages
+            } else if page_limit == self.device_pages {
+                self.free_device_page_count()
+            } else {
+                self.free_pages.range(..PageId(page_limit)).count()
+            };
         }
         let mut scratch = self.projection_scratch.borrow_mut();
         let total = self.fill_pending_backing(&Reclaimable::default(), &mut scratch);
-        if self.has_shared_host_kv() {
-            let limit = self.writable_page_limit().min(scratch.available.len());
+        if limit < scratch.available.len() {
             scratch.available[..limit].iter().filter(|&&b| b).count()
         } else {
             total
+        }
+    }
+
+    /// Whether evicting unpinned checkpoints can release at least one page strictly below
+    /// `page_limit` (either directly from a reclaimed leaf's `tail_pages` or by releasing a
+    /// snapshot alias whose backing intersects `[0, page_limit)`).
+    pub(super) fn has_reclaimable_pages_below(&self, page_limit: u32) -> bool {
+        let mut found = false;
+        let mut released_snapshots = Vec::new();
+        let _ = self.cache.walk_reclaimable(None, |step| {
+            match step {
+                ReclaimStep::Pages(pages) => {
+                    if pages.iter().any(|p| p.0 < page_limit) {
+                        found = true;
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
+                ReclaimStep::Snapshot(id) => {
+                    if self
+                        .snapshot_pages
+                        .get(id.0 as usize)
+                        .is_some_and(|r| r.start < r.end && r.start < page_limit)
+                    {
+                        released_snapshots.push(id);
+                    }
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        if found {
+            return true;
+        }
+        if released_snapshots.is_empty() {
+            return false;
+        }
+        let reclaimable = Reclaimable {
+            pages: Vec::new(),
+            snapshots: released_snapshots,
+        };
+        let mut scratch = self.projection_scratch.borrow_mut();
+        let _ = self.fill_pending_backing(&reclaimable, &mut scratch);
+        let limit = (page_limit as usize).min(scratch.available.len());
+        let projected_below = scratch.available[..limit].iter().filter(|&&b| b).count();
+        let current_below = if page_limit == self.permanent_device_pages {
+            self.free_permanent_pages
+        } else {
+            self.free_pages.range(..PageId(page_limit)).count()
+        };
+        projected_below > current_below
+    }
+
+    /// Whether `pages` strictly below `page_limit` and `snapshots` snapshot ids are obtainable
+    /// once eviction retires everything it can, with `pinned`'s chain additionally pinned when
+    /// given.
+    pub(super) fn reclaim_fits_below(
+        &self,
+        pinned: Option<CheckpointId>,
+        page_limit: u32,
+        pages: usize,
+        snapshots: usize,
+    ) -> bool {
+        let limit = page_limit as usize;
+        let count_snapshots = self.snapshot_pages.is_empty();
+        let mut found_pages = if page_limit == self.permanent_device_pages {
+            self.free_permanent_pages
+        } else {
+            self.free_pages.range(..PageId(page_limit)).count()
+        };
+        let mut found_snapshots = self.free_snapshots.len();
+        if found_pages >= pages
+            && (snapshots == 0 || (count_snapshots && found_snapshots >= snapshots))
+        {
+            return pinned.is_none_or(|id| self.cache.checkpoint(id).is_ok());
+        }
+        let mut released_snapshots = Vec::new();
+        let mut released_runs: Vec<&[PageId]> = Vec::new();
+        let walk = self.cache.walk_reclaimable(pinned, |step| {
+            match step {
+                ReclaimStep::Snapshot(id) => {
+                    released_snapshots.push(id);
+                    found_snapshots += 1;
+                }
+                ReclaimStep::Pages(released) => {
+                    released_runs.push(released);
+                    found_pages += released
+                        .iter()
+                        .filter(|page| (page.0 as usize) < limit)
+                        .count();
+                }
+            }
+            if found_pages >= pages
+                && (snapshots == 0 || (count_snapshots && found_snapshots >= snapshots))
+            {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+        match walk {
+            Err(_) => false,
+            Ok(std::ops::ControlFlow::Break(())) => true,
+            Ok(std::ops::ControlFlow::Continue(())) => {
+                let reclaimable = Reclaimable {
+                    pages: released_runs.concat(),
+                    snapshots: released_snapshots,
+                };
+                let mut scratch = self.projection_scratch.borrow_mut();
+                let _ = self.fill_pending_backing(&reclaimable, &mut scratch);
+                let avail_limit = limit.min(scratch.available.len());
+                let available_below = scratch.available[..avail_limit]
+                    .iter()
+                    .filter(|&&b| b)
+                    .count();
+                if available_below < pages {
+                    return false;
+                }
+                if snapshots == 0 {
+                    return true;
+                }
+                if self.snapshot_pages.is_empty() {
+                    return self.free_snapshots.len() + scratch.retiring_snapshots.len() >= snapshots;
+                }
+                let mut free_snapshots = self.free_snapshots.clone();
+                free_snapshots.extend(scratch.retiring_snapshots.iter().copied());
+                select_snapshots_with_limit(
+                    &scratch.available,
+                    &self.page_snapshot_refs,
+                    &self.snapshot_pages,
+                    &free_snapshots,
+                    pages,
+                    snapshots,
+                    limit,
+                )
+                .is_some()
+            }
         }
     }
 
@@ -1350,7 +1546,30 @@ impl RequestScheduler {
         backing_pressure: bool,
         prefix_state: &mut Option<bool>,
     ) -> EvictionReport {
-        let page_pressure = !self.snapshot_pages.is_empty() && need_pages > 0 && backing_pressure;
+        self.evict_for_pressure_cached_below(
+            self.writable_page_limit() as u32,
+            need_pages,
+            need_snapshots,
+            backing_pressure,
+            prefix_state,
+        )
+    }
+
+    /// Parameterized variant of [`Self::evict_for_pressure_cached`] that prioritizes victims
+    /// capable of freeing pages strictly below `page_limit` (for example
+    /// `self.permanent_device_pages` during permanent-band reclamation or elastic evacuation,
+    /// avoiding wasted evictions on host-tier `>= D_device` or elastic `>= D_perm` entries).
+    pub(super) fn evict_for_pressure_cached_below(
+        &mut self,
+        page_limit: u32,
+        need_pages: usize,
+        need_snapshots: usize,
+        backing_pressure: bool,
+        prefix_state: &mut Option<bool>,
+    ) -> EvictionReport {
+        let page_pressure = need_pages > 0
+            && backing_pressure
+            && (!self.snapshot_pages.is_empty() || page_limit < self.limits.pages);
         if !page_pressure {
             *prefix_state = None;
             return self.evict(EvictionTarget {
@@ -1358,15 +1577,20 @@ impl RequestScheduler {
                 snapshots: need_snapshots,
             });
         }
-        let has_prefix = match *prefix_state {
-            Some(has_prefix) => has_prefix,
-            None => {
-                let evictable_count = self.cache.evictable_snapshots(None, false, None).count();
-                if evictable_count == 0 {
-                    return EvictionReport::default();
-                }
-                let retiring: BTreeSet<SnapshotId> =
-                    if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
+        let has_prefix = if self.snapshot_pages.is_empty() {
+            false
+        } else {
+            match *prefix_state {
+                Some(has_prefix) => has_prefix,
+                None => {
+                    let evictable_count =
+                        self.cache.evictable_snapshots(None, false, None).count();
+                    if evictable_count == 0 {
+                        return EvictionReport::default();
+                    }
+                    let retiring: BTreeSet<SnapshotId> = if self.cache.pending_retirement().is_empty()
+                        && self.retired.is_empty()
+                    {
                         BTreeSet::new()
                     } else {
                         self.cache
@@ -1378,24 +1602,24 @@ impl RequestScheduler {
                             }))
                             .collect()
                     };
-                let total_owned =
-                    (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
-                let scratch = self.freeable_prefix_scratch.get_mut();
-                let built = fill_freeable_page_prefix(
-                    scratch,
-                    &self.snapshot_pages,
-                    &self.page_snapshot_refs,
-                    total_owned,
-                    evictable_count,
-                    self.cache.evictable_snapshots(None, false, None),
-                    retiring.len(),
-                    retiring.iter().copied(),
-                );
-                *prefix_state = Some(built);
-                built
+                    let total_owned =
+                        (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
+                    let scratch = self.freeable_prefix_scratch.get_mut();
+                    let built = fill_freeable_page_prefix(
+                        scratch,
+                        &self.snapshot_pages,
+                        &self.page_snapshot_refs,
+                        total_owned,
+                        evictable_count,
+                        self.cache.evictable_snapshots(None, false, None),
+                        retiring.len(),
+                        retiring.iter().copied(),
+                    );
+                    *prefix_state = Some(built);
+                    built
+                }
             }
         };
-        let writable_page_limit = self.writable_page_limit() as u32;
         let freeable_prefix =
             has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
         let Some((id, _)) = self.cache.eviction_candidate_with_priority(
@@ -1407,7 +1631,7 @@ impl RequestScheduler {
                     &self.cache,
                     &self.snapshot_pages,
                     freeable_prefix,
-                    writable_page_limit,
+                    page_limit,
                     node,
                     role_preserving,
                     spends_protected_budget,
@@ -1420,7 +1644,7 @@ impl RequestScheduler {
             freeable_snapshot_pages_for(
                 &self.snapshot_pages,
                 freeable_prefix,
-                writable_page_limit,
+                page_limit,
                 node.snapshot(),
             )
         });

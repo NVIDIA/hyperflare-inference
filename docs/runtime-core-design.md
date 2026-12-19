@@ -71,7 +71,9 @@ or `0x0400_0000_0000` on Windows, backed on demand with `cuMemCreate` and
 `cuMemMap` at allocation granularity. Cores reserve GiB-aligned enclosing
 ranges covering retained allocations and declared dynamic-cache maxima,
 omitting unused arena gaps. Ordinary preparation and capture use separate
-PyTorch pools on that arena. Mapped host buffers (including n-gram mailboxes)
+PyTorch pools on that arena, with a lazy `CoreStorage.prefill_graph_pool()`
+used by default (`capture_forwards(..., split_phase_pools=True)`) to isolate
+phase-exclusive graph kinds from `graph_pool`. Mapped host buffers (including n-gram mailboxes)
 use fixed addresses from `0x0c00_0000_0000` (or `0x2000_0000_0000` when Linux
 device ranges extend past `0x0c00_0000_0000`), with a disjoint 1 TiB host range
 per rank (falling back to 8 GiB on constrained non-WDDM host-VMM devices, or up
@@ -117,19 +119,39 @@ tensors), address candidates must fall within requested sizes; inactive blocks
 and allocator rounding padding are cleared and excluded from payload reads and
 address scanning. Before export reachability scanning, Ignition marks
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
-disposable (`zero_ranges`) as cuBLAS scratch. The
-private graph pool is excluded from that filter because its intermediates stay
-live across replay after Python tensors drop.
+disposable (`zero_ranges`) as cuBLAS scratch. The private graph capture pools
+(`graph_pool` and, when created, `prefill_graph_pool()`) are excluded from that
+filter because their intermediates stay live across replay after Python tensors
+drop.
 Argument-relative 8-byte-aligned values inside the recorded address envelope
 that match no active allocation emit a non-blocking per-rank stderr diagnostic
 without retaining inactive storage. Omitted arena allocations remain virtually
 reserved and physically unmapped so unexpected accesses fault. Recipes mark
 disposable KV, scratch, workspaces, and intermediates before export; the graph
-pool and unused allocator bytes are cleared (splitting merged disposable
-`zero_ranges` at declared, prepared, and discovered external allocation
-boundaries before issuing `cuMemsetD8_v2` so clears never span adjacent CUDA
-allocations), while weights, rotary/pointer tables, and initialized metadata
-persist.
+capture pools and unused allocator bytes are cleared (splitting merged
+disposable `zero_ranges` at declared, prepared, and discovered external
+allocation boundaries before issuing `cuMemsetD8_v2` so clears never span
+adjacent CUDA allocations), while weights, rotary/pointer tables, and
+initialized metadata persist.
+
+`export_model` marks device mappings wholly covered by zero-initialized graph
+capture pools (excluding persistent regions, weights, and
+`cublas_workspace_pool()`) as `Allocation.disposable_scratch` candidates
+(`flare.runtime.Allocation` tag `10`, `flare.core.Allocation` tag `8`, default
+`false`), appending their full granularity-aligned spans to `zero_ranges`.
+Heliopause authoritatively certifies `disposable_scratch = true` only for
+fixed-address, alignment-multiple, non-runtime-sized `Device` allocations
+directly referenced by serving graphs that have no stored spans or initializers,
+no outgoing or incoming allocation or module-global relocations, no explicit
+`RelocationKind::TensorMap` / `"tensor_map"` relocations (discovered kernels
+pass raw by-value `CUtensorMap` descriptors without relocations, which scan
+into direct graph targets), no `Execution` buffer, persistent-worker state, or
+async-transfer bindings, no `RoceTransport` or `PeerMemory` overlap, and no
+references from `persistent_workers` or `tuning_graphs` graphs, silently
+downgrading any failing candidate to `false`. Helios load-time validation
+enforces these invariants across payload `RankBody` validation, decoded `Core`
+validation, graph-node loading for worker/tuning graphs, and legacy
+`RoceTransport`/`PeerMemory` checks.
 
 **Contract and graph framing.** Payload format 2 and signed logical-resource
 formats 4 and 6 carry typed `ServingContract` and `ModelContract` metadata
@@ -408,8 +430,8 @@ diagnostics; qualification of that contribution is tracked in [TODO.txt](TODO.tx
 [persistent worker graphs](../helios/manifest.md#persistent-worker-graphs) and
 [asynchronous extent transfers](../helios/manifest.md#asynchronous-extent-transfers)
 for ABI rules, SM splitting (`cuDevSmResourceSplit` / CUDA 13.0
-`cuDevSmResourceSplitByCount`), and channel protocols. Two driver and teardown
-constraints govern native loading:
+`cuDevSmResourceSplitByCount`), and channel protocols. Native loading and
+shutdown obey these driver and lifetime constraints:
 
 - `Stream::open` and `Stream::open_lowest_priority` query `cuStreamGetGreenCtx`
   once and route Green Context streams through `cuMemcpyAsync` inside
@@ -423,6 +445,10 @@ constraints govern native loading:
   count individual transfers, not batches. `ModelRuntime` opens the host prefix store
   before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU
   codec kernels finishes before any persistent worker graph launches.
+- Each rank waits for each graph upload to finish before destroying its
+  template and preparing the next graph. Because primary-context synchronization
+  does not cover Green Context streams, teardown checks both partition streams
+  in their own contexts even if loading failed before the worker started.
 - Multi-rank teardown runs a three-phase cross-rank barrier: (1) every rank
   stops persistent workers and async-transfer workers without short-circuiting
   and synchronizes its CUDA context before freeing shared memory; (2) while
@@ -453,7 +479,8 @@ within the same concurrency and KV fit by `(has_external_extents, has_async_tran
 has_mapped_host_weights, deployment_id)` ascending using pre-context
 `NativeResources::visible_device_capabilities` probes, host RAM, and configured
 options (`--memory-limit`, `--pool-vram`, `--pool-ram`, `--kv-cache-limit`,
-`--max-concurrency`, `--mtp-draft-tokens`, `--embedding-table-*`, and
+`--max-concurrency`, `--no-vision`, `--max-prefill-chunk`,
+`--mtp-draft-tokens`, `--embedding-table-*`, and
 `--prefix-cache-*`) without interpreting `deployment_id` names. Pre-context
 feasibility shares sizing helpers with `helios/src/runtime_core/memory.rs`:
 per-KV-plane alignment with `(draft_page_offset + 1) * active` minimum pages
@@ -492,6 +519,39 @@ numeric `--kv-cache-limit` sets both the preferred capacity and its ceiling in
 total tokens across all requests. Whole logical pages, the prepared extents,
 and the available budget bound the allocation. The [runtime memory limits](cli-design.md#runtime-memory-limits)
 specify how explicit pool limits interact with the target.
+
+**Graph reachability and allocation pruning.** Each exported `GraphIndex`
+lists in `allocations` every allocation reachable from that graph: allocations
+touched by graph nodes, reached through kernel pointer arguments and
+relocations, reached transitively through pointer tables, and explicit export
+roots. Every graph also lists every allocation that a pointer stored in any
+module global reaches, because loading keeps every module that has globals and
+a kernel can reach a global through an opaque argument. Cores exported without
+reachability data leave `allocations` empty. When `--no-vision` drops a
+captured vision graph, or `--max-prefill-chunk` drops a graph that the
+concurrency and speculation rules keep, Helios omits device allocations that no
+retained graph reaches. Pruning applies only when every retained graph on every
+rank carries reachability data; otherwise all allocations are kept and the core
+loads without the memory saving. Graphs dropped by `--max-concurrency`,
+`--mtp-draft-tokens`, or verification budgets never enable pruning, including
+when one of the two options is also given but drops no graph itself. Pruning
+always keeps:
+
+- allocations referenced by execution buffers, persistent-worker stop flags
+  and metrics, async transfer pools, control blocks, and completions;
+- module global relocation targets, `strided_initializers` destinations,
+  runtime-sized (`sizing`) allocations, mapped-host allocations, and
+  allocations backing RoCE regions or counters;
+- when a host loads one rank of a multi-host core, every peer allocation and
+  every device allocation exported to peers. An export with initialized data
+  keeps the entire owner rank because remote pointer use is not visible locally;
+- relocation targets of kept allocations, transitively.
+
+On multi-rank loads, a device allocation owned by one rank is kept while any
+other rank keeps a peer import of it; when such an allocation carries
+initialized data, its owner rank keeps all of its allocations even if a local
+buffer already pins the owner. `peer_memory` entries whose owner allocation
+was pruned are removed.
 
 Automatic concurrency uses the ordinary KV minimum on resident-only deployments
 and with explicit device-pool limits in named KV modes. For automatic device
@@ -645,6 +705,63 @@ host backing with read-only peer mappings (`PROT_READ`), cross-host migration
 and `device_pages` agreement (loopback sockets for multi-host tests). None of
 these cases is live-qualified across GPUs. A single-GPU CUDA test exercises
 peer write elision without a second rank mapping the shared handle.
+
+**Shared disposable-scratch and elastic KV pool.** On single-host discrete GPUs
+using fixed VMM allocations, Helios automatically activates a single-owner
+whole-handle VMM `SharedPhysicalPool` when a core carries Heliopause-certified
+`Allocation.disposable_scratch = true` allocations, signed non-empty
+`GraphIndex.allocations` on every retained serving graph, unanimous cross-rank
+shared scratch bytes `P`, and zero resident-graph references to any shared
+allocation (failing closed to standard fixed mappings otherwise). KV page IDs
+partition into permanent device VRAM `[0, D_perm)` (owning all `STATE_ROWS`
+snapshot aliases and meeting `max(minimum_kv_pages, max_sequence_pages)`), an
+elastic device-VRAM band `[D_perm, D_device)` aligned to the common unpinned
+KV-plane VMM granularity stride `lcm_j(alignment / gcd(alignment, u_j))`, and
+optional host VMM `[D_device, total_pages)` while keeping `pin_in_device` planes
+device-resident across `[0, total_pages)`. Each `CUmemGenericAllocationHandle`
+has exact chunk-matched size and is mapped whole (`offset = 0`) at most once
+under a single owner (`PoolOwner::PrefillScratch`, `KvBand`, or `Sleeping`) held
+exclusively inside `RankVmmState` (removed from `fixed_allocations` so VMM
+sleep/wake never double-unmaps or backs up shared scratch in Level-1 host RAM).
+Startup begins in `PrefillScratch` with `[D_perm, D_device)` withheld in the
+scheduler: while in `PrefillScratch`, `refill_reservations` revokes unused
+`anchor_guard`s and evicts unpinned permanent (`< D_perm`) checkpoints via GDSF
+first (`evict_for_pressure_cached_below(D_perm)`), so workloads whose active
+working set fits in `[0, D_perm)` incur zero VMM swaps and zero prefill stalls.
+Only when active/pinned pages genuinely exhaust `[0, D_perm)` and no active or
+admissible queued shared-pool work requires `PrefillScratch`
+(`set_elastic_expand_permitted(true)`, excluding capacity-blocked waiters so
+decoders neither deadlock in `PrefillScratch` nor ping-pong
+`PrefillScratch <-> KvBand`) do ranks drain and swap whole handles in parallel
+to `KvBand` (`cuMemUnmap` -> `cuMemMap` -> `cuMemSetAccess` -> zero-scrub),
+clearing `AdmissionBlock::Capacity` only for resident waiters
+(`clear_resident_capacity_blocks`) and continuing to admit queued 100% GPU
+prefix-hit requests in FIFO order ahead of shared-pool waiters. Selene
+`InboundTicket` H2D destinations always allocate strictly below `D_perm`,
+outbound Selene copyouts on volatile elastic checkpoints defer until relocated
+to permanent VRAM (and `ExportRequested` returns `Busy`), and
+`has_external_elastic_pins()` acts as a fail-closed drain guard with urgent
+`CopyEngineGate` promotion. When phase-exclusive prefill, vision, or diffusion
+work arrives during `KvBand`, Helios evicts unpinned elastic checkpoints, waits
+only for external elastic pins, any 1-frame resident `Snapshot`, and in-flight
+frames (`outstanding == 0 && kv_migration == None`), then runs a bounded
+idle-barrier evacuation: unpinned permanent `< D_perm` pages are reclaimed
+first, newest active requests are preempted and parked (without wasting a VRAM
+terminal snapshot) only when active/pinned pages genuinely exceed `D_perm`,
+unwritten elastic `reserved_pages` swap into `[0, D_perm)` in place with zero
+GPU copies, and remaining written elastic `Checkpoint.tail_pages` (once per
+unique checkpoint page) and `LiveRequest.private_pages` D2D-copy into
+`[0, D_perm)` across all local ranks via `KvMigrationWorker`
+(`InFlightKvMigration::ElasticEvacuation`, `OffloadPriority::Urgent`). On
+completion, `commit_elastic_evacuation` remaps pinned checkpoints via
+`PrefixCheckpointCache::remap_tail_pages_at_idle`, refreshes `shared_pages` on
+all prefixed live requests, calls `Inputs::invalidate_page_tables()` so every
+relocated slot re-uploads complete GPU page-table rows on its next step, and
+swaps back to `PrefillScratch` immediately. Live SM120 single-GPU multi-chunk `CUgraphExec` VMM
+swaps and 40-layer `gb202-tp3` MXFP4 serving (unlocking `3,145,728` hot VRAM
+KV tokens: `1,835,008` permanent + `1,310,720` shared-scratch, live
+`PrefillScratch <-> KvBand` transitions, Level-1 sleep from `KvBand`, Level-2
+sleep/wake, and 12/12 Vision E2E) are verified.
 
 **Driver handle compaction (`RS_UNIQUE_HANDLE_RANGE`).** Linux UVM duplicates
 external mappings into a shared NVIDIA RM client limited to 524,288 automatic

@@ -65,6 +65,7 @@ class Allocation:
     memory: str = "device"
     snapshot_spans: tuple[tuple[int, int], ...] | None = None
     sizing: dict | None = None
+    disposable_scratch: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,7 +182,18 @@ class RuntimeCore:
             cubin_bytes=sum(len(image) for image in self.modules.values() if isinstance(image, bytes)))
 
     def write(self, path, graphs, *, execution=None, server=None, progress=None, core_data=None,
-              publisher=None, sources=False, rebuild_weights=None, zero_ranges=()):
+              publisher=None, sources=False, rebuild_weights=None, zero_ranges=(), roots=None):
+        """Export the captured graphs and allocations as a native core at ``path``.
+
+        ``roots`` names allocations that the export retains and lists as reachable from every
+        graph whether or not a graph references them. When ``roots`` is ``None``, default
+        reachability roots include every allocation whose ``disposable_scratch`` flag is
+        ``False`` (omitting ``disposable_scratch`` candidates so Heliopause retains and
+        certifies only those directly referenced by captured graphs). With a narrower set,
+        each graph lists only the roots and what its captured pointers and module globals
+        reach, and the export omits allocations that no root, graph, module global, or
+        execution contract reference reaches.
+        """
         import flare_heliopause
         from .core_snapshot import _OPTIONS
         from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
@@ -198,7 +210,7 @@ class RuntimeCore:
         request = dict(path=str(path), context=context, graphs=_graphs(graphs, recorder=self.recorder),
             allocations=[asdict(a) for a in self.allocations], kernels=[asdict(k) for k in self.kernels],
             modules={name: str(path) for name,path in self.modules.items()},
-            roots=[a.name for a in self.allocations],
+            roots=[a.name for a in self.allocations if not a.disposable_scratch] if roots is None else list(roots),
             cupti_path=_cupti_path(), publisher=_publisher_metadata(publisher),
             reservations=[(r["address"], r["nbytes"]) for r in self.reservations], events=self.events,
             transports=self.transports, device_address_floor=self.device_address_floor, execution=execution,
@@ -339,7 +351,7 @@ def record_export_graph(
         validate_instantiation_flags(instantiation_flags)
         validate_retained_template(graph)
     pools = (storage.pool, storage.graph_pool)
-    for attr in ("_cublas_workspace_pool", "_retained_pool"):
+    for attr in ("_prefill_graph_pool", "_cublas_workspace_pool", "_retained_pool"):
         extra_pool = getattr(storage, attr, None)
         if extra_pool is not None:
             pools = (*pools, extra_pool)
@@ -462,7 +474,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
                  sources=False):
     """Hand captured handles and preparation metadata to the native exporter."""
     import flare_heliopause
-    from .tensor_metadata import live_metadata
+    from .tensor_metadata import live_metadata, merge_ranges
     from .core_snapshot import _OPTIONS
     from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
     from .host_memory import release_unused
@@ -477,7 +489,11 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     dynamic = tuple(storage.dynamic_regions)
     zero_ranges = [(address, size) for address, size in prepared.export_zero_ranges
         if not any(region.address <= address < region.address + region.extent for region in dynamic)]
-    zero_pool_ids = {tuple(storage.graph_pool.id)}
+    graph_pool_ids = {tuple(storage.graph_pool.id)}
+    prefill_pool = getattr(storage, "_prefill_graph_pool", None)
+    if prefill_pool is not None:
+        graph_pool_ids.add(tuple(prefill_pool.id))
+    zero_pool_ids = set(graph_pool_ids)
     ws_pool = getattr(storage, "_cublas_workspace_pool", None)
     if ws_pool is not None:
         zero_pool_ids.add(tuple(ws_pool.id))
@@ -492,16 +508,31 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     # inactive ranges, and segment_summary observe the same live PyTorch segments.
     release_unused()
     snapshot = torch.cuda.memory_snapshot(include_traces=False)
-    zero_ranges.extend(
-        (segment["address"], segment["total_size"])
-        for segment in snapshot
-        if segment.get("device") == storage.device
-        and tuple(segment.get("segment_pool_id", ())) in zero_pool_ids
-    )
+    granularity = max(1, int(storage.granularity))
+    graph_pool_raw = []
+    other_segment_ranges = []
+    for segment in snapshot:
+        if segment.get("device") != storage.device:
+            continue
+        seg_start = segment["address"]
+        seg_size = segment["total_size"]
+        if seg_size <= 0:
+            continue
+        pool_id = tuple(segment.get("segment_pool_id", ()))
+        if pool_id in zero_pool_ids:
+            zero_ranges.append((seg_start, seg_size))
+        if pool_id in graph_pool_ids:
+            aligned_size = ((seg_size + granularity - 1) // granularity) * granularity
+            graph_pool_raw.append((seg_start, seg_start + aligned_size))
+        else:
+            other_segment_ranges.append((seg_start, seg_start + seg_size))
+    graph_pool_ranges = merge_ranges(graph_pool_raw)
+    other_segment_ranges = merge_ranges(other_segment_ranges)
     segment_summary = summarize_cuda_segments(
         snapshot,
         device=storage.device,
         graph_pool_id=storage.graph_pool.id,
+        extra_graph_pool_ids=() if prefill_pool is None else (prefill_pool.id,),
     )
     inactive = storage.unused_ranges(snapshot=snapshot)
     del snapshot
@@ -513,9 +544,37 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     for transport in transports:
         zero_ranges.extend((transport[part]["address"], transport[part]["nbytes"])
                            for part in ("region", "counters"))
-    allocations = [Allocation(f"device-{index}", mapping.address, mapping.nbytes,
-        alignment=storage.granularity, preserve_address=True)
-        for index, mapping in enumerate(sorted(storage.mappings.values(), key=lambda m: m.address))]
+    persistent_addresses = {
+        region.address
+        for region in getattr(storage, "persistent_regions", ())
+        if getattr(region, "nbytes", 0)
+    }
+
+    def _is_graph_pool_scratch_mapping(mapping):
+        if mapping.nbytes <= 0 or mapping.address in persistent_addresses:
+            return False
+        start, end = mapping.address, mapping.address + mapping.nbytes
+        if not any(lo <= start and end <= hi for lo, hi in graph_pool_ranges):
+            return False
+        return not any(start < hi and lo < end for lo, hi in other_segment_ranges)
+
+    allocations = []
+    for index, mapping in enumerate(sorted(storage.mappings.values(), key=lambda m: m.address)):
+        is_candidate = _is_graph_pool_scratch_mapping(mapping)
+        if is_candidate:
+            # Mark the entire granularity-aligned scratch mapping zero-initialized so
+            # tail slack beyond the live PyTorch segment never archives snapshot data.
+            zero_ranges.append((mapping.address, mapping.nbytes))
+        allocations.append(
+            Allocation(
+                f"device-{index}",
+                mapping.address,
+                mapping.nbytes,
+                alignment=storage.granularity,
+                preserve_address=True,
+                disposable_scratch=is_candidate,
+            )
+        )
     imports = {} if storage.peer_storage is None else storage.peer_storage.imported
     allocations.extend(Allocation(f"peer-{index}", address, size, alignment=storage.granularity,
         initialize="zero", preserve_address=True, memory="peer")

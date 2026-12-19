@@ -1982,6 +1982,7 @@ mod tests {
                 memory: runtime::Memory::Device as i32,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![wire::Initializer {
                 allocation: "weights".into(),
@@ -2016,6 +2017,7 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             events: vec![],
             peers: vec![],

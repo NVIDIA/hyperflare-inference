@@ -35,7 +35,7 @@ use crate::{
     async_transfer::{
         AsyncTransferRuntime, validate_channel_health, validate_channel_health_paused,
     },
-    execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome},
+    execution::{PoolOwner, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome},
 };
 
 /// Aggregate maximum time wake-time startup tuning graphs on one rank may run (covers large NVMe
@@ -107,6 +107,7 @@ pub(super) struct RankVmmState {
     has_non_vmm_device_allocations: bool,
     fixed_allocations: Vec<FixedVmmAllocation>,
     shared_cache: Option<SharedCachePlan>,
+    shared_pool: Option<super::shared_pool::RankSharedPool>,
     allocation_bases: HashMap<String, u64>,
     reload_plan: Option<DeviceReloadPlan>,
     /// Authoritative set of currently mapped VMM `(address, nbytes)` ranges per allocation name.
@@ -158,13 +159,28 @@ impl RankVmmState {
             if shared_names.contains(name.as_str()) {
                 continue;
             }
-            let pinned = pinned_allocations.contains(name);
-            let preserve_in_level1 = !pinned && payload_backed_allocations.contains(name);
-            let zero_on_level2_wake = !pinned && zero_on_level2_allocations.contains(name);
+            // Allocations wholly owned by `RankSharedPool` have empty `storage.mappings`;
+            // allocations partially consumed by `RankSharedPool` carry only their unshared tail.
+            if storage.mappings.is_empty() {
+                continue;
+            }
+            let (alloc_address, alloc_nbytes, is_shared_tail) = if storage.mappings.len() == 1
+                && (storage.mappings[0].0 != storage.address
+                    || storage.mappings[0].1 != storage.nbytes)
+            {
+                (storage.mappings[0].0, storage.mappings[0].1, true)
+            } else {
+                (storage.address, storage.nbytes, false)
+            };
+            let pinned = !is_shared_tail && pinned_allocations.contains(name);
+            let preserve_in_level1 =
+                !is_shared_tail && !pinned && payload_backed_allocations.contains(name);
+            let zero_on_level2_wake =
+                is_shared_tail || (!pinned && zero_on_level2_allocations.contains(name));
             fixed_allocations.push(FixedVmmAllocation {
                 name: name.clone(),
-                address: storage.address,
-                nbytes: storage.nbytes,
+                address: alloc_address,
+                nbytes: alloc_nbytes,
                 pinned,
                 preserve_in_level1,
                 zero_on_level2_wake,
@@ -186,6 +202,7 @@ impl RankVmmState {
             has_non_vmm_device_allocations,
             fixed_allocations,
             shared_cache: rank.shared_cache_plan.clone(),
+            shared_pool: None,
             allocation_bases,
             reload_plan,
             active_mappings,
@@ -200,6 +217,157 @@ impl RankVmmState {
         }
     }
 
+    pub(super) fn set_shared_pool(&mut self, pool: super::shared_pool::RankSharedPool) {
+        self.shared_pool = Some(pool);
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_for_shared_pool_test(
+        driver: Arc<Driver>,
+        context: Handle,
+        execution_context: Handle,
+        device: i32,
+        rank: usize,
+        integrated: bool,
+        fixed_allocations: Vec<FixedVmmAllocation>,
+        active_mappings: HashMap<String, Vec<(u64, usize)>>,
+        allocation_bases: HashMap<String, u64>,
+        shared_pool: super::shared_pool::RankSharedPool,
+        reload_plan: Option<DeviceReloadPlan>,
+    ) -> Self {
+        Self {
+            driver,
+            context,
+            execution_context,
+            device,
+            rank,
+            integrated,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: None,
+            async_transfers: Vec::new(),
+            wake_tuning_graphs: Vec::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations,
+            shared_cache: None,
+            shared_pool: Some(shared_pool),
+            allocation_bases,
+            reload_plan,
+            active_mappings,
+            sleeping_level: None,
+            poisoned: false,
+            undrained_wake_work: false,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+            host_backups: Vec::new(),
+            tuning_backups: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn stage_shared_pool_wake_for_test(
+        &self,
+    ) -> Result<Vec<super::shared_pool::StagedSharedHandle>> {
+        let pool = self
+            .shared_pool
+            .as_ref()
+            .ok_or_else(|| invalid("missing shared pool"))?;
+        let (staged, _) = unsafe {
+            pool.stage_wake(&self.driver, self.context, self.execution_context, self.device)?
+        };
+        Ok(staged)
+    }
+
+    pub(super) fn shared_pool_owner(&self) -> Result<PoolOwner> {
+        if self.poisoned {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "VMM state is poisoned after a prior unmap or transition fault",
+            ));
+        }
+        let pool = self.shared_pool.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "rank has no shared physical pool configured",
+            )
+        })?;
+        Ok(pool.owner)
+    }
+
+    pub(super) fn sync_execution_context_for_shared_pool(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "VMM state is poisoned after a prior unmap or transition fault",
+            ));
+        }
+        if self.sleeping_level.is_some() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot synchronize shared physical pool while sleeping",
+            ));
+        }
+        if self.shared_pool.is_none() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "rank has no shared physical pool configured",
+            ));
+        }
+        // SAFETY: `self.execution_context` stays alive for the serving lifetime and contains
+        // only compute/copy streams (never a spinning green-context persistent worker).
+        unsafe {
+            self.driver.check(
+                "cuCtxSetCurrent(shared_pool_sync)",
+                (self.driver.context_set)(self.execution_context),
+            )?;
+            self.driver.check(
+                "cuCtxSynchronize(shared_pool_sync)",
+                (self.driver.context_sync)(),
+            )
+        }
+    }
+
+    pub(super) fn remap_shared_pool(&mut self, target: PoolOwner) -> (Result<()>, bool) {
+        if self.poisoned {
+            return (
+                Err(Error::execution(
+                    ExecutionError::State,
+                    "VMM state is poisoned after a prior unmap or transition fault",
+                )),
+                false,
+            );
+        }
+        let Some(pool) = self.shared_pool.as_mut() else {
+            return (
+                Err(Error::execution(
+                    ExecutionError::State,
+                    "rank has no shared physical pool configured",
+                )),
+                false,
+            );
+        };
+        let (result, unmapped_any) = unsafe {
+            pool.remap_whole_handles(
+                &self.driver,
+                self.context,
+                self.execution_context,
+                self.device,
+                &self.peer_readers,
+                target,
+            )
+        };
+        if result.is_err() && unmapped_any {
+            self.poisoned = true;
+        }
+        (result, unmapped_any)
+    }
+
+    pub(super) fn poison_for_shared_pool_fault(&mut self) {
+        self.poisoned = true;
+    }
+
     pub(super) fn has_undrained_wake_work(&self) -> bool {
         self.undrained_wake_work
     }
@@ -211,6 +379,13 @@ impl RankVmmState {
         self.wake_tuning_graphs.clear();
         self.host_backups.clear();
         self.tuning_backups.clear();
+        if let Some(mut pool) = self.shared_pool.take() {
+            // SAFETY: `destroy_execution_resources` sets `self.context` current after draining all
+            // GPU work before invoking `take_teardown_mappings`.
+            unsafe {
+                pool.teardown(&self.driver, self.context, self.execution_context);
+            }
+        }
         let mut remaining = Vec::new();
         for (_, mappings) in self.active_mappings.drain() {
             remaining.extend(mappings);
@@ -580,6 +755,11 @@ impl RankVmmState {
                     }
                 }
             }
+            if let Some(pool) = self.shared_pool.as_mut() {
+                let (res, unmapped) = pool.unmap_and_release_for_sleep(&self.driver);
+                unmapped_any |= unmapped;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(res?);
+            }
             Ok::<(), Error>(())
         };
         if let Err(err) = unmap_result {
@@ -655,18 +835,31 @@ impl RankVmmState {
 
     /// Unmap every range recorded in `staged` and remove it from `active_mappings`, returning
     /// `Ok(())` when the rank cleanly returned to its sleeping state (or poisoning if unmap fails).
-    fn unmap_staged(&mut self, staged: &[(String, u64, usize)]) -> Result<()> {
-        if staged.is_empty() {
+    fn unmap_staged(&mut self, staged: &StagedWake) -> Result<()> {
+        if staged.mappings.is_empty() && staged.shared_pool.is_empty() {
             return Ok(());
         }
         let result = unsafe {
             self.driver
                 .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
-            for (name, address, nbytes) in staged.iter().rev() {
-                self.driver.check(
+            let mut first_err: Option<Error> = None;
+            if let Err(err) = super::shared_pool::RankSharedPool::rollback_staged_wake(
+                &self.driver,
+                self.context,
+                &staged.shared_pool,
+            ) {
+                first_err = Some(err);
+            }
+            for (name, address, nbytes) in staged.mappings.iter().rev() {
+                if let Err(err) = self.driver.check(
                     "cuMemUnmap(wake_rollback)",
                     (self.driver.unmap)(*address, *nbytes),
-                )?;
+                ) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
                 if let Some(mappings) = self.active_mappings.get_mut(name)
                     && let Some(pos) = mappings
                         .iter()
@@ -675,7 +868,11 @@ impl RankVmmState {
                     mappings.remove(pos);
                 }
             }
-            Ok::<(), Error>(())
+            if let Some(err) = first_err {
+                Err(err)
+            } else {
+                Ok(())
+            }
         };
         if result.is_err() {
             self.poisoned = true;
@@ -689,17 +886,17 @@ impl RankVmmState {
     fn wake_remap_and_restore_staged(
         &mut self,
         shared_host_handles: &HashMap<usize, u64>,
-    ) -> Result<(WakeOutcome, Vec<(String, u64, usize)>)> {
+    ) -> Result<(WakeOutcome, StagedWake)> {
         if self.poisoned {
             return Err(invalid(
                 "VMM sleep state is poisoned after an incomplete unmap or wake rollback",
             ));
         }
         let Some(level) = self.sleeping_level else {
-            return Ok((WakeOutcome { restored_bytes: 0 }, Vec::new()));
+            return Ok((WakeOutcome { restored_bytes: 0 }, StagedWake::default()));
         };
         let mut restored_bytes = 0u64;
-        let mut staged: Vec<(String, u64, usize)> = Vec::new();
+        let mut staged = StagedWake::default();
         let properties = AllocationProperties {
             kind: 1,
             handles: 0,
@@ -734,7 +931,9 @@ impl RankVmmState {
                         .entry(alloc.name.clone())
                         .or_default()
                         .push((alloc.address, alloc.nbytes));
-                    staged.push((alloc.name.clone(), alloc.address, alloc.nbytes));
+                    staged
+                        .mappings
+                        .push((alloc.name.clone(), alloc.address, alloc.nbytes));
                     self.grant_access_for(&alloc.name, None)?;
                     let should_zero = match level {
                         SleepLevel::Level1 => !alloc.preserve_in_level1,
@@ -789,7 +988,9 @@ impl RankVmmState {
                                     .entry(name.clone())
                                     .or_default()
                                     .push((*address, *length as usize));
-                                staged.push((name.clone(), *address, *length as usize));
+                                staged
+                                    .mappings
+                                    .push((name.clone(), *address, *length as usize));
                             }
                             Ok(())
                         })();
@@ -810,6 +1011,17 @@ impl RankVmmState {
                             (self.driver.zero)(address, 0, bytes),
                         )?;
                     }
+                }
+
+                if let Some(pool) = self.shared_pool.as_ref() {
+                    let (shared_staged, bytes) = pool.stage_wake(
+                        &self.driver,
+                        self.context,
+                        self.execution_context,
+                        self.device,
+                    )?;
+                    staged.shared_pool = shared_staged;
+                    restored_bytes = restored_bytes.saturating_add(bytes);
                 }
 
                 match level {
@@ -879,6 +1091,14 @@ impl RankVmmState {
             return Err(err);
         }
         Ok((WakeOutcome { restored_bytes }, staged))
+    }
+
+    fn commit_staged_shared_pool(&mut self, staged: Vec<super::shared_pool::StagedSharedHandle>) {
+        if let Some(pool) = self.shared_pool.as_mut()
+            && !staged.is_empty()
+        {
+            pool.commit_staged_wake(staged);
+        }
     }
 
     fn commit_wake(&mut self) {
@@ -1238,13 +1458,19 @@ impl CodecSleepController for crate::offload::GpuCodecSleepHandle {
     }
 }
 
+#[derive(Default)]
+struct StagedWake {
+    mappings: Vec<(String, u64, usize)>,
+    shared_pool: Vec<super::shared_pool::StagedSharedHandle>,
+}
+
 /// Multi-rank coordinator implementing [`SleepController`] over weak references to `NativeModel`'s
 /// per-rank VMM state so `DrainGuard` ownership lifetimes remain unchanged.
 pub(super) struct ModelSleepController {
     ranks: Vec<Weak<Mutex<RankVmmState>>>,
     codecs: Option<Arc<dyn CodecSleepController>>,
     codec_reclaimed_bytes: AtomicU64,
-    transition: Mutex<()>,
+    transition: Arc<Mutex<()>>,
     undrained_work: AtomicBool,
 }
 
@@ -1254,15 +1480,24 @@ impl ModelSleepController {
         Self::new_with_codecs(ranks, None)
     }
 
+    #[cfg(test)]
     pub(super) fn new_with_codecs(
         ranks: Vec<Weak<Mutex<RankVmmState>>>,
         codecs: Option<Arc<dyn CodecSleepController>>,
+    ) -> Arc<Self> {
+        Self::new_with_codecs_and_lock(ranks, codecs, Arc::new(Mutex::new(())))
+    }
+
+    pub(super) fn new_with_codecs_and_lock(
+        ranks: Vec<Weak<Mutex<RankVmmState>>>,
+        codecs: Option<Arc<dyn CodecSleepController>>,
+        transition: Arc<Mutex<()>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             ranks,
             codecs,
             codec_reclaimed_bytes: AtomicU64::new(0),
-            transition: Mutex::new(()),
+            transition,
             undrained_work: AtomicBool::new(false),
         })
     }
@@ -1650,7 +1885,7 @@ impl SleepController for ModelSleepController {
         // across every rank on scoped threads. Keep backups and `sleeping_level` intact until
         // every rank succeeds so a CUDA OOM on any rank rolls back cleanly and remains retryable.
         let shared_ref = &shared_host_handles;
-        let staged_results: Vec<Result<(WakeOutcome, Vec<(String, u64, usize)>)>> =
+        let staged_results: Vec<Result<(WakeOutcome, StagedWake)>> =
             std::thread::scope(|scope| {
                 let handles: Vec<_> = states
                     .iter_mut()
@@ -1704,8 +1939,7 @@ impl SleepController for ModelSleepController {
         let mut first_admission_err: Option<Error> = None;
         let mut first_non_retryable_err: Option<Error> = None;
         let mut restored_bytes = 0u64;
-        let mut staged_per_rank: Vec<Option<Vec<(String, u64, usize)>>> =
-            Vec::with_capacity(states.len());
+        let mut staged_per_rank: Vec<Option<StagedWake>> = Vec::with_capacity(states.len());
         for res in staged_results {
             match res {
                 Ok((outcome, staged)) => {
@@ -1737,7 +1971,7 @@ impl SleepController for ModelSleepController {
                     .iter_mut()
                     .zip(staged_per_rank.iter())
                     .filter_map(|(guard, staged)| {
-                        let staged = staged.as_deref()?;
+                        let staged = staged.as_ref()?;
                         let state: &mut RankVmmState = &mut **guard;
                         Some(scope.spawn(move || state.unmap_staged(staged)))
                     })
@@ -1764,6 +1998,13 @@ impl SleepController for ModelSleepController {
                 }
             }
             return Err(err);
+        }
+        // Phase 1 succeeded across every rank: transfer staged shared-pool handles into
+        // `RankVmmState` before Phase 2 so teardown releases them even if Phase 2 faults.
+        for (state, staged) in states.iter_mut().zip(staged_per_rank.into_iter()) {
+            if let Some(staged) = staged {
+                state.commit_staged_shared_pool(staged.shared_pool);
+            }
         }
         // Phase 2: reset and restart async-transfer workers, replay startup tuning graphs to
         // rebuild pool directories, and start persistent workers once every rank's mappings,
@@ -2776,6 +3017,7 @@ mod tests {
                 },
             ],
             shared_cache: None,
+            shared_pool: None,
             allocation_bases,
             reload_plan: None,
             active_mappings,
@@ -3396,6 +3638,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 zero_on_level2_wake: false,
             }],
             shared_cache: None,
+            shared_pool: None,
             allocation_bases,
             reload_plan: None,
             active_mappings,
@@ -3805,6 +4048,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 zero_on_level2_wake: false,
             }],
             shared_cache: None,
+            shared_pool: None,
             allocation_bases,
             reload_plan: None,
             active_mappings,

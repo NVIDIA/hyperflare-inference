@@ -1655,7 +1655,11 @@ pub(super) fn pinned_device_extra_kv_bytes(
 }
 
 /// Maximum shared snapshot rows aliasable onto `total_pages` of KV backing across `cores`.
-fn snapshot_rows_for_pages(cores: &[Core], execution: u64, total_pages: u64) -> Result<u64> {
+pub(super) fn snapshot_rows_for_pages(
+    cores: &[Core],
+    execution: u64,
+    total_pages: u64,
+) -> Result<u64> {
     let mut cached = u32::MAX as u64 - execution;
     for core in cores {
         let row = core
@@ -3215,7 +3219,7 @@ pub(super) fn bytes(core: &Core, capacity: i32, units: u64) -> Result<u64> {
 
 /// Physical bytes needed to back `units` continuation rows after aliasing null row zero's full
 /// granules onto a single shared granule.
-fn row_backing_bytes(core: &Core, units: u64) -> Result<u64> {
+pub(super) fn row_backing_bytes(core: &Core, units: u64) -> Result<u64> {
     let span = bytes(core, 0, units)?;
     if units == 0 {
         return Ok(span);
@@ -3435,6 +3439,16 @@ pub(super) fn capacities(
     Ok((execution + cached, low, cached))
 }
 
+struct PlannedSharedPool {
+    permanent_pages: u64,
+    elastic_pages: u64,
+    device_pages: u64,
+    host_pages: u64,
+    snapshot_rows: u64,
+    graph_requires_shared_pool: Vec<bool>,
+    rank_plans: Vec<super::shared_pool::RankSharedPoolPlan>,
+    handle_charge: u64,
+}
 impl NativeModel {
     /// Refuse an occupied limit smaller than the known fixed model storage before loading it.
     pub(super) unsafe fn check_memory_limit(
@@ -4446,7 +4460,7 @@ impl NativeModel {
                     auto_floor_pages,
                     host_ram_available: host_ram_avail,
                     local_ranks: self.ranks.len(),
-                    host_pt_budget,
+                    host_pt_budget: host_pt_budget.clone(),
                     host_vmm_supported,
                 },
                 capture_reserve,
@@ -4462,14 +4476,164 @@ impl NativeModel {
                 limiting: None,
             }
         };
-        local_rows = host_kv_plan.total_rows;
-        let local_pages = host_kv_plan.device_pages + host_kv_plan.host_pages;
+        let mut planned_shared_pool: Option<PlannedSharedPool> = None;
+        if !zero_kv
+            && !probe
+            && self.cluster().is_none()
+            && let Some(max_seq_pages) = max_sequence_pages
+        {
+            let rank_granularities = self
+                .ranks
+                .iter()
+                .map(|r| unsafe { r.device_vmm_granularity() })
+                .collect::<Result<Vec<_>>>()
+                .ok();
+            let rank_peer_readers: Vec<&_> = self.ranks.iter().map(|r| &r.peer_readers).collect();
+            let rank_has_non_vmm: Vec<bool> = self
+                .ranks
+                .iter()
+                .map(NativeResources::has_non_vmm_device_allocations)
+                .collect();
+            if let Some(granularities) = rank_granularities
+                && let Some(eligibility) = super::shared_pool::plan_shared_pool_eligibility(
+                    cores,
+                    false,
+                    integrated > 0,
+                    &granularities,
+                    &rank_peer_readers,
+                    &rank_has_non_vmm,
+                )
+            {
+                let max_allowed_pages =
+                    ceiling.map_or(extent, |limit| limit.maximum.min(extent));
+                if let Some(base_geom) = super::shared_pool::plan_shared_pool_kv_geometry(
+                    cores,
+                    &available,
+                    &eligibility,
+                    execution,
+                    minimum_pages,
+                    max_seq_pages.get(),
+                    max_allowed_pages,
+                    local_device_pages,
+                    capture_reserve,
+                )? {
+                    let chosen = if host_kv_plan.host_pages == 0 {
+                        Some((base_geom, 0u64))
+                    } else {
+                        super::shared_pool::plan_shared_pool_with_host_extension(
+                            cores,
+                            &available,
+                            &eligibility,
+                            &base_geom,
+                            options.kv_cache_extend,
+                            execution,
+                            minimum_pages,
+                            max_seq_pages.get(),
+                            max_allowed_pages,
+                            host_kv_plan.device_pages,
+                            host_kv_plan.device_pages + host_kv_plan.host_pages,
+                            host_ram_avail,
+                            self.ranks.len(),
+                            &host_pt_budget,
+                            capture_reserve,
+                        )?
+                        .map(|(geom, total)| (geom.clone(), total.saturating_sub(geom.device_pages)))
+                    };
+                    if let Some((geom, host_pages)) = chosen {
+                        let total_pages = geom.device_pages + host_pages;
+                        let mut rank_plans = Vec::with_capacity(cores.len());
+                        let mut build_ok = geom.permanent_pages <= u32::MAX as u64
+                            && geom.elastic_pages <= u32::MAX as u64
+                            && total_pages <= u32::MAX as u64;
+                        if build_ok {
+                            for (rank_idx, core) in cores.iter().enumerate() {
+                                let Some(unpinned) = super::shared_pool::unpinned_kv_planes(
+                                    core,
+                                    granularities[rank_idx],
+                                ) else {
+                                    build_ok = false;
+                                    break;
+                                };
+                                match super::shared_pool::build_rank_chunk_plan(
+                                    &eligibility.per_rank_scratch[rank_idx],
+                                    &unpinned,
+                                    geom.permanent_pages,
+                                    geom.elastic_pages,
+                                    granularities[rank_idx],
+                                ) {
+                                    Ok(plan) => rank_plans.push(plan),
+                                    Err(_) => {
+                                        build_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if build_ok {
+                            let refined = super::shared_pool::refine_graph_requires_shared_pool(
+                                cores,
+                                &rank_plans,
+                            )?;
+                            let handle_charge = rank_plans
+                                .iter()
+                                .zip(&self.ranks)
+                                .try_fold(0u64, |acc, (plan, rank)| {
+                                    let c = super::shared_pool::plan_handle_charge(
+                                        plan,
+                                        &rank.peer_readers,
+                                    )?;
+                                    acc.checked_add(c)
+                                        .ok_or_else(|| invalid("shared pool handle count overflow"))
+                                })?;
+                            let handle_limit_ok = super::cache_memory::local_handle_limit(
+                                std::env::consts::OS,
+                                false,
+                            )
+                            .is_none_or(|limit| handle_charge < limit / 4);
+                            if refined.iter().any(|&req| req) && handle_limit_ok {
+                                planned_shared_pool = Some(PlannedSharedPool {
+                                    permanent_pages: geom.permanent_pages,
+                                    elastic_pages: geom.elastic_pages,
+                                    device_pages: geom.device_pages,
+                                    host_pages,
+                                    snapshot_rows: geom.snapshot_rows,
+                                    graph_requires_shared_pool: refined,
+                                    rank_plans,
+                                    handle_charge,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (local_rows_final, local_pages, planned_device_pages) =
+            if let Some(shared) = planned_shared_pool.as_ref() {
+                (
+                    execution + shared.snapshot_rows,
+                    shared.device_pages + shared.host_pages,
+                    shared.device_pages,
+                )
+            } else {
+                (
+                    host_kv_plan.total_rows,
+                    host_kv_plan.device_pages + host_kv_plan.host_pages,
+                    host_kv_plan.device_pages,
+                )
+            };
+        local_rows = local_rows_final;
         // Fewer pages only shrink KV, and fewer rows only the snapshot slots aliased into it, so
         // the smallest capacity any rank can back fits every rank. Snapshot rows need no
         // dedicated backing; the alias layout below rejects rows the agreed pages cannot back.
         let (rows, pages) = agree.caches((local_rows, local_pages))?;
-        let local_device_pages = host_kv_plan.device_pages.min(pages);
+        let local_device_pages = planned_device_pages.min(pages);
         let cluster_device_pages = agree.device_pages(local_device_pages)?.min(pages);
+        if planned_shared_pool
+            .as_ref()
+            .is_some_and(|shared| pages < shared.device_pages || cluster_device_pages != shared.device_pages)
+        {
+            planned_shared_pool = None;
+        }
         let limiting = if let Some(host_limit) =
             host_kv_plan.limiting.filter(|_| local_device_pages < pages)
         {
@@ -4551,6 +4715,23 @@ impl NativeModel {
         };
         if zero_kv {
             summary.push_str(&format!(" · {rows} state rows"));
+        } else if let Some(shared) = planned_shared_pool.as_ref() {
+            if local_device_pages < pages {
+                summary.push_str(&format!(
+                    " · {} permanent + {} shared-scratch VRAM + {} host-RAM KV pages · {} shared snapshot slots",
+                    shared.permanent_pages,
+                    shared.elastic_pages,
+                    pages - local_device_pages,
+                    rows - execution
+                ));
+            } else {
+                summary.push_str(&format!(
+                    " · {pages} KV pages ({} permanent + {} shared-scratch VRAM) · {} shared snapshot slots",
+                    shared.permanent_pages,
+                    shared.elastic_pages,
+                    rows - execution
+                ));
+            }
         } else if local_device_pages < pages {
             summary.push_str(&format!(
                 " · {local_device_pages} VRAM + {} host-RAM KV pages · {} shared snapshot slots",
@@ -4594,6 +4775,7 @@ impl NativeModel {
                     execution,
                     &limiting,
                     host_ram_avail,
+                    planned_shared_pool,
                 )?
             }
         };
@@ -4697,6 +4879,7 @@ impl NativeModel {
         execution: u64,
         limiting: &str,
         host_ram_avail: u64,
+        planned_shared_pool: Option<PlannedSharedPool>,
     ) -> Result<PendingCapacityPublication> {
         let snapshots = rows - execution;
         // Scheduler page ids count the model contract's tokens per page, which
@@ -4709,9 +4892,22 @@ impl NativeModel {
         for g in &mut geometry {
             g.placement = compression;
         }
+        let alias_geometry: Vec<CacheGeometry> = if let Some(shared) = planned_shared_pool.as_ref()
+        {
+            geometry
+                .iter()
+                .map(|g| {
+                    let mut perm = g.clone();
+                    perm.page_capacity = shared.permanent_pages;
+                    perm
+                })
+                .collect()
+        } else {
+            geometry.clone()
+        };
         let mut layouts = cores
             .iter()
-            .zip(&geometry)
+            .zip(&alias_geometry)
             .map(|(core, geometry)| {
                 let alignment = |name: &str| {
                     core.allocations
@@ -4737,15 +4933,39 @@ impl NativeModel {
             .zip(&geometry)
             .map(|(core, g)| super::cache_memory::pinned_kv_planes(core, g))
             .collect::<Result<Vec<_>>>()?;
+        let handle_limit = super::cache_memory::local_handle_limit(
+            std::env::consts::OS,
+            self.cluster().is_some(),
+        )
+        .map(|limit| {
+            planned_shared_pool
+                .as_ref()
+                .map_or(limit, |shared| limit.saturating_sub(shared.handle_charge))
+        });
+        let compact_device_pages = if planned_shared_pool.is_some() {
+            None
+        } else {
+            (local_device_pages < pages).then_some(local_device_pages)
+        };
         let (original, planned) = super::cache_memory::compact_cache_layouts(
             &self.ranks,
-            &geometry,
+            &alias_geometry,
             &mut layouts,
             execution,
-            super::cache_memory::local_handle_limit(std::env::consts::OS, self.cluster().is_some()),
-            (local_device_pages < pages).then_some(local_device_pages),
+            handle_limit,
+            compact_device_pages,
             &pinned_planes,
         )?;
+        if let Some(shared) = planned_shared_pool.as_ref() {
+            for ((g, layout), pins) in geometry.iter().zip(&mut layouts).zip(&pinned_planes) {
+                layout.append_shared_pool_tails(
+                    g,
+                    shared.permanent_pages,
+                    shared.device_pages,
+                    pins,
+                )?;
+            }
+        }
         if original != planned {
             progress.phase("Place cache backing", None).finish(format!(
                 "{original} → {planned} estimated VMM handles across {} local GPUs",
@@ -4765,6 +4985,15 @@ impl NativeModel {
             if range.start >= range.end {
                 *range = 0..0;
             }
+        }
+        if let Some(shared) = planned_shared_pool.as_ref()
+            && aliases
+                .iter()
+                .any(|range| !range.is_empty() && range.end as u64 > shared.permanent_pages)
+        {
+            return Err(invalid(
+                "shared physical pool snapshot alias crosses into elastic KV band",
+            ));
         }
         for geometry in &mut geometry {
             geometry.snapshot_pages = aliases.clone();
@@ -4837,8 +5066,30 @@ impl NativeModel {
                 ),
             ));
         }
+        let shared_pool_summary = planned_shared_pool.as_ref().map(|shared| {
+            let total_shared_bytes: u64 = shared
+                .rank_plans
+                .iter()
+                .map(|plan| plan.total_shared_bytes)
+                .sum();
+            (shared.permanent_pages, shared.elastic_pages, total_shared_bytes)
+        });
         let mut total_host_bytes = planned_host_bytes;
         let phase = progress.phase("Allocate cache", Some(total_device_bytes + total_host_bytes));
+        if let Some(shared) = planned_shared_pool {
+            for (rank, rank_plan) in self.ranks.iter_mut().zip(shared.rank_plans) {
+                unsafe {
+                    rank.initialize_shared_pool(rank_plan)?;
+                }
+            }
+            self.shared_pool_meta = Some(super::model::SharedPoolModelMeta {
+                permanent_kv_pages: shared.permanent_pages as u32,
+                elastic_kv_pages: shared.elastic_pages as u32,
+                graph_requires_shared_pool: shared.graph_requires_shared_pool,
+            });
+        } else {
+            self.shared_pool_meta = None;
+        }
         unsafe {
             NativeResources::allocate_shared_caches_across_ranks(
                 &mut self.ranks,
@@ -4892,7 +5143,29 @@ impl NativeModel {
         self.server_config["snapshots"] = snapshots.into();
         self.server_config["pages"] = pages.into();
         self.server_config["device_pages"] = cluster_device_pages.into();
-        if total_host_bytes > 0 {
+        if let Some((perm_pages, elastic_pages, total_shared_bytes)) = shared_pool_summary {
+            if total_host_bytes > 0 {
+                phase.finish(format!(
+                    "{:.1} GiB VRAM + {:.1} GiB shared scratch + {:.1} GiB host RAM · {} KV tokens ({} permanent + {} shared-scratch VRAM + {} host RAM) · {snapshots} shared snapshot slots · limited by {limiting}",
+                    total_device_bytes as f64 / (1u64 << 30) as f64,
+                    total_shared_bytes as f64 / (1u64 << 30) as f64,
+                    total_host_bytes as f64 / (1u64 << 30) as f64,
+                    pages * logical_page_tokens,
+                    perm_pages * logical_page_tokens,
+                    elastic_pages * logical_page_tokens,
+                    (pages - local_device_pages) * logical_page_tokens,
+                ));
+            } else {
+                phase.finish(format!(
+                    "{:.1} GiB VRAM + {:.1} GiB shared scratch · {} KV tokens ({} permanent + {} shared-scratch VRAM) · {snapshots} shared snapshot slots · limited by {limiting}",
+                    total_device_bytes as f64 / (1u64 << 30) as f64,
+                    total_shared_bytes as f64 / (1u64 << 30) as f64,
+                    pages * logical_page_tokens,
+                    perm_pages * logical_page_tokens,
+                    elastic_pages * logical_page_tokens,
+                ));
+            }
+        } else if total_host_bytes > 0 {
             phase.finish(format!(
                 "{:.1} GiB VRAM + {:.1} GiB host RAM · {} KV tokens ({} VRAM + {} host RAM) · {snapshots} shared snapshot slots · limited by {limiting}",
                 total_device_bytes as f64 / (1u64 << 30) as f64,
@@ -5495,6 +5768,7 @@ mod tests {
                     maximum,
                     pin_in_device: false,
                 }),
+                disposable_scratch: false,
             })
             .collect(),
         }
@@ -5662,6 +5936,7 @@ mod tests {
                 maximum: 100000,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         p.allocations.push(Allocation {
             name: "peer-0".into(),
@@ -5674,6 +5949,7 @@ mod tests {
             address: Some(0x400000000000),
             memory: Memory::Peer,
             sizing: None,
+            disposable_scratch: false,
         });
         let geometry = cache_geometry(&p, 256, 40, 5000, None).unwrap();
         assert_eq!(geometry.page_tokens, 256);
@@ -5726,6 +6002,7 @@ mod tests {
                 maximum: 16,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         assert!(cache_geometry(&options, 64, 8, 16, None).is_err());
     }
@@ -6004,6 +6281,7 @@ mod tests {
                 maximum: 24576,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         let geom = cache_geometry(&p, 64, 16, 1024, None).unwrap();
         assert!(
@@ -7495,6 +7773,7 @@ Threads:\t48
                 maximum: 24576,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 338 << 20);
         p.allocations.push(Allocation {
@@ -7514,6 +7793,7 @@ Threads:\t48
                 maximum: 1024,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 340 << 20);
     }
@@ -7899,6 +8179,7 @@ Threads:\t48
                 maximum: row_max,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         }];
         let mut cursor = 0x2_0000_0000u64;
         for &(name, unit, maximum, pin) in planes {
@@ -7919,6 +8200,7 @@ Threads:\t48
                     maximum,
                     pin_in_device: pin,
                 }),
+                disposable_scratch: false,
             });
             cursor += 0x10_0000_0000;
         }
@@ -9175,6 +9457,7 @@ Threads:\t48
                     maximum: (max_pool_gib * gib) / (2 * mib),
                     pin_in_device: false,
                 }),
+                disposable_scratch: false,
             });
             c.execution = Some(Execution {
                 async_transfers: vec![AsyncTransfer {
@@ -9626,6 +9909,7 @@ Threads:\t48
                     maximum: 1024,
                     pin_in_device: false,
                 }),
+                disposable_scratch: false,
             });
             c.execution = Some(super::super::protobuf::wire::Execution {
                 abi_version: 2,

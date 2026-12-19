@@ -214,6 +214,10 @@ message Allocation {
   flare.runtime.Memory memory = 5;
   optional flare.runtime.Sizing sizing = 6;
   repeated flare.runtime.Relocation relocations = 7;
+  // True when the allocation holds only graph-local zero-initialized scratch
+  // with no stored initializers, relocations, indirect pointer aliases, or
+  // host/peer/transport/tuning/worker references.
+  bool disposable_scratch = 8;
 }
 
 // One contiguous destination range filled from a payload subrange. Several initializers may
@@ -299,6 +303,10 @@ message Graph {
   uint32 min_compute_sms = 7;
   // Maximum CTA cluster size declared by kernel nodes in this graph; 0 means unspecified.
   uint32 max_cluster_size = 8;
+  // Names of the allocations reachable from this graph, written at export. Empty on cores
+  // exported without reachability metadata, which load every allocation.
+  repeated string allocations = 9;
+  reserved 10;
 }
 
 // ---------------------------------------------------------------- engine tables

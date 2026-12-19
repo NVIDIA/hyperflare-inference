@@ -10238,6 +10238,7 @@ mod selection_tests {
                 memory: 0,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![pwire::Initializer {
                 allocation: "device-0".into(),
@@ -10271,6 +10272,7 @@ mod selection_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             ..Default::default()
         };

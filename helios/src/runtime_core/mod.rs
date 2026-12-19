@@ -35,8 +35,10 @@ pub use format::{
     CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES, CU_STREAM_MEM_OP_WAIT_VALUE_32,
     CU_STREAM_MEM_OP_WAIT_VALUE_64, CU_STREAM_MEM_OP_WRITE_VALUE_32,
     CU_STREAM_MEM_OP_WRITE_VALUE_64, CU_STREAM_WAIT_VALUE_FLUSH, ValidatedBatchMemOp,
-    is_valid_edge_annotation, kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment,
+    disposable_scratch_transport_and_peer_ranges, is_valid_edge_annotation,
+    kernel_cluster_size_from_bytes, range_overlaps_any, validate_batch_mem_op_alignment,
     validate_batch_mem_op_entry, validate_batch_mem_op_header,
+    visit_disposable_scratch_execution_disallowed,
 };
 pub mod host;
 mod limits;
@@ -85,6 +87,7 @@ pub use protection::{
 };
 use std::path::Path;
 mod selection;
+mod shared_pool;
 mod sleep;
 mod stack_limit;
 mod serving;
@@ -305,6 +308,7 @@ pub struct NativeResources {
     grammar_delivery: Option<crate::grammar_delivery::Binding>,
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
+    rank_shared_pool: Option<shared_pool::RankSharedPool>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
 }
@@ -497,6 +501,93 @@ fn node_peer_usage(
             }),
         ),
     }
+}
+
+fn collect_disposable_scratch_targets(
+    core: &Core,
+) -> (HashSet<&str>, Vec<(u64, u64)>, HashSet<&str>) {
+    let mut scratch_names = HashSet::new();
+    let mut scratch_intervals = Vec::new();
+    for allocation in &core.allocations {
+        if !allocation.disposable_scratch {
+            continue;
+        }
+        scratch_names.insert(allocation.name.as_str());
+        if let Some(address) = allocation.address
+            && let Some(end) = address.checked_add(allocation.nbytes as u64)
+        {
+            scratch_intervals.push((address, end));
+        }
+    }
+    let scratch_intervals = merge_sorted_intervals(scratch_intervals);
+    let mut excluded_graphs = HashSet::new();
+    if let Some(execution) = core.execution.as_ref() {
+        for worker in &execution.persistent_workers {
+            excluded_graphs.insert(worker.graph.as_str());
+        }
+        for tuning_graph in &execution.tuning_graphs {
+            excluded_graphs.insert(tuning_graph.name.as_str());
+        }
+    }
+    (scratch_names, scratch_intervals, excluded_graphs)
+}
+
+fn node_references_disposable_scratch(
+    node: &Node,
+    scratch_names: &HashSet<&str>,
+    scratch_intervals: &[(u64, u64)],
+) -> bool {
+    let blob_references_scratch = |blob: &Blob| {
+        blob.relocations
+            .iter()
+            .any(|rel| scratch_names.contains(rel.target.allocation.as_str()))
+            || contains_interval_address(&blob.data, scratch_intervals, None)
+    };
+    match node {
+        Node::Copy {
+            source,
+            destination,
+            ..
+        } => {
+            scratch_names.contains(source.allocation.as_str())
+                || scratch_names.contains(destination.allocation.as_str())
+        }
+        Node::Memset { destination, .. } => {
+            scratch_names.contains(destination.allocation.as_str())
+        }
+        Node::Kernel {
+            arguments,
+            attributes,
+            ..
+        } => {
+            arguments.iter().any(blob_references_scratch)
+                || attributes
+                    .iter()
+                    .any(|attr| blob_references_scratch(&attr.value))
+        }
+        Node::Empty | Node::EventWait { .. } => false,
+        Node::BatchMemOp { ops, .. } => ops.iter().any(|op| {
+            op.address()
+                .is_some_and(|target| scratch_names.contains(target.allocation.as_str()))
+        }),
+    }
+}
+
+fn validate_graph_node_disposable_scratch(
+    graph_name: &str,
+    node: &Node,
+    scratch_names: &HashSet<&str>,
+    scratch_intervals: &[(u64, u64)],
+    excluded_graphs: &HashSet<&str>,
+) -> Result<()> {
+    if excluded_graphs.contains(graph_name)
+        && node_references_disposable_scratch(node, scratch_names, scratch_intervals)
+    {
+        return Err(invalid(format!(
+            "persistent worker or tuning graph {graph_name:?} cannot reference a disposable scratch allocation"
+        )));
+    }
+    Ok(())
 }
 
 unsafe fn device_sm_count(driver: &Driver, device: i32) -> Result<u32> {
@@ -1040,6 +1131,7 @@ impl NativeResources {
                 grammar_delivery: None,
                 applied_stack_limit: None,
                 shared_cache_plan: None,
+                rank_shared_pool: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
             };
@@ -2013,6 +2105,8 @@ impl NativeResources {
                 .as_ref()
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
+            let (scratch_names, scratch_intervals, scratch_excluded_graphs) =
+                collect_disposable_scratch_targets(core);
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
             for (graph_index, graph) in core.graphs.iter().enumerate() {
                 phase.check_cancelled()?;
@@ -2105,6 +2199,13 @@ impl NativeResources {
                     phase.check_cancelled()?;
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
+                    validate_graph_node_disposable_scratch(
+                        &graph.name,
+                        &node,
+                        &scratch_names,
+                        &scratch_intervals,
+                        &scratch_excluded_graphs,
+                    )?;
                     if let Node::Kernel { function, .. } = &node {
                         if !graph.functions.contains(function) {
                             return Err(invalid(
@@ -3004,6 +3105,57 @@ impl NativeResources {
             .map_or(self.context, |partition| partition.codec_context)
     }
 
+    /// Query this rank's minimum CUDA VMM physical allocation granularity in bytes.
+    pub(super) unsafe fn device_vmm_granularity(&self) -> Result<u64> {
+        let props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location {
+                kind: 1,
+                device: self.device,
+            },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut granularity = 0usize;
+        unsafe {
+            self.driver.check(
+                "cuMemGetAllocationGranularity(device)",
+                (self.driver.granularity)(&mut granularity, &props, 0),
+            )?;
+        }
+        Ok(granularity as u64)
+    }
+
+    /// True when any fixed-size `Memory::Device` allocation on this rank was allocated via
+    /// non-VMM `cuMemAlloc_v2` rather than fixed-address CUDA VMM.
+    pub(super) fn has_non_vmm_device_allocations(&self) -> bool {
+        self.allocations
+            .values()
+            .any(|s| matches!(s.memory, Memory::Device) && s.nbytes > 0 && !s.fixed)
+    }
+
+    /// Convert consumed disposable scratch allocations on this rank into single-owner
+    /// whole-handle `RankSharedPool` backing (and any leftover fixed scratch tails).
+    unsafe fn initialize_shared_pool(
+        &mut self,
+        plan: shared_pool::RankSharedPoolPlan,
+    ) -> Result<()> {
+        let execution_context = self.execution_context();
+        let pool = unsafe {
+            shared_pool::RankSharedPool::create(
+                &self.driver,
+                self.context,
+                execution_context,
+                self.device,
+                plan,
+                &mut self.allocations,
+            )?
+        };
+        self.rank_shared_pool = Some(pool);
+        Ok(())
+    }
+
     /// Map physical VMM backing for one runtime-sized `Capacity::DEVICE_POOL` allocation
     /// at its fixed reserved CUDA virtual address, grant access, and zero it.
     pub(in crate::runtime_core) unsafe fn map_device_pool(
@@ -3408,8 +3560,9 @@ impl NativeResources {
     }
 
     /// Phase 1 of teardown: cancel grammar delivery, stop any persistent worker and all async
-    /// transfer channels without short-circuiting, then synchronize this rank's CUDA context while
-    /// all peer-accessible device memory, `MappedHost` mailboxes, and host workers remain live.
+    /// transfer channels without short-circuiting, then synchronize the green partition's worker
+    /// and compute streams in their own contexts and this rank's CUDA context while all
+    /// peer-accessible device memory, `MappedHost` mailboxes, and host workers remain live.
     ///
     /// Returns `false` when an undrained wake-tuning stream is active or when any worker, channel,
     /// or context fails to confirm drain, retaining the driver and preventing subsequent teardown
@@ -3431,12 +3584,18 @@ impl NativeResources {
             || unsafe {
                 let mut previous = null_mut();
                 let had_previous = (self.driver.context_get)(&mut previous) == 0;
+                // A failed upload or stream sync can leave work on a green-context stream.
+                // Synchronizing the primary context does not wait for those streams.
+                let partition_synced = self
+                    .green_partition
+                    .as_ref()
+                    .is_none_or(|partition| partition.synchronize_streams(&self.driver));
                 let synced = (self.driver.context_set)(self.context) == 0
                     && (self.driver.context_sync)() == 0;
                 if had_previous && previous != self.context {
                     let _ = (self.driver.context_set)(previous);
                 }
-                synced
+                partition_synced && synced
             },
         );
         if !drained {
@@ -3486,6 +3645,9 @@ impl NativeResources {
                     .unwrap_or_else(|e| e.into_inner())
                     .take_teardown_mappings()
             });
+            if let Some(mut pool) = self.rank_shared_pool.take() {
+                pool.teardown(&self.driver, self.context, self.execution_context());
+            }
             if let Some(partition) = self.green_partition.as_mut() {
                 partition.destroy_streams(&self.driver);
             }
@@ -5434,6 +5596,7 @@ mod peer_usage_tests {
             address: Some(address),
             memory,
             sizing: None,
+            disposable_scratch: false,
         }
     }
 
@@ -5995,6 +6158,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 32,
                 max_cluster_size: 0,
+                allocations: vec![],
             },
             format::Graph {
                 name: "packed-speculative32x8-drafts7-tokens46".into(),
@@ -6005,6 +6169,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             },
             format::Graph {
                 name: "decode_b1".into(),
@@ -6015,6 +6180,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 16,
                 max_cluster_size: 2,
+                allocations: vec![],
             },
         ]);
         assert_eq!(
@@ -6032,6 +6198,7 @@ mod peer_usage_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         }]);
         assert!(resolve_compute_graph_bounds(&files, &reloc_core, None).is_err());
 
@@ -6044,6 +6211,7 @@ mod peer_usage_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         }]);
         assert!(resolve_compute_graph_bounds(&files, &trunc_core, None).is_err());
     }
@@ -6470,6 +6638,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             context: format::Context {
                 flags: 0,
@@ -9124,6 +9293,7 @@ mod startup_overlap_tests {
                 address: Some(aligned_addr as u64),
                 memory: Memory::MappedHost,
                 sizing: None,
+                disposable_scratch: false,
             }],
             strided_initializers: vec![],
             modules: vec![],
@@ -9137,6 +9307,7 @@ mod startup_overlap_tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             reservations: vec![],
             execution: None,
@@ -9317,6 +9488,7 @@ mod persisting_l2_limit_tests {
                 address: Some(aligned_addr as u64),
                 memory: Memory::MappedHost,
                 sizing: None,
+                disposable_scratch: false,
             }],
             strided_initializers: vec![],
             modules: vec![],
@@ -9330,6 +9502,7 @@ mod persisting_l2_limit_tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             reservations: vec![],
             execution: None,
@@ -9476,5 +9649,289 @@ mod retained_dependency_tests {
             validate_retained_dependencies("g", declared, &[a], &[b, a], &[[0; 8], [0; 8]])
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod disposable_scratch_graph_tests {
+    use super::format::{Allocation, Context};
+    use super::*;
+
+    #[test]
+    fn worker_and_tuning_graphs_reject_disposable_scratch_node_references() {
+        let scratch_base = 0x0800_1000_0000u64;
+        let scratch_len = 4096usize;
+        let state_base = 0x0800_2000_0000u64;
+        let core = Core {
+            architecture: [12, 0],
+            resources: HashMap::new(),
+            allocations: vec![
+                Allocation {
+                    name: "scratch".into(),
+                    nbytes: scratch_len,
+                    alignment: 256,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(scratch_base),
+                    memory: Memory::Device,
+                    sizing: None,
+                    disposable_scratch: true,
+                },
+                Allocation {
+                    name: "state".into(),
+                    nbytes: 4096,
+                    alignment: 256,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(state_base),
+                    memory: Memory::Device,
+                    sizing: None,
+                    disposable_scratch: false,
+                },
+            ],
+            strided_initializers: vec![],
+            events: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: Some(wire::Execution {
+                persistent_workers: vec![wire::PersistentWorker {
+                    worker_sm_count: 4,
+                    graph: "bg_worker".into(),
+                    stop_flag: None,
+                    metrics: None,
+                    metrics_count: 0,
+                }],
+                tuning_graphs: vec![wire::TuningGraph {
+                    name: "tune_prefill".into(),
+                    outputs: vec![],
+                    status_buffer: "status".into(),
+                }],
+                ..Default::default()
+            }),
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        let (scratch_names, scratch_intervals, excluded_graphs) =
+            collect_disposable_scratch_targets(&core);
+
+        let copy_src = Node::Copy {
+            source: Reference {
+                allocation: "scratch".into(),
+                offset: 0,
+            },
+            destination: Reference {
+                allocation: "state".into(),
+                offset: 0,
+            },
+            nbytes: 64,
+        };
+        let copy_dst = Node::Copy {
+            source: Reference {
+                allocation: "state".into(),
+                offset: 0,
+            },
+            destination: Reference {
+                allocation: "scratch".into(),
+                offset: 0,
+            },
+            nbytes: 64,
+        };
+        let copy_state = Node::Copy {
+            source: Reference {
+                allocation: "state".into(),
+                offset: 0,
+            },
+            destination: Reference {
+                allocation: "state".into(),
+                offset: 64,
+            },
+            nbytes: 64,
+        };
+        let memset_scratch = Node::Memset {
+            destination: Reference {
+                allocation: "scratch".into(),
+                offset: 0,
+            },
+            value: 0,
+            element_size: 1,
+            width: 64,
+            height: 1,
+            pitch: 64,
+        };
+        let memset_state = Node::Memset {
+            destination: Reference {
+                allocation: "state".into(),
+                offset: 0,
+            },
+            value: 0,
+            element_size: 1,
+            width: 64,
+            height: 1,
+            pitch: 64,
+        };
+        let batch_scratch = Node::BatchMemOp {
+            ops: vec![ValidatedBatchMemOp::Write32 {
+                address: Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                },
+                value: 1,
+                flags: 0,
+            }],
+            flags: 0,
+        };
+        let batch_state = Node::BatchMemOp {
+            ops: vec![ValidatedBatchMemOp::Write32 {
+                address: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                value: 1,
+                flags: 0,
+            }],
+            flags: 0,
+        };
+        let kernel_arg_reloc = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: vec![0; 8],
+                relocations: vec![Relocation {
+                    offset: 0,
+                    target: Reference {
+                        allocation: "scratch".into(),
+                        offset: 0,
+                    },
+                    kind: RelocationKind::Pointer,
+                }],
+            }],
+            attributes: vec![],
+            cooperative_grid_policy: format::CooperativeGridPolicy::Unspecified,
+        };
+        let kernel_attr_reloc = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![format::Attribute {
+                id: 1,
+                value: Blob {
+                    data: vec![0; 8],
+                    relocations: vec![Relocation {
+                        offset: 0,
+                        target: Reference {
+                            allocation: "scratch".into(),
+                            offset: 0,
+                        },
+                        kind: RelocationKind::Pointer,
+                    }],
+                },
+            }],
+            cooperative_grid_policy: format::CooperativeGridPolicy::Unspecified,
+        };
+        let kernel_raw_addr = |addr: u64| Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: addr.to_le_bytes().to_vec(),
+                relocations: vec![],
+            }],
+            attributes: vec![],
+            cooperative_grid_policy: format::CooperativeGridPolicy::Unspecified,
+        };
+        let kernel_attr_raw_addr = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![format::Attribute {
+                id: 1,
+                value: Blob {
+                    data: (scratch_base + scratch_len as u64 - 1).to_le_bytes().to_vec(),
+                    relocations: vec![],
+                },
+            }],
+            cooperative_grid_policy: format::CooperativeGridPolicy::Unspecified,
+        };
+        let bad_nodes = [
+            copy_src,
+            copy_dst,
+            memset_scratch,
+            batch_scratch,
+            kernel_arg_reloc,
+            kernel_attr_reloc,
+            kernel_raw_addr(scratch_base),
+            kernel_raw_addr(scratch_base + scratch_len as u64 - 1),
+            kernel_attr_raw_addr,
+        ];
+        let good_nodes = [
+            Node::Empty,
+            Node::EventWait {
+                event: "ev".into(),
+            },
+            copy_state,
+            memset_state,
+            batch_state,
+            kernel_raw_addr(state_base),
+            kernel_raw_addr(scratch_base - 1),
+            kernel_raw_addr(scratch_base + scratch_len as u64),
+        ];
+
+        // Ordinary serving graphs may reference disposable_scratch freely.
+        for node in &bad_nodes {
+            assert!(
+                validate_graph_node_disposable_scratch(
+                    "decode",
+                    node,
+                    &scratch_names,
+                    &scratch_intervals,
+                    &excluded_graphs,
+                )
+                .is_ok()
+            );
+        }
+
+        // Persistent workers and tuning graphs reject every disposable_scratch reference
+        // while accepting non-scratch nodes and adjacent out-of-range addresses.
+        for graph_name in ["bg_worker", "tune_prefill"] {
+            for node in &bad_nodes {
+                assert!(
+                    validate_graph_node_disposable_scratch(
+                        graph_name,
+                        node,
+                        &scratch_names,
+                        &scratch_intervals,
+                        &excluded_graphs,
+                    )
+                    .is_err(),
+                    "expected {graph_name} to reject {node:?}"
+                );
+            }
+            for node in &good_nodes {
+                assert!(
+                    validate_graph_node_disposable_scratch(
+                        graph_name,
+                        node,
+                        &scratch_names,
+                        &scratch_intervals,
+                        &excluded_graphs,
+                    )
+                    .is_ok(),
+                    "expected {graph_name} to accept {node:?}"
+                );
+            }
+        }
     }
 }

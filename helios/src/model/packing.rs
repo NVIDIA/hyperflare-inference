@@ -52,6 +52,14 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// Force every active request slot to re-upload its full page-table views on the next
+    /// submission after in-place physical `PageId` relocation.
+    pub fn invalidate_page_tables(&mut self) {
+        for view in &mut self.pages {
+            view.fill((0, 0));
+        }
+    }
+
     pub fn new(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<Self> {
         config.contract.validate(manifest)?;
         let graphs = manifest
@@ -985,22 +993,30 @@ impl Inputs {
                                     .iter()
                                     .flatten(),
                             ),
-                            ImageFeatureIndex => values.extend(
-                                admission
-                                    .data
-                                    .vision_token_indices
-                                    .get(start..end)
-                                    .ok_or("image indices exceed admission")?
-                                    .iter()
-                                    .map(|v| {
-                                        let index = frame.scheduler.request(lane.request)?.feature_index(*v)?;
-                                        if index >= frame.config.contract.vision.features_per_request as i64 {
-                                            return Err("image feature index exceeds prepared execution arena".into());
-                                        }
-                                        Ok(index)
-                                    })
-                                    .collect::<Result<Vec<_>>>()?,
-                            ),
+                            ImageFeatureIndex => {
+                                if !frame.config.contract.vision.enabled()
+                                    && admission.data.vision_token_indices.is_empty()
+                                {
+                                    values.extend(std::iter::repeat_n(-1i64, end - start));
+                                } else {
+                                    values.extend(
+                                        admission
+                                            .data
+                                            .vision_token_indices
+                                            .get(start..end)
+                                            .ok_or("image indices exceed admission")?
+                                            .iter()
+                                            .map(|v| {
+                                                let index = frame.scheduler.request(lane.request)?.feature_index(*v)?;
+                                                if index >= frame.config.contract.vision.features_per_request as i64 {
+                                                    return Err("image feature index exceeds prepared execution arena".into());
+                                                }
+                                                Ok(index)
+                                            })
+                                            .collect::<Result<Vec<_>>>()?,
+                                    );
+                                }
+                            }
                             _ => {
                                 values.resize(lane.tokens, 0);
                                 for span in admission

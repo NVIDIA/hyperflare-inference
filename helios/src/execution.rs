@@ -21,6 +21,8 @@ pub mod rendezvous;
 pub mod roce;
 pub mod roce_proxy;
 pub mod roce_fabric;
+mod shared_pool;
+pub use shared_pool::{PoolOwner, SharedPoolBinding, SharedPoolController};
 mod sleep;
 pub use sleep::{
     CacheResetReport, IdleSleepLevel, SleepController, SleepLevel, SleepOutcome, SleepStatus,

@@ -5950,3 +5950,703 @@ fn completed_migration_clears_pinned_eviction_pressure_for_later_migrations() {
     assert!(!s.has_pinned_eviction_pressure());
     s.abort_kv_migration_batch(batch, true).unwrap();
 }
+
+#[test]
+fn shared_pool_scheduler_expand_deadlock_free_reclaim_and_wake_reset() {
+    // 12 total pages: [0, 8) permanent VRAM, [8, 12) elastic shared-scratch VRAM.
+    let mut s = scheduler(3, 12, 8);
+    let make_desc = |name: &str, kind: GraphKind, tokens: usize, ns: u64| {
+        crate::execution::GraphDescriptor {
+            confidence_width: 0,
+            draft_tokens: 0,
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 0,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+            grammar_delivery: false,
+            output_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_desc("init", GraphKind::Init, 1, 100_000),
+        make_desc("prefill", GraphKind::Prefill, 64, 500_000),
+        make_desc("decode", GraphKind::Decode, 1, 200_000),
+    ];
+    // Only Prefill requires the shared pool; Init and Decode are resident.
+    s.configure_shared_pool(8, 4, &graphs, &[false, true, false])
+        .unwrap();
+    assert!(s.has_shared_pool());
+    assert!(s.elastic_band_withheld());
+    assert!(s.elastic_band_unreferenced());
+    assert_eq!(s.free_permanent_page_count(), 8);
+    assert_eq!(s.free_elastic_page_count(), 0);
+    assert_eq!(s.free_page_count(), 8);
+
+    // Admit two growable requests filling all 8 permanent pages (each prompt=192 tokens = 3 pages + 1 output reserve = 4 pages).
+    let mut spec1 = spec(192, 512);
+    spec1.growable_output = true;
+    let mut spec2 = spec(192, 512);
+    spec2.prompt = (1000..1192).collect();
+    spec2.growable_output = true;
+    let h1 = s.admit(spec1).unwrap();
+    let h2 = s.admit(spec2).unwrap();
+    assert_eq!(s.free_permanent_page_count(), 0);
+    assert!(s.has_shared_pool_work_active());
+    assert!(!s.wants_elastic_expand());
+
+    let make_records = |s: &RequestScheduler, step: &ScheduledPlan, fence: u64, tok: i64| {
+        let mut recs = vec![CompletionRecord::default(); 4];
+        for lane in &step.lanes {
+            let req = s.request(lane.request).unwrap();
+            let (consumed, generated, token_id) = match step.kind {
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                    (req.consumed_tokens as i64, req.generated_tokens as i64, -1)
+                }
+                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                    let end = (lane.start_position + lane.tokens as u64) as i64;
+                    let emit = end as usize == req.prompt_tokens;
+                    (
+                        end,
+                        req.generated_tokens as i64 + i64::from(emit),
+                        if emit { tok } else { -1 },
+                    )
+                }
+                GraphKind::Decode => (
+                    (lane.start_position + 1) as i64,
+                    req.generated_tokens as i64 + 1,
+                    tok,
+                ),
+                other => panic!("unexpected step kind {other:?}"),
+            };
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                status: 1,
+                token_id,
+                ..Default::default()
+            };
+        }
+        recs
+    };
+
+    // Drive Init + Prefill + prompt-end Snapshot of both requests to Decode within [0, 8) (fast path: 0 elastic swaps!).
+    let mut fence = 1u64;
+    while s.request(h1).unwrap().phase != RequestPhase::Decode
+        || s.request(h2).unwrap().phase != RequestPhase::Decode
+    {
+        let step = s.plan().unwrap();
+        assert!(!s.step_uses_elastic_pages(&step));
+        s.commit(&step, Fence(fence)).unwrap();
+        let recs = make_records(&s, &step, fence, 42);
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+    assert!(!s.has_shared_pool_work_active());
+    assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Decode);
+    assert_eq!(s.request(h2).unwrap().phase, RequestPhase::Decode);
+
+    // Run Decode steps until refill_reservations needs pages past D_perm -> latches elastic_expand_needed
+    // WITHOUT preempting either decoder!
+    let mut expanded_triggered = false;
+    for _ in 0..160 {
+        if s.wants_elastic_expand() {
+            expanded_triggered = true;
+            break;
+        }
+        let step = s.plan().unwrap();
+        s.commit(&step, Fence(fence)).unwrap();
+        let recs = make_records(&s, &step, fence, 43);
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+    assert!(expanded_triggered, "decode growth past D_perm must latch wants_elastic_expand");
+    assert_eq!(s.stats().preemptions, 0, "must not preempt before expanding withheld elastic band");
+
+    // Simulate PrefillScratch -> KvBand transition!
+    s.unwithhold_elastic_band().unwrap();
+    assert!(!s.elastic_band_withheld());
+    assert!(!s.wants_elastic_expand());
+    // Decoders immediately claimed elastic pages via refill_reservations!
+    assert!(!s.elastic_band_unreferenced());
+    assert!(s.free_elastic_page_count() < 4);
+    assert!(s.withhold_elastic_band().is_err(), "cannot withhold elastic band while referenced");
+
+    // Mask shared-pool graphs (simulating pending prefill reclaim while decoders still hold elastic pages):
+    // Decoders MUST keep making progress (zero deadlock!).
+    s.set_mask_shared_pool_graphs(true);
+    let dec_step = s.plan().unwrap();
+    assert_eq!(dec_step.kind, GraphKind::Decode);
+    assert!(s.step_uses_elastic_pages(&dec_step));
+
+    // Finish both active decoders cleanly; elastic pages return to free_pages!
+    s.cancel(h1).unwrap();
+    s.cancel(h2).unwrap();
+    s.evict_elastic_checkpoints().unwrap();
+    assert!(s.elastic_band_unreferenced());
+
+    // Simulate KvBand -> PrefillScratch transition: elastic band is withheld while pure-permanent
+    // cached prompt checkpoints (6 pages) remain intact in [0, 8)!
+    s.withhold_elastic_band().unwrap();
+    s.set_mask_shared_pool_graphs(false);
+    assert!(s.elastic_band_withheld());
+    assert_eq!(s.free_elastic_page_count(), 0);
+    assert_eq!(s.free_permanent_page_count(), 2);
+    assert_eq!(s.cache().stats().cached_pages, 6);
+
+    // Full prefix-cache reset returns all 8 permanent pages.
+    s.reset_prefix_cache().unwrap();
+    assert_eq!(s.free_permanent_page_count(), 8);
+
+    // Simulate waking from sleep while previously in KvBand.
+    s.unwithhold_elastic_band().unwrap();
+    assert!(!s.elastic_band_withheld());
+    s.reset_shared_pool_to_prefill_scratch().unwrap();
+    assert!(s.elastic_band_withheld());
+    assert_eq!(s.free_elastic_page_count(), 0);
+}
+
+#[test]
+fn shared_pool_permanent_evict_first_eliminates_kv_band_transition_under_unpinned_cache() {
+    // Reproducer of the gb202-tp2-dcp2 stall: [0, 10) permanent VRAM, [10, 14) elastic VRAM.
+    // Unpinned prefix checkpoints fill [0, 10), then 2 active decoders grow across page
+    // boundaries while total active pages stay <= D_perm. Permanent eviction must run FIRST
+    // so wants_elastic_expand stays false (0 PrefillScratch -> KvBand swaps) and an arriving
+    // prefill request admits immediately.
+    let mut s = scheduler(4, 14, 16);
+    let make_desc = |name: &str, kind: GraphKind, tokens: usize, ns: u64| {
+        crate::execution::GraphDescriptor {
+            confidence_width: 0,
+            draft_tokens: 0,
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 0,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+            grammar_delivery: false,
+            output_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_desc("init", GraphKind::Init, 1, 100_000),
+        make_desc("prefill", GraphKind::Prefill, 64, 500_000),
+        make_desc("decode", GraphKind::Decode, 1, 200_000),
+    ];
+    s.configure_shared_pool(10, 4, &graphs, &[false, true, false])
+        .unwrap();
+
+    let drive_to_finish = |s: &mut RequestScheduler, handle: RequestHandle, fence: &mut u64| {
+        loop {
+            let phase = s.request(handle).unwrap().phase;
+            if phase == RequestPhase::Finishing {
+                return s.finish(handle).unwrap();
+            }
+            let step = s.plan().unwrap();
+            s.commit(&step, Fence(*fence)).unwrap();
+            let mut recs = vec![CompletionRecord::default(); 4];
+            for lane in &step.lanes {
+                let req = s.request(lane.request).unwrap();
+                let (consumed, generated, tok) = match step.kind {
+                    GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                        (req.consumed_tokens as i64, req.generated_tokens as i64, -1)
+                    }
+                    GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                        let end = (lane.start_position + lane.tokens as u64) as i64;
+                        let emit = end as usize == req.prompt_tokens;
+                        (
+                            end,
+                            req.generated_tokens as i64 + i64::from(emit),
+                            if emit { 42 } else { -1 },
+                        )
+                    }
+                    GraphKind::Decode => (
+                        (lane.start_position + 1) as i64,
+                        req.generated_tokens as i64 + 1,
+                        42,
+                    ),
+                    other => panic!("unexpected step {other:?}"),
+                };
+                recs[lane.request.slot as usize] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: *fence as i64,
+                    consumed_tokens: consumed,
+                    generated_tokens: generated,
+                    status: 1,
+                    token_id: tok,
+                    ..Default::default()
+                };
+            }
+            for out in s.complete(Fence(*fence), &recs, Default::default()).unwrap() {
+                s.published_output(out.request, Fence(*fence)).unwrap();
+            }
+            *fence += 1;
+        }
+    };
+
+    let mut fence = 1u64;
+    // Populate 6 pages of unpinned permanent checkpoints in [0, 10).
+    for seed in 0..3u32 {
+        let mut sp = spec(128, 1);
+        sp.prompt = ((seed * 500 + 10)..(seed * 500 + 138)).collect();
+        let h = s.admit(sp).unwrap();
+        let cp = drive_to_finish(&mut s, h, &mut fence);
+        assert!(cp.is_some());
+    }
+    assert_eq!(s.cache().stats().cached_pages, 6);
+    assert_eq!(s.free_permanent_page_count(), 4);
+
+    // Admit two growable decoders (each 64-token prompt = 1 prompt page + 1 reserve = 2 pages;
+    // total 4 pages -> free_permanent_pages == 0, while 6 unpinned cache pages sit in [0, 10)).
+    let mut sp1 = spec(64, 256);
+    sp1.prompt = (3000..3064).collect();
+    sp1.growable_output = true;
+    let mut sp2 = spec(64, 256);
+    sp2.prompt = (4000..4064).collect();
+    sp2.growable_output = true;
+    let h1 = s.admit(sp1).unwrap();
+    let h2 = s.admit(sp2).unwrap();
+    assert_eq!(s.free_permanent_page_count(), 0);
+
+    // Run Init + Prefill + Decode across 2 full page boundaries (130 decode steps).
+    for _ in 0..160 {
+        let step = s.plan().unwrap();
+        assert!(!s.step_uses_elastic_pages(&step));
+        s.commit(&step, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        for lane in &step.lanes {
+            let req = s.request(lane.request).unwrap();
+            let (consumed, generated, tok) = match step.kind {
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                    (req.consumed_tokens as i64, req.generated_tokens as i64, -1)
+                }
+                GraphKind::Prefill => {
+                    let end = (lane.start_position + lane.tokens as u64) as i64;
+                    let emit = end as usize == req.prompt_tokens;
+                    (
+                        end,
+                        req.generated_tokens as i64 + i64::from(emit),
+                        if emit { 43 } else { -1 },
+                    )
+                }
+                GraphKind::Decode => (
+                    (lane.start_position + 1) as i64,
+                    req.generated_tokens as i64 + 1,
+                    43,
+                ),
+                other => panic!("unexpected step {other:?}"),
+            };
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                status: 1,
+                token_id: tok,
+                ..Default::default()
+            };
+        }
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+        assert!(
+            !s.wants_elastic_expand(),
+            "unpinned permanent checkpoints must evict before requesting elastic expansion"
+        );
+        if s.request(h1).unwrap().generated_tokens >= 70
+            && s.request(h2).unwrap().generated_tokens >= 70
+        {
+            break;
+        }
+    }
+    assert!(s.elastic_band_withheld());
+    assert!(!s.wants_elastic_expand());
+    assert_eq!(s.stats().preemptions, 0);
+    assert!(
+        s.cache().stats().cached_pages < 6,
+        "unpinned permanent checkpoints must have been evicted to serve decode growth"
+    );
+
+    // An arriving cold prefill request admits immediately in PrefillScratch with zero wait.
+    let mut sp3 = spec(64, 16);
+    sp3.prompt = (5000..5064).collect();
+    let h3 = s.admit(sp3).unwrap();
+    assert!(s.has_shared_pool_work_active());
+    let next_step = s.plan().unwrap();
+    assert!(matches!(next_step.kind, GraphKind::Init | GraphKind::Prefill));
+    s.cancel(h1).unwrap();
+    s.cancel(h2).unwrap();
+    s.cancel(h3).unwrap();
+}
+
+#[test]
+fn shared_pool_two_tier_evict_below_perm_active_capacity_and_permanent_inbound_tickets() {
+    // [0, 6) permanent VRAM, [6, 10) elastic VRAM, [10, 16) host VMM.
+    let mut s = scheduler(4, 16, 16);
+    s.set_device_pages(10);
+    let make_desc = |name: &str, kind: GraphKind, tokens: usize, ns: u64| {
+        crate::execution::GraphDescriptor {
+            confidence_width: 0,
+            draft_tokens: 0,
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 0,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+            grammar_delivery: false,
+            output_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_desc("init", GraphKind::Init, 1, 100_000),
+        make_desc("prefill", GraphKind::Prefill, 64, 500_000),
+        make_desc("decode", GraphKind::Decode, 1, 200_000),
+    ];
+    s.configure_shared_pool(6, 4, &graphs, &[false, true, false])
+        .unwrap();
+
+    // Active device capacity tracks withheld vs mapped elastic band.
+    assert_eq!(s.active_device_page_capacity(), 6);
+    assert_eq!(s.free_device_page_count(), 6);
+    assert_eq!(s.proactive_demotion_pages(), 0);
+
+    // Publish 2 checkpoints: demote cp_host into host VMM [10..16), keep cp_perm in [0..6).
+    let mut fence = 1u64;
+    let publish_prompt = |s: &mut RequestScheduler, base: u32, len: usize, fence: &mut u64| {
+        let mut sp = spec(len, 1);
+        sp.prompt = (base..base + len as u32).collect();
+        let h = s.admit(sp).unwrap();
+        loop {
+            if s.request(h).unwrap().phase == RequestPhase::Finishing {
+                return s.finish(h).unwrap().unwrap();
+            }
+            let step = s.plan().unwrap();
+            s.commit(&step, Fence(*fence)).unwrap();
+            let mut recs = vec![CompletionRecord::default(); 4];
+            for lane in &step.lanes {
+                let req = s.request(lane.request).unwrap();
+                let (c, g, t) = match step.kind {
+                    GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                        (req.consumed_tokens as i64, req.generated_tokens as i64, -1)
+                    }
+                    GraphKind::Prefill => {
+                        let end = (lane.start_position + lane.tokens as u64) as i64;
+                        let emit = end as usize == req.prompt_tokens;
+                        (end, req.generated_tokens as i64 + i64::from(emit), if emit { 7 } else { -1 })
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                recs[lane.request.slot as usize] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: *fence as i64,
+                    consumed_tokens: c,
+                    generated_tokens: g,
+                    status: 1,
+                    token_id: t,
+                    ..Default::default()
+                };
+            }
+            for out in s.complete(Fence(*fence), &recs, Default::default()).unwrap() {
+                s.published_output(out.request, Fence(*fence)).unwrap();
+            }
+            *fence += 1;
+        }
+    };
+    let cp_host = publish_prompt(&mut s, 100, 128, &mut fence); // 2 pages
+    let demote = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(demote.checkpoint, cp_host);
+    s.commit_device_demotion(demote).unwrap();
+    let cp_perm = publish_prompt(&mut s, 500, 64, &mut fence); // 1 permanent page
+    assert!(s.cache().checkpoint(cp_host).unwrap().tail_pages().iter().all(|p| p.0 >= 10));
+    assert!(s.cache().checkpoint(cp_perm).unwrap().tail_pages().iter().all(|p| p.0 < 6));
+
+    // In KvBand, Selene InboundTicket must allocate ticket pages strictly < D_perm (6) even
+    // when permanent pages are scarce and elastic pages [6, 10) are free!
+    s.unwithhold_elastic_band().unwrap();
+    assert_eq!(s.active_device_page_capacity(), 10);
+
+    // Fill remaining 5 permanent pages with an active request so free_permanent_pages == 0,
+    // leaving cp_perm (1 unpinned perm page) and elastic pages [6..10) free.
+    let mut sp_fill = spec(256, 64);
+    sp_fill.prompt = (900..1156).collect();
+    let h_fill = s.admit(sp_fill).unwrap(); // consumes 5 permanent pages
+    assert_eq!(s.free_permanent_page_count(), 0);
+    assert_eq!(s.free_elastic_page_count(), 4);
+
+    // Now admit a request with an InboundRequest needing 1 ticket page + 1 reserve page:
+    // ticket.pages MUST evict cp_perm (not cp_host!) and land strictly < 6, while reserved
+    // pages may come from elastic [6, 10).
+    let mut sp_in = spec(128, 16);
+    sp_in.prompt = (2000..2128).collect();
+    let plan = s.plan_admission(&sp_in).unwrap();
+    let inbound_key = plan.history().key_at(64).unwrap();
+    let inbound = InboundRequest {
+        key: inbound_key,
+        consumed_tokens: 64,
+        pages: 1,
+    };
+    assert!(s.can_admit_planned(&sp_in, &plan, Some(&inbound)));
+    let admitted = s.admit_planned(sp_in, plan, Some(inbound)).unwrap();
+    let ticket = admitted.ticket.expect("new inbound ticket expected");
+    assert_eq!(ticket.pages.len(), 1);
+    assert!(
+        ticket.pages[0].0 < 6,
+        "InboundTicket pages must stay strictly below permanent_device_pages (got {:?})",
+        ticket.pages[0]
+    );
+    // Partial Inbound request counts as active shared-pool work (Trap 9).
+    assert!(s.has_shared_pool_work_active());
+    // Host checkpoint survived because permanent reclamation prioritized < D_perm victims!
+    assert!(s.cache().checkpoint(cp_host).is_ok());
+    assert!(s.cache().checkpoint(cp_perm).is_err());
+
+    s.finish_inbound(inbound_key, false).unwrap();
+    s.cancel(h_fill).unwrap();
+}
+
+#[test]
+fn shared_pool_evacuation_handles_reserved_swap_shared_prefix_external_pins_and_disallowed_expand() {
+    // [0, 8) permanent VRAM, [8, 12) elastic VRAM.
+    let mut s = scheduler(4, 12, 16);
+    let make_desc = |name: &str, kind: GraphKind, tokens: usize, ns: u64| {
+        crate::execution::GraphDescriptor {
+            confidence_width: 0,
+            draft_tokens: 0,
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 0,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+            grammar_delivery: false,
+            output_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_desc("init", GraphKind::Init, 1, 100_000),
+        make_desc("prefill", GraphKind::Prefill, 64, 500_000),
+        make_desc("decode", GraphKind::Decode, 1, 200_000),
+    ];
+    s.configure_shared_pool(8, 4, &graphs, &[false, true, false])
+        .unwrap();
+
+    // Part A: When elastic_expand_permitted == false, starved decoders in PrefillScratch
+    // fall through to preempt_newest() instead of deadlocking.
+    s.set_elastic_expand_permitted(false);
+    let mut sp1 = spec(192, 512);
+    sp1.prompt = (10..202).collect();
+    sp1.growable_output = true;
+    let mut sp2 = spec(192, 512);
+    sp2.prompt = (500..692).collect();
+    sp2.growable_output = true;
+    let h1 = s.admit(sp1).unwrap();
+    let h2 = s.admit(sp2).unwrap();
+    let mut fence = 1u64;
+    for _ in 0..160 {
+        if s.stats().preemptions > 0 {
+            break;
+        }
+        let step = s.plan().unwrap();
+        s.commit(&step, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        for lane in &step.lanes {
+            let req = s.request(lane.request).unwrap();
+            let (c, g, t) = match step.kind {
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                    (req.consumed_tokens as i64, req.generated_tokens as i64, -1)
+                }
+                GraphKind::Prefill => {
+                    let end = (lane.start_position + lane.tokens as u64) as i64;
+                    let emit = end as usize == req.prompt_tokens;
+                    (end, req.generated_tokens as i64 + i64::from(emit), if emit { 9 } else { -1 })
+                }
+                GraphKind::Decode => ((lane.start_position + 1) as i64, req.generated_tokens as i64 + 1, 9),
+                other => panic!("unexpected {other:?}"),
+            };
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: c,
+                generated_tokens: g,
+                status: 1,
+                token_id: t,
+                ..Default::default()
+            };
+        }
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+        assert!(!s.wants_elastic_expand());
+    }
+    assert!(s.stats().preemptions > 0, "disallowed expand must preempt instead of deadlocking");
+    s.cancel(h1).unwrap();
+    s.cancel(h2).unwrap();
+    s.reset_prefix_cache().unwrap();
+    s.set_elastic_expand_permitted(true);
+
+    // Part B: Shared elastic ancestor checkpoint + written elastic private_pages + unwritten
+    // elastic reserved_pages + external Selene pin guard + drained vs unconfirmed abort.
+    s.unwithhold_elastic_band().unwrap();
+    // Occupy all 8 permanent pages [0..8) with a filler request so the next checkpoint lands on elastic page 8.
+    let mut sp_pad = spec(448, 64);
+    sp_pad.prompt = (2000..2448).collect();
+    let h_pad = s.admit(sp_pad).unwrap(); // reserves 8 permanent pages [0..8)
+    assert_eq!(s.free_permanent_page_count(), 0);
+    assert_eq!(s.free_elastic_page_count(), 4);
+
+    // Admit a 64-token request whose page lands on elastic page 8 and publish it as a checkpoint.
+    let shared_prompt: Vec<u32> = (3000..3064).collect();
+    let mut sp_cp = spec(64, 1);
+    sp_cp.prompt = shared_prompt.clone();
+    let h_cp = s.admit(sp_cp).unwrap();
+    let elastic_cp = loop {
+        if s.request(h_cp).unwrap().phase == RequestPhase::Finishing {
+            break s.finish(h_cp).unwrap().unwrap();
+        }
+        let step = s.plan().unwrap();
+        s.commit(&step, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        for lane in &step.lanes {
+            let req = s.request(lane.request).unwrap();
+            let (c, g, t) = match step.kind {
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                    (req.consumed_tokens as i64, req.generated_tokens as i64, -1)
+                }
+                GraphKind::Prefill => {
+                    let end = (lane.start_position + lane.tokens as u64) as i64;
+                    let emit = end as usize == req.prompt_tokens;
+                    (end, req.generated_tokens as i64 + i64::from(emit), if emit { 12 } else { -1 })
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: c,
+                generated_tokens: g,
+                status: 1,
+                token_id: t,
+                ..Default::default()
+            };
+        }
+        for out in s.complete(Fence(fence), &recs, Default::default()).unwrap() {
+            s.published_output(out.request, Fence(fence)).unwrap();
+        }
+        fence += 1;
+    };
+    assert!(s.checkpoint_uses_elastic_band(elastic_cp));
+
+    // Admit TWO resident full-GPU-hit decoders sharing `elastic_cp`, each reserving 1 elastic page!
+    let mut sp_a = spec(64, 64);
+    sp_a.prompt = shared_prompt.clone();
+    sp_a.growable_output = true;
+    let mut sp_b = spec(64, 64);
+    sp_b.prompt = shared_prompt;
+    sp_b.growable_output = true;
+    let ha = s.admit(sp_a).unwrap();
+    let hb = s.admit(sp_b).unwrap();
+    // Advance `ha` by 1 decode token so `ha` has a written elastic private page, while `hb`
+    // keeps its elastic page as an unwritten `reserved_pages` entry!
+    while s.request(ha).unwrap().private_pages.is_empty() {
+        let step = s.plan().unwrap();
+        s.commit(&step, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        for lane in &step.lanes {
+            let req = s.request(lane.request).unwrap();
+            let (c, g, t) = match step.kind {
+                GraphKind::Restore => (req.consumed_tokens as i64, 0, -1),
+                GraphKind::Resume => (
+                    (lane.start_position + lane.tokens as u64) as i64,
+                    req.generated_tokens as i64 + 1,
+                    15,
+                ),
+                GraphKind::Decode => (
+                    (lane.start_position + lane.tokens as u64) as i64,
+                    req.generated_tokens as i64 + 1,
+                    15,
+                ),
+                other => panic!("unexpected {other:?}"),
+            };
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: c,
+                generated_tokens: g,
+                status: 1,
+                token_id: t,
+                ..Default::default()
+            };
+        }
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+    // Release filler (its prefilled prompt checkpoint stays in permanent cache until
+    // `reclaim_permanent_for_elastic_evacuation` evicts it to make room in [0, 8)!).
+    s.cancel(h_pad).unwrap();
+    assert!(s.free_permanent_page_count() < 8);
+
+    // External Selene pin on `elastic_cp` must block evacuation fail-closed.
+    assert!(!s.has_external_elastic_pins());
+    s.pin_checkpoint(elastic_cp).unwrap();
+    assert!(s.has_external_elastic_pins());
+    assert!(s.begin_elastic_evacuation().is_err());
+    s.unpin_checkpoint(elastic_cp).unwrap();
+    assert!(!s.has_external_elastic_pins());
+
+    // Begin evacuation: unwritten elastic reserved_pages swap in place (0 D2D pairs),
+    // shared elastic_cp copies ONCE, and written elastic private_pages copy once.
+    assert!(s.reclaim_permanent_for_elastic_evacuation().unwrap());
+    let plan = s
+        .begin_elastic_evacuation()
+        .unwrap()
+        .expect("written elastic pages require D2D plan");
+    assert_eq!(plan.checkpoint_swaps.len(), 1);
+    assert_eq!(plan.checkpoint_swaps[0].0, elastic_cp);
+    assert_eq!(plan.checkpoint_swaps[0].1.len(), 1);
+    assert!(plan.all_pairs.iter().all(|&(src, dst)| src.0 >= 8 && src.0 < 12 && dst.0 < 8));
+
+    // Verify drained abort returns all reserved permanent destinations cleanly.
+    let free_during = s.free_permanent_page_count();
+    let pairs_len = plan.all_pairs.len();
+    s.abort_elastic_evacuation(plan, true);
+    assert_eq!(s.free_permanent_page_count(), free_during + pairs_len);
+
+    // Re-begin and commit evacuation: shared_pages on BOTH ha and hb update to the single
+    // new permanent page, elastic band becomes unreferenced, and withhold succeeds.
+    let plan2 = s.begin_elastic_evacuation().unwrap().unwrap();
+    let new_cp_page = plan2.checkpoint_swaps[0].1[0].1;
+    let moved = s.commit_elastic_evacuation(plan2).unwrap();
+    assert_eq!(moved, pairs_len);
+    assert!(s.elastic_band_unreferenced());
+    assert_eq!(s.request(ha).unwrap().shared_pages, vec![new_cp_page]);
+    assert_eq!(s.request(hb).unwrap().shared_pages, vec![new_cp_page]);
+    assert!(s.request(ha).unwrap().pages().all(|p| p.0 < 8));
+    assert!(s.request(hb).unwrap().pages().all(|p| p.0 < 8));
+    s.withhold_elastic_band().unwrap();
+    assert!(s.elastic_band_withheld());
+
+    s.cancel(ha).unwrap();
+    s.cancel(hb).unwrap();
+}

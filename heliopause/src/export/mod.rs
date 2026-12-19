@@ -86,6 +86,8 @@ pub(crate) struct Allocation {
     pub snapshot_spans: Option<Vec<(u64, u64)>>,
     #[serde(default)]
     pub sizing: Option<serde_json::Value>,
+    #[serde(default)]
+    pub disposable_scratch: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

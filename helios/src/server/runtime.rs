@@ -726,6 +726,9 @@ enum InFlightKvMigration {
         batch: crate::scheduler::KvPageMigrationBatch,
         hit_leaf: crate::cache::CheckpointId,
     },
+    ElasticEvacuation {
+        plan: crate::scheduler::ElasticEvacuationPlan,
+    },
 }
 
 enum HostAdmission {
@@ -2777,6 +2780,8 @@ struct CopyoutResources {
     retiring_slots: usize,
     free_pages: usize,
     free_device_pages: usize,
+    free_permanent_pages: usize,
+    elastic_band_withheld: bool,
     free_host_pages: usize,
     free_snapshots: usize,
     snapshot_backing_pages: usize,
@@ -2806,6 +2811,8 @@ impl CopyoutResources {
             retiring_slots: stats.retiring_slots,
             free_pages: stats.free_pages,
             free_device_pages: stats.free_device_pages,
+            free_permanent_pages: scheduler.free_permanent_page_count(),
+            elastic_band_withheld: scheduler.elastic_band_withheld(),
             free_host_pages: stats.free_host_pages,
             free_snapshots: stats.free_snapshots,
             snapshot_backing_pages: stats.snapshot_backing_pages,
@@ -2832,6 +2839,9 @@ struct Worker<'a> {
     worker_health: Option<&'a AtomicBool>,
     sleep_transitioning: Option<&'a AtomicBool>,
     draining_for_sleep: bool,
+    shared_pool: Option<crate::execution::SharedPoolBinding>,
+    shared_pool_reclaiming: bool,
+    shared_pool_awaiting_drain: bool,
     scheduler: RequestScheduler,
     omni: Option<OmniDiffusion>,
     admit_diffusion_next: bool,
@@ -3013,6 +3023,9 @@ impl<'a> Worker<'a> {
             worker_health: None,
             sleep_transitioning: None,
             draining_for_sleep: false,
+            shared_pool: None,
+            shared_pool_reclaiming: false,
+            shared_pool_awaiting_drain: false,
             queue_capacity,
             store: None,
             store_pooled: false,
@@ -3096,6 +3109,7 @@ impl<'a> Worker<'a> {
             || store_backpressure
             || !self.deferred_copyouts.is_empty()
             || self.scheduler.has_pinned_eviction_pressure()
+            || (self.shared_pool_reclaiming && self.scheduler.has_external_elastic_pins())
             || self.pending.iter().any(|r| {
                 r.blocked.is_some_and(AdmissionBlock::is_resource_pressure)
             })
@@ -3153,6 +3167,17 @@ impl<'a> Worker<'a> {
         let (covers_standard, covers_scored) = async_grammar_coverage(executor.manifest());
         self.async_grammar_covers_standard = covers_standard;
         self.async_grammar_covers_scored = covers_scored;
+        if let Some(binding) = executor.manifest().shared_pool.clone() {
+            self.scheduler.configure_shared_pool(
+                binding.permanent_kv_pages,
+                binding.elastic_kv_pages,
+                &executor.manifest().graphs,
+                &binding.graph_requires_shared_pool,
+            )?;
+            self.shared_pool = Some(binding);
+            self.shared_pool_reclaiming = false;
+            self.shared_pool_awaiting_drain = false;
+        }
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 self.proactive_demotion_exhausted = false;
@@ -3169,6 +3194,7 @@ impl<'a> Worker<'a> {
             let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
                 return Ok(());
             };
+            self.sync_elastic_expand_permitted();
             while let Some(completion) = executor.poll()? {
                 if self.scheduler.is_diffusion_submission(completion.fence) {
                     self.complete_diffusion(completion)?;
@@ -3179,17 +3205,26 @@ impl<'a> Worker<'a> {
                 progress = true;
             }
             progress |= self.poll_kv_migration(executor)?;
+            self.sync_elastic_expand_permitted();
             progress |= self.publish()?;
             let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
             if self.store.is_some() && !defer_store {
                 progress |= self.service_store()?;
             }
             progress |= self.admit_waiting(Some(executor))?;
+            progress |= self.service_shared_pool(executor, true)?;
             if progress {
                 self.proactive_demotion_exhausted = false;
             }
-            progress |= self.maybe_start_proactive_demotion(executor)?;
-            let (step, planned) = self.plan_unified()?;
+            if !self.shared_pool_awaiting_drain {
+                progress |= self.maybe_start_proactive_demotion(executor)?;
+            }
+            self.sync_elastic_expand_permitted();
+            let (step, planned) = if self.shared_pool_awaiting_drain {
+                (None, false)
+            } else {
+                self.plan_unified()?
+            };
             progress |= planned;
             // Planning can evict host-resident checkpoints, freeing host destination pages.
             let mut changed_after_demotion_attempt = planned;
@@ -3322,6 +3357,9 @@ impl<'a> Worker<'a> {
                     return Ok(());
                 }
                 let result = self.scheduler.reset_prefix_cache();
+                if result.is_ok() {
+                    self.clear_capacity_blocks();
+                }
                 self.flush_store_evictions();
                 self.update_metrics();
                 let _ = reply.send(result);
@@ -3501,6 +3539,7 @@ impl<'a> Worker<'a> {
                     "native model runtime is stopping",
                 ));
             };
+            self.sync_elastic_expand_permitted();
             while let Some(completion) = executor.poll()? {
                 if self.scheduler.is_diffusion_submission(completion.fence) {
                     self.complete_diffusion(completion)?;
@@ -3511,11 +3550,18 @@ impl<'a> Worker<'a> {
                 progress = true;
             }
             progress |= self.poll_kv_migration(executor)?;
+            self.sync_elastic_expand_permitted();
             progress |= self.publish()?;
             progress |= self.service_store()?;
             // Skip tier migration while draining requests right before unmapping the KV cache.
             progress |= self.admit_waiting::<E>(None)?;
-            let (step, planned) = self.plan_unified()?;
+            progress |= self.service_shared_pool(executor, false)?;
+            self.sync_elastic_expand_permitted();
+            let (step, planned) = if self.shared_pool_awaiting_drain {
+                (None, false)
+            } else {
+                self.plan_unified()?
+            };
             progress |= planned;
             if let Some(step) = step {
                 let submitted = match step {
@@ -3684,6 +3730,12 @@ impl<'a> Worker<'a> {
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
+        if self.shared_pool.is_some() {
+            self.scheduler.reset_shared_pool_to_prefill_scratch()?;
+            self.shared_pool_reclaiming = false;
+            self.shared_pool_awaiting_drain = false;
+            self.metrics.scheduler(self.scheduler.stats());
+        }
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
         Ok(WakeReport { restored_bytes })
@@ -3745,6 +3797,7 @@ impl<'a> Worker<'a> {
             .store
             .as_ref()
             .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            || self.shared_pool_reclaiming
             || self.preparing_image.is_some()
             || self.scheduler.stats().inbound_waiting > 0
             || self.omni.as_ref().is_some_and(|omni| !omni.waiting.is_empty())
@@ -4022,6 +4075,7 @@ impl<'a> Worker<'a> {
         {
             controller.unregister_slot(slot, removed.request.generation);
         }
+        self.clear_capacity_blocks();
         Some(removed)
     }
 
@@ -4196,9 +4250,15 @@ impl<'a> Worker<'a> {
             Err(error) => {
                 if let Some(in_flight) = self.kv_migration.take() {
                     self.clear_kv_migration_blocks();
-                    let (InFlightKvMigration::Demotion { batch, .. }
-                    | InFlightKvMigration::Promotion { batch, .. }) = in_flight;
-                    let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                    match in_flight {
+                        InFlightKvMigration::Demotion { batch, .. }
+                        | InFlightKvMigration::Promotion { batch, .. } => {
+                            let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                        }
+                        InFlightKvMigration::ElasticEvacuation { plan } => {
+                            self.scheduler.abort_elastic_evacuation(plan, false);
+                        }
+                    }
                 }
                 return Err(error);
             }
@@ -4214,15 +4274,29 @@ impl<'a> Worker<'a> {
                     InFlightKvMigration::Promotion { batch, .. } => {
                         let _ = self.scheduler.commit_device_promotion_lenient(batch)?;
                     }
+                    InFlightKvMigration::ElasticEvacuation { plan } => {
+                        let _ = self.scheduler.commit_elastic_evacuation(plan)?;
+                        if let Some(inputs) = self.inputs.as_mut() {
+                            inputs.invalidate_page_tables();
+                        }
+                        let _ = self.service_shared_pool(executor, !self.draining_for_sleep)?;
+                    }
                 }
                 Ok(true)
             }
             Err(error) => {
-                let (InFlightKvMigration::Demotion { batch, .. }
-                | InFlightKvMigration::Promotion { batch, .. }) = in_flight;
-                let _ = self
-                    .scheduler
-                    .abort_kv_migration_batch(batch, outcome.drained);
+                match in_flight {
+                    InFlightKvMigration::Demotion { batch, .. }
+                    | InFlightKvMigration::Promotion { batch, .. } => {
+                        let _ = self
+                            .scheduler
+                            .abort_kv_migration_batch(batch, outcome.drained);
+                    }
+                    InFlightKvMigration::ElasticEvacuation { plan } => {
+                        self.scheduler
+                            .abort_elastic_evacuation(plan, outcome.drained);
+                    }
+                }
                 Err(error)
             }
         }
@@ -4238,6 +4312,8 @@ impl<'a> Worker<'a> {
         if self.kv_migration.is_some()
             || self.proactive_demotion_exhausted
             || self.draining_for_sleep
+            || self.shared_pool_awaiting_drain
+            || self.shared_pool_reclaiming
             || !executor.supports_kv_page_migration()
             || (executor.is_multi_host() && executor.outstanding() > 0)
         {
@@ -4324,7 +4400,7 @@ impl<'a> Worker<'a> {
             };
             // Promotion fills only device pages beyond the request's writable reserve, so
             // demotion makes room for the reserve and the promotable prefix together.
-            let device_capacity = self.scheduler.device_page_capacity() as usize;
+            let device_capacity = self.scheduler.active_device_page_capacity() as usize;
             let promote_goal = demand
                 .promotable_host_pages
                 .min(device_capacity.saturating_sub(demand.reserve_pages));
@@ -4359,6 +4435,7 @@ impl<'a> Worker<'a> {
                                     })
                             })
                     }
+                    InFlightKvMigration::ElasticEvacuation { .. } => true,
                 };
                 return Ok(if wait_for_inflight {
                     AsyncKvMigrationStep::Deferred { moved: moved_any }
@@ -4479,7 +4556,308 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
+    fn shared_pool_owner(&self) -> Result<Option<crate::execution::PoolOwner>> {
+        self.shared_pool.as_ref().map(|sp| sp.owner()).transpose()
+    }
+
+    fn incoming_requires_shared_pool(&self, incoming: &Incoming) -> bool {
+        if incoming.cancelled.load(Ordering::Acquire) || incoming.is_group_follower() {
+            return false;
+        }
+        if !incoming.prompt.conditioned_inputs.is_empty()
+            && self.scheduler.shared_pool_covers_kind(GraphKind::Vision)
+        {
+            return true;
+        }
+        if incoming.prompt.prompt_logprobs
+            && self
+                .scheduler
+                .shared_pool_covers_kind(GraphKind::ScoredPrefill)
+        {
+            return true;
+        }
+        if self.scheduler.shared_pool_covers_kind(GraphKind::Prefill)
+            || self
+                .scheduler
+                .shared_pool_covers_kind(GraphKind::TerminalPrefill)
+            || self.scheduler.shared_pool_covers_kind(GraphKind::Mixed)
+        {
+            let spec = incoming.spec();
+            return !self.scheduler.is_full_gpu_prefix_hit(
+                &spec,
+                &incoming.prompt.core_parameters,
+                incoming.effective_cache_salt(),
+            );
+        }
+        false
+    }
+
+    /// True when at least one waiting text or diffusion request requiring `PrefillScratch`
+    /// can be admitted now (has a free scheduler slot and is not already blocked on
+    /// `AdmissionBlock::Capacity`, a group leader, or a host-store inbound slot).
+    fn pending_has_admissible_shared_pool_work(&self) -> bool {
+        if self.shared_pool.is_none() {
+            return false;
+        }
+        if !self.scheduler.has_available_slot() {
+            return false;
+        }
+        if self.scheduler.diffusion_requires_shared_pool()
+            && self.omni.as_ref().is_some_and(|omni| {
+                omni.waiting.iter().any(|item| {
+                    !item.is_cancelled()
+                        && (item.request.vision_images.is_empty()
+                            || self.scheduler.has_available_image_slot())
+                })
+            })
+        {
+            return true;
+        }
+        self.parked
+            .iter()
+            .map(|(incoming, _)| incoming)
+            .chain(self.pending.iter())
+            .any(|incoming| {
+                self.incoming_requires_shared_pool(incoming)
+                    && !matches!(
+                        incoming.blocked,
+                        Some(
+                            AdmissionBlock::Capacity(_)
+                                | AdmissionBlock::GroupLeader(_)
+                                | AdmissionBlock::StoreInbound
+                        )
+                    )
+            })
+    }
+
+    fn sync_elastic_expand_permitted(&mut self) {
+        if self.shared_pool.is_some() {
+            let permitted = !self.scheduler.has_shared_pool_work_active()
+                && !self.pending_has_admissible_shared_pool_work();
+            self.scheduler.set_elastic_expand_permitted(permitted);
+        }
+    }
+
+    fn has_capacity_blocked_resident_waiting(&self) -> bool {
+        if !self.scheduler.has_available_slot() {
+            return false;
+        }
+        self.parked
+            .iter()
+            .map(|(incoming, _)| incoming)
+            .chain(self.pending.iter())
+            .any(|incoming| {
+                !incoming.cancelled.load(Ordering::Acquire)
+                    && !incoming.is_group_follower()
+                    && matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_)))
+                    && !(incoming.prompt.data.audio_reference.is_some()
+                        && !self.scheduler.has_available_audio_slot())
+                    && !self.incoming_requires_shared_pool(incoming)
+                    && self.scheduler.resident_spec_needs_elastic_expand(
+                        &incoming.spec(),
+                        &incoming.prompt.core_parameters,
+                        incoming.effective_cache_salt(),
+                    )
+            })
+    }
+
+    fn clear_capacity_blocks(&mut self) {
+        for incoming in self
+            .pending
+            .iter_mut()
+            .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+        {
+            if matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_))) {
+                incoming.blocked = None;
+            }
+        }
+    }
+
+    /// Clear `AdmissionBlock::Capacity` ONLY for resident (non-shared-pool) waiters upon
+    /// `PrefillScratch -> KvBand`. Shared-pool waiters receive zero usable pages from `KvBand`
+    /// and must remain capacity-blocked until an active request/resource retires, preventing
+    /// `PrefillScratch <-> KvBand` ping-pong.
+    fn clear_resident_capacity_blocks(&mut self) {
+        for i in 0..self.pending.len() {
+            if matches!(self.pending[i].blocked, Some(AdmissionBlock::Capacity(_)))
+                && !self.incoming_requires_shared_pool(&self.pending[i])
+            {
+                self.pending[i].blocked = None;
+            }
+        }
+        for i in 0..self.parked.len() {
+            if matches!(self.parked[i].0.blocked, Some(AdmissionBlock::Capacity(_)))
+                && !self.incoming_requires_shared_pool(&self.parked[i].0)
+            {
+                self.parked[i].0.blocked = None;
+            }
+        }
+    }
+
+    /// Coordinate single-owner whole-handle VMM transitions between `PrefillScratch` and `KvBand`.
+    fn service_shared_pool<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        allow_migration: bool,
+    ) -> Result<bool> {
+        let Some(binding) = self.shared_pool.clone() else {
+            return Ok(false);
+        };
+        let owner = binding.owner()?;
+        match owner {
+            crate::execution::PoolOwner::Sleeping => {
+                self.shared_pool_awaiting_drain = false;
+                Ok(false)
+            }
+            crate::execution::PoolOwner::PrefillScratch => {
+                self.shared_pool_reclaiming = false;
+                self.sync_elastic_expand_permitted();
+                let active_sp = self.scheduler.has_shared_pool_work_active();
+                let admissible_sp_waiter = self.pending_has_admissible_shared_pool_work();
+                let want_expand = !active_sp
+                    && !admissible_sp_waiter
+                    && (self.scheduler.wants_elastic_expand()
+                        || self.has_capacity_blocked_resident_waiting());
+                if !want_expand {
+                    self.shared_pool_awaiting_drain = false;
+                    return Ok(false);
+                }
+                if executor.outstanding() > 0 || self.kv_migration.is_some() {
+                    self.shared_pool_awaiting_drain = true;
+                    return Ok(false);
+                }
+                self.shared_pool_awaiting_drain = false;
+                executor.synchronize_idle()?;
+                binding.transition(crate::execution::PoolOwner::KvBand)?;
+                self.scheduler.unwithhold_elastic_band()?;
+                self.metrics.scheduler(self.scheduler.stats());
+                self.clear_resident_capacity_blocks();
+                Ok(true)
+            }
+            crate::execution::PoolOwner::KvBand => {
+                let need_reclaim = self.scheduler.elastic_band_withheld()
+                    || self.scheduler.has_shared_pool_work_active()
+                    || self.pending_has_admissible_shared_pool_work();
+                if !need_reclaim {
+                    self.shared_pool_reclaiming = false;
+                    self.shared_pool_awaiting_drain = false;
+                    self.scheduler.set_mask_shared_pool_graphs(false);
+                    return Ok(false);
+                }
+                let mut progress = !self.shared_pool_reclaiming;
+                self.shared_pool_reclaiming = true;
+                self.scheduler.set_mask_shared_pool_graphs(true);
+                let evicted = self.scheduler.evict_elastic_checkpoints()?;
+                if evicted > 0 {
+                    progress = true;
+                    self.flush_store_evictions();
+                }
+                if !self.scheduler.elastic_band_unreferenced() {
+                    if self.scheduler.has_external_elastic_pins()
+                        || self.scheduler.has_active_snapshot_phase()
+                    {
+                        // Let in-flight Selene DMA (promoted via CopyEngineGate urgency) or
+                        // 1-frame resident Snapshot steps finish before freezing planning.
+                        self.shared_pool_awaiting_drain = false;
+                        return Ok(progress);
+                    }
+                    self.shared_pool_awaiting_drain = true;
+                    if executor.outstanding() > 0 || self.kv_migration.is_some() {
+                        return Ok(progress);
+                    }
+                    // Quiescent GPU-idle barrier: reclaim unpinned permanent `< D_perm` pages
+                    // first; only when active/pinned pages genuinely exceed `D_perm` preempt
+                    // and park newest active requests until the surviving cohort fits.
+                    let mut fits_permanent =
+                        self.scheduler.reclaim_permanent_for_elastic_evacuation()?;
+                    self.flush_store_evictions();
+                    while !fits_permanent {
+                        let Some(victim) =
+                            self.scheduler.preempt_newest_for_elastic_evacuation()?
+                        else {
+                            break;
+                        };
+                        if !self.park_if_preempted(victim.slot as usize)? {
+                            break;
+                        }
+                        progress = true;
+                        let _ = self.scheduler.evict_elastic_checkpoints()?;
+                        fits_permanent =
+                            self.scheduler.reclaim_permanent_for_elastic_evacuation()?;
+                        self.flush_store_evictions();
+                    }
+                    if !fits_permanent {
+                        self.shared_pool_awaiting_drain = false;
+                        return Ok(progress);
+                    }
+                    if let Some(plan) = self.scheduler.begin_elastic_evacuation()? {
+                        if !executor.supports_kv_page_migration() {
+                            self.scheduler.abort_elastic_evacuation(plan, true);
+                            self.shared_pool_awaiting_drain = false;
+                            return Ok(progress);
+                        }
+                        match executor.start_kv_migration(
+                            &plan.all_pairs,
+                            crate::offload::OffloadPriority::Urgent,
+                            plan.required_fence,
+                        ) {
+                            Ok(crate::execution::kv_migration::KvMigrationStart::Pending) => {
+                                self.kv_migration =
+                                    Some(InFlightKvMigration::ElasticEvacuation { plan });
+                                return Ok(true);
+                            }
+                            Ok(crate::execution::kv_migration::KvMigrationStart::Completed) => {
+                                let _ = self.scheduler.commit_elastic_evacuation(plan)?;
+                                if let Some(inputs) = self.inputs.as_mut() {
+                                    inputs.invalidate_page_tables();
+                                }
+                                progress = true;
+                            }
+                            Err(error) => {
+                                self.scheduler.abort_elastic_evacuation(plan, false);
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        progress = true;
+                    }
+                }
+                if self.scheduler.elastic_band_unreferenced() {
+                    self.scheduler.withhold_elastic_band()?;
+                    self.metrics.scheduler(self.scheduler.stats());
+                    if executor.outstanding() > 0 || self.kv_migration.is_some() {
+                        self.shared_pool_awaiting_drain = true;
+                        return Ok(progress);
+                    }
+                    self.shared_pool_awaiting_drain = false;
+                    executor.synchronize_idle()?;
+                    binding.transition(crate::execution::PoolOwner::PrefillScratch)?;
+                    self.scheduler.set_mask_shared_pool_graphs(false);
+                    self.shared_pool_reclaiming = false;
+                    self.sync_elastic_expand_permitted();
+                    self.scheduler.refill_decode_reservations()?;
+                    self.clear_capacity_blocks();
+                    self.metrics.scheduler(self.scheduler.stats());
+                    if allow_migration {
+                        let _ = self.admit_waiting(Some(executor))?;
+                    } else {
+                        let _ = self.admit_waiting::<E>(None)?;
+                    }
+                    self.sync_elastic_expand_permitted();
+                    return Ok(true);
+                }
+                self.shared_pool_awaiting_drain = false;
+                Ok(progress)
+            }
+        }
+    }
+
     fn try_admit_one_diffusion(&mut self) -> Result<bool> {
+        if self.scheduler.diffusion_requires_shared_pool()
+            && self.shared_pool_owner()? == Some(crate::execution::PoolOwner::KvBand)
+        {
+            return Ok(false);
+        }
         let Some(omni) = self.omni.as_mut() else {
             return Ok(false);
         };
@@ -4506,6 +4884,11 @@ impl<'a> Worker<'a> {
         &mut self,
         mut executor: Option<&mut E>,
     ) -> Result<(bool, bool)> {
+        let kv_band_active =
+            self.shared_pool_owner()? == Some(crate::execution::PoolOwner::KvBand);
+        if kv_band_active && self.shared_pool_reclaiming {
+            return Ok((false, false));
+        }
         self.reconcile_fanout_groups();
         let mut progress = false;
         while self.scheduler.has_available_slot() {
@@ -4603,6 +4986,13 @@ impl<'a> Worker<'a> {
             let use_async_grammar = async_grammar_available
                 && incoming.prompt.grammar.is_some()
                 && incoming.one_shot_mask.is_none();
+            if kv_band_active && self.incoming_requires_shared_pool(&incoming) {
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                break;
+            }
             let spec = incoming.spec();
             let grammar_mask_active = incoming.prompt.grammar.is_some() && !use_async_grammar;
             self.scheduler
@@ -4990,6 +5380,7 @@ impl<'a> Worker<'a> {
     fn complete_diffusion(&mut self, completion: crate::execution::FrameCompletion) -> Result<()> {
         self.check_async_transfers()?;
         let now_ns = super::observation::monotonic_ns();
+        let before_slots = self.scheduler.free_slot_count();
         let omni = self
             .omni
             .as_mut()
@@ -5000,7 +5391,11 @@ impl<'a> Worker<'a> {
             self.metrics,
             completion,
             now_ns,
-        )
+        )?;
+        if self.scheduler.free_slot_count() > before_slots {
+            self.clear_capacity_blocks();
+        }
+        Ok(())
     }
 
     fn complete(
@@ -5160,6 +5555,13 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        self.sync_elastic_expand_permitted();
+        let before_resources = (
+            self.scheduler.free_permanent_page_count(),
+            self.scheduler.free_snapshot_count(),
+            self.scheduler.free_slot_count(),
+            self.scheduler.free_audio_slot_count(),
+        );
         let generated = if let Some(confidence) = completion.proposal_confidence.as_ref() {
             self.scheduler.complete_packed_round_with_survival(
                 completion.fence, &completion.records, completion.timing,
@@ -5172,6 +5574,13 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        if self.scheduler.free_permanent_page_count() > before_resources.0
+            || self.scheduler.free_snapshot_count() > before_resources.1
+            || self.scheduler.free_slot_count() > before_resources.2
+            || self.scheduler.free_audio_slot_count() > before_resources.3
+        {
+            self.clear_capacity_blocks();
+        }
         if let Some(audio_variant) = audio_variant
             && !pending_audio_chunks.is_empty()
         {
@@ -6220,7 +6629,11 @@ impl<'a> Worker<'a> {
             &mut self.active,
             &mut self.admissions,
             &mut self.preparing_image,
-        )
+        )?;
+        if !stopped.is_empty() {
+            self.clear_capacity_blocks();
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -6260,6 +6673,20 @@ impl<'a> Worker<'a> {
             plan.step.blocks_following,
         ) {
             return Ok(false);
+        }
+        if let Some(binding) = &self.shared_pool {
+            let owner = binding.owner()?;
+            if binding.requires_shared_pool(plan.step.graph_index)
+                && owner != crate::execution::PoolOwner::PrefillScratch
+            {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "refusing to launch shared-pool diffusion graph {} while shared pool owner is {owner:?}",
+                        plan.step.graph_index
+                    ),
+                ));
+            }
         }
         let fence = executor.next_fence()?;
         super::diffusion_runtime::submit_diffusion_plan(
@@ -6388,6 +6815,29 @@ impl<'a> Worker<'a> {
                 .submission_window_available(step.estimated_duration_ns())
         {
             return Ok(false);
+        }
+        if let Some(binding) = &self.shared_pool {
+            let owner = binding.owner()?;
+            if binding.requires_shared_pool(graph)
+                && owner != crate::execution::PoolOwner::PrefillScratch
+            {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "refusing to launch shared-pool graph {graph} while shared pool owner is {owner:?}"
+                    ),
+                ));
+            }
+            if self.scheduler.step_uses_elastic_pages(step)
+                && owner != crate::execution::PoolOwner::KvBand
+            {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "refusing to launch step referencing elastic KV pages while shared pool owner is {owner:?}"
+                    ),
+                ));
+            }
         }
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
@@ -6602,7 +7052,7 @@ impl<'a> Worker<'a> {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .is_sleeping;
-                    if self.draining_for_sleep || is_sleeping {
+                    if self.draining_for_sleep || is_sleeping || self.shared_pool_reclaiming {
                         store.export_refused(export, flare_selene::ExportRefusal::Busy);
                     } else {
                         let next = next_admission(&self.scheduler, &self.parked, &self.pending);
@@ -6919,6 +7369,13 @@ impl<'a> Worker<'a> {
                 continue;
             }
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
+            if self.scheduler.checkpoint_uses_elastic_band(publication.id) {
+                blocked_ancestors.insert(publication.key, None);
+                if seen_copyouts.insert(publication.id) {
+                    self.deferred_copyouts.push(publication.id);
+                }
+                continue;
+            }
             if !self.scheduler.export_fits(publication.id, next) {
                 blocked_ancestors.insert(publication.key, None);
                 if !prev_deferred_copyouts.contains(&publication.id) {
@@ -7284,6 +7741,9 @@ fn serve_export(
         Ok(id) => id,
         Err(reason) => return refuse(store, reason),
     };
+    if scheduler.checkpoint_uses_elastic_band(id) {
+        return refuse(store, ExportRefusal::Busy);
+    }
     let Some(chain) = scheduler.export_chain(id, begin_tokens, want_row) else {
         return refuse(store, ExportRefusal::ChainGap);
     };
@@ -9385,7 +9845,7 @@ mod tests {
             graphs: Vec::new(),
             async_transfer_channels: 0,
             queued_upload_module: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(), shared_pool: None,
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };

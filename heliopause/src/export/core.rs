@@ -2178,6 +2178,17 @@ fn rank_plan_with_atoms(
 ) -> Result<helios_core::core::export::PublishRank> {
     use helios_core::core::{export as payload_export, schema::wire as pwire};
     let bundle = &rank.index.ranks[0];
+    let peer_overlaps = |allocation: &wire::Allocation| -> bool {
+        allocation.address.is_some_and(|start| {
+            let end = start.saturating_add(allocation.nbytes);
+            peers.iter().any(|peer| {
+                peer.nbytes > 0
+                    && (peer.owner == rank_index || peer.readers.contains(&rank_index))
+                    && start < peer.address.saturating_add(peer.nbytes)
+                    && peer.address < end
+            })
+        })
+    };
     let mut allocations = Vec::with_capacity(bundle.allocations.len());
     for allocation in &bundle.allocations {
         allocations.push(pwire::Allocation {
@@ -2188,6 +2199,7 @@ fn rank_plan_with_atoms(
             memory: allocation.memory,
             sizing: allocation.sizing.clone(),
             relocations: allocation.relocations.clone(),
+            disposable_scratch: allocation.disposable_scratch && !peer_overlaps(allocation),
         });
     }
     let mut payloads = Vec::new();
@@ -2544,6 +2556,7 @@ fn rank_plan_with_atoms(
             functions: graph.functions.clone(),
             min_compute_sms: graph.min_compute_sms,
             max_cluster_size: graph.max_cluster_size,
+            allocations: graph.allocations.clone(),
         });
     }
 
@@ -3816,6 +3829,7 @@ mod payload_export_tests {
             memory: "device".into(),
             snapshot_spans: Some(vec![(256, 96)]),
             sizing: None,
+            disposable_scratch: false,
         }];
         rank.staging = Some(stages.clone());
         for (index, view) in views.iter_mut().enumerate() {
@@ -7759,6 +7773,7 @@ mod lcm_pipeline_tests {
                     memory: "device".into(),
                     snapshot_spans: None,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 super::super::Allocation {
                     name: "zero-scratch".into(),
@@ -7771,6 +7786,7 @@ mod lcm_pipeline_tests {
                     memory: "device".into(),
                     snapshot_spans: None,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ];
             let mut views = vec![

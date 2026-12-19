@@ -2587,6 +2587,7 @@ mod tests {
                             memory: 0,
                             sizing: None,
                             relocations: vec![],
+                            disposable_scratch: false,
                         }],
                         graphs: vec![wire::Graph {
                             name: "decode".into(),
@@ -2597,6 +2598,7 @@ mod tests {
                             functions: vec![],
                             min_compute_sms: 0,
                             max_cluster_size: 0,
+                            allocations: vec![],
                         }],
                         ..Default::default()
                     },
@@ -2735,6 +2737,7 @@ mod tests {
                             functions: vec![0],
                             min_compute_sms: 0,
                             max_cluster_size: 0,
+                            allocations: vec![],
                         }],
                         allocations: vec![wire::Allocation {
                             name: "device-0".into(),
@@ -2744,6 +2747,7 @@ mod tests {
                             memory: 0,
                             sizing: None,
                             relocations: vec![],
+                            disposable_scratch: false,
                         }],
                         ..Default::default()
                     },
@@ -3066,6 +3070,7 @@ mod tests {
                 memory: 0,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![
                 wire::Initializer {
@@ -3116,6 +3121,7 @@ mod tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             events: vec![],
             peers: vec![],
@@ -3285,6 +3291,7 @@ mod tests {
                 memory: 0,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             modules: vec![wire::Module {
                 name: "kernel".into(),
