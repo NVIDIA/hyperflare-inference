@@ -630,6 +630,10 @@ impl LoadCatalog {
             .model_contract
             .as_ref()
             .is_some_and(crate::core::schema::is_diffusion_only_contract);
+        let speech_only = serving
+            .model_contract
+            .as_ref()
+            .is_some_and(crate::core::schema::is_speech_only_contract);
         let mut server_config = protobuf::serving_contract(
             serving,
             cores
@@ -649,6 +653,7 @@ impl LoadCatalog {
                 .take()
                 .ok_or_else(|| invalid("model core lacks frontend settings"))?,
             diffusion_only,
+            speech_only,
         )?;
         let mut assets = serde_json::Map::new();
         for asset in descriptor.assets {

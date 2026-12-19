@@ -518,6 +518,55 @@ def test_parameter_group_adjust_context_scales_plan_bounds_and_manifest(monkeypa
         )
 
 
+def test_server_options_sizes_audio_input_body_bytes_for_model_and_rank_group(monkeypatch):
+    from ignition.cli.config import Configuration
+    from ignition.cli.serve import (
+        _BODY_BYTES_PER_TOKEN,
+        _MAX_BODY_BYTES,
+        _apply_prepared_body_limit,
+        _server_options,
+    )
+
+    monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "test-source")
+    recipe = _recipe(device_gib=20)
+    short_ckpt = replace(recipe.checkpoints[0], context=512)
+    plan = planning.plan(recipe, short_ckpt, (_gpu(0),), selected=(0,),
+                         parameters=replace(recipe.parameters, max_concurrency=1, prefill_chunk=512))
+    configuration = Configuration.load(None)
+    model = SimpleNamespace(model_id=short_ckpt.repository)
+
+    # Without audio_input, short-context recipes keep context-scaled cap (16 KiB).
+    base_opts = _server_options(configuration, model, plan)
+    assert base_opts["max_body_bytes"] == 512 * _BODY_BYTES_PER_TOKEN
+
+    # Short reference audio (1 s @ 24 kHz) hits the 16 MiB minimum floor.
+    prepared_small = SimpleNamespace(
+        server_config={"model_contract": {"audio_input": {"max_samples": 24_000, "channels": 1}}}
+    )
+    opts_small = _server_options(configuration, model, plan, prepared=prepared_small)
+    assert opts_small["max_body_bytes"] == 512 * _BODY_BYTES_PER_TOKEN + (16 << 20)
+
+    # PreparedRankGroup wrapper (exposes .model) unwraps cleanly and scales above 16 MiB.
+    prepared_large_group = SimpleNamespace(
+        model=SimpleNamespace(
+            server_config={"model_contract": {"audio_input": {"max_samples": 3_000_000, "channels": 2}}}
+        )
+    )
+    opts_large = _server_options(configuration, model, plan, prepared=prepared_large_group)
+    assert opts_large["max_body_bytes"] == 512 * _BODY_BYTES_PER_TOKEN + 3_000_000 * 2 * 8
+
+    # Post-prepare helper refreshes pre-prepared options (multi-host export & debug-serve).
+    refreshed = _apply_prepared_body_limit(dict(base_opts), plan, prepared_large_group)
+    assert refreshed["max_body_bytes"] == opts_large["max_body_bytes"]
+
+    # Extreme audio_input is clamped to _MAX_BODY_BYTES.
+    prepared_huge = SimpleNamespace(
+        server_config={"model_contract": {"audio_input": {"max_samples": 1 << 30, "channels": 2}}}
+    )
+    assert _server_options(configuration, model, plan, prepared=prepared_huge)["max_body_bytes"] == _MAX_BODY_BYTES
+
+
+
 def test_checkpoint_context_validation():
     recipe = _recipe(device_gib=20)
     native = recipe.checkpoints[0]

@@ -1547,6 +1547,10 @@ pub(crate) fn serving_metadata(
             | helios_core::core::schema::ContractMode::Omni
     );
     let diffusion_only = mode == helios_core::core::schema::ContractMode::DiffusionOnly;
+    let speech_only = contract
+        .model_contract
+        .as_ref()
+        .is_some_and(helios_core::core::schema::is_speech_only_contract);
     if let Some(model_contract) = contract.model_contract.as_ref() {
         helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
         if let Some(bounds) = model_contract.iteration_bounds.as_ref() {
@@ -1663,10 +1667,25 @@ pub(crate) fn serving_metadata(
     let frontend: wire::FrontendSettings = message("FrontendSettings", &frontend)?;
     let prompt_encoder = super::wire::PromptEncoder::try_from(frontend.prompt_encoder)
         .map_err(|_| super::invalid("unsupported prompt encoder"))?;
-    if !diffusion_only && prompt_encoder == super::wire::PromptEncoder::PromptRawText {
+    if !diffusion_only && !speech_only && prompt_encoder == super::wire::PromptEncoder::PromptRawText {
         return Err(super::invalid(
-            "raw text prompt encoding is only supported for diffusion models",
+            "raw text prompt encoding is only supported for diffusion or speech-only models",
         ));
+    }
+    if (!diffusion_only && frontend.eos_token_ids.is_empty())
+        || frontend.eos_token_ids.len() > 8
+        || frontend
+            .eos_token_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != frontend.eos_token_ids.len()
+    {
+        return Err(super::invalid(if diffusion_only {
+            "EOS token IDs must be at most eight distinct values"
+        } else {
+            "EOS token IDs must be one through eight distinct values"
+        }));
     }
     let expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
         vec!["chat_template", "tokenizer"]
@@ -2778,9 +2797,69 @@ mod asset_tests {
         assert_eq!(text_outputs[1].kind, super::super::wire::OutputKind::Logprobs as i32);
         assert_eq!(text_outputs[2].kind, super::super::wire::OutputKind::PromptLogprobs as i32);
 
-        let mut text_raw = text_core;
+        let mut text_raw = text_core.clone();
         text_raw["frontend"]["prompt_encoder"] = serde_json::json!("PROMPT_RAW_TEXT");
         let err = super::serving_metadata(&mut Default::default(), &text_raw)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("raw text prompt encoding"), "{err}");
+
+        // Standalone AR speech-only core accepts PROMPT_RAW_TEXT with tokenizer-only assets and sampling defaults.
+        let mut speech_core = text_core.clone();
+        speech_core["assets"] = serde_json::json!({"tokenizer": {"text": "{}"}});
+        speech_core["frontend"]["prompt_encoder"] = serde_json::json!("PROMPT_RAW_TEXT");
+        speech_core["frontend"]["eos_token_ids"] = serde_json::json!([2150]);
+        speech_core["model_contract"]["graphs"][0]["outputs"] = serde_json::json!([
+            {"buffer": "audio_pcm", "kind": "AUDIO_PCM_F32", "rate_hz": 24000, "default_variant": true}
+        ]);
+        let mut speech_index = super::super::wire::ModelIndex::default();
+        let speech_assets = super::serving_metadata(&mut speech_index, &speech_core).unwrap();
+        assert_eq!(speech_assets.len(), 1);
+        assert!(speech_assets.contains_key("tokenizer"));
+        assert!(speech_index.sampling_defaults.is_some());
+        assert_eq!(
+            speech_index.frontend.as_ref().unwrap().prompt_encoder,
+            super::super::wire::PromptEncoder::PromptRawText as i32
+        );
+
+        // Non-diffusion speech-only PROMPT_RAW_TEXT core must still declare 1..=8 distinct EOS token IDs.
+        let mut speech_empty_eos = speech_core.clone();
+        speech_empty_eos["frontend"]["eos_token_ids"] = serde_json::json!([]);
+        let err = super::serving_metadata(&mut Default::default(), &speech_empty_eos)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
+
+        let mut speech_dup_eos = speech_core.clone();
+        speech_dup_eos["frontend"]["eos_token_ids"] = serde_json::json!([2150, 2150]);
+        let err = super::serving_metadata(&mut Default::default(), &speech_dup_eos)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
+
+        let mut speech_too_many_eos = speech_core.clone();
+        speech_too_many_eos["frontend"]["eos_token_ids"] =
+            serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let err = super::serving_metadata(&mut Default::default(), &speech_too_many_eos)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
+
+        // Non-diffusion VIDEO_NV12_U8 + AUDIO_PCM_F32 is not speech-only and must reject PROMPT_RAW_TEXT.
+        let mut video_audio_core = speech_core.clone();
+        video_audio_core["model_contract"]["graphs"][0]["outputs"] = serde_json::json!([
+            {"buffer": "video_nv12", "kind": "VIDEO_NV12_U8", "rate_hz": 24, "default_variant": true},
+            {"buffer": "audio_pcm", "kind": "AUDIO_PCM_F32", "rate_hz": 24000, "default_variant": false}
+        ]);
+        let err = super::serving_metadata(&mut Default::default(), &video_audio_core)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("raw text prompt encoding"), "{err}");
+
+        // Legacy implicit-text core (empty outputs, vocabulary > 0) must reject PROMPT_RAW_TEXT.
+        let mut legacy_core = speech_core;
+        legacy_core["model_contract"]["graphs"][0]["outputs"] = serde_json::json!([]);
+        let err = super::serving_metadata(&mut Default::default(), &legacy_core)
             .unwrap_err()
             .to_string();
         assert!(err.contains("raw text prompt encoding"), "{err}");
