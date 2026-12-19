@@ -73,8 +73,9 @@ exhausted, and unoffered positions do no work, and packed columns beyond the
 committed prefix are never read. Raw target logits stay disjoint from filtering
 scratch and live until logprob writes finish. Maintenance, vision, and invalid
 rounds write records only—readers check record emission, never stale payloads.
-Mixed prompt/decode graphs keep disjoint private role outputs and merge only
-the active frame so the inactive frame's in-flight transfer is untouched.
+Mixed prompt/decode graphs keep disjoint private role outputs, gate merges on
+`logprob_requested` (skipping unrequested slots entirely), and merge only the
+active frame so the inactive frame's in-flight transfer is untouched.
 
 FlashInfer's deterministic graph-safe selection exceeds SM120 shared-memory
 limits for this contract, so prepared tiled reductions run with no
