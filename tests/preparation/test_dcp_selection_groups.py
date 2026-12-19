@@ -398,3 +398,71 @@ def test_collective_tuning_subgroup_exchange_over_gloo(tmp_path):
     results = sorted(queue.get(timeout=5) for _ in range(4))
     assert [r[:2] for r in results] == [(i, f"ok-{i}") for i in range(4)]
     assert max(r[2] for r in results) < 5.0
+
+
+def _local_pair_worker(rank, rendezvous, sockets):
+    from datetime import timedelta
+    from unittest.mock import patch
+    from b12x.preparation.types import CollectiveTuningRequirement, FrozenMapping, PreparationProgress
+    from ignition.preparation.collectives import local_progress_pair
+
+    timeout = timedelta(seconds=15)
+    sockets[1 - rank].close()
+    connection = sockets[rank]
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timeout)
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+
+        def report(step, size):
+            req = CollectiveTuningRequirement("reduce", (0, 1), step, FrozenMapping({"data": bytes(size)}))
+            return coordinator(PreparationProgress(True, False, (), False, ready_collective_tuning=req))
+
+        def prepare(fail):
+            calls = 0
+
+            def advance(**kwargs):
+                nonlocal calls
+                calls += 1
+                if fail and rank == 1 and calls == 2:
+                    raise ValueError("sample failed")
+                return PreparationProgress(False, False, (), calls == 1 + rank)
+
+            job = SimpleNamespace(advance=advance, result=lambda: job, close=lambda: None)
+            coordinator.prepare(SimpleNamespace(begin=lambda *a, **kw: job), ())
+            assert calls == 1 + rank
+
+        with local_progress_pair(connection, timeout):
+            with patch.object(dist, "all_gather", wraps=dist.all_gather) as gather:
+                for step in ("queued/0", "samples/0"):
+                    values = report(step, rank + 1)
+                    assert [len(value.payload["data"]) for value in values] == [1, 2]
+                prepare(False)
+                with pytest.raises(RuntimeError, match="rank preparation failed.*1.*sample failed"):
+                    prepare(True)
+                assert gather.call_count == 0
+
+            # One large sender makes both ranks defer the payload to the Gloo group.
+            with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as objects:
+                values = report("samples/1", 4096 if rank else 1)
+                assert [len(value.payload["data"]) for value in values] == [1, 4096]
+                assert objects.call_count == 1
+                assert isinstance(objects.call_args.args[1], CollectiveTuningRequirement)
+
+        assert connection.gettimeout() is None
+        with patch.object(dist, "all_gather", wraps=dist.all_gather) as gather:
+            report("queued/2", 1)
+            assert gather.call_count == 1
+        connection.sendall(b"h")
+        assert connection.recv(1) == b"h"
+    finally:
+        connection.close()
+        dist.destroy_process_group()
+
+
+def test_local_pair_progress_and_socket_handoff(tmp_path):
+    import socket
+    import torch.multiprocessing as mp
+
+    root, peer = socket.socketpair()
+    with root, peer:
+        mp.spawn(_local_pair_worker, args=((tmp_path / "pair").as_uri(), (root, peer)), nprocs=2, join=True)
