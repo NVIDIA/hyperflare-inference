@@ -91,26 +91,8 @@ fn unescape(text: &str) -> String {
 }
 
 /// Determines whether a prompt ends inside an unclosed reasoning control-token span after the
-/// last declared turn boundary token sequence.
-pub(crate) fn prompt_start(
-    prompt: &[u32],
-    control_tokens: &[(u32, String)],
-    turn_boundaries: &[Vec<u32>],
-    think_open: &str,
-    think_close: &str,
-) -> OutputStart {
-    prompt_reasoning(
-        prompt,
-        control_tokens,
-        turn_boundaries,
-        think_open,
-        think_close,
-    )
-    .0
-}
-
-/// Like [`prompt_start`], and also reports whether a reasoning close control token after the last
-/// turn boundary already ended reasoning in the prompt.
+/// last declared turn boundary token sequence, and whether a reasoning close control token after
+/// that boundary already ended reasoning in the prompt.
 pub(crate) fn prompt_reasoning(
     prompt: &[u32],
     control_tokens: &[(u32, String)],
@@ -1157,6 +1139,23 @@ mod tests {
         p_limit.push(Input::Token(TOK_ARGS)).unwrap();
         p_limit.push(Input::Text("[ARGS]{\"city\":\"Par")).unwrap();
         assert!(p_limit.finish(Termination::OutputLimit).is_ok());
+    }
+
+    fn prompt_start(
+        prompt: &[u32],
+        control_tokens: &[(u32, String)],
+        turn_boundaries: &[Vec<u32>],
+        think_open: &str,
+        think_close: &str,
+    ) -> OutputStart {
+        prompt_reasoning(
+            prompt,
+            control_tokens,
+            turn_boundaries,
+            think_open,
+            think_close,
+        )
+        .0
     }
 
     #[test]

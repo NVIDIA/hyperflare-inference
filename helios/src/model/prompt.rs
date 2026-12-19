@@ -233,6 +233,27 @@ pub fn declared_control_tokens(
     Ok(tokens)
 }
 
+/// Whether the last reasoning close (a token position) follows the end of the last turn boundary
+/// sequence in `tokens` and the last reasoning open.
+fn closed_after_turn_boundary(
+    tokens: &[u32],
+    boundaries: &[Vec<u32>],
+    opened: Option<usize>,
+    closed: Option<usize>,
+) -> bool {
+    let boundary = boundaries
+        .iter()
+        .filter_map(|ids| {
+            tokens
+                .windows(ids.len())
+                .rposition(|window| window == ids.as_slice())
+                .map(|at| at + ids.len())
+        })
+        .max()
+        .unwrap_or(0);
+    closed.is_some_and(|close| close >= boundary && opened.is_none_or(|open| close > open))
+}
+
 /// `delimiters` comes from `reasoning_delimiter_tokens` for this frontend and contract.
 pub fn prepare_output(
     config: &ModelConfig,
@@ -334,10 +355,18 @@ pub fn prepare_output_state(
         };
         let opened = last_marker(&r.open)?;
         let closed_at = last_marker(&r.close)?;
-        let turn_closed = closed;
+        // Token segments leave the rendered text without ordinary spans, so the turn boundary
+        // comes from control-token sequences, like the delimiters themselves.
+        let mut boundaries = Vec::new();
+        for marker in std::iter::once(&syntax.assistant_marker).chain(&syntax.message_end_markers) {
+            if let Ok(ids) = frontend.encode(marker, false)
+                && !ids.is_empty()
+            {
+                boundaries.push(ids);
+            }
+        }
         closed = open_assistant
-            && turn_closed
-            && closed_at.is_some_and(|close| opened.is_none_or(|open| close > open));
+            && closed_after_turn_boundary(&rendered.token_ids, &boundaries, opened, closed_at);
         reasoning =
             open_assistant && opened.is_some_and(|open| closed_at.is_none_or(|close| open > close));
     }
@@ -459,6 +488,38 @@ pub fn prepare_output_state(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reasoning_closes_only_after_the_last_turn_boundary_and_open() {
+        let boundaries = vec![vec![7, 8], vec![9]];
+        // [open, close] inside the current turn after boundary [7, 8].
+        assert!(closed_after_turn_boundary(
+            &[1, 7, 8, 4, 5],
+            &boundaries,
+            Some(3),
+            Some(4)
+        ));
+        // A close from an earlier turn, before boundary 9, does not count.
+        assert!(!closed_after_turn_boundary(
+            &[1, 5, 9, 2],
+            &boundaries,
+            None,
+            Some(1)
+        ));
+        // Reasoning reopened after the close stays open.
+        assert!(!closed_after_turn_boundary(
+            &[7, 8, 5, 4],
+            &boundaries,
+            Some(3),
+            Some(2)
+        ));
+        assert!(!closed_after_turn_boundary(
+            &[7, 8, 2],
+            &boundaries,
+            None,
+            None
+        ));
+    }
 
     fn image_frontend() -> Frontend {
         use crate::frontend::{Asset, FrontendAssets};
