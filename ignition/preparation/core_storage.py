@@ -5,6 +5,7 @@
 """Preparation storage whose virtual addresses can be reserved by native restore."""
 
 import ctypes as C
+from bisect import bisect_right
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import math
@@ -161,6 +162,8 @@ class CoreStorage:
                 torch.cuda.set_device(previous_device)
         self._preparation_pools = {self.pool.id}
         self._weight_arenas = []
+        self._hibernated_persistent = []
+        self._hibernation_poisoned = False
         self._scope = torch.cuda.use_mem_pool(self.pool, device=device)
         self.peer_storage = None
         # RoCEnante runtimes whose regions this storage holds; export records them for native ranks.
@@ -437,6 +440,131 @@ class CoreStorage:
                     # Returned segments may reopen low addresses that later library allocations would take.
                     self.seal_low_window()
 
+    @property
+    def has_hibernated_persistent(self) -> bool:
+        """Return True while any persistent DeviceRegion spans are hibernated in host memory."""
+        return bool(getattr(self, "_hibernated_persistent", ()))
+
+    @property
+    def has_unmapped_persistent(self) -> bool:
+        """Block export even after backups are discarded or a rollback fails."""
+        return (self.has_hibernated_persistent or getattr(self, "_hibernation_poisoned", False)
+                or any(getattr(region, "closed", False) or getattr(region, "_hibernated_mappings", None)
+                       for region in getattr(self, "persistent_regions", ())))
+
+    def hibernate_persistent_tensors(self, tensors) -> int:
+        """Back up and unmap whole persistent mappings covered by contiguous CUDA tensors.
+
+        Only recorded alignment padding and unused tails adjoining the last target
+        may extend coverage. Callers must not access dormant tensors until restore.
+        """
+        import torch
+
+        if self.has_unmapped_persistent:
+            return 0
+        ranges = []
+        for tensor in tensors:
+            if (isinstance(tensor, torch.Tensor) and tensor.is_cuda
+                    and tensor.numel() and tensor.is_contiguous()):
+                lo = tensor.data_ptr()
+                ranges.append((lo, lo + tensor.numel() * tensor.element_size(), True))
+        if not ranges:
+            return 0
+        target_ends = {hi for _, hi, _ in ranges}
+        for arena in self._persistent_arenas:
+            if arena.closed:
+                continue
+            ranges.extend((lo, hi, False) for lo, hi in arena.padding)
+            tail = arena.region.address + arena.used
+            if arena.used < arena.region.nbytes and tail in target_ends:
+                ranges.append((tail, arena.region.address + arena.region.nbytes, False))
+        ranges.sort()
+        merged = []
+        for lo, hi, target in ranges:
+            if merged and lo <= merged[-1][1]:
+                start, end, has_target = merged[-1]
+                merged[-1] = (start, max(end, hi), has_target or target)
+            else:
+                merged.append((lo, hi, target))
+        spans = [(lo, hi) for lo, hi, target in merged if target]
+        torch.cuda.synchronize(self.device)
+        freed = 0
+        try:
+            for region in self.persistent_regions:
+                if region.closed or not region.mappings:
+                    continue
+                for addr, size in region.mappings:
+                    index = bisect_right(spans, addr, key=lambda span: span[0]) - 1
+                    if index >= 0 and addr + size <= spans[index][1]:
+                        cpu_buf = torch.empty(size, dtype=torch.uint8, device="cpu")
+                        self.cuda.call(
+                            "cuMemcpyDtoH_v2",
+                            C.c_void_p(cpu_buf.data_ptr()),
+                            C.c_uint64(addr),
+                            C.c_size_t(size),
+                        )
+                        self.cuda.call("cuMemUnmap", C.c_uint64(addr), C.c_size_t(size))
+                        region._hibernated_mappings.add((addr, size))
+                        self._hibernated_persistent.append((region, addr, size, cpu_buf))
+                        freed += size
+        except BaseException as exc:
+            try:
+                self.restore_hibernated_persistent()
+            except BaseException as rollback_exc:
+                exc.add_note(f"rollback restore_hibernated_persistent() failed: {rollback_exc!r}")
+            raise
+        return freed
+
+    def restore_hibernated_persistent(self) -> int:
+        """Restore at the original addresses, keeping unfinished backups for retry."""
+        import torch
+
+        if getattr(self, "_hibernation_poisoned", False):
+            raise RuntimeError("persistent restore rollback failed; close the storage")
+        restored = 0
+        try:
+            while self._hibernated_persistent:
+                region, addr, size, cpu_buf = self._hibernated_persistent[-1]
+                if region.closed:
+                    raise RuntimeError("cannot restore a closed persistent region")
+                self._restore_persistent_mapping(region, addr, size, cpu_buf)
+                region._hibernated_mappings.remove((addr, size))
+                self._hibernated_persistent.pop()
+                restored += size
+        finally:
+            if restored:
+                torch.cuda.synchronize(self.device)
+        if any(
+            getattr(region, "_hibernated_mappings", None)
+            for region in getattr(self, "persistent_regions", ())
+        ):
+            raise RuntimeError("hibernated persistent backups were discarded; close the storage")
+        return restored
+
+    def _restore_persistent_mapping(self, region, addr, size, cpu_buf):
+        def _poison(exc, unmap_exc):
+            # The mapping still needs cleanup by DeviceRegion.close().
+            region._hibernated_mappings.discard((addr, size))
+            self._hibernation_poisoned = True
+            exc.add_note(f"persistent restore rollback at {addr:#x} failed: {unmap_exc!r}")
+
+        with region._mapped_span(addr, size, on_unmap_error=_poison):
+            self.cuda.call("cuMemcpyHtoD_v2", C.c_uint64(addr), C.c_void_p(cpu_buf.data_ptr()), C.c_size_t(size))
+
+    def discard_hibernated_persistent(self) -> int:
+        """Drop host backup buffers for hibernated spans during error unwind without remapping.
+
+        Preserves each ``DeviceRegion._hibernated_mappings`` record so subsequent
+        ``DeviceRegion.close()`` skips ``cuMemUnmap`` for spans that were already unmapped.
+        Returns the number of host backup bytes released.
+        """
+        hibernated = getattr(self, "_hibernated_persistent", None)
+        if not hibernated:
+            return 0
+        discarded = sum(size for _, _, size, _ in hibernated)
+        hibernated.clear()
+        return discarded
+
     def scratch_pool(self):
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
         pool = ScratchPool(self)
@@ -559,7 +687,24 @@ class CoreStorage:
             arenas = [] if self._persistent_arena is None else [self._persistent_arena]
             self._persistent_arenas = arenas
         arena = self._persistent_arena
-        if arena is None or not arena.can_fit(dtype, nbytes, alignment):
+        prev_arena = arena
+        seal_tail = False
+        if arena is not None:
+            region = arena.region
+            cursor = region.address + arena.used
+            seal_tail = any(
+                addr <= cursor < addr + size
+                for addr, size in getattr(region, "_hibernated_mappings", ())
+            )
+        fits_arena = False
+        if arena is not None:
+            if seal_tail:
+                step = max(alignment, dtype.itemsize)
+                start = -(-(arena.region.address + arena.region.nbytes) // step) * step
+                fits_arena = not arena.closed and (start + nbytes - arena.region.address) <= arena.capacity
+            else:
+                fits_arena = arena.can_fit(dtype, nbytes, alignment)
+        if not fits_arena:
             used_total = sum(item.region.nbytes for item in arenas)
             remaining = self._persistent_total_bytes - used_total
             if nbytes > remaining:
@@ -577,6 +722,11 @@ class CoreStorage:
             self._persistent_arena = arena
             self.persistent_regions.append(region)
             self._device_cursor += reserved
+        if seal_tail and prev_arena is not None:
+            # Restore overwrites the entire mapping, including its unused tail.
+            prev_region = prev_arena.region
+            prev_arena.padding.append((prev_region.address + prev_arena.used, prev_region.address + prev_region.nbytes))
+            prev_arena.used = prev_region.nbytes
         return arena.empty(shape, stride, dtype, nbytes, alignment)
 
     def _device_constant_allocator_cm(self):
@@ -599,6 +749,7 @@ class CoreStorage:
         """Release persistent mappings after every referencing graph and tensor has drained."""
         if not self._persistent_closed:
             self.cuda.call("cuCtxSynchronize")
+            self.discard_hibernated_persistent()
             scope = getattr(self, "_device_constant_scope", None)
             if scope is not None:
                 scope.clear()
@@ -976,23 +1127,17 @@ class DeviceRegion:
         self.gpudirect = gpudirect
         self.closed = False
         self.mappings = []
+        self._hibernated_mappings = set()
         self.grow(nbytes)
 
-    def grow(self, nbytes):
-        if self.closed:
-            raise RuntimeError("device mapping is closed")
-        if nbytes < self.nbytes:
-            raise ValueError("preparation storage cannot shrink")
-        if nbytes == self.nbytes:
-            return
+    @contextmanager
+    def _mapped_span(self, address, size, *, on_unmap_error=None):
         cuda, device = self.cuda, self.device
-        address, size = self.address + self.nbytes, nbytes - self.nbytes
-        import torch
-
-        stream = torch.cuda.current_stream(device).cuda_stream
         handle = C.c_uint64()
-        properties = _Properties(1, 0 if os.name == "nt" else 1, _Location(1, device), None,
-                                 (C.c_ubyte * 8)(0, int(self.gpudirect), 0, 0, 0, 0, 0, 0))
+        properties = _Properties(
+            1, 0 if os.name == "nt" else 1, _Location(1, device), None,
+            (C.c_ubyte * 8)(0, int(self.gpudirect), 0, 0, 0, 0, 0, 0),
+        )
         cuda.call("cuMemCreate", C.byref(handle), C.c_size_t(size), C.byref(properties), C.c_uint64(0))
         mapped = False
         try:
@@ -1003,18 +1148,42 @@ class DeviceRegion:
                 cuda.call("cuMemRelease", handle)
             access = _Access(_Location(1, device), 3)
             cuda.call("cuMemSetAccess", C.c_uint64(address), C.c_size_t(size), C.byref(access), C.c_size_t(1))
-            cuda.call("cuMemsetD8Async", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size), C.c_void_p(stream))
-        except BaseException:
+            yield
+        except BaseException as exc:
             if mapped:
-                cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
+                if on_unmap_error is None:
+                    cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
+                else:
+                    try:
+                        cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
+                    except BaseException as unmap_exc:
+                        on_unmap_error(exc, unmap_exc)
             raise
+
+    def grow(self, nbytes):
+        if self.closed:
+            raise RuntimeError("device mapping is closed")
+        if nbytes < self.nbytes:
+            raise ValueError("preparation storage cannot shrink")
+        if nbytes == self.nbytes:
+            return
+        address, size = self.address + self.nbytes, nbytes - self.nbytes
+        import torch
+
+        stream = torch.cuda.current_stream(self.device).cuda_stream
+        with self._mapped_span(address, size):
+            self.cuda.call("cuMemsetD8Async", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size), C.c_void_p(stream))
         self.nbytes = nbytes
         self.mappings.append((address, size))
 
     def close(self):
+        hibernated = getattr(self, "_hibernated_mappings", None)
         while self.mappings:
             address, size = self.mappings[-1]
-            self.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
+            if hibernated is None or (address, size) not in hibernated:
+                self.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
             self.mappings.pop()
             self.nbytes -= size
+        if hibernated is not None:
+            hibernated.clear()
         self.closed = True

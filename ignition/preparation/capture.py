@@ -7,6 +7,7 @@
 import itertools
 import os
 import threading
+import traceback
 import weakref
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -16,7 +17,7 @@ import torch
 
 from ignition.progress import graph_catalog, phase
 
-from .aot import _CACHING_ALLOCATOR_SMALL_SIZE, ForwardCache, allocation_order
+from .aot import _CACHING_ALLOCATOR_SMALL_SIZE, BindingMismatch, ForwardCache, allocation_order
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
 from .host_memory import release_unused
@@ -1022,6 +1023,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      progress=None, label="Prepare serving graphs", cache_root=None, retain_graphs=False,
                      warmup_storage=None, capture_names=None, before_run=None,
                      report_catalog=True, retain_forwards=False, compile_options=None,
+                     cycle_compiled_warmup=False,
                      compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "vision")):
     """Retain compiled resources and capture with an optional b12x IPC runtime.
 
@@ -1041,6 +1043,9 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     ``retain_forwards`` preserves guarded Python execution for eager diagnostics.
     ``compile_options`` overrides Inductor configuration passed to ``ForwardCache``
     without mutating the module defaults.
+    ``cycle_compiled_warmup`` releases transient physical backing between compiled
+    warmup passes instead of holding one outer retention scope across all compiled
+    forwards (no-op when the caller already holds ``retain_transient_backing()``).
     """
     if (report_catalog and progress is not None and not getattr(session, "_graph_catalog_reported", False)
             and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)):
@@ -1052,6 +1057,9 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     _check_capture_stream_available(device=device, stream=stream)
     graphs, compiled = {}, {}
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
+    retain = getattr(warmup_storage, "retain_transient_backing", None)
+    if not callable(retain) or getattr(warmup_storage, "_retention_scope", False):
+        retain = nullcontext
     warm = _warmup_stream(device)
     warmup_pool = warmup_storage.warmup_pool() if hasattr(warmup_storage, "warmup_pool") else None
     if warmup_pool is not None:
@@ -1101,11 +1109,31 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         capture_scope.enter_context(cache._publication_lock(coordinator))
                 warm.wait_stream(torch.cuda.current_stream(device))
                 warm.wait_stream(stream)
-                retention = nullcontext() if warmup_storage is None else warmup_storage.retain_transient_backing()
+                if cycle_compiled_warmup and retain is not nullcontext:
+                    @contextmanager
+                    def _cycled_warmup():
+                        mismatch = None
+                        with retain():
+                            try:
+                                with warmup():
+                                    yield
+                            except BindingMismatch as exc:
+                                # Release stage locals before checking the pool for pinned allocations.
+                                traceback.clear_frames(exc.__traceback__)
+                                mismatch = exc
+                        # An exceptional retention exit permanently aborts native backing reuse.
+                        if mismatch is not None:
+                            raise mismatch
+
+                    compiled_warmup = _cycled_warmup
+                    retention = nullcontext()
+                else:
+                    compiled_warmup = warmup
+                    retention = retain()
                 with retention, warmup_wait(collective, coordinator):
                     with torch.cuda.stream(warm):
                         prepare_kwargs = dict(progress=progress, coordinator=coordinator,
-                                              materialize=materialize, warmup=warmup, before_run=before_run)
+                                              materialize=materialize, warmup=compiled_warmup, before_run=before_run)
                         if stream_compiled:
                             prepare_kwargs["stream"] = True
                         if hold_lock:
@@ -1151,14 +1179,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 release_unused()
             elif materialize is not None:
                 materialize()
-            retain = getattr(warmup_storage, "retain_transient_backing", None)
-            warm_retention = (
-                nullcontext()
-                if retain is None or getattr(warmup_storage, "_retention_scope", False)
-                else retain()
-            )
             ran_uncompiled_warmup = False
-            with warm_retention, phase(progress, "Warm serving graphs", total=len(names)) as stage:
+            with retain(), phase(progress, "Warm serving graphs", total=len(names)) as stage:
                 for name in names:
                     function = functions[name]
                     if coordinator is not None:
