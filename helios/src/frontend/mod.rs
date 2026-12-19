@@ -1781,13 +1781,31 @@ impl Frontend {
         options: &Map<String, Json>,
         previous: Option<&RenderedPrefix>,
     ) -> Result<(RenderedPrompt, Option<RenderedPrefix>, usize)> {
+        self.render_chat_with_prefix_capture(messages, options, previous, true)
+    }
+
+    /// Renders `messages` while reusing verified tokenized prefixes from `previous` when
+    /// available, capturing a new `RenderedPrefix` only when `build_prefix` is true.
+    pub fn render_chat_with_prefix_capture(
+        &self,
+        messages: &[Json],
+        options: &Map<String, Json>,
+        previous: Option<&RenderedPrefix>,
+        build_prefix: bool,
+    ) -> Result<(RenderedPrompt, Option<RenderedPrefix>, usize)> {
         match self.prompt_encoder {
             PromptEncoder::Jinja => {}
             PromptEncoder::TmlV0 => {
-                return tml::render_with_prefix(self, messages, options, previous, true);
+                return tml::render_with_prefix(self, messages, options, previous, build_prefix);
             }
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
-                return deepseek::render_with_prefix(self, messages, options, previous, true);
+                return deepseek::render_with_prefix(
+                    self,
+                    messages,
+                    options,
+                    previous,
+                    build_prefix,
+                );
             }
             PromptEncoder::RawText => {
                 return Err(Error::frontend(FrontendError::Input(Failure::new(
@@ -1800,7 +1818,7 @@ impl Frontend {
                 "Cannot apply chat template to an empty conversation. Provide at least one message.",
             ))));
         }
-        self.render_jinja_inner(messages, options, previous, true)
+        self.render_jinja_inner(messages, options, previous, build_prefix)
     }
 
     fn render_jinja_inner(

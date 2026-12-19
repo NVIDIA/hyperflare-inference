@@ -734,101 +734,139 @@ fn prepare_questions(
     let added_vocabulary = state.frontend.tokenizer().get_added_vocabulary();
     let mut prompts = Vec::new();
     let mut used = HashSet::new();
+    let mut shared_prefix: Option<crate::frontend::RenderedPrefix> = None;
     for question in questions {
         if question.options.len() > config.logprob_token_id_capacity {
             return Err("question exceeds this core's requested-ID capacity".into());
         }
-        let mut labels = candidates[..question.options.len()].to_vec();
-        for pass in 0..2 {
-            let messages = messages(
-                input,
-                question,
-                &labels,
-                assets,
-                &mut used,
-                state.max_body_bytes,
-            )?;
-            if serde_json::to_vec(&messages).unwrap().len() > state.max_body_bytes {
-                return Err("expanded decision prompt exceeds the request body limit".into());
-            }
-            let body = json!({"messages":messages,"max_tokens":1,"ignore_eos":true,
-                "logprobs":true,"chat_template_kwargs":options});
-            let mut decoded = protocol::decode(protocol::Protocol::Chat, body, false)?;
-            let crate::server::inference::Input::Conversation(conversation) =
-                &decoded.request.input
-            else {
-                unreachable!();
-            };
-            let mut normalized = inference::template_messages(
-                conversation,
-                decoded.request.tool_choice.clone(),
-                &decoded.request.checkpoint_hints,
-                !state.frontend.prompt_encoder().renders_tool_errors(),
-            )?;
-            state
-                .frontend
-                .normalize_inline_system_messages(&mut normalized)?;
-            let rendered = state
-                .frontend
-                .render_chat(&normalized, &decoded.request.options.template)?;
-            let mut ids = Vec::new();
-            let mut selected = Vec::new();
-            let choices = if pass == 0 { &candidates } else { &labels };
-            for label in choices {
-                if let Some(id) = label_id(
-                    &state.frontend,
-                    &rendered.token_ids,
-                    added_vocabulary,
-                    label,
-                    config.contract.vocabulary,
-                )? && !ids.contains(&id)
-                    && !config.eos_token_ids.contains(&id)
-                {
-                    ids.push(id);
-                    selected.push(label.clone());
-                    if ids.len() == question.options.len() {
-                        break;
-                    }
-                }
-            }
-            if ids.len() != question.options.len() {
-                return Err(
-                    "insufficient distinct single-token decision labels after the rendered prompt"
-                        .into(),
-                );
-            }
-            if pass == 0 {
-                labels = selected;
-                continue;
-            }
-            decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
-            let prepared = request::prepare_inference_cached(
-                &state.frontend,
-                state.images.as_deref(),
-                grammar,
-                config,
-                &decoded.request,
-                0,
-                false,
-                model.input_store(),
-            )?;
-            if prepared.rendered_prompt != rendered.text
-                || prepared.output.as_ref().is_none_or(|output| {
-                    output.content.start != crate::output::tagged::OutputStart::Content
-                })
-            {
-                return Err(
-                    "decision scoring requires a nonthinking assistant generation prompt".into(),
-                );
-            }
-            crate::model::admission::validate_prompt(config, &prepared.prompt)?;
-            prompts.push(prepared.prompt);
+        let (mut decoded, rendered, ids) = resolve_question_prompt(
+            &state.frontend,
+            config.contract.vocabulary,
+            &config.eos_token_ids,
+            input,
+            question,
+            assets,
+            &mut used,
+            state.max_body_bytes,
+            &options,
+            &candidates,
+            added_vocabulary,
+            &mut shared_prefix,
+        )?;
+        debug_assert!(decoded.request.tools.is_empty());
+        decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
+        let prepared = request::prepare_validated_inference_with_prefix(
+            &state.frontend,
+            state.images.as_deref(),
+            grammar,
+            config,
+            &decoded.request,
+            0,
+            false,
+            model.input_store(),
+            shared_prefix.as_ref(),
+            false,
+        )?;
+        if prepared.rendered_prompt != rendered.text
+            || prepared.output.as_ref().is_none_or(|output| {
+                output.content.start != crate::output::tagged::OutputStart::Content
+            })
+        {
+            return Err(
+                "decision scoring requires a nonthinking assistant generation prompt".into(),
+            );
         }
+        crate::model::admission::validate_prompt(config, &prepared.prompt)?;
+        prompts.push(prepared.prompt);
     }
     if used.len() != assets.len() {
         return Err("unused image asset".into());
     }
     Ok(prompts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_question_prompt(
+    frontend: &crate::frontend::Frontend,
+    vocabulary: usize,
+    eos_token_ids: &[u32],
+    input: &Value,
+    question: &Question,
+    assets: &Map<String, Value>,
+    used: &mut HashSet<String>,
+    max_body_bytes: usize,
+    options: &Map<String, Value>,
+    candidates: &[String],
+    added_vocabulary: &tokenizers::tokenizer::AddedVocabulary,
+    shared_prefix: &mut Option<crate::frontend::RenderedPrefix>,
+) -> Result<(
+    protocol::Decoded,
+    crate::frontend::RenderedPrompt,
+    Vec<u32>,
+)> {
+    let mut labels = candidates[..question.options.len()].to_vec();
+    for pass in 0..2 {
+        let messages = messages(input, question, &labels, assets, used, max_body_bytes)?;
+        if serde_json::to_vec(&messages).unwrap().len() > max_body_bytes {
+            return Err("expanded decision prompt exceeds the request body limit".into());
+        }
+        let body = json!({"messages":messages,"max_tokens":1,"ignore_eos":true,
+            "logprobs":true,"chat_template_kwargs":options});
+        let decoded = protocol::decode(protocol::Protocol::Chat, body, false)?;
+        let crate::server::inference::Input::Conversation(conversation) = &decoded.request.input
+        else {
+            unreachable!();
+        };
+        let mut normalized = inference::template_messages(
+            conversation,
+            decoded.request.tool_choice.clone(),
+            &decoded.request.checkpoint_hints,
+            !frontend.prompt_encoder().renders_tool_errors(),
+        )?;
+        frontend.normalize_inline_system_messages(&mut normalized)?;
+        let capture = shared_prefix.is_none();
+        let (rendered, next_prefix, _) = frontend.render_chat_with_prefix_capture(
+            &normalized,
+            &decoded.request.options.template,
+            shared_prefix.as_ref(),
+            capture,
+        )?;
+        if capture {
+            *shared_prefix = next_prefix;
+        }
+        let mut ids = Vec::new();
+        let mut selected = Vec::new();
+        let choices = if pass == 0 { candidates } else { &labels };
+        for label in choices {
+            if let Some(id) = label_id(
+                frontend,
+                &rendered.token_ids,
+                added_vocabulary,
+                label,
+                vocabulary,
+            )? && !ids.contains(&id)
+                && !eos_token_ids.contains(&id)
+            {
+                ids.push(id);
+                selected.push(label.clone());
+                if ids.len() == question.options.len() {
+                    break;
+                }
+            }
+        }
+        if ids.len() != question.options.len() {
+            return Err(
+                "insufficient distinct single-token decision labels after the rendered prompt"
+                    .into(),
+            );
+        }
+        if pass == 0 && selected != labels {
+            labels = selected;
+            continue;
+        }
+        return Ok((decoded, rendered, ids));
+    }
+    unreachable!()
 }
 
 async fn score(
