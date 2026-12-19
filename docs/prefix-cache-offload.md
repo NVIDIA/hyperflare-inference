@@ -744,7 +744,11 @@ replacement size charge until reclaimed); if all ranks fail before replacing,
 the prior record remains readable.
 
 Per-connection writer threads keep the worker nonblocking (full queues fail
-jobs). Any peer disconnect or job timeout during an outstanding job
+jobs). `DiskStore` caps in-flight maintenance truncates and unlinks at
+`shard::BACKLOG / 2` (`32` of `64` frames), deferring further row thinning,
+serving-time eviction, expiry, and retirement unlinks until queued maintenance
+completes so store and fetch traffic retain headroom in each peer's writer
+queue. Any peer disconnect or job timeout during an outstanding job
 **fail-stops** the transport and worker without reporting job failure,
 preventing in-use GPU IDs on peers from returning to free lists.
 

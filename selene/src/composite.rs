@@ -161,6 +161,8 @@ pub struct CompositeStore {
     maintenance_progress: u64,
     /// DRAM parents waiting for readers or a spill to release their rows.
     thinning: HashSet<PrefixKey>,
+    /// Expired leaves deferred while disk maintenance is saturated.
+    expiring: VecDeque<PrefixKey>,
     /// Keys kept in L1 DRAM only because standalone NVMe restore is unprofitable
     /// and fork deduplication has not yet triggered.
     dram_only: HashSet<PrefixKey>,
@@ -280,6 +282,7 @@ impl CompositeStore {
             dram_only: HashSet::new(),
             dram_only_descendants: HashMap::new(),
             compacted_parent: HashMap::new(),
+            expiring: VecDeque::new(),
             compacted_order: VecDeque::new(),
             suppressed_fork_votes: HashSet::new(),
             spill_stalled_at: None,
@@ -532,6 +535,79 @@ impl CompositeStore {
         self.stale.extend(self.memory.remove_copies(keys));
     }
 
+    /// Drain queued expired entries while disk maintenance headroom permits.
+    fn drain_expiring(&mut self) -> Result<()> {
+        let now = std::time::SystemTime::now();
+        let max_age = self.disk.index().max_age;
+        while let Some(&key) = self.expiring.front() {
+            let Some((children, pins, bytes, last_used)) = self
+                .disk
+                .index()
+                .node(&key)
+                .map(|node| (node.children(), node.pins(), node.location.bytes, node.last_used))
+            else {
+                self.expiring.pop_front();
+                continue;
+            };
+            if children != 0
+                || max_age.is_zero()
+                || now.duration_since(last_used).unwrap_or_default() < max_age
+            {
+                self.expiring.pop_front();
+                continue;
+            }
+            if self.dram_only.contains(&key) {
+                self.expiring.pop_front();
+                if pins == 1
+                    && self
+                        .memory
+                        .index()
+                        .node(&key)
+                        .is_some_and(|node| !node.pinned())
+                    && self.disk.expire_uncharged(&key)?
+                {
+                    self.dram_only.remove(&key);
+                    self.dram_only_descendants.remove(&key);
+                    self.remove_copy(key);
+                }
+            } else if self.parked.get(&key).is_some_and(|parked| !parked.writing) {
+                if pins != 1
+                    || !self
+                        .memory
+                        .index()
+                        .node(&key)
+                        .is_some_and(|node| !node.pinned())
+                {
+                    self.expiring.pop_front();
+                    continue;
+                }
+                if bytes > 0 && self.disk.maintenance_saturated() {
+                    break;
+                }
+                self.expiring.pop_front();
+                self.parked.remove(&key);
+                self.parked_outbound_epoch = self.parked_outbound_epoch.wrapping_add(1);
+                if let Some(mut outbound) = self.outbound.remove(&key) {
+                    self.release_parent(&mut outbound);
+                }
+                self.disk.unpin_record(&key)?;
+                self.disk.expire(key)?;
+                self.stats.progress += 1;
+            } else {
+                if pins != 0 {
+                    self.expiring.pop_front();
+                    continue;
+                }
+                if bytes > 0 && self.disk.maintenance_saturated() {
+                    break;
+                }
+                self.expiring.pop_front();
+                self.disk.expire(key)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Remove uncharged disk-index nodes for DRAM-only records evicted by `self.memory`.
     fn reap_evicted_dram_only(&mut self) {
         let evicted: Vec<PrefixKey> = self
@@ -604,6 +680,7 @@ impl CompositeStore {
                 || (self.disk.drain_eviction.is_some() && self.disk.pending_bytes() > 0)
                 || self.disk.has_pending_reclaim(key)
                 || self.disk.has_held_spills()
+                || self.disk.maintenance_saturated()
                 || self
                     .disk
                     .layout()
@@ -647,6 +724,7 @@ impl CompositeStore {
             if outcome != StoreOutcome::Retry(StoreReason::Budget)
                 || self.disk.preserve_committed
                 || self.disk.has_held_spills()
+                || self.disk.maintenance_saturated()
                 || self.disk.retry_after.is_some()
                 || !self.evict_blocking_dram_only_for_disk(protected)
             {
@@ -2640,36 +2718,21 @@ impl HostStore for CompositeStore {
             self.clear_spill_stalls();
         }
         self.reap_evicted_dram_only();
-        for key in self.disk.index_mut().expired(|node| {
-            !node.pinned()
-                // A parked or DRAM-only record holds its own single pin until spilling or eviction.
-                || (node.pins() == 1
-                    && (self.parked.get(&node.key).is_some_and(|p| !p.writing)
-                        || self.dram_only.contains(&node.key))
-                    && self
-                        .memory
-                        .index()
-                        .node(&node.key)
-                        .is_some_and(|n| !n.pinned()))
-        }) {
-            if self.parked.remove(&key).is_some() {
-                self.parked_outbound_epoch = self.parked_outbound_epoch.wrapping_add(1);
-                if let Some(mut outbound) = self.outbound.remove(&key) {
-                    self.release_parent(&mut outbound);
-                }
-                self.disk.unpin_record(&key)?;
-                self.disk.expire(key)?;
-                self.stats.progress += 1;
-            } else if self.dram_only.contains(&key) {
-                if self.disk.expire_uncharged(&key)? {
-                    self.dram_only.remove(&key);
-                    self.dram_only_descendants.remove(&key);
-                    self.remove_copy(key);
-                }
-            } else {
-                self.disk.expire(key)?;
-            }
+        if self.expiring.is_empty() {
+            self.expiring.extend(self.disk.index_mut().expired(|node| {
+                !node.pinned()
+                    // A parked or DRAM-only record holds its own single pin until spilling or eviction.
+                    || (node.pins() == 1
+                        && (self.parked.get(&node.key).is_some_and(|p| !p.writing)
+                            || self.dram_only.contains(&node.key))
+                        && self
+                            .memory
+                            .index()
+                            .node(&node.key)
+                            .is_some_and(|n| !n.pinned()))
+            }));
         }
+        self.drain_expiring()?;
         let mut memory_events = std::mem::take(&mut self.memory_events);
         self.memory.poll(&mut memory_events)?;
         for event in memory_events.drain(..) {
@@ -2735,6 +2798,8 @@ impl HostStore for CompositeStore {
         // The disk tier announces first, so a record leaving memory for a file
         // is announced as one spill.
         self.disk.flush_announcements();
+        let drained = self.drain_expiring();
+        self.drop_evicted_copies();
         let disk = &self.disk;
         self.memory.flush_announcements(
             &|key, _| disk.index().node(key).and_then(|node| node.parent),
@@ -2753,7 +2818,7 @@ impl HostStore for CompositeStore {
             self.spill_parked(need);
             self.disk.maintain();
         }
-        polled
+        polled.and(drained)
     }
 
     fn stats(&self) -> StoreStats {
