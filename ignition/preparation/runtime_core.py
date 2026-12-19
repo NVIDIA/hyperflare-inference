@@ -472,6 +472,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         raise RuntimeError("native core allocator failed") from storage.error
     if prepared._consumed:
         raise RuntimeError("runtime core export requires an unused prepared model")
+    if getattr(storage, "has_unmapped_persistent", False):
+        raise RuntimeError("cannot export runtime core with hibernated or invalid persistent mappings")
     context, _ = flare_heliopause.current_context()
     flare_heliopause.export_synchronize(context, (prepared, storage, images))
     dynamic = tuple(storage.dynamic_regions)

@@ -91,6 +91,11 @@ a `compile_options` override (for example, `{'reorder_for_peak_memory': False}`)
 through `capture_forwards` to `ForwardCache`, merging over defaults without
 mutating them.
 
+`capture_forwards(cycle_compiled_warmup=False)` shares transient backing across
+compiled warmups by default. With `warmup_storage` set, pass `True` to release
+backing after each pass, including before a staged binding retry. A retention
+scope held by the caller always controls its own lifetime.
+
 **Staged forward compilation.** A prepared forward may implement
 `compiled_stages()` returning `CompiledStage` entries
 (`ignition/preparation/aot.py`) deduplicated by
@@ -277,6 +282,16 @@ scratch) allocate inside `CoreStorage.retained_storage()`, which routes them to
 a distinct core-backed preparation pool registered with `CoreStorage`.
 
 For tight-VRAM exports where resident weights approach GPU capacity:
+- `CoreStorage.hibernate_persistent_tensors(tensors)` copies whole mappings to
+  host RAM and unmaps them without moving their virtual addresses. Supply only
+  dormant contiguous CUDA tensors. Only recorded padding and an adjoining unused
+  arena tail may extend their coverage. Budget host memory for the returned byte
+  count and do not access these tensors or aliases until
+  `restore_hibernated_persistent()` succeeds. A failed restore retains unfinished
+  backups for retry unless rollback fails, in which case close the storage.
+  `has_hibernated_persistent` reports outstanding backups. Use
+  `discard_hibernated_persistent()` only for teardown: it drops backups without
+  remapping. Export rejects `has_unmapped_persistent` even after discard.
 - `Recipe.host_offload_bytes(world_size)` subtracts per-rank weights parked in
   device-visible host memory from `Recipe.base_weights_bytes()` (clamped at `0`).
 - `ScratchPool.retire(discard_unbacked=True)` runs GC, frees all-inactive
