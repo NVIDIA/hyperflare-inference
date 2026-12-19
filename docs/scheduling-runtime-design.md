@@ -348,7 +348,11 @@ drafts, prefill, packed)`—where `packed` identifies packed verification or
 packed multi-request prefill—independent of active row count (smaller captured
 producers retain actual `B/D/W/P`). Observations take max positive rank-local
 CUDA replay interval minus exposed frame-owned embedding-readiness and
-grammar-readiness delay (RAM/disk/mailbox); service charges and throughput use
+grammar-readiness delay (RAM/disk/mailbox); when `ExecutionTiming::cold_graph_build`
+flags a deferred lazy-graph instantiation/upload before launch, observations use
+the minimum positive rank GPU duration (excluding host wall time) and skip
+overwriting fresh warm estimates so cold rebuilds do not poison steady-state
+cost models. Service charges and throughput use
 raw replay/wall times, host dispatch/polling are excluded, and missing/zero
 intervals neither update nor freshen estimates.
 
@@ -527,6 +531,7 @@ fence has completed.
 
 `SCORED_PREFILL`, `MIXED`, `VISION`, `DIFFUSION_ENCODE`,
 `DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`,
+non-resident deferred lazy graphs (`ExecutionManifest.lazy_graphs`),
 state-lifecycle graphs that cannot chain, costs requiring isolated measurement,
 synchronous host-uploaded grammar constraints, copy-only proposals, host-fed
 pending tokens/committed cursors, history inputs, and phase transitions drain
@@ -540,7 +545,7 @@ without `output_bindings` pipelines and may chain a trailing barrier behind
 non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
 across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
-over rank-control protocol version 12's split step barrier flags). Checkpoint cuts budget
+over rank-control protocol version 13's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (under a nonzero fraction, falling back to minimum padded

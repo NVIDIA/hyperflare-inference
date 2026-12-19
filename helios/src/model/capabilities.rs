@@ -526,6 +526,7 @@ mod tests {
             input_frame_bytes: 1024,
             async_transfer_channels: 0,
             queued_upload_module: None,
+            lazy_graphs: vec![],
             buffers: vec![BufferDescriptor {
                 name: "rgb_out".into(),
                 address: 0x10_0000,

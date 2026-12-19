@@ -3815,6 +3815,7 @@ mod tests {
                     gpu_ns,
                     wall_ns: dur_ns,
                     queued: false,
+                    cold_graph_build: false,
                     readiness: None,
                     grammar_wait_ns: None,
                 },

@@ -209,7 +209,10 @@ pub(super) fn manifest() -> ExecutionManifest {
         graphs: vec![graph],
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+        peer_copy_graphs: vec![],
+        lazy_graphs: vec![],
+        video_outputs: Vec::new(),
+        audio_output_graphs: Vec::new(),
     }
 }
 
@@ -1687,6 +1690,20 @@ fn output_readback_manifest_validation_checks_generic_bindings_drain_and_overlap
     let mut changed_buf = base.clone();
     changed_buf.graphs[2].output_bindings[0].buffer_name = "out_other".into();
     assert_ne!(layout_base, parallel::wire::layout(&changed_buf));
+
+    // Parallel wire layout distinguishes lazy graph residency and active cache slot budgets.
+    let mut with_lazy = base.clone();
+    with_lazy.lazy_graphs = vec![None; with_lazy.graphs.len()];
+    assert_eq!(layout_base, parallel::wire::layout(&with_lazy));
+    with_lazy.lazy_graphs[0] = Some(LazyGraphTemplate {
+        template: with_lazy.graphs[0].handle,
+        flags: 0,
+        node_count: 100,
+        partition_cluster: None,
+    });
+    assert_eq!(with_lazy.lazy_prefill_cache_slots(), DEFAULT_LAZY_PREFILL_CACHE_SLOTS);
+    assert_eq!(with_lazy.lazy_spec_cache_slots(), 0);
+    assert_ne!(layout_base, parallel::wire::layout(&with_lazy));
 
     // Bindings copied on every rank are distinct from those only rank zero copies.
     assert_eq!(

@@ -1803,7 +1803,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], lazy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![],
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -2305,7 +2305,7 @@ mod tests {
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 1, device: 0, max_active: 1, input_frame_bytes: 2048,
-            async_transfer_channels: 0, queued_upload_module: None,
+            async_transfer_channels: 0, queued_upload_module: None, lazy_graphs: vec![],
             buffers,
             graphs: vec![
                 GraphDescriptor {

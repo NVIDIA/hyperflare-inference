@@ -70,16 +70,19 @@ ranks joined between stages, with common runtime-sized row/page capacity across 
   ranks map and grant cache. CUDA free bytes do not describe every driver resource limit.
 
 Serving steps coordinate via the lock-free two-slot parity ping-pong ring `DispatchRing`
-([`helios/src/execution/threaded.rs:198-235`](../helios/src/execution/threaded.rs)) with zero
+([`helios/src/execution/threaded.rs`](../helios/src/execution/threaded.rs)) with zero
 per-step heap allocations. Rank zero publishes `Commit` before `local.submit()` so ranks
 enter collectives concurrently; pre-commit backpressure publishes `Cancel` (unpoisoned),
 while peer, pre-commit local, or post-commit errors publish `Drain`. Peers inspect `decision`
 for their epoch before `drain` so already-committed frames launch and drain. Parity slot
 `epoch & 1` is reused for `epoch >= 3` only after `wait_peer_acks((epoch - 1) << 1)` acquires
-every peer's readiness store, strictly after peers drop `epoch - 2` slot borrows. Fences
-retire only when all ranks agree on epochs, consumed tokens, and status; a 120-second
-deadline bounds stranded collectives, and frame, graph, and collective owners stay live until
-all referencing ranks complete.
+every peer's readiness store, strictly after peers drop `epoch - 2` slot borrows. On
+non-`AsyncTransfer` cores, rank zero also coordinates lockstep lazy-graph prewarming and idle
+prefill cache eviction across local ranks via `DispatchRing::request_prewarm` /
+`LoopEvent::Prewarm` (waiting for every peer's `prewarm_ack` before issuing another prewarm
+or step). Fences retire only when all ranks agree on epochs, consumed tokens, and status; a
+120-second deadline bounds stranded collectives, and frame, graph, and collective owners stay
+live until all referencing ranks complete.
 
 At most two steps are outstanding: a second step enters only after the first commits and is
 non-blocking (`can_submit_pending_step` / `step_requires_empty_queue` in
@@ -103,13 +106,15 @@ and no synchronous grammar constraint on the state step's lanes. The scheduler c
 `requires_empty_queue` and the protocol checks the predecessor kind
 (`trailing_barrier_accepts_predecessor`). A chained frame passes
 through the same peer readiness and `Commit` publication as any other step before rank zero
-launches it, and every rank replays both frames in order on its model stream. All other
-blocking operations require an empty window;
+launches it, and every rank replays both frames in order on its model stream. Non-resident
+deferred lazy graphs (`ExecutionManifest.lazy_graphs`) and all other blocking operations
+require an empty window so cold instantiation and upload never race with in-flight GPU work;
 single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and multi-process
 `RankPeers::Processes` (`TensorParallelExecutor`) all enforce the same split
 `(requires_empty_queue, blocks_following)` rules via `can_submit_pending_step` and
-`step_requires_empty_queue`. Multi-process ranks advertise these admission rules through
-rank-control protocol version 12, so mixed-build ranks fail `HELLO` before serving.
+`step_requires_empty_queue`. Multi-process ranks advertise these admission rules, per-graph
+lazy residency, cache slot budgets, and `cold_graph_build` timing flags through rank-control
+protocol version 13, so mixed-build ranks fail `HELLO` before serving.
 
 ## 4. Execution modes and preparation diagnostics
 

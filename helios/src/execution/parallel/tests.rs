@@ -351,7 +351,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 12);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 13);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -1213,6 +1213,7 @@ mod coordinator_tests {
         needs_rollover: Arc<AtomicBool>,
         on_pause: Option<RolloverHook>,
         on_reset: Option<RolloverHook>,
+        non_resident_graphs: std::collections::HashSet<usize>,
         closed: bool,
     }
 
@@ -1233,6 +1234,7 @@ mod coordinator_tests {
                     needs_rollover: Arc::new(AtomicBool::new(false)),
                     on_pause: None,
                     on_reset: None,
+                    non_resident_graphs: std::collections::HashSet::new(),
                     closed: false,
                 },
                 trace,
@@ -1420,6 +1422,9 @@ mod coordinator_tests {
             }
             self.trace.migrated.lock().unwrap().push(pairs.to_vec());
             Ok(())
+        }
+        fn is_graph_resident(&self, graph: usize) -> bool {
+            !self.non_resident_graphs.contains(&graph)
         }
         fn needs_collective_rollover(&self) -> bool {
             self.needs_rollover.load(Ordering::Acquire)
@@ -2584,6 +2589,103 @@ mod coordinator_tests {
             assert!(err.contains("RoCE collectives are paused"), "tag {bad_tag}: {err}");
             assert!(!handle.join().unwrap().drained);
         }
+    }
+
+    #[test]
+    fn wire_completion_round_trips_cold_graph_build_and_rejects_invalid_flags() {
+        let manifest = crate::execution::tests::manifest();
+        for (queued, cold_graph_build) in [
+            (false, false),
+            (true, false),
+            (false, true),
+            (true, true),
+        ] {
+            let mut completion = ok_completion(&manifest, Fence(1), 0);
+            completion.timing.gpu_ns[0] = Some(12_345);
+            completion.timing.wall_ns = 23_456;
+            completion.timing.queued = queued;
+            completion.timing.cold_graph_build = cold_graph_build;
+            let mut bytes = Vec::new();
+            wire::completion_into(&completion, &mut bytes);
+            let mut reader = Reader(&bytes);
+            assert_eq!(reader.number().unwrap(), 1);
+            assert_eq!(reader.number().unwrap(), 0);
+            let decoded = wire::timing(&mut reader).unwrap();
+            assert_eq!(decoded.queued, queued);
+            assert_eq!(decoded.cold_graph_build, cold_graph_build);
+            assert_eq!(decoded.gpu_ns[0], Some(12_345));
+            assert_eq!(decoded.wall_ns, 23_456);
+        }
+
+        // Corrupt timing flags field (offset: fence, graph_index, present, gpu_ns, wall_ns -> word 5) to 4 (> 3).
+        let mut completion = ok_completion(&manifest, Fence(1), 0);
+        completion.timing.gpu_ns[0] = Some(100);
+        let mut bytes = Vec::new();
+        wire::completion_into(&completion, &mut bytes);
+        bytes[5 * 8..6 * 8].copy_from_slice(&4u64.to_le_bytes());
+        let mut reader = Reader(&bytes);
+        let _ = reader.number().unwrap();
+        let _ = reader.number().unwrap();
+        let err = wire::timing(&mut reader).unwrap_err().to_string();
+        assert!(err.contains("invalid rank timing interval"), "{err}");
+    }
+
+    #[test]
+    fn parallel_coordinator_drains_for_non_resident_lazy_graph_and_propagates_cold_graph_build() {
+        let mut manifest = crate::execution::tests::manifest();
+        let mut lazy_prefill = manifest.graphs[0].clone();
+        lazy_prefill.name = "prefill_lazy".to_string();
+        lazy_prefill.kind = crate::execution::GraphKind::Prefill;
+        manifest.graphs.push(lazy_prefill);
+        manifest.lazy_graphs = vec![
+            None,
+            Some(crate::execution::LazyGraphTemplate {
+                template: manifest.graphs[1].handle,
+                flags: 0,
+                node_count: 64,
+                partition_cluster: None,
+            }),
+        ];
+
+        let release = Arc::new(AtomicU64::new(0));
+        let (mut local, _local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        local.non_resident_graphs.insert(1);
+        let (mut peer, _peer_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let peer_manifest = manifest.clone();
+        peer.on_complete = Some(Box::new(move |fence, graph| {
+            let mut c = ok_completion(&peer_manifest, fence, graph);
+            c.timing.gpu_ns[0] = Some(5_000);
+            c.timing.cold_graph_build = graph == 1;
+            Ok(c)
+        }));
+
+        let (root, sock) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer_handle = spawn_peer(peer, sock, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let mut coord = test_coordinator(local, [root]);
+
+        // Eager graph 0 in flight.
+        assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(1)));
+        // Non-resident lazy graph 1 must require empty queue while graph 0 is in flight.
+        assert!(!coord.can_submit_step(1, false, false));
+        assert_eq!(coord.submit_step(1, &[], false, false).unwrap(), None);
+
+        // Drain graph 0, then submit cold lazy graph 1 and verify cold_graph_build merges from peer.
+        release.store(1, Ordering::Release);
+        let c1 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(c1.fence, Fence(1));
+        assert!(!c1.timing.cold_graph_build);
+
+        assert!(coord.can_submit_step(1, false, false));
+        assert_eq!(coord.submit_step(1, &[], false, false).unwrap(), Some(Fence(2)));
+        release.store(2, Ordering::Release);
+        let c2 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(c2.fence, Fence(2));
+        assert!(
+            c2.timing.cold_graph_build,
+            "cold_graph_build from remote peer must merge onto coordinator completion timing"
+        );
+        assert!(coord.close().drained);
+        assert!(peer_handle.join().unwrap().drained);
     }
 }
 

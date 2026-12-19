@@ -1,15 +1,15 @@
 -------------------------- MODULE DispatchRing --------------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS PeerCount, MaxEpochs, MaxMigrations
+CONSTANTS PeerCount, MaxEpochs, MaxMigrations, MaxPrewarms
 VARIABLE state
 
 Peers == 0..(PeerCount - 1)
 Epochs == 1..MaxEpochs
-CoordPhases == {"Idle", "WaitingReady", "WaitingCancel", "Draining", "LaunchingLocal"}
+CoordPhases == {"Idle", "WaitingReady", "WaitingCancel", "Draining", "LaunchingLocal", "Prewarming"}
 PeerPhases == {
     "WaitingStep", "ReadingPrepare", "WaitingDecision",
-    "ReadingCommit", "Draining", "Closed", "Abandoned"
+    "ReadingCommit", "Draining", "Closed", "Abandoned", "Prewarming"
 }
 
 Initial == [
@@ -36,7 +36,11 @@ Initial == [
     coordMigration |-> FALSE,
     migrationWhileActive |-> FALSE,
     undrainedMigration |-> FALSE,
-    stepAfterUndrainedMigration |-> FALSE
+    stepAfterUndrainedMigration |-> FALSE,
+    prewarmEpoch |-> 0,
+    peerPrewarm |-> [p \in Peers |-> 1],
+    peerPrewarmAck |-> [p \in Peers |-> 0],
+    prewarmWriteConflict |-> FALSE
 ]
 
 Init == state = Initial
@@ -70,6 +74,7 @@ CoordPrepare(before, after) ==
 PeerObserveStep(before, after, p) ==
     /\ before.peerPhase[p] = "WaitingStep"
     /\ ~before.drain
+    /\ before.prewarmEpoch < before.peerPrewarm[p]
     /\ before.prepareEpoch >= before.peerEpoch[p]
     /\ after = [before EXCEPT !.peerPhase[p] = "ReadingPrepare"]
 
@@ -176,7 +181,7 @@ PeerObserveStepDrain(before, after, p) ==
         !.strandedOnDrain = @ \/ (before.peerEpoch[p] \in before.committed)]
 
 PeerCompleteFrame(before, after, p, e) ==
-    /\ before.peerPhase[p] \in {"WaitingStep", "ReadingPrepare", "WaitingDecision", "ReadingCommit", "Draining"}
+    /\ before.peerPhase[p] \in {"WaitingStep", "ReadingPrepare", "WaitingDecision", "ReadingCommit", "Draining", "Prewarming"}
     /\ e \in before.peerInFlight[p]
     /\ \A other \in before.peerInFlight[p] : e <= other
     /\ after = [before EXCEPT !.peerInFlight[p] = @ \ {e}]
@@ -216,6 +221,7 @@ CoordPublishMigration(before, after) ==
 PeerObserveMigration(before, after, p) ==
     /\ before.peerPhase[p] = "WaitingStep"
     /\ ~before.drain
+    /\ before.prewarmEpoch < before.peerPrewarm[p]
     /\ before.prepareEpoch < before.peerEpoch[p]
     /\ before.migrationEpoch >= before.peerMigration[p]
     /\ after = [before EXCEPT !.peerMigration[p] = @ + 1]
@@ -277,6 +283,49 @@ CoordMigrationTimeout(before, after) ==
         !.drain = TRUE,
         !.coordPhase = "Draining"]
 
+CoordRequestPrewarm(before, after) ==
+    /\ before.coordPhase = "Idle"
+    /\ ~before.drain
+    /\ ~before.peerExited
+    /\ before.prewarmEpoch < MaxPrewarms
+    /\ LET conflict == \E p \in Peers : before.peerPhase[p] = "Prewarming"
+       IN after = [before EXCEPT
+           !.prewarmEpoch = @ + 1,
+           !.coordPhase = "Prewarming",
+           !.prewarmWriteConflict = @ \/ conflict]
+
+PeerObservePrewarm(before, after, p) ==
+    /\ before.peerPhase[p] = "WaitingStep"
+    /\ ~before.drain
+    /\ before.prewarmEpoch >= before.peerPrewarm[p]
+    /\ after = [before EXCEPT !.peerPhase[p] = "Prewarming"]
+
+PeerFinishPrewarm(before, after, p) ==
+    /\ before.peerPhase[p] = "Prewarming"
+    /\ after = [before EXCEPT
+        !.peerPhase[p] = "WaitingStep",
+        !.peerPrewarm[p] = @ + 1,
+        !.peerPrewarmAck[p] = before.prewarmEpoch]
+
+PeerFailPrewarm(before, after, p) ==
+    /\ before.peerPhase[p] = "Prewarming"
+    /\ after = [before EXCEPT
+        !.peerExited = TRUE,
+        !.peerPhase[p] = IF before.peerInFlight[p] = {} THEN "Abandoned" ELSE "Draining"]
+
+CoordCompletePrewarm(before, after) ==
+    /\ before.coordPhase = "Prewarming"
+    /\ ~before.peerExited
+    /\ \A p \in Peers : before.peerPrewarmAck[p] >= before.prewarmEpoch
+    /\ after = [before EXCEPT !.coordPhase = "Idle"]
+
+CoordFailPrewarm(before, after) ==
+    /\ before.coordPhase = "Prewarming"
+    /\ (before.peerExited \/ (\A p \in Peers : before.peerPrewarmAck[p] >= before.prewarmEpoch))
+    /\ after = [before EXCEPT
+        !.drain = TRUE,
+        !.coordPhase = "Draining"]
+
 Next ==
     \/ CoordPrepare(state, state')
     \/ (\E p \in Peers : PeerObserveStep(state, state', p))
@@ -303,6 +352,12 @@ Next ==
     \/ CoordCompleteMigration(state, state')
     \/ CoordFailMigration(state, state')
     \/ CoordMigrationTimeout(state, state')
+    \/ CoordRequestPrewarm(state, state')
+    \/ (\E p \in Peers : PeerObservePrewarm(state, state', p))
+    \/ (\E p \in Peers : PeerFinishPrewarm(state, state', p))
+    \/ (\E p \in Peers : PeerFailPrewarm(state, state', p))
+    \/ CoordCompletePrewarm(state, state')
+    \/ CoordFailPrewarm(state, state')
     \/ UNCHANGED state
 
 WellTyped(st) ==
@@ -330,6 +385,10 @@ WellTyped(st) ==
     /\ st.migrationWhileActive \in BOOLEAN
     /\ st.undrainedMigration \in BOOLEAN
     /\ st.stepAfterUndrainedMigration \in BOOLEAN
+    /\ st.prewarmEpoch \in 0..MaxPrewarms
+    /\ st.peerPrewarm \in [Peers -> 1..(MaxPrewarms + 1)]
+    /\ st.peerPrewarmAck \in [Peers -> 0..MaxPrewarms]
+    /\ st.prewarmWriteConflict \in BOOLEAN
 
 CommitRequiresEveryPeerAt(st) ==
     \A e \in st.committed :
@@ -374,6 +433,8 @@ UndrainedMigrationStopsServingAt(st) ==
     /\ ~st.stepAfterUndrainedMigration
     /\ st.undrainedMigration => st.peerExited
 
+PrewarmSafeAt(st) == ~st.prewarmWriteConflict
+
 ObservedSafe(st) ==
     /\ WellTyped(st)
     /\ CommitRequiresEveryPeerAt(st)
@@ -384,6 +445,7 @@ ObservedSafe(st) ==
     /\ WindowAndOrderAt(st)
     /\ MigrationSerializedAt(st)
     /\ UndrainedMigrationStopsServingAt(st)
+    /\ PrewarmSafeAt(st)
 
 TypeOK == WellTyped(state)
 CommitRequiresEveryPeer == CommitRequiresEveryPeerAt(state)
@@ -394,6 +456,7 @@ NoAbandonedInFlightWork == NoAbandonedInFlightWorkAt(state)
 WindowAndOrder == WindowAndOrderAt(state)
 MigrationSerialized == MigrationSerializedAt(state)
 UndrainedMigrationStopsServing == UndrainedMigrationStopsServingAt(state)
+PrewarmSafe == PrewarmSafeAt(state)
 
 Spec == Init /\ [][Next]_state
 
@@ -407,6 +470,7 @@ EncodeCoordPhase(phase) ==
       [] phase = "WaitingCancel" -> 2
       [] phase = "Draining" -> 3
       [] phase = "LaunchingLocal" -> 4
+      [] phase = "Prewarming" -> 5
 
 DecodeCoordPhase(code) ==
     CASE code = 0 -> "Idle"
@@ -414,6 +478,7 @@ DecodeCoordPhase(code) ==
       [] code = 2 -> "WaitingCancel"
       [] code = 3 -> "Draining"
       [] code = 4 -> "LaunchingLocal"
+      [] code = 5 -> "Prewarming"
 
 EncodePeerPhase(phase) ==
     CASE phase = "WaitingStep" -> 0
@@ -423,6 +488,7 @@ EncodePeerPhase(phase) ==
       [] phase = "Draining" -> 4
       [] phase = "Closed" -> 5
       [] phase = "Abandoned" -> 6
+      [] phase = "Prewarming" -> 7
 
 DecodePeerPhase(code) ==
     CASE code = 0 -> "WaitingStep"
@@ -432,6 +498,7 @@ DecodePeerPhase(code) ==
       [] code = 4 -> "Draining"
       [] code = 5 -> "Closed"
       [] code = 6 -> "Abandoned"
+      [] code = 7 -> "Prewarming"
 
 RECURSIVE EncodeMaskUpTo(_, _)
 EncodeMaskUpTo(epochs, e) ==
@@ -450,6 +517,7 @@ EncodeFlags(st) ==
         + 16 * BoolInt(st.migrationWhileActive)
         + 32 * BoolInt(st.undrainedMigration)
         + 64 * BoolInt(st.stepAfterUndrainedMigration)
+        + 128 * BoolInt(st.prewarmWriteConflict)
 
 Projection(st) == <<
     st.prepareEpoch,
@@ -475,7 +543,12 @@ Projection(st) == <<
     st.peerMigAck[0],
     st.peerMigration[1],
     st.peerMigAck[1],
-    BoolInt(st.coordMigration)
+    BoolInt(st.coordMigration),
+    st.prewarmEpoch,
+    st.peerPrewarm[0],
+    st.peerPrewarmAck[0],
+    st.peerPrewarm[1],
+    st.peerPrewarmAck[1]
 >>
 
 Decode(vec) == [
@@ -499,10 +572,14 @@ Decode(vec) == [
     migrationWhileActive |-> ((vec[18] \div 16) % 2) = 1,
     undrainedMigration |-> ((vec[18] \div 32) % 2) = 1,
     stepAfterUndrainedMigration |-> ((vec[18] \div 64) % 2) = 1,
+    prewarmWriteConflict |-> ((vec[18] \div 128) % 2) = 1,
     migrationEpoch |-> vec[19],
     peerMigration |-> [p \in Peers |-> IF p = 0 THEN vec[20] ELSE vec[22]],
     peerMigAck |-> [p \in Peers |-> IF p = 0 THEN vec[21] ELSE vec[23]],
-    coordMigration |-> IntBool(vec[24])
+    coordMigration |-> IntBool(vec[24]),
+    prewarmEpoch |-> vec[25],
+    peerPrewarm |-> [p \in Peers |-> IF p = 0 THEN vec[26] ELSE vec[28]],
+    peerPrewarmAck |-> [p \in Peers |-> IF p = 0 THEN vec[27] ELSE vec[29]]
 ]
 
 ObservedState(vec) == Decode(vec)
@@ -540,5 +617,11 @@ AllowedEdge(edge) ==
             [] action[1] = 23 -> CoordCompleteMigration(before, after)
             [] action[1] = 24 -> CoordFailMigration(before, after)
             [] action[1] = 25 -> CoordMigrationTimeout(before, after)
+            [] action[1] = 26 -> CoordRequestPrewarm(before, after)
+            [] action[1] = 27 -> PeerObservePrewarm(before, after, action[2])
+            [] action[1] = 28 -> PeerFinishPrewarm(before, after, action[2])
+            [] action[1] = 29 -> PeerFailPrewarm(before, after, action[2])
+            [] action[1] = 30 -> CoordCompletePrewarm(before, after)
+            [] action[1] = 31 -> CoordFailPrewarm(before, after)
             [] OTHER -> FALSE
 =============================================================================

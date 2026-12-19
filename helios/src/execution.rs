@@ -9,6 +9,7 @@
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod host_wait;
 pub(crate) mod kv_migration;
+mod lazy_graphs;
 mod manifest;
 pub(crate) use manifest::{checked_output_readback_bytes, valid_packed_prefill_geometry};
 mod parallel;
@@ -45,6 +46,18 @@ pub use worker::{ExecutionWorker, OwnedUpload};
 
 #[cfg(test)]
 mod tests;
+
+pub use lazy_graphs::{LazyGraphTemplate, PartitionClusterDiagnostic};
+#[cfg_attr(not(feature = "runtime-core"), allow(unused_imports))]
+pub(crate) use lazy_graphs::{
+    DeferredSelection, LazyGraphCache, LazyGraphSpec, lazy_prefill_cache_slots,
+    lazy_prefill_reserve_bytes, lazy_spec_cache_slots_for, lazy_spec_reserve_bytes,
+    prefill_evict_priority, select_deferred_graphs, spec_evict_priority,
+};
+#[cfg(feature = "server")]
+pub(crate) use lazy_graphs::{MIN_LAZY_CACHE_SLOTS, select_idle_prefill_prewarm_order};
+#[cfg(test)]
+pub(crate) use lazy_graphs::DEFAULT_LAZY_PREFILL_CACHE_SLOTS;
 
 pub use manifest::{
     ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHandle, CollectiveTransport,

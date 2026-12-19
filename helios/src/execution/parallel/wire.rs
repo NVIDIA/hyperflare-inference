@@ -485,12 +485,14 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        12,
+        13,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
         manifest.buffers.len(),
         manifest.graphs.len(),
+        manifest.lazy_prefill_cache_slots(),
+        manifest.lazy_spec_cache_slots(),
     ] {
         number(&mut bytes, value);
     }
@@ -503,7 +505,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             number(&mut bytes, *value);
         }
     }
-    for graph in &manifest.graphs {
+    for (index, graph) in manifest.graphs.iter().enumerate() {
         string(&mut bytes, &graph.name);
         string(
             &mut bytes,
@@ -516,6 +518,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             graph.packed_token_capacity,
             graph.prefill_capacity,
             graph.input_bindings.len(),
+            usize::from(manifest.is_lazy_graph(index)),
         ] {
             number(&mut bytes, value);
         }
@@ -720,7 +723,10 @@ pub(super) fn completion_into(value: &FrameCompletion, bytes: &mut Vec<u8>) {
     number(bytes, usize::from(value.timing.gpu_ns[0].is_some()));
     number(bytes, value.timing.gpu_ns[0].unwrap_or(0) as usize);
     number(bytes, value.timing.wall_ns as usize);
-    number(bytes, usize::from(value.timing.queued));
+    number(
+        bytes,
+        usize::from(value.timing.queued) | (usize::from(value.timing.cold_graph_build) << 1),
+    );
     number(bytes, value.timing.readiness.map_or(0, |samples| samples.len));
     if let Some(samples) = value.timing.readiness {
         for pair in &samples.intervals[..samples.len] {
@@ -779,10 +785,12 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
     let present = reader.number()?;
     let gpu_ns = reader.number()? as u64;
     let wall_ns = reader.number()? as u64;
-    let queued = reader.number()?;
-    if present > 1 || queued > 1 || (present == 0 && gpu_ns != 0) {
+    let flags = reader.number()?;
+    if present > 1 || flags > 3 || (present == 0 && gpu_ns != 0) {
         return Err(invalid("invalid rank timing interval"));
     }
+    let queued = (flags & 1) != 0;
+    let cold_graph_build = (flags & 2) != 0;
     let count = reader.number()?;
     if count > super::super::MAX_READINESS_INTERVALS {
         return Err(invalid("rank readiness interval count exceeds capacity"));
@@ -819,7 +827,8 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
             None,
         ],
         wall_ns,
-        queued: queued == 1,
+        queued,
+        cold_graph_build,
     })
 }
 

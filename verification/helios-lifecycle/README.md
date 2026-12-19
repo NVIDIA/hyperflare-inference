@@ -179,25 +179,26 @@ frame's fence, graph, barrier, readiness mask, commitment marker, and completion
 mask. TLC checks observed helper transitions against `RankProtocol.AllowedEdge`.
 
 `DispatchRing.tla` checks `ThreadedExecutor`'s two-slot lock-free `DispatchRing`
-across three ranks (rank zero plus two peers) and three epochs, covering
+across three ranks (rank zero plus two peers), three epochs, up to two
+asynchronous KV page migrations (`MaxMigrations = 2`), and one lockstep
+lazy-graph prewarm or idle prefill eviction (`MaxPrewarms = 1`), covering
 two-deep pipelining, explicit post-commit local CUDA launch (`LaunchingLocal`),
 backpressure cancellation, parity-slot reuse while an earlier committed frame
 remains in flight, peer validation failure during a pipelined second step,
-post-commit local submission failure, and in-flight drain before close.
-It also covers up to two asynchronous KV page migrations published through the
-ring's migration job slot. Rank zero publishes a migration between steps while
-frames remain in flight and tracks at most one migration at a time
-(`InFlightThreadedMigration`); each peer starts the copy without blocking its
-loop, keeps observing steps, and replies from its loop or, after drain, once its
-frames have drained. A reply covers success and drained copy failure alike. An
-undrained copy failure replies and then exits the peer, which drains submitted
-frames and abandons; rank zero then fails the migration, poisons, and drains the
-surviving peers. When rank zero's migration response deadline expires while a
-peer has not replied and no peer has exited, rank zero likewise poisons and
-drains the peers; a peer still copying replies after its frames drain and
-closes only once its copy finished. Rank zero completes a migration only after
-every peer replied, and it requests a clean drain only once no migration is in
-flight.
+post-commit local submission failure, idle and in-flight lazy-graph
+prewarm/eviction (`LoopEvent::Prewarm`), and in-flight drain before close.
+Rank zero publishes a migration between steps while frames remain in flight and
+tracks at most one migration at a time (`InFlightThreadedMigration`); each peer
+starts the copy without blocking its loop, keeps observing steps, and replies
+from its loop or, after drain, once its frames have drained. A reply covers
+success and drained copy failure alike. An undrained copy failure replies and
+then exits the peer, which drains submitted frames and abandons; rank zero then
+fails the migration, poisons, and drains the surviving peers. When rank zero's
+migration response deadline expires while a peer has not replied and no peer has
+exited, rank zero likewise poisons and drains the peers; a peer still copying
+replies after its frames drain and closes only once its copy finished. Rank zero
+completes a migration only after every peer replied, and it requests a clean
+drain only once no migration is in flight.
 Invariants require every-peer readiness before commit (`CommitRequiresEveryPeer`),
 peer `Commit` publication before rank-zero local CUDA launch
 (`CommitBeforeLocalLaunch`), conflict-free parity-slot reuse (`SlotReuseSafe`),
@@ -205,26 +206,28 @@ observation of committed decisions before drain (`NoStrandedCollective`),
 draining in-flight GPU work and in-flight migrations before peer close
 (`NoAbandonedInFlightWork`), bounded ordered execution windows
 (`WindowAndOrder`), one unacknowledged migration at a time with completion only
-after every peer reply (`MigrationSerialized`), and no step prepared after an
-undrained peer migration failure (`UndrainedMigrationStopsServing`).
+after every peer reply (`MigrationSerialized`), no step prepared after an
+undrained peer migration failure (`UndrainedMigrationStopsServing`), and
+conflict-free `prewarm_graph` publication (`PrewarmSafe`).
 
 `execution::threaded::tests::dispatch_ring_matches_model_edges` drives both live
 multi-thread runs of the production `coordinate_step` orchestrator (including a
 blocking cross-rank collective barrier) and the complete reachable state graph
 of the `DispatchRing` atomics and `drain_outstanding_frames` helper across two
-peers, three epochs, and two migrations, emitting a 24-integer projection
-checked against `DispatchRing.AllowedEdge`. The exploration must publish a
-migration while frames are in flight, drain a peer whose migration is still in
-flight, fail a peer migration undrained, and expire rank zero's migration
-response deadline with a reply missing. TLA+ model mutations, a synthetic
-observed-edge `SlotReuseSafe` violation check, and Rust source mutations in
-`check.py --mutations` verify that checking `drain` before `decision`,
-abandoning in-flight work on drain, accepting partial peer readiness, checking
-peer acks before `peer_exited`, committing without re-checking `peer_exited`,
-calling rank-zero local submission before publishing peer `Commit`, publishing a
-second migration while one is in flight, completing a migration before every
-peer replied, ending a timed-out migration without draining the peers, keeping
-a peer serving after an undrained migration failure,
+peers, three epochs, two migrations, and idle/in-flight `LoopEvent::Prewarm`,
+emitting a 29-integer projection checked against `DispatchRing.AllowedEdge`.
+The exploration must publish a migration while frames are in flight, drain a
+peer whose migration is still in flight, fail a peer migration undrained, expire
+rank zero's migration response deadline with a reply missing, and exercise
+`LoopEvent::Prewarm` both idle and with frames in flight. TLA+ model mutations,
+a synthetic observed-edge `SlotReuseSafe` violation check, and Rust source
+mutations in `check.py --mutations` verify that checking `drain` before
+`decision`, abandoning in-flight work on drain, accepting partial peer
+readiness, checking peer acks before `peer_exited`, committing without
+re-checking `peer_exited`, calling rank-zero local submission before publishing
+peer `Commit`, publishing a second migration while one is in flight, completing
+a migration before every peer replied, ending a timed-out migration without
+draining the peers, keeping a peer serving after an undrained migration failure,
 closing a peer with a migration in flight, or dropping a drained migration error
 from `ThreadedCoordinator::close` is caught immediately.
 

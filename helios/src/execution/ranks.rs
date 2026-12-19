@@ -171,6 +171,51 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn is_graph_resident(&self, graph_index: usize) -> bool {
+        match self {
+            Self::Local(executor) => executor.is_graph_resident(graph_index),
+            Self::Parallel(executor) => executor.is_graph_resident(graph_index),
+            Self::Threaded(executor) => executor.is_graph_resident(graph_index),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn can_prewarm_in_flight(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.can_prewarm_in_flight(),
+            Self::Parallel(_) => false,
+            Self::Threaded(executor) => executor.can_prewarm_in_flight(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        match self {
+            Self::Local(executor) => executor.prewarm_lazy_graph(graph_index),
+            Self::Parallel(_) => Ok(false),
+            Self::Threaded(executor) => executor.prewarm_lazy_graph(graph_index),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn can_evict_idle_prefill(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.can_evict_idle_prefill(),
+            Self::Parallel(_) => false,
+            Self::Threaded(executor) => executor.can_evict_idle_prefill(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        match self {
+            Self::Local(executor) => executor.evict_idle_prefill(),
+            Self::Parallel(_) => Ok(false),
+            Self::Threaded(executor) => executor.evict_idle_prefill(),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -316,6 +361,31 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn has_copy_gate(&self) -> bool {
         self.leases.has_gate()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        self.inner.is_graph_resident(graph_index)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn can_prewarm_in_flight(&self) -> bool {
+        self.inner.can_prewarm_in_flight()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        self.inner.prewarm_lazy_graph(graph_index)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        self.inner.can_evict_idle_prefill()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        self.inner.evict_idle_prefill()
     }
 
     #[cfg(feature = "server")]

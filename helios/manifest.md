@@ -523,7 +523,8 @@ and may chain on the same executors behind one non-blocking `decode`,
 a fresh state step cost, no completion inputs, no probe, and no synchronous
 grammar constraint on the state step's lanes. `scored_prefill`, `mixed`, `vision`,
 `audio_encode`, `diffusion_encode`, `diffusion_decode`, any graph with non-empty
-`output_bindings`, and state-lifecycle graphs that cannot chain drain the
+`output_bindings`, non-resident deferred lazy graphs (`ExecutionManifest.lazy_graphs`),
+and state-lifecycle graphs that cannot chain drain the
 window before replay. Synchronous host-uploaded device grammar enforcement
 requires an empty window, whereas asynchronous mid-graph grammar delivery
 (`Execution.grammar_delivery`) and host string or token-sequence stops keep
@@ -537,10 +538,13 @@ timing probes requiring isolated measurement, and phase transitions.
 Preallocated CUDA timing events wrap each captured graph:
 `FrameCompletion.timing.gpu_ns` records local GPU execution excluding uploads
 and completion transfer, `timing.wall_ns` spans host dispatch through all-rank
-completion observation, and `timing.queued` flags submissions dispatched with
+completion observation, `timing.queued` flags submissions dispatched with
 another frame outstanding (queued host intervals must not be summed as GPU busy
-time). Heliopause's `ExecutionCompletion` exposes `gpu_ns`, `wall_ns`, and
-`queued`. Submission sequences define the completion fence; resource retirement
+time), and `timing.cold_graph_build` flags submissions where at least one rank
+performed a cold lazy-graph instantiation/upload before launch so steady-state
+cost tables preserve fresh warm observations. Heliopause's `ExecutionCompletion`
+exposes `gpu_ns`, `wall_ns`, and `queued`. Submission sequences define the
+completion fence; resource retirement
 and shutdown wait for confirmed drain, retaining owners until process exit if
 drain is unconfirmed.
 

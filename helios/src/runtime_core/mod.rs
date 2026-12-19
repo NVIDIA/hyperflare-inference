@@ -267,6 +267,7 @@ pub struct NativeResources {
     functions: HashMap<usize, Handle>,
     templates: Vec<Handle>,
     executables: Vec<Handle>,
+    lazy_templates: Vec<Option<DeferredTemplate>>,
     names: Vec<String>,
     /// Graphs containing at least one Copy Engine `Node::Copy` with a `Memory::Peer` endpoint.
     peer_copy_graphs: Vec<bool>,
@@ -1015,6 +1016,7 @@ impl NativeResources {
                 functions: HashMap::new(),
                 templates: vec![],
                 executables: vec![],
+                lazy_templates: vec![],
                 names: vec![],
                 peer_copy_graphs: vec![],
                 peer_access_graphs: vec![],
@@ -1970,6 +1972,16 @@ impl NativeResources {
         core: &Core,
         phase: &Phase,
     ) -> Result<()> {
+        unsafe { self.prepare_graphs_with_deferral(files, core, phase, false) }
+    }
+
+    unsafe fn prepare_graphs_with_deferral<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        phase: &Phase,
+        allow_deferral: bool,
+    ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
@@ -2014,6 +2026,11 @@ impl NativeResources {
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
+            let deferred = if allow_deferral {
+                select_deferred_graphs_for_core(core)
+            } else {
+                crate::execution::DeferredSelection::default()
+            };
             for (graph_index, graph) in core.graphs.iter().enumerate() {
                 phase.check_cancelled()?;
                 if uploaded.contains(&graph.name) {
@@ -2735,6 +2752,31 @@ impl NativeResources {
                     &destinations[..retained],
                     &data[..retained],
                 )?;
+                if let Some(is_spec) = deferred.is_deferred(graph.name.as_str()) {
+                    // Retain the validated CUgraph template (already pushed to `self.templates`)
+                    // and defer instantiation + upload until first launch inside `GraphExecutor`.
+                    self.executables.push(null_mut());
+                    self.lazy_templates.push(Some(DeferredTemplate {
+                        template: crate::execution::LazyGraphTemplate {
+                            template: handle as usize,
+                            flags: graph.flags,
+                            node_count: graph.node_count,
+                            partition_cluster: partition_cluster.map(|p| {
+                                crate::execution::PartitionClusterDiagnostic {
+                                    avail_sms: p.avail_sms,
+                                    compute_coscheduled: p.compute_coscheduled,
+                                    codec_hint: p.codec_hint,
+                                }
+                            }),
+                        },
+                        is_spec,
+                    }));
+                    self.names.push(graph.name.clone());
+                    self.peer_copy_graphs.push(has_peer_copies);
+                    self.peer_access_graphs.push(has_peer_access);
+                    phase.advance(1);
+                    continue;
+                }
                 let mut executable = null_mut();
                 phase.check_cancelled()?;
                 let instantiate_status =
@@ -2747,6 +2789,7 @@ impl NativeResources {
                     partition_cluster,
                 )?;
                 self.executables.push(executable);
+                self.lazy_templates.push(None);
                 self.names.push(graph.name.clone());
                 self.peer_copy_graphs.push(has_peer_copies);
                 self.peer_access_graphs.push(has_peer_access);
@@ -2907,6 +2950,43 @@ impl NativeResources {
     /// peer-access graphs (`peer_access_graphs`) rather than only `Node::Copy(Memory::Peer)`.
     pub(super) fn set_gate_peer_access(&mut self, gate: bool) {
         self.gate_peer_access = gate;
+    }
+
+    pub(super) fn lazy_prefill_graph_count(&self) -> usize {
+        self.lazy_templates
+            .iter()
+            .flatten()
+            .filter(|entry| !entry.is_spec)
+            .count()
+    }
+
+    pub(super) fn lazy_spec_graph_count(&self) -> usize {
+        self.lazy_templates
+            .iter()
+            .flatten()
+            .filter(|entry| entry.is_spec)
+            .count()
+    }
+
+    pub(super) fn lazy_graph_reserve_bytes(&self) -> u64 {
+        let mut prefill_nodes = Vec::new();
+        let mut spec_nodes = Vec::new();
+        for entry in self.lazy_templates.iter().flatten() {
+            if entry.is_spec {
+                spec_nodes.push(entry.template.node_count);
+            } else {
+                prefill_nodes.push(entry.template.node_count);
+            }
+        }
+        let prefill_reserve = crate::execution::lazy_prefill_reserve_bytes(
+            &prefill_nodes,
+            crate::execution::lazy_prefill_cache_slots(),
+        );
+        let spec_reserve = crate::execution::lazy_spec_reserve_bytes(
+            &spec_nodes,
+            crate::execution::lazy_spec_cache_slots_for(spec_nodes.len()),
+        );
+        prefill_reserve.saturating_add(spec_reserve)
     }
 
     /// True when prepared graph `index` must acquire `CopyEngineGate` during serving.
@@ -3280,7 +3360,17 @@ impl NativeResources {
             .map(persistent_worker::PersistentWorkerRuntime::control)
     }
 
+    /// Build a raw [`GraphBundle`] of eagerly instantiated CUDA graph executables.
+    ///
+    /// Every public `NativeResources` loader (`load`, `load_selected`, `load_prepared`, and
+    /// `prepare_graphs`) instantiates all graphs eagerly; deferred templates are only created
+    /// internally by `NativeModel` for serving via [`ExecutionManifest::lazy_graphs`] and
+    /// [`crate::execution::GraphExecutor`].
     pub fn graph_bundle(&self) -> GraphBundle {
+        debug_assert!(
+            self.lazy_templates.iter().all(Option::is_none),
+            "graph_bundle() requires eagerly instantiated graphs; serve deferred graphs via ExecutionManifest"
+        );
         GraphBundle {
             context: self.execution_context() as usize,
             device: self.device,
@@ -3490,8 +3580,11 @@ impl NativeResources {
                 partition.destroy_streams(&self.driver);
             }
             for executable in self.executables.drain(..).rev() {
-                (self.driver.executable_destroy)(executable);
+                if !executable.is_null() {
+                    (self.driver.executable_destroy)(executable);
+                }
             }
+            self.lazy_templates.clear();
             for graph in self.templates.drain(..).rev() {
                 (self.driver.graph_destroy)(graph);
             }
@@ -4714,19 +4807,57 @@ unsafe fn query_cluster_support_with(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DeferredTemplate {
+    template: crate::execution::LazyGraphTemplate,
+    is_spec: bool,
+}
+
+fn select_deferred_graphs_for_core(
+    core: &Core,
+) -> crate::execution::DeferredSelection<'_> {
+    core.execution
+        .as_ref()
+        .map(|execution| {
+            let excluded: HashSet<&str> = execution
+                .tuning_graphs
+                .iter()
+                .map(|g| g.name.as_str())
+                .chain(
+                    execution
+                        .persistent_workers
+                        .iter()
+                        .map(|w| w.graph.as_str()),
+                )
+                .collect();
+            let specs: Vec<crate::execution::LazyGraphSpec<'_>> = execution
+                .graphs
+                .iter()
+                .map(|g| crate::execution::LazyGraphSpec {
+                    name: g.name.as_str(),
+                    kind: g.kind.as_str(),
+                    batch_capacity: g.batch_capacity as usize,
+                    token_capacity: g.token_capacity as usize,
+                    packed_token_capacity: g.packed_token_capacity as usize,
+                    draft_tokens: g.draft_tokens.unwrap_or(0) as usize,
+                })
+                .collect();
+            crate::execution::select_deferred_graphs(&specs, &excluded)
+        })
+        .unwrap_or_default()
+}
+
 fn format_partition_cluster_rejection(
     operation: &str,
     graph_name: &str,
     partition: PartitionClusterContext,
 ) -> String {
-    let alignment_detail = partition
-        .compute_coscheduled
-        .map(|alignment| format!(", co-scheduled alignment {alignment}"))
-        .unwrap_or_default();
-    format!(
-        "graph {graph_name} kernel cluster size rejected by CUDA driver ({operation}: CUDA_ERROR_INVALID_CLUSTER_SIZE) on partition with {} SMs{alignment_detail}{}",
-        partition.avail_sms, partition.codec_hint
-    )
+    crate::execution::PartitionClusterDiagnostic {
+        avail_sms: partition.avail_sms,
+        compute_coscheduled: partition.compute_coscheduled,
+        codec_hint: partition.codec_hint,
+    }
+    .format_rejection(operation, graph_name)
 }
 
 fn check_partition_cluster_status_with(

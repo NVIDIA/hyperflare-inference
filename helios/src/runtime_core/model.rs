@@ -1028,10 +1028,46 @@ impl NativeModel {
             .sum();
         let phase = progress.phase("Prepare execution", Some(nodes));
         self.parallel(cores, files, |rank, core, files| unsafe {
-            rank.prepare_graphs(files, core, &phase)
+            rank.prepare_graphs_with_deferral(files, core, &phase, true)
         })?;
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
-        phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        let lazy_prefill = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_prefill_graph_count);
+        let lazy_spec = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_spec_graph_count);
+        if lazy_prefill > 0 || lazy_spec > 0 {
+            let prefill_slots = if lazy_prefill > 0 {
+                crate::execution::lazy_prefill_cache_slots()
+            } else {
+                0
+            };
+            let spec_slots = crate::execution::lazy_spec_cache_slots_for(lazy_spec);
+            let reserve_mib = self
+                .ranks
+                .iter()
+                .map(NativeResources::lazy_graph_reserve_bytes)
+                .max()
+                .unwrap_or(0)
+                .div_ceil(1 << 20);
+            match (lazy_prefill > 0, lazy_spec > 0) {
+                (true, true) => phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots) + {lazy_spec} lazy spec ({spec_slots} slots, {reserve_mib} MiB reserve)"
+                )),
+                (true, false) => phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots, {reserve_mib} MiB reserve)"
+                )),
+                (false, true) => phase.finish(format!(
+                    "concurrency {active} · {lazy_spec} lazy spec ({spec_slots} slots, {reserve_mib} MiB reserve)"
+                )),
+                (false, false) => unreachable!(),
+            }
+        } else {
+            phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        }
         Ok(())
     }
 

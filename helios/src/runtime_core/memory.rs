@@ -3582,6 +3582,12 @@ impl NativeModel {
             }
         }
         let integrated = self.ranks.iter().filter(|rank| rank.integrated).count() as u64;
+        let integrated_lazy_reserve = self
+            .ranks
+            .iter()
+            .filter(|r| r.integrated)
+            .map(NativeResources::lazy_graph_reserve_bytes)
+            .fold(0u64, u64::saturating_add);
         let integrated_state = (integrated > 0)
             .then(|| -> Result<(MemorySnapshot, u64, u64)> {
                 let free = observations
@@ -3615,8 +3621,12 @@ impl NativeModel {
                     .map(|(m, _)| m.free.saturating_sub(free))
                     .max()
                     .unwrap_or(0);
-                let (loaded, deferred) =
-                    integrated_cache_accounting(cores_fixed, observed_drop, 0, embedding_memory)?;
+                let (loaded, deferred) = integrated_cache_accounting(
+                    cores_fixed,
+                    observed_drop,
+                    integrated_lazy_reserve,
+                    embedding_memory,
+                )?;
                 Ok((MemorySnapshot { free, total }, loaded, deferred))
             })
             .transpose()?;
@@ -3809,7 +3819,8 @@ impl NativeModel {
                 let observed_drop = initial[index].free.saturating_sub(memory.free);
                 let other_future = offload_bytes
                     .saturating_mul(integrated)
-                    .saturating_add(host_future);
+                    .saturating_add(host_future)
+                    .saturating_add(integrated_lazy_reserve);
                 let (loaded, future) = integrated_cache_accounting(
                     cores_fixed,
                     observed_drop,
@@ -3822,7 +3833,7 @@ impl NativeModel {
                     observations[index],
                     fixed_bytes(core, false)?
                         .max(initial[index].free.saturating_sub(observations[index].free)),
-                    offload_bytes,
+                    offload_bytes.saturating_add(rank.lazy_graph_reserve_bytes()),
                     1,
                 )
             };

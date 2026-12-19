@@ -187,6 +187,14 @@ pub struct SchedulerCapabilities {
     pub core_parameters: Vec<crate::model::contract::CoreParameter>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillPrewarmHint {
+    pub kind: GraphKind,
+    pub batch_capacity: usize,
+    pub token_capacity: usize,
+    pub packed_token_capacity: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SchedulerStats {
     pub cache_lookups: u64,
@@ -1254,6 +1262,25 @@ impl RequestScheduler {
         work: usize,
         cut: Option<usize>,
     ) -> GraphKind {
+        self.resolve_prefill_kind_with_deferred(
+            request,
+            start,
+            capacity,
+            work,
+            cut,
+            request.deferred_prefill,
+        )
+    }
+
+    pub(super) fn resolve_prefill_kind_with_deferred(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+        deferred: bool,
+    ) -> GraphKind {
         if request.prompt_logprobs {
             return GraphKind::ScoredPrefill;
         }
@@ -1266,7 +1293,7 @@ impl RequestScheduler {
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return if request.deferred_prefill {
+            return if deferred {
                 GraphKind::TerminalPrefill
             } else {
                 GraphKind::Prefill
@@ -1740,6 +1767,14 @@ impl RequestScheduler {
                     .any(|&(kind, b, _, w, _, p)| {
                         kind == GraphKind::Mixed && b == batch && w == width && p == prefill
                     }))
+    }
+
+    /// Returns true when at least one in-flight text submission is not purely `Snapshot`/`Resume`.
+    pub fn has_prewarm_eligible_submission(&self) -> bool {
+        self.submissions.values().any(|sub| {
+            sub.as_text()
+                .is_some_and(|text| !matches!(text.step.kind, GraphKind::Snapshot | GraphKind::Resume))
+        })
     }
 
     /// Whether the execution queue must drain before submitting `plan`.

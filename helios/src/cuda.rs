@@ -19,6 +19,9 @@ type StreamCreate = unsafe extern "C" fn(*mut Handle, c_uint) -> c_int;
 type StreamGetGreenCtx = unsafe extern "C" fn(Handle, *mut Handle) -> c_int;
 type StreamOperation = unsafe extern "C" fn(Handle) -> c_int;
 type GraphLaunch = unsafe extern "C" fn(Handle, Handle) -> c_int;
+type GraphInstantiate = unsafe extern "C" fn(*mut Handle, Handle, u64) -> c_int;
+type GraphUpload = unsafe extern "C" fn(Handle, Handle) -> c_int;
+type GraphExecDestroy = unsafe extern "C" fn(Handle) -> c_int;
 type ErrorText = unsafe extern "C" fn(c_int, *mut *const c_char) -> c_int;
 type HostAlloc = unsafe extern "C" fn(*mut Handle, usize, c_uint) -> c_int;
 type HostFree = unsafe extern "C" fn(Handle) -> c_int;
@@ -255,6 +258,9 @@ struct Driver {
     stream_synchronize: StreamOperation,
     stream_destroy: StreamOperation,
     graph_launch: GraphLaunch,
+    graph_instantiate: GraphInstantiate,
+    graph_upload: GraphUpload,
+    graph_exec_destroy: GraphExecDestroy,
     error_name: ErrorText,
     error_string: ErrorText,
     host_alloc: HostAlloc,
@@ -345,6 +351,9 @@ impl Driver {
                 stream_synchronize: symbol!("cuStreamSynchronize"),
                 stream_destroy: symbol!("cuStreamDestroy_v2"),
                 graph_launch: symbol!("cuGraphLaunch"),
+                graph_instantiate: symbol!("cuGraphInstantiateWithFlags"),
+                graph_upload: symbol!("cuGraphUpload"),
+                graph_exec_destroy: symbol!("cuGraphExecDestroy"),
                 error_name: symbol!("cuGetErrorName"),
                 error_string: symbol!("cuGetErrorString"),
                 host_alloc: symbol!("cuMemHostAlloc"),
@@ -1032,6 +1041,55 @@ impl Stream {
         self.driver.check("cuGraphLaunch", unsafe {
             (self.driver.graph_launch)(graph as Handle, self.handle as Handle)
         })
+    }
+
+    /// Instantiate a borrowed `CUgraph` template and upload the resulting executable
+    /// onto this stream in stream order so a subsequent [`Self::launch`] waits for
+    /// upload automatically without synchronizing the context.
+    ///
+    /// # Safety
+    /// `template` must be a valid `CUgraph` created in `self.context` whose referenced
+    /// modules, events, and allocations outlive the returned executable.
+    pub(crate) unsafe fn instantiate_and_upload_graph(
+        &self,
+        template: usize,
+        flags: u64,
+    ) -> Result<usize> {
+        // SAFETY: `self.context` and `self.handle` remain valid for the stream's lifetime.
+        unsafe {
+            self.driver.with_context(self.context, || {
+                let mut executable: Handle = std::ptr::null_mut();
+                self.driver.check(
+                    "cuGraphInstantiateWithFlags",
+                    (self.driver.graph_instantiate)(&mut executable, template as Handle, flags),
+                )?;
+                let status = (self.driver.graph_upload)(executable, self.handle as Handle);
+                if status != 0 {
+                    let _ = (self.driver.graph_exec_destroy)(executable);
+                    self.driver.check("cuGraphUpload", status)?;
+                }
+                Ok(executable as usize)
+            })
+        }
+    }
+
+    /// Destroy a `CUgraphExec` previously created by [`Self::instantiate_and_upload_graph`].
+    ///
+    /// # Safety
+    /// Every launch of `executable` must have completed before destruction.
+    pub(crate) unsafe fn destroy_graph_exec(&self, executable: usize) -> Result<()> {
+        if executable == 0 {
+            return Ok(());
+        }
+        // SAFETY: `self.context` is valid and the caller guarantees all launches completed.
+        unsafe {
+            self.driver.with_context(self.context, || {
+                self.driver.check(
+                    "cuGraphExecDestroy",
+                    (self.driver.graph_exec_destroy)(executable as Handle),
+                )
+            })
+        }
     }
 
     pub(crate) fn host_buffer(&self, nbytes: usize) -> Result<PinnedHost> {

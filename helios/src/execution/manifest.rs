@@ -693,6 +693,11 @@ pub struct ExecutionManifest {
     /// one `Node::Copy` endpoint in peer memory (`Memory::Peer`). Empty when not
     /// populated (e.g. non-core manifests); absent entries default to `false`.
     pub peer_copy_graphs: Vec<bool>,
+    /// Optional per-graph CUDA `CUgraph` templates deferred for on-demand instantiation
+    /// and upload in [`crate::execution::GraphExecutor`]. Empty when all graphs are eagerly
+    /// instantiated; when populated, length matches `graphs` and `Some(tpl)` identifies a
+    /// deferred graph whose `GraphDescriptor::handle` carries `tpl.template`.
+    pub lazy_graphs: Vec<Option<super::LazyGraphTemplate>>,
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
@@ -725,6 +730,44 @@ pub(crate) fn valid_packed_prefill_geometry(
 }
 
 impl ExecutionManifest {
+    /// True when graph `index` is deferred for on-demand instantiation.
+    pub fn is_lazy_graph(&self, index: usize) -> bool {
+        self.lazy_graphs.get(index).is_some_and(Option::is_some)
+    }
+
+    /// Active per-rank lazy prefill/vision executable cache slot count for this manifest
+    /// (`0` when no non-speculative graphs are deferred).
+    pub fn lazy_prefill_cache_slots(&self) -> usize {
+        if self
+            .graphs
+            .iter()
+            .zip(&self.lazy_graphs)
+            .any(|(g, lazy)| lazy.is_some() && g.kind != GraphKind::Speculative)
+        {
+            super::lazy_prefill_cache_slots()
+        } else {
+            0
+        }
+    }
+
+    /// Active per-rank lazy speculative executable cache slot count for this manifest
+    /// (`0` when no speculative graphs are deferred).
+    pub fn lazy_spec_cache_slots(&self) -> usize {
+        let deferred_spec_count = self
+            .graphs
+            .iter()
+            .zip(&self.lazy_graphs)
+            .filter(|(g, lazy)| lazy.is_some() && g.kind == GraphKind::Speculative)
+            .count();
+        super::lazy_spec_cache_slots_for(deferred_spec_count)
+    }
+
+    /// True when this core declares device/host `AsyncTransfer` channels whose host worker
+    /// submits `cuMemcpy*Async` on the shared `CUcontext` while GPU kernels wait for completion.
+    pub fn has_async_transfers(&self) -> bool {
+        self.async_transfers.is_some() || self.async_transfer_channels > 0
+    }
+
     /// Whether `(graph_index, buffer_name)` is a device-resident NVENC video output
     /// that bypasses pinned-host `output_readback` staging.
     pub fn is_video_output(&self, graph_index: usize, buffer_name: &str) -> bool {
@@ -1490,6 +1533,30 @@ impl ExecutionManifest {
                 ExecutionError::Manifest,
                 "peer_copy_graphs length must match graphs when populated",
             ));
+        }
+        if !self.lazy_graphs.is_empty() {
+            if self.lazy_graphs.len() != self.graphs.len() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "lazy_graphs length must match graphs when populated",
+                ));
+            }
+            for (graph, entry) in self.graphs.iter().zip(&self.lazy_graphs) {
+                if let Some(template) = entry {
+                    if template.template == 0 {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            "lazy graph template handle must be nonzero",
+                        ));
+                    }
+                    if template.template != graph.handle {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            "lazy graph descriptor handle must match its template handle",
+                        ));
+                    }
+                }
+            }
         }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();

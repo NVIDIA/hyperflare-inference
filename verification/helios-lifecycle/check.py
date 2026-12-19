@@ -21,7 +21,7 @@ DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_ed
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
 CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
-          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 24),
+          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 29),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
            "OFFLOAD_EDGE ", 16),
           ("CacheOwnership", "cache::lifecycle_tests::bounded_cache_ownership_matches_tla",
@@ -1124,7 +1124,7 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[7][1], [
                 ("deferred prefill small cut bypass",
                  "        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {\n"
-                 "            return if request.deferred_prefill {\n"
+                 "            return if deferred {\n"
                  "                GraphKind::TerminalPrefill\n"
                  "            } else {\n"
                  "                GraphKind::Prefill\n"
@@ -1232,12 +1232,12 @@ def main():
             # Confirm Observed.tla + AllowedEdge reject a DispatchRing edge that trips a sticky safety flag.
             bad_edge = (
                 "DISPATCH_RING_EDGE "
-                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0, 0, 1, 0, 1, 0, 0], "
+                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1, 0], "
                 "[1, 3, 0], "
-                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1, 0, 1, 0, 1, 0, 0]]\n"
+                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1, 0]]\n"
             )
             try:
-                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 24)
+                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 29)
             except subprocess.CalledProcessError as failure:
                 if "Invariant SlotReuseSafe is violated" not in failure.output and "Invariant Corresponds is violated" not in failure.output:
                     raise RuntimeError("observed-edge safety check failed for an unexpected reason") from failure

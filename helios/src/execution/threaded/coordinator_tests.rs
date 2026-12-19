@@ -138,6 +138,8 @@ fn readiness_with(pairs: &[[u64; 2]]) -> ReadinessIntervals {
 struct EngineTrace {
     submitted: Mutex<Vec<Fence>>,
     migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
+    prewarmed: Mutex<Vec<usize>>,
+    idle_evictions: AtomicUsize,
     poll_completions_sent: AtomicUsize,
     closed: AtomicBool,
     abandoned: Mutex<Option<String>>,
@@ -148,6 +150,8 @@ impl EngineTrace {
         Arc::new(Self {
             submitted: Mutex::new(Vec::new()),
             migrated: Mutex::new(Vec::new()),
+            prewarmed: Mutex::new(Vec::new()),
+            idle_evictions: AtomicUsize::new(0),
             poll_completions_sent: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             abandoned: Mutex::new(None),
@@ -181,6 +185,7 @@ struct FakeRankEngine {
     /// as when the migration worker disconnects.
     async_migrate_poll_error: Option<Error>,
     extra_poll_results: VecDeque<Result<FrameCompletion>>,
+    lazy_cache: Option<crate::execution::LazyGraphCache<usize>>,
     trace: Arc<EngineTrace>,
 }
 
@@ -204,9 +209,15 @@ impl FakeRankEngine {
             async_migrate_failure: None,
             async_migrate_poll_error: None,
             extra_poll_results: VecDeque::new(),
+            lazy_cache: None,
             trace: Arc::clone(&trace),
         };
         (engine, trace)
+    }
+
+    fn with_lazy_cache(mut self, slots: usize) -> Self {
+        self.lazy_cache = Some(crate::execution::LazyGraphCache::new(slots));
+        self
     }
 
     fn default_can_submit(&self, grammar: bool) -> bool {
@@ -439,6 +450,68 @@ impl ThreadedRankEngine for FakeRankEngine {
         self.pending_async_migrate.is_some()
     }
 
+    fn is_graph_resident(&self, graph_index: usize) -> bool {
+        if !self.manifest.is_lazy_graph(graph_index) {
+            return true;
+        }
+        self.lazy_cache
+            .as_ref()
+            .is_some_and(|cache| cache.contains(graph_index))
+    }
+
+    fn can_prewarm_in_flight(&self) -> bool {
+        self.lazy_cache
+            .as_ref()
+            .is_some_and(crate::execution::LazyGraphCache::has_free_slot)
+    }
+
+    fn can_prewarm_lazy_graph(&self, graph_index: usize) -> bool {
+        self.manifest.is_lazy_graph(graph_index)
+            && self
+                .lazy_cache
+                .as_ref()
+                .is_some_and(|cache| cache.can_prewarm(graph_index))
+    }
+
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        let Some(cache) = self.lazy_cache.as_mut() else {
+            return Ok(false);
+        };
+        if !self.manifest.is_lazy_graph(graph_index) {
+            return Ok(false);
+        }
+        let warmed = cache.prewarm::<Error, _>(graph_index, Fence(self.next_fence), 0, || {
+            Ok(graph_index + 1)
+        })?;
+        if warmed {
+            self.trace.prewarmed.lock().unwrap().push(graph_index);
+        }
+        Ok(warmed)
+    }
+
+    fn can_evict_idle_prefill(&self) -> bool {
+        self.lazy_cache
+            .as_ref()
+            .is_some_and(crate::execution::LazyGraphCache::needs_idle_evict)
+    }
+
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        let Some(cache) = self.lazy_cache.as_mut() else {
+            return Ok(false);
+        };
+        let completed = Fence(self.next_fence.saturating_sub(1));
+        let evicted = cache.evict_one_idle::<Error, _, _>(
+            completed,
+            Some(Fence(self.next_fence)),
+            || Ok(()),
+            |_| Ok(()),
+        )?;
+        if evicted {
+            self.trace.idle_evictions.fetch_add(1, Ordering::Release);
+        }
+        Ok(evicted)
+    }
+
     fn close(&mut self) -> Shutdown {
         self.closed = true;
         self.trace.closed.store(true, Ordering::Release);
@@ -507,6 +580,7 @@ fn spawn_coordinator(
         watchdog: None,
         started: true,
         next_epoch: 1,
+        next_prewarm_epoch: 1,
         pending: VecDeque::with_capacity(2),
         migration: None,
         poison: None,
@@ -1001,6 +1075,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             migration: None,
             poison: None,
@@ -1038,6 +1113,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             migration: None,
             poison: None,
@@ -1301,6 +1377,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             migration: None,
             poison: None,
@@ -1348,6 +1425,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             migration: None,
             poison: None,
@@ -1445,6 +1523,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             migration: None,
             poison: None,
@@ -2252,4 +2331,86 @@ fn threaded_coordinator_async_kv_migration_overlaps_pipelined_frames_across_rank
         assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
     }
     assert!(coord.close().drained);
+}
+
+#[test]
+fn threaded_coordinator_lockstep_prewarm_idle_evict_and_cold_graph_drain() {
+    let mut manifest = test_manifest();
+    // Add two lazy Prefill graphs (indices 3 and 4) plus a third lazy Prefill (index 5).
+    for name in ["prefill_a", "prefill_b", "prefill_c"] {
+        let mut g = manifest.graphs[0].clone();
+        g.name = name.to_string();
+        g.kind = GraphKind::Prefill;
+        g.token_capacity = 256;
+        manifest.graphs.push(g);
+    }
+    let tmpl = Some(crate::execution::LazyGraphTemplate {
+        template: manifest.graphs[0].handle,
+        flags: 0,
+        node_count: 100,
+        partition_cluster: None,
+    });
+    manifest.lazy_graphs = vec![None, None, None, tmpl, tmpl, tmpl];
+
+    let release = Arc::new(AtomicU64::new(0));
+    let (local, local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (peer2, peer2_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let mut coord = spawn_coordinator(
+        local.with_lazy_cache(3),
+        vec![peer1.with_lazy_cache(3), peer2.with_lazy_cache(3)],
+        TEST_TIMEOUT,
+    );
+
+    // Frame 1: eager Decode in flight.
+    assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(1)));
+    // Non-resident lazy Prefill (graph 3) must require empty queue while frame 1 is in flight.
+    assert!(!coord.can_submit_step(3, false, false));
+    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), None);
+
+    // Prewarm graphs 3, 4, and 5 in lockstep across all 3 ranks while frame 1 is in flight.
+    assert!(coord.can_prewarm_in_flight());
+    assert!(coord.prewarm_lazy_graph(3).unwrap());
+    // Now graph 3 is resident and can pipeline behind frame 1.
+    assert!(coord.can_submit_step(3, false, false));
+    assert!(coord.prewarm_lazy_graph(4).unwrap());
+    assert!(coord.prewarm_lazy_graph(5).unwrap());
+    // Cache of 3 slots is now full: in-flight prewarm stops and idle eviction waits for drain.
+    assert!(!coord.can_prewarm_in_flight());
+    assert!(!coord.can_evict_idle_prefill());
+    assert!(!coord.evict_idle_prefill().unwrap());
+
+    // Drain frame 1, then run lockstep idle eviction (`3 -> 2` slots).
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert!(coord.can_evict_idle_prefill());
+    assert!(coord.evict_idle_prefill().unwrap());
+    assert!(coord.can_prewarm_in_flight());
+
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.prewarmed.lock().unwrap(), vec![3, 4, 5]);
+        assert_eq!(trace.idle_evictions.load(Ordering::Acquire), 1);
+    }
+    assert!(coord.close().drained);
+
+    // On AsyncTransfer cores, in-flight prewarming is suppressed while frames are outstanding.
+    let mut at_manifest = manifest;
+    at_manifest.async_transfer_channels = 1;
+    let release_at = Arc::new(AtomicU64::new(0));
+    let (local_at, _) = FakeRankEngine::new(at_manifest.clone(), Arc::clone(&release_at));
+    let (peer_at, _) = FakeRankEngine::new(at_manifest, Arc::clone(&release_at));
+    let mut at_coord = spawn_coordinator(
+        local_at.with_lazy_cache(3),
+        vec![peer_at.with_lazy_cache(3)],
+        TEST_TIMEOUT,
+    );
+    assert!(at_coord.can_prewarm_in_flight());
+    assert_eq!(at_coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(1)));
+    assert!(!at_coord.can_prewarm_in_flight());
+    assert!(!at_coord.prewarm_lazy_graph(3).unwrap());
+    release_at.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut at_coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert!(at_coord.can_prewarm_in_flight());
+    assert!(at_coord.prewarm_lazy_graph(3).unwrap());
+    assert!(at_coord.close().drained);
 }

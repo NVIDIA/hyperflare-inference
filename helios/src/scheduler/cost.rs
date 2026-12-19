@@ -19,23 +19,27 @@ thread_local! {
 }
 
 pub(crate) fn observed_duration_ns(timing: ExecutionTiming) -> Option<u64> {
-    timing
-        .gpu_ns
-        .into_iter()
-        .flatten()
-        .max()
-        .filter(|ns| *ns > 0)
-        .map(|ns| if timing.queued { ns } else { ns.max(timing.wall_ns) })
+    let gpu = if timing.cold_graph_build {
+        timing.gpu_ns.into_iter().flatten().filter(|ns| *ns > 0).min()
+    } else {
+        timing.gpu_ns.into_iter().flatten().max().filter(|ns| *ns > 0)
+    };
+    gpu.map(|ns| {
+        if timing.queued || timing.cold_graph_build {
+            ns
+        } else {
+            ns.max(timing.wall_ns)
+        }
+    })
 }
 
 pub(super) fn gpu_sample_ns(timing: ExecutionTiming) -> Option<u64> {
-    timing
-        .gpu_ns
-        .into_iter()
-        .flatten()
-        .max()
-        .filter(|n| *n > 0)
-        .map(|raw| raw.saturating_sub(timing.readiness_wait_ns()))
+    let raw = if timing.cold_graph_build {
+        timing.gpu_ns.into_iter().flatten().filter(|n| *n > 0).min()
+    } else {
+        timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0)
+    };
+    raw.map(|raw| raw.saturating_sub(timing.readiness_wait_ns()))
         .filter(|&s| s > 0)
 }
 
@@ -935,6 +939,9 @@ impl<K: Copy + Eq + std::hash::Hash> FixedCostTable<K> {
         let &index = self.index.get(&key)?;
         let estimate = &mut self.entries[index].1;
         let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
+        if timing.cold_graph_build && estimate.nanos > 0 && fresh {
+            return Some(estimate.nanos);
+        }
         estimate.nanos = estimate.replays.observe(sample, fresh);
         estimate.observed_at_ns = self.now_ns;
         Some(estimate.nanos)
@@ -2425,14 +2432,9 @@ impl ActionCosts {
         prefill: Option<(usize, u64)>,
         spec_bin: usize,
     ) {
-        let raw_sample = timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0);
-        let Some(raw_sample) = raw_sample else {
+        let Some(sample) = gpu_sample_ns(timing) else {
             return;
         };
-        let sample = raw_sample.saturating_sub(timing.readiness.map_or(0, |intervals| intervals.wait_ns()));
-        if sample == 0 {
-            return;
-        }
         if let Some(&index) = self.index.get(&key) {
             let (was_measured, is_measured, observed_deep_spec, spec_confirmed) = {
                 let estimate = &mut self.entries[index].1;
@@ -2442,6 +2444,14 @@ impl ActionCosts {
                 } else {
                     estimate.fresh(self.now_ns, self.ttl_ns)
                 };
+                let was_bin_measured = if key.kind == GraphKind::Speculative {
+                    estimate.spec_bin_nanos[spec_bin.min(1)] > 0
+                } else {
+                    was_measured
+                };
+                if timing.cold_graph_build && was_bin_measured && fresh {
+                    return;
+                }
                 let mut observed_deep_spec = false;
                 let mut spec_confirmed: Option<(usize, u64)> = None;
                 if let Some(model) = estimate.prefill.as_mut() {
@@ -3060,7 +3070,7 @@ mod tests {
         gpu_ns[0] = Some(550_000);
         costs.observe(
             &step_b1,
-            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, readiness: None, grammar_wait_ns: None },
+            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, cold_graph_build: false, readiness: None, grammar_wait_ns: None },
         );
         assert_eq!(
             costs.measured_duration(GraphKind::Snapshot, 1),
@@ -3109,6 +3119,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
                 grammar_wait_ns: None,
             }
@@ -3215,6 +3226,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
                 grammar_wait_ns: None,
             }
@@ -3303,7 +3315,7 @@ mod tests {
     fn make_test_timing(ns: u64) -> crate::execution::ExecutionTiming {
         let mut gpu_ns = [None; 16];
         gpu_ns[0] = Some(ns);
-        crate::execution::ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None, grammar_wait_ns: None }
+        crate::execution::ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, cold_graph_build: false, readiness: None, grammar_wait_ns: None }
     }
 
     #[test]
@@ -4027,6 +4039,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
                 grammar_wait_ns: None,
             }
@@ -4959,5 +4972,30 @@ mod tests {
             .find(|r| r.key == "TerminalPrefill:1:0:1024:0:0")
             .unwrap();
         assert_eq!(t1024_saved.nanos, 6 * MS);
+    }
+
+    #[test]
+    fn gpu_sample_ns_and_fixed_cost_table_handle_cold_graph_builds() {
+        const MS: u64 = 1_000_000;
+        let mut timing = make_test_timing(10 * MS);
+        timing.gpu_ns[0] = Some(40 * MS);
+        timing.gpu_ns[1] = Some(10 * MS);
+        timing.cold_graph_build = false;
+        assert_eq!(super::gpu_sample_ns(timing), Some(40 * MS));
+        timing.cold_graph_build = true;
+        assert_eq!(super::gpu_sample_ns(timing), Some(10 * MS));
+
+        let mut table = super::FixedCostTable::new([1usize], 60_000_000_000).unwrap();
+        table.advance_to(1_000, 60_000_000_000);
+        // First observation seeds from min rank duration even if cold_graph_build is true.
+        assert_eq!(table.observe(1, timing), Some(10 * MS));
+        // Warm observation updates median([10 ms, 8 ms]) = 9 ms.
+        let warm = make_test_timing(8 * MS);
+        assert_eq!(table.observe(1, warm), Some(9 * MS));
+        // Subsequent cold rebuild (re-instantiation after eviction) must not overwrite or shift
+        // a fresh warm measurement (would become median([8, 10, 25]) = 10 ms if accepted).
+        let mut cold_spike = make_test_timing(25 * MS);
+        cold_spike.cold_graph_build = true;
+        assert_eq!(table.observe(1, cold_spike), Some(9 * MS));
     }
 }

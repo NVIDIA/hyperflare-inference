@@ -385,7 +385,11 @@ production progressive pass runs with `primary_context == false` and
 resolve functions (verifying parameter sizes); set function attributes; build
 graph nodes, attributes, and edges; read the built dependency set back and
 compare it with the declared edges and their programmatic annotations;
-instantiate and upload graphs; and rebase and validate the execution manifest.
+instantiate and upload eager graphs (under `NativeModel`, deferring cold
+prefill/vision and cold speculative `CUgraph` templates to bounded per-rank
+caches in `GraphExecutor` while deducting their per-slot VRAM reserves before
+KV cache sizing; direct `NativeResources::load*` and `graph_bundle()` callers
+stay fully eager); and rebase and validate the execution manifest.
 
 Undefined CUDA `vprintf` symbols are a compatibility exception to external-call
 rejection and static call-tree accumulation. The analyzer retains caller stack
@@ -684,8 +688,9 @@ draft-page allowance. `flare_snapshot_backing_pages` counts unique page IDs
 excluded by owned snapshots (including retiring rows); `flare_free_snapshots`
 counts unowned virtual slots. Loading separates `Allocate model memory`
 (capacity) from `Load weights` (non-elided payload bytes), decodes one graph
-record at a time, drops CUDA graph templates after instantiation/upload, maps
-cubins from file spans, and frees index metadata after startup.
+record at a time, drops eager CUDA graph templates after instantiation/upload
+while retaining deferred `CUgraph` templates under `NativeModel` until
+teardown, maps cubins from file spans, and frees index metadata after startup.
 
 When reconstructing a kernel node, Helios leaves its preferred cluster
 dimension (attribute 11) unset if the recorded value is 64 zero bytes with

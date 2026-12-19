@@ -200,6 +200,9 @@ trait ParallelRankEngine {
     ) -> Result<()> {
         Ok(())
     }
+    fn is_graph_resident(&self, _graph: usize) -> bool {
+        true
+    }
     fn needs_collective_rollover(&self) -> bool {
         false
     }
@@ -287,6 +290,9 @@ impl ParallelRankEngine for GraphExecutor {
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         GraphExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn is_graph_resident(&self, graph: usize) -> bool {
+        GraphExecutor::is_graph_resident(self, graph)
     }
     fn needs_collective_rollover(&self) -> bool {
         GraphExecutor::needs_collective_rollover(self)
@@ -575,6 +581,11 @@ impl TensorParallelExecutor {
         self.0.migrate_kv_pages(pairs)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        self.0.local.is_graph_resident(graph_index)
+    }
+
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }
@@ -698,6 +709,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> bool {
+        let requires_empty_queue = requires_empty_queue || !self.local.is_graph_resident(graph);
         self.poison.is_none()
             && self.shutdown.is_none()
             && !(self.reset_pending && !self.pending.is_empty())
@@ -760,6 +772,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         };
         let (requires_empty_queue, blocks_following) =
             protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
+        let requires_empty_queue = requires_empty_queue || !self.local.is_graph_resident(graph);
         if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
             return Ok(None);
         }
