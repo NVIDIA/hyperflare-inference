@@ -75,3 +75,10 @@ locally using bundled insertion patches. Gemma uses pinned Google sources.
 The custom Kimi segmented renderer is included as project code. Downloaded
 model assets and exported model cores retain their upstream terms; see
 [frontend preparation](docs/model-development.md#sampling-and-frontend-metadata).
+
+## Fork notes
+
+本仓库是 NVIDIA/hyperflare-inference 的内部 fork：上游基座加一套本地补丁（`x-api-key` 鉴权、Gemini `/v1beta` 适配、Responses `additional_tools` 等），现役线见默认分支。
+
+- [模型导出方法](docs/model-export.md)：用 Ignition 把 HF checkpoint 自导出成 Flare core 的实操手册（合格配置、环境钉版、验签、起服务、坑）。
+- [自导出启动脚本](scripts/self-export/run_export.sh)：手册里那条导出命令的参数化版本，默认即合格配置。
