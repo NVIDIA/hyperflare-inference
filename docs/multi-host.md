@@ -99,8 +99,20 @@ is independent of the preparation fabric:
 - `--roce-switch-only` restricts routing to all-rank non-LLDP subnets (on 2 ranks, excluding
   cables only when LLDP identifies them); peers follow rank zero for distribution and abort
   on disagreement during transport connect.
-- `Connect RoCE transport` logs local rail devices and an inferred `direct` marker per peer
-  based on subnet/LLDP evidence, not verified reachability.
+- `--roce-core-rails N` sets the logical rail count used by a prepared core (`1` or `2`).
+  Omitted, it matches the discovered physical route count. The core does not record the
+  count its kernels captured, so the operator must supply that exact count when it differs
+  from the discovered routes. A wrong count changes collective flag addresses and can
+  time out or produce incorrect data; serving cannot reject that mismatch at startup.
+  A two-rail mesh core can use one physical route with `--roce-core-rails 2`, provided
+  each repeated route identifies the same local and remote HCA. A one-rail core on a
+  two-port fabric can use `--roce-core-rails 1`, leaving the second route unused. All
+  ranks must select the same value. Route reuse is supported only for mesh topology.
+  It doubles per-peer work requests and completions on the shared HCA without increasing
+  network bandwidth or changing captured kernels.
+- `Connect RoCE transport` logs discovered physical route devices and an inferred `direct`
+  marker per peer based on subnet/LLDP evidence, not verified reachability. A listed device
+  may remain unused when the core has fewer logical rails than physical routes.
 
 ### RoCE devices and traffic class
 
@@ -128,7 +140,8 @@ traffic_class = 106
   section; each rank's `flare run` reads its own host's file. Ranks exchange traffic classes
   during `Connect RoCE transport` and stop, naming the rank, when they differ, since mismatched
   ranks would carry each link's two directions in different switch priorities. The startup
-  line reports a nonzero class, e.g. `2 rails per peer, traffic class 106: rank 1 ...`.
+  line reports logical and physical rail counts and a nonzero class, e.g.
+  `2 core rails over 1 physical rail per peer, traffic class 106: rank 1 ...`.
 - **Distribution and preparation:** the same devices carry core distribution and Orbit
   prestaging (an agent reads the section at start; restart it after a change). Ignition
   preparation opens only the listed devices for RoCEnante collectives and checkpoint and export

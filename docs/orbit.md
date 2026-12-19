@@ -318,8 +318,9 @@ fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
   `gpu`, `rails`) unless `--no-mdns` is passed. `flare orbit discover [--timeout N]` browses
   LAN agents, and `flare orbit pair` verifies advertised fingerprints when resolving mDNS
   targets.
-- **Fabric check (`flare orbit check`, `FABRIC_CHECK` frame 26):** Plans RoCE routes via
-  the same shape and rail count as serving. Ring and chain default to hardware hairpinning
+- **Fabric check (`flare orbit check`, `FABRIC_CHECK` frame 26):** Plans the physical RoCE
+  routes and shape available to serving. It does not verify a core's captured logical rail count
+  or the `--roce-core-rails` serving option. Ring and chain default to hardware hairpinning
   (2 to 4 ranks); `--roce-proxy` selects CPU relaying (2 to 16 ranks). The check validates the
   proposed ring or listed chain order, then exercises direct IPv4 rails with authenticated
   TCP probes. NIC transit routes are planned but not TCP-probed. `--roce-ring --write`

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use flare_helios::execution::roce_fabric::{Selection, Shape};
+use flare_helios::execution::roce_fabric::{MAX_RAILS, Selection, Shape};
 use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
@@ -1378,6 +1378,15 @@ pub struct ServingOptions {
     #[arg(long, hide = true, help_heading = "Multi-host options")]
     pub roce_switch_only: bool,
 
+    /// Logical RoCE rails used when the core was prepared. Must match the core's captured count.
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u64).range(1..=MAX_RAILS as u64),
+        help_heading = "Multi-host options"
+    )]
+    pub roce_core_rails: Option<u64>,
+
     /// This host's RoCE devices and queue-pair traffic class from `[roce]` in this process's
     /// configuration. Never a flag and never forwarded to peer ranks: device names belong to each
     /// host, and ranks exchange the resulting endpoints instead.
@@ -1621,6 +1630,7 @@ impl Run {
                 pool_vram: None,
                 pool_ram: None,
                 roce_switch_only: false,
+                roce_core_rails: None,
                 roce: Selection::default(),
                 max_concurrency: None,
                 embedding_table_storage: None,
@@ -1697,6 +1707,9 @@ impl ServingOptions {
         options.extend(shape.flags().iter().map(|&flag| flag.into()));
         if self.roce_switch_only {
             options.push(ROCE_SWITCH_ONLY.into());
+        }
+        if let Some(rails) = self.roce_core_rails {
+            options.extend(["--roce-core-rails".into(), rails.to_string()]);
         }
         if let Some(mode) = self.lossless_kv_compression {
             options.extend(["--lossless-kv-compression".into(), mode.to_string()]);
@@ -3571,6 +3584,23 @@ mod cache_cli_tests {
         };
         assert_eq!(parsed.rank, Some(0));
         assert_eq!(parsed.hub.rank, None);
+    }
+
+    #[test]
+    fn core_rails_flag_parses_and_forwards_in_rank_options() {
+        let cli = Cli::try_parse_from([
+            "flare", "run", "model.safetensors", "--roce-core-rails", "2",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run")
+        };
+        assert_eq!(run.serving.roce_core_rails, Some(2));
+        assert_eq!(run.rank_options(), vec!["--roce-core-rails", "2"]);
+        assert!(
+            Cli::try_parse_from(["flare", "run", "model.safetensors", "--roce-core-rails", "3"])
+                .is_err()
+        );
     }
 
     #[test]

@@ -383,6 +383,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         shape: cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy),
         links: cluster::Links::from_switch_only(args.serving.roce_switch_only),
         roce: args.serving.roce.clone(),
+        core_rails: args.serving.roce_core_rails.map(|rails| rails as usize),
     };
     let rendezvous = args.rendezvous;
     // SAFETY: The trusted core owners remain live until every rank drains.
