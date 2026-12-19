@@ -1485,12 +1485,20 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let public = Router::new()
         .route("/health", get(health))
+        .route("/version", get(version))
         .route("/metrics", get(metrics))
         .route("/v1/worker", get(worker_telemetry))
         .with_state(state);
     authed
         .merge(public)
         .layer(DefaultBodyLimit::max(max_body_bytes))
+}
+
+async fn version() -> Response {
+    Json(json!({
+        "version": option_env!("FLARE_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+    }))
+    .into_response()
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Response {
