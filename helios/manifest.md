@@ -23,17 +23,30 @@ exactly one producer and cannot also receive request uploads or overlap mutable
 request or cache state. Tuning graphs are self-contained and have no request
 geometry, frame bindings, or completion records.
 
-The executor runs each referenced producer once after all ranks and transports
-are ready, before dependent execution, with all ranks agreeing on producer order
-and binding schema. Each producer has a separate contiguous `int32[1]` status
-buffer initialized by the executor to `-1`; the graph writes `0` after
-publishing its outputs, and any nonzero terminal status fails startup. CUDA
-failures and deadlines retain the standard coordinated drain rules.
+Each referenced producer runs once before dependent execution, with all ranks
+agreeing on producer order, completion state, and binding schema. On
+single-host, non-RoCE deployments without `Execution.async_transfers`, Helios
+may execute the longest unanimously eligible declaration-order prefix of
+referenced producers before serving-graph instantiation and cache planning
+(requiring fixed `Device` or `MappedHost` output and status buffers and no peer
+access, `EventWait`, or pre-cache unready storage references). Those early
+producers run without retaining permanent `CUgraphExec` handles, unload any
+stateless `CUmodule`s referenced exclusively by completed early producers
+(deferred until final catalog selection during progressive single-GPU batch
+fitting), emit `completed: true` with `handle == 0` in the execution manifest
+while keeping `tuned_bindings` and output/status protection intact, and retain
+host-only replay metadata for level-2 VMM cold wake. All remaining referenced
+producers run after ranks and transports are ready. Each producer has a
+separate contiguous `int32[1]` status buffer initialized by the executor to
+`-1`; the graph writes `0` after publishing its outputs, and any nonzero
+terminal status fails startup. CUDA failures and deadlines retain the standard
+coordinated drain rules.
 
 Tuning graphs implement measurement and selection while native execution treats
 their outputs as opaque values that remain fixed during serving. Core graph
-selection retains referenced producers and their executable resources and prunes
-unused producers. Tuning storage remains owned through execution drain.
+selection retains referenced producers and their required executable resources
+and prunes unused producers. Tuning storage remains owned through execution
+drain.
 
 ## Persistent worker graphs
 

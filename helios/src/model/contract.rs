@@ -1926,13 +1926,21 @@ mod tests {
         }
         manifest.tuning_graphs.push(TuningGraphDescriptor {
             name: "startup_tune".into(), handle: 99999, outputs: vec!["tuning_winner".into()],
-            status_buffer: "tuning_status".into(),
+            status_buffer: "tuning_status".into(), completed: false,
         });
         let binding = TunedBinding { buffer: "tuning_winner".into(), tuning_graph: "startup_tune".into() };
         manifest.graphs[0].tuned_bindings.push(binding.clone());
         let name = manifest.graphs[0].name.clone();
         contract.graphs.iter_mut().find(|graph| graph.graph == name).unwrap().tuned_bindings.push(binding);
         contract.validate(&manifest).unwrap();
+        let mut completed_manifest = manifest.clone();
+        completed_manifest.tuning_graphs[0].completed = true;
+        completed_manifest.tuning_graphs[0].handle = 0;
+        contract.validate(&completed_manifest).unwrap();
+        assert!(completed_manifest.referenced_tuning_graphs().is_empty());
+        let mut wrong_completed = completed_manifest.clone();
+        wrong_completed.tuning_graphs[0].handle = 99999;
+        assert!(wrong_completed.validate().is_err());
         let mut wrong = contract.clone();
         wrong.graphs.iter_mut().find(|graph| graph.graph == name).unwrap().tuned_bindings.clear();
         assert!(wrong.validate(&manifest).unwrap_err().to_string().contains("semantic tuned bindings"));
@@ -1959,6 +1967,7 @@ mod tests {
         });
         manifest.tuning_graphs.push(crate::execution::TuningGraphDescriptor {
             name: "tune".into(), handle: 99999, outputs: vec![storage.buffer], status_buffer: "frame_index".into(),
+            completed: false,
         });
         assert!(contract.validate(&manifest).unwrap_err().to_string().contains("overlaps request"));
     }

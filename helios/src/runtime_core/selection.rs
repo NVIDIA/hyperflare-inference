@@ -689,6 +689,15 @@ impl BatchCatalog {
         }
     }
 
+    pub(super) fn view(&self) -> super::CatalogView<'_> {
+        super::CatalogView {
+            modules: &self.modules,
+            functions: &self.functions,
+            graphs: &self.graphs,
+            execution: Some(&self.execution),
+        }
+    }
+
     pub(super) fn select(
         &self,
         core: &mut Core,

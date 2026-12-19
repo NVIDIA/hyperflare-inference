@@ -33,6 +33,8 @@ pub use ranks::RankPeers;
 mod transport;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub(crate) use transport::host_wait;
+#[cfg(feature = "runtime-core")]
+pub(crate) use transport::STARTUP_TUNING_TIMEOUT;
 pub(crate) use transport::validate_speculative_survival;
 mod worker;
 pub use parallel::{TensorParallelExecutor, serve_rank, serve_rank_with_sleep};

@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::{marker::PhantomData, rc::Rc, time::Instant};
+use std::{marker::PhantomData, rc::Rc, time::{Duration, Instant}};
+
+/// Per-graph completion timeout for one-shot startup tuning graphs (shared by
+/// early pre-cache startup tuning in `runtime_core` and deferred post-transport
+/// tuning here).
+pub(crate) const STARTUP_TUNING_TIMEOUT: Duration = Duration::from_secs(120);
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
@@ -1498,7 +1503,7 @@ impl GraphExecutor {
             unsafe { resources.model.download(&readback, status.address, 4)?; }
             resources.model.record(&completed)?;
             while !completed.completed()? {
-                if started.elapsed() > std::time::Duration::from_secs(120) {
+                if started.elapsed() > STARTUP_TUNING_TIMEOUT {
                     if let Some(collectives) = &self.manifest.collectives {
                         collectives.health()?;
                     }
@@ -1521,7 +1526,7 @@ impl GraphExecutor {
             let drained = resources.model.record(&completed).and_then(|()| {
                 loop {
                     if completed.completed()? { return Ok(()); }
-                    if started.elapsed() > std::time::Duration::from_secs(120) {
+                    if started.elapsed() > STARTUP_TUNING_TIMEOUT {
                         return Err("startup CUDA drain deadline expired".into());
                     }
                     std::thread::sleep(std::time::Duration::from_micros(50));

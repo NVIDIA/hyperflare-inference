@@ -241,6 +241,10 @@ pub struct TuningGraphDescriptor {
     pub handle: usize,
     pub outputs: Vec<String>,
     pub status_buffer: String,
+    /// True when this tuning graph already executed and tore down during early pre-cache startup
+    /// (`handle == 0`); its outputs and status buffer remain protected by contract validation
+    /// while post-transport startup skips launching it again.
+    pub completed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1041,6 +1045,9 @@ impl ExecutionManifest {
             if graph.name.is_empty() || !names.insert(&graph.name) || graph.outputs.is_empty() {
                 return Err("tuning graphs require unique names and persistent outputs".into());
             }
+            if graph.completed && graph.handle != 0 {
+                return Err("completed tuning graphs must not retain an executable handle".into());
+            }
             let status = self.buffer(&graph.status_buffer)?;
             if status.dtype != Dtype::Int32 || status.shape != [1] || status.strides != [1]
                 || !statuses.insert(graph.status_buffer.as_str()) {
@@ -1080,7 +1087,7 @@ impl ExecutionManifest {
         let referenced: HashSet<_> = self.graphs.iter().flat_map(|graph|
             graph.tuned_bindings.iter().map(|binding| binding.tuning_graph.as_str())).collect();
         self.tuning_graphs.iter().enumerate().filter_map(|(index, graph)|
-            referenced.contains(graph.name.as_str()).then_some(index)).collect()
+            (!graph.completed && referenced.contains(graph.name.as_str())).then_some(index)).collect()
     }
 
     pub fn completion_fields(&self) -> usize {
@@ -1376,7 +1383,12 @@ impl ExecutionManifest {
                 .graphs
                 .iter()
                 .map(|graph| graph.handle)
-                .chain(self.tuning_graphs.iter().map(|graph| graph.handle))
+                .chain(
+                    self.tuning_graphs
+                        .iter()
+                        .filter(|graph| !graph.completed)
+                        .map(|graph| graph.handle),
+                )
                 .chain(self.persistent_workers.iter().map(|worker| worker.handle))
                 .collect(),
             buffers: self
