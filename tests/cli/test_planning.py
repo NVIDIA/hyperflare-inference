@@ -531,7 +531,7 @@ def test_server_options_sizes_audio_input_body_bytes_for_model_and_rank_group(mo
     recipe = _recipe(device_gib=20)
     short_ckpt = replace(recipe.checkpoints[0], context=512)
     plan = planning.plan(recipe, short_ckpt, (_gpu(0),), selected=(0,),
-                         parameters=replace(recipe.parameters, max_concurrency=1))
+                         parameters=replace(recipe.parameters, max_concurrency=1, prefill_chunk=512))
     configuration = Configuration.load(None)
     model = SimpleNamespace(model_id=short_ckpt.repository)
 

@@ -58,9 +58,14 @@ def _keep_reserve(plan, usage) -> None:
                             f"[memory] reserve requires {plan.reserve_bytes / gib:.1f} GiB.")
 
 
-def _audio_input_body_bytes(recipe, prepared) -> int:
+def _base_body_bytes(plan) -> int:
+    """Return HTTP request body budget derived from image slots and declared context."""
+    return plan.max_images * plan.recipe.image_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN
+
+
+def _audio_input_body_bytes(prepared) -> int:
     """Return HTTP request body headroom needed for reference-audio uploads when declared."""
-    declared = int(getattr(recipe, "audio_bytes", 0) or 0)
+    declared = 0
     local = getattr(prepared, "model", prepared)
     contract = (getattr(local, "server_config", None) or {}).get("model_contract") or {}
     audio_input = contract.get("audio_input") or {}
@@ -74,10 +79,12 @@ def _audio_input_body_bytes(recipe, prepared) -> int:
 
 def _apply_prepared_body_limit(options: dict, plan, prepared) -> dict:
     """Refresh max_body_bytes once preparation has populated model_contract.audio_input."""
-    extra = _audio_input_body_bytes(plan.recipe, prepared)
+    extra = _audio_input_body_bytes(prepared)
     if extra > 0:
-        base = plan.max_images * plan.recipe.image_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN
-        options["max_body_bytes"] = min(_MAX_BODY_BYTES, max(options["max_body_bytes"], base + extra))
+        options["max_body_bytes"] = min(
+            _MAX_BODY_BYTES,
+            max(options["max_body_bytes"], _base_body_bytes(plan) + extra),
+        )
     return options
 
 
@@ -91,9 +98,7 @@ def _server_options(configuration, model, plan, *, prepared=None) -> dict:
         "queue_capacity": 4 * plan.concurrency, "frontend_workers": plan.concurrency,
         "max_body_bytes": min(
             _MAX_BODY_BYTES,
-            plan.max_images * recipe.image_bytes
-            + plan.declared_context * _BODY_BYTES_PER_TOKEN
-            + _audio_input_body_bytes(recipe, prepared),
+            _base_body_bytes(plan) + _audio_input_body_bytes(prepared),
         ),
         "context_hint": "context is limited by the checkpoint and available cache capacity",
         "capacity_hint": "--max-concurrency sets the request limit; a lower [memory] reserve leaves more KV pages",

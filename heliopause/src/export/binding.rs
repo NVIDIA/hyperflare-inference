@@ -1672,6 +1672,21 @@ pub(crate) fn serving_metadata(
             "raw text prompt encoding is only supported for diffusion or speech-only models",
         ));
     }
+    if (!diffusion_only && frontend.eos_token_ids.is_empty())
+        || frontend.eos_token_ids.len() > 8
+        || frontend
+            .eos_token_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != frontend.eos_token_ids.len()
+    {
+        return Err(super::invalid(if diffusion_only {
+            "EOS token IDs must be at most eight distinct values"
+        } else {
+            "EOS token IDs must be one through eight distinct values"
+        }));
+    }
     let expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
         vec!["chat_template", "tokenizer"]
     } else {
@@ -2806,6 +2821,29 @@ mod asset_tests {
             speech_index.frontend.as_ref().unwrap().prompt_encoder,
             super::super::wire::PromptEncoder::PromptRawText as i32
         );
+
+        // Non-diffusion speech-only PROMPT_RAW_TEXT core must still declare 1..=8 distinct EOS token IDs.
+        let mut speech_empty_eos = speech_core.clone();
+        speech_empty_eos["frontend"]["eos_token_ids"] = serde_json::json!([]);
+        let err = super::serving_metadata(&mut Default::default(), &speech_empty_eos)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
+
+        let mut speech_dup_eos = speech_core.clone();
+        speech_dup_eos["frontend"]["eos_token_ids"] = serde_json::json!([2150, 2150]);
+        let err = super::serving_metadata(&mut Default::default(), &speech_dup_eos)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
+
+        let mut speech_too_many_eos = speech_core.clone();
+        speech_too_many_eos["frontend"]["eos_token_ids"] =
+            serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let err = super::serving_metadata(&mut Default::default(), &speech_too_many_eos)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
 
         // Non-diffusion VIDEO_NV12_U8 + AUDIO_PCM_F32 is not speech-only and must reject PROMPT_RAW_TEXT.
         let mut video_audio_core = speech_core.clone();
