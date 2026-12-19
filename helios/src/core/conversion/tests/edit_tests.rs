@@ -195,6 +195,67 @@ fn invalid_edits_and_untrusted_sources_leave_no_output() {
 }
 
 #[test]
+fn packed_weights_with_deep_tensor_names_reopen_after_install_and_unpack() {
+    use crate::core::cache::{CoreSource, Root};
+
+    let scratch = Scratch::new("packed-weight-names");
+    let source = fixture(&scratch);
+    let packed = scratch.join("packed.safetensors");
+    let mut writer =
+        Writer::new(File::create(&packed).unwrap(), container::PAYLOAD_FORMAT).unwrap();
+    let mut locations = wire::LocationSet {
+        version: schema::FORMAT_VERSION,
+        ..Default::default()
+    };
+    let weight = "weights.model.decoder.layers.12.mlp.experts.3.gate_up_proj.weight.quantizer.block_scales.tile.0.part.1.values";
+    for (name, bytes) in [
+        (weight, source.payload),
+        ("deployments.sm120-tp1.rank-0.graphs", source.stored),
+    ] {
+        locations.locations.push(wire::PayloadLocation {
+            payload_id: PayloadId::of(&bytes).as_bytes().to_vec(),
+            tensor: name.into(),
+            ..Default::default()
+        });
+        writer
+            .add(name, bytes.len() as u64, Source::Bytes(bytes))
+            .unwrap();
+    }
+    for (name, bytes) in [
+        (reader::MANIFEST, source.envelope),
+        (reader::LOCATIONS, locations.encode_to_vec()),
+    ] {
+        writer
+            .add(name, bytes.len() as u64, Source::Bytes(bytes))
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    let open = || {
+        CoreSource::open(
+            &packed,
+            &source.publishers,
+            Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap()
+    };
+    let cache = Root::open(scratch.join("cache")).unwrap();
+    let entry = cache.install_core(open(), "model", "entry").unwrap();
+    let ready = cache.verify_ready(&entry, &open());
+    let directory = scratch.join("unpacked");
+    let unpacked = unpack(&packed, &directory);
+    assert!(
+        ready.is_ok() && unpacked.is_ok(),
+        "cache: {ready:?}, unpack: {unpacked:?}"
+    );
+    let verified = Verified::open(&directory, None).unwrap();
+    verified.payload_files().unwrap().verify().unwrap();
+}
+
+#[test]
 fn packed_input_keeps_stored_executable_bytes() {
     let scratch = Scratch::new("edit-packed");
     let signing = key();
