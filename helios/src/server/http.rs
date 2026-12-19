@@ -752,7 +752,7 @@ pub(super) async fn start_generation(
         }
         for mut frame in encoder.start() {
             if let Some(ids) = &prompt_ids {
-                frame.data["prompt_token_ids"] = json!(ids);
+                frame.data_mut()["prompt_token_ids"] = json!(ids);
             }
             yield Delivery::Frame(frame);
         }
@@ -905,11 +905,7 @@ pub(super) async fn start_generation(
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
                         }
-                        yield Delivery::Frame(Frame {
-                            event: None,
-                            data,
-                            done: false,
-                        });
+                        yield Delivery::Frame(Frame::json(data));
                     }
                     Ok(vec![])
                 }
@@ -939,6 +935,7 @@ pub(super) async fn start_generation(
                                 stop_sequence,
                             )?;
                             if protocol == Protocol::Chat
+                                && observation.writes_finish()
                                 && final_frames.iter().any(|frame| frame.done)
                             {
                                 let cached = encoder.cached_tokens();
@@ -947,7 +944,7 @@ pub(super) async fn start_generation(
                                         && frame.data["choices"][0]["finish_reason"].is_string()
                                     {
                                         observation.finish(
-                                            &mut frame.data,
+                                            frame.data_mut(),
                                             &encoder.usage_value(),
                                             cached,
                                             (ingress_ns, enqueue_ns),
@@ -1158,11 +1155,9 @@ pub(super) async fn generate(
                     None
                 }
                 Delivery::Frame(frame) => {
-                    if super::latency::stream_text(&frame.data) { first_response.output(); }
-                    if matches!(
-                        frame.data.get("type").and_then(Value::as_str),
-                        Some("response.completed" | "response.incomplete")
-                    ) && let Some(cached) = pending_cache.take()
+                    if frame.has_stream_text() { first_response.output(); }
+                    if frame.is_responses_terminal()
+                        && let Some(cached) = pending_cache.take()
                         && cached.response.is_some()
                     {
                         responses.insert(cached);
