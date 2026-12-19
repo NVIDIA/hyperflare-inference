@@ -10,7 +10,7 @@ import inspect
 import os
 import pickle
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -66,16 +66,31 @@ def _sanitize_static_bundle(bundle, *, frozen=True):
         _prune_static_compile_results(entry.kernel, require_single=frozen)
 
 
-def _selected(tuner):
+@dataclass(frozen=True, slots=True)
+class _CubinDigest:
+    """Compact SHA-256 tag standing in for raw compiled cubin bytes during rank agreement."""
+
+    sha256: bytes
+
+
+def _selected_for_read(tuner):
+    """Return `(result, cubin_raw)` for the final launcher without copying config state."""
     if len(tuner.launchers) != 1:
         raise RuntimeError(f"Inductor kernel {tuner.inductor_meta['kernel_name']} has no final launcher")
     result = _prune_static_compile_results(tuner, require_single=True)
+    raw = result.kernel.cubin_raw
+    if raw is None:
+        result.reload_cubin_path()
+        raw = Path(result.kernel.cubin_path).read_bytes()
+    return result, raw
+
+
+def _selected(tuner):
+    result, raw = _selected_for_read(tuner)
     result = copy.copy(result)
     result.kernel = copy.copy(result.kernel)
     result._flare_config_state = copy.deepcopy(vars(result.config))
-    if result.kernel.cubin_raw is None:
-        result.reload_cubin_path()
-        result.kernel.cubin_raw = Path(result.kernel.cubin_path).read_bytes()
+    result.kernel.cubin_raw = raw
     return result
 
 
@@ -123,14 +138,20 @@ def _materialize_selected_cubin(result):
     result.kernel.cubin_path = str(target)
 
 
-def _tuner_matches_winner(tuner, winner_key):
+def _tuner_matches_winner(tuner, winner_key, *, digest_fn=None):
     if winner_key is None or len(tuner.compile_results) != 1 or len(getattr(tuner, "launchers", ())) != 1:
         return False
     result = tuner.compile_results[0]
     raw = getattr(getattr(result, "kernel", None), "cubin_raw", None)
     if raw is None:
         return False
-    return (vars(result.config), raw) == winner_key
+    expected_config, expected_cubin = winner_key
+    if vars(result.config) != expected_config:
+        return False
+    if isinstance(expected_cubin, _CubinDigest):
+        actual_digest = hashlib.sha256(raw).digest() if digest_fn is None else digest_fn(raw)
+        return actual_digest == expected_cubin.sha256
+    return raw == expected_cubin
 
 
 def _install(tuner, encoded):
@@ -186,8 +207,11 @@ def _kernel_globals(graph):
 def _execution_identity(source_identity, source, device, kernels, bindings=()):
     """Identify executable code without device ordinals or process-local bindings."""
     normalized = _device_source(source, device, 0)
-    programs = tuple(sorted((name, pickle.dumps(config, protocol=5),
-                             hashlib.sha256(cubin).digest()) for name, config, cubin in kernels))
+    programs = tuple(sorted((
+        name,
+        pickle.dumps(config, protocol=5),
+        cubin.sha256 if isinstance(cubin, _CubinDigest) else hashlib.sha256(cubin).digest(),
+    ) for name, config, cubin in kernels))
     return hashlib.sha256(pickle.dumps(("prepared-forward-v2", source_identity, normalized, programs, bindings),
                                       protocol=5)).hexdigest()
 
@@ -205,6 +229,17 @@ class InductorSelections:
         self.instances = {}
         self.forwards = {}
         self._installed_updates = set()
+        self._cubin_digests = {}
+
+    def _cubin_sha256(self, raw, *, cache=True):
+        if cache and type(raw) is bytes:
+            cached = self._cubin_digests.get(id(raw))
+            if cached is not None and cached[0] is raw:
+                return cached[1]
+            digest = hashlib.sha256(raw).digest()
+            self._cubin_digests[id(raw)] = (raw, digest)
+            return digest
+        return hashlib.sha256(raw).digest()
 
     def _gather(self, value):
         if self.coordinator is None:
@@ -253,7 +288,9 @@ class InductorSelections:
             for identity, tuner in discovered:
                 instances = self.instances.get(identity)
                 if instances is None or id(tuner) not in instances:
-                    if identity in self.winners and not _tuner_matches_winner(tuner, self.winner_keys.get(identity)):
+                    if identity in self.winners and not _tuner_matches_winner(
+                        tuner, self.winner_keys.get(identity), digest_fn=self._cubin_sha256
+                    ):
                         saved_tuners.append((tuner, dict(tuner.__dict__)))
                         _install(tuner, self.winners[identity])
                         replaced = True
@@ -353,8 +390,9 @@ class InductorSelections:
                 combined_bindings[(id(bound), cache_key)] = entry
         was_all_frozen = all(per_bound_was_frozen)
         inventory = sorted({identity for identity, _, _ in combined_bindings.values()})
+        gathered_variants = self._gather((variant_tag, inventory))
         variants = {}
-        for variant, identities in self._gather((variant_tag, inventory)):
+        for variant, identities in gathered_variants:
             if variant in variants and variants[variant] != identities:
                 raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
             variants[variant] = identities
@@ -370,7 +408,10 @@ class InductorSelections:
                 raise
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
-        reconciled_identities = self._reconcile_identities(combined_bindings)
+        reconciled_identities = self._reconcile_identities(
+            combined_bindings,
+            inventories=[identities for _, identities in gathered_variants],
+        )
         local_bound_modified = tuple(
             (not was_frozen) or installed or bool(identities & reconciled_identities)
             for was_frozen, installed, identities in zip(
@@ -398,8 +439,10 @@ class InductorSelections:
         actual, failure = {}, None
         try:
             for identity, _, tuner in combined_bindings.values():
-                selected = _selected(tuner)
-                actual[identity] = vars(selected.config), selected.kernel.cubin_raw
+                result, raw = _selected_for_read(tuner)
+                actual[identity] = vars(result.config), _CubinDigest(
+                    self._cubin_sha256(raw, cache=result.kernel.cubin_raw is raw)
+                )
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
@@ -428,44 +471,56 @@ class InductorSelections:
         )
         return self._warm_bounds(bounds, run_fn, warmup, variant_tag=variant_tag, before_run=before_run)
 
-    def _reconcile_identities(self, bindings):
+    def _reconcile_identities(self, bindings, inventories=None):
         import torch.distributed as dist
 
         local = {identity: tuner for identity, _, tuner in bindings.values()}
-        inventories = self._gather(sorted(local))
+        if inventories is None:
+            inventories = self._gather(sorted(local))
         owners = {}
         for rank, identities in enumerate(inventories):
             for identity in identities:
                 if identity not in self.winners:
                     owners.setdefault(identity, rank)
-        me = 0 if self.coordinator is None else self.coordinator.ranks.index(dist.get_rank())
-        payload, failure = {}, None
-        try:
-            for identity, owner in owners.items():
-                if owner == me:
-                    selected = _selected(local[identity])
-                    payload[identity] = (
-                        pickle.dumps(selected),
-                        (vars(selected.config), selected.kernel.cubin_raw),
-                    )
-        except Exception as error:
-            failure = f"{type(error).__name__}: {error}"
-        self._check(failure)
-        for owner in sorted(set(owners.values())):
-            message = [payload if owner == me else None]
-            if self.coordinator is not None:
-                dist.broadcast_object_list(message, src=self.coordinator.ranks[owner],
-                                           group=self.coordinator.group)
-            for identity, (encoded, winner_key) in message[0].items():
-                self.winners[identity] = encoded
-                self.winner_keys[identity] = winner_key
+        if owners:
+            me = 0 if self.coordinator is None else self.coordinator.ranks.index(dist.get_rank())
+            payload, failure = {}, None
+            try:
+                for identity, owner in owners.items():
+                    if owner == me:
+                        live_tuner = local[identity]
+                        selected = _selected(live_tuner)
+                        live_raw = live_tuner.compile_results[0].kernel.cubin_raw
+                        payload[identity] = (
+                            pickle.dumps(selected),
+                            (
+                                vars(selected.config),
+                                _CubinDigest(
+                                    self._cubin_sha256(
+                                        selected.kernel.cubin_raw,
+                                        cache=live_raw is selected.kernel.cubin_raw,
+                                    )
+                                ),
+                            ),
+                        )
+            except Exception as error:
+                failure = f"{type(error).__name__}: {error}"
+            self._check(failure)
+            for owner in sorted(set(owners.values())):
+                message = [payload if owner == me else None]
+                if self.coordinator is not None:
+                    dist.broadcast_object_list(message, src=self.coordinator.ranks[owner],
+                                               group=self.coordinator.group)
+                for identity, (encoded, winner_key) in message[0].items():
+                    self.winners[identity] = encoded
+                    self.winner_keys[identity] = winner_key
         changed = set()
         failure = None
         try:
             for identity in set(local) | set(owners):
                 winner_key = self.winner_keys.get(identity)
                 for tuner in self.instances.get(identity, {}).values():
-                    if not _tuner_matches_winner(tuner, winner_key):
+                    if not _tuner_matches_winner(tuner, winner_key, digest_fn=self._cubin_sha256):
                         _install(tuner, self.winners[identity])
                         changed.add(identity)
         except Exception as error:
@@ -493,14 +548,16 @@ class InductorSelections:
             from .aot import _serialized_invocations
 
             device, = graph.device_idxs
-            selected = [(identity, _selected(tuner)) for identity, _, tuner in bindings.values()]
+            selected = [(identity, *_selected_for_read(tuner)) for identity, _, tuner in bindings.values()]
             description = (backend.signature,
                 tuple((item.index, item.view, item.region) for item in backend.inputs),
                 _serialized_invocations(backend.invocations))
             description = tree_map(lambda value: torch.device(value.type)
                                    if isinstance(value, torch.device) else value, description)
             bound.execution_identity = _execution_identity(self.source_identity, graph.source_code, device,
-                ((identity, vars(result.config), result.kernel.cubin_raw) for identity, result in selected),
+                ((identity, vars(result.config),
+                  _CubinDigest(self._cubin_sha256(raw, cache=result.kernel.cubin_raw is raw)))
+                 for identity, result, raw in selected),
                 description)
 
     def release(self, bound):
@@ -512,3 +569,15 @@ class InductorSelections:
                 instances.pop(id(tuner), None)
         if not self.forwards:
             self.instances.clear()
+            self._cubin_digests.clear()
+        elif self._cubin_digests:
+            live_ids = {
+                id(raw)
+                for _, _, active_bindings in self.forwards.values()
+                for _, _, tuner in active_bindings.values()
+                for result in getattr(tuner, "compile_results", ())
+                if type(raw := getattr(getattr(result, "kernel", None), "cubin_raw", None)) is bytes
+            }
+            for key in tuple(self._cubin_digests):
+                if key not in live_ids:
+                    self._cubin_digests.pop(key, None)

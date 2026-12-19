@@ -246,7 +246,7 @@ def _rank_warmup_order(rank, store, root, output):
             def warm(self, bound, warmup, before_run=None):
                 warmed.append(bound.owner.name)
 
-            def freeze(self, bound):
+            def freeze(self, bound, *, update_serialized=True):
                 pass
 
             def release(self, bound):
