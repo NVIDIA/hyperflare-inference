@@ -80,10 +80,11 @@
     and the desktop application on Windows, where flare/src/mdns.rs is
     type-checked only. See api.md#mdns-advertisement.
 
-[ ] Orbit Phase 2 hardware qualification: extend `FABRIC_CHECK` with direct
-    RDMA one-shot queue-pair rail exercise on RoCE hardware
-    and qualify end-to-end `flare orbit prepare` signed TP4 export + serving on
-    a multi-node GPU cluster.
+[ ] Orbit Phase 2 hardware qualification: qualify direct-rail RDMA
+    `FABRIC_CHECK` and hardware transit forwarding on 3- to 4-node RoCE
+    clusters, and qualify end-to-end `flare orbit prepare` signed TP4 export +
+    serving on a multi-node GPU cluster (2-host GB10 dual-rail RoCEv2
+    `FABRIC_CHECK` direct RDMA one-shot QP exercise is qualified).
 
 [ ] Validate the unbuffered Windows core guard and parallel disk workers with
     complete DeepSeek Engram serving and with complete Qwen PLE serving;
