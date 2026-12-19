@@ -201,7 +201,11 @@ fn named_selection_only_filters_tools_and_none_restores_a_text_turn() {
             "tool_choice":"auto"})).unwrap();
         assert_eq!(named.rendered_prompt, selected.rendered_prompt, "{encoder:?}");
         assert_eq!(named.prompt.tokens, selected.prompt.tokens);
-        assert!(named.prompt.grammar.is_none());
+        assert_eq!(
+            named.prompt.grammar.is_some(),
+            encoder != PromptEncoder::Jinja,
+            "{encoder:?}: named selection grammar presence"
+        );
         assert!(named.rendered_prompt.contains("Previous result"));
         assert_eq!(named.output.content.tools.len(), 1);
         assert_eq!(named.output.content.tools[0]["function"]["name"], "lookup");
@@ -720,6 +724,368 @@ fn required_and_named_tools_keep_the_thinking_prompt() {
     }
 }
 
+#[test]
+fn non_strict_deepseek_required_and_named_tool_choice_compile_dsml_grammars() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let f = Fixture::new(encoder);
+        let (block, invoke, parameter) = if encoder == PromptEncoder::DeepseekV4 {
+            ("tool_calls", "invoke", "parameter")
+        } else {
+            (" calls", " invoke", " parameter")
+        };
+        let tools = json!([
+            {"type":"function","function":{"name":"calculator",
+                "parameters":{"type":"object","properties":{"expression":{"type":"string"}}}}},
+            {"type":"function","function":{"name":"other",
+                "parameters":{"type":"object","properties":{"expression":{"type":"string"}}}}}
+        ]);
+        let call = |name: &str, value: &str| format!(
+            "<｜DSML｜{block}><｜DSML｜{invoke} name=\"{name}\"><｜DSML｜{parameter} name=\"expression\" string=\"true\">{value}</｜DSML｜{parameter}></｜DSML｜{invoke}></｜DSML｜{block}>"
+        );
+        let calculator_call = call("calculator", "7 * 8");
+        let other_call = call("other", "3 + 4");
+        let undeclared_call = call("undeclared_helper", "1");
+        let two_invokes = format!(
+            "<｜DSML｜{block}><｜DSML｜{invoke} name=\"calculator\"><｜DSML｜{parameter} name=\"expression\" string=\"true\">1</｜DSML｜{parameter}></｜DSML｜{invoke}><｜DSML｜{invoke} name=\"other\"><｜DSML｜{parameter} name=\"expression\" string=\"true\">2</｜DSML｜{parameter}></｜DSML｜{invoke}></｜DSML｜{block}>"
+        );
+
+        for thinking in [
+            json!({}),
+            json!({"chat_template_kwargs":{"enable_thinking":true}}),
+            json!({"chat_template_kwargs":{"thinking_mode":"thinking"}}),
+        ] {
+            let with_thinking = |base: Value| -> Value {
+                let mut object = base.as_object().unwrap().clone();
+                object.extend(thinking.as_object().unwrap().clone());
+                Value::Object(object)
+            };
+            let automatic_opts = with_thinking(json!({"tools": tools, "tool_choice": "auto"}));
+            let required_opts = with_thinking(json!({"tools": tools, "tool_choice": "required"}));
+            let automatic = f.prepare(automatic_opts).unwrap();
+            let required = f.prepare(required_opts.clone()).unwrap();
+            assert_eq!(required.rendered_prompt, automatic.rendered_prompt, "{encoder:?} {thinking}");
+            assert_eq!(required.prompt.tokens, automatic.prompt.tokens, "{encoder:?} {thinking}");
+            assert_eq!(required.output.content.start, OutputStart::Reasoning);
+            assert!(required.prompt.grammar.is_some(), "{encoder:?} {thinking}");
+            assert!(
+                required.output.content.tools.iter().all(|tool| {
+                    tool["function"]["strict"].as_bool() != Some(true)
+                }),
+                "{encoder:?} {thinking}: non-strict tools were promoted to strict buffering"
+            );
+
+            let prefix = "Thinking.</think>";
+            assert!(f.accepts(required_opts.clone(), &format!("{prefix}{calculator_call}")));
+            assert!(f.accepts(required_opts.clone(), &format!("{prefix}\n\n{calculator_call}")));
+            assert!(!f.accepts(required_opts.clone(), &format!("{prefix}7 times 8 is 56.")));
+            assert!(!f.accepts(
+                required_opts.clone(),
+                &format!("{prefix}7 times 8 is 56.\n\n{calculator_call}")
+            ));
+            assert!(!f.accepts(required_opts.clone(), &format!("{prefix}{undeclared_call}")));
+            assert!(
+                f.accepts(required_opts.clone(), &format!("{prefix}{two_invokes}")),
+                "{encoder:?} {thinking}: parallel calls must remain allowed by default"
+            );
+
+            let single_opts = with_thinking(json!({
+                "tools": tools,
+                "tool_choice": "required",
+                "parallel_tool_calls": false
+            }));
+            assert!(f.accepts(single_opts.clone(), &format!("{prefix}{calculator_call}")));
+            assert!(
+                !f.accepts(single_opts, &format!("{prefix}{two_invokes}")),
+                "{encoder:?} {thinking}: parallel_tool_calls=false accepted two invokes"
+            );
+
+            let named_opts = with_thinking(json!({
+                "tools": tools,
+                "tool_choice": {"type":"function","function":{"name":"calculator"}}
+            }));
+            let named = f.prepare(named_opts.clone()).unwrap();
+            let single_auto = f.prepare(with_thinking(json!({
+                "tools": [tools[0].clone()],
+                "tool_choice": "auto"
+            }))).unwrap();
+            assert!(named.prompt.grammar.is_some(), "{encoder:?} {thinking}");
+            assert_eq!(named.rendered_prompt, single_auto.rendered_prompt, "{encoder:?} {thinking}");
+            assert_eq!(named.prompt.tokens, single_auto.prompt.tokens, "{encoder:?} {thinking}");
+            assert_eq!(named.output.content.tools.len(), 1);
+            assert_eq!(named.output.content.tools[0]["function"]["name"], "calculator");
+            assert!(f.accepts(named_opts.clone(), &format!("{prefix}{calculator_call}")));
+            assert!(!f.accepts(named_opts.clone(), &format!("{prefix}{other_call}")));
+            assert!(!f.accepts(
+                named_opts.clone(),
+                &format!("{prefix}7 times 8 is 56.\n\n{calculator_call}")
+            ));
+        }
+
+        let chat = json!({"chat_template_kwargs":{"thinking_mode":"chat"}});
+        let with_chat = |base: Value| -> Value {
+            let mut object = base.as_object().unwrap().clone();
+            object.extend(chat.as_object().unwrap().clone());
+            Value::Object(object)
+        };
+        let chat_required_opts = with_chat(json!({"tools": tools, "tool_choice": "required"}));
+        let chat_required = f.prepare(chat_required_opts).unwrap();
+        assert_eq!(chat_required.output.content.start, OutputStart::ToolBody, "{encoder:?}");
+        assert!(chat_required.prompt.grammar.is_none(), "{encoder:?}");
+
+        let chat_named_opts = with_chat(json!({
+            "tools": tools,
+            "tool_choice": {"type":"function","function":{"name":"calculator"}}
+        }));
+        let chat_named = f.prepare(chat_named_opts.clone()).unwrap();
+        assert!(chat_named.prompt.grammar.is_some(), "{encoder:?}");
+        assert!(f.accepts(chat_named_opts.clone(), &calculator_call));
+        assert!(!f.accepts(chat_named_opts.clone(), "7 times 8 is 56."));
+        assert!(!f.accepts(
+            chat_named_opts.clone(),
+            &format!("7 times 8 is 56.\n\n{calculator_call}")
+        ));
+
+        for thinking in [
+            json!({}),
+            json!({"chat_template_kwargs":{"enable_thinking":true}}),
+            json!({"chat_template_kwargs":{"thinking_mode":"thinking"}}),
+            json!({"chat_template_kwargs":{"thinking_mode":"chat"}}),
+        ] {
+            let mut options = json!({
+                "tools": [tools[0].clone()],
+                "tool_choice": "auto"
+            });
+            options.as_object_mut().unwrap().extend(thinking.as_object().unwrap().clone());
+            let automatic = f.prepare(options).unwrap();
+            assert!(automatic.prompt.grammar.is_none(), "{encoder:?} {thinking}");
+        }
+
+        let stop_id = f.frontend.tokenizer().token_to_id("</think>").unwrap();
+        for extra in [
+            json!({"tools": tools, "tool_choice": "required", "ignore_eos": true}),
+            json!({"tools": tools, "tool_choice": "required", "stop_token_ids": [stop_id]}),
+        ] {
+            let request = f.prepare(extra).unwrap();
+            assert!(request.prompt.grammar.is_none(), "{encoder:?}");
+        }
+    }
+}
+
+#[test]
+fn non_wire_identifier_tool_names_skip_dsml_required_and_named_grammar() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let f = Fixture::new(encoder);
+        for name in [
+            "weird\"name".to_owned(),
+            "weird name".to_owned(),
+            "weird<name>".to_owned(),
+            "weird｜name".to_owned(),
+            "a".repeat(257),
+        ] {
+            let tools = json!([
+                {"type":"function","function":{"name": name, "parameters":{"type":"object"}}}
+            ]);
+            for tool_choice in [
+                json!("required"),
+                json!({"type":"function","function":{"name": name}}),
+            ] {
+                let request = f
+                    .prepare(json!({"tools": tools, "tool_choice": tool_choice}))
+                    .unwrap();
+                assert!(
+                    request.prompt.grammar.is_none(),
+                    "{encoder:?} {name:?} {tool_choice}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_strict_deepseek_required_and_named_tool_choice_keep_lark_grammar() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let f = Fixture::new(encoder);
+        let tools = json!([
+            {"type":"function","function":{"name":"calculator",
+                "parameters":{"type":"object","properties":{"expression":{"type":"string"}}}}}
+        ]);
+        for tool_choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"calculator"}}),
+        ] {
+            let options = json!({
+                "tools": tools,
+                "tool_choice": tool_choice,
+                "grammar": "start: /yes/"
+            });
+            let request = f.prepare(options.clone()).unwrap();
+            assert!(request.prompt.grammar.is_some(), "{encoder:?} {tool_choice}");
+            assert!(
+                f.accepts(options.clone(), "Thinking.</think>yes"),
+                "{encoder:?} {tool_choice}"
+            );
+            assert!(
+                !f.accepts(options.clone(), "Thinking.</think>maybe"),
+                "{encoder:?} {tool_choice}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_strict_deepseek_required_and_named_tool_choice_validate_structured_output() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let f = Fixture::new(encoder);
+        let (block, invoke, parameter) = if encoder == PromptEncoder::DeepseekV4 {
+            ("tool_calls", "invoke", "parameter")
+        } else {
+            (" calls", " invoke", " parameter")
+        };
+        let tools = json!([
+            {"type":"function","function":{"name":"calculator",
+                "parameters":{"type":"object","properties":{"expression":{"type":"string"}}}}}
+        ]);
+        let call = format!(
+            "<｜DSML｜{block}><｜DSML｜{invoke} name=\"calculator\"><｜DSML｜{parameter} name=\"expression\" string=\"true\">7 * 8</｜DSML｜{parameter}></｜DSML｜{invoke}></｜DSML｜{block}>"
+        );
+        let schema = json!({
+            "type":"object",
+            "properties":{"answer":{"type":"string"}},
+            "required":["answer"],
+            "additionalProperties":false
+        });
+        for tool_choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"calculator"}}),
+        ] {
+            for response_format in [
+                json!({"type":"json_object"}),
+                json!({"type":"json_schema","json_schema":{
+                    "name":"answer","strict":true,"schema":schema.clone()
+                }}),
+            ] {
+                let options = json!({
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                    "response_format": response_format
+                });
+                let request = f.prepare(options.clone()).unwrap();
+                assert!(request.prompt.grammar.is_some(), "{encoder:?} {tool_choice}");
+                assert!(
+                    !f.accepts(options.clone(), "Thinking.</think>{\"answer\":\"42\"}"),
+                    "{encoder:?} {tool_choice}: direct JSON answer must be rejected"
+                );
+                assert!(
+                    f.accepts(options.clone(), &format!("Thinking.</think>{call}")),
+                    "{encoder:?} {tool_choice}: declared DSML call must be accepted"
+                );
+            }
+            for (invalid_schema, expected_error) in [
+                (
+                    json!({"type":"object","dependentRequired":{"answer":["answer"]}}),
+                    "unsupported JSON-schema keyword",
+                ),
+                (
+                    json!({
+                        "type":"object",
+                        "properties":{"answer":{"type":"string","format":"not-a-format"}},
+                        "required":["answer"],
+                        "additionalProperties":false
+                    }),
+                    "strict tool JSON schema",
+                ),
+            ] {
+                let options = json!({
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                    "response_format":{"type":"json_schema","json_schema":{
+                        "name":"answer","strict":true,"schema":invalid_schema
+                    }}
+                });
+                let error = match f.prepare(options) {
+                    Ok(_) => panic!("{encoder:?} {tool_choice}: invalid schema was admitted"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(
+                    error.contains(expected_error),
+                    "{encoder:?} {tool_choice}: unexpected error {error}"
+                );
+            }
+        }
+        let large_schema = json!({
+            "type":"object",
+            "properties":{"answer":{"type":"string"}},
+            "required":["answer"],
+            "additionalProperties":false,
+            "description":"x".repeat(261_500)
+        });
+        for tool_choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"calculator"}}),
+        ] {
+            let options = json!({
+                "tools": tools,
+                "tool_choice": tool_choice,
+                "response_format":{"type":"json_schema","json_schema":{
+                    "name":"answer","strict":true,"schema":large_schema.clone()
+                }}
+            });
+            let request = f.prepare(options).unwrap();
+            assert!(
+                request.prompt.grammar.is_some(),
+                "{encoder:?} {tool_choice}: large valid schema must compile"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_deepseek_required_and_named_tool_choice_reject_pre_tool_prose() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let f = Fixture::new(encoder);
+        let (block, invoke, parameter) = if encoder == PromptEncoder::DeepseekV4 {
+            ("tool_calls", "invoke", "parameter")
+        } else {
+            (" calls", " invoke", " parameter")
+        };
+        let call = format!(
+            "<｜DSML｜{block}><｜DSML｜{invoke} name=\"calculator\"><｜DSML｜{parameter} name=\"expression\" string=\"true\">7 * 8</｜DSML｜{parameter}></｜DSML｜{invoke}></｜DSML｜{block}>"
+        );
+        let tools = json!([
+            {"type":"function","function":{
+                "name":"calculator",
+                "strict":true,
+                "parameters":{
+                    "type":"object",
+                    "properties":{"expression":{"type":"string"}},
+                    "required":["expression"],
+                    "additionalProperties":false
+                }
+            }},
+            {"type":"function","function":{"name":"other",
+                "parameters":{"type":"object","properties":{"expression":{"type":"string"}}}}}
+        ]);
+        let single = format!("Thinking.</think>{call}");
+        let spaced = format!("Thinking.</think>\n\n{call}");
+        let prose_prefix = format!("Thinking.</think>7 times 8 is 56.{call}");
+        for tool_choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"calculator"}}),
+        ] {
+            let options = json!({"tools": tools, "tool_choice": tool_choice});
+            let request = f.prepare(options.clone()).unwrap();
+            assert!(request.prompt.grammar.is_some(), "{encoder:?} {tool_choice}");
+            assert!(!f.accepts(options.clone(), &prose_prefix), "{encoder:?} {tool_choice}");
+            assert!(f.accepts(options.clone(), &single), "{encoder:?} {tool_choice}");
+            assert!(f.accepts(options.clone(), &spaced), "{encoder:?} {tool_choice}");
+        }
+        let automatic = json!({"tools": tools, "tool_choice": "auto"});
+        assert!(f.accepts(
+            automatic,
+            &format!("Thinking.</think>Checking weather.\n\n{call}")
+        ), "{encoder:?}");
+    }
+}
 
 #[test]
 fn strict_function_tools_constrain_dsml_for_v4_and_v41_and_parse_end_to_end() {

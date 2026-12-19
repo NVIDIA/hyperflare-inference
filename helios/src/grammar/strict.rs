@@ -53,6 +53,7 @@ pub(crate) struct ToolGrammarPlan<'a> {
     pub single_call: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum AnswerConstraint<'a> {
     JsonObject,
     Json(&'a Value),
@@ -63,7 +64,7 @@ fn grammar_err(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Grammar, message.into())
 }
 
-fn valid_wire_ident(name: &str) -> bool {
+pub(crate) fn valid_wire_ident(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
         && !name.chars().any(|c| {
@@ -2930,11 +2931,20 @@ impl GrammarCompiler {
         };
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
-        if !has_structured_answer && !plan.require_call {
-            push_plain_answer_subgrammar(self, &mut subgrammars, &[dsml_str.as_str()], &[*dsml_id]);
-        }
+        let has_structured_answer = if plan.require_call {
+            self.prepare_answer_subgrammar(answer_constraint, true, &mut Vec::new())?;
+            if let Some(AnswerConstraint::Json(schema)) = answer_constraint {
+                self.compile_json_schema_text(schema)?;
+            }
+            false
+        } else {
+            let has_structured_answer =
+                self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+            if !has_structured_answer {
+                push_plain_answer_subgrammar(self, &mut subgrammars, &[dsml_str.as_str()], &[*dsml_id]);
+            }
+            has_structured_answer
+        };
 
         let close_block = format!(
             "\"</\" <[{dsml_id}]> {}",
@@ -3116,7 +3126,7 @@ impl GrammarCompiler {
             "\"<\" <[{dsml_id}]> {}",
             serde_json::to_string(&format!("{block_tag}>")).unwrap()
         );
-        if has_structured_answer {
+        if has_structured_answer || plan.require_call {
             rules.push_str(&format!("tools_entry: {open_block_tok} tool_after_open\n"));
         } else {
             let forbid = serde_json::to_string(dsml_str).unwrap();
@@ -6839,6 +6849,93 @@ mod tests {
         replay(
             "local CPU temperature source search",
             &"r".repeat(385),
+            false,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to DeepSeek-V4.1-Flash"]
+    fn ds41_checkpoint_free_dsml_required_and_named_replay() {
+        let snapshot = std::path::PathBuf::from(
+            std::env::var_os("FLARE_DEEPSEEK_TEST_SNAPSHOT")
+                .expect("FLARE_DEEPSEEK_TEST_SNAPSHOT is required"),
+        );
+        let tokenizer = tokenizers::Tokenizer::from_file(snapshot.join("tokenizer.json")).unwrap();
+        assert_eq!(tokenizer.get_vocab_size(true), 129_280);
+        assert_eq!(tokenizer.token_to_id("｜DSML｜"), Some(128_825));
+
+        let delimiters = [(128_825, "｜DSML｜".to_owned())];
+        let compiler = GrammarCompiler::new(&tokenizer, 129_280, &[1], &delimiters).unwrap();
+        let envelope = OutputEnvelope {
+            recipient: None,
+            reasoning_end: Some("</think>".into()),
+            tool: Some(("<｜DSML｜ calls>".into(), "</｜DSML｜ calls>".into())),
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "calculator".into(),
+                constraint: ToolConstraint::Free,
+            }],
+            syntax: Some((ToolParserKind::Dsml, 0, " ".into())),
+            dsml_token: Some((128_825, "｜DSML｜".into())),
+            allow_undeclared: false,
+            require_call: true,
+            single_call: false,
+        };
+
+        let replay = |text: &str, accepted: bool| {
+            let encoded = tokenizer.encode(text, false).unwrap();
+            let mut tokens = encoded.get_ids().to_vec();
+            tokens.push(1);
+            let mut grammar = compiler
+                .compile_presented_strict_tools(None, Some(&envelope), &plan, None)
+                .unwrap();
+            let rejection = tokens.into_iter().enumerate().find_map(|(at, token)| {
+                grammar.advance(token).err().map(|error| (at, token, error))
+            });
+            if accepted {
+                assert!(
+                    rejection.is_none(),
+                    "valid replay rejected at {rejection:?} for {text:?}"
+                );
+                assert!(grammar.is_stopped());
+            } else {
+                assert!(rejection.is_some(), "invalid replay was accepted: {text:?}");
+            }
+        };
+
+        // Valid thinking + declared free DSML tool call (R2/R4/R5).
+        replay(
+            "Need to compute 7 * 8.</think><｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"calculator\">\n\
+             <｜DSML｜ parameter name=\"expression\" string=\"true\">7 * 8</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>",
+            true,
+        );
+        // Plain prose answer after </think> must be rejected.
+        replay("Need to compute 7 * 8.</think>The answer is 56.", false);
+        // Pre-tool prose before <｜DSML｜ calls> must be rejected.
+        replay(
+            "Need to compute 7 * 8.</think>Calling calculator now: <｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"calculator\">\n\
+             <｜DSML｜ parameter name=\"expression\" string=\"true\">7 * 8</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>",
+            false,
+        );
+        // Undeclared tool name under named/required must be rejected.
+        replay(
+            "Need to compute 7 * 8.</think><｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"other_tool\">\n\
+             <｜DSML｜ parameter name=\"x\" string=\"true\">1</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>",
             false,
         );
     }
