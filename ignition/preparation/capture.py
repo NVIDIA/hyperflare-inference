@@ -684,14 +684,87 @@ def _stream_handle(stream):
     return int(handle) if isinstance(handle, int) else 0
 
 
+_PHASE_EXCLUSIVE_GRAPH_KINDS = frozenset(
+    {
+        "prefill",
+        "terminal_prefill",
+        "scored_prefill",
+        "mixed",
+        "vision",
+        "audio_encode",
+        "diffusion_encode",
+    }
+)
+
+
+def _is_storage_graph_pool(warmup_storage, pool):
+    if warmup_storage is None:
+        return False
+    graph_pool = getattr(warmup_storage, "graph_pool", None)
+    if graph_pool is None:
+        return False
+    if pool is graph_pool:
+        return True
+    pool_id = _pool_id(pool)
+    graph_pool_id = _pool_id(graph_pool)
+    return pool_id is not None and pool_id == graph_pool_id
+
+
+def _pool_cache_key(pool):
+    pool_id = _pool_id(pool)
+    return ("id", pool_id) if pool_id is not None else ("object", id(pool))
+
+
+def _resolve_capture_pools(names, signatures, *, warmup_storage, pool, split_phase_pools=False):
+    """Route phase-exclusive graphs to ``prefill_graph_pool`` when opt-in splitting applies.
+
+    Splitting activates only when ``split_phase_pools`` is true,
+    ``warmup_storage`` supplies ``prefill_graph_pool()``, ``pool`` names
+    ``warmup_storage.graph_pool`` (either the ``MemPool`` object or its ``id``
+    tuple), and ``names`` includes at least one phase-exclusive kind together
+    with either a resident kind or an already-created ``_prefill_graph_pool``
+    from an earlier split call. Default single-pool, single-kind, synthetic,
+    trial-pool, and benchmark captures keep the caller's single ``pool``
+    unchanged without creating an empty second pool.
+    """
+    if not split_phase_pools or not _is_storage_graph_pool(warmup_storage, pool):
+        return {name: pool for name in names}, ()
+    prefill_factory = getattr(warmup_storage, "prefill_graph_pool", None)
+    if not callable(prefill_factory):
+        return {name: pool for name in names}, ()
+    phase_exclusive = {
+        name
+        for name in names
+        if getattr(signatures[name], "kind", None) in _PHASE_EXCLUSIVE_GRAPH_KINDS
+    }
+    has_existing_prefill_pool = getattr(warmup_storage, "_prefill_graph_pool", None) is not None
+    if not phase_exclusive or (
+        len(phase_exclusive) == len(names) and not has_existing_prefill_pool
+    ):
+        return {name: pool for name in names}, ()
+    prefill_pool_obj = prefill_factory()
+    prefill_pool_arg = prefill_pool_obj.id if isinstance(pool, tuple) else prefill_pool_obj
+    pool_by_name = {
+        name: (prefill_pool_arg if name in phase_exclusive else pool)
+        for name in names
+    }
+    return pool_by_name, (prefill_pool_obj,)
+
+
 def _should_trim_cublas_workspaces(warmup_storage, pool):
     if warmup_storage is None:
         return False
     if not callable(getattr(warmup_storage, "cublas_workspace_pool", None)):
         return False
     pool_id = _pool_id(pool)
-    graph_pool_id = _pool_id(getattr(warmup_storage, "graph_pool", None))
-    return pool_id is not None and pool_id == graph_pool_id
+    if pool_id is None:
+        return False
+    graph_pool_ids = {
+        pid
+        for attr in ("graph_pool", "_prefill_graph_pool")
+        if (pid := _pool_id(getattr(warmup_storage, attr, None))) is not None
+    }
+    return pool_id in graph_pool_ids
 
 
 def _cuda_memory_snapshot(device):
@@ -743,7 +816,13 @@ def _allowed_cublas_scan_pools(warmup_storage, pool):
         normalized = _pool_id(pid)
         if normalized is not None:
             allowed.add(normalized)
-    for attr in ("graph_pool", "_warmup_pool", "_cublas_workspace_pool", "_retention_pool"):
+    for attr in (
+        "graph_pool",
+        "_prefill_graph_pool",
+        "_warmup_pool",
+        "_cublas_workspace_pool",
+        "_retention_pool",
+    ):
         normalized = _pool_id(getattr(warmup_storage, attr, None))
         if normalized is not None:
             allowed.add(normalized)
@@ -879,11 +958,12 @@ def _has_live_captured_workspaces(device, pool, warmup_storage=None, *, snapshot
     pool_segs = _pool_segments(pool, device=device, snapshot=snapshot)
     if pool_segs is None or bool(pool_segs):
         return True
-    ws_pool = getattr(warmup_storage, "_cublas_workspace_pool", None)
-    if ws_pool is not None:
-        ws_segs = _pool_segments(ws_pool, device=device, snapshot=snapshot)
-        if ws_segs is None or bool(ws_segs):
-            return True
+    for attr in ("graph_pool", "_prefill_graph_pool", "_cublas_workspace_pool"):
+        extra_pool = getattr(warmup_storage, attr, None)
+        if extra_pool is not None:
+            extra_segs = _pool_segments(extra_pool, device=device, snapshot=snapshot)
+            if extra_segs is None or bool(extra_segs):
+                return True
     device_index = target.index if target.index is not None else torch.cuda.current_device()
     trial_pools = getattr(warmup_storage, "_trial_graph_pools", None)
     tracked = _captured_cublas_pools.get(device_index)
@@ -1022,6 +1102,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      progress=None, label="Prepare serving graphs", cache_root=None, retain_graphs=False,
                      warmup_storage=None, capture_names=None, before_run=None,
                      report_catalog=True, retain_forwards=False, compile_options=None,
+                     split_phase_pools=False,
                      compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "vision")):
     """Retain compiled resources and capture with an optional b12x IPC runtime.
 
@@ -1036,6 +1117,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     separately reset groups on separate streams (see ``isolated_capture_stream``).
     ``retain_graphs`` keeps templates and executables for export when
     ``warmup_storage`` supplies external CUDA pool owners.
+    ``split_phase_pools`` (default ``False``) opts mixed catalogs captured into
+    ``warmup_storage.graph_pool`` into isolating phase-exclusive kinds
+    (``prefill``, ``terminal_prefill``, ``scored_prefill``, ``mixed``,
+    ``vision``, ``audio_encode``, ``diffusion_encode``) into
+    ``warmup_storage.prefill_graph_pool()`` with independent per-pool priming.
     ``before_run`` restores caller-owned trial inputs outside compiled warmup
     and graph capture; it is unused for the ordinary serving catalog.
     ``retain_forwards`` preserves guarded Python execution for eager diagnostics.
@@ -1224,7 +1310,12 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     if capture_snapshot is None:
                         capture_snapshot = _cuda_memory_snapshot(device)
                     already_bound = set()
-                    for bound_pool in (pool, target_ws_pool):
+                    bound_pools = [pool, target_ws_pool]
+                    for attr in ("graph_pool", "_prefill_graph_pool"):
+                        extra_bound = getattr(warmup_storage, attr, None)
+                        if extra_bound is not None:
+                            bound_pools.append(extra_bound)
+                    for bound_pool in bound_pools:
                         for seg in _pool_segments(bound_pool, device=device, snapshot=capture_snapshot) or ():
                             h = int(seg.get("stream", 0) or 0)
                             if h and any(b.get("state") == "active_allocated" for b in seg.get("blocks", ())):
@@ -1237,10 +1328,26 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             scratch_pool=scratch_pool,
                         )
             ordered_names = _capture_order(names, compiled, coordinator)
-            prime_sizes = _staged_pool_prime_sizes(compiled, trim_cublas=trim_cublas)
-            pool_primed = not prime_sizes
+            pool_by_name, extra_capture_pools = _resolve_capture_pools(
+                ordered_names,
+                signatures,
+                warmup_storage=warmup_storage,
+                pool=pool,
+                split_phase_pools=split_phase_pools,
+            )
+            names_by_pool_key = {}
+            for name in ordered_names:
+                names_by_pool_key.setdefault(_pool_cache_key(pool_by_name[name]), []).append(name)
+            pending_primes = {}
+            for pool_key, pool_names in names_by_pool_key.items():
+                pool_compiled = {name: compiled[name] for name in pool_names if name in compiled}
+                prime_sizes = _staged_pool_prime_sizes(pool_compiled, trim_cublas=trim_cublas)
+                if prime_sizes:
+                    pending_primes[pool_key] = prime_sizes
             with phase(progress, label, total=len(names)) as stage:
                 for name in ordered_names:
+                    target_pool = pool_by_name[name]
+                    target_pool_key = _pool_cache_key(target_pool)
                     function = compiled.get(name, functions[name])
                     if hasattr(function, "materialize_for_capture"):
                         if before_run is not None:
@@ -1280,16 +1387,17 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             _track_capture_cooperative_policies() as coop_policies,
                             _track_capture_grammar_delivery() as grammar_trace,
                         ):
-                            with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
-                                if not pool_primed:
+                            with communication, session.capture(), torch.cuda.graph(graph, pool=target_pool, stream=stream):
+                                prime_sizes = pending_primes.get(target_pool_key)
+                                if prime_sizes:
                                     # Hold all priming allocations live together so each reserves its
-                                    # own segment before returning to the shared graph pool.
+                                    # own segment before returning to this graph pool.
                                     _primed = tuple(
                                         torch.empty((size,), dtype=torch.uint8, device=device)
                                         for size in prime_sizes
                                     )
                                     del _primed
-                                    pool_primed = True
+                                    del pending_primes[target_pool_key]
                                 function()
                         min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
                         if exporting:
@@ -1328,6 +1436,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     del function
         if graphs:
             _record_captured_pool(device, pool)
+            for extra_pool in extra_capture_pools:
+                _record_captured_pool(device, extra_pool)
             if trim_cublas:
                 ws_pool = getattr(warmup_storage, "_cublas_workspace_pool", None)
                 if ws_pool is not None:

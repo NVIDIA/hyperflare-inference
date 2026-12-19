@@ -1774,6 +1774,7 @@ mod tests {
             memory: "mapped_host".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         };
         let dynamic_host_alloc = super::super::Allocation {
             name: "host-dynamic".into(),
@@ -1786,6 +1787,7 @@ mod tests {
             memory: "mapped_host".into(),
             snapshot_spans: None,
             sizing: Some(serde_json::json!({"capacity": "KV_PAGES", "unit_bytes": 4096, "maximum": 1})),
+            disposable_scratch: false,
         };
         let dev_alloc = super::super::Allocation {
             name: "device-0".into(),
@@ -1798,6 +1800,7 @@ mod tests {
             memory: "device".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         };
         let allocs = [host_alloc, dynamic_host_alloc, dev_alloc];
         let value = serde_json::json!({
@@ -1893,6 +1896,7 @@ mod tests {
                 memory: "mapped_host".into(),
                 snapshot_spans: None,
                 sizing: None,
+                disposable_scratch: false,
             },
             super::super::Allocation {
                 name: "dev-pool".into(),
@@ -1909,6 +1913,7 @@ mod tests {
                     "unit_bytes": 2 << 20,
                     "maximum": 64
                 })),
+                disposable_scratch: false,
             },
             super::super::Allocation {
                 name: "dev-fixed".into(),
@@ -1921,6 +1926,7 @@ mod tests {
                 memory: "device".into(),
                 snapshot_spans: None,
                 sizing: None,
+                disposable_scratch: false,
             },
         ];
         let min_ctrl = helios_core::async_transfer::required_control_bytes(64, 32).unwrap();
@@ -2268,6 +2274,7 @@ mod tests {
             memory: "device".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         };
         let input = serde_json::json!({"abi_version":6,"context":42,"device":0,"buffers":[{"name":"token","address":4128,"nbytes":4,"dtype":"int32","shape":[1],"strides":[1]}],"graphs":[{"name":"verify","kind":"speculative","handle":123,"token_capacity":3,"draft_tokens":2,"packed_token_capacity":3,"confidence_width":0}]});
         let parsed = execution(&input, &[allocation]).unwrap();
@@ -2474,6 +2481,7 @@ mod asset_tests {
             memory: "mapped_host".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         }];
         let base_execution = |metrics: serde_json::Value, metrics_count: serde_json::Value| {
             serde_json::json!({
@@ -2799,6 +2807,7 @@ mod asset_tests {
             memory: "device".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         };
         let exec_json = serde_json::json!({
             "abi_version": 6,

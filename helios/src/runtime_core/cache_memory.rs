@@ -1667,6 +1667,7 @@ mod tests {
                         address: Some(plane.address),
                         memory: Memory::Device,
                         sizing: None,
+                        disposable_scratch: false,
                     });
                 }
                 let alignments = vec![alignment; geometry.planes.len()];
@@ -1928,6 +1929,7 @@ mod tests {
                     address: Some(plane.address),
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 });
             }
             let alignments = vec![alignment; geometry.planes.len()];
@@ -2633,6 +2635,7 @@ mod tests {
                         address: Some(plane.address),
                         memory: Memory::Device,
                         sizing: None,
+                        disposable_scratch: false,
                     });
                 }
                 let alignments = vec![alignment; g.planes.len()];
@@ -2995,6 +2998,7 @@ mod tests {
                     address: Some(plane.address),
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 });
             }
             let alignments = vec![alignment; g.planes.len()];
@@ -3293,6 +3297,7 @@ mod tests {
                         maximum: count,
                         pin_in_device: !is_row && pinned_flags[idx - 1],
                     }),
+                    disposable_scratch: false,
                 });
             }
 
@@ -3615,6 +3620,7 @@ mod tests {
                     unit_bytes: row_bytes,
                     ..Default::default()
                 }),
+                disposable_scratch: false,
             });
             owner.allocate_state_rows_only(&core, rows).unwrap();
             assert!(owner.shared_cache_plan.is_some());

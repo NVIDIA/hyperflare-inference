@@ -808,12 +808,16 @@ fn allocation_json(a: &wire::Allocation, bundle: &wire::BundleIndex) -> Result<V
             Ok(entry)
         })
         .transpose()?;
-    Ok(json!({
+    let mut entry = json!({
         "name": a.name, "memory": memory.as_str_name(), "address": a.address,
         "nbytes": a.nbytes, "virtual_bytes": virtual_bytes, "alignment": a.alignment,
         "stored_bytes": stored_bytes, "sizing": sizing, "data_spans": a.data_spans,
         "payload": a.file.as_ref().and_then(|name| bundle.resources.get(name)),
-    }))
+    });
+    if a.disposable_scratch {
+        entry["disposable_scratch"] = json!(true);
+    }
+    Ok(entry)
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -1174,7 +1178,7 @@ fn payload_allocation_json(
             Ok(entry)
         })
         .transpose()?;
-    Ok(json!({
+    let mut entry = json!({
         "name": a.name,
         "memory": memory.as_str_name(),
         "address": a.address,
@@ -1185,7 +1189,11 @@ fn payload_allocation_json(
         "sizing": sizing,
         "data_spans": data_spans,
         "payload": a.file.as_ref().and_then(|name| core.resources.get(name)),
-    }))
+    });
+    if a.disposable_scratch {
+        entry["disposable_scratch"] = json!(true);
+    }
+    Ok(entry)
 }
 
 #[cfg(test)]
@@ -1369,6 +1377,7 @@ mod tests {
                 address: None,
                 memory: memory as i32,
                 sizing,
+                disposable_scratch: false,
             }
         };
         let bundle = wire::BundleIndex {
@@ -1582,6 +1591,7 @@ mod tests {
                             minimum: 0,
                             pin_in_device: false,
                         }),
+                        disposable_scratch: false,
                     },
                     wire::Allocation {
                         name: "aux_device_pool".into(),
@@ -1599,6 +1609,7 @@ mod tests {
                             minimum: 0,
                             pin_in_device: false,
                         }),
+                        disposable_scratch: false,
                     },
                 ],
                 execution: Some(wire::Execution {
@@ -1856,6 +1867,7 @@ mod tests {
                 memory: CoreMemory::Device,
                 sizing: None,
                 sources: vec![],
+                disposable_scratch: false,
             }],
             modules: vec![],
             functions: vec![],
@@ -2069,5 +2081,106 @@ mod tests {
             ext_repos[0]["commit_sha"],
             "0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn describe_emits_disposable_scratch_only_when_true_in_both_formats() {
+        let bundle = wire::BundleIndex {
+            architecture: vec![12, 0],
+            allocations: vec![
+                wire::Allocation {
+                    name: "weights".into(),
+                    nbytes: 4096,
+                    alignment: 256,
+                    address: Some(0x8000_0000),
+                    memory: Memory::Device as i32,
+                    ..Default::default()
+                },
+                wire::Allocation {
+                    name: "scratch".into(),
+                    nbytes: 8192,
+                    alignment: 256,
+                    address: Some(0x8000_2000),
+                    memory: Memory::Device as i32,
+                    disposable_scratch: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let legacy = rank_json(
+            0,
+            &bundle,
+            InspectionOptions {
+                memory_map: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let legacy_allocs = legacy["memory_map"]["allocations"].as_array().unwrap();
+        assert!(legacy_allocs[0].get("disposable_scratch").is_none());
+        assert_eq!(legacy_allocs[1]["disposable_scratch"], true);
+
+        let core = Core {
+            resources: Default::default(),
+            architecture: [12, 0],
+            allocations: vec![
+                crate::runtime_core::format::Allocation {
+                    name: "weights".into(),
+                    nbytes: 4096,
+                    alignment: 256,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x8000_0000),
+                    memory: crate::runtime_core::format::Memory::Device,
+                    sizing: None,
+                    disposable_scratch: false,
+                },
+                crate::runtime_core::format::Allocation {
+                    name: "scratch".into(),
+                    nbytes: 8192,
+                    alignment: 256,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x8000_2000),
+                    memory: crate::runtime_core::format::Memory::Device,
+                    sizing: None,
+                    disposable_scratch: true,
+                },
+            ],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: crate::runtime_core::format::Context {
+                flags: 0,
+                cache: 0,
+                limits: vec![],
+            },
+            events: vec![],
+            external_extents: vec![],
+            strided_initializers: vec![],
+        };
+        let body = pwire::RankBody::default();
+        let locations = pwire::LocationSet::default();
+        let payload = payload_rank_json(
+            &[12, 0],
+            &body,
+            &core,
+            &locations,
+            InspectionOptions {
+                memory_map: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let payload_allocs = payload["memory_map"]["allocations"].as_array().unwrap();
+        assert!(payload_allocs[0].get("disposable_scratch").is_none());
+        assert_eq!(payload_allocs[1]["disposable_scratch"], true);
     }
 }

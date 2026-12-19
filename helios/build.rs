@@ -66,6 +66,7 @@ fn main() {
             .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
             .field_attribute(".flare.runtime.Sizing.pin_in_device", "#[serde(default)]")
             .field_attribute(".flare.runtime.HistoryRegion.replicated", "#[serde(default)]")
+            .field_attribute(".flare.runtime.Allocation.disposable_scratch", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.args_marker", "#[serde(default)]")
@@ -107,6 +108,7 @@ fn main() {
             .field_attribute(".flare.core.StridedField.inner_count", "#[serde(default)]")
             .field_attribute(".flare.core.StridedField.inner_source_stride", "#[serde(default)]")
             .field_attribute(".flare.core.StridedField.inner_destination_stride", "#[serde(default)]")
+            .field_attribute(".flare.core.Allocation.disposable_scratch", "#[serde(default)]")
             .extern_path(".flare.runtime", "crate::runtime_core::wire")
             .compile_protos(&["proto/core.proto"], &["proto"])
             .expect("compile payload core protobuf schema");

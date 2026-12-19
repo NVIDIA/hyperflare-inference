@@ -758,6 +758,7 @@ mod tests {
                 address: None,
                 memory: Memory::MappedHost,
                 sizing: None,
+                disposable_scratch: false,
             });
         }
         let mut input_bindings = Vec::new();
@@ -857,6 +858,7 @@ mod tests {
                 address: None,
                 memory: Memory::MappedHost,
                 sizing: None,
+                disposable_scratch: false,
             });
             core.execution.as_mut().unwrap().buffers.push(wire::Buffer {
                 name: "engram_1_prefetch".into(),
@@ -1021,6 +1023,7 @@ mod tests {
                         address: None,
                         memory: Memory::MappedHost,
                         sizing: None,
+                        disposable_scratch: false,
                     },
                     super::super::format::Allocation {
                         name: "prefetch_alloc".into(),
@@ -1033,6 +1036,7 @@ mod tests {
                         address: None,
                         memory: Memory::MappedHost,
                         sizing: None,
+                        disposable_scratch: false,
                     },
                 ],
                 strided_initializers: vec![],
