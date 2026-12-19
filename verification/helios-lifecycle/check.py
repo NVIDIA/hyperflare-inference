@@ -1672,10 +1672,11 @@ def main():
                      "                if *count == 0 {\n"
                      "                    self.stats.snapshot_backing_pages -= 1;\n"
                      "                    assert!(self.insert_free_page(PageId(page)));\n"
+                     "                    self.reclaimed_snapshot_pages.push(page);\n"
                      "                }",
                      "                if *count == 0 {\n"
                      "                    self.stats.snapshot_backing_pages -= 1;\n"
-                     "                    let _ = page;\n"
+                     "                    self.reclaimed_snapshot_pages.push(page);\n"
                      "                }",
                      "released snapshot-aliased page must return directly to free_pages"),
                     ("reserved aliased page retained in free_pages",

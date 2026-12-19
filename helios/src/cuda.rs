@@ -1300,6 +1300,12 @@ impl Stream {
         self.handle as *mut c_void
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn with_context<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        // SAFETY: `self.context` is the CUDA context bound when this stream was opened and outlives it.
+        unsafe { self.driver.with_context(self.context, operation) }
+    }
+
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.driver.check("cuStreamSynchronize", unsafe {
             (self.driver.stream_synchronize)(self.handle as Handle)

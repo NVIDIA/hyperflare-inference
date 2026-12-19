@@ -1407,6 +1407,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
         Ok(None)
     }
+    fn zero_kv_pages(&mut self, _pages: &mut [u32]) -> Result<()> {
+        Ok(())
+    }
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }
@@ -1493,6 +1496,9 @@ impl RuntimeExecutor for RankExecutor {
         &mut self,
     ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
         RankExecutor::poll_kv_migration(self)
+    }
+    fn zero_kv_pages(&mut self, pages: &mut [u32]) -> Result<()> {
+        RankExecutor::zero_kv_pages(self, pages)
     }
     fn synchronize_idle(&self) -> Result<()> {
         RankExecutor::synchronize_idle(self)
@@ -3513,8 +3519,9 @@ impl<'a> Worker<'a> {
             progress |= self.poll_kv_migration(executor)?;
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            // Skip tier migration while draining requests right before unmapping the KV cache.
-            progress |= self.admit_waiting::<E>(None)?;
+            // Skip tier migration while draining requests right before unmapping the KV cache,
+            // while still zeroing any reclaimed snapshot pages before host-store fetches.
+            progress |= self.admit_waiting_with_migration(Some(executor), false)?;
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
             if let Some(step) = step {
@@ -3684,6 +3691,8 @@ impl<'a> Worker<'a> {
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
+        // VMM wake remapped and zeroed every KV/state physical chunk via `SharedCachePlan::zero_ranges`.
+        let _ = self.scheduler.take_reclaimed_snapshot_pages();
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
         Ok(WakeReport { restored_bytes })
@@ -4251,7 +4260,9 @@ impl<'a> Worker<'a> {
             self.proactive_demotion_exhausted = true;
             return Ok(false);
         };
-        match executor.start_kv_migration(
+        match zero_then_start_kv_migration(
+            &mut self.scheduler,
+            executor,
             &batch.pairs,
             crate::offload::OffloadPriority::Background,
             batch.required_fence,
@@ -4372,7 +4383,9 @@ impl<'a> Worker<'a> {
                     .scheduler
                     .begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)?
             {
-                match executor.start_kv_migration(
+                match zero_then_start_kv_migration(
+                    &mut self.scheduler,
+                    executor,
                     &batch.pairs,
                     crate::offload::OffloadPriority::Urgent,
                     batch.required_fence,
@@ -4406,7 +4419,9 @@ impl<'a> Worker<'a> {
                 if budget > 0
                     && let Some(batch) = self.scheduler.begin_device_promotion(hit_leaf, budget)?
                 {
-                    match executor.start_kv_migration(
+                    match zero_then_start_kv_migration(
+                        &mut self.scheduler,
+                        executor,
                         &batch.pairs,
                         crate::offload::OffloadPriority::Urgent,
                         batch.required_fence,
@@ -4436,12 +4451,20 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
+    fn admit_waiting<E: RuntimeExecutor>(&mut self, executor: Option<&mut E>) -> Result<bool> {
+        self.admit_waiting_with_migration(executor, true)
+    }
+
+    fn admit_waiting_with_migration<E: RuntimeExecutor>(
+        &mut self,
+        mut executor: Option<&mut E>,
+        allow_migration: bool,
+    ) -> Result<bool> {
         let mut progress = false;
         if self.omni.is_none() {
             loop {
                 let (admitted, step_progress) =
-                    self.try_admit_one_text(executor.as_deref_mut())?;
+                    self.try_admit_one_text(executor.as_deref_mut(), allow_migration)?;
                 progress |= step_progress;
                 if !admitted {
                     break;
@@ -4454,7 +4477,7 @@ impl<'a> Worker<'a> {
                     let ok = self.try_admit_one_diffusion()?;
                     (ok, ok)
                 } else {
-                    self.try_admit_one_text(executor.as_deref_mut())?
+                    self.try_admit_one_text(executor.as_deref_mut(), allow_migration)?
                 };
                 progress |= first_progress;
                 if first_admitted {
@@ -4462,7 +4485,7 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 let (second_admitted, second_progress) = if prefer_diffusion {
-                    self.try_admit_one_text(executor.as_deref_mut())?
+                    self.try_admit_one_text(executor.as_deref_mut(), allow_migration)?
                 } else {
                     let ok = self.try_admit_one_diffusion()?;
                     (ok, ok)
@@ -4502,9 +4525,22 @@ impl<'a> Worker<'a> {
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
+    #[cfg(test)]
+    fn admit_with_executor<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<std::ops::ControlFlow<(), bool>> {
+        let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
+            return Ok(std::ops::ControlFlow::Break(()));
+        };
+        progress |= self.admit_waiting(Some(executor))?;
+        Ok(std::ops::ControlFlow::Continue(progress))
+    }
+
     fn try_admit_one_text<E: RuntimeExecutor>(
         &mut self,
         mut executor: Option<&mut E>,
+        allow_migration: bool,
     ) -> Result<(bool, bool)> {
         self.reconcile_fanout_groups();
         let mut progress = false;
@@ -4608,20 +4644,21 @@ impl<'a> Worker<'a> {
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
             let mut moved_any = false;
-            if let Some(exec) = executor
-                .as_deref_mut()
-                .filter(|e| {
-                    e.supports_kv_page_migration()
-                        && (!e.is_multi_host() || e.outstanding() == 0)
-                })
+            if allow_migration
+                && let Some(exec) = executor
+                    .as_deref_mut()
+                    .filter(|e| {
+                        e.supports_kv_page_migration()
+                            && (!e.is_multi_host() || e.outstanding() == 0)
+                    })
                 && self.scheduler.has_host_kv_tier()
             {
                 match self.prepare_async_kv_migration_for_admission(
                     exec,
                     &spec,
                     &incoming,
-                )? {
-                    AsyncKvMigrationStep::Proceed { moved } => {
+                ) {
+                    Ok(AsyncKvMigrationStep::Proceed { moved }) => {
                         moved_any |= moved;
                         if moved {
                             // Synchronous migration (e.g. multi-host Parallel promotion) may have
@@ -4630,7 +4667,7 @@ impl<'a> Worker<'a> {
                             plan_refreshed = false;
                         }
                     }
-                    AsyncKvMigrationStep::Deferred { moved } => {
+                    Ok(AsyncKvMigrationStep::Deferred { moved }) => {
                         progress |= moved;
                         incoming.blocked = Some(AdmissionBlock::KvMigration);
                         match parked {
@@ -4639,15 +4676,32 @@ impl<'a> Worker<'a> {
                         }
                         continue;
                     }
+                    Err(error) => {
+                        incoming.fail(error.clone());
+                        return Err(error);
+                    }
                 }
             }
             let effective_cache_salt = incoming
                 .derived_cache_salt
                 .as_deref()
                 .or_else(|| incoming.prompt.cache_salt());
+            let mut zero_error: Option<Error> = None;
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
+                let mut zero_kv_pages = |pages: &mut [u32]| {
+                    let Some(exec) = executor.as_deref_mut() else {
+                        return Ok(());
+                    };
+                    match exec.zero_kv_pages(pages) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            zero_error = Some(error.clone());
+                            Err(error)
+                        }
+                    }
+                };
                 admit_with_host_store(
                     &mut self.scheduler,
                     store.as_mut(),
@@ -4666,6 +4720,7 @@ impl<'a> Worker<'a> {
                     &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
+                    &mut zero_kv_pages,
                 )
             } else {
                 admit_with_checkpoint_accounting(
@@ -4678,6 +4733,10 @@ impl<'a> Worker<'a> {
                 .map(|handle| HostAdmission::Admitted(handle, None))
             };
             progress |= moved_any;
+            if let Some(error) = zero_error {
+                incoming.fail(error.clone());
+                return Err(error);
+            }
             let handle = match admission {
                 Ok(HostAdmission::Admitted(handle, outcome)) => {
                     if outcome.is_some() {
@@ -6392,6 +6451,7 @@ impl<'a> Worker<'a> {
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
         self.reserve_and_pack(step, fence)?;
+        zero_reclaimed_snapshot_pages(&mut self.scheduler, |pages| executor.zero_kv_pages(pages))?;
         debug_assert_eq!(
             self.scheduler
                 .submitted_step(fence)
@@ -7387,6 +7447,28 @@ fn begin_pool_lookup(
     true
 }
 
+fn zero_reclaimed_snapshot_pages(
+    scheduler: &mut RequestScheduler,
+    zero_kv_pages: impl FnOnce(&mut [u32]) -> Result<()>,
+) -> Result<()> {
+    let mut reclaimed = scheduler.take_reclaimed_snapshot_pages();
+    if !reclaimed.is_empty() {
+        zero_kv_pages(&mut reclaimed)?;
+    }
+    Ok(())
+}
+
+fn zero_then_start_kv_migration<E: RuntimeExecutor>(
+    scheduler: &mut RequestScheduler,
+    executor: &mut E,
+    pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    priority: crate::offload::OffloadPriority,
+    required_fence: crate::cache::Fence,
+) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+    zero_reclaimed_snapshot_pages(scheduler, |pages| executor.zero_kv_pages(pages))?;
+    executor.start_kv_migration(pairs, priority, required_fence)
+}
+
 fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
@@ -7528,6 +7610,7 @@ fn peek_inbound_for_migration(
 
 /// Plan the admission, look the history up in the host store above the GPU
 /// checkpoint, and start a restore when the transfer beats recomputation.
+#[allow(clippy::too_many_arguments)]
 fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
@@ -7536,6 +7619,7 @@ fn admit_with_host_store(
     row_restore_latency: &mut RowRestoreLatency,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
+    zero_kv_pages: impl FnOnce(&mut [u32]) -> Result<()>,
 ) -> Result<HostAdmission> {
     let HostAdmissionProbe {
         spec,
@@ -7730,6 +7814,7 @@ fn admit_with_host_store(
         let key = ticket.key;
         let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
+        zero_reclaimed_snapshot_pages(scheduler, zero_kv_pages)?;
         if row_only {
             row_restore_latency.start(key, source);
         }
