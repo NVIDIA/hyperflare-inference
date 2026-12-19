@@ -753,6 +753,53 @@ fn inspect_selects_a_tensor_parallel_deployment_for_payload_cores() {
 }
 
 #[test]
+fn inspect_checks_tensor_parallel_against_the_named_deployment() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("core");
+    fs::create_dir(&directory).unwrap();
+    let profile = temp.path().join("publisher.json");
+    write_profile(&profile, &publish(&directory, &[2, 4]));
+    let config = temp.path().join("config.toml");
+    fs::write(&config, "").unwrap();
+    let inspect = |tp: &str| {
+        flare(&[
+            "inspect",
+            directory.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--core-cache",
+            temp.path().join("cache").to_str().unwrap(),
+            "--publisher-keys",
+            profile.to_str().unwrap(),
+            "--trust-store",
+            temp.path().join("trust.toml").to_str().unwrap(),
+            "--deployment",
+            "sm120-tp2",
+            "--tensor-parallel",
+            tp,
+            "--rank",
+            "1",
+            "--json",
+        ])
+    };
+
+    let matching = inspect("2");
+    assert!(matching.status.success(), "{matching:?}");
+    let value: serde_json::Value = serde_json::from_slice(&matching.stdout).unwrap();
+    assert_eq!(value["core"]["tensor_parallel"], 2);
+    assert_eq!(value["ranks"][0]["rank"], 1);
+
+    let conflict = inspect("4");
+    assert!(!conflict.status.success(), "accepted TP 4 for sm120-tp2");
+    assert!(conflict.stdout.is_empty());
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("sm120-tp2") && error.contains("tensor-parallel"),
+        "{error}"
+    );
+}
+
+#[test]
 fn unverified_payload_multi_deployment_capacities_and_details_are_qualified() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("core");

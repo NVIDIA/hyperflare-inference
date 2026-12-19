@@ -326,15 +326,27 @@ impl ModelStore {
                 .transpose()
                 .map_err(|_| "rank exceeds the core rank domain")?;
             let verified = if let Some(deployment_id) = &options.deployment {
-                VerifiedCore::open_deployment_id(&resolved.path, &profiles, deployment_id, rank)
-            } else {
-                match options.tensor_parallel {
-                    Some(size) => {
-                        VerifiedCore::open_tensor_parallel(&resolved.path, &profiles, size, rank)
+                let core = VerifiedCore::open_deployment_id(
+                    &resolved.path,
+                    &profiles,
+                    deployment_id,
+                    rank,
+                )?;
+                if let Some(expected) = options.tensor_parallel {
+                    let actual = core.identity()?.tensor_parallel;
+                    if actual != expected {
+                        return Err(format!(
+                            "deployment {deployment_id:?} has tensor-parallel size {actual}, not {expected}"
+                        )
+                        .into());
                     }
-                    None => VerifiedCore::open(&resolved.path, &profiles, options.rank),
                 }
-            }?;
+                core
+            } else if let Some(size) = options.tensor_parallel {
+                VerifiedCore::open_tensor_parallel(&resolved.path, &profiles, size, rank)?
+            } else {
+                VerifiedCore::open(&resolved.path, &profiles, options.rank)?
+            };
             verified.describe(sections)?
         };
         value["core"]["path"] = Value::String(resolved.path.display().to_string());
