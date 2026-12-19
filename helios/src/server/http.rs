@@ -1541,9 +1541,7 @@ pub(super) async fn gemini_generate(
         futures_util::stream::iter(events)
     });
     with_request_id(
-        Sse::new(events)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-            .into_response(),
+        Sse::new(events).into_response(),
         &id,
     )
 }
