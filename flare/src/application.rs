@@ -294,8 +294,12 @@ impl ModelStore {
             .map(u32::try_from)
             .transpose()
             .map_err(|_| "rank exceeds the core rank domain")?;
-        let mut deployments =
-            VerifiedCore::deployment_capabilities(&resolved.path, &profiles, rank)?;
+        let mut deployments = VerifiedCore::deployment_capabilities_with_options(
+            &resolved.path,
+            &profiles,
+            rank,
+            None,
+        )?;
         if let Some(tp) = options.tensor_parallel {
             deployments.retain(|deployment| deployment.tensor_parallel == tp);
         }

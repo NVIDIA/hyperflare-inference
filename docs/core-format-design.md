@@ -183,7 +183,7 @@ closure without reading other ranks' payloads. Roles (`PayloadUse`) attach to
 authenticated uses rather than content identity, so identical bytes shared
 across roles grant no extra authority.
 
-Two rank-body mechanisms support mixed residency and slab sharing:
+Rank bodies describe storage initialization, graph dependencies, and external data:
 
 - `StridedInitializer` scatters 2D or 3D (`inner_count`, `inner_source_stride`,
   `inner_destination_stride`) fixed-stride per-record fields from a `Weights` or
@@ -194,7 +194,12 @@ Two rank-body mechanisms support mixed residency and slab sharing:
   4 KiB-aligned payload slabs load without overlap or host repacking.
 - `Graph` records optional per-graph SM bounds (`min_compute_sms`,
   `max_cluster_size`, with `0` meaning unspecified), validated against the
-  active Green Context partition or physical device SM count.
+  active Green Context partition or physical device SM count, and optional
+  per-graph reachability (`allocations`): the names of every allocation the
+  graph can reach, computed at export
+  ([graph reachability](runtime-core-design.md)). An empty list cannot
+  distinguish a graph without allocation references from a core exported
+  without this field. Either case disables pruning if the graph is retained.
 - `ExternalExtentTable` binds an `Execution.async_transfers` channel name to a
   `Weights`-role directory payload and ordered `Weights`-role segment slices.
   Each directory entry is 24 little-endian bytes (`segment_index: u32`,
@@ -484,6 +489,17 @@ into mapped host allocations (with per-worker aligned bounce buffers for
 unaligned edges and strided initializers). Format dispatch is explicit:
 `FORMAT_VERSION` 2 for payload cores and `ProtectedIndex` versions 4 and 6 for
 legacy cores.
+
+Graph selection runs on the signed rank metadata before any GPU allocation.
+When `--no-vision` or `--max-prefill-chunk` drops a graph and every retained
+graph on every rank carries `Graph.allocations`, loading omits the device
+allocations that no retained graph reaches, together with their initial data and
+the `peer_memory` entries of pruned owners; the always-kept allocation
+classes are specified under graph reachability and allocation pruning in
+[runtime-core-design.md](runtime-core-design.md). Cores whose graphs carry no
+reachability metadata load every allocation. Pruning changes only which
+allocations are created; signatures, payload identities, and captured graphs
+are verified and replayed unchanged.
 
 Legacy cache entries use container-digest companion keys under `blobs/legacy/`
 hardlinked as direct siblings of the legacy primary (never moved into
