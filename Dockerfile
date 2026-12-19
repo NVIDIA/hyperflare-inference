@@ -25,8 +25,8 @@ COPY selene-manager/ selene-manager/
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=flare-target-${TARGETARCH},target=/src/flare-cli/target \
-    cargo build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare \
-    && install -Dm755 flare-cli/target/release/flare /out/flare \
+    cargo build --locked --profile dist --manifest-path flare-cli/Cargo.toml --bin flare \
+    && install -Dm755 flare-cli/target/dist/flare /out/flare \
     && strip /out/flare
 
 FROM debian:trixie-slim
