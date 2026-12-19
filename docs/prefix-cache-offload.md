@@ -96,9 +96,15 @@ startup, and rank 0 merges per-rank v4/literal metadata into world-wide packed
 offers for pool puts and host-tier exports). Multi-process packed pool paths
 (pool-only and combined with local disk, using `ZKV1` wire envelopes over shared
 memory and per-rank TCP) are exercised in in-process CPU tests (single-process
-tests additionally cover mixed `ZKV1` and `GKV1` profiles); spawned-process
-packed pool runs and physical multi-host GPU serving (live CUDA `GKV1`
-encode/decode across distinct hosts) require separate qualification. Running
+tests additionally cover mixed `ZKV1` and `GKV1` profiles). Spawned-process
+two-host `--rank` + `--prefix-cache-pool` (plain TCP `selene-manager` over
+dual-rail ConnectX-7) is qualified on unified-memory NVIDIA GB10 (SM121) hosts
+serving `Qwen3.8-Flash-Next` TP2 for both `--lossless-kv-compression cpu`
+(`ZKV1`) and `--lossless-kv-compression gpu` (`GKV1`), covering combined
+local `--prefix-cache-disk` retirement into the pool and fresh-process
+pool-only restores across both ranks. Not qualified: discrete SM120/SM103
+multi-host clusters, clusters with more than two hosts, RDMA (`--rdma`) or TLS
+pool transport, and cross-mode (`ZKV1` <-> `GKV1`) multi-host restores. Running
 with `off` incurs zero codec overhead, misses packed pool records, and **prunes
 v4 `.ckpt` files** during startup scan of an exclusive local
 `--prefix-cache-disk` directory. With compression enabled, each rank excludes

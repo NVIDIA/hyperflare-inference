@@ -202,12 +202,13 @@
     desktop `Configuration` already parses and validates them.
 
 [ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
-    `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
-    `--prefix-cache-disk`) on live multi-host GPUs; in-process CPU tests cover
-    multi-process ZKV1 envelopes over shared memory and per-rank TCP (and
-    single-process tests cover mixed ZKV1/GKV1 profiles), while spawned-process
-    packed pool runs and physical multi-host CUDA GKV1 encode/decode require
-    separate qualification.
+    `--lossless-kv-compression cpu|gpu` on discrete SM120/SM103 clusters,
+    clusters with more than two hosts, RDMA (`--rdma`) or TLS pool transport,
+    and cross-mode (`ZKV1` <-> `GKV1`) restores. Spawned-process two-host
+    ConnectX-7 TCP pool qualification for both `cpu` (`ZKV1`) and `gpu`
+    (`GKV1`) — combined with local `--prefix-cache-disk` retirement and
+    fresh-process pool-only restore — is complete on unified-memory GB10
+    (SM121) hosts; see prefix-cache-offload.md section 0.
 
 [ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
     Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:
