@@ -5085,21 +5085,27 @@ impl RequestScheduler {
             },
             ready_after: request.last_use,
         };
-        let history = request.history.clone();
-        let cost = self.checkpoint_cost(
-            capture.snapshot,
-            request.prefix_tokens,
-            capture.consumed_tokens,
-            None,
-        );
+        let demand_epoch = request.checkpoints.demand_epoch;
+        let prefix_tokens = request.prefix_tokens;
         let preserve_boundary = capture.role == RetentionRole::Anchor
             && request.preserve_message_anchor
             && capture.consumed_tokens < request.prompt_tokens as u64;
+        let cost = self.checkpoint_cost(
+            capture.snapshot,
+            prefix_tokens,
+            capture.consumed_tokens,
+            None,
+        );
+        let history = &self.slots[handle.slot as usize]
+            .request
+            .as_ref()
+            .expect("validated live request")
+            .history;
         let result = self.cache.publish_with_retention_and_cost(
-            &history,
+            history,
             &proposal,
             capture.role,
-            request.checkpoints.demand_epoch,
+            demand_epoch,
             true,
             cost,
         )?;
@@ -5394,20 +5400,25 @@ impl RequestScheduler {
         let prefix = request.prefix;
         let prefix_tokens = request.prefix_tokens;
         let consumed_tokens = request.consumed_tokens;
+        let demand_epoch = request.checkpoints.demand_epoch;
         let result = match &publication {
             Some(proposal) => {
-                let history = request.history.clone();
                 let cost = self.checkpoint_cost(
                     proposal.snapshot.id,
                     prefix_tokens,
                     consumed_tokens,
                     None,
                 );
+                let history = &self.slots[handle.slot as usize]
+                    .request
+                    .as_ref()
+                    .expect("validated live request")
+                    .history;
                 Some(self.cache.publish_with_retention_and_cost(
-                    &history,
+                    history,
                     proposal,
                     RetentionRole::Endpoint,
-                    request.checkpoints.demand_epoch,
+                    demand_epoch,
                     true,
                     cost,
                 )?)

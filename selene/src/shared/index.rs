@@ -673,6 +673,9 @@ impl<L> Index<L> {
         before: u64,
         usable: impl Fn(&Node<L>, bool) -> bool,
     ) -> Option<Match> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         let block = HASH_BLOCK_TOKENS as u64;
         let total = history.token_count().min(before.saturating_sub(1));
         let root = history.key_at(0)?;
@@ -1615,5 +1618,31 @@ mod tests {
         assert_eq!(rest.len(), 4);
         assert!(flat.is_empty());
         assert!(!flat.buckets.contains_key(&bucket));
+    }
+
+    #[test]
+    fn empty_index_lookup_below_with_skips_aligned_boundaries() {
+        struct PanicOnAlignedBoundaries;
+
+        impl History for PanicOnAlignedBoundaries {
+            fn token_count(&self) -> u64 {
+                512
+            }
+
+            fn key_at(&self, _consumed_tokens: u64) -> Option<PrefixKey> {
+                panic!("empty index lookup must not query key_at")
+            }
+
+            fn aligned_boundaries(&self) -> &[PrefixKey] {
+                panic!("empty index lookup must not probe aligned_boundaries")
+            }
+        }
+
+        let mut index: Index<()> = Index::new(64);
+        assert!(
+            index
+                .lookup_below_with(&PanicOnAlignedBoundaries, 0, 512, |_, _| true)
+                .is_none()
+        );
     }
 }
