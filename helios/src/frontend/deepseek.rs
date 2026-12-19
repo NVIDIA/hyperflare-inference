@@ -56,10 +56,10 @@ fn content(value: &Json, hints: &[Json]) -> Result<(Prompt, Vec<ImageSource>)> {
                 let url = part["image_url"]["url"]
                     .as_str()
                     .ok_or_else(|| invalid("image_url.url must be a string"))?;
-                if !url
+                let data_image = url
                     .get(..11)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
-                {
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"));
+                if !data_image && !url.starts_with("flare-img:") {
                     return Err(invalid("image input requires a data URL"));
                 }
                 prompt.push_special(IMAGE_SPECIAL_TOKEN);

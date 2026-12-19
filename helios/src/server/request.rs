@@ -12,10 +12,54 @@ use crate::{
 };
 use base64::Engine;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub(super) mod clamps;
 
 use clamps::{SamplingClamps, SamplingParameter};
+
+const FLARE_IMG_PREFIX: &str = "flare-img:";
+const IMAGE_REF_CACHE_LIMIT: usize = 512 << 20;
+
+#[derive(Default)]
+struct ImageRefCache {
+    entries: HashMap<String, (crate::frontend::images::ImageEncoding, Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl ImageRefCache {
+    fn get(&self, hash: &str) -> Option<(crate::frontend::images::ImageEncoding, Arc<[u8]>)> {
+        self.entries.get(hash).cloned()
+    }
+
+    fn insert(&mut self, hash: String, encoding: crate::frontend::images::ImageEncoding, bytes: &Arc<[u8]>) {
+        if bytes.len() > 128 << 20 {
+            return;
+        }
+        if self.bytes.saturating_add(bytes.len()) > IMAGE_REF_CACHE_LIMIT {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        if !self.entries.contains_key(&hash) {
+            self.bytes += bytes.len();
+            self.entries.insert(hash, (encoding, bytes.clone()));
+        }
+    }
+}
+
+static IMAGE_REF_CACHE: LazyLock<Mutex<ImageRefCache>> = LazyLock::new(|| Mutex::new(ImageRefCache::default()));
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 pub struct PreparedRequest {
     pub prompt: Prompt,
@@ -2440,7 +2484,7 @@ fn describe_images(
     processor: Option<&ImageProcessor>,
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<Vec<crate::frontend::images::ImageInput>> {
-    use crate::frontend::images::{ImageDescription, ImageInput};
+    use crate::frontend::images::{ImageDescription, ImageEncoding, ImageInput};
     use std::sync::Arc;
 
     if sources.is_empty() {
@@ -2491,13 +2535,38 @@ fn describe_images(
             continue;
         }
 
-        let (data, encoding) = parse_image_data_url(url).ok_or_else(|| {
-            Error::admission(
-                AdmissionError::Image,
-                "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
-            )
-        })?;
-        let bytes = decode_bounded_base64(data, processor.max_encoded_bytes(), "image")?;
+        let (encoding, bytes): (ImageEncoding, Arc<[u8]>) = if let Some(hash) = url.strip_prefix(FLARE_IMG_PREFIX) {
+            let hash = hash.trim();
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::admission(
+                    AdmissionError::Image,
+                    "invalid flare image reference",
+                ));
+            }
+            let hash = hash.to_ascii_lowercase();
+            let cached = IMAGE_REF_CACHE.lock().unwrap().get(&hash);
+            match cached {
+                Some(entry) => entry,
+                None => {
+                    return Err(Error::admission(
+                        AdmissionError::Image,
+                        format!("unknown flare image reference: {hash}"),
+                    ))
+                }
+            }
+        } else {
+            let (data, encoding) = parse_image_data_url(url).ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Image,
+                    "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
+                )
+            })?;
+            let bytes: Arc<[u8]> =
+                decode_bounded_base64(data, processor.max_encoded_bytes(), "image")?.into();
+            let hash = sha256_hex(&bytes);
+            IMAGE_REF_CACHE.lock().unwrap().insert(hash, encoding, &bytes);
+            (encoding, bytes)
+        };
         let source_key = processor.source_identity(encoding, &bytes);
         let _source_guard = input_store.map(|store| store.source_guard(source_key));
         let cached_description = input_store.and_then(|store| {
@@ -2555,7 +2624,7 @@ fn describe_images(
         }
         images.push(ImageInput {
             description,
-            source: processor.encoded_source(encoding, bytes.into(), decoded),
+            source: processor.encoded_source(encoding, bytes.clone(), decoded),
         });
     }
     processor
