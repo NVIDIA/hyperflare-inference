@@ -2486,6 +2486,15 @@ impl RequestScheduler {
             required_fence,
         }))
     }
+    /// Counts device-VRAM pages currently held by ready, pinned checkpoints outside
+    /// `exclude_leaf` and its ancestor chain. Returns `0` on single-tier pools.
+    pub fn pinned_device_page_count_excluding(&self, exclude_leaf: Option<CheckpointId>) -> usize {
+        if self.device_pages >= self.limits.pages {
+            return 0;
+        }
+        self.cache
+            .pinned_device_pages_excluding(self.device_pages, exclude_leaf)
+    }
     /// Completes an asynchronous demotion batch after GPU copy completion, committing every
     /// quiescent plan while releasing destination pages cleanly for any plan concurrently
     /// pinned or read while the background copy was in flight.

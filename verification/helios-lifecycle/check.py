@@ -1432,6 +1432,64 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::source_released_unpins_outbound_checkpoint_before_stored_without_double_unpin",
+                [
+                    ("finish_store_outbound_pin double-unpins an early release",
+                     "        let needs_unpin = if entry.released > 0 {",
+                     "        let needs_unpin = if false {",
+                     "early SourceReleased must suppress double unpin before Stored"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::duplicate_source_released_does_not_steal_unrelated_checkpoint_pin",
+                [
+                    ("release_store_source_pin fails open on duplicate release",
+                     "        if entry.pinned == 0 {\n"
+                     "            return false;\n"
+                     "        }\n"
+                     "        entry.pinned -= 1;",
+                     "        entry.pinned = entry.pinned.saturating_sub(1);",
+                     "duplicate SourceReleased must not steal an unrelated checkpoint pin"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::cache_reset_drains_outbound_offload_pins_and_reclaims_vram",
+                [
+                    ("cache reset drain accepts new exports",
+                     "                    if self.draining_for_sleep || self.draining_for_cache_reset || is_sleeping {",
+                     "                    if self.draining_for_sleep || is_sleeping {",
+                     "cache reset drain must refuse new exports with Busy"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::cache_reset_skips_blocking_drain_when_requests_are_pending_or_parked",
+                [
+                    ("cache reset drains while pending or parked work exists",
+                     "        if self.store.is_some() && !self.has_active_work() {",
+                     "        if self.store.is_some() {",
+                     "cache reset must skip blocking drain while work is active, parked, or queued"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::two_tier_vmm_prefix_hit_fitting_tail_in_vram_does_not_wait_for_unrelated_pin",
+                [
+                    ("prepare_async_kv_migration_for_admission waits for optional promotion",
+                     "                && self.scheduler.free_device_page_count() < demand.tail_pages",
+                     "                && self.scheduler.free_device_page_count() < target_device",
+                     "prefix hit whose tail fits in VRAM must not defer into DevicePinWait for optional promotion"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/execution/manifest.rs",
                 "execution::parallel::socket_tests::peer_rank_async_transfer_fault_aborts_before_sending_complete",
                 [
