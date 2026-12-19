@@ -15798,3 +15798,704 @@ fn pipelined_decode_and_speculative_error_drains_cleanly_without_forecast_pollut
         s.assert_idle().unwrap();
     }
 }
+
+fn context_variant_scheduler_graphs() -> Vec<crate::execution::GraphDescriptor> {
+    use crate::execution::GraphDescriptor;
+    let mut graphs = super::tests::duration_graphs(2);
+    graphs.retain(|g| !g.kind.is_prefill() && g.kind != GraphKind::Speculative);
+    let make_prefill = |name: &str, tokens: usize, handle: usize| GraphDescriptor {
+        name: name.into(),
+        kind: GraphKind::Prefill,
+        sampling_mode: SamplingMode::General,
+        confidence_width: 0,
+        draft_tokens: 0,
+        handle,
+        batch_capacity: 1,
+        token_capacity: tokens,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+        output_bindings: Vec::new(),
+        grammar_delivery: false,
+    };
+    graphs.push(make_prefill("prefill1024", 1024, 201));
+    graphs.push(make_prefill("prefill1024-split-ctx65536", 1024, 202));
+    graphs.push(make_prefill("prefill4096", 4096, 203));
+    graphs.push(make_prefill("prefill4096-split-ctx65536", 4096, 204));
+    graphs
+}
+
+fn build_context_variant_scheduler(
+    graphs: &[crate::execution::GraphDescriptor],
+) -> RequestScheduler {
+    let mut s = RequestScheduler::new(
+        [9; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 131_072,
+            prefill_chunk_size: 4096,
+            pages: 8192,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 4,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&[1024, 4096]).unwrap();
+    s.graph_durations(graphs).unwrap();
+    s
+}
+
+#[test]
+fn context_variant_only_observation_does_not_rearm_cold_seed_or_stall_pipelining() {
+    let graphs = context_variant_scheduler_graphs();
+    let mut s = build_context_variant_scheduler(&graphs);
+    s.advance_to(1_000).unwrap();
+    // Measure Decode b1 only so active-age cold-seed discovery triggers for unmeasured Prefill.
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 5 * MS);
+    assert!(s.costs.has_measured_decode());
+    assert!(!s.costs.has_measured_prefill_peer(GraphKind::Prefill));
+
+    // Active decoding lane creates age_price > 0.
+    let d0 = add(&mut s, 1, 64, 128);
+    {
+        let r = s.request_mut(d0).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 64;
+        r.scheduled_consumed = 64;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(1_000);
+    }
+
+    // Deep-context prefill request starting at 65_536 (>= variant threshold).
+    let p_deep = add(&mut s, 2, 65_536 + 16_384, 64);
+    {
+        let r = s.request_mut(p_deep).unwrap();
+        r.phase = RequestPhase::Prefill;
+        r.consumed_tokens = 65_536;
+        r.scheduled_consumed = 65_536;
+    }
+
+    // 1. Cold-seed prefill selects smallest shape (1024) at start_position 65_536 and marks
+    //    `cold_seed_prefill = true`. Completing with positive GPU timing must record the variant,
+    //    increment measured ordinary prefill count, and MUST NOT re-arm cold-seed backoff.
+    let seed_plan = s.plan().unwrap();
+    assert_eq!(seed_plan.kind, GraphKind::Prefill);
+    assert_eq!(seed_plan.token_capacity, 1024);
+    assert_eq!(seed_plan.origin, PlanOrigin::Discovery);
+    assert!(seed_plan.cold_seed_prefill);
+    let f1 = Fence(1);
+    s.commit(&seed_plan, f1).unwrap();
+    let recs = completion_records(&s, &seed_plan, f1, 0);
+    s.complete(f1, &recs, gpu_time(4 * MS)).unwrap();
+
+    assert!(
+        !s.costs.has_measured_prefill_peer(GraphKind::Prefill),
+        "variant-only observation must not flip family-wide base/packed peer availability"
+    );
+    assert!(!s.costs.has_measured_prefill_peer_at(GraphKind::Prefill, 0));
+    assert!(s.costs.has_measured_prefill_peer_at(GraphKind::Prefill, 65_536));
+    let avail = s.costs.prefill_discovery_availability();
+    assert!(
+        !avail.ordinary_cold_seed_backed_off,
+        "positive variant-only cold-seed completion must not re-arm cold-seed backoff"
+    );
+    assert!(!avail.ordinary_cold_seed_exhausted);
+    assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 1024, 1024, 0), Some(0));
+    assert_eq!(
+        s.costs.prefill_duration(GraphKind::Prefill, 1024, 1024, 65_536),
+        Some(4 * MS)
+    );
+
+    // 2. Observe `prefill4096-split-ctx65536` ONLY (leaving base `prefill4096` unmeasured at 0 ns)
+    //    with 8 ms (cheaper per token than 1024's 4 ms), and cancel d0 so `p_deep` wins prefill.
+    s.cancel(d0).unwrap();
+    s.observe_execution(
+        &ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 4096,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: p_deep,
+                start_position: 65_536,
+                tokens: 4096,
+            }],
+            requires_feedback: false,
+        },
+        gpu_time(8 * MS),
+    );
+    assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(0));
+
+    // Next two chunks on `p_deep` must emit `PlanOrigin::Ordinary` (NOT stuck in Discovery),
+    // report Fresh variant `selected_cost`, keep 2-frame pipelining enabled (`!requires_feedback`),
+    // allow committing a second pipelined step in flight, and earn refresh credit on completion.
+    let plan2 = s.plan().unwrap();
+    assert_eq!(plan2.kind, GraphKind::Prefill);
+    assert_eq!(plan2.token_capacity, 4096);
+    assert_eq!(
+        plan2.origin,
+        PlanOrigin::Ordinary,
+        "measured variant-only shape must not stay stuck in Discovery"
+    );
+    assert!(
+        !s.plan_requires_feedback(&plan2),
+        "measured variant-only non-tail Prefill must keep 2-frame pipelining enabled"
+    );
+    assert_eq!(plan2.selected_cost.retained_ns, 8 * MS);
+    assert_eq!(plan2.selected_cost.freshness, CostFreshness::Fresh);
+
+    let f2 = Fence(2);
+    s.commit(&plan2, f2).unwrap();
+    let plan3 = s.plan().unwrap();
+    assert_eq!(plan3.kind, GraphKind::Prefill);
+    assert_eq!(plan3.token_capacity, 4096);
+    assert_eq!(plan3.origin, PlanOrigin::Ordinary);
+    assert!(!s.plan_requires_feedback(&plan3));
+    let f3 = Fence(3);
+    s.commit(&plan3, f3).unwrap();
+    assert_eq!(s.submissions.len(), 2, "two variant-only prefill chunks must pipeline concurrently");
+
+    let recs2 = completion_records(&s, &plan2, f2, 0);
+    s.complete(f2, &recs2, gpu_time(8 * MS)).unwrap();
+    assert!(
+        s.refresh.credit_ns > 0.0,
+        "ordinary variant-only completion must earn refresh credit"
+    );
+    let recs3 = completion_records(&s, &plan3, f3, 0);
+    s.complete(f3, &recs3, gpu_time(8 * MS)).unwrap();
+
+    // 3. A shallow prompt (`start_position == 0 < threshold`) on the same variant-only shape must
+    //    still classify base as unmeasured (`Discovery` / `Unknown` / `requires_feedback == true`).
+    s.cancel(p_deep).unwrap();
+    let p_shallow = add(&mut s, 3, 16_384, 64);
+    {
+        let r = s.request_mut(p_shallow).unwrap();
+        r.phase = RequestPhase::Prefill;
+        r.consumed_tokens = 0;
+        r.scheduled_consumed = 0;
+    }
+    let shallow_plan = s.plan().unwrap();
+    assert_eq!(shallow_plan.kind, GraphKind::Prefill);
+    assert_eq!(shallow_plan.origin, PlanOrigin::Discovery);
+    assert_eq!(shallow_plan.selected_cost.freshness, CostFreshness::Unknown);
+    assert!(s.plan_requires_feedback(&shallow_plan));
+}
+
+#[test]
+fn context_variant_only_observation_preserves_base_and_packed_cold_seed_protection() {
+    use crate::execution::GraphDescriptor;
+    let mut graphs = context_variant_scheduler_graphs();
+    graphs.push(GraphDescriptor {
+        name: "packed-prefill-b2-w4096-p4096".into(),
+        kind: GraphKind::Prefill,
+        sampling_mode: SamplingMode::General,
+        confidence_width: 0,
+        draft_tokens: 0,
+        handle: 205,
+        batch_capacity: 2,
+        token_capacity: 4096,
+        packed_token_capacity: 4096,
+        prefill_capacity: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+        output_bindings: Vec::new(),
+        grammar_delivery: false,
+    });
+    let mut s = build_context_variant_scheduler(&graphs);
+    s.packed_prefill_graphs(&[(GraphKind::Prefill, 2, 4096, 4096)]).unwrap();
+    s.graph_durations(&graphs).unwrap();
+    s.advance_to(1_000).unwrap();
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 5 * MS);
+
+    // Observe ONLY a deep context variant (`prefill1024-split-ctx65536`), leaving all base
+    // (`start_position == 0`) and packed prefill shapes completely unmeasured.
+    let d0 = add(&mut s, 1, 64, 128);
+    {
+        let r = s.request_mut(d0).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 64;
+        r.scheduled_consumed = 64;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(1_000);
+    }
+    s.observe_execution(
+        &ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 1024,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: d0,
+                start_position: 65_536,
+                tokens: 1024,
+            }],
+            requires_feedback: false,
+        },
+        gpu_time(4 * MS),
+    );
+    assert!(!s.costs.has_measured_prefill_peer(GraphKind::Prefill));
+    assert!(!s.costs.has_measured_prefill_peer_at(GraphKind::Prefill, 0));
+    assert!(s.costs.has_measured_prefill_peer_at(GraphKind::Prefill, 65_536));
+
+    // Admit two shallow prompts (`start_position == 0`, 16_384 tokens -> natural_fit == 4096)
+    // alongside active age-priced decoder `d0`.
+    let p1 = add(&mut s, 2, 16_384, 64);
+    let p2 = add(&mut s, 3, 16_384, 64);
+    for h in [p1, p2] {
+        let r = s.request_mut(h).unwrap();
+        r.phase = RequestPhase::Prefill;
+        r.consumed_tokens = 0;
+        r.scheduled_consumed = 0;
+    }
+
+    // Active-age cold-seed protection must still restrict unmeasured shallow/packed discovery
+    // to the smallest seed capacity (`1024`, `cold_seed_prefill == true`), never bypassing to
+    // unmeasured `4096` natural_fit or packed `B=2, P=4096`.
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    assert!(age_price > 0.0);
+    let mut cands = Vec::new();
+    s.candidates(&mut cands, &values, age_price);
+    assert!(
+        !cands.iter().any(|c| c.kind == GraphKind::Prefill && c.batch == 1 && c.capacity == 4096),
+        "unmeasured natural_fit 4096 must not bypass cold-seed protection at start_position 0"
+    );
+    assert!(
+        !cands.iter().any(|c| c.kind == GraphKind::Prefill && c.batch == 2),
+        "unmeasured packed prefill must stay gated by cold-seed mode while all bases are unmeasured"
+    );
+    let shallow_seed = s.plan().unwrap();
+    assert_eq!(shallow_seed.kind, GraphKind::Prefill);
+    assert_eq!(shallow_seed.batch_capacity, 1);
+    assert_eq!(shallow_seed.token_capacity, 1024);
+    assert_eq!(shallow_seed.origin, PlanOrigin::Discovery);
+    assert!(shallow_seed.cold_seed_prefill);
+
+    // Missing GPU timing on that shallow cold-seed must arm cold-seed backoff because the
+    // dispatched base regime remained unmeasured.
+    let f1 = Fence(1);
+    s.commit(&shallow_seed, f1).unwrap();
+    let recs = completion_records(&s, &shallow_seed, f1, 0);
+    s.complete(f1, &recs, ExecutionTiming::default()).unwrap();
+    assert!(
+        s.costs
+            .prefill_discovery_availability()
+            .ordinary_cold_seed_backed_off,
+        "missing timing on shallow base cold-seed must arm backoff even when a variant is measured"
+    );
+}
+
+#[test]
+fn context_variant_refresh_targets_only_stale_active_regime() {
+    let graphs = context_variant_scheduler_graphs();
+    let prefill4096_key = cost::Key {
+        drafts: 0,
+        kind: GraphKind::Prefill,
+        batch: 1,
+        tokens: 4096,
+        prefill: 0,
+        packed: 0,
+    };
+
+    // Build persisted cost-cache records where base `prefill4096` is restored (`seeded = true`, stale).
+    let mut records = cost::ActionCosts::prepared(&graphs, 4)
+        .unwrap()
+        .retained_durations();
+    for rec in &mut records {
+        if rec.key == "Prefill:1:0:1024:0:0" {
+            rec.nanos = 5 * MS;
+        } else if rec.key == "Prefill:1:0:4096:0:0" {
+            rec.nanos = 30 * MS;
+        } else if rec.key == "Decode:1:0:1:0:0" {
+            rec.nanos = 10 * MS;
+        }
+    }
+
+    let mut s = build_context_variant_scheduler(&graphs);
+    s.costs.restore_durations(&records).unwrap();
+    s.advance_to(1_000).unwrap();
+    // Make `prefill1024` (and its ctx65536 variant) and `Decode b1` fresh so only `prefill4096`
+    // base is seeded/stale and `prefill4096-split-ctx65536` is unmeasured.
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 5 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    let p_deep = add(&mut s, 1, 65_536 + 24_576, 64);
+    {
+        let r = s.request_mut(p_deep).unwrap();
+        r.phase = RequestPhase::Prefill;
+        r.consumed_tokens = 65_536;
+        r.scheduled_consumed = 65_536;
+    }
+    s.observe_execution(
+        &ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 1024,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: p_deep,
+                start_position: 65_536,
+                tokens: 1024,
+            }],
+            requires_feedback: false,
+        },
+        gpu_time(5 * MS),
+    );
+    assert!(!s.costs.is_fresh(prefill4096_key));
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+
+    // A. Seeded/stale base + unmeasured `prefill4096-split-ctx65536`, with ONLY `p_deep` waiting:
+    //    `prefill1024` (5 ms/1024) beats `prefill4096` fallback (30 ms/4096) for ordinary.
+    //    Mirroring Speculative deep-bin refresh, funded `RefreshStart` probes the unmeasured
+    //    declared variant ONCE so a faster variant is never permanently locked out; recording a
+    //    slower timing (`40 ms`) marks the variant fresh without looping on the still-stale base.
+    let plan_a = s.plan().unwrap();
+    assert_eq!(plan_a.origin, PlanOrigin::RefreshStart(prefill4096_key));
+    assert_eq!(plan_a.token_capacity, 4096);
+    assert_eq!(plan_a.lanes[0].start_position, 65_536);
+    s.commit(&plan_a, Fence(1)).unwrap();
+    let recs_a = completion_records(&s, &plan_a, Fence(1), 0);
+    s.complete(Fence(1), &recs_a, gpu_time(40 * MS)).unwrap();
+    assert!(s.costs.is_fresh_for_prefill_pos(prefill4096_key, 65_536));
+    assert!(!s.costs.is_fresh_for_prefill_pos(prefill4096_key, 0));
+
+    // B. Seeded/stale base + FRESH measured variant (40 ms, still slower than 1024's 5 ms/1024):
+    //    Refilling credit MUST NOT trigger another RefreshStart on `p_deep`, and commit() must
+    //    reject any forged RefreshStart targeting the already-fresh variant.
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let plan_b = s.plan().unwrap();
+    assert_eq!(plan_b.origin, PlanOrigin::Ordinary);
+    assert_eq!(plan_b.token_capacity, 1024);
+    assert_eq!(s.refresh.credit_ns, refresh::CREDIT_CAP_NS);
+    let mut forged = plan_b.clone();
+    forged.origin = PlanOrigin::RefreshStart(prefill4096_key);
+    forged.step.token_capacity = 4096;
+    forged.step.lanes[0].tokens = 4096;
+    assert!(
+        s.commit(&forged, Fence(2)).is_err(),
+        "commit must reject RefreshStart when the active variant regime is already fresh"
+    );
+
+    // C. Add a shallow prompt (`start_position == 0 < threshold`) alongside `p_deep`:
+    //    Refresh MUST select `p_shallow` (dispatches base) and mark base fresh on completion.
+    let p_shallow = add(&mut s, 2, 16_384, 64);
+    {
+        let r = s.request_mut(p_shallow).unwrap();
+        r.phase = RequestPhase::Prefill;
+        r.consumed_tokens = 0;
+        r.scheduled_consumed = 0;
+    }
+    let plan_c = s.plan().unwrap();
+    assert_eq!(plan_c.origin, PlanOrigin::RefreshStart(prefill4096_key));
+    assert_eq!(plan_c.lanes[0].request, p_shallow);
+    assert_eq!(plan_c.lanes[0].start_position, 0);
+    s.commit(&plan_c, Fence(2)).unwrap();
+    let recs_c = completion_records(&s, &plan_c, Fence(2), 0);
+    s.complete(Fence(2), &recs_c, gpu_time(30 * MS)).unwrap();
+    assert!(s.costs.is_fresh_for_prefill_pos(prefill4096_key, 0));
+
+    // D. Fresh base + TTL-expired STALE variant:
+    //    Advance clock past TTL so the variant observed at t=1_000 expires, then re-observe
+    //    `prefill1024` (base + variant), `Decode b1`, and `prefill4096` BASE so only the
+    //    `prefill4096` variant is stale.
+    let after_ttl = 1_000 + s.policy.estimate_ttl_ns + 1_000;
+    s.advance_to(after_ttl).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 5 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    s.observe_execution(
+        &ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 1024,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: p_deep,
+                start_position: 65_536,
+                tokens: 1024,
+            }],
+            requires_feedback: false,
+        },
+        gpu_time(5 * MS),
+    );
+    s.observe_execution(
+        &ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 4096,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: p_shallow,
+                start_position: 0,
+                tokens: 4096,
+            }],
+            requires_feedback: false,
+        },
+        gpu_time(30 * MS),
+    );
+    assert!(s.costs.is_fresh_for_prefill_pos(prefill4096_key, 0));
+    assert!(!s.costs.is_fresh_for_prefill_pos(prefill4096_key, 65_536));
+    assert!(
+        s.costs
+            .stale_keys_for_refresh(false, false)
+            .any(|k| k == prefill4096_key),
+        "stale variant under a fresh base must be surfaced by stale_keys_for_refresh"
+    );
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+
+    // With both `p_shallow` and `p_deep` waiting, RefreshStart must select `p_deep` (>= 65_536)
+    // to refresh the stale variant rather than `p_shallow` (whose base regime is already fresh).
+    let plan_d = s.plan().unwrap();
+    assert_eq!(plan_d.origin, PlanOrigin::RefreshStart(prefill4096_key));
+    assert_eq!(plan_d.lanes[0].request, p_deep);
+    assert_eq!(plan_d.lanes[0].start_position, 65_536 + 4096);
+    s.commit(&plan_d, Fence(3)).unwrap();
+    let recs_d = completion_records(&s, &plan_d, Fence(3), 0);
+    s.complete(Fence(3), &recs_d, gpu_time(12 * MS)).unwrap();
+    assert!(s.costs.is_fresh_for_prefill_pos(prefill4096_key, 65_536));
+
+    // Also verify when base is fresh and ONLY `p_shallow` is waiting, a stale variant never fires
+    // RefreshStart on `p_shallow`.
+    let after_ttl2 = after_ttl + s.policy.estimate_ttl_ns + 1_000;
+    s.advance_to(after_ttl2).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 5 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    s.observe_execution(
+        &ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 4096,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: p_shallow,
+                start_position: 0,
+                tokens: 4096,
+            }],
+            requires_feedback: false,
+        },
+        gpu_time(30 * MS),
+    );
+    s.cancel(p_deep).unwrap();
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let plan_e = s.plan().unwrap();
+    assert_eq!(plan_e.origin, PlanOrigin::Ordinary);
+}
+
+#[test]
+fn context_variant_refresh_discovers_faster_unmeasured_single_and_multi_variants() {
+    use crate::execution::GraphDescriptor;
+    let mut graphs = context_variant_scheduler_graphs();
+    graphs.retain(|g| g.name != "prefill1024-split-ctx65536");
+    graphs.push(GraphDescriptor {
+        name: "prefill4096-split-ctx262144".into(),
+        kind: GraphKind::Prefill,
+        sampling_mode: SamplingMode::General,
+        confidence_width: 0,
+        draft_tokens: 0,
+        handle: 206,
+        batch_capacity: 1,
+        token_capacity: 4096,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+        output_bindings: Vec::new(),
+        grammar_delivery: false,
+    });
+    let prefill4096_key = cost::Key {
+        drafts: 0,
+        kind: GraphKind::Prefill,
+        batch: 1,
+        tokens: 4096,
+        prefill: 0,
+        packed: 0,
+    };
+
+    let mut s = RequestScheduler::new(
+        [10; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 524_288,
+            prefill_chunk_size: 4096,
+            pages: 16_384,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 4,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&[1024, 4096]).unwrap();
+    s.graph_durations(&graphs).unwrap();
+    s.advance_to(10_000).unwrap();
+
+    // Base `prefill1024` (5 ms/1024) beats fresh base `prefill4096` (30 ms/4096 = 7.5 ms/1024).
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 5 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 30 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+
+    // 1. Single-variant discovery (`base` -> unmeasured `ctx65536`):
+    //    Prompt at 65_536 sees `prefill1024` win ordinary on base fallback, while funded
+    //    `RefreshStart` probes unmeasured `prefill4096-split-ctx65536` with priority order 0.
+    //    Once observed as faster (8 ms/4096 = 2 ms/1024), it immediately wins `Ordinary`.
+    let p_mid = add(&mut s, 1, 65_536 + 24_576, 64);
+    {
+        let r = s.request_mut(p_mid).unwrap();
+        r.phase = RequestPhase::Prefill;
+        r.consumed_tokens = 65_536;
+        r.scheduled_consumed = 65_536;
+    }
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe1 = s.plan().unwrap();
+    assert_eq!(probe1.origin, PlanOrigin::RefreshStart(prefill4096_key));
+    assert_eq!(probe1.token_capacity, 4096);
+    assert_eq!(probe1.lanes[0].start_position, 65_536);
+    s.commit(&probe1, Fence(1)).unwrap();
+    let recs1 = completion_records(&s, &probe1, Fence(1), 0);
+    // Record slower 24 ms (6 ms/1024, still slower than 1024's 5 ms/1024) first so we can verify
+    // multi-variant fallback from `ctx65536` (24 ms) into unmeasured `ctx262144` (6 ms)!
+    s.complete(Fence(1), &recs1, gpu_time(24 * MS)).unwrap();
+    assert!(s.costs.is_fresh_for_prefill_pos(prefill4096_key, 65_536));
+    assert!(!s.costs.is_fresh_for_prefill_pos(prefill4096_key, 262_144));
+
+    // Now test single-variant winning Ordinary when a faster variant (8 ms) is observed on a fresh
+    // clone starting from the same base measurements.
+    let mut fast_single = RequestScheduler::new(
+        [11; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 524_288,
+            prefill_chunk_size: 4096,
+            pages: 16_384,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 4,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    fast_single.prefill_graphs(&[1024, 4096]).unwrap();
+    fast_single.graph_durations(&graphs).unwrap();
+    fast_single.advance_to(10_000).unwrap();
+    set_cost(&mut fast_single, GraphKind::Prefill, 1, 1024, 5 * MS);
+    set_cost(&mut fast_single, GraphKind::Prefill, 1, 4096, 30 * MS);
+    let p_fast = add(&mut fast_single, 1, 65_536 + 24_576, 64);
+    {
+        let r = fast_single.request_mut(p_fast).unwrap();
+        r.phase = RequestPhase::Prefill;
+        r.consumed_tokens = 65_536;
+        r.scheduled_consumed = 65_536;
+    }
+    fast_single.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe_fast = fast_single.plan().unwrap();
+    assert_eq!(probe_fast.origin, PlanOrigin::RefreshStart(prefill4096_key));
+    assert_eq!(probe_fast.token_capacity, 4096);
+    fast_single.commit(&probe_fast, Fence(1)).unwrap();
+    let recs_fast = completion_records(&fast_single, &probe_fast, Fence(1), 0);
+    fast_single.complete(Fence(1), &recs_fast, gpu_time(8 * MS)).unwrap();
+    let next_fast = fast_single.plan().unwrap();
+    assert_eq!(next_fast.origin, PlanOrigin::Ordinary);
+    assert_eq!(
+        next_fast.token_capacity, 4096,
+        "faster single variant discovered via RefreshStart must win Ordinary on the next chunk"
+    );
+
+    // 2. Multi-variant discovery (`ctx65536` fresh at 24 ms -> unmeasured `ctx262144` fast at 6 ms):
+    //    First verify failed probe without GPU timing updates `variant.last_attempt_ns` (rate limit),
+    //    then verify a valid probe discovers `ctx262144` and makes it win `Ordinary`!
+    s.cancel(p_mid).unwrap();
+    let p_262k = add(&mut s, 2, 262_144 + 24_576, 64);
+    {
+        let r = s.request_mut(p_262k).unwrap();
+        r.phase = RequestPhase::Prefill;
+        r.consumed_tokens = 262_144;
+        r.scheduled_consumed = 262_144;
+    }
+    assert_eq!(s.costs.refresh_order_for_prefill_pos(prefill4096_key, 262_144), 0);
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe2_miss = s.plan().unwrap();
+    assert_eq!(probe2_miss.origin, PlanOrigin::RefreshStart(prefill4096_key));
+    assert_eq!(probe2_miss.token_capacity, 4096);
+    assert_eq!(probe2_miss.lanes[0].start_position, 262_144);
+    s.commit(&probe2_miss, Fence(2)).unwrap();
+    assert_eq!(
+        s.costs.refresh_order_for_prefill_pos(prefill4096_key, 262_144),
+        10_000,
+        "record_attempt_for_step must advance variant last_attempt_ns to rate-limit missed probes"
+    );
+    let recs2_miss = completion_records(&s, &probe2_miss, Fence(2), 0);
+    // Wall-only completion (no GPU timing) leaves ctx262144 unmeasured, rate-limited at t=10_000.
+    s.complete(
+        Fence(2),
+        &recs2_miss,
+        ExecutionTiming {
+            wall_ns: 6 * MS,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!s.costs.is_fresh_for_prefill_pos(prefill4096_key, 262_144));
+
+    // Next funded refresh succeeds with 6 ms GPU timing -> `ctx262144` becomes fresh and wins Ordinary!
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe2_hit = s.plan().unwrap();
+    assert_eq!(probe2_hit.origin, PlanOrigin::RefreshStart(prefill4096_key));
+    assert_eq!(probe2_hit.token_capacity, 4096);
+    assert_eq!(probe2_hit.lanes[0].start_position, 262_144 + 4096);
+    s.commit(&probe2_hit, Fence(3)).unwrap();
+    let recs2_hit = completion_records(&s, &probe2_hit, Fence(3), 0);
+    s.complete(Fence(3), &recs2_hit, gpu_time(6 * MS)).unwrap();
+    assert!(s.costs.is_fresh_for_prefill_pos(prefill4096_key, 262_144));
+
+    let next_262k = s.plan().unwrap();
+    assert_eq!(next_262k.origin, PlanOrigin::Ordinary);
+    assert_eq!(
+        next_262k.token_capacity, 4096,
+        "faster ctx262144 variant discovered via RefreshStart must win Ordinary over prefill1024"
+    );
+}

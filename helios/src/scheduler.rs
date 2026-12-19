@@ -239,6 +239,8 @@ pub struct SchedulerStats {
     pub checkpoint_skip_storage: u64,
     pub checkpoint_extra_work_ns: u64,
     pub checkpoint_anchor_guards: usize,
+    pub context_variant_chunks: u64,
+    pub context_variant_tokens: u64,
 }
 
 impl SchedulerStats {
@@ -1105,6 +1107,12 @@ impl RequestScheduler {
             .unwrap_or_else(|| self.execution_width())
     }
 
+    /// Record a prefill chunk of `tokens` prompt tokens executed on a long-context variant graph.
+    pub fn record_context_variant(&mut self, tokens: usize) {
+        self.stats.context_variant_chunks += 1;
+        self.stats.context_variant_tokens += tokens as u64;
+    }
+
     pub fn prefill_graphs(&mut self, capacities: &[usize]) -> Result<()> {
         if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("prefill graphs must be selected before admission".into());
@@ -1783,18 +1791,30 @@ impl RequestScheduler {
             || plan.origin.is_probe()
     }
 
-    fn selected_cost(&self, key: cost::Key) -> SelectedCost {
-        self.selected_cost_for_spec_bin(key, 0)
+    fn selected_cost_from_observation(
+        &self,
+        observation: Option<(u64, Option<u64>, bool)>,
+    ) -> SelectedCost {
+        let (retained_ns, observed_at_ns, fresh) = observation.unwrap_or((0, None, false));
+        SelectedCost {
+            retained_ns,
+            observed_at_ns,
+            selected_at_ns: self.now_ns,
+            freshness: if retained_ns == 0 {
+                CostFreshness::Unknown
+            } else if fresh {
+                CostFreshness::Fresh
+            } else {
+                CostFreshness::Stale
+            },
+        }
     }
 
-    fn selected_cost_for_spec_bin(&self, key: cost::Key, spec_bin: usize) -> SelectedCost {
-        let (retained_ns, observed_at_ns, fresh) = self
-            .costs
-            .observation_for_spec_bin(key, spec_bin)
-            .unwrap_or((0, None, false));
-        SelectedCost { retained_ns, observed_at_ns, selected_at_ns: self.now_ns,
-            freshness: if retained_ns == 0 { CostFreshness::Unknown }
-                else if fresh { CostFreshness::Fresh } else { CostFreshness::Stale } }
+    fn selected_cost_for_step(&self, step: &ScheduledStep) -> SelectedCost {
+        self.selected_cost_from_observation(
+            self.costs
+                .observation_for_step(step, cost::Key::from_step(step)),
+        )
     }
 
     fn refresh_ready(&self) -> bool {
@@ -4064,8 +4084,7 @@ impl RequestScheduler {
         let mut balanced = plan.clone();
         balanced.step.token_capacity = balanced_cap;
         balanced.step.lanes[0].tokens = balanced_cap;
-        let key = cost::Key::from_step(&balanced.step);
-        balanced.selected_cost = self.selected_cost(key);
+        balanced.selected_cost = self.selected_cost_for_step(&balanced.step);
         // Keep `balanced.rate` and `balanced.selection_value_rate` as the pre-balance
         // arbitration score while updating `estimated_duration_ns` for the resized step.
         balanced.estimated_duration_ns = duration_ns;
@@ -4453,9 +4472,9 @@ impl RequestScheduler {
         self.note_ttft_round(step);
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
-        self.costs.record_attempt(key);
+        self.costs.record_attempt_for_step(step, key);
         if let PlanOrigin::RefreshStart(target) = origin {
-            self.costs.record_attempt(target);
+            self.costs.record_attempt_for_step(step, target);
         }
         let cold_seed_prefill = plan.cold_seed_prefill;
         let expected_finish_ns = self
@@ -4735,7 +4754,11 @@ impl RequestScheduler {
         self.refresh.complete(submission.origin, timing);
         self.observe_execution(&submission.step, timing);
         if submission.cold_seed_prefill
-            && !self.costs.has_measured_prefill_peer(submission.step.kind)
+            && self
+                .costs
+                .duration_for_step(&submission.step, cost::Key::from_step(&submission.step))
+                .unwrap_or(0)
+                == 0
         {
             self.costs.arm_cold_seed_backoff(submission.step.kind);
         }

@@ -1986,3 +1986,212 @@ def test_interpolated_discovery_guards_packed_prefill_and_exploratory_policies()
     d2 = exp.choose(views_next, 140.0)
     assert d2.action.graph.name == "decode-2"
     assert d2.category == "ordinary"
+
+
+def test_context_variant_discovery_multi_threshold_rate_limit_and_cold_seed_isolation():
+    graphs = (
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096, 8192)),
+        GraphSpec("packed-2-1024-2048", prefill_capacity=1024, prefill_batch_capacity=2, packed_token_capacity=2048),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+
+    # 1. Single-variant and multi-variant funded refresh discovery (base -> ctx4096 -> ctx8192),
+    #    rate-limiting on invalid timing, and stale-base suppression when active variant is fresh.
+    s = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(s, "prefill-1024", 3.0)
+    seed(s, "prefill-4096", 16.0)
+    seed(s, "packed-2-1024-2048", 5.0)
+    seed(s, "decode-1", 15.0)
+    s.credit_ms = s.config.credit_cap_ms
+
+    # At start_position = 4096, ctx4096 is unmeasured (backed by 16 ms base fallback),
+    # so prefill-1024 wins incumbent (1024/3 > 4096/16) and funded stale_refresh probes ctx4096.
+    v_4k = [View("p", 12_288, 32, (0.0,) * 7, last_service_ms=0.0, consumed_prefill=4096)]
+    d1 = s.choose(v_4k, 100.0)
+    assert d1.action.graph.name == "prefill-4096"
+    assert d1.category == "probe" and d1.reason == "stale_refresh"
+    assert d1.metadata["variant_regime"] == 1 and d1.metadata["start_position"] == 4096
+    s.commit(d1, "op-v1")
+    s.complete(
+        "op-v1",
+        TimingObservation("prefill-4096", 100.0, 106.0, 6.0, 0.0, start_position=4096),
+        [{"request": "p", "prefill": 4096, "emitted": 0}],
+    )
+    # Base estimate remains 16.0 ms; ctx4096 is now fresh at 6.0 ms and wins ordinary!
+    assert s._ema["prefill-4096"] == pytest.approx(16.0)
+    assert s._variant_ema[("prefill-4096", 1)] == pytest.approx(6.0)
+    assert s._min_measured_variant_threshold == 4096
+    s.credit_ms = s.config.credit_cap_ms
+    d2 = s.choose([View("p", 8192, 32, (0.0,) * 7, last_service_ms=106.0, consumed_prefill=4096)], 106.0)
+    assert d2.action.graph.name == "prefill-4096"
+    assert d2.category == "ordinary"
+    s.commit(d2, "op-v1-ord")
+    s.complete(
+        "op-v1-ord",
+        TimingObservation("prefill-4096", 106.0, 112.0, 6.0, 0.0, start_position=4096),
+        [{"request": "p", "prefill": 4096, "emitted": 0}],
+    )
+
+    # Multi-variant: at start_position = 8192, ctx8192 is unmeasured (backed by ctx4096 fallback).
+    # Make ctx4096 slower (14 ms) so prefill-1024 wins incumbent and ctx8192 is probed via stale_refresh.
+    s._variant_ema[("prefill-4096", 1)] = 14.0
+    s.credit_ms = s.config.credit_cap_ms
+    v_8k = [View("p", 12_288, 32, (0.0,) * 7, last_service_ms=112.0, consumed_prefill=8192)]
+    d3 = s.choose(v_8k, 200.0)
+    assert d3.action.graph.name == "prefill-4096"
+    assert d3.category == "probe" and d3.reason == "stale_refresh"
+    assert d3.metadata["variant_regime"] == 2 and d3.metadata["start_position"] == 8192
+    s.commit(d3, "op-v2-miss")
+    assert s._variant_attempted[("prefill-4096", 2)] == 200.0
+    # Missing GPU timing leaves ctx8192 unmeasured, rate-limited at 200.0.
+    s.complete(
+        "op-v2-miss",
+        TimingObservation("prefill-4096", 200.0, 205.0, None, 0.0, start_position=8192),
+        [{"request": "p", "prefill": 4096, "emitted": 0}],
+    )
+    assert ("prefill-4096", 2) not in s._variant_ema
+    s.credit_ms = s.config.credit_cap_ms
+    d4 = s.choose(v_8k, 205.0)
+    assert d4.action.graph.name == "prefill-4096" and d4.category == "probe"
+    s.commit(d4, "op-v2-hit")
+    s.complete(
+        "op-v2-hit",
+        TimingObservation("prefill-4096", 205.0, 210.0, 5.0, 0.0, start_position=8192),
+        [{"request": "p", "prefill": 4096, "emitted": 0}],
+    )
+    assert s._variant_ema[("prefill-4096", 2)] == pytest.approx(5.0)
+
+    # Stale base (past TTL) must NOT trigger a refresh probe when the prompt is in fresh ctx8192!
+    s._observed_at["prefill-4096"] = -100_000.0
+    s.credit_ms = s.config.credit_cap_ms
+    d5 = s.choose(v_8k, 210.0)
+    assert d5.action.graph.name == "prefill-4096"
+    assert d5.category == "ordinary"
+
+    # 2. Variant-only observation preserves shallow base and packed cold-seed protection under active age pricing.
+    cold = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(cold, "decode-1", 15.0)
+    cold._observe(TimingObservation("prefill-4096", 0.0, 6.0, 6.0, 0.0, start_position=4096))
+    assert cold._min_measured_variant_threshold == 4096
+    assert "prefill-4096" not in cold._ema
+    shallow_views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("p0", 4096, 32, (0.0,) * 7, last_service_ms=0.0, consumed_prefill=0),
+        View("p1", 4096, 32, (0.0,) * 7, last_service_ms=0.0, consumed_prefill=0),
+    ]
+    d_shallow = cold.choose(shallow_views, 100.0)
+    # Must cold-seed smallest solo capacity (prefill-1024), NOT jump to unmeasured prefill-4096 or packed!
+    assert d_shallow.action.graph.name == "prefill-1024"
+    assert d_shallow.category == "bootstrap"
+    assert cold._planned_cold_seed is True
+
+
+def test_utility_piecewise_variant_cover_matches_exact_threshold_crossing():
+    u = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    shapes = (
+        (1024, 3.0, ()),
+        (4096, 16.0, ((4096, 6.0), (8192, 5.0))),
+    )
+    # [0, 4096) -> 4 x 1024 (12 ms); [4096, 8192) -> 4 x 1024 (12 ms, cheaper than 16 ms base)
+    # Wait: at 4096, variant is 6 ms for 4096 (cheaper than 4 x 3 = 12 ms), and at >= 8192 it's 5 ms!
+    # Total for [0, 16384): 4*3 + 6 + 2*5 = 28.0 ms!
+    assert u._cover_ms_at(shapes, 0, 16384) == pytest.approx(28.0)
+    assert u._cover_ms_at(shapes, 4096, 12288) == pytest.approx(16.0)
+    assert u._cover_ms_at(shapes, 8192, 8192) == pytest.approx(10.0)
+    # Long span exercising threshold-clamped bulk stride + tail DP:
+    # [0, 4096): 4*3=12; [4096, 8192): 6; [8192, 131072): 30*5=150 -> total 168.0 ms.
+    assert u._cover_ms_at(shapes, 0, 131072) == pytest.approx(168.0)
+
+
+def test_context_variant_threshold_validation_and_regime_lookup_shared_between_graph_and_spec():
+    # Reject non-single-request pure-prefill graphs on both Graph and GraphSpec.
+    for kwargs in (
+        {"decode_capacity": 1},
+        {"prefill_capacity": 1024, "decode_capacity": 1},
+        {"prefill_capacity": 1024, "prefill_batch_capacity": 2, "packed_token_capacity": 2048},
+    ):
+        with pytest.raises(ValueError, match="single-request pure-prefill"):
+            Graph("bad", 5.0, **kwargs, context_variants=((4096, 3.0),))
+        with pytest.raises(ValueError, match="single-request pure-prefill"):
+            GraphSpec("bad", **kwargs, context_variant_thresholds=(4096,))
+
+    # Reject non-positive, non-increasing, bool, and float thresholds identically on both classes.
+    for bad_thresholds in ((0,), (-64,), (4096, 4096), (8192, 4096), (True,), (4096.0,)):
+        with pytest.raises(ValueError, match="strictly increasing positive integers"):
+            Graph("bad", 5.0, prefill_capacity=4096,
+                  context_variants=tuple((t, 3.0) for t in bad_thresholds))
+        with pytest.raises(ValueError, match="strictly increasing positive integers"):
+            GraphSpec("bad", prefill_capacity=4096, context_variant_thresholds=bad_thresholds)
+
+    # Reject non-positive / non-finite variant durations on Graph.
+    for bad_duration in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="positive and finite"):
+            Graph("bad", 5.0, prefill_capacity=4096, context_variants=((4096, bad_duration),))
+
+    # Parity of variant_regime across Graph and GraphSpec.from_graph at exact boundaries.
+    graph = Graph("prefill-4096", 16.0, prefill_capacity=4096, context_variants=((4096, 14.0), (8192, 5.0)))
+    spec = GraphSpec.from_graph(graph)
+    assert spec.context_variant_thresholds == (4096, 8192)
+    for pos, expected_regime, expected_duration in (
+        (0, 0, 16.0),
+        (4095, 0, 16.0),
+        (4096, 1, 14.0),
+        (8191, 1, 14.0),
+        (8192, 2, 5.0),
+        (65536, 2, 5.0),
+    ):
+        assert graph.variant_regime(pos) == expected_regime
+        assert spec.variant_regime(pos) == expected_regime
+        assert graph.duration_at(pos) == pytest.approx(expected_duration)
+
+
+def test_multi_capacity_context_variants_dispatch_and_price_independently():
+    # Multi-capacity catalog where two distinct prefill capacities carry independent thresholds:
+    # - prefill-1024: 4.0 ms (rate 256 tok/ms)
+    # - prefill-2048: 10.0 ms base (204.8 tok/ms), 5.0 ms at >= 2048 (409.6 tok/ms)
+    # - prefill-4096: 20.0 ms base (204.8 tok/ms), 8.0 ms at >= 4096 (512 tok/ms), 6.0 ms at >= 8192 (682.7 tok/ms)
+    u = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    shapes = (
+        (1024, 4.0, ()),
+        (2048, 10.0, ((2048, 5.0),)),
+        (4096, 20.0, ((4096, 8.0), (8192, 6.0))),
+    )
+    # [0, 2048): 2*4=8; [2048, 4096): 5; [4096, 8192): 8; [8192, 16384): 2*6=12 -> total 33.0 ms.
+    assert u._cover_ms_at(shapes, 0, 16384) == pytest.approx(33.0)
+    assert u._cover_ms_at(shapes, 2048, 6144) == pytest.approx(13.0)
+
+    catalog = (
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-2048", prefill_capacity=2048, context_variant_thresholds=(2048,)),
+        GraphSpec("prefill-4096", prefill_capacity=4096, context_variant_thresholds=(4096, 8192)),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+    s = scheduler("retained-refresh", catalog=catalog, initial_discovery="interpolated")
+    seed(s, "prefill-1024", 4.0)
+    seed(s, "prefill-2048", 10.0)
+    seed(s, "prefill-4096", 20.0)
+    seed(s, "decode-1", 15.0)
+    # Observe prefill-4096 variants first (threshold 4096), then prefill-2048 variant (threshold 2048).
+    s._observe(TimingObservation("prefill-4096", 0.0, 8.0, 8.0, 0.0, start_position=4096))
+    s._observe(TimingObservation("prefill-4096", 8.0, 14.0, 6.0, 0.0, start_position=8192))
+    assert s._min_measured_variant_threshold == 4096
+    s._observe(TimingObservation("prefill-2048", 14.0, 19.0, 5.0, 0.0, start_position=2048))
+    assert s._min_measured_variant_threshold == 2048
+
+    # Base regimes remain uncontaminated while each depth dispatches the fastest active variant.
+    assert s._ema["prefill-2048"] == pytest.approx(10.0)
+    assert s._ema["prefill-4096"] == pytest.approx(20.0)
+    for pos, expected_graph, expected_regime, expected_est in (
+        (0, "prefill-1024", 0, 4.0),
+        (2048, "prefill-2048", 1, 5.0),
+        (4096, "prefill-4096", 1, 8.0),
+        (8192, "prefill-4096", 2, 6.0),
+    ):
+        s.credit_ms = 0.0
+        decision = s.choose([View("p", 16384, 32, (0.0,) * 7, consumed_prefill=pos)], 20.0)
+        assert decision.category == "ordinary"
+        assert decision.action.graph.name == expected_graph
+        assert decision.metadata["variant_regime"] == expected_regime
+        assert decision.estimate_ms == pytest.approx(expected_est)
+        s._planned = None

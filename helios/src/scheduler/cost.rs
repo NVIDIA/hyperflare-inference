@@ -156,7 +156,7 @@ fn clamp_nanos(value: f64) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PrefillPredictor {
+struct AffinePrefillPredictor {
     capacity: usize,
     constant_nanos: Option<u64>,
     theta: [f64; 3],
@@ -170,8 +170,8 @@ pub(super) struct PrefillPredictor {
     has_deep_context: bool,
 }
 
-impl PrefillPredictor {
-    pub fn constant(capacity: usize, nanos: u64) -> Self {
+impl AffinePrefillPredictor {
+    fn constant(capacity: usize, nanos: u64) -> Self {
         let nanos_f = nanos as f64;
         Self {
             capacity: capacity.max(1),
@@ -189,7 +189,7 @@ impl PrefillPredictor {
     }
 
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
-    pub fn with_context_slope(capacity: usize, nanos: u64, theta2: f64) -> Self {
+    fn with_context_slope(capacity: usize, nanos: u64, theta2: f64) -> Self {
         let nanos_f = nanos as f64;
         Self {
             capacity: capacity.max(1),
@@ -206,29 +206,29 @@ impl PrefillPredictor {
         }
     }
 
-    pub fn is_constant(&self) -> bool {
+    fn is_constant(&self) -> bool {
         self.constant_nanos.is_some()
     }
 
     #[cfg(test)]
-    pub fn constant_ns(&self) -> Option<u64> {
+    fn constant_ns(&self) -> Option<u64> {
         self.constant_nanos
     }
 
-    pub fn has_positive_fill(&self) -> bool {
+    fn has_positive_fill(&self) -> bool {
         self.pos_u_max > 0.0
     }
 
-    pub fn has_deep_context(&self) -> bool {
+    fn has_deep_context(&self) -> bool {
         self.has_deep_context
     }
 
-    pub fn context_slope_per_token(self) -> Option<f64> {
+    fn context_slope_per_token(self) -> Option<f64> {
         (self.has_deep_context && self.theta[2] > 0.0 && self.theta[2].is_finite())
             .then_some(self.theta[2] / self.capacity.max(1) as f64)
     }
 
-    pub fn with_borrowed_context_slope(mut self, theta2: f64) -> Self {
+    fn with_borrowed_context_slope(mut self, theta2: f64) -> Self {
         if !self.has_deep_context && self.pos_u_max > 0.0 && theta2 > 0.0 && theta2.is_finite() {
             let applied_theta2 = if self.pos_h_at_umax > 0.0 && self.pos_h_at_umax.is_finite() {
                 // Anchor the borrowed slope at the observed (pos_u_max, pos_h_at_umax) point so a
@@ -373,6 +373,175 @@ impl PrefillPredictor {
     }
 }
 
+/// Piecewise-affine prefill duration predictor borrowing a base single-regime affine fit and
+/// optional sorted `-split-ctx<N>` variant models from `ActionCosts`.
+/// Shapes without measured variants borrow an empty slice with zero heap allocation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PrefillPredictor<'a> {
+    base: Option<AffinePrefillPredictor>,
+    variants: &'a [VariantPrefillModel],
+    variant_borrowed_theta2: Option<f64>,
+    has_measured_variants: bool,
+}
+
+impl<'a> PrefillPredictor<'a> {
+    fn from_base(base: AffinePrefillPredictor) -> Self {
+        Self {
+            base: Some(base),
+            variants: &[],
+            variant_borrowed_theta2: None,
+            has_measured_variants: false,
+        }
+    }
+
+    fn with_variants(
+        base: Option<AffinePrefillPredictor>,
+        variants: &'a [VariantPrefillModel],
+        variant_borrowed_theta2: Option<f64>,
+    ) -> Self {
+        let has_measured_variants = variants.iter().any(|v| v.measured_predictor().is_some());
+        Self {
+            base,
+            variants: if has_measured_variants { variants } else { &[] },
+            variant_borrowed_theta2,
+            has_measured_variants,
+        }
+    }
+
+    pub fn or_fallback_base(self, fallback: Self) -> Self {
+        if self.base.is_some() {
+            self
+        } else {
+            Self {
+                base: fallback.base,
+                variant_borrowed_theta2: self
+                    .variant_borrowed_theta2
+                    .or(fallback.variant_borrowed_theta2),
+                ..self
+            }
+        }
+    }
+
+    fn active_predictor_before(&self, idx: usize) -> Option<AffinePrefillPredictor> {
+        self.variants[..idx]
+            .iter()
+            .rev()
+            .find_map(VariantPrefillModel::measured_predictor)
+            .map(|predictor| {
+                if !predictor.has_deep_context()
+                    && let Some(theta2) = self.variant_borrowed_theta2
+                {
+                    predictor.with_borrowed_context_slope(theta2)
+                } else {
+                    predictor
+                }
+            })
+            .or(self.base)
+    }
+
+    fn active_predictor(&self, start_position: u64) -> Option<AffinePrefillPredictor> {
+        if !self.has_measured_variants {
+            return self.base;
+        }
+        let idx = self
+            .variants
+            .partition_point(|variant| variant.threshold <= start_position);
+        self.active_predictor_before(idx)
+    }
+
+    pub fn is_constant(&self) -> bool {
+        !self.has_measured_variants && self.base.is_some_and(|base| base.is_constant())
+    }
+
+    #[cfg(test)]
+    pub fn constant_ns(&self) -> Option<u64> {
+        (!self.has_measured_variants)
+            .then(|| self.base.and_then(|base| base.constant_ns()))
+            .flatten()
+    }
+
+    pub fn has_positive_fill(&self) -> bool {
+        self.base.is_some_and(|base| base.has_positive_fill()) || self.has_measured_variants
+    }
+
+    pub fn is_measured_everywhere(self) -> bool {
+        self.base.is_some_and(|base| base.has_positive_fill())
+    }
+
+    pub fn is_measured_at(&self, start_position: u64) -> bool {
+        self.active_predictor(start_position)
+            .is_some_and(|predictor| predictor.has_positive_fill())
+    }
+
+    /// Returns the global constant full-chunk duration only when no measured context variants
+    /// introduce a start-position regime change and the base full-chunk duration is constant.
+    pub fn exact_constant_ns(&self) -> Option<u64> {
+        if self.has_measured_variants {
+            None
+        } else {
+            self.base?.full_chunk_affine().exact_constant_ns
+        }
+    }
+
+    /// Affine full-chunk representation active at `start_position` (`None` when the base is
+    /// unmeasured and `start_position` lies below the first measured variant), plus the smallest
+    /// context threshold strictly above `start_position` where this shape switches to another
+    /// measured variant regime (if any).
+    pub fn full_chunk_affine_at(
+        &self,
+        start_position: u64,
+    ) -> (Option<FullChunkAffine>, Option<u64>) {
+        let (active, next_threshold) = if !self.has_measured_variants {
+            (self.base, None)
+        } else {
+            let idx = self
+                .variants
+                .partition_point(|variant| variant.threshold <= start_position);
+            let next_threshold = self.variants[idx..]
+                .iter()
+                .find_map(|variant| {
+                    variant.measured_predictor().is_some().then_some(variant.threshold)
+                });
+            (self.active_predictor_before(idx), next_threshold)
+        };
+        let affine = active
+            .filter(|predictor| predictor.has_positive_fill())
+            .map(|predictor| predictor.full_chunk_affine());
+        (affine, next_threshold)
+    }
+
+    pub fn predict(&self, work: usize, start_position: u64) -> u64 {
+        self.active_predictor(start_position)
+            .map_or(0, |predictor| predictor.predict(work, start_position))
+    }
+}
+
+/// Borrowed view of one solo prefill shape's predictor and declared `-split-ctx<N>` thresholds,
+/// returned from a single `ActionCosts::entry` lookup so candidate enumeration needs zero extra
+/// HashMap probes or per-round heap allocations.
+#[derive(Clone, Copy)]
+pub(super) struct PrefillEntry<'a> {
+    pub predictor: Option<PrefillPredictor<'a>>,
+    variants: &'a [VariantPrefillModel],
+}
+
+impl<'a> PrefillEntry<'a> {
+    pub fn variant_count(self) -> usize {
+        self.variants.len()
+    }
+
+    /// Returns `0` for the base regime (below all declared thresholds) or `1 + idx` for declared
+    /// variant `idx`.
+    pub fn regime_slot(self, start_position: u64) -> usize {
+        if self.variants.is_empty() {
+            0
+        } else {
+            self.variants
+                .partition_point(|variant| variant.threshold <= start_position)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Ring9<T> {
     samples: [T; 9],
@@ -449,21 +618,27 @@ impl PrefillBucket {
 }
 
 #[derive(Clone)]
-struct PrefillCostModel {
+struct SinglePrefillCostModel {
     capacity: usize,
+    ctx_origin: u64,
     zero_fill: PrefillBucket,
     strata: [PrefillBucket; PREFILL_STRATA],
-    predictor: Option<PrefillPredictor>,
+    predictor: Option<AffinePrefillPredictor>,
     /// Most recent near-full (`pos_u_max > PREFILL_NEAR_FULL_MIN_FILL`) zero-context full-chunk
     /// duration, de-biased with a borrowed peer context slope when observed in a single context
     /// stratum at nonzero position.
     last_measured_full_nanos: u64,
 }
 
-impl PrefillCostModel {
+impl SinglePrefillCostModel {
     fn new(capacity: usize) -> Self {
+        Self::with_ctx_origin(capacity, 0)
+    }
+
+    fn with_ctx_origin(capacity: usize, ctx_origin: u64) -> Self {
         Self {
             capacity: capacity.max(1),
+            ctx_origin,
             zero_fill: PrefillBucket::default(),
             strata: [PrefillBucket::default(); PREFILL_STRATA],
             predictor: None,
@@ -481,7 +656,7 @@ impl PrefillCostModel {
             return;
         }
         self.strata[(PREFILL_FILL_STRATA - 1) * PREFILL_CTX_STRATA].observe(PrefillSample { nanos, u: 1.0, h: 0.0 });
-        self.predictor = Some(PrefillPredictor::constant(self.capacity, nanos));
+        self.predictor = Some(AffinePrefillPredictor::constant(self.capacity, nanos));
     }
 
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
@@ -492,13 +667,18 @@ impl PrefillCostModel {
             && slope > 0.0
             && slope.is_finite()
         {
-            self.predictor = Some(PrefillPredictor::with_context_slope(self.capacity, nanos, slope));
+            self.predictor = Some(AffinePrefillPredictor::with_context_slope(
+                self.capacity,
+                nanos,
+                slope,
+            ));
         }
     }
 
-    /// Records a prefill or mixed-graph replay sample and returns the fitted full-fill,
-    /// zero-context prediction (`predict(capacity, 0)`), which `Estimate::nanos` and
-    /// telemetry (`SubmittedTiming.retained_ns`) retain as the graph's baseline duration.
+    /// Records a prefill or mixed-graph replay sample and returns the fitted full-fill
+    /// prediction at `ctx_origin` (`predict(capacity, 0)` for base/mixed models and
+    /// `predict(capacity, threshold)` for context variants), which `Estimate::nanos` /
+    /// `VariantPrefillModel::nanos` and telemetry (`SubmittedTiming.retained_ns`) retain.
     fn observe(&mut self, nanos: u64, work: usize, start_position: u64, fresh: bool) -> u64 {
         if !fresh {
             self.zero_fill = PrefillBucket::default();
@@ -520,11 +700,15 @@ impl PrefillCostModel {
             } else {
                 3
             };
-            let ctx_bin = if start_position < 4096 {
+            // Stratify context depth relative to `ctx_origin` (0 for base/mixed, threshold for
+            // context variants) so variants with threshold >= 131_072 still populate >= 2 strata
+            // and identify their own context slope once observed across depth.
+            let rel_pos = start_position.saturating_sub(self.ctx_origin);
+            let ctx_bin = if rel_pos < 4096 {
                 0
-            } else if start_position < 32768 {
+            } else if rel_pos < 32768 {
                 1
-            } else if start_position < 131_072 {
+            } else if rel_pos < 131_072 {
                 2
             } else {
                 3
@@ -535,17 +719,21 @@ impl PrefillCostModel {
         let predictor = self.fit();
         self.predictor = Some(predictor);
         if predictor.has_positive_fill() {
-            let full = predictor.predict(self.capacity, 0);
+            let rep = predictor.predict(self.capacity, self.ctx_origin);
             if predictor.has_near_full_observation() {
-                self.last_measured_full_nanos = full;
+                self.last_measured_full_nanos = if self.ctx_origin == 0 {
+                    rep
+                } else {
+                    predictor.predict(self.capacity, 0)
+                };
             }
-            full
+            rep
         } else {
             predictor.predict(0, 0)
         }
     }
 
-    fn fit(&self) -> PrefillPredictor {
+    fn fit(&self) -> AffinePrefillPredictor {
         let mut pts = [(0.0f64, 0.0f64, 0.0f64); PREFILL_STRATA + 1];
         let mut n = 0usize;
         let mut u_min = f64::INFINITY;
@@ -598,7 +786,7 @@ impl PrefillCostModel {
         // and must remain eligible to borrow the context slope from a larger capacity.
         let has_deep_context = ctx_strata_mask.count_ones() >= 2;
         if n == 0 {
-            return PrefillPredictor::constant(self.capacity, 1);
+            return AffinePrefillPredictor::constant(self.capacity, 1);
         }
         let pts = &pts[..n];
         // Normal equations for relative-error weighted NNLS:
@@ -662,7 +850,7 @@ impl PrefillCostModel {
             && best_theta[2] == 0.0
             && wide_or_full_positive)
             .then_some(clamp_nanos(best_theta[0]));
-        PrefillPredictor {
+        AffinePrefillPredictor {
             capacity: self.capacity,
             constant_nanos,
             theta: best_theta,
@@ -676,6 +864,226 @@ impl PrefillCostModel {
             has_deep_context,
         }
     }
+}
+
+#[derive(Clone)]
+struct VariantPrefillModel {
+    threshold: u64,
+    model: SinglePrefillCostModel,
+    nanos: u64,
+    observed_at_ns: u64,
+    last_attempt_ns: u64,
+}
+
+impl std::fmt::Debug for VariantPrefillModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VariantPrefillModel")
+            .field("threshold", &self.threshold)
+            .field("nanos", &self.nanos)
+            .field("observed_at_ns", &self.observed_at_ns)
+            .field("predictor", &self.model.predictor)
+            .finish()
+    }
+}
+
+impl VariantPrefillModel {
+    fn measured_predictor(&self) -> Option<AffinePrefillPredictor> {
+        (self.nanos != 0)
+            .then(|| self.model.predictor.filter(|p| p.has_positive_fill()))
+            .flatten()
+    }
+
+    fn fresh(&self, now_ns: u64, ttl_ns: u64) -> bool {
+        self.nanos != 0 && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
+    }
+
+    fn refresh_order(&self) -> u64 {
+        self.observed_at_ns.max(self.last_attempt_ns)
+    }
+}
+
+/// Base prefill cost model plus optional per-threshold `-split-ctx<N>` variant models so base
+/// and context-variant timings never mix in one `Ring9` stratum or affine fit.
+#[derive(Clone)]
+struct PrefillCostModel {
+    base: SinglePrefillCostModel,
+    variants: Vec<VariantPrefillModel>,
+}
+
+impl PrefillCostModel {
+    fn new(capacity: usize) -> Self {
+        Self {
+            base: SinglePrefillCostModel::new(capacity),
+            variants: Vec::new(),
+        }
+    }
+
+    fn register_variant(&mut self, threshold: u64) -> Result<()> {
+        match self.variants.binary_search_by_key(&threshold, |v| v.threshold) {
+            Ok(_) => Err("prepared graphs require unique shapes".into()),
+            Err(pos) => {
+                self.variants.insert(
+                    pos,
+                    VariantPrefillModel {
+                        threshold,
+                        model: SinglePrefillCostModel::with_ctx_origin(
+                            self.base.capacity,
+                            threshold,
+                        ),
+                        nanos: 0,
+                        observed_at_ns: 0,
+                        last_attempt_ns: 0,
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn has_variants(&self) -> bool {
+        !self.variants.is_empty()
+    }
+
+    fn has_measured_variant(&self) -> bool {
+        self.variants.iter().any(|v| v.nanos != 0)
+    }
+
+    fn variant_index(&self, start_position: u64) -> Option<usize> {
+        if self.variants.is_empty() {
+            return None;
+        }
+        self.variants
+            .partition_point(|v| v.threshold <= start_position)
+            .checked_sub(1)
+    }
+
+    fn active_or_fallback_nanos(&self, start_position: u64, base_nanos: u64) -> u64 {
+        if self.variants.is_empty() {
+            return base_nanos;
+        }
+        let idx = self
+            .variants
+            .partition_point(|v| v.threshold <= start_position);
+        self.variants[..idx]
+            .iter()
+            .rev()
+            .find_map(|v| (v.nanos != 0).then_some(v.nanos))
+            .unwrap_or(base_nanos)
+    }
+
+    fn has_stale_or_unmeasured_variant(
+        &self,
+        base_nanos: u64,
+        now_ns: u64,
+        ttl_ns: u64,
+        include_unmeasured: bool,
+    ) -> bool {
+        let mut fallback_measured = base_nanos != 0;
+        for variant in &self.variants {
+            if variant.nanos != 0 {
+                if !variant.fresh(now_ns, ttl_ns) {
+                    return true;
+                }
+                fallback_measured = true;
+            } else if include_unmeasured && fallback_measured {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn min_stale_variant_order(
+        &self,
+        base_nanos: u64,
+        now_ns: u64,
+        ttl_ns: u64,
+        include_unmeasured: bool,
+    ) -> Option<u64> {
+        let mut fallback_measured = base_nanos != 0;
+        let mut min_order: Option<u64> = None;
+        for variant in &self.variants {
+            if variant.nanos != 0 {
+                if !variant.fresh(now_ns, ttl_ns) {
+                    let order = variant.refresh_order();
+                    min_order = Some(min_order.map_or(order, |cur| cur.min(order)));
+                }
+                fallback_measured = true;
+            } else if include_unmeasured && fallback_measured {
+                let order = variant.refresh_order();
+                min_order = Some(min_order.map_or(order, |cur| cur.min(order)));
+            }
+        }
+        min_order
+    }
+
+    fn base_predictor(&self) -> Option<AffinePrefillPredictor> {
+        self.base.predictor
+    }
+
+    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    fn clear_variants(&mut self) {
+        for variant in &mut self.variants {
+            variant.model =
+                SinglePrefillCostModel::with_ctx_origin(self.base.capacity, variant.threshold);
+            variant.nanos = 0;
+            variant.observed_at_ns = 0;
+            variant.last_attempt_ns = 0;
+        }
+    }
+
+    #[cfg(test)]
+    fn reset_with_full(&mut self, nanos: u64) {
+        self.base.reset_with_full(nanos);
+        self.clear_variants();
+    }
+
+    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    fn reset_with_full_and_slope(&mut self, nanos: u64, theta2: Option<f64>) {
+        self.base.reset_with_full_and_slope(nanos, theta2);
+        self.clear_variants();
+    }
+
+    /// Observe one prefill replay sample into either its matching `-split-ctx<N>` variant model
+    /// or the base model.
+    fn observe_sample(
+        &mut self,
+        nanos: u64,
+        work: usize,
+        start_position: u64,
+        base_fresh: bool,
+        now_ns: u64,
+        ttl_ns: u64,
+    ) -> ObservedPrefill {
+        if let Some(idx) = self.variant_index(start_position) {
+            let variant = &mut self.variants[idx];
+            let fresh = variant.fresh(now_ns, ttl_ns);
+            let rep_nanos = variant.model.observe(nanos, work, start_position, fresh);
+            if variant
+                .model
+                .predictor
+                .is_some_and(|p| p.has_positive_fill())
+            {
+                variant.nanos = rep_nanos;
+                variant.observed_at_ns = now_ns;
+            }
+            return ObservedPrefill::Variant {
+                idx,
+                threshold: variant.threshold,
+                measured: variant.nanos != 0,
+            };
+        }
+        ObservedPrefill::Base(self.base.observe(nanos, work, start_position, base_fresh))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ObservedPrefill {
+    Base(u64),
+    Variant {
+        idx: usize,
+        threshold: u64,
+        measured: bool,
+    },
 }
 
 fn solve_small_spd(a: &[[f64; 3]; 3], b: &[f64; 3], idx: &[usize]) -> Option<[f64; 3]> {
@@ -829,6 +1237,16 @@ impl Estimate {
 
     fn is_measured(&self, kind: GraphKind) -> bool {
         self.nanos > 0 || (kind == GraphKind::Speculative && self.spec_bin_nanos[1] > 0)
+    }
+
+    fn has_measured_variant(&self) -> bool {
+        self.prefill
+            .as_ref()
+            .is_some_and(PrefillCostModel::has_measured_variant)
+    }
+
+    fn has_any_observation(&self, kind: GraphKind) -> bool {
+        self.is_measured(kind) || self.has_measured_variant()
     }
 }
 
@@ -1109,7 +1527,9 @@ pub(super) struct ActionCosts {
     mixed_context_slopes: Vec<MixedContextSlope>,
     measured_decode_count: usize,
     measured_ordinary_prefill_count: usize,
+    min_measured_ordinary_variant_threshold: Option<u64>,
     measured_scored_prefill_count: usize,
+    has_any_context_variants: bool,
     ordinary_cold_seed: ColdSeedState,
     scored_cold_seed: ColdSeedState,
     now_ns: u64,
@@ -1139,9 +1559,10 @@ impl ActionCosts {
             prefill: step.prefill_capacity(),
             packed: step.packed_token_capacity,
         };
-        let (was_measured, is_measured) = {
+        let (was_measured, is_measured, was_var) = {
             let estimate = &mut self.entries[self.index[&key]].1;
             let was = estimate.is_measured(key.kind);
+            let was_var = estimate.has_measured_variant();
             estimate.nanos = nanos;
             estimate.replays.observe(nanos, false);
             if key.kind == GraphKind::Speculative {
@@ -1158,9 +1579,12 @@ impl ActionCosts {
             estimate.observed_at_ns = self.now_ns;
             estimate.state = ObservationState::Confirmed;
             estimate.seeded = false;
-            (was, estimate.is_measured(key.kind))
+            (was, estimate.is_measured(key.kind), was_var)
         };
         self.update_measured_counts(key, was_measured, is_measured);
+        if was_var {
+            self.recompute_min_measured_ordinary_variant_threshold();
+        }
         if is_measured {
             self.reset_cold_seed_for(key);
         }
@@ -1174,7 +1598,7 @@ impl ActionCosts {
         let mut entries = Vec::with_capacity(graphs.len());
         let mut index = std::collections::HashMap::with_capacity(graphs.len());
         for graph in graphs {
-            if graph.kind.is_diffusion() {
+            if graph.kind.is_diffusion() || crate::model::catalog::is_context_variant(&graph.name) {
                 continue;
             }
             let key = Key {
@@ -1213,6 +1637,33 @@ impl ActionCosts {
                 },
             ));
         }
+        let mut has_any_context_variants = false;
+        for graph in graphs {
+            if graph.kind.is_diffusion() || !crate::model::catalog::is_context_variant(&graph.name) {
+                continue;
+            }
+            let Some(threshold) = crate::model::catalog::context_variant_threshold(
+                graph.kind,
+                graph.batch_capacity,
+                &graph.name,
+            ) else {
+                continue;
+            };
+            let base_key = Key {
+                drafts: graph.draft_tokens,
+                kind: graph.kind,
+                batch: graph.batch_capacity,
+                tokens: graph.token_capacity,
+                prefill: graph.prefill_capacity,
+                packed: graph.packed_token_capacity,
+            };
+            if let Some(&base_idx) = index.get(&base_key)
+                && let Some(model) = entries[base_idx].1.prefill.as_mut()
+            {
+                model.register_variant(threshold)?;
+                has_any_context_variants = true;
+            }
+        }
         let index = entries.iter().enumerate().map(|(index, (key, _))| (*key, index)).collect();
         let mut batches: [Vec<usize>; 12] = Default::default();
         for (key, _) in &entries {
@@ -1242,6 +1693,7 @@ impl ActionCosts {
                     .map(|_| vec![None; token_capacity + 1])
                     .collect()
             }),
+            has_any_context_variants,
             ttl_ns: super::PolicyConfig::default().estimate_ttl_ns,
             ..Default::default()
         };
@@ -1304,11 +1756,11 @@ impl ActionCosts {
         estimate_nanos: u64,
         model: &PrefillCostModel,
     ) -> Option<(u64, Option<u64>, Option<f64>)> {
-        let mut predictor = model.predictor?;
+        let mut predictor = model.base_predictor()?;
         // Persist only fits anchored by a near-full observation; partial-only fits fall back
         // to the retained zero-context baseline (or 0 if never observed near full).
         if !predictor.has_near_full_observation() {
-            return Some((model.last_measured_full_nanos, None, None));
+            return Some((model.base.last_measured_full_nanos, None, None));
         }
         let slope = (predictor.has_deep_context()
             && predictor.theta[2] > 0.0
@@ -1361,7 +1813,7 @@ impl ActionCosts {
             || self
                 .entries
                 .iter()
-                .any(|(key, estimate)| estimate.is_measured(key.kind))
+                .any(|(key, estimate)| estimate.has_any_observation(key.kind))
         {
             return Err("scheduler cost cache does not match the unmeasured graph catalog".into());
         }
@@ -1446,6 +1898,7 @@ impl ActionCosts {
         if restored_deep_spec {
             self.has_deep_spec_costs = true;
         }
+        self.min_measured_ordinary_variant_threshold = None;
         for key in restored_keys {
             self.update_measured_counts(key, false, true);
             self.reset_cold_seed_for(key);
@@ -1492,15 +1945,64 @@ impl ActionCosts {
         work: usize,
         start_position: u64,
     ) -> Option<u64> {
-        self.prefill_entry(kind, capacity)
-            .map(|predictor| predictor.map_or(0, |p| p.predict(work, start_position)))
+        let entry = self.prefill_entry(kind, capacity)?;
+        Some(entry.predictor.map_or(0, |predictor| predictor.predict(work, start_position)))
+    }
+
+    fn build_prefill_predictor<'a>(
+        &'a self,
+        key: Key,
+        estimate: &'a Estimate,
+    ) -> Option<PrefillPredictor<'a>> {
+        let variants = estimate
+            .prefill
+            .as_ref()
+            .map_or(&[][..], |model| model.variants.as_slice());
+        let has_measured_variants = estimate
+            .prefill
+            .as_ref()
+            .is_some_and(PrefillCostModel::has_measured_variant);
+        if estimate.nanos == 0 && !has_measured_variants {
+            return None;
+        }
+        let mut base = if estimate.nanos != 0 {
+            Some(
+                estimate
+                    .prefill
+                    .as_ref()
+                    .and_then(PrefillCostModel::base_predictor)
+                    .unwrap_or_else(|| AffinePrefillPredictor::constant(key.tokens, estimate.nanos)),
+            )
+        } else {
+            None
+        };
+        let base_own_slope = base
+            .filter(|b| b.has_deep_context() && b.theta[2] > 0.0 && b.theta[2].is_finite())
+            .map(|b| b.theta[2]);
+        let needs_peer_slope = base.is_some_and(|b| !b.has_deep_context())
+            || (has_measured_variants && base_own_slope.is_none());
+        let peer_slope = needs_peer_slope
+            .then(|| self.borrowed_prefill_context_slope(key.kind, key.tokens))
+            .flatten();
+        if let Some(b) = base.as_mut()
+            && !b.has_deep_context()
+            && let Some(theta2) = peer_slope
+        {
+            *b = b.with_borrowed_context_slope(theta2);
+        }
+        let variant_borrowed_theta2 = base_own_slope.or(peer_slope);
+        Some(PrefillPredictor::with_variants(
+            base,
+            variants,
+            variant_borrowed_theta2,
+        ))
     }
 
     pub fn prefill_entry(
         &self,
         kind: GraphKind,
         capacity: usize,
-    ) -> Option<Option<PrefillPredictor>> {
+    ) -> Option<PrefillEntry<'_>> {
         let key = Key {
             drafts: 0,
             kind,
@@ -1510,24 +2012,18 @@ impl ActionCosts {
             packed: 0,
         };
         let estimate = self.entry(key)?;
-        if estimate.nanos == 0 {
-            return Some(None);
-        }
-        let mut predictor = estimate
+        let variants = estimate
             .prefill
             .as_ref()
-            .and_then(|model| model.predictor)
-            .unwrap_or_else(|| PrefillPredictor::constant(capacity, estimate.nanos));
-        if !predictor.has_deep_context()
-            && let Some(theta2) = self.borrowed_prefill_context_slope(kind, capacity)
-        {
-            predictor = predictor.with_borrowed_context_slope(theta2);
-        }
-        Some(Some(predictor))
+            .map_or(&[][..], |model| model.variants.as_slice());
+        Some(PrefillEntry {
+            predictor: self.build_prefill_predictor(key, estimate),
+            variants,
+        })
     }
 
-    pub fn prefill_predictor(&self, kind: GraphKind, capacity: usize) -> Option<PrefillPredictor> {
-        self.prefill_entry(kind, capacity).flatten()
+    pub fn prefill_predictor(&self, kind: GraphKind, capacity: usize) -> Option<PrefillPredictor<'_>> {
+        self.prefill_entry(kind, capacity).and_then(|entry| entry.predictor)
     }
 
     pub fn mixed_entry(
@@ -1535,7 +2031,7 @@ impl ActionCosts {
         batch: usize,
         width: usize,
         prefill: usize,
-    ) -> Option<Option<PrefillPredictor>> {
+    ) -> Option<Option<PrefillPredictor<'_>>> {
         let key = Key {
             drafts: 0,
             kind: GraphKind::Mixed,
@@ -1551,14 +2047,14 @@ impl ActionCosts {
         let mut predictor = estimate
             .prefill
             .as_ref()
-            .and_then(|model| model.predictor)
-            .unwrap_or_else(|| PrefillPredictor::constant(prefill.max(1), estimate.nanos));
+            .and_then(PrefillCostModel::base_predictor)
+            .unwrap_or_else(|| AffinePrefillPredictor::constant(prefill.max(1), estimate.nanos));
         if !predictor.has_deep_context()
             && let Some(theta2) = self.borrowed_mixed_context_slope(batch, width, prefill)
         {
             predictor = predictor.with_borrowed_context_slope(theta2);
         }
-        Some(Some(predictor))
+        Some(Some(PrefillPredictor::from_base(predictor)))
     }
 
     pub fn mixed_duration(
@@ -1590,6 +2086,34 @@ impl ActionCosts {
         } else {
             *counter = counter.saturating_sub(1);
         }
+    }
+
+    fn record_measured_ordinary_variant_threshold(&mut self, key: Key, threshold: u64) {
+        if key.batch != 1
+            || !matches!(key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+        {
+            return;
+        }
+        self.min_measured_ordinary_variant_threshold = Some(
+            self.min_measured_ordinary_variant_threshold
+                .map_or(threshold, |cur| cur.min(threshold)),
+        );
+    }
+
+    #[cfg(test)]
+    fn recompute_min_measured_ordinary_variant_threshold(&mut self) {
+        self.min_measured_ordinary_variant_threshold = self
+            .entries
+            .iter()
+            .filter(|(key, _)| {
+                key.batch == 1
+                    && matches!(key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            })
+            .filter_map(|(_, estimate)| estimate.prefill.as_ref())
+            .flat_map(|model| model.variants.iter())
+            .filter(|variant| variant.nanos != 0)
+            .map(|variant| variant.threshold)
+            .min();
     }
 
     fn reset_cold_seed_for(&mut self, key: Key) {
@@ -1651,9 +2175,22 @@ impl ActionCosts {
 
     /// Whether any pure-prefill peer of `kind` (`Prefill` / `TerminalPrefill`
     /// share solo and packed siblings; `ScoredPrefill` is isolated) has a
-    /// positive measured duration.
+    /// positive measured base or packed duration.
     pub fn has_measured_prefill_peer(&self, kind: GraphKind) -> bool {
         self.prefill_discovery_availability().has_measured_prefill_peer(kind)
+    }
+
+    /// Whether any pure-prefill peer of `kind` is measured at `start_position`,
+    /// checked in O(1) time from incrementally maintained base/packed counts and
+    /// `min_measured_ordinary_variant_threshold`, so solo `-split-ctx<N>` variant
+    /// peers qualify at `start_position >= threshold` while unmeasured shallow
+    /// base and packed shapes retain active-age cold-seed protection.
+    pub fn has_measured_prefill_peer_at(&self, kind: GraphKind, start_position: u64) -> bool {
+        self.has_measured_prefill_peer(kind)
+            || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                && self
+                    .min_measured_ordinary_variant_threshold
+                    .is_some_and(|min| start_position >= min))
     }
 
     /// Positive duration estimate for an unmeasured solo pure-prefill capacity
@@ -1682,7 +2219,10 @@ impl ActionCosts {
         if let Some(sib) = sibling
             && let Some(pred) = self.prefill_predictor(sib, capacity)
         {
-            return Some(pred.predict(work, start_position).max(1));
+            let ns = pred.predict(work, start_position);
+            if ns > 0 {
+                return Some(ns);
+            }
         }
         self.interpolated_prefill_duration_impl(kind, sibling, capacity, start_position, false)
     }
@@ -1738,7 +2278,7 @@ impl ActionCosts {
                 }
                 continue;
             }
-            if estimate.nanos == 0 {
+            if !estimate.has_any_observation(key.kind) {
                 continue;
             }
             if key.kind != kind && Some(key.kind) != sibling {
@@ -1778,17 +2318,8 @@ impl ActionCosts {
             let full_ns = if peer_packed {
                 estimate.nanos
             } else {
-                let mut pred = estimate
-                    .prefill
-                    .as_ref()
-                    .and_then(|model| model.predictor)
-                    .unwrap_or_else(|| PrefillPredictor::constant(key.tokens, estimate.nanos));
-                if !pred.has_deep_context()
-                    && let Some(theta2) = self.borrowed_prefill_context_slope(key.kind, key.tokens)
-                {
-                    pred = pred.with_borrowed_context_slope(theta2);
-                }
-                pred.predict(key.tokens, start_position)
+                self.build_prefill_predictor(*key, estimate)
+                    .map_or(0, |pred| pred.predict(key.tokens, start_position))
             };
             if full_ns == 0 {
                 continue;
@@ -1975,7 +2506,7 @@ impl ActionCosts {
             .1
             .prefill
             .as_ref()
-            .and_then(|model| model.predictor)
+            .and_then(PrefillCostModel::base_predictor)
         else {
             return;
         };
@@ -1995,8 +2526,53 @@ impl ActionCosts {
         };
         let debiased = predictor.with_borrowed_context_slope(theta2).predict(capacity, 0);
         if let Some(model) = self.entries[index].1.prefill.as_mut() {
-            model.last_measured_full_nanos = debiased;
-            if let Some(stored) = model.predictor.as_mut() {
+            model.base.last_measured_full_nanos = debiased;
+            if let Some(stored) = model.base.predictor.as_mut() {
+                stored.full_cap_nanos = debiased;
+            }
+        }
+    }
+
+    fn debias_variant_last_measured_full_nanos(
+        &mut self,
+        index: usize,
+        key: Key,
+        variant_idx: usize,
+    ) {
+        let Some(model) = self.entries[index].1.prefill.as_ref() else {
+            return;
+        };
+        let Some(predictor) = model
+            .variants
+            .get(variant_idx)
+            .and_then(VariantPrefillModel::measured_predictor)
+        else {
+            return;
+        };
+        if !predictor.has_near_full_observation()
+            || predictor.has_deep_context()
+            || predictor.pos_h_at_umax <= 0.0
+        {
+            return;
+        }
+        let base_own_slope = (self.entries[index].1.nanos != 0)
+            .then_some(model.base_predictor())
+            .flatten()
+            .filter(|b| b.has_deep_context() && b.theta[2] > 0.0 && b.theta[2].is_finite())
+            .map(|b| b.theta[2]);
+        let Some(theta2) =
+            base_own_slope.or_else(|| self.borrowed_context_slope_for_baseline(key))
+        else {
+            return;
+        };
+        let debiased = predictor
+            .with_borrowed_context_slope(theta2)
+            .predict(key.tokens, 0);
+        if let Some(model) = self.entries[index].1.prefill.as_mut()
+            && let Some(variant) = model.variants.get_mut(variant_idx)
+        {
+            variant.model.last_measured_full_nanos = debiased;
+            if let Some(stored) = variant.model.predictor.as_mut() {
                 stored.full_cap_nanos = debiased;
             }
         }
@@ -2014,8 +2590,8 @@ impl ActionCosts {
             let Some(slope) = estimate
                 .prefill
                 .as_ref()
-                .and_then(|model| model.predictor)
-                .and_then(PrefillPredictor::context_slope_per_token)
+                .and_then(PrefillCostModel::base_predictor)
+                .and_then(AffinePrefillPredictor::context_slope_per_token)
             else {
                 continue;
             };
@@ -2169,9 +2745,53 @@ impl ActionCosts {
         })
     }
 
+    pub fn has_any_context_variants(&self) -> bool {
+        self.has_any_context_variants
+    }
+
+    pub fn has_context_variants(&self, key: Key) -> bool {
+        self.has_any_context_variants
+            && self
+                .entry(key)
+                .and_then(|estimate| estimate.prefill.as_ref())
+                .is_some_and(PrefillCostModel::has_variants)
+    }
+
+    pub fn prefill_regime_for_pos(&self, key: Key, start_position: u64) -> Option<usize> {
+        self.has_any_context_variants
+            .then(|| {
+                self.entry(key)
+                    .and_then(|estimate| estimate.prefill.as_ref())
+                    .and_then(|model| model.variant_index(start_position))
+            })
+            .flatten()
+    }
+
+    pub fn duration_for_prefill_pos(&self, key: Key, start_position: u64) -> Option<u64> {
+        self.entry(key).map(|estimate| {
+            estimate.prefill.as_ref().map_or(estimate.nanos, |model| {
+                model.active_or_fallback_nanos(start_position, estimate.nanos)
+            })
+        })
+    }
+
+    fn solo_prefill_start_position(step: &ScheduledStep, key: Key) -> Option<u64> {
+        if matches!(key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && key.batch == 1
+            && step.mixed.is_none()
+            && let [lane] = step.lanes.as_slice()
+        {
+            Some(lane.start_position)
+        } else {
+            None
+        }
+    }
+
     pub fn duration_for_step(&self, step: &ScheduledStep, key: Key) -> Option<u64> {
         if key.kind == GraphKind::Speculative {
             self.duration_for_spec_bin(key, spec_context_bin(step))
+        } else if let Some(start_position) = Self::solo_prefill_start_position(step, key) {
+            self.duration_for_prefill_pos(key, start_position)
         } else {
             self.duration_key(key)
         }
@@ -2192,9 +2812,23 @@ impl ActionCosts {
         })
     }
 
+    pub fn is_fresh_for_prefill_pos(&self, key: Key, start_position: u64) -> bool {
+        self.entry(key).is_some_and(|estimate| {
+            if let Some(model) = estimate.prefill.as_ref()
+                && let Some(idx) = model.variant_index(start_position)
+            {
+                model.variants[idx].fresh(self.now_ns, self.ttl_ns)
+            } else {
+                estimate.fresh(self.now_ns, self.ttl_ns)
+            }
+        })
+    }
+
     pub fn is_fresh_for_step(&self, step: &ScheduledStep, key: Key) -> bool {
         if key.kind == GraphKind::Speculative {
             self.is_fresh_for_spec_bin(key, spec_context_bin(step))
+        } else if let Some(start_position) = Self::solo_prefill_start_position(step, key) {
+            self.is_fresh_for_prefill_pos(key, start_position)
         } else {
             self.is_fresh(key)
         }
@@ -2240,12 +2874,13 @@ impl ActionCosts {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn stale_keys_any_bin(&self) -> impl Iterator<Item = Key> + '_ {
-        self.stale_keys_for_refresh(self.has_deep_spec_costs)
+        self.stale_keys_for_refresh(self.has_deep_spec_costs, false)
     }
 
     pub fn stale_keys_for_refresh(
         &self,
         include_unmeasured_deep: bool,
+        include_unmeasured_variant: bool,
     ) -> impl Iterator<Item = Key> + '_ {
         self.entries.iter().filter(move |(key, estimate)| {
             if key.kind == GraphKind::Speculative {
@@ -2258,19 +2893,34 @@ impl ActionCosts {
                 };
                 bin0_stale || bin1_stale
             } else {
-                estimate.nanos != 0 && !estimate.fresh(self.now_ns, self.ttl_ns)
+                let base_stale = estimate.nanos != 0 && !estimate.fresh(self.now_ns, self.ttl_ns);
+                let variant_stale = self.has_any_context_variants
+                    && estimate.prefill.as_ref().is_some_and(|model| {
+                        model.has_stale_or_unmeasured_variant(
+                            estimate.nanos,
+                            self.now_ns,
+                            self.ttl_ns,
+                            include_unmeasured_variant,
+                        )
+                    });
+                base_stale || variant_stale
             }
         }).map(|(key, _)| *key)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn refresh_order(&self, key: Key) -> u64 {
-        self.refresh_order_for_refresh(key, self.has_deep_spec_costs)
+        self.refresh_order_for_refresh(key, self.has_deep_spec_costs, false)
     }
 
-    pub fn refresh_order_for_refresh(&self, key: Key, include_unmeasured_deep: bool) -> u64 {
+    pub fn refresh_order_for_refresh(
+        &self,
+        key: Key,
+        include_unmeasured_deep: bool,
+        include_unmeasured_variant: bool,
+    ) -> u64 {
         self.entry(key).map_or(0, |estimate| {
-            let observed = if key.kind == GraphKind::Speculative {
+            if key.kind == GraphKind::Speculative {
                 let bin0 = (estimate.spec_nanos_for_bin(0) != 0
                     && !estimate.spec_bin_fresh(0, self.now_ns, self.ttl_ns))
                 .then_some(if estimate.spec_bin_nanos[0] != 0 {
@@ -2284,18 +2934,50 @@ impl ActionCosts {
                 } else {
                     (include_unmeasured_deep && estimate.spec_nanos_for_bin(1) != 0).then_some(0)
                 };
-                [bin0, bin1]
+                let observed = [bin0, bin1]
                     .into_iter()
                     .flatten()
                     .min()
-                    .unwrap_or(estimate.observed_at_ns)
+                    .unwrap_or(estimate.observed_at_ns);
+                observed.max(estimate.last_attempt_ns)
             } else {
-                estimate.observed_at_ns
-            };
-            observed.max(estimate.last_attempt_ns)
+                let base_order = (estimate.nanos != 0 && !estimate.fresh(self.now_ns, self.ttl_ns))
+                    .then_some(estimate.observed_at_ns.max(estimate.last_attempt_ns));
+                let variant_order = self
+                    .has_any_context_variants
+                    .then(|| {
+                        estimate.prefill.as_ref().and_then(|model| {
+                            model.min_stale_variant_order(
+                                estimate.nanos,
+                                self.now_ns,
+                                self.ttl_ns,
+                                include_unmeasured_variant,
+                            )
+                        })
+                    })
+                    .flatten();
+                [base_order, variant_order]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap_or_else(|| estimate.observed_at_ns.max(estimate.last_attempt_ns))
+            }
         })
     }
 
+    pub fn refresh_order_for_prefill_pos(&self, key: Key, start_position: u64) -> u64 {
+        self.entry(key).map_or(0, |estimate| {
+            if let Some(model) = estimate.prefill.as_ref()
+                && let Some(idx) = model.variant_index(start_position)
+            {
+                model.variants[idx].refresh_order()
+            } else {
+                estimate.observed_at_ns.max(estimate.last_attempt_ns)
+            }
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn record_attempt(&mut self, key: Key) {
         if let Some(&index) = self.index.get(&key) {
             let estimate = &mut self.entries[index].1;
@@ -2303,9 +2985,70 @@ impl ActionCosts {
         }
     }
 
+    pub fn record_attempt_for_step(&mut self, step: &ScheduledStep, key: Key) {
+        if let Some(&index) = self.index.get(&key) {
+            let estimate = &mut self.entries[index].1;
+            if let Some(start_position) = Self::solo_prefill_start_position(step, key)
+                && let Some(model) = estimate.prefill.as_mut()
+                && let Some(idx) = model.variant_index(start_position)
+            {
+                model.variants[idx].last_attempt_ns = self.now_ns;
+                return;
+            }
+            estimate.last_attempt_ns = self.now_ns;
+        }
+    }
+
     #[cfg(test)]
     pub fn observation(&self, key: Key) -> Option<(u64, Option<u64>, bool)> {
         self.observation_for_spec_bin(key, 0)
+    }
+
+    pub fn observation_for_prefill_pos(
+        &self,
+        key: Key,
+        start_position: u64,
+    ) -> Option<(u64, Option<u64>, bool)> {
+        self.entry(key).map(|estimate| {
+            if let Some(model) = estimate.prefill.as_ref()
+                && let Some(idx) = model.variant_index(start_position)
+            {
+                let variant = &model.variants[idx];
+                if variant.nanos != 0 {
+                    (
+                        variant.nanos,
+                        Some(variant.observed_at_ns),
+                        variant.fresh(self.now_ns, self.ttl_ns),
+                    )
+                } else {
+                    (
+                        model.active_or_fallback_nanos(start_position, estimate.nanos),
+                        None,
+                        false,
+                    )
+                }
+            } else {
+                (
+                    estimate.nanos,
+                    (estimate.nanos != 0 && !estimate.seeded).then_some(estimate.observed_at_ns),
+                    estimate.fresh(self.now_ns, self.ttl_ns),
+                )
+            }
+        })
+    }
+
+    pub fn observation_for_step(
+        &self,
+        step: &ScheduledStep,
+        key: Key,
+    ) -> Option<(u64, Option<u64>, bool)> {
+        if key.kind == GraphKind::Speculative {
+            self.observation_for_spec_bin(key, spec_context_bin(step))
+        } else if let Some(start_position) = Self::solo_prefill_start_position(step, key) {
+            self.observation_for_prefill_pos(key, start_position)
+        } else {
+            self.observation_for_spec_bin(key, 0)
+        }
     }
 
     pub fn observation_for_spec_bin(
@@ -2405,6 +3148,11 @@ impl ActionCosts {
                     .and_then(|row| step.lanes.get(row))
                     .map_or((0, 0), |lane| (lane.tokens, lane.start_position))
             }
+        } else if step.kind.is_prefill() && step.batch_capacity == 1 {
+            match step.lanes.as_slice() {
+                [lane] if step.mixed.is_none() => (lane.tokens, lane.start_position),
+                _ => (step.token_capacity, 0),
+            }
         } else {
             step.lanes
                 .first()
@@ -2434,7 +3182,15 @@ impl ActionCosts {
             return;
         }
         if let Some(&index) = self.index.get(&key) {
-            let (was_measured, is_measured, observed_deep_spec, spec_confirmed) = {
+            let (
+                was_measured,
+                is_measured,
+                observed_base_prefill,
+                observed_variant_idx,
+                measured_variant_threshold,
+                observed_deep_spec,
+                spec_confirmed,
+            ) = {
                 let estimate = &mut self.entries[index].1;
                 let was_measured = estimate.is_measured(key.kind);
                 let fresh = if key.kind == GraphKind::Speculative {
@@ -2442,13 +3198,39 @@ impl ActionCosts {
                 } else {
                     estimate.fresh(self.now_ns, self.ttl_ns)
                 };
+                let mut observed_base_prefill = false;
+                let mut observed_variant_idx: Option<usize> = None;
+                let mut measured_variant_threshold: Option<u64> = None;
                 let mut observed_deep_spec = false;
                 let mut spec_confirmed: Option<(usize, u64)> = None;
                 if let Some(model) = estimate.prefill.as_mut() {
                     let (work, start_position) = prefill.unwrap_or((key.tokens, 0));
-                    estimate.nanos = model.observe(sample, work, start_position, fresh);
-                    estimate.state = ObservationState::Confirmed;
-                    estimate.observed_at_ns = self.now_ns;
+                    match model.observe_sample(
+                        sample,
+                        work,
+                        start_position,
+                        fresh,
+                        self.now_ns,
+                        self.ttl_ns,
+                    ) {
+                        ObservedPrefill::Base(base_nanos) => {
+                            estimate.nanos = base_nanos;
+                            estimate.state = ObservationState::Confirmed;
+                            estimate.observed_at_ns = self.now_ns;
+                            estimate.seeded = false;
+                            observed_base_prefill = true;
+                        }
+                        ObservedPrefill::Variant {
+                            idx,
+                            threshold,
+                            measured,
+                        } => {
+                            observed_variant_idx = Some(idx);
+                            if measured {
+                                measured_variant_threshold = Some(threshold);
+                            }
+                        }
+                    }
                 } else if key.kind == GraphKind::Speculative {
                     let bin = spec_bin.min(1);
                     let bin_fresh = fresh;
@@ -2508,26 +3290,43 @@ impl ActionCosts {
                     estimate.observed_at_ns = self.now_ns;
                     estimate.seeded = false;
                 }
-                if estimate.prefill.is_some() {
-                    estimate.seeded = false;
-                }
-                (was_measured, estimate.is_measured(key.kind), observed_deep_spec, spec_confirmed)
+                (
+                    was_measured,
+                    estimate.is_measured(key.kind),
+                    observed_base_prefill,
+                    observed_variant_idx,
+                    measured_variant_threshold,
+                    observed_deep_spec,
+                    spec_confirmed,
+                )
             };
             if observed_deep_spec {
                 self.has_deep_spec_costs = true;
             }
-            self.revision = self.revision.wrapping_add(1);
+            if observed_variant_idx.is_none() {
+                self.revision = self.revision.wrapping_add(1);
+            }
             self.update_measured_counts(key, was_measured, is_measured);
-            if is_measured {
+            if let Some(threshold) = measured_variant_threshold {
+                self.record_measured_ordinary_variant_threshold(key, threshold);
+            }
+            if is_measured || measured_variant_threshold.is_some() {
                 self.reset_cold_seed_for(key);
             }
             if let Some((bin, warm_nanos)) = spec_confirmed {
                 self.mark_cold_siblings_stale(key, warm_nanos, bin);
             }
             self.refresh_packed_durations();
-            if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
+            if observed_base_prefill
+                && ((key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed)
+            {
                 self.refresh_prefill_context_slopes();
                 self.debias_last_measured_full_nanos(index, key);
+            } else if let Some(variant_idx) = observed_variant_idx
+                && key.kind.is_prefill()
+                && key.batch == 1
+            {
+                self.debias_variant_last_measured_full_nanos(index, key, variant_idx);
             }
         }
     }
@@ -4268,7 +5067,7 @@ mod tests {
             21 * MS,
             "deeper context must scale monotonically with the capped slope (3 + 9*2 = 21 ms)"
         );
-        assert!(pred.theta[0] >= 0.0);
+        assert!(pred.base.unwrap().theta[0] >= 0.0);
 
         // Also verify absorbing the borrowed shift from theta[1] * pos_u_max first (then theta[0])
         // up to 0.75 * base_at_umax: two observations in the same deep context stratum (>= 131_072)
@@ -4296,7 +5095,7 @@ mod tests {
         let partial_pred = partial_costs
             .prefill_predictor(GraphKind::Prefill, 4096)
             .expect("p4096 partial+full predictor must exist");
-        assert!(partial_pred.theta[0] >= 0.0 && partial_pred.theta[1] >= 0.0);
+        assert!(partial_pred.base.unwrap().theta[0] >= 0.0 && partial_pred.base.unwrap().theta[1] >= 0.0);
         assert_eq!(
             partial_pred.predict(4096, 131_072),
             12 * MS,
@@ -4350,8 +5149,8 @@ mod tests {
         let pred_m2 = mask2_costs
             .prefill_predictor(GraphKind::Prefill, 4096)
             .expect("p4096 mask=2 predictor must exist");
-        assert!(!pred_m2.has_deep_context());
-        assert!(pred_m2.theta[2] > 0.0, "theta[0] == 0 fit must still borrow positive context slope");
+        assert!(!pred_m2.base.unwrap().has_deep_context());
+        assert!(pred_m2.base.unwrap().theta[2] > 0.0, "theta[0] == 0 fit must still borrow positive context slope");
         assert_eq!(pred_m2.predict(1024, 32_768), 2 * MS);
         assert_eq!(pred_m2.predict(4096, 32_768), 8 * MS);
         assert_eq!(
@@ -4373,9 +5172,9 @@ mod tests {
         let pred_ss = single_stratum
             .prefill_predictor(GraphKind::Prefill, 4096)
             .expect("p4096 single-stratum predictor must exist");
-        assert!(!pred_ss.has_deep_context());
+        assert!(!pred_ss.base.unwrap().has_deep_context());
         assert!(
-            pred_ss.theta[0] + pred_ss.theta[1] > 0.0,
+            pred_ss.base.unwrap().theta[0] + pred_ss.base.unwrap().theta[1] > 0.0,
             "single-stratum fit must never collapse base theta[0..2] to zero"
         );
         let dur_zero = single_stratum
@@ -4959,5 +5758,596 @@ mod tests {
             .find(|r| r.key == "TerminalPrefill:1:0:1024:0:0")
             .unwrap();
         assert_eq!(t1024_saved.nanos, 6 * MS);
+    }
+
+    #[test]
+    fn context_variant_prefill_costs_stay_isolated_from_base_and_preserve_dp_parity() {
+        const MS: u64 = 1_000_000;
+        let prefill_graph = |name: &str, tokens| GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: Vec::new(),
+            grammar_delivery: false,
+        };
+        let prefill_step = |cap: usize, work: usize, start_position: u64| ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                tokens: work,
+                start_position,
+            }],
+            requires_feedback: false,
+        };
+
+        // 1. Intra-stratum & cross-threshold isolation:
+        //    - threshold 65_536 lies strictly inside stratum [32_768, 131_072)
+        //    - threshold 262_144 lies strictly inside stratum [131_072, inf)
+        let graphs = vec![
+            prefill_graph("prefill1024", 1024),
+            prefill_graph("prefill4096", 4096),
+            prefill_graph("prefill4096-split-ctx65536", 4096),
+            prefill_graph("prefill4096-split-ctx262144", 4096),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, 60_000_000_000);
+
+        // Base prefill4096 scales linearly with context: 10 ms at 0, 22 ms at 40_000.
+        costs.observe(&prefill_step(4096, 4096, 0), make_test_timing(10 * MS));
+        costs.observe(&prefill_step(4096, 4096, 40_000), make_test_timing(22 * MS));
+        // Smaller prefill1024 observed only at depth 0 (borrows base prefill4096 context slope).
+        costs.observe(&prefill_step(1024, 1024, 0), make_test_timing(3 * MS));
+        let base_zero_before = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0).unwrap();
+        let base_40k_before = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 40_000).unwrap();
+        let borrowed_1024_before =
+            costs.prefill_duration(GraphKind::Prefill, 1024, 1024, 40_000).unwrap();
+        assert!(borrowed_1024_before > 3 * MS, "expected borrowed positive context slope");
+
+        // Before variants are observed, queries >= threshold fall back cleanly to the base model.
+        let fallback_65k = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 65_536).unwrap();
+        assert!(fallback_65k > base_40k_before);
+
+        // Observe faster variant replays inside the SAME strata as base/earlier variants:
+        // - ctx65536 at 65_536 (stratum 2, same as base 40_000): 9 ms
+        // - ctx65536 at 150_000 (stratum 3): 11 ms
+        // - ctx262144 at 262_144 (stratum 3, same as ctx65536 150_000): 6 ms
+        for _ in 0..5 {
+            costs.observe(&prefill_step(4096, 4096, 65_536), make_test_timing(9 * MS));
+            costs.observe(&prefill_step(4096, 4096, 150_000), make_test_timing(11 * MS));
+            costs.observe(&prefill_step(4096, 4096, 262_144), make_test_timing(6 * MS));
+        }
+
+        // Base short-context baseline, base intra-stratum prediction, borrowed slope, and
+        // persisted retained_durations must remain completely uncontaminated by variant replays.
+        assert_eq!(
+            costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(base_zero_before)
+        );
+        assert_eq!(
+            costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 40_000),
+            Some(base_40k_before)
+        );
+        assert_eq!(
+            costs.prefill_duration(GraphKind::Prefill, 1024, 1024, 40_000),
+            Some(borrowed_1024_before)
+        );
+        let retained = costs.retained_durations();
+        let rec_4096 = retained
+            .iter()
+            .find(|r| r.key == "Prefill:1:0:4096:0:0")
+            .unwrap();
+        assert_eq!(rec_4096.nanos, base_zero_before);
+        assert!(
+            rec_4096.prefill_context_slope_ns.is_some_and(|s| s > 0.0),
+            "variant speedup must not flatten persisted base context slope: {rec_4096:?}"
+        );
+
+        // Each variant regime serves its own isolated timings, including via ActionCosts::get().
+        // `ctx262144` was observed only at 262_144 (single stratum), so it keeps its exact 6 ms
+        // runtime anchored at 262_144 while borrowing base's positive context slope above it.
+        let pred_65k = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 65_536).unwrap();
+        let pred_150k = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 150_000).unwrap();
+        let pred_262k = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 262_144).unwrap();
+        let pred_524k = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 524_288).unwrap();
+        assert!((8 * MS..=10 * MS).contains(&pred_65k), "pred_65k={pred_65k}");
+        assert!((10 * MS..=12 * MS).contains(&pred_150k), "pred_150k={pred_150k}");
+        assert_eq!(pred_262k, 6 * MS);
+        assert!(
+            pred_524k > pred_262k,
+            "single-depth >=131K variant must borrow positive slope above observed depth: {pred_524k} vs {pred_262k}"
+        );
+        assert_eq!(costs.get(&prefill_step(4096, 4096, 40_000)), Some(base_40k_before));
+        assert_eq!(costs.get(&prefill_step(4096, 4096, 262_144)), Some(6 * MS));
+
+        // 2. Variant-first observation while base is unmeasured keeps base unmeasured (`0` below
+        //    threshold) and leaves family-wide `has_measured_prefill_peer` false (preserving
+        //    base/packed cold-seed protection), while surfacing the variant through `prefill_entry`,
+        //    `has_measured_prefill_peer_at`, interpolation, and interval pricing without bumping
+        //    `revision` (variants are unpersisted).
+        let mut variant_first = ActionCosts::prepared(&graphs, 8).unwrap();
+        variant_first.advance_to(1_000, 60_000_000_000);
+        let rev_before = variant_first.revision;
+        variant_first.observe(&prefill_step(4096, 4096, 65_536), make_test_timing(8 * MS));
+        assert_eq!(
+            variant_first.revision, rev_before,
+            "unpersisted variant-only observation must not bump cost_cache revision"
+        );
+        assert!(
+            !variant_first.has_measured_prefill_peer(GraphKind::Prefill),
+            "variant-only observation must not flip family-wide base/packed peer count"
+        );
+        assert!(!variant_first.has_measured_prefill_peer_at(GraphKind::Prefill, 0));
+        assert!(variant_first.has_measured_prefill_peer_at(GraphKind::Prefill, 65_536));
+        assert_eq!(variant_first.prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(0));
+        let pred_vf = variant_first
+            .prefill_entry(GraphKind::Prefill, 4096)
+            .unwrap()
+            .predictor
+            .expect("variant-only entry must surface a PrefillPredictor");
+        assert!(!pred_vf.is_measured_at(0));
+        assert!(pred_vf.is_measured_at(65_536));
+        assert_eq!(pred_vf.predict(4096, 0), 0);
+        assert_eq!(pred_vf.predict(4096, 65_536), 8 * MS);
+        assert_eq!(
+            variant_first.prefill_duration(GraphKind::Prefill, 4096, 4096, 65_536),
+            Some(8 * MS)
+        );
+        // `restore_durations` must reject overwriting a table with live variant observations.
+        let empty_retained = ActionCosts::prepared(&graphs, 8).unwrap().retained_durations();
+        assert!(variant_first.restore_durations(&empty_retained).is_err());
+        // Base observation bumps `revision`.
+        variant_first.observe(&prefill_step(1024, 1024, 0), make_test_timing(2 * MS));
+        assert_eq!(variant_first.revision, rev_before + 1);
+        // Interpolation sees the variant-only 4096 peer at >= 65_536, not below 65_536.
+        let vf_catalog = vec![
+            super::super::checkpoints::PrefillCatalogCost {
+                capacity: 1024,
+                has_terminal: false,
+                non_terminal: variant_first.prefill_predictor(GraphKind::Prefill, 1024),
+                terminal: variant_first.prefill_predictor(GraphKind::Prefill, 1024),
+            },
+            super::super::checkpoints::PrefillCatalogCost {
+                capacity: 4096,
+                has_terminal: false,
+                non_terminal: variant_first.prefill_predictor(GraphKind::Prefill, 4096),
+                terminal: variant_first.prefill_predictor(GraphKind::Prefill, 4096),
+            },
+        ];
+        assert!(
+            super::super::RequestScheduler::interval_prefill_ns_for(
+                &[],
+                &[],
+                &vf_catalog,
+                0,
+                0,
+                8192,
+            )
+            .is_none(),
+            "below-threshold interval must stay unpriced while 4096 base is unmeasured"
+        );
+        assert_eq!(
+            super::super::RequestScheduler::interval_prefill_ns_for(
+                &[],
+                &[],
+                &vf_catalog,
+                0,
+                65_536,
+                73_728,
+            ),
+            Some(16 * MS),
+            "above-threshold interval must price via measured 4096 variant even with unmeasured base"
+        );
+
+        // 3. Analytical striding clamps `limit_pos` at every shape's next measured variant
+        //    threshold, staying aligned with chunk-by-chunk greedy striding (and matching exact
+        //    `solve_dp` when the greedy shape aligns with the threshold).
+        let stride_graphs = vec![
+            prefill_graph("prefill1024", 1024),
+            prefill_graph("prefill4096", 4096),
+            prefill_graph("prefill4096-split-ctx32768", 4096),
+        ];
+        let mut stride_costs = ActionCosts::prepared(&stride_graphs, 8).unwrap();
+        stride_costs.advance_to(1_000, 60_000_000_000);
+        // Below 32_768: 1024 costs 5 ms/1024 (cheaper) vs 4096 base 30 ms/4096 (7.5 ms/1024).
+        // At >= 32_768: 4096 variant costs 8 ms/4096 (2 ms/1024, cheaper!).
+        stride_costs.observe(&prefill_step(1024, 1024, 0), make_test_timing(5 * MS));
+        stride_costs.observe(&prefill_step(4096, 4096, 0), make_test_timing(30 * MS));
+        stride_costs.observe(&prefill_step(4096, 4096, 32_768), make_test_timing(8 * MS));
+
+        let catalog_costs = vec![
+            super::super::checkpoints::PrefillCatalogCost {
+                capacity: 1024,
+                has_terminal: false,
+                non_terminal: stride_costs.prefill_predictor(GraphKind::Prefill, 1024),
+                terminal: stride_costs.prefill_predictor(GraphKind::Prefill, 1024),
+            },
+            super::super::checkpoints::PrefillCatalogCost {
+                capacity: 4096,
+                has_terminal: false,
+                non_terminal: stride_costs.prefill_predictor(GraphKind::Prefill, 4096),
+                terminal: stride_costs.prefill_predictor(GraphKind::Prefill, 4096),
+            },
+        ];
+        let cover =
+            super::super::policy::PrefillCoverCatalog::from_catalog_costs(&catalog_costs, 0)
+                .unwrap();
+        assert!(!cover.all_constant());
+        assert!(!cover.all_fill_constant());
+        for (start, end) in [(0, 65_536), (1024, 65_536), (29_696, 98_304)] {
+            let dp = cover.solve_dp(start, end, 0.0);
+            let tail_start = end - cover.tail_tokens().min(end - start);
+            let tail_dp = cover.solve_dp(tail_start, end, 0.0);
+            let strided = cover
+                .bulk_cover_with_tail_ns(start, tail_start, &tail_dp, false)
+                .unwrap();
+            assert_eq!(
+                strided, dp[0][0],
+                "policy striding diverged from exact DP across variant threshold for {start}..{end}"
+            );
+            let interval_ns = super::super::RequestScheduler::interval_prefill_ns_for(
+                &[],
+                &[],
+                &catalog_costs,
+                0,
+                start,
+                end,
+            )
+            .unwrap();
+            assert_eq!(
+                interval_ns, dp[0][0],
+                "checkpoint interval pricer diverged from exact DP across variant threshold for {start}..{end}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_threshold_context_variant_borrows_then_fits_own_context_slope() {
+        const MS: u64 = 1_000_000;
+        let prefill_graph = |name: &str, tokens| GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: Vec::new(),
+            grammar_delivery: false,
+        };
+        let prefill_step = |cap: usize, work: usize, start_position: u64| ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                tokens: work,
+                start_position,
+            }],
+            requires_feedback: false,
+        };
+
+        // Threshold 276_480 >= 131_072: previously collapsed every sample into global ctx_bin 3.
+        let graphs = vec![
+            prefill_graph("prefill18432", 18_432),
+            prefill_graph("prefill18432-split-ctx276480", 18_432),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, 60_000_000_000);
+
+        // Steep base slope: 100 ms at 0, 260 ms at 163_840 (+4 ms per 4096 ctx).
+        costs.observe(&prefill_step(18_432, 18_432, 0), make_test_timing(100 * MS));
+        costs.observe(
+            &prefill_step(18_432, 18_432, 163_840),
+            make_test_timing(260 * MS),
+        );
+
+        // Single variant sample at threshold 276_480 (80 ms): unstratified, so it preserves 80 ms
+        // at 276_480 and borrows a positive context slope above 276_480 instead of staying flat.
+        costs.observe(
+            &prefill_step(18_432, 18_432, 276_480),
+            make_test_timing(80 * MS),
+        );
+        let at_276k = costs
+            .prefill_duration(GraphKind::Prefill, 18_432, 18_432, 276_480)
+            .unwrap();
+        let at_1m_borrowed = costs
+            .prefill_duration(GraphKind::Prefill, 18_432, 18_432, 1_000_000)
+            .unwrap();
+        assert_eq!(at_276k, 80 * MS);
+        assert!(
+            at_1m_borrowed > 150 * MS,
+            "single-depth 276K variant must borrow positive slope at 1M tokens, got {at_1m_borrowed}"
+        );
+
+        // Second variant sample at 294_912 (+18_432 above threshold -> relative ctx_bin 1):
+        // mild variant slope (+0.5 ms per 4096 ctx -> 82.25 ms at 294_912 vs base's +4 ms/4096).
+        costs.observe(
+            &prefill_step(18_432, 18_432, 294_912),
+            make_test_timing(82_250_000),
+        );
+        let at_276k_fit = costs
+            .prefill_duration(GraphKind::Prefill, 18_432, 18_432, 276_480)
+            .unwrap();
+        let at_294k_fit = costs
+            .prefill_duration(GraphKind::Prefill, 18_432, 18_432, 294_912)
+            .unwrap();
+        let at_1m_fit = costs
+            .prefill_duration(GraphKind::Prefill, 18_432, 18_432, 1_000_000)
+            .unwrap();
+        // Exact affine expectation: 80ms + 0.5ms * ((1_000_000 - 276_480) / 4096) ≈ 168.32 ms.
+        assert!((79 * MS..=81 * MS).contains(&at_276k_fit), "at_276k_fit={at_276k_fit}");
+        assert!((81 * MS..=83 * MS).contains(&at_294k_fit), "at_294k_fit={at_294k_fit}");
+        assert!(
+            (160 * MS..=176 * MS).contains(&at_1m_fit),
+            "multi-depth 276K variant must fit its own ~0.5 ms/4096 slope rather than base's 4 ms/4096 slope: at_1m_fit={at_1m_fit}"
+        );
+        // Base remains uncontaminated at 163_840.
+        let base_163k = costs
+            .prefill_duration(GraphKind::Prefill, 18_432, 18_432, 163_840)
+            .unwrap();
+        assert!((258 * MS..=262 * MS).contains(&base_163k), "base_163k={base_163k}");
+    }
+
+    #[test]
+    fn has_measured_prefill_peer_at_tracks_minimum_variant_threshold_in_o1() {
+        const MS: u64 = 1_000_000;
+        let prefill_graph = |name: &str, kind: GraphKind, tokens: usize| GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: Vec::new(),
+            grammar_delivery: false,
+        };
+        let prefill_step = |kind: GraphKind, cap: usize, work: usize, start_position: u64| {
+            ScheduledStep {
+                kind,
+                batch_capacity: 1,
+                token_capacity: cap,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                mixed: None,
+                lanes: vec![super::super::ScheduledLane {
+                    request: super::super::RequestHandle {
+                        slot: 0,
+                        generation: 1,
+                    },
+                    tokens: work,
+                    start_position,
+                }],
+                requires_feedback: false,
+            }
+        };
+
+        let graphs = vec![
+            prefill_graph("prefill4096", GraphKind::Prefill, 4096),
+            prefill_graph("prefill4096-split-ctx65536", GraphKind::Prefill, 4096),
+            prefill_graph("prefill4096-split-ctx131072", GraphKind::Prefill, 4096),
+            prefill_graph("terminal4096", GraphKind::TerminalPrefill, 4096),
+            prefill_graph(
+                "terminal4096-split-ctx262144",
+                GraphKind::TerminalPrefill,
+                4096,
+            ),
+            prefill_graph("scored4096", GraphKind::ScoredPrefill, 4096),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, 60_000_000_000);
+
+        assert_eq!(costs.min_measured_ordinary_variant_threshold, None);
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::Prefill, 0));
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::Prefill, 262_144));
+
+        // Zero-fill sample on a variant does not produce a positive variant predictor or threshold.
+        costs.observe(
+            &prefill_step(GraphKind::Prefill, 4096, 0, 65_536),
+            make_test_timing(2 * MS),
+        );
+        assert_eq!(costs.min_measured_ordinary_variant_threshold, None);
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::Prefill, 65_536));
+
+        // Observe larger threshold (131_072) first: peer availability opens at >= 131_072 only.
+        costs.observe(
+            &prefill_step(GraphKind::Prefill, 4096, 4096, 131_072),
+            make_test_timing(7 * MS),
+        );
+        assert_eq!(costs.min_measured_ordinary_variant_threshold, Some(131_072));
+        assert!(!costs.has_measured_prefill_peer(GraphKind::Prefill));
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::Prefill, 65_536));
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::Prefill, 131_071));
+        assert!(costs.has_measured_prefill_peer_at(GraphKind::Prefill, 131_072));
+        assert!(costs.has_measured_prefill_peer_at(GraphKind::TerminalPrefill, 131_072));
+        assert!(costs.has_measured_prefill_peer_at(GraphKind::Prefill, 262_144));
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::ScoredPrefill, 262_144));
+
+        // Observe smaller threshold (65_536) second: minimum drops to 65_536.
+        costs.observe(
+            &prefill_step(GraphKind::Prefill, 4096, 4096, 65_536),
+            make_test_timing(8 * MS),
+        );
+        assert_eq!(costs.min_measured_ordinary_variant_threshold, Some(65_536));
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::Prefill, 65_535));
+        assert!(costs.has_measured_prefill_peer_at(GraphKind::Prefill, 65_536));
+        assert!(costs.has_measured_prefill_peer_at(GraphKind::Prefill, 131_072));
+
+        // Observe higher threshold (262_144) on TerminalPrefill: minimum remains 65_536.
+        costs.observe(
+            &prefill_step(GraphKind::TerminalPrefill, 4096, 4096, 262_144),
+            make_test_timing(6 * MS),
+        );
+        assert_eq!(costs.min_measured_ordinary_variant_threshold, Some(65_536));
+
+        // Clearing `prefill4096` variants via `set_measured(..., 0)` recomputes the minimum to 262_144.
+        costs.set_measured(&prefill_step(GraphKind::Prefill, 4096, 4096, 0), 0);
+        assert_eq!(costs.min_measured_ordinary_variant_threshold, Some(262_144));
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::Prefill, 65_536));
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::Prefill, 131_072));
+        assert!(costs.has_measured_prefill_peer_at(GraphKind::Prefill, 262_144));
+        assert!(costs.has_measured_prefill_peer_at(GraphKind::TerminalPrefill, 262_144));
+
+        // Clearing the final variant resets the minimum back to `None` so `restore_durations` succeeds.
+        costs.set_measured(&prefill_step(GraphKind::TerminalPrefill, 4096, 4096, 0), 0);
+        assert_eq!(costs.min_measured_ordinary_variant_threshold, None);
+        assert!(!costs.has_measured_prefill_peer_at(GraphKind::Prefill, 262_144));
+
+        let mut donor = ActionCosts::prepared(&graphs, 8).unwrap();
+        donor.advance_to(1_000, 60_000_000_000);
+        donor.observe(
+            &prefill_step(GraphKind::Prefill, 4096, 4096, 0),
+            make_test_timing(10 * MS),
+        );
+        let saved = donor.retained_durations();
+        assert_eq!(costs.restore_durations(&saved).unwrap(), 1);
+        assert_eq!(costs.min_measured_ordinary_variant_threshold, None);
+        assert!(costs.has_measured_prefill_peer(GraphKind::Prefill));
+        assert!(costs.has_measured_prefill_peer_at(GraphKind::Prefill, 0));
+    }
+
+    #[test]
+    fn post_ttl_partial_context_variant_uses_debiased_baseline_without_mutating_base() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let graphs = vec![
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+            make_test_graph("p4096-split-ctx65536", GraphKind::Prefill, 1, 4096),
+            make_test_graph("t1024", GraphKind::TerminalPrefill, 1, 1024),
+            make_test_graph("t1024-split-ctx65536", GraphKind::TerminalPrefill, 1, 1024),
+        ];
+        let step_at = |kind, cap, work, pos| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        // Case 1: Variant de-biases using its own base model's fitted deep context slope.
+        // Base Prefill(4096): 40 ms at pos=0, 55 ms at pos=40_960 -> theta2 = 1.5 ms / 4K
+        // (24 ms context shift at 65_536).
+        costs.observe(&step_at(GraphKind::Prefill, 4096, 4096, 0), make_test_timing(40 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 4096, 4096, 40_960), make_test_timing(55 * MS));
+        let rev_after_base = costs.revision;
+        let base_zero_before = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0);
+        let base_40k_before = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 40_960);
+
+        // Variant runs full only in one relative context stratum at 65_536 (36 ms -> 12 ms
+        // de-biased zero-context baseline after subtracting the 24 ms context shift).
+        costs.observe(
+            &step_at(GraphKind::Prefill, 4096, 4096, 65_536),
+            make_test_timing(36 * MS),
+        );
+        assert_eq!(costs.revision, rev_after_base);
+        assert_eq!(costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 65_536), Some(36 * MS));
+
+        // Case 2: Variant with an unmeasured base de-biases using a strictly larger peer's slope.
+        // TerminalPrefill(1024) borrows 0.375 ms / 4K from Prefill(4096) (6 ms shift at 65_536).
+        // Variant runs full at 65_536 (12 ms -> 6 ms de-biased zero-context baseline).
+        costs.observe(
+            &step_at(GraphKind::TerminalPrefill, 1024, 1024, 65_536),
+            make_test_timing(12 * MS),
+        );
+        assert_eq!(costs.revision, rev_after_base);
+        assert_eq!(
+            costs.prefill_duration(GraphKind::TerminalPrefill, 1024, 1024, 65_536),
+            Some(12 * MS)
+        );
+
+        // Keep Prefill(4096) fresh for peer-slope borrowing while both variants expire past TTL.
+        costs.advance_to(20_000_000_000, TTL);
+        costs.observe(&step_at(GraphKind::Prefill, 4096, 4096, 0), make_test_timing(40 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 4096, 4096, 40_960), make_test_timing(55 * MS));
+        let rev_before_post_ttl_variants = costs.revision;
+
+        // After variant TTL expiry, narrow partial chunks on both variants must cap at their
+        // de-biased zero-context baselines rather than double-counting borrowed context slope.
+        costs.advance_to(TTL + 2_000, TTL);
+        costs.observe(
+            &step_at(GraphKind::Prefill, 4096, 1024, 65_536),
+            make_test_timing(16 * MS),
+        );
+        costs.observe(
+            &step_at(GraphKind::TerminalPrefill, 1024, 256, 65_536),
+            make_test_timing(6_500_000),
+        );
+
+        // Without variant de-biasing, Prefill(4096) would inflate to 60 ms (36 + 24) and
+        // TerminalPrefill(1024) to 18 ms (12 + 6).
+        assert_eq!(
+            costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 65_536),
+            Some(36 * MS)
+        );
+        assert_eq!(
+            costs.prefill_duration(GraphKind::TerminalPrefill, 1024, 1024, 65_536),
+            Some(12 * MS)
+        );
+
+        // Base predictions, persisted records, and cost-cache revision remain completely untouched.
+        assert_eq!(costs.revision, rev_before_post_ttl_variants);
+        assert_eq!(costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0), base_zero_before);
+        assert_eq!(
+            costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 40_960),
+            base_40k_before
+        );
+        assert_eq!(costs.prefill_duration(GraphKind::TerminalPrefill, 1024, 1024, 0), Some(0));
+        let retained = costs.retained_durations();
+        let p4096_saved = retained
+            .iter()
+            .find(|r| r.key == "Prefill:1:0:4096:0:0")
+            .unwrap();
+        let t1024_saved = retained
+            .iter()
+            .find(|r| r.key == "TerminalPrefill:1:0:1024:0:0")
+            .unwrap();
+        assert_eq!(p4096_saved.nanos, 40 * MS);
+        assert_eq!(t1024_saved.nanos, 0);
     }
 }

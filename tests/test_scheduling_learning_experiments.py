@@ -214,8 +214,18 @@ def test_concurrent_decode_variants_cover_low_and_heterogeneous_acceptance_with_
         assert len(case.requests) == 4
         assert any(graph.prefill_batch_capacity >= 2 and graph.packed_token_capacity > 0
                    for graph in case.graphs)
-    assert len(cases) == 64
-    assert sum(case.group == "core" for case in cases.values()) == 36
+    variant_single = cases["prefill-context-variant-cv0.2"]
+    variant_multi = cases["prefill-context-variant-multi-cv0.2"]
+    for case, expected_thresholds in (
+        (variant_single, (4096,)),
+        (variant_multi, (4096, 8192)),
+    ):
+        assert case.group == "core" and case.execution == {"cv": .2}
+        assert len(case.requests) == 1
+        prefill_4096 = next(g for g in case.graphs if g.name == "prefill-4096")
+        assert tuple(t for t, _ in prefill_4096.context_variants) == expected_thresholds
+    assert len(cases) == 66
+    assert sum(case.group == "core" for case in cases.values()) == 38
 
 
 def test_mature_recovery_retains_one_thousand_observations_before_unused_winner_changes():
@@ -786,3 +796,65 @@ def test_interpolated_initial_discovery_cli_and_validate_rejection(tmp_path):
         main(["--preset", "validate", "--configs", str(tmp_path / "unused.json"),
               "--initial-discovery", "interpolated"])
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "scenario_name,fast_threshold,fast_regime,fast_true_mean",
+    [
+        ("prefill-context-variant-cv0.2", 4096, 1, 6.0),
+        ("prefill-context-variant-multi-cv0.2", 8192, 2, 5.0),
+    ],
+)
+def test_context_variant_scenarios_exercise_distinct_regime_dispatch_and_pricing(
+    scenario_name, fast_threshold, fast_regime, fast_true_mean,
+):
+    from scripts.scheduling_sim.learning_policy import PolicyConfig
+    from scripts.scheduling_sim.learning_run import ExecutionConfig, run_learning
+
+    case = scenarios()[scenario_name]
+    execution = ExecutionConfig(**case.execution)
+
+    # 1. Known oracle dispatches prefill-1024 below fast_threshold and prefill-4096 in fast_regime
+    #    at/above fast_threshold with the exact variant true mean.
+    oracle = run_learning(
+        list(case.requests), case.graphs, PolicyConfig(policy="known", funded=False),
+        seed=7, utility_config=case.utility_config, execution_config=execution,
+        warmup_ms=500.0, measurement_ms=3000.0, replenish=case.replenish, retain_trace=True,
+    )
+    assert oracle.summary["measurement_complete"]
+    oracle_measured = [e for e in oracle.trace if e["measurement"] and e["category"] == "ordinary"]
+    oracle_shallow = [
+        e for e in oracle_measured
+        if e["graph"].startswith("prefill-") and e["decision"]["start_position"] < fast_threshold
+    ]
+    oracle_deep = [
+        e for e in oracle_measured
+        if e["graph"] == "prefill-4096" and e["decision"]["start_position"] >= fast_threshold
+    ]
+    assert oracle_shallow and all(e["graph"] == "prefill-1024" for e in oracle_shallow)
+    assert oracle_deep and all(e["decision"]["variant_regime"] == fast_regime for e in oracle_deep)
+    assert all(e["true_mean_ms"] == pytest.approx(fast_true_mean) for e in oracle_deep)
+
+    # 2. Retained-refresh discovers the deep variant regime, shifts ordinary dispatch at
+    #    fast_threshold, and prices the variant regime distinctly from the 16 ms base regime.
+    learned = run_learning(
+        list(case.requests), case.graphs,
+        PolicyConfig(policy="retained-refresh", alpha=0.002, initial_discovery="interpolated"),
+        seed=7, utility_config=case.utility_config, execution_config=execution,
+        warmup_ms=15_000.0, measurement_ms=10_000.0, replenish=case.replenish, retain_trace=True,
+    )
+    assert learned.summary["measurement_complete"]
+    learned_measured = [e for e in learned.trace if e["measurement"] and e["category"] == "ordinary"]
+    learned_shallow = [
+        e for e in learned_measured
+        if e["graph"].startswith("prefill-") and e["decision"]["start_position"] < fast_threshold
+    ]
+    learned_deep = [
+        e for e in learned_measured
+        if e["graph"] == "prefill-4096" and e["decision"]["start_position"] >= fast_threshold
+    ]
+    assert learned_shallow and any(e["graph"] == "prefill-1024" for e in learned_shallow)
+    assert learned_deep and all(e["decision"]["variant_regime"] == fast_regime for e in learned_deep)
+    # Learned variant pricing is distinct from the 16 ms base regime (which would lose to prefill-1024).
+    deep_estimates = [e["estimated_ms"] for e in learned_deep if e["estimated_ms"] is not None]
+    assert deep_estimates and max(deep_estimates) < 12.0

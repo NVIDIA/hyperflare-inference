@@ -130,8 +130,10 @@ class UtilityScheduler:
         self._first_output_value: dict[str, float] = {}
         self._initial_prefill: dict[str, int] = {}
         self._remaining_prefill: dict[str, int] = {}
+        self._consumed_prefill: dict[str, int] = {}
         self._output_budget: dict[str, int] = {}
         self._known_solo_prefills: dict[str, tuple[int, float]] = {}
+        self._known_solo_prefill_variants: dict[str, tuple[tuple[int, float], ...]] = {}
         self._prefill_cover_cache: dict[int, float | None] = {}
         self._mask_unknown_prices = False
 
@@ -148,6 +150,7 @@ class UtilityScheduler:
         self._first_output_value.clear()
         self._initial_prefill = {name: total for name, total in self._initial_prefill.items() if name in names}
         self._remaining_prefill = {v.name: v.remaining_prefill for v in views}
+        self._consumed_prefill = {v.name: v.consumed_prefill for v in views}
         self._output_budget = {v.name: v.output_budget for v in views}
         for view in views:
             if view.remaining_prefill > 0 and view.name not in self._initial_prefill:
@@ -160,6 +163,11 @@ class UtilityScheduler:
             for g in measured
             if g.prefill_capacity > 0 and g.decode_capacity == 0
             and g.prefill_batch_capacity == 1 and g.duration_ms > 0
+        }
+        self._known_solo_prefill_variants = {
+            g.name: g.context_variants
+            for g in measured
+            if g.name in self._known_solo_prefills and g.context_variants
         }
         self._prefill_cover_cache.clear()
         decoding = sum(not view.remaining_prefill for view in views)
@@ -185,8 +193,11 @@ class UtilityScheduler:
             if not actions:
                 raise ValueError("the prepared catalog cannot advance a live request")
             observed = [a for a in actions if known_graphs is None or a.graph.name in known_graphs]
-            token_rate = max(((a.lanes[0].prefill + a.lanes[0].expected_output) / a.graph.duration_ms
-                              for a in observed), default=0.0)
+            token_rate = max((
+                (a.lanes[0].prefill + a.lanes[0].expected_output)
+                / (a.graph.duration_at(view.consumed_prefill)
+                   if a.lanes[0].prefill and a.graph.context_variants else a.graph.duration_ms)
+                for a in observed), default=0.0)
             has_delivery = (not view.remaining_prefill and any(a.graph.duration_ms > 0 for a in observed))
             if view.name not in self.prices:
                 self.prices[view.name] = RequestPrices(None, None, view.weight)
@@ -324,6 +335,74 @@ class UtilityScheduler:
             best[covered] = min(ms + best[max(0, covered - size)] for size, ms in scaled)
         return best[tail] + repeats * bulk_ms
 
+    @staticmethod
+    def _cover_ms_at(
+        shapes: tuple[tuple[int, float, tuple[tuple[int, float], ...]], ...],
+        start_pos: int,
+        tokens: int,
+    ) -> float | None:
+        """Least total duration of piecewise-variant solo prefill graphs covering [start_pos, start_pos + tokens)."""
+        if tokens <= 0:
+            return 0.0
+        if not shapes:
+            return None
+        unit = gcd(*(cap for cap, _, _ in shapes))
+        if unit <= 0:
+            return None
+        largest = max(cap // unit for cap, _, _ in shapes)
+        if largest > 512:
+            return None
+
+        def duration_at(base_ms: float, variants: tuple[tuple[int, float], ...], pos: int) -> tuple[float, int | None]:
+            dur = base_ms
+            nxt = None
+            for threshold, variant_ms in variants:
+                if pos >= threshold:
+                    dur = variant_ms
+                else:
+                    nxt = threshold
+                    break
+            return dur, nxt
+
+        end = start_pos + tokens
+        tail_units = min((tokens + unit - 1) // unit, 2 * largest)
+        tail_start = max(start_pos, end - tail_units * unit)
+        total = 0.0
+        pos = start_pos
+        while pos < tail_start:
+            best_cap = 0
+            best_ms = 0.0
+            best_rate = float("inf")
+            limit = tail_start
+            for cap, base_ms, variants in shapes:
+                ms, nxt = duration_at(base_ms, variants, pos)
+                if nxt is not None and nxt < limit:
+                    limit = nxt
+                rate = ms / cap
+                if rate < best_rate or (rate == best_rate and cap < best_cap):
+                    best_rate = rate
+                    best_cap = cap
+                    best_ms = ms
+            repeats = max(1, (limit - pos) // best_cap)
+            total += repeats * best_ms
+            pos += repeats * best_cap
+        rem = max(0, end - pos)
+        if rem == 0:
+            return total
+        rem_units = (rem + unit - 1) // unit
+        dp = [0.0] * (rem_units + 1)
+        for u in range(rem_units - 1, -1, -1):
+            cur_pos = pos + u * unit
+            best = float("inf")
+            for cap, base_ms, variants in shapes:
+                ms, _ = duration_at(base_ms, variants, cur_pos)
+                nxt_u = min(rem_units, u + cap // unit)
+                cand = ms + dp[nxt_u]
+                if cand < best:
+                    best = cand
+            dp[u] = best
+        return total + dp[0]
+
     def _nominal_cover_ms(self, tokens: int) -> float | None:
         if tokens not in self._prefill_cover_cache:
             self._prefill_cover_cache[tokens] = self._cover_ms(
@@ -351,18 +430,27 @@ class UtilityScheduler:
             lane = action.lanes[0]
             remaining = self._remaining_prefill.get(lane.name, 0)
             if 0 < lane.prefill < remaining:
-                nominal_cap, nominal_ms = self._known_solo_prefills[action.graph.name]
-                if action.graph.duration_ms == nominal_ms and action.graph.prefill_capacity == nominal_cap:
-                    best_ms = self._nominal_cover_ms(remaining)
-                    rest_ms = self._nominal_cover_ms(remaining - lane.prefill)
-                else:
-                    effective = tuple(
-                        (action.graph.prefill_capacity, action.graph.duration_ms)
-                        if name == action.graph.name else pair
-                        for name, pair in self._known_solo_prefills.items()
+                if self._known_solo_prefill_variants:
+                    start_pos = self._consumed_prefill.get(lane.name, 0)
+                    shapes = tuple(
+                        (cap, ms, self._known_solo_prefill_variants.get(name, ()))
+                        for name, (cap, ms) in self._known_solo_prefills.items()
                     )
-                    best_ms = self._cover_ms(effective, remaining)
-                    rest_ms = self._cover_ms(effective, remaining - lane.prefill)
+                    best_ms = self._cover_ms_at(shapes, start_pos, remaining)
+                    rest_ms = self._cover_ms_at(shapes, start_pos + lane.prefill, remaining - lane.prefill)
+                else:
+                    nominal_cap, nominal_ms = self._known_solo_prefills[action.graph.name]
+                    if action.graph.duration_ms == nominal_ms and action.graph.prefill_capacity == nominal_cap:
+                        best_ms = self._nominal_cover_ms(remaining)
+                        rest_ms = self._nominal_cover_ms(remaining - lane.prefill)
+                    else:
+                        effective = tuple(
+                            (action.graph.prefill_capacity, action.graph.duration_ms)
+                            if name == action.graph.name else pair
+                            for name, pair in self._known_solo_prefills.items()
+                        )
+                        best_ms = self._cover_ms(effective, remaining)
+                        rest_ms = self._cover_ms(effective, remaining - lane.prefill)
                 if best_ms is not None and rest_ms is not None:
                     seq_ms = action.graph.duration_ms + rest_ms
                     if seq_ms > best_ms + 1e-12:

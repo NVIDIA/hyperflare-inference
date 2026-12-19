@@ -111,6 +111,7 @@ class LearningScheduler:
         self.config = config
         self.catalog = tuple(sorted(catalog, key=lambda g: g.name))
         self._graph_specs = {g.name: g for g in self.catalog}
+        self._has_context_variants = any(g.context_variant_thresholds for g in self.catalog)
         self._cold_seed_backoff = False
         self._cold_seed_misses = 0
         self._planned_cold_seed = False
@@ -121,6 +122,12 @@ class LearningScheduler:
         self._observed_at: dict[str, float] = {}
         self._expires: dict[str, float] = {}
         self._attempted: dict[str, float] = {}
+        self._variant_ema: dict[tuple[str, int], float] = {}
+        self._variant_observed_at: dict[tuple[str, int], float] = {}
+        self._variant_expires: dict[tuple[str, int], float] = {}
+        self._variant_attempted: dict[tuple[str, int], float] = {}
+        self._variant_references: dict[tuple[str, int], float] = {}
+        self._min_measured_variant_threshold: int | None = None
         self._occupied_ms = 0.0
         self._observed_busy: dict[str, float] = {}
         self._attempted_busy: dict[str, float] = {}
@@ -146,7 +153,12 @@ class LearningScheduler:
         self.harm_ordinary_ms = {"prefill": 0.0, "decode": 0.0}
         self.harm_charged_ms = {"prefill": 0.0, "decode": 0.0}
 
-    def set_reference_means(self, mapping: dict[str, float]):
+    def set_reference_means(
+        self,
+        mapping: dict[str, float],
+        *,
+        variant_mapping: dict[tuple[str, int], float] | None = None,
+    ):
         if self.config.policy != "known":
             raise ValueError("only the known-mean reference accepts hidden conditional means")
         if self._planned is not None or self._inflight is not None:
@@ -155,6 +167,91 @@ class LearningScheduler:
                 not isfinite(x) or x <= 0 for x in mapping.values()):
             raise ValueError("reference costs must cover the catalog with positive finite means")
         self._references = dict(mapping)
+        if variant_mapping is not None:
+            expected = {
+                (g.name, regime)
+                for g in self.catalog
+                for regime in range(1, len(g.context_variant_thresholds) + 1)
+            }
+            if set(variant_mapping) != expected or any(
+                    not isfinite(x) or x <= 0 for x in variant_mapping.values()):
+                raise ValueError("reference variant costs must cover declared regimes with positive finite means")
+            self._variant_references = dict(variant_mapping)
+        else:
+            self._variant_references.clear()
+
+    def _action_start_position(self, action: Action, consumed: dict[str, int]) -> int:
+        if (self._has_context_variants
+                and len(action.lanes) == 1
+                and action.lanes[0].prefill > 0
+                and action.graph.decode_capacity == 0
+                and action.graph.prefill_batch_capacity == 1):
+            return consumed.get(action.lanes[0].name, 0)
+        return 0
+
+    def _action_regime(self, action: Action, consumed: dict[str, int]) -> int:
+        if not self._has_context_variants:
+            return 0
+        if (len(action.lanes) == 1
+                and action.lanes[0].prefill > 0
+                and action.graph.decode_capacity == 0
+                and action.graph.prefill_batch_capacity == 1):
+            pos = consumed.get(action.lanes[0].name, 0)
+            return self._graph_specs[action.graph.name].variant_regime(pos)
+        return 0
+
+    def _variant_cost(
+        self,
+        name: str,
+        regime: int,
+        now_ms: float,
+        means: dict[str, float | None],
+    ) -> float | None:
+        if regime == 0:
+            return means[name]
+        if self.config.policy == "known":
+            return self._variant_references.get((name, regime), means[name])
+        if self.config.policy in ("ttl", "jitter"):
+            if (name, regime) in self._variant_ema and now_ms < self._variant_expires.get((name, regime), float("-inf")):
+                return self._variant_ema[(name, regime)]
+            return None
+        for r in range(regime, 0, -1):
+            if (name, r) in self._variant_ema:
+                return self._variant_ema[(name, r)]
+        return means[name]
+
+    def _is_regime_fresh(self, name: str, regime: int, now_ms: float) -> bool:
+        if regime == 0:
+            return name in self._observed_at and now_ms < self._observed_at[name] + self.config.ttl_ms
+        return (
+            (name, regime) in self._variant_observed_at
+            and now_ms < self._variant_observed_at[(name, regime)] + self.config.ttl_ms
+        )
+
+    def _regime_refresh_order(self, name: str, regime: int) -> float:
+        if regime == 0:
+            return max(
+                self._observed_at.get(name, float("-inf")),
+                self._attempted.get(name, float("-inf")),
+            )
+        return max(
+            self._variant_observed_at.get((name, regime), float("-inf")),
+            self._variant_attempted.get((name, regime), float("-inf")),
+        )
+
+    def _graph_with_variants(self, spec: GraphSpec, duration: float | None, now_ms: float, means: dict[str, float | None]) -> Graph:
+        variants = ()
+        if spec.context_variant_thresholds:
+            pairs = []
+            for regime, threshold in enumerate(spec.context_variant_thresholds, start=1):
+                cost = self._variant_cost(spec.name, regime, now_ms, means)
+                if cost is not None:
+                    pairs.append((threshold, cost))
+            variants = tuple(pairs)
+        return Graph(spec.name, duration if duration is not None else 1.0,
+                     spec.prefill_capacity, spec.decode_capacity, spec.width,
+                     spec.prefill_batch_capacity, spec.packed_token_capacity,
+                     context_variants=variants)
 
     def _means(self, now_ms: float) -> dict[str, float | None]:
         if self.config.policy == "known":
@@ -182,17 +279,53 @@ class LearningScheduler:
         return value
 
     def _actions(self, views: list[View], costs: dict[str, float | None],
-                 *, filter_unknown_padding: bool = True) -> list[Action]:
-        graphs = tuple(self._graph(g, costs[g.name]) for g in self.catalog)
-        actions = candidates(views, graphs, self.value, lane_value=lambda lane, graph:
-                             self._unknown_lane_value(lane) if costs[graph.name] is None
-                             else self.utility.action_lane_value(lane, graph))
+                 *, filter_unknown_padding: bool = True, now_ms: float | None = None) -> list[Action]:
+        if not self._has_context_variants or now_ms is None:
+            graphs = tuple(self._graph(g, costs[g.name]) for g in self.catalog)
+            actions = candidates(views, graphs, self.value, lane_value=lambda lane, graph:
+                                 self._unknown_lane_value(lane) if costs[graph.name] is None
+                                 else self.utility.action_lane_value(lane, graph))
+            def action_is_unknown(action: Action) -> bool:
+                return costs[action.graph.name] is None
+        else:
+            consumed = {v.name: v.consumed_prefill for v in views}
+            graphs = tuple(self._graph_with_variants(g, costs[g.name], now_ms, costs) for g in self.catalog)
+            raw_actions = candidates(views, graphs, self.value, lane_value=lambda lane, graph:
+                                     self._unknown_lane_value(lane) if costs[graph.name] is None
+                                     else self.utility.action_lane_value(lane, graph))
+            actions = []
+            unknown_flags: list[bool] = []
+            for action in raw_actions:
+                regime = self._action_regime(action, consumed)
+                if regime:
+                    cost = self._variant_cost(action.graph.name, regime, now_ms, costs)
+                    action = replace(action, graph=replace(action.graph, duration_ms=cost if cost is not None else 1.0))
+                    unknown_flags.append(cost is None)
+                else:
+                    unknown_flags.append(costs[action.graph.name] is None)
+                actions.append(action)
+            if not filter_unknown_padding:
+                return actions
+            result = []
+            for action, is_unknown in zip(actions, unknown_flags):
+                graph = action.graph
+                if is_unknown and graph.prefill_capacity and graph.prefill_batch_capacity == 1:
+                    prompt = next((lane for lane in action.lanes if lane.prefill), None)
+                    remaining = next((v.remaining_prefill for v in views if prompt and v.name == prompt.name), 0)
+                    if any(g.prefill_capacity and g.prefill_batch_capacity == 1
+                           and g.prefill_capacity < graph.prefill_capacity
+                           and g.decode_capacity == graph.decode_capacity and g.width == graph.width
+                           and (prompt is None or min(remaining, g.prefill_capacity) == prompt.prefill)
+                           for g in self.catalog):
+                        continue
+                result.append(action)
+            return result
         if not filter_unknown_padding:
             return actions
         result = []
         for action in actions:
             graph = action.graph
-            if costs[graph.name] is None and graph.prefill_capacity and graph.prefill_batch_capacity == 1:
+            if action_is_unknown(action) and graph.prefill_capacity and graph.prefill_batch_capacity == 1:
                 prompt = next((lane for lane in action.lanes if lane.prefill), None)
                 remaining = next((v.remaining_prefill for v in views if prompt and v.name == prompt.name), 0)
                 if any(g.prefill_capacity and g.prefill_batch_capacity == 1
@@ -321,26 +454,44 @@ class LearningScheduler:
         if not isfinite(now_ms) or now_ms < self._now_ms:
             raise ValueError("learning scheduler clock must be finite and monotonic")
         means = self._means(now_ms)
+        consumed = {v.name: v.consumed_prefill for v in views} if self._has_context_variants else {}
+        def action_cost(action: Action) -> float | None:
+            if not self._has_context_variants:
+                return means[action.graph.name]
+            regime = self._action_regime(action, consumed)
+            return self._variant_cost(action.graph.name, regime, now_ms, means)
+        def action_has_observed(action: Action) -> bool:
+            if not self._has_context_variants:
+                return bool(self.estimates[action.graph.name].count)
+            regime = self._action_regime(action, consumed)
+            if regime:
+                return (action.graph.name, regime) in self._variant_observed_at
+            return bool(self.estimates[action.graph.name].count)
         interpolated_discovery = self.config.initial_discovery == "interpolated"
         native_discovery = (self.config.initial_discovery in ("native", "interpolated")
                             or self.config.policy == "retained-refresh")
-        graphs = tuple(self._graph(g, means[g.name]) for g in self.catalog)
+        graphs = tuple(
+            self._graph_with_variants(g, means[g.name], now_ms, means)
+            if self._has_context_variants else self._graph(g, means[g.name])
+            for g in self.catalog
+        )
+        known_graph_names = {name for name, mean in means.items() if mean is not None}
         self.utility.prepare(views, graphs, now_ms,
-                             known_graphs={name for name, mean in means.items() if mean is not None},
+                             known_graphs=known_graph_names,
                              mask_unknown_prices=(self.config.policy in ("ttl", "jitter")
                                                   or native_discovery))
         actions = self._actions(views, means, filter_unknown_padding=self.config.policy in (
-            "ttl", "jitter", "retained-refresh"))
+            "ttl", "jitter", "retained-refresh"), now_ms=now_ms)
         if not actions:
             raise ValueError("the prepared catalog cannot advance a live request")
         clocks = {v.name: v.last_service_ms for v in views}
-        measured = [a for a in actions if means[a.graph.name] is not None]
+        measured = [a for a in actions if action_cost(a) is not None]
         incumbent = min(measured, key=lambda a: self._rank_key(a, clocks)) if measured else None
         self._ensure_estimates({a.graph.name for a in actions}, means, incumbent)
         category, reason, opportunity = "ordinary", "mean", False
         sampled: dict[str, float] = {}
         targeted = {}
-        unknown = [a for a in actions if means[a.graph.name] is None]
+        unknown = [a for a in actions if action_cost(a) is None]
         native_unknown = []
         interpolated: dict[str, float] = {}
         interpolated_actions: list[Action] = []
@@ -352,8 +503,8 @@ class LearningScheduler:
                             and self.utility.config.age_price > 0.0
                             and bool(self.utility.ages))
         if native_discovery:
-            raw_native = [a for a in self._actions(views, means)
-                          if means[a.graph.name] is None and not self.estimates[a.graph.name].count]
+            raw_native = [a for a in self._actions(views, means, now_ms=now_ms)
+                          if action_cost(a) is None and not action_has_observed(a)]
             if active_age_price:
                 nat_fit = {v.name: self._natural_fit_prefill_capacity(v.remaining_prefill)
                            for v in views if v.remaining_prefill}
@@ -365,6 +516,16 @@ class LearningScheduler:
                     means[g.name] is not None and means[g.name] > 0
                     for g in self.catalog if self._is_pure_prefill(g)
                 )
+                def has_peer_for_action(action: Action) -> bool:
+                    if has_measured_prefill:
+                        return True
+                    if (self._min_measured_variant_threshold is not None
+                            and action.graph.prefill_batch_capacity == 1
+                            and len(action.lanes) == 1
+                            and action.lanes[0].prefill > 0):
+                        pos = consumed.get(action.lanes[0].name, 0)
+                        return pos >= self._min_measured_variant_threshold
+                    return False
                 cold_seed_family = has_measured_decode and not has_measured_prefill
                 yield_backed_off_cold_seed = (
                     cold_seed_family
@@ -374,7 +535,7 @@ class LearningScheduler:
                 )
                 eligible_pure_caps = [
                     self._prefill_token_capacity(a.graph)
-                    for a in raw_native if self._is_pure_prefill(a.graph)
+                    for a in raw_native if self._is_pure_prefill(a.graph) and not has_peer_for_action(a)
                 ]
                 cold_seed = (
                     min(eligible_pure_caps)
@@ -385,6 +546,7 @@ class LearningScheduler:
                     cold_seed is not None
                     and any(
                         self._is_pure_prefill(a.graph)
+                        and not has_peer_for_action(a)
                         and a.graph.prefill_batch_capacity == 1
                         and a.graph.prefill_capacity == cold_seed
                         for a in raw_native
@@ -402,13 +564,15 @@ class LearningScheduler:
                     if self._is_pure_prefill(graph):
                         if graph.name in interpolated:
                             continue
-                        if yield_backed_off_cold_seed:
+                        action_cold_seed_family = has_measured_decode and not has_peer_for_action(action)
+                        if action_cold_seed_family and yield_backed_off_cold_seed:
                             continue
                         if graph.prefill_batch_capacity == 1:
-                            target_cap = cold_seed if cold_seed is not None else nat_fit.get(action.lanes[0].name)
+                            target_cap = (cold_seed if action_cold_seed_family and cold_seed is not None
+                                          else nat_fit.get(action.lanes[0].name))
                             if graph.prefill_capacity != target_cap:
                                 continue
-                        elif cold_seed is not None and (
+                        elif action_cold_seed_family and cold_seed is not None and (
                             has_solo_cold_seed or graph.packed_token_capacity != cold_seed
                         ):
                             continue
@@ -430,15 +594,15 @@ class LearningScheduler:
         phases = {"prefill" if lane.prefill else "decode" for lane in incumbent.lanes} if incumbent else set()
         unfunded_phases = sorted(phase for phase in phases if self.harm_credit_ms[phase] < HARM_CAP_MS)
         if incumbent is None:
-            bootstrap = self._actions(views, means)
+            bootstrap = self._actions(views, means, now_ms=now_ms)
             selected = min(bootstrap, key=lambda a: self._bootstrap_key(a, clocks))
             category, reason = "bootstrap", "no_measured_productive_choice"
-            if self.config.policy in ("ttl", "jitter") and self.estimates[selected.graph.name].count:
+            if self.config.policy in ("ttl", "jitter") and action_has_observed(selected):
                 category, reason = "probe", "expired_or_unobserved"
         elif self.config.policy in ("ttl", "jitter") and (
                 ttl_unknown := ([
                     a for a in unknown
-                    if self.estimates[a.graph.name].count
+                    if action_has_observed(a)
                     and not (yield_backed_off_cold_seed and self._is_pure_prefill(a.graph))
                 ] if native_discovery else unknown)):
             selected = min(ttl_unknown, key=lambda a: self._bootstrap_key(a, clocks))
@@ -451,14 +615,19 @@ class LearningScheduler:
             category, reason = "bootstrap", "interpolated_prefill_discovery"
         elif self.config.policy == "retained-refresh":
             selected = incumbent
-            stale = [action for action in measured if action.graph.name != incumbent.graph.name
-                     and now_ms >= self._observed_at[action.graph.name] + self.config.ttl_ms]
+            incumbent_regime = self._action_regime(incumbent, consumed)
+            stale = []
+            for action in measured:
+                regime = self._action_regime(action, consumed)
+                if (action.graph.name, regime) == (incumbent.graph.name, incumbent_regime):
+                    continue
+                if not self._is_regime_fresh(action.graph.name, regime, now_ms):
+                    stale.append((action, regime))
             opportunity = bool(stale) and self.credit_ms >= self.config.credit_cap_ms
             if opportunity:
-                selected = min(stale, key=lambda action: (
-                    max(self._observed_at[action.graph.name],
-                        self._attempted.get(action.graph.name, float("-inf"))),
-                    self._rank_key(action, clocks)))
+                selected, _ = min(stale, key=lambda item: (
+                    self._regime_refresh_order(item[0].graph.name, item[1]),
+                    self._rank_key(item[0], clocks)))
                 category, reason = "probe", "stale_refresh"
         else:
             selected = incumbent
@@ -489,7 +658,9 @@ class LearningScheduler:
                     selected, reason = incumbent, "incumbent"
                 else:
                     category = "probe"
-        priced = (means[selected.graph.name] is not None
+        selected_cost = action_cost(selected)
+        selected_regime = self._action_regime(selected, consumed)
+        priced = (selected_cost is not None
                   or selected.graph.name in sampled
                   or selected.graph.name in interpolated)
         score = (self.utility.score(selected) if priced
@@ -501,6 +672,9 @@ class LearningScheduler:
                     "incumbent_graph": incumbent.graph.name if incumbent else None,
                     "incumbent_score": self.utility.score(incumbent) if incumbent else None,
                     "score_kind": "value_rate" if priced else "unknown_value"}
+        if self._has_context_variants:
+            metadata["variant_regime"] = selected_regime
+            metadata["start_position"] = self._action_start_position(selected, consumed)
         if interpolated:
             metadata["interpolated_costs_ms"] = interpolated
         if self.config.policy == "targeted":
@@ -525,7 +699,7 @@ class LearningScheduler:
                 or (self.config.policy in ("ttl", "jitter") and reason == "expired_or_unobserved")
             )
         )
-        self._planned = Decision(selected, category, reason, means[selected.graph.name], score, metadata)
+        self._planned = Decision(selected, category, reason, selected_cost, score, metadata)
         self._plan_signature = signature
         return self._planned
 
@@ -776,7 +950,11 @@ class LearningScheduler:
             raise ValueError("operation identifiers cannot be reused")
         self._operation_ids.add(operation_id)
         self.opportunities += int(decision.metadata["opportunity"])
-        self._attempted[decision.action.graph.name] = decision.metadata["now_ms"]
+        regime = decision.metadata.get("variant_regime", 0)
+        if regime:
+            self._variant_attempted[(decision.action.graph.name, regime)] = decision.metadata["now_ms"]
+        else:
+            self._attempted[decision.action.graph.name] = decision.metadata["now_ms"]
         if self.config.policy == "targeted":
             self._attempted_busy[decision.action.graph.name] = self._occupied_ms
             self._contended_opportunities += int(
@@ -800,6 +978,22 @@ class LearningScheduler:
         if self._is_pure_prefill(spec):
             self._cold_seed_backoff = False
             self._cold_seed_misses = 0
+        regime = spec.variant_regime(observation.start_position) if self._has_context_variants else 0
+        if regime:
+            key = (name, regime)
+            fresh = observation.end_ms < self._variant_expires.get(key, float("-inf"))
+            self._variant_ema[key] = ((7 * self._variant_ema[key] + total) / 8
+                                      if key in self._variant_ema and (self.config.policy == "ema" or fresh) else total)
+            self._variant_observed_at[key] = observation.end_ms
+            lifetime = (self._expiry_rng.uniform(0.8, 1.2) * self.config.ttl_ms
+                        if self.config.policy == "jitter" else self.config.ttl_ms)
+            self._variant_expires[key] = observation.end_ms + lifetime
+            threshold = spec.context_variant_thresholds[regime - 1]
+            self._min_measured_variant_threshold = (
+                threshold if self._min_measured_variant_threshold is None
+                else min(self._min_measured_variant_threshold, threshold)
+            )
+            return
         if name not in self.estimates:
             self._ensure_estimates({name}, self._means(observation.end_ms)
                                    if self.config.policy != "known" else {g.name: None for g in self.catalog}, None)
@@ -849,10 +1043,18 @@ class LearningScheduler:
                 and was_cold_seed
             ):
                 end_means = self._means(observation.end_ms)
-                if not any(
-                    end_means[g.name] is not None and end_means[g.name] > 0
-                    for g in self.catalog if self._is_pure_prefill(g)
-                ):
+                executed_regime = decision.metadata.get("variant_regime", 0)
+                if self._has_context_variants:
+                    step_measured = self._variant_cost(
+                        observation.graph_id, executed_regime, observation.end_ms, end_means
+                    )
+                    unmeasured = step_measured is None or step_measured <= 0
+                else:
+                    unmeasured = not any(
+                        end_means[g.name] is not None and end_means[g.name] > 0
+                        for g in self.catalog if self._is_pure_prefill(g)
+                    )
+                if unmeasured:
                     self._cold_seed_backoff = True
                     self._cold_seed_misses += 1
         duration = observation.elapsed_ms

@@ -386,6 +386,43 @@ replaces it on a follow-up replay within the freshness window. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
+Solo `PREFILL` and `TERMINAL_PREFILL` shapes declaring `<base>-split-ctx<tokens>`
+context variants partition `PrefillCostModel` into the base regime plus sorted
+per-threshold variant regimes (`PrefillPredictor` borrows the slice directly with
+zero allocation on cores without variants). Observations route strictly by
+`start_position` into the dispatched regime: variant regimes stratify their
+context buckets relative to their threshold so thresholds `>= 131_072` fit their
+own context slope once observed across two or more depths, and anchor a borrowed
+slope from the base predictor (else the largest fresh strictly larger base peer)
+while unstratified. Each variant regime also retains its own zero-context
+near-full (`pos_u_max > 0.85`) baseline `last_measured_full_nanos` (evaluated at
+`start_position = 0` rather than `ctx_origin`) across freshness resets so
+post-TTL partial-fill variant extrapolation caps without double-counting borrowed
+context slope; when observed near full in a single relative context stratum with
+`pos_h_at_umax > 0`, `debias_variant_last_measured_full_nanos` de-biases that
+baseline using the base predictor's own positive deep-context slope (when
+measured and stratified), else any available larger-peer borrowed context slope,
+updating only the variant's `last_measured_full_nanos` and `full_cap_nanos`
+without mutating `model.base`, `retained_durations`, or `ActionCosts::revision`.
+Variant observations do not mutate base estimates, cross-capacity slope tables,
+base/packed measured-peer counts, or persisted cost-cache entries (nor bump the
+cost-cache revision), so unmeasured shallow base and packed shapes retain
+active-age cold-seed protection while variant-only observations still provide
+measured peers at `start_position >= threshold` and keep pipelining and pricing
+active without re-arming cold-seed backoff (and `service_rates` normalizers read
+each capacity's active regime at `start_position`, leaving capacities measured
+only at higher thresholds uncounted below their threshold so padding-dominance
+selection stays aligned with `prune_padding`). Per-regime TTL and funded
+`RefreshStart` tracking mirror speculative deep-context bins: an active regime
+with a positive measured or fallback duration that is not fresh (including an
+unmeasured declared variant backed by a measured base or lower-threshold variant,
+ordered at priority `0` and rate-limited by per-variant `last_attempt_ns`) is
+eligible for a funded refresh probe once, immediately marking the variant fresh
+and blocking stale-base probes against already-fresh variants. Analytical
+full-chunk striding in `PrefillCoverCatalog` and `IntervalPrefillPricer` clamps
+stride bounds at every shape's next measured variant threshold to stay aligned
+with chunk-by-chunk greedy striding across regime switches.
+
 Cold pure-prefill discovery (no active age-priced stream) restricts unmeasured
 graphs to natural fit: the smallest catalog capacity achieving max single-step
 work through the next cut, atomic span, or endpoint (excluding larger padded
