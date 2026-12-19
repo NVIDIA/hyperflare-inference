@@ -2143,6 +2143,114 @@ mod native_prompt_tests {
     }
 
     #[test]
+    fn thinking_budget_cuts_reasoning_the_model_opens_itself() {
+        // Templates such as Mistral 5 end the prompt outside reasoning and let the model emit
+        // the open delimiter as its first token. The budget must still arm the cut, or the
+        // model reasons past the cap (NVIDIA/hyperflare-inference#1257).
+        let (frontend, compiler, config) = native(PromptEncoder::Jinja);
+        let syntax = config.contract.frontend.reasoning.clone().unwrap();
+        let decoded = decode(
+            Protocol::Chat,
+            json!({"max_tokens":32,"thinking_token_budget":16,
+            "messages":[{"role":"user","content":"Hello"}]}),
+            false,
+        )
+        .unwrap();
+        let prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.output.unwrap().content.start,
+            crate::output::tagged::OutputStart::Content
+        );
+        let rendered = prepared.rendered_prompt.trim_end();
+        assert!(!rendered.ends_with(syntax.close.as_str()));
+        let cut = prepared.prompt.reasoning_cut;
+        let cut = cut.expect("budget arms the reasoning cut");
+        assert_eq!(cut.after, 16);
+        assert_eq!(frontend.encode(&syntax.close, false).unwrap(), cut.close);
+    }
+
+    #[test]
+    fn thinking_budget_ignores_close_delimiters_that_request_text_spells() {
+        // A continued assistant message or a user message that ends with the literal close
+        // delimiter is request text, not a prompt that closed reasoning: the cut stays armed.
+        let (frontend, compiler, config) = native(PromptEncoder::Jinja);
+        let close = config.contract.frontend.reasoning.clone().unwrap().close;
+        for messages in [
+            json!([{"role":"user","content":format!("Hello {close}")}]),
+            json!([{"role":"user","content":"Hello"},
+                {"role":"assistant","content":format!("Draft {close}")}]),
+        ] {
+            let continued = messages.as_array().unwrap().len() == 2;
+            let mut body = json!({"max_tokens":32,"thinking_token_budget":16,"messages":messages});
+            if continued {
+                body["continue_final_message"] = json!(true);
+                body["add_generation_prompt"] = json!(false);
+            }
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            let prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            let rendered = prepared.rendered_prompt.trim_end();
+            assert_eq!(rendered.ends_with(close.as_str()), continued, "{rendered}");
+            assert_eq!(
+                prepared.prompt.reasoning_cut.map(|cut| cut.after),
+                Some(16),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_budget_rejects_a_multi_token_close_when_the_model_opens_reasoning() {
+        let (frontend, compiler, mut config) = native(PromptEncoder::Jinja);
+        config.contract.frontend.reasoning.as_mut().unwrap().close = "</think>extra".into();
+        let prepare = |protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+        };
+        let error = prepare(
+            Protocol::Chat,
+            json!({"max_tokens":32,"thinking_token_budget":16,
+            "messages":[{"role":"user","content":"Hello"}]}),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("thinking_token_budget is not supported")
+        );
+        let advisory = prepare(Protocol::Messages, json!({"max_tokens":32,
+            "messages":[{"role":"user","content":"Hello"}],"thinking":{"type":"enabled","budget_tokens":16}}))
+        .unwrap();
+        assert!(advisory.prompt.reasoning_cut.is_none());
+    }
+
+    #[test]
     fn tools_without_parameters_keep_the_empty_object_schema_for_templates_and_deepseek() {
         let template = "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}{{ tools | tojson }}";
         for encoder in [PromptEncoder::Jinja, PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {

@@ -341,10 +341,10 @@ fn prepare_inference_inner(
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
-    let mut output = if raw.is_some() {
+    let output = if raw.is_some() {
         None
     } else {
-        Some(crate::model::prepare_output(
+        Some(crate::model::prepare_output_state(
             config,
             frontend,
             &rendered,
@@ -354,6 +354,8 @@ fn prepare_inference_inner(
             compiler.delimiters(),
         )?)
     };
+    let prompt_closed_reasoning = output.as_ref().is_some_and(|(_, closed)| *closed);
+    let mut output = output.map(|(output, _)| output);
     let tool_syntax = config
         .contract
         .frontend
@@ -522,15 +524,23 @@ fn prepare_inference_inner(
     let reasoning_cut = if let Some(budget) = opts.thinking_budget {
         let unsupported = "thinking_token_budget is not supported by this model's reasoning format";
         let output = output.as_ref().ok_or(unsupported)?;
-        let close = if output.content.start == crate::output::tagged::OutputStart::Content {
+        // A prompt that ends outside reasoning lets the model open reasoning itself (Mistral 5
+        // emits `[THINK]` as its first generated token), so the cut applies unless the prompt
+        // already closed reasoning in the open assistant turn. The runtime forces the close only
+        // when reasoning is open at the cap; otherwise the request resumes unchanged.
+        let skip = output.content.start == crate::output::tagged::OutputStart::Content
+            && (config.contract.frontend.reasoning.is_none() || prompt_closed_reasoning);
+        let close = if skip {
             None
         } else {
-            let close = thinking_budget_close(frontend, config, output.content.start)?;
-            if close.is_none() && matches!(budget, super::inference::ThinkingBudget::Required(_)) {
-                return Err(unsupported.into());
-            }
-            close
+            thinking_budget_close(frontend, config, output.content.start)?
         };
+        if !skip
+            && close.is_none()
+            && matches!(budget, super::inference::ThinkingBudget::Required(_))
+        {
+            return Err(unsupported.into());
+        }
         if let Some(close) = close {
             (budget.tokens() < u64::from(max_new_tokens)).then(|| {
                 let budget = budget.tokens() as u32;

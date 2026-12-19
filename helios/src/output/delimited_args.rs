@@ -91,27 +91,23 @@ fn unescape(text: &str) -> String {
 }
 
 /// Determines whether a prompt ends inside an unclosed reasoning control-token span after the
-/// last declared turn boundary token sequence.
-pub(crate) fn prompt_start(
+/// last declared turn boundary token sequence, and whether a reasoning close control token after
+/// that boundary already ended reasoning in the prompt.
+pub(crate) fn prompt_reasoning(
     prompt: &[u32],
     control_tokens: &[(u32, String)],
     turn_boundaries: &[Vec<u32>],
     think_open: &str,
     think_close: &str,
-) -> OutputStart {
-    let Some(open_id) = control_tokens
-        .iter()
-        .find(|(_, marker)| marker == think_open)
-        .map(|(id, _)| *id)
-    else {
-        return OutputStart::Content;
+) -> (OutputStart, bool) {
+    let id = |delimiter: &str| {
+        control_tokens
+            .iter()
+            .find(|(_, marker)| marker == delimiter)
+            .map(|(id, _)| *id)
     };
-    let Some(close_id) = control_tokens
-        .iter()
-        .find(|(_, marker)| marker == think_close)
-        .map(|(id, _)| *id)
-    else {
-        return OutputStart::Content;
+    let (Some(open_id), Some(close_id)) = (id(think_open), id(think_close)) else {
+        return (OutputStart::Content, false);
     };
     let after_boundary = turn_boundaries
         .iter()
@@ -128,9 +124,9 @@ pub(crate) fn prompt_start(
     let last_open = tail.iter().rposition(|&id| id == open_id);
     let last_close = tail.iter().rposition(|&id| id == close_id);
     if last_open.is_some_and(|open| last_close.is_none_or(|close| open > close)) {
-        OutputStart::Reasoning
+        (OutputStart::Reasoning, false)
     } else {
-        OutputStart::Content
+        (OutputStart::Content, last_close.is_some())
     }
 }
 
@@ -1145,6 +1141,23 @@ mod tests {
         assert!(p_limit.finish(Termination::OutputLimit).is_ok());
     }
 
+    fn prompt_start(
+        prompt: &[u32],
+        control_tokens: &[(u32, String)],
+        turn_boundaries: &[Vec<u32>],
+        think_open: &str,
+        think_close: &str,
+    ) -> OutputStart {
+        prompt_reasoning(
+            prompt,
+            control_tokens,
+            turn_boundaries,
+            think_open,
+            think_close,
+        )
+        .0
+    }
+
     #[test]
     fn prompt_start_detects_open_think_after_turn_boundary() {
         let boundaries = vec![vec![2u32], vec![4], vec![8], vec![90, 91]];
@@ -1214,6 +1227,23 @@ mod tests {
                 "[/THINK]"
             ),
             OutputStart::Reasoning
+        );
+        // A close control token in the current turn reports reasoning closed by the prompt;
+        // a close from an earlier turn does not.
+        let state = |prompt: &[u32]| {
+            prompt_reasoning(prompt, &controls(), &boundaries, "[THINK]", "[/THINK]")
+        };
+        assert_eq!(
+            state(&[1, 3, 50, 4, TOK_THINK_END]),
+            (OutputStart::Content, true)
+        );
+        assert_eq!(
+            state(&[1, TOK_THINK_END, 3, 50, 4]),
+            (OutputStart::Content, false)
+        );
+        assert_eq!(
+            state(&[1, 4, TOK_THINK, 51]),
+            (OutputStart::Reasoning, false)
         );
         // Missing think_close control token disables control-gated reasoning.
         let without_close: Vec<_> = controls()

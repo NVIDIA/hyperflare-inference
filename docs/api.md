@@ -802,7 +802,13 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   re-prefilled continuation context and injects the single-token close
   delimiter (counted in usage, omitted from logprobs); on TMLv0 `ContentHeaders`
   with no active tools/grammar and remaining capacity, it also emits
-  `<|message_model|><|content_text|>` after `<|end_message|>`. On Messages,
+  `<|message_model|><|content_text|>` after `<|end_message|>`. The cap also
+  applies when output starts as content and the model opens reasoning itself;
+  it is skipped only when there is no reasoning format or the prompt already
+  closed reasoning in the open assistant turn. If the close delimiter is not a
+  single token, a `thinking_token_budget` (request or server default) rejects
+  the request instead of being ignored; Messages `thinking.budget_tokens` alone
+  does not reject. On Messages,
   `thinking.budget_tokens` enforces the same hard cap on supported formats
   (must match `thinking_token_budget` if both present; `<= 5,000` -> low,
   `<= 20,000` -> high, `> 20,000` -> max unless `output_config.effort` wins).

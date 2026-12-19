@@ -233,6 +233,27 @@ pub fn declared_control_tokens(
     Ok(tokens)
 }
 
+/// Whether the last reasoning close (a token position) follows the end of the last turn boundary
+/// sequence in `tokens` and the last reasoning open.
+fn closed_after_turn_boundary(
+    tokens: &[u32],
+    boundaries: &[Vec<u32>],
+    opened: Option<usize>,
+    closed: Option<usize>,
+) -> bool {
+    let boundary = boundaries
+        .iter()
+        .filter_map(|ids| {
+            tokens
+                .windows(ids.len())
+                .rposition(|window| window == ids.as_slice())
+                .map(|at| at + ids.len())
+        })
+        .max()
+        .unwrap_or(0);
+    closed.is_some_and(|close| close >= boundary && opened.is_none_or(|open| close > open))
+}
+
 /// `delimiters` comes from `reasoning_delimiter_tokens` for this frontend and contract.
 pub fn prepare_output(
     config: &ModelConfig,
@@ -243,6 +264,24 @@ pub fn prepare_output(
     structured: bool,
     delimiters: &[(u32, String)],
 ) -> Result<crate::output::OutputConfig> {
+    prepare_output_state(
+        config, frontend, rendered, messages, options, structured, delimiters,
+    )
+    .map(|(output, _)| output)
+}
+
+/// [`prepare_output`], plus whether the open assistant turn of the prompt already closed
+/// reasoning (a thinking-off template, or a continued message past its reasoning). The flag
+/// uses the same provenance as the output start: template-written text, or control tokens.
+pub fn prepare_output_state(
+    config: &ModelConfig,
+    frontend: &Frontend,
+    rendered: &RenderedPrompt,
+    messages: &[Value],
+    options: &Map<String, Value>,
+    structured: bool,
+    delimiters: &[(u32, String)],
+) -> Result<(crate::output::OutputConfig, bool)> {
     let syntax = &config.contract.frontend;
     let effective = |name: &str| {
         options
@@ -293,6 +332,11 @@ pub fn prepare_output(
             })
         })
     });
+    let mut closed = !reasoning
+        && syntax
+            .reasoning
+            .as_ref()
+            .is_some_and(|r| resumed.is_some_and(|from| find_last(&r.close, from).is_some()));
     if let Some(r) = syntax
         .reasoning
         .as_ref()
@@ -310,9 +354,21 @@ pub fn prepare_output(
                 .rposition(|tokens| tokens == ids))
         };
         let opened = last_marker(&r.open)?;
-        let closed = last_marker(&r.close)?;
+        let closed_at = last_marker(&r.close)?;
+        // Token segments leave the rendered text without ordinary spans, so the turn boundary
+        // comes from control-token sequences, like the delimiters themselves.
+        let mut boundaries = Vec::new();
+        for marker in std::iter::once(&syntax.assistant_marker).chain(&syntax.message_end_markers) {
+            if let Ok(ids) = frontend.encode(marker, false)
+                && !ids.is_empty()
+            {
+                boundaries.push(ids);
+            }
+        }
+        closed = open_assistant
+            && closed_after_turn_boundary(&rendered.token_ids, &boundaries, opened, closed_at);
         reasoning =
-            open_assistant && opened.is_some_and(|open| closed.is_none_or(|close| open > close));
+            open_assistant && opened.is_some_and(|open| closed_at.is_none_or(|close| open > close));
     }
     let tools = options
         .get("tools")
@@ -372,14 +428,17 @@ pub fn prepare_output(
                     boundaries.push(ids);
                 }
             }
-            crate::output::delimited_args::prompt_start(
+            let (start, prompt_closed) = crate::output::delimited_args::prompt_reasoning(
                 &rendered.token_ids,
                 &control_tokens,
                 &boundaries,
                 &r.open,
                 &r.close,
-            )
+            );
+            closed = prompt_closed;
+            start
         } else {
+            closed = false;
             crate::output::tagged::OutputStart::Content
         }
     } else if recipient && !open_assistant {
@@ -410,7 +469,7 @@ pub fn prepare_output(
     } else {
         crate::output::tagged::OutputStart::Content
     };
-    Ok(crate::output::OutputConfig {
+    let output = crate::output::OutputConfig {
         syntax: syntax.clone(),
         control_tokens,
         content: crate::output::tagged::OutputConfig {
@@ -418,13 +477,49 @@ pub fn prepare_output(
             start,
             tools,
         },
-    })
+    };
+    Ok((
+        output,
+        closed && start == crate::output::tagged::OutputStart::Content,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reasoning_closes_only_after_the_last_turn_boundary_and_open() {
+        let boundaries = vec![vec![7, 8], vec![9]];
+        // [open, close] inside the current turn after boundary [7, 8].
+        assert!(closed_after_turn_boundary(
+            &[1, 7, 8, 4, 5],
+            &boundaries,
+            Some(3),
+            Some(4)
+        ));
+        // A close from an earlier turn, before boundary 9, does not count.
+        assert!(!closed_after_turn_boundary(
+            &[1, 5, 9, 2],
+            &boundaries,
+            None,
+            Some(1)
+        ));
+        // Reasoning reopened after the close stays open.
+        assert!(!closed_after_turn_boundary(
+            &[7, 8, 5, 4],
+            &boundaries,
+            Some(3),
+            Some(2)
+        ));
+        assert!(!closed_after_turn_boundary(
+            &[7, 8, 2],
+            &boundaries,
+            None,
+            None
+        ));
+    }
 
     fn image_frontend() -> Frontend {
         use crate::frontend::{Asset, FrontendAssets};
