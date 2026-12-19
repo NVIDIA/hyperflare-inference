@@ -1357,7 +1357,7 @@ pub(super) async fn gemini_generate(
     let mut first_response =
         state
             .first_response
-            .observe(admitted_at);
+            .observe(admitted_at, state.runtime.metrics_handle());
     let ingress_ns = observation::monotonic_ns();
     let uri = request.uri().clone();
     state.runtime.metrics().http_requests[metrics::GEMINI_REQUESTS]
@@ -1421,6 +1421,7 @@ pub(super) async fn gemini_generate(
         "identity".to_owned(),
         ingress,
         None,
+        admitted_at,
         ingress_ns,
     )
     .await
