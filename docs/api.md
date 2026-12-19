@@ -272,9 +272,19 @@ offload, and async-transfer series. Key invariants:
   `process_open_fds`, and `process_start_time_seconds` series. Open-descriptor
   counts exclude the descriptor used to read procfs. Each series is omitted when
   its source is unavailable; the JSON metrics snapshot has no process fields.
-- **Queue, lookup, and admission counters/gauges.**
-  `flare_cache_lookup_tokens_total` (prompt tokens offered to GPU prefix
-  lookups, paired with `flare_cache_reused_tokens_total`),
+- **Queue, lookup, and admission metrics.**
+  `flare_cache_lookups_total` counts GPU prefix lookups at scheduler slot
+  assignment, including readmissions and assignments rolled back during
+  input setup. `flare_cache_hits_total` includes one-token matches.
+  `flare_cache_lookup_tokens_total` and `flare_cache_reused_tokens_total`
+  count the tokens offered and matched across those assignments.
+  The Prometheus histogram `flare_admission_gpu_prefix_tokens` records the
+  GPU-resident match once at the first successful text admission with a
+  lookup, excluding any pending host extension. Prompt scoring bypasses
+  lookup. Bucket `le="0"` counts misses and `le="1"` includes one-token
+  matches. Subtract the latter from `_count` to count longer matches.
+
+  Other admission metrics include
   `flare_pending_requests` (waiting for first admission),
   `flare_parked_requests` (live RAII count of requests waiting for readmission
   after preemption, reasoning budget cut, speculative-grammar transition, TML
