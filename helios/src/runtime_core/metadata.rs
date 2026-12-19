@@ -144,8 +144,7 @@ fn unverified_payload(
     let envelope = crate::core::protection::envelope(&metadata.envelope)?;
     let body_store = metadata.body_store();
     let core =
-        crate::core::schema::wire::CoreBody::decode(envelope.core_body.as_slice())
-            .map_err(|e| invalid(format!("invalid core body: {e}")))?;
+        crate::core::protection::decode_core_body(&envelope, Some(body_store.as_ref()))?;
     let mut deployments = Vec::with_capacity(envelope.deployments.len());
     for signed in &envelope.deployments {
         let raw = crate::core::protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
