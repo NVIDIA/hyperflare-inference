@@ -25,7 +25,43 @@ class _CollectiveTuningHeader:
     step: object
 
 
-def _all_gather_pickled(group, value, packet, received, *, compact=None):
+_PROGRESS_PEERS = {}
+
+
+@contextmanager
+def local_progress_pair(connection, timeout):
+    """Borrow the local rank pair's idle handoff socket only while preparing the model."""
+    group = dist.group.WORLD
+    if group is None or dist.get_world_size(group) != 2:
+        yield
+        return
+    rank = dist.get_rank(group)
+    previous = connection.gettimeout()
+    connection.settimeout(timeout.total_seconds())
+    try:
+        _PROGRESS_PEERS[group] = (rank, connection)
+        yield
+    finally:
+        del _PROGRESS_PEERS[group]
+        connection.settimeout(previous)
+
+
+def _exchange_pair(rank, connection, outgoing, incoming):
+    # Rank zero sends first so neither side needs a full packet of socket buffer space.
+    incoming[rank][:] = outgoing
+    if rank == 0:
+        connection.sendall(outgoing)
+    remaining = incoming[1 - rank]
+    while remaining:
+        count = connection.recv_into(remaining)
+        if not count:
+            raise ConnectionError("peer closed the preparation progress socket")
+        remaining = remaining[count:]
+    if rank == 1:
+        connection.sendall(outgoing)
+
+
+def _all_gather_pickled(group, value, packet, received, *, compact=None, peer=None):
     data = pickle.dumps(value, protocol=pickle.DEFAULT_PROTOCOL)
     outgoing = memoryview(packet.numpy())
     incoming = [memoryview(buf.numpy()) for buf in received]
@@ -38,7 +74,10 @@ def _all_gather_pickled(group, value, packet, received, *, compact=None):
     struct.pack_into("<Q", outgoing, 0, len(data))
     if len(data) <= capacity:
         outgoing[8:8 + len(data)] = data
-    dist.all_gather(received, packet, group=group)
+    if peer is None:
+        dist.all_gather(received, packet, group=group)
+    else:
+        _exchange_pair(*peer, outgoing, incoming)
     sizes = [struct.unpack_from("<Q", buf, 0)[0] for buf in incoming]
     if any(size > capacity for size in sizes):
         states = [None] * len(received)
@@ -299,7 +338,7 @@ class CollectivePreparation:
 
     def _exchange_progress(self, value):
         return _all_gather_pickled(self.group, value, self._progress_packet, self._progress_received,
-                                   compact=self._compact_progress)
+                                   compact=self._compact_progress, peer=_PROGRESS_PEERS.get(self.group))
 
     def _compact_progress(self, value):
         # Both progress formats put tuning last. Defer oversized samples until

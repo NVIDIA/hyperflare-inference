@@ -17,6 +17,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from ignition.progress import phase
+from .collectives import local_progress_pair
 from .tuning_replicas import TuningComplete
 
 
@@ -77,7 +78,8 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=len(config.devices),
                                 timeout=_PREPARATION_TIMEOUT)
         recorder = storage = None
-        with bind_source_roots(extra_roots), bind_export_options(initial_options):
+        with (bind_source_roots(extra_roots), bind_export_options(initial_options),
+              local_progress_pair(connection, _PREPARATION_TIMEOUT)):
             if exporting:
                 from .module_images import ModuleImages
                 from .core_storage import CoreStorage
@@ -335,8 +337,9 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             _use_loopback()
             dist.init_process_group("gloo", init_method=address, rank=0, world_size=len(config.devices),
                                     timeout=_PREPARATION_TIMEOUT)
-        model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
-                        **({} if core_storage is None else {"core_storage": core_storage}))
+        with local_progress_pair(connections[0] if connections else None, _PREPARATION_TIMEOUT):
+            model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
+                            **({} if core_storage is None else {"core_storage": core_storage}))
         if getattr(config, "retain_graphs", False):
             model.export_manifest()
         else:
