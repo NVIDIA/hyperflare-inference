@@ -540,7 +540,7 @@ without `output_bindings` pipelines and may chain a trailing barrier behind
 non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
 across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
-over rank-control protocol version 12's split step barrier flags). Checkpoint cuts budget
+over rank-control protocol version 13's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (under a nonzero fraction, falling back to minimum padded

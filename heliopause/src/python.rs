@@ -182,6 +182,13 @@ fn validate_prepared_catalog(
 }
 
 pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<ExecutionManifest> {
+    execution_manifest_with_role(value, false)
+}
+
+fn execution_manifest_with_role(
+    value: &Bound<'_, PyAny>,
+    remote_peer: bool,
+) -> PyResult<ExecutionManifest> {
     macro_rules! field {
         ($value:expr, $name:literal, $kind:ty) => {
             $value.get_item($name)?.extract::<$kind>()?
@@ -399,15 +406,29 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                     "grammar_delivery ready_event_handle must be nonzero",
                 ));
             }
-            let controller = helios_core::grammar_delivery::Controller::new(
-                desc,
-                request_capacity,
-                completion_token_capacity,
-                context,
-                device,
-            )
+            let controller = if remote_peer {
+                helios_core::grammar_delivery::Controller::new_remote_peer(
+                    desc,
+                    request_capacity,
+                    completion_token_capacity,
+                    context,
+                    device,
+                )
+            } else {
+                helios_core::grammar_delivery::Controller::new(
+                    desc,
+                    request_capacity,
+                    completion_token_capacity,
+                    context,
+                    device,
+                )
+            }
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-            Some(helios_core::grammar_delivery::Binding { controller, event })
+            Some(helios_core::grammar_delivery::Binding {
+                controller,
+                rank: 0,
+                event,
+            })
         }
         Ok(_) => None,
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => None,
@@ -662,7 +683,7 @@ fn serve_tensor_parallel_rank(
             "owner must retain prepared rank resources",
         ));
     }
-    let mut manifest = execution_manifest(manifest)?;
+    let mut manifest = execution_manifest_with_role(manifest, true)?;
     bind_contract_outputs(&mut manifest, contract_json)?;
     manifest
         .validate()

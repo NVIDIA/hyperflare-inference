@@ -3,20 +3,24 @@ use std::ffi::OsStr;
 
 pub use flare::environment::{home_directory, visibility};
 
-const MULTI_GPU_DEFAULT_MAX_CONNECTIONS: &str = "32";
+const DEFAULT_MAX_CONNECTIONS: &str = "32";
 
 /// Returns the default `CUDA_DEVICE_MAX_CONNECTIONS` value for `devices`, or
-/// `None` when a single GPU is selected or the caller already set a non-empty
-/// value.
+/// `None` when no GPUs are selected or the caller already set a non-empty value.
 ///
-/// Multi-GPU launches that instantiate priority-scheduled captured graphs
-/// alongside concurrent PCIe DMA copy-engine channels can alias hardware queues
-/// under CUDA's default 8 connections; defaulting to 32 prevents queue aliasing
-/// while preserving explicit non-empty caller values.
+/// GPU-backed launches—including single-GPU serving, multi-host RoCE rank
+/// processes (which each open one local GPU), and single-process multi-GPU
+/// runs—instantiate priority-scheduled captured graphs alongside concurrent
+/// copy-engine channels and host-wait transfer streams (`Execution.grammar_delivery`,
+/// `Execution.engram`). Under CUDA's default 8 hardware connections, a blocked
+/// `cuStreamWaitValue32_v2` wait on a transfer stream can alias an internal
+/// captured-graph work queue and deadlock before the graph releases the host
+/// mailbox; defaulting to 32 prevents queue aliasing while preserving explicit
+/// non-empty caller values.
 fn default_max_connections(devices: &[i32], inherited: Option<&OsStr>) -> Option<&'static str> {
     let has_explicit = inherited.is_some_and(|value| !value.to_string_lossy().trim().is_empty());
-    if devices.len() > 1 && !has_explicit {
-        Some(MULTI_GPU_DEFAULT_MAX_CONNECTIONS)
+    if !devices.is_empty() && !has_explicit {
+        Some(DEFAULT_MAX_CONNECTIONS)
     } else {
         None
     }
@@ -48,15 +52,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn single_or_empty_device_selection_leaves_max_connections_unset() {
+    fn empty_device_selection_leaves_max_connections_unset() {
         assert_eq!(default_max_connections(&[], None), None);
-        assert_eq!(default_max_connections(&[0], None), None);
-        assert_eq!(default_max_connections(&[0], Some(OsStr::new(""))), None);
-        assert_eq!(default_max_connections(&[0], Some(OsStr::new("8"))), None);
+        assert_eq!(default_max_connections(&[], Some(OsStr::new(""))), None);
+        assert_eq!(default_max_connections(&[], Some(OsStr::new("8"))), None);
     }
 
     #[test]
-    fn multi_gpu_selection_defaults_max_connections_to_32_when_unset_or_blank() {
+    fn single_and_multi_gpu_selections_default_max_connections_to_32_when_unset_or_blank() {
+        assert_eq!(default_max_connections(&[0], None), Some("32"));
+        assert_eq!(default_max_connections(&[0], Some(OsStr::new(""))), Some("32"));
+        assert_eq!(
+            default_max_connections(&[0], Some(OsStr::new(" \t "))),
+            Some("32")
+        );
         assert_eq!(default_max_connections(&[0, 1], None), Some("32"));
         assert_eq!(default_max_connections(&[0, 1, 2], None), Some("32"));
         assert_eq!(
@@ -70,7 +79,15 @@ mod tests {
     }
 
     #[test]
-    fn multi_gpu_selection_preserves_explicit_max_connections() {
+    fn gpu_selections_preserve_explicit_max_connections() {
+        assert_eq!(
+            default_max_connections(&[0], Some(OsStr::new("8"))),
+            None
+        );
+        assert_eq!(
+            default_max_connections(&[0], Some(OsStr::new("16"))),
+            None
+        );
         assert_eq!(
             default_max_connections(&[0, 1, 2], Some(OsStr::new("8"))),
             None

@@ -28,7 +28,7 @@ and mDNS records, see [native inference APIs](api.md).
   > recipe/core defaults. Flare reads environment variables only for:
   `CUDA_VISIBLE_DEVICES` (`--gpus` ordinals); `CUDA_DEVICE_MAX_CONNECTIONS`
   (preserved when set to a non-empty value; `flare` defaults it to `32` before
-  CUDA initialization when selecting more than one local GPU); non-Windows
+  CUDA initialization when selecting one or more local GPUs); non-Windows
   CUDA toolkit fallback
   when `[paths] cuda` is unset (`ignition/cli/environment.py`: non-empty
   `CUDA_HOME`, else `/usr/local/cuda`, unsetting blank `CUDA_HOME`; keeps

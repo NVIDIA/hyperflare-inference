@@ -253,9 +253,15 @@ Each rank's `GrammarDelivery` descriptor names:
   each packed target row to its compact mask row (`0..max_packed_rows - 1`) or
   `-1` when unconstrained.
 - `masks_buffer` (field 3): device `int32[max_packed_rows, mask_words]` storing
-  packed 32-bit little-bit-order vocabulary masks. `Execution.grammar_delivery`
-  is supported only on single-rank cores; multi-rank single-host and multi-host
-  topologies are rejected at load time.
+  packed 32-bit little-bit-order vocabulary masks. On multi-rank single-host TP
+  topologies, all ranks must declare matching `Execution.grammar_delivery`
+  descriptors and per-graph flags; rank zero owns one shared `flare-grammar`
+  worker and portable mapped-host staging buffers read by every local rank's
+  transfer stream, and staging frames are released only after all ranks finish.
+  On multi-host RoCE topologies, rank zero owns `flare-grammar`, carries the
+  step's `dma_rows` in `COMMIT`, skips extra traffic when `dma_rows == 0`, and
+  forwards evaluated compact masks over the rank control socket (`GRAMMAR`) to
+  peer ranks' local staging buffers.
 - `ready_event` (field 4): a named external CUDA event awaited inside each
   participating graph before logit masking (`ignition/components/grammar_delivery.py`).
 - `max_packed_rows` (field 5, `>= 1`), `mask_words` (field 6, `>= 1`),
