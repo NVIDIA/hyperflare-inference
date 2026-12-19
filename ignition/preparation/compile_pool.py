@@ -71,6 +71,7 @@ class CompilerResources:
     worker_bytes: int
     headroom: int
     min_worker_bytes: int | None = None
+    staged_worker_bytes: int | None = None
 
     def __post_init__(self):
         if self.min_worker_bytes is None:
@@ -83,9 +84,25 @@ class CompilerResources:
             )
         elif self.min_worker_bytes <= 0:
             raise ValueError("min_worker_bytes must be positive")
+        if self.staged_worker_bytes is not None and self.staged_worker_bytes <= 0:
+            raise ValueError("staged_worker_bytes must be positive")
+
+    def for_staged(self) -> "CompilerResources":
+        """Return a view sized for single-stage template compilation."""
+        if self.staged_worker_bytes is None or self.staged_worker_bytes >= self.worker_bytes:
+            return self
+        return CompilerResources(
+            self.capacity,
+            self.available,
+            self.limit,
+            self.staged_worker_bytes,
+            self.headroom,
+            self.min_worker_bytes,
+            self.staged_worker_bytes,
+        )
 
 
-def compiler_resources(device, *, headroom_bytes=0, options=None, compile_workers=None):
+def compiler_resources(device, *, headroom_bytes=0, options=None, compile_workers=None, staged=False):
     """Sample a rank's device capacity and its host's compiler memory budget."""
     if type(headroom_bytes) is not int or headroom_bytes < 0:
         raise ValueError("headroom_bytes must be a nonnegative byte count")
@@ -99,11 +116,17 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     if small_integrated:
         device_bytes = _SMALL_INTEGRATED_WORKER_DEVICE_BYTES
         worker_bytes = _SMALL_INTEGRATED_FORWARD_WORKER_BYTES
+        staged_worker_bytes = _SMALL_INTEGRATED_FORWARD_WORKER_BYTES
         min_worker_bytes = _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES
         headroom = max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes)
     else:
         device_bytes = _default_worker_device_bytes(shared=shared)
-        worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+        staged_worker_bytes = host_memory.STAGED_FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+        worker_bytes = (
+            staged_worker_bytes
+            if staged
+            else host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+        )
         min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
         headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
@@ -119,7 +142,9 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     capacity = max(0, (free - headroom_bytes) // device_bytes)
     if compile_workers is None:
         capacity = min(_DEFAULT_MAX_WORKERS, capacity)
-    return CompilerResources(capacity, available, limit, worker_bytes, headroom, min_worker_bytes)
+    return CompilerResources(
+        capacity, available, limit, worker_bytes, headroom, min_worker_bytes, staged_worker_bytes,
+    )
 
 
 def allocate_workers(resources, counts, hosts):
@@ -199,6 +224,32 @@ class CompilePool:
         self.workers = workers
         # Nested Inductor pools would escape the host's admitted process budget.
         self.options = dict(options, compile_threads=1)
+
+    @classmethod
+    def plan_single_rank_batches(cls, device, missing_items, *, headroom_bytes=0, options=None, compile_workers=None):
+        """Size single-rank compilation batches, giving stage templates their smaller worker budget."""
+        if not missing_items:
+            return []
+        stage_units = [unit for unit in missing_items if unit.kind == "stage"]
+        forward_units = [unit for unit in missing_items if unit.kind != "stage"]
+        resources = compiler_resources(
+            device, headroom_bytes=headroom_bytes, options=options,
+            compile_workers=compile_workers, staged=not forward_units,
+        )
+        if not forward_units:
+            workers = allocate_workers([resources], [len(stage_units)], ["local"])[0]
+            return [(stage_units, workers)]
+        if not stage_units:
+            workers = allocate_workers([resources], [len(forward_units)], ["local"])[0]
+            return [(forward_units, workers)]
+        combined_workers = allocate_workers([resources], [len(missing_items)], ["local"])[0]
+        stage_workers = allocate_workers([resources.for_staged()], [len(stage_units)], ["local"])[0]
+        if stage_workers > combined_workers:
+            return [
+                (stage_units, stage_workers),
+                (forward_units, allocate_workers([resources], [len(forward_units)], ["local"])[0]),
+            ]
+        return [(missing_items, combined_workers)]
 
     @staticmethod
     def compile_payload(forward, *, example_args=None, isolate_outputs=False):

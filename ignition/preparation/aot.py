@@ -1863,45 +1863,65 @@ class ForwardCache:
                 _CHECK_ONLY.reset(stage_check_token)
             if missing_items:
                 missing_items.sort(key=lambda unit: unit.priority)
-                with CompilePool(self.device, headroom_bytes=self.headroom_bytes, options=self.options,
-                                 compile_workers=self.compile_workers) as compiler:
-                    def finish():
-                        unit, bound, path = _completed(pending)
-                        try:
-                            with _guard_code_cache(self.root / 'guards'):
-                                if bound.pending is not None:
-                                    bound.pending.result()
-                                if unit.kind == "stage":
-                                    stage_paths[unit.target_key] = path
-                                else:
-                                    paths[unit.target_key] = path
-                        except Exception as error:
-                            raise RuntimeError(f"failed to prepare compiled {unit.kind} {unit.target_key}") from error
-                        stage.update(advance=1)
+                plan_batches = getattr(CompilePool, "plan_single_rank_batches", None)
+                if callable(plan_batches):
+                    batches = plan_batches(
+                        self.device,
+                        missing_items,
+                        headroom_bytes=self.headroom_bytes,
+                        options=self.options,
+                        compile_workers=self.compile_workers,
+                    )
+                else:
+                    batches = [(missing_items, None)]
+                for batch_units, batch_workers in batches:
+                    pool_kwargs = {
+                        "headroom_bytes": self.headroom_bytes,
+                        "options": self.options,
+                        "compile_workers": self.compile_workers,
+                    }
+                    if batch_workers is not None:
+                        pool_kwargs["workers"] = batch_workers
+                    with CompilePool(self.device, **pool_kwargs) as compiler:
+                        def finish():
+                            unit, bound, path = _completed(pending)
+                            try:
+                                with _guard_code_cache(self.root / 'guards'):
+                                    if bound.pending is not None:
+                                        bound.pending.result()
+                                    if unit.kind == "stage":
+                                        stage_paths[unit.target_key] = path
+                                    else:
+                                        paths[unit.target_key] = path
+                            except Exception as error:
+                                raise RuntimeError(
+                                    f"failed to prepare compiled {unit.kind} {unit.target_key}"
+                                ) from error
+                            stage.update(advance=1)
 
-                    for unit in missing_items:
-                        if unit.kind == "stage":
-                            rep_stage = unit.payload
-                            if rep_stage.example_args is not None or rep_stage.isolate_outputs:
-                                future = compiler.submit(
-                                    rep_stage.forward, unit.path,
-                                    example_args=rep_stage.example_args,
-                                    isolate_outputs=rep_stage.isolate_outputs,
+                        for unit in batch_units:
+                            if unit.kind == "stage":
+                                rep_stage = unit.payload
+                                if rep_stage.example_args is not None or rep_stage.isolate_outputs:
+                                    future = compiler.submit(
+                                        rep_stage.forward, unit.path,
+                                        example_args=rep_stage.example_args,
+                                        isolate_outputs=rep_stage.isolate_outputs,
+                                    )
+                                else:
+                                    future = compiler.submit(rep_stage.forward, unit.path)
+                                bound = BoundForward(
+                                    None, rep_stage.forward, False, future,
+                                    takes_args=rep_stage.example_args is not None,
                                 )
                             else:
-                                future = compiler.submit(rep_stage.forward, unit.path)
-                            bound = BoundForward(
-                                None, rep_stage.forward, False, future,
-                                takes_args=rep_stage.example_args is not None,
-                            )
-                        else:
-                            future = compiler.submit(unit.payload, unit.path)
-                            bound = BoundForward(None, unit.payload, False, future)
-                        pending.append((unit, bound, unit.path))
-                        if len(pending) >= compiler.workers:
+                                future = compiler.submit(unit.payload, unit.path)
+                                bound = BoundForward(None, unit.payload, False, future)
+                            pending.append((unit, bound, unit.path))
+                            if len(pending) >= compiler.workers:
+                                finish()
+                        while pending:
                             finish()
-                    while pending:
-                        finish()
         release_unused()
         if materialize is not None:
             materialize()
@@ -2142,11 +2162,9 @@ class ForwardCache:
             for (item_key, _variant), compiler_rank in compilers.items()
             if compiler_rank == share
         ]
-        selected, outcome, error, compiler, paths, lent, sent = {}, (None, None), None, None, {}, set(), []
-        loans = []
+        selected, error, paths = {}, None, {}
         with ExitStack() as scope:
             stage = scope.enter_context(phase(progress, "Compile model forwards", total=len(work)))
-            compiler_scope = scope.enter_context(ExitStack())
             # Variants that only one rank selects, such as rank zero's sampling, can leave that rank most of
             # the catalog. Ranks on one host share its cache, so a rank lends forwards it cannot restore, whether
             # missing or bound differently by another launch, to ranks whose compilers would otherwise finish
@@ -2211,170 +2229,216 @@ class ForwardCache:
                 error = error or f"{type(failure).__name__}: {failure}"
             # Include every rank's retained cache-restoration owners and flushed CUDA caches in host memory admission.
             dist.barrier(group=group)
+            stage_missing = [index for index in missing if work[index].kind == "stage"]
+            forward_missing = [index for index in missing if work[index].kind != "stage"]
             try:
                 resources = compiler_resources(self.device, headroom_bytes=self.headroom_bytes,
                     options=self.options, compile_workers=self.compile_workers)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             demand = [None] * len(ranks)
-            dist.all_gather_object(demand, (len(missing), resources, error), group=group)
+            dist.all_gather_object(demand, (len(stage_missing), len(forward_missing), resources, error), group=group)
+            rank_batches = []
             try:
-                failures = [(rank, failure) for rank, (_, _, failure) in zip(ranks, demand) if failure is not None]
+                failures = [(rank, failure) for rank, (_, _, _, failure) in zip(ranks, demand) if failure is not None]
                 if failures:
                     raise RuntimeError(f"forward compiler resource collection failed: {failures}")
-                counts = [count for count, _, _ in demand]
-                workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
-                stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
-                assigned = [[] for _ in ranks]
-                for host in dict.fromkeys(coordinator.hosts):
-                    members = [index for index, name in enumerate(coordinator.hosts) if name == host]
-                    if not any(counts[index] for index in members):
-                        continue
-                    local = _balance_compilations([counts[index] for index in members],
-                                                  [workers[index] for index in members])
-                    for borrower, forwards in zip(members, local):
-                        assigned[borrower] = [(members[owner], index) for owner, index in forwards]
-                if workers[share]:
-                    compiler = compiler_scope.enter_context(CompilePool(
-                        self.device, options=self.options, workers=workers[share]))
-                loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
-                         for owner, index in forwards if owner == share and borrower != share]
-                lent = {(work[index].item_key, work[index].variant) for _, index in loans}
-                from .forward_metadata import dumps
-
-                if loans:
-                    jobs = self.root / 'lent'
-                    jobs.mkdir(parents=True, exist_ok=True)
-                    for borrower, index in loans:
-                        unit = work[index]
-                        if unit.kind == "stage":
-                            rep_stage = unit.payload[0][1]
-                            path = self._stage_path(rep_stage)
-                            target = CompilePool.compile_payload(
-                                rep_stage.forward,
-                                example_args=rep_stage.example_args,
-                                isolate_outputs=rep_stage.isolate_outputs,
-                            )
-                        else:
-                            name, forward = unit.target_key, unit.payload
-                            path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
-                            target = forward
-                        job = jobs / f"{path.stem}.forward"
-                        _atomic_write_file(job, lambda file, target=target, path=path: pickle.dump((dumps(target), str(path)), file))
-                        sent.append((borrower, str(job)))
-                        # The borrower compiles it before every rank gathers the outcome below.
-                        paths[unit.item_key, unit.variant] = path.relative_to(share_root).as_posix(), True
+                stage_counts = [count for count, _, _, _ in demand]
+                forward_counts = [count for _, count, _, _ in demand]
+                total_counts = [sc + fc for sc, fc in zip(stage_counts, forward_counts)]
+                all_resources = [res for _, _, res, _ in demand]
+                staged_resources = [res.for_staged() for res in all_resources]
+                if not any(total_counts):
+                    rank_batches.append((None, [], total_counts, [0] * len(ranks)))
+                elif not any(forward_counts):
+                    rank_batches.append((
+                        None, stage_missing, stage_counts,
+                        allocate_workers(staged_resources, stage_counts, coordinator.hosts),
+                    ))
+                elif not any(stage_counts):
+                    rank_batches.append((
+                        None, forward_missing, forward_counts,
+                        allocate_workers(all_resources, forward_counts, coordinator.hosts),
+                    ))
+                else:
+                    combined_workers = allocate_workers(all_resources, total_counts, coordinator.hosts)
+                    stage_workers = allocate_workers(staged_resources, stage_counts, coordinator.hosts)
+                    if any(sw > cw for sw, cw in zip(stage_workers, combined_workers)):
+                        forward_workers = allocate_workers(all_resources, forward_counts, coordinator.hosts)
+                        rank_batches.append(("staged templates", stage_missing, stage_counts, stage_workers))
+                        rank_batches.append(("complete forwards", forward_missing, forward_counts, forward_workers))
+                    else:
+                        rank_batches.append((None, missing, total_counts, combined_workers))
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
-            mailed = [None] * len(ranks)
-            dist.all_gather_object(mailed, sent, group=group)
-            borrowed = [job for jobs in mailed for borrower, job in jobs if borrower == share]
-            heartbeat = _CompilationHeartbeat(group, len(ranks))
-            try:
+                rank_batches = [(None, [], [0] * len(ranks), [0] * len(ranks))]
+
+            all_paths = {}
+            owned_by_rank = [set() for _ in ranks]
+            for batch_index, (batch_label, batch_missing, batch_counts, workers) in enumerate(rank_batches):
+                compiler_scope = scope.enter_context(ExitStack())
+                outcome, compiler, batch_paths, lent, sent = (None, None), None, {}, set(), []
+                batch_error = error
                 try:
-                    if error is not None:
-                        raise RuntimeError(error)
-                    pending = []
+                    if batch_error is None:
+                        detail = f"{sum(workers)} compiler workers; per rank {workers}"
+                        if batch_label is not None:
+                            detail = f"{batch_label}: {detail}"
+                        stage.update(detail)
+                        assigned = [[] for _ in ranks]
+                        for host in dict.fromkeys(coordinator.hosts):
+                            members = [index for index, name in enumerate(coordinator.hosts) if name == host]
+                            if not any(batch_counts[index] for index in members):
+                                continue
+                            local = _balance_compilations([batch_counts[index] for index in members],
+                                                          [workers[index] for index in members])
+                            for borrower, forwards in zip(members, local):
+                                assigned[borrower] = [(members[owner], index) for owner, index in forwards]
+                        if workers[share]:
+                            compiler = compiler_scope.enter_context(CompilePool(
+                                self.device, options=self.options, workers=workers[share]))
+                        loans = [(borrower, batch_missing[index]) for borrower, forwards in enumerate(assigned)
+                                 for owner, index in forwards if owner == share and borrower != share]
+                        lent = {(work[index].item_key, work[index].variant) for _, index in loans}
+                        from .forward_metadata import dumps
 
-                    def finish():
-                        unit, bound, path = heartbeat.next_completed(pending)
-                        if bound.pending is not None:
-                            bound.pending.result()
-                        elif unit is not None and unit.kind == "forward" and materialize is None and not stream:
-                            # Restored and bound to this rank's own forward already.
-                            selected[unit.item_key] = bound
-                        if unit is not None:
-                            # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
-                            paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), bound.pending is not None
-                            stage.update(advance=1)
+                        if loans:
+                            jobs = self.root / 'lent'
+                            jobs.mkdir(parents=True, exist_ok=True)
+                            for borrower, index in loans:
+                                unit = work[index]
+                                if unit.kind == "stage":
+                                    rep_stage = unit.payload[0][1]
+                                    path = self._stage_path(rep_stage)
+                                    target = CompilePool.compile_payload(
+                                        rep_stage.forward,
+                                        example_args=rep_stage.example_args,
+                                        isolate_outputs=rep_stage.isolate_outputs,
+                                    )
+                                else:
+                                    name, forward = unit.target_key, unit.payload
+                                    path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
+                                    target = forward
+                                job = jobs / f"{path.stem}.forward"
+                                _atomic_write_file(job, lambda file, target=target, path=path: pickle.dump((dumps(target), str(path)), file))
+                                sent.append((borrower, str(job)))
+                                # The borrower compiles it before every rank gathers the outcome below.
+                                batch_paths[unit.item_key, unit.variant] = path.relative_to(share_root).as_posix(), True
+                except Exception as failure:
+                    batch_error = batch_error or f"{type(failure).__name__}: {failure}"
+                mailed = [None] * len(ranks)
+                dist.all_gather_object(mailed, sent, group=group)
+                borrowed = [job for jobs in mailed for borrower, job in jobs if borrower == share]
+                heartbeat = _CompilationHeartbeat(group, len(ranks))
+                try:
+                    try:
+                        if batch_error is not None:
+                            raise RuntimeError(batch_error)
+                        pending = []
 
-                    for index in missing:
-                        heartbeat.poll()
-                        unit = work[index]
-                        if (unit.item_key, unit.variant) in lent:
-                            continue
-                        if unit.kind == "stage":
-                            rep_stage = unit.payload[0][1]
-                            path = self._stage_path(rep_stage)
-                            future = compiler.submit(
-                                rep_stage.forward,
-                                path,
-                                example_args=rep_stage.example_args,
-                                isolate_outputs=rep_stage.isolate_outputs,
+                        def finish():
+                            unit, bound, path = heartbeat.next_completed(pending)
+                            if bound.pending is not None:
+                                bound.pending.result()
+                            elif unit is not None and unit.kind == "forward" and materialize is None and not stream:
+                                # Restored and bound to this rank's own forward already.
+                                selected[unit.item_key] = bound
+                            if unit is not None:
+                                # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
+                                batch_paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), bound.pending is not None
+                                stage.update(advance=1)
+
+                        for index in batch_missing:
+                            heartbeat.poll()
+                            unit = work[index]
+                            if (unit.item_key, unit.variant) in lent:
+                                continue
+                            if unit.kind == "stage":
+                                rep_stage = unit.payload[0][1]
+                                path = self._stage_path(rep_stage)
+                                future = compiler.submit(
+                                    rep_stage.forward,
+                                    path,
+                                    example_args=rep_stage.example_args,
+                                    isolate_outputs=rep_stage.isolate_outputs,
+                                )
+                                bound = BoundForward(None, rep_stage.forward, False, future,
+                                                     takes_args=rep_stage.example_args is not None)
+                            else:
+                                name, forward = unit.target_key, unit.payload
+                                path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
+                                bound = BoundForward(None, forward, False, compiler.submit(forward, path))
+                            pending.append((unit, bound, path))
+                            if compiler is not None and len(pending) >= compiler.workers:
+                                finish()
+                        if batch_index == 0:
+                            for index, unit in enumerate(work):
+                                heartbeat.poll()
+                                if index not in restored or (unit.item_key, unit.variant) in lent:
+                                    continue
+                                bound, path = restored[index]
+                                if bound is None:
+                                    batch_paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), False
+                                    stage.update(advance=1)
+                                    continue
+                                pending.append((unit, bound, path))
+                                if compiler is not None and len(pending) >= compiler.workers:
+                                    finish()
+                        for job in borrowed:
+                            heartbeat.poll()
+                            with open(job, 'rb') as file:
+                                payload, path = pickle.load(file)
+                            os.unlink(job)
+                            future = compiler.submit_payload(payload, Path(path))
+                            pending.append((None, BoundForward(None, None, False, future), path))
+                            if len(pending) >= compiler.workers:
+                                finish()
+                        while pending:
+                            finish()
+                        outcome = batch_paths, None
+                    except _PeerCompilationFailed:
+                        outcome = None, None
+                    except _CompilationCollectiveError as failure:
+                        heartbeat.collective_error = failure.__cause__
+                    except Exception as failure:
+                        outcome = None, f"{type(failure).__name__}: {failure}"
+                    try:
+                        closing_status = (None if heartbeat.collective_error is not None
+                                          else _COMPILE_STATUS_FAILING if outcome[1] is not None
+                                          else _COMPILE_STATUS_RUNNING)
+                        heartbeat.close_compiler(compiler_scope, compiler, closing_status=closing_status)
+                    except Exception as failure:
+                        if heartbeat.collective_error is not None:
+                            heartbeat.collective_error.add_note(
+                                f"compiler shutdown failed: {type(failure).__name__}: {failure}"
                             )
-                            bound = BoundForward(None, rep_stage.forward, False, future,
-                                                 takes_args=rep_stage.example_args is not None)
                         else:
-                            name, forward = unit.target_key, unit.payload
-                            path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
-                            bound = BoundForward(None, forward, False, compiler.submit(forward, path))
-                        pending.append((unit, bound, path))
-                        if compiler is not None and len(pending) >= compiler.workers:
-                            finish()
-                    for index, unit in enumerate(work):
-                        heartbeat.poll()
-                        if index not in restored or (unit.item_key, unit.variant) in lent:
-                            continue
-                        bound, path = restored[index]
-                        if bound is None:
-                            paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), False
-                            stage.update(advance=1)
-                            continue
-                        pending.append((unit, bound, path))
-                        if compiler is not None and len(pending) >= compiler.workers:
-                            finish()
-                    for job in borrowed:
-                        heartbeat.poll()
-                        with open(job, 'rb') as file:
-                            payload, path = pickle.load(file)
-                        os.unlink(job)
-                        future = compiler.submit_payload(payload, Path(path))
-                        pending.append((None, BoundForward(None, None, False, future), path))
-                        if len(pending) >= compiler.workers:
-                            finish()
-                    while pending:
-                        finish()
-                    outcome = paths, None
-                except _PeerCompilationFailed:
-                    outcome = None, None
-                except _CompilationCollectiveError as failure:
-                    heartbeat.collective_error = failure.__cause__
-                except Exception as failure:
-                    outcome = None, f"{type(failure).__name__}: {failure}"
-                try:
-                    closing_status = (None if heartbeat.collective_error is not None
-                                      else _COMPILE_STATUS_FAILING if outcome[1] is not None
-                                      else _COMPILE_STATUS_RUNNING)
-                    heartbeat.close_compiler(compiler_scope, compiler, closing_status=closing_status)
-                except Exception as failure:
+                            outcome = None, outcome[1] or f"{type(failure).__name__}: {failure}"
                     if heartbeat.collective_error is not None:
-                        heartbeat.collective_error.add_note(
-                            f"compiler shutdown failed: {type(failure).__name__}: {failure}"
-                        )
-                    else:
-                        outcome = None, outcome[1] or f"{type(failure).__name__}: {failure}"
-                if heartbeat.collective_error is not None:
-                    raise heartbeat.collective_error
-                status = _COMPILE_STATUS_FAILED if outcome[1] is not None else _COMPILE_STATUS_DONE
-                heartbeat.wait_for_peers(status)
-                outcomes = [None] * len(ranks)
-                dist.all_gather_object(outcomes, outcome, group=group)
-            finally:
-                for _, job in sent:
-                    Path(job).unlink(missing_ok=True)
-            # Raise inside the phase so it ends as failed rather than complete. Every rank holds the same
-            # outcomes, so every rank raises here and none skips a collective.
-            failures = [(index, failure) for index, (_, failure) in zip(ranks, outcomes) if failure is not None]
-            if failures:
-                raise RuntimeError(f"forward compilation failed: {failures}")
-            # Forwards lent to other ranks are complete once every rank reports.
-            stage.update(advance=len(lent))
+                        raise heartbeat.collective_error
+                    status = _COMPILE_STATUS_FAILED if outcome[1] is not None else _COMPILE_STATUS_DONE
+                    heartbeat.wait_for_peers(status)
+                    outcomes = [None] * len(ranks)
+                    dist.all_gather_object(outcomes, outcome, group=group)
+                finally:
+                    for _, job in sent:
+                        Path(job).unlink(missing_ok=True)
+                # Raise inside the phase so it ends as failed rather than complete. Every rank holds the same
+                # outcomes, so every rank raises here and none skips a collective.
+                failures = [(index, failure) for index, (_, failure) in zip(ranks, outcomes) if failure is not None]
+                if failures:
+                    raise RuntimeError(f"forward compilation failed: {failures}")
+                # Forwards lent to other ranks are complete once every rank reports.
+                stage.update(advance=len(lent))
+                for rank_index, (compiled, _) in enumerate(outcomes):
+                    all_paths.update(compiled)
+                    owned_by_rank[rank_index].update(path for path, _ in compiled.values())
         restored.clear()
         bound = None
-        paths = {key: value for compiled, _ in outcomes for key, value in compiled.items()}
+        paths = all_paths
         # Ranks on one host compiled into its cache directory; only other hosts lack their shares.
         if coordinator.spans_hosts:
-            _share_artifacts([sorted({path for path, _ in compiled.values()}) for compiled, _ in outcomes],
+            _share_artifacts([sorted(owned) for owned in owned_by_rank],
                              group, ranks, root=share_root)
         error, sizes = None, None
         try:
