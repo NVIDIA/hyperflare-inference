@@ -2597,9 +2597,31 @@ pub(super) struct EmbeddingHostMemory {
 }
 
 impl EmbeddingHostMemory {
+    #[cfg(test)]
     pub(super) fn total(self) -> u64 {
         self.loaded.saturating_add(self.deferred)
     }
+}
+
+/// Host memory available on a discrete-GPU host at `Plan cache` time from a live
+/// `(available, total)` host-RAM snapshot.
+///
+/// `embedding.loaded` is already resident in host RAM before `size_caches` runs and is
+/// therefore already reflected in `available`; only `embedding.deferred` and other
+/// post-sizing `future` allocations are subtracted.
+pub(super) fn post_embedding_host_budget_from(
+    available: u64,
+    total: u64,
+    future: u64,
+    embedding: EmbeddingHostMemory,
+    apply_reserve: bool,
+) -> u64 {
+    flare_selene::offload::host_pool_budget_from(
+        available,
+        total,
+        future.saturating_add(embedding.deferred),
+        apply_reserve,
+    )
 }
 
 /// Resolve the integrated-GPU `loaded` footprint and `future` reservation when
@@ -3628,7 +3650,17 @@ impl NativeModel {
                     options.memory_limit,
                     future.saturating_add(deferred),
                 )),
-                None => Ok(flare_selene::offload::host_pool_budget(future)?),
+                None => {
+                    let (available, total) =
+                        flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)?;
+                    Ok(post_embedding_host_budget_from(
+                        available,
+                        total,
+                        future,
+                        embedding_memory,
+                        true,
+                    ))
+                }
             }
         };
         let input_window = crate::offload::input_staging_bytes(&contract, |name| {
@@ -3964,9 +3996,7 @@ impl NativeModel {
         let draft_page_offset = draft_page_offset(&contract);
         let host_vmm_supported =
             host_vmm_supported_for_cores(&self.ranks, cores, zero_kv, options.kv_cache_extend);
-        let used_host_before_async = host_future
-            .saturating_add(pool_host_charge)
-            .saturating_add(embedding_memory.total());
+        let used_host_before_async = host_future.saturating_add(pool_host_charge);
         let host_ram_before_async = if host_vmm_supported {
             host_budget_for(used_host_before_async)?
         } else {
@@ -4009,7 +4039,10 @@ impl NativeModel {
         let rank_integrated: Vec<bool> = self.ranks.iter().map(|r| r.integrated).collect();
         let discrete_ranks = rank_integrated.iter().filter(|&&i| !i).count();
         let (mut discrete_avail, discrete_total) = if discrete_ranks > 0 {
-            async_transfer_host_ram(host_future, options.pool_ram_limit.is_none())
+            async_transfer_host_ram(
+                host_future.saturating_add(embedding_memory.deferred),
+                options.pool_ram_limit.is_none(),
+            )
         } else {
             (0, total_host_ram)
         };
@@ -9812,6 +9845,280 @@ Threads:\t48
                 |_, _| Some(0),
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn post_embedding_host_budget_counts_resident_tables_once_for_kv_extend() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let kib = 1u64 << 10;
+        let total = 121 * gib + 205 * mib;
+        let pre_load_available = 74 * gib + 614 * mib;
+        let weight_bytes = 26 * gib + 819 * mib;
+        let staging_bytes = 128 * mib;
+
+        let mut opts = LoadOptions::default();
+        opts.embedding_table_storage = Some(crate::engram::Storage::Ram);
+        let plan = plan_engram_host_memory_with_budget(
+            true,
+            false,
+            weight_bytes,
+            0,
+            0,
+            staging_bytes,
+            0,
+            false,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert!(!plan.defer_row_cache);
+        let embedding = plan.host_memory(plan.defer_row_cache);
+        assert_eq!(embedding.loaded, weight_bytes + staging_bytes);
+        assert_eq!(embedding.deferred, 0);
+
+        // Live MemAvailable after prepare_embeddings already excludes resident tables and staging.
+        let other_resident = gib + 205 * mib;
+        let post_embed_available = pre_load_available - embedding.loaded - other_resident;
+        let host_ram_avail =
+            post_embedding_host_budget_from(post_embed_available, total, 0, embedding, true);
+        let expected_avail = flare_selene::offload::host_pool_budget_from(
+            post_embed_available,
+            total,
+            0,
+            true,
+        );
+        assert_eq!(host_ram_avail, expected_avail);
+
+        // Size a discrete core whose VRAM holds ~21.5k pages and extends to 3M tokens (~46,875 pages).
+        let align = 2usize << 20;
+        let max_pages = 65_536u64;
+        let vram_budget = 16 * gib;
+        let core_init = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[("kv_spill", 768 * kib, max_pages, false)],
+        );
+        let (init_rows, init_dev, _) =
+            capacities(&[core_init], &[vram_budget], 1, 1, 64, None, |_, _| Some(0)).unwrap();
+        let core_plan = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[("kv_spill", 768 * kib, max_pages, false)],
+        );
+        let kv_plan = converge_unreplicated(
+            &[core_plan],
+            &[vram_budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(3_000_000).unwrap()),
+                initial_device_pages: init_dev,
+                initial_rows: init_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                auto_floor_pages: 0,
+                host_ram_available: host_ram_avail,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .expect("resident RAM embedding tables must not be subtracted twice from host KV budget");
+        assert_eq!(kv_plan.device_pages + kv_plan.host_pages, 3_000_000u64.div_ceil(64));
+        assert!(kv_plan.host_pages > 0);
+    }
+
+    #[test]
+    fn post_embedding_host_budget_preserves_disk_and_deferred_paths() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let total = 128 * gib;
+        let host_future = 2 * gib;
+
+        // Discrete disk mode with zero row cache: only staging is resident, deferred is 0.
+        let mut disk_zero_opts = LoadOptions::default();
+        disk_zero_opts.embedding_table_storage = Some(crate::engram::Storage::Disk);
+        disk_zero_opts.embedding_table_resident_scales = Some(false);
+        disk_zero_opts.embedding_table_cache_bytes = Some(0);
+        let disk_zero_plan = plan_engram_host_memory_with_budget(
+            true,
+            true,
+            31 * gib,
+            2 * gib,
+            0,
+            64 * mib,
+            16 * mib,
+            false,
+            None,
+            &disk_zero_opts,
+        )
+        .unwrap();
+        let disk_zero_mem = disk_zero_plan.host_memory(disk_zero_plan.defer_row_cache);
+        assert_eq!(disk_zero_mem.loaded, 64 * mib);
+        assert_eq!(disk_zero_mem.deferred, 0);
+        let post_disk_zero_avail = 80 * gib - disk_zero_mem.loaded;
+        assert_eq!(
+            post_embedding_host_budget_from(
+                post_disk_zero_avail,
+                total,
+                host_future,
+                disk_zero_mem,
+                true,
+            ),
+            flare_selene::offload::host_pool_budget_from(
+                post_disk_zero_avail,
+                total,
+                host_future,
+                true,
+            ),
+        );
+
+        // Discrete disk mode with immediate row cache + resident scales: already resident before
+        // size_caches, so live MemAvailable reflects it and post_embedding_host_budget_from does
+        // not subtract it again.
+        let mut disk_cached_opts = LoadOptions::default();
+        disk_cached_opts.embedding_table_storage = Some(crate::engram::Storage::Disk);
+        disk_cached_opts.embedding_table_resident_scales = Some(true);
+        disk_cached_opts.embedding_table_cache_bytes = Some(8 * gib);
+        let disk_cached_plan = plan_engram_host_memory_with_budget(
+            true,
+            true,
+            31 * gib,
+            2 * gib,
+            0,
+            128 * mib,
+            16 * mib,
+            false,
+            None,
+            &disk_cached_opts,
+        )
+        .unwrap();
+        assert!(!disk_cached_plan.defer_row_cache);
+        let disk_cached_mem = disk_cached_plan.host_memory(false);
+        assert_eq!(disk_cached_mem.deferred, 0);
+        let post_disk_cached_avail = 80 * gib - disk_cached_mem.loaded;
+        assert_eq!(
+            post_embedding_host_budget_from(
+                post_disk_cached_avail,
+                total,
+                host_future,
+                disk_cached_mem,
+                true,
+            ),
+            flare_selene::offload::host_pool_budget_from(
+                post_disk_cached_avail,
+                total,
+                host_future,
+                true,
+            ),
+        );
+
+        // Not-yet-resident (deferred) path: resident scales are already reflected in available,
+        // while deferred row cache + staging + prefetch queue are still subtracted as future.
+        let deferred_plan = plan_engram_host_memory_with_budget(
+            true,
+            true,
+            31 * gib,
+            2 * gib,
+            0,
+            128 * mib,
+            16 * mib,
+            true,
+            None,
+            &disk_cached_opts,
+        )
+        .unwrap();
+        assert!(deferred_plan.defer_row_cache);
+        let deferred_mem = deferred_plan.host_memory(true);
+        assert_eq!(deferred_mem.loaded, 2 * gib);
+        assert_eq!(deferred_mem.deferred, 8 * gib + 128 * mib + 16 * mib);
+        let avail_before_deferred = 80 * gib - deferred_mem.loaded;
+        let deferred_budget = post_embedding_host_budget_from(
+            avail_before_deferred,
+            total,
+            host_future,
+            deferred_mem,
+            true,
+        );
+        let immediate_budget = post_embedding_host_budget_from(
+            avail_before_deferred - deferred_mem.deferred,
+            total,
+            host_future,
+            deferred_plan.host_memory(false),
+            true,
+        );
+        assert_eq!(deferred_budget, immediate_budget);
+    }
+
+    #[test]
+    fn post_embedding_host_budget_keeps_kv_extend_refusal_accurate() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let kib = 1u64 << 10;
+        let total = 121 * gib + 205 * mib;
+        let reserve = flare_selene::offload::host_reserve_bytes(total);
+        let embedding = EmbeddingHostMemory {
+            loaded: 26 * gib + 819 * mib,
+            deferred: 0,
+        };
+        // Only 12.00 GiB remain after OS reserve even with resident tables counted once.
+        let post_embed_available = reserve + 12 * gib;
+        let host_ram_avail =
+            post_embedding_host_budget_from(post_embed_available, total, 0, embedding, true);
+        assert_eq!(host_ram_avail, 12 * gib);
+
+        let align = 2usize << 20;
+        let max_pages = 65_536u64;
+        let vram_budget = 16 * gib;
+        let core_init = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[("kv_spill", 768 * kib, max_pages, false)],
+        );
+        let (init_rows, init_dev, _) =
+            capacities(&[core_init], &[vram_budget], 1, 1, 64, None, |_, _| Some(0)).unwrap();
+        let core_plan = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[("kv_spill", 768 * kib, max_pages, false)],
+        );
+        let err = converge_unreplicated(
+            &[core_plan],
+            &[vram_budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(3_000_000).unwrap()),
+                initial_device_pages: init_dev,
+                initial_rows: init_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                auto_floor_pages: 0,
+                host_ram_available: host_ram_avail,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .expect_err("genuinely insufficient host RAM must still fail")
+        .to_string();
+        assert!(
+            err.contains("--kv-cache-extend 3000000 requires")
+                && err.contains("host RAM per rank for")
+                && err.contains("but only 12.00 GiB per rank are available"),
+            "unexpected refusal message: {err}"
         );
     }
 }
