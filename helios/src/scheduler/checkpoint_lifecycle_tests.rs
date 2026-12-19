@@ -788,7 +788,7 @@ fn terminal_reservations_match_lifecycle_model() {
             let cost = s.checkpoint_cost(snapshot, parent_tokens, tokens, None);
             let id = s
                 .cache
-                .publish_with_retention_and_cost(
+                .publish_with_options(
                     &history,
                     &Publication {
                         parent,
@@ -800,10 +800,13 @@ fn terminal_reservations_match_lifecycle_model() {
                         },
                         ready_after: Fence(0),
                     },
-                    role,
-                    epoch,
-                    true,
-                    cost,
+                    crate::cache::PublishOptions {
+                        role,
+                        use_epoch: epoch,
+                        record_existing_hit: true,
+                        cost,
+                        allow_offload: true,
+                    },
                 )
                 .unwrap()
                 .id();
@@ -1007,6 +1010,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let init = s.plan().unwrap();
@@ -1161,6 +1165,7 @@ fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let init = s.plan().unwrap();

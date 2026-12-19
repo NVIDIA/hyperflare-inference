@@ -224,9 +224,11 @@ completion-time epoch without setting `reused`; grandparents retain their
 epochs. Without a terminal capture, completion refreshes only the retained
 prefix. Cancellation after completed inference (including client stops)
 refreshes only the retained prefix; cancellation before inference and execution
-failure refresh nothing. Preemption carries the admission epoch into
-readmission unchanged; duplicate publication retains maximum role,
-`prefill_ns`, and epoch before retirement refresh.
+failure refresh nothing. Preemption carries the admission epoch into readmission unchanged; duplicate
+publication retains maximum role, `prefill_ns`, and epoch before retirement
+refresh. Per-request HTTP `Cache-Control` (`no-store` / `vram-only`) publication
+and host-offload gating is specified in [prefix-cache offload](prefix-cache-offload.md)
+and [API reference](api.md).
 
 Removable victims are unpinned leaves and single-child ancestors with no direct
 request pin. Under page pressure (`need_pages > 0`, for both non-aliased and

@@ -74,6 +74,47 @@ const REUSE_PRIORITY_MULTIPLIER: u128 = 4;
 /// when a checkpoint is published before prefill graphs have been measured.
 pub(crate) const FALLBACK_NS_PER_TOKEN: u64 = 125_000;
 
+/// Per-request prefix-cache write ceiling derived from HTTP `Cache-Control`
+/// request directives.
+///
+/// Ordered from least restrictive (`Default`) to most restrictive (`NoStore`)
+/// so combining directives selects the strictest policy via `Ord::max`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrefixCacheWritePolicy {
+    /// Publish GPU checkpoints and offer them to any attached host store.
+    #[default]
+    Default,
+    /// Publish GPU checkpoints in VRAM only; never offer or reoffer them to a
+    /// host store unless an unrestricted request later reuses the checkpoint.
+    VramOnly,
+    /// Do not publish new GPU checkpoints for this request; existing shared
+    /// prefixes remain readable.
+    NoStore,
+}
+
+impl PrefixCacheWritePolicy {
+    /// Whether a request with this policy may publish GPU checkpoints or
+    /// restore inbound host/pool checkpoints into GPU VRAM.
+    pub fn allows_gpu_checkpoints(self) -> bool {
+        !matches!(self, Self::NoStore)
+    }
+
+    /// Whether checkpoints created by a request with this policy may be
+    /// offered to an attached host store.
+    pub fn allows_offload(self) -> bool {
+        matches!(self, Self::Default)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PublishOptions {
+    pub role: RetentionRole,
+    pub use_epoch: u64,
+    pub record_existing_hit: bool,
+    pub cost: CheckpointCost,
+    pub allow_offload: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CheckpointCost {
     pub prefill_ns: u64,
@@ -100,6 +141,7 @@ pub struct Checkpoint {
     role: RetentionRole,
     preserve_boundary: bool,
     reused: bool,
+    allow_offload: bool,
     prefill_ns: u64,
     snapshot_backing_pages: usize,
     host_restore_ns: Option<u64>,
@@ -153,6 +195,10 @@ impl Checkpoint {
     }
     pub fn host_restore_ns(&self) -> Option<u64> {
         self.host_restore_ns
+    }
+    /// Whether this checkpoint may be offered to an attached host store.
+    pub fn allows_offload(&self) -> bool {
+        self.allow_offload
     }
     #[cfg(test)]
     pub(crate) fn preserves_boundary(&self) -> bool {
@@ -270,6 +316,9 @@ pub struct PrefixCheckpointCache {
     ready_tail_pages: usize,
     pinned_tail_pages: usize,
     direct_pinned_checkpoints: usize,
+    /// Checkpoints currently in `nodes` with `allow_offload == false`, so
+    /// `promote_offload_chain` can skip ancestor walks when none exist.
+    vram_only_checkpoints: usize,
     /// Monotonic GDSF inflation clock (ns per freed VRAM page) advanced on leaf
     /// evictions so recomputation value and recency unify without turnover cliffs.
     inflation_l: u128,
@@ -304,6 +353,7 @@ impl PrefixCheckpointCache {
             ready_tail_pages: 0,
             pinned_tail_pages: 0,
             direct_pinned_checkpoints: 0,
+            vram_only_checkpoints: 0,
             inflation_l: 0,
         })
     }
@@ -317,6 +367,9 @@ impl PrefixCheckpointCache {
         } else {
             self.unready_checkpoints += 1;
         }
+        if !node.allow_offload {
+            self.vram_only_checkpoints += 1;
+        }
         self.tail_pages += node.tail_pages.len();
     }
 
@@ -328,6 +381,9 @@ impl PrefixCheckpointCache {
             self.ready_tail_pages -= node.tail_pages.len();
         } else {
             self.unready_checkpoints -= 1;
+        }
+        if !node.allow_offload {
+            self.vram_only_checkpoints -= 1;
         }
         self.tail_pages -= node.tail_pages.len();
     }
@@ -495,6 +551,29 @@ impl PrefixCheckpointCache {
         }
     }
 
+    /// Monotonically enable host offload on `id` and any `vram-only` ancestors
+    /// along its chain, returning the newly promoted GPU-ready checkpoints in
+    /// root-to-leaf order so callers can offer them parent-before-child.
+    pub(crate) fn promote_offload_chain(&mut self, id: CheckpointId) -> Result<Vec<CheckpointId>> {
+        if self.vram_only_checkpoints == 0 {
+            self.checkpoint(id)?;
+            return Ok(Vec::new());
+        }
+        let chain = self.chain(id)?;
+        let mut promoted = Vec::new();
+        for node_id in chain.into_iter().rev() {
+            let node = self.nodes.get_mut(&node_id).unwrap();
+            if !node.allow_offload {
+                node.allow_offload = true;
+                self.vram_only_checkpoints -= 1;
+                if node.ready {
+                    promoted.push(node_id);
+                }
+            }
+        }
+        Ok(promoted)
+    }
+
     fn mark_reused(&mut self, id: CheckpointId) {
         let node = self.nodes.get_mut(&id).unwrap();
         node.reused = true;
@@ -540,25 +619,32 @@ impl PrefixCheckpointCache {
         role: RetentionRole,
         use_epoch: u64,
     ) -> Result<PublishResult> {
-        self.publish_with_retention_and_cost(
+        self.publish_with_options(
             history,
             proposal,
-            role,
-            use_epoch,
-            true,
-            CheckpointCost::default(),
+            PublishOptions {
+                role,
+                use_epoch,
+                record_existing_hit: true,
+                cost: CheckpointCost::default(),
+                allow_offload: true,
+            },
         )
     }
 
-    pub(crate) fn publish_with_retention_and_cost(
+    pub(crate) fn publish_with_options(
         &mut self,
         history: &PrefixHistory,
         proposal: &Publication,
-        role: RetentionRole,
-        use_epoch: u64,
-        record_existing_hit: bool,
-        cost: CheckpointCost,
+        options: PublishOptions,
     ) -> Result<PublishResult> {
+        let PublishOptions {
+            role,
+            use_epoch,
+            record_existing_hit,
+            cost,
+            allow_offload,
+        } = options;
         self.history_matches(history)?;
         let prefix = history.key_at(proposal.consumed_tokens).ok_or(
             "checkpoint endpoint must be an existing nonempty prefix in the supplied history",
@@ -623,6 +709,8 @@ impl PrefixCheckpointCache {
         if let Some(id) = self.prefixes.get(&prefix).copied() {
             let existing = self.nodes.get_mut(&id).unwrap();
             existing.role = existing.role.max(role);
+            let promoted_offload = !existing.allow_offload && allow_offload;
+            existing.allow_offload |= allow_offload;
             existing.prefill_ns = existing.prefill_ns.max(cost.prefill_ns);
             if let Some(restore_ns) = cost.host_restore_ns {
                 existing.host_restore_ns = Some(
@@ -632,6 +720,9 @@ impl PrefixCheckpointCache {
                 );
             }
             let ready = existing.ready;
+            if promoted_offload {
+                self.vram_only_checkpoints -= 1;
+            }
             if record_existing_hit {
                 self.touch_hit(id, use_epoch)?;
             } else {
@@ -671,6 +762,7 @@ impl PrefixCheckpointCache {
             role,
             preserve_boundary: false,
             reused: inherited_reuse,
+            allow_offload,
             prefill_ns: cost.prefill_ns,
             snapshot_backing_pages: cost.snapshot_backing_pages,
             host_restore_ns: cost.host_restore_ns,

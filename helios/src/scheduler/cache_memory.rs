@@ -2713,7 +2713,7 @@ mod tests {
             .map_or(0, |node| node.prefix().consumed_tokens);
         let cost = s.checkpoint_cost(snapshot, parent_tokens, consumed_tokens, None);
         s.cache
-            .publish_with_retention_and_cost(
+            .publish_with_options(
                 history,
                 &Publication {
                     parent,
@@ -2725,10 +2725,13 @@ mod tests {
                     },
                     ready_after: Fence(0),
                 },
-                role,
-                epoch,
-                true,
-                cost,
+                crate::cache::PublishOptions {
+                    role,
+                    use_epoch: epoch,
+                    record_existing_hit: true,
+                    cost,
+                    allow_offload: true,
+                },
             )
             .unwrap()
             .id()

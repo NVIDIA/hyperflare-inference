@@ -91,7 +91,7 @@ impl RequestScheduler {
                     if self
                         .cache
                         .checkpoint(id)
-                        .is_ok_and(|node| node.ready() && node.child_count() > 1)
+                        .is_ok_and(|node| node.ready() && node.allows_offload() && node.child_count() > 1)
                     {
                         self.record_publication(id);
                         let key = self.cache.checkpoint(id).unwrap().prefix();

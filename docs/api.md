@@ -755,6 +755,29 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   default applied when a request omits `NAME` (and reported by
   `flare.core_parameters[].default`); explicit per-request values still win and
   clamp to the declared `range`.
+- **Prefix-cache write control (`Cache-Control`).** Generation endpoints that
+  use the prefix-cache scheduler (`POST /v1/chat/completions`,
+  `POST /v1/completions`, `POST /v1/messages`, `POST /v1/responses`,
+  `GET /v1/responses` WebSocket upgrade, `POST /v1/audio/speech`,
+  `POST /v1/decisions`, and `POST /v1/systemone`; `POST /v1/messages/count_tokens`
+  does not generate and ignores `Cache-Control`) honor two case-insensitive
+  RFC 9111 `Cache-Control` request directives (multiple header values combine
+  and the strictest directive wins; HTTP 400 on non-ASCII header bytes; other
+  directives including `no-cache` are ignored so proxy-injected `no-cache`
+  headers do not disable prefix-cache reads):
+  - `no-store`: reads existing GPU VRAM prefixes, skips host/pool inbound
+    restores (avoiding VRAM eviction and new checkpoint creation), and skips
+    interior and terminal checkpoint publication, host-offload re-offers, and
+    fan-out leader election. A `no-store` request arriving in the same batch
+    behind an identical unrestricted or `vram-only` request may still join as
+    a fan-out follower while the leader captures its prompt-end checkpoint for
+    shared reading.
+  - `vram-only`: publishes GPU checkpoints and allows host/pool inbound restores
+    into GPU VRAM (including multi-choice and intra-batch fan-out) without
+    offering or announcing them to any attached host store or pool; if an
+    unrestricted request later reuses a `vram-only` checkpoint or joins an
+    in-flight restore ticket, offload eligibility promotes monotonically upward
+    in root-to-leaf order.
 - **Prefix-cache namespace isolation (`cache_salt`).** Optional top-level
   `cache_salt` accepts a UTF-8 string across Chat, Completions, Messages, and
   Responses requests (HTTP 400 on non-string; `null` and `""` normalize to

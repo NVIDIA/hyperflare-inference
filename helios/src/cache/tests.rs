@@ -1769,43 +1769,61 @@ fn demotion_priority_keeps_hot_leaf_ahead_of_cold_session_ancestor() {
     );
 }
 
+fn publish_with_cost(
+    cache: &mut PrefixCheckpointCache,
+    history: &PrefixHistory,
+    proposal: &Publication,
+    role: RetentionRole,
+    use_epoch: u64,
+    cost: CheckpointCost,
+) -> CheckpointId {
+    cache
+        .publish_with_options(
+            history,
+            proposal,
+            PublishOptions {
+                role,
+                use_epoch,
+                record_existing_hit: true,
+                cost,
+                allow_offload: true,
+            },
+        )
+        .unwrap()
+        .id()
+}
+
 #[test]
 fn gdsf_eviction_protects_high_prefill_cost_session_until_host_offload_completes() {
     let mut cache = PrefixCheckpointCache::new([7; 32], 32, 16, 64).unwrap();
     // Long coding session: 4 pages, quadratic prefill cost (400 ms -> 100 ms/page).
-    let long_session = cache
-        .publish_with_retention_and_cost(
-            &history(4, 100),
-            &proposal(None, 256, &[0, 1, 2, 3], 0, 0),
-            RetentionRole::Anchor,
-            1,
-            true,
-            CheckpointCost {
-                prefill_ns: 400_000_000,
-                snapshot_backing_pages: 0,
-                host_restore_ns: None,
-            },
-        )
-        .unwrap()
-        .id();
+    let long_session = publish_with_cost(
+        &mut cache,
+        &history(4, 100),
+        &proposal(None, 256, &[0, 1, 2, 3], 0, 0),
+        RetentionRole::Anchor,
+        1,
+        CheckpointCost {
+            prefill_ns: 400_000_000,
+            snapshot_backing_pages: 0,
+            host_restore_ns: None,
+        },
+    );
     cache.touch_hit(long_session, 2).unwrap();
 
     // Short multi-turn subagent: 1 page, much lower prefill cost (20 ms -> 20 ms/page), newer epoch.
-    let short_subagent = cache
-        .publish_with_retention_and_cost(
-            &history(1, 200),
-            &proposal(None, 64, &[4], 1, 0),
-            RetentionRole::Anchor,
-            50,
-            true,
-            CheckpointCost {
-                prefill_ns: 20_000_000,
-                snapshot_backing_pages: 0,
-                host_restore_ns: None,
-            },
-        )
-        .unwrap()
-        .id();
+    let short_subagent = publish_with_cost(
+        &mut cache,
+        &history(1, 200),
+        &proposal(None, 64, &[4], 1, 0),
+        RetentionRole::Anchor,
+        50,
+        CheckpointCost {
+            prefill_ns: 20_000_000,
+            snapshot_backing_pages: 0,
+            host_restore_ns: None,
+        },
+    );
     cache.touch_hit(short_subagent, 51).unwrap();
 
     // While un-offloaded, mandatory eviction must evict the cheaper short subagent first
@@ -1826,53 +1844,44 @@ fn gdsf_eviction_protects_high_prefill_cost_session_until_host_offload_completes
 fn page_only_eviction_on_non_aliased_cache_evicts_cold_leaf_before_hot_interior_boundary() {
     let mut cache = PrefixCheckpointCache::new([7; 32], 32, 16, 64).unwrap();
     let active_hist = history(3, 100);
-    let interior_anchor = cache
-        .publish_with_retention_and_cost(
-            &active_hist,
-            &proposal(None, 128, &[0, 1], 0, 0),
-            RetentionRole::Anchor,
-            50,
-            true,
-            CheckpointCost {
-                prefill_ns: 200_000_000,
-                snapshot_backing_pages: 0,
-                host_restore_ns: None,
-            },
-        )
-        .unwrap()
-        .id();
-    let active_child = cache
-        .publish_with_retention_and_cost(
-            &active_hist,
-            &proposal(Some(interior_anchor), 192, &[2], 1, 0),
-            RetentionRole::Anchor,
-            51,
-            true,
-            CheckpointCost {
-                prefill_ns: 50_000_000,
-                snapshot_backing_pages: 0,
-                host_restore_ns: None,
-            },
-        )
-        .unwrap()
-        .id();
+    let interior_anchor = publish_with_cost(
+        &mut cache,
+        &active_hist,
+        &proposal(None, 128, &[0, 1], 0, 0),
+        RetentionRole::Anchor,
+        50,
+        CheckpointCost {
+            prefill_ns: 200_000_000,
+            snapshot_backing_pages: 0,
+            host_restore_ns: None,
+        },
+    );
+    let active_child = publish_with_cost(
+        &mut cache,
+        &active_hist,
+        &proposal(Some(interior_anchor), 192, &[2], 1, 0),
+        RetentionRole::Anchor,
+        51,
+        CheckpointCost {
+            prefill_ns: 50_000_000,
+            snapshot_backing_pages: 0,
+            host_restore_ns: None,
+        },
+    );
     cache.pin(active_child).unwrap();
 
-    let cold_leaf = cache
-        .publish_with_retention_and_cost(
-            &history(1, 900),
-            &proposal(None, 64, &[3], 2, 0),
-            RetentionRole::Endpoint,
-            1,
-            true,
-            CheckpointCost {
-                prefill_ns: 20_000_000,
-                snapshot_backing_pages: 0,
-                host_restore_ns: None,
-            },
-        )
-        .unwrap()
-        .id();
+    let cold_leaf = publish_with_cost(
+        &mut cache,
+        &history(1, 900),
+        &proposal(None, 64, &[3], 2, 0),
+        RetentionRole::Endpoint,
+        1,
+        CheckpointCost {
+            prefill_ns: 20_000_000,
+            snapshot_backing_pages: 0,
+            host_restore_ns: None,
+        },
+    );
 
     // Requesting pages on a non-aliased cache must evict `cold_leaf` (releases 1 KV page)
     // instead of stripping `interior_anchor` (releases 0 KV pages).
@@ -1892,37 +1901,31 @@ fn gdsf_eviction_accounts_for_aliased_snapshot_backing_and_compaction_prefill_tr
     let mut cache = PrefixCheckpointCache::new([7; 32], 32, 16, 64).unwrap();
     // Recurrent/hybrid geometry: each snapshot row aliases 8 KV pages.
     // Short 1-page session (linear 10 ms prefill / (1 + 8) = 1.11 ms/page).
-    let short_recurrent = cache
-        .publish_with_retention_and_cost(
-            &history(1, 100),
-            &proposal(None, 64, &[0], 0, 0),
-            RetentionRole::Anchor,
-            10,
-            true,
-            CheckpointCost {
-                prefill_ns: 10_000_000,
-                snapshot_backing_pages: 8,
-                host_restore_ns: None,
-            },
-        )
-        .unwrap()
-        .id();
+    let short_recurrent = publish_with_cost(
+        &mut cache,
+        &history(1, 100),
+        &proposal(None, 64, &[0], 0, 0),
+        RetentionRole::Anchor,
+        10,
+        CheckpointCost {
+            prefill_ns: 10_000_000,
+            snapshot_backing_pages: 8,
+            host_restore_ns: None,
+        },
+    );
     // Longer 8-page session with identical linear per-token prefill (80 ms / (8 + 8) = 5 ms/page).
-    let long_recurrent = cache
-        .publish_with_retention_and_cost(
-            &history(8, 200),
-            &proposal(None, 512, &[1, 2, 3, 4, 5, 6, 7, 8], 1, 0),
-            RetentionRole::Anchor,
-            1,
-            true,
-            CheckpointCost {
-                prefill_ns: 80_000_000,
-                snapshot_backing_pages: 8,
-                host_restore_ns: None,
-            },
-        )
-        .unwrap()
-        .id();
+    let long_recurrent = publish_with_cost(
+        &mut cache,
+        &history(8, 200),
+        &proposal(None, 512, &[1, 2, 3, 4, 5, 6, 7, 8], 1, 0),
+        RetentionRole::Anchor,
+        1,
+        CheckpointCost {
+            prefill_ns: 80_000_000,
+            snapshot_backing_pages: 8,
+            host_restore_ns: None,
+        },
+    );
 
     // Even with linear prefill cost and an older epoch, amortizing the fixed snapshot row
     // over 8 pages gives `long_recurrent` higher density than `short_recurrent`.
@@ -1930,36 +1933,30 @@ fn gdsf_eviction_accounts_for_aliased_snapshot_backing_and_compaction_prefill_tr
 
     // Compacting a single-child ancestor transfers its `prefill_ns` into its sole child.
     let chain_hist = history(3, 300);
-    let ancestor = cache
-        .publish_with_retention_and_cost(
-            &chain_hist,
-            &proposal(None, 128, &[9, 10], 2, 0),
-            RetentionRole::Endpoint,
-            2,
-            true,
-            CheckpointCost {
-                prefill_ns: 30_000_000,
-                snapshot_backing_pages: 8,
-                host_restore_ns: None,
-            },
-        )
-        .unwrap()
-        .id();
-    let child = cache
-        .publish_with_retention_and_cost(
-            &chain_hist,
-            &proposal(Some(ancestor), 192, &[11], 3, 0),
-            RetentionRole::Anchor,
-            3,
-            true,
-            CheckpointCost {
-                prefill_ns: 15_000_000,
-                snapshot_backing_pages: 8,
-                host_restore_ns: None,
-            },
-        )
-        .unwrap()
-        .id();
+    let ancestor = publish_with_cost(
+        &mut cache,
+        &chain_hist,
+        &proposal(None, 128, &[9, 10], 2, 0),
+        RetentionRole::Endpoint,
+        2,
+        CheckpointCost {
+            prefill_ns: 30_000_000,
+            snapshot_backing_pages: 8,
+            host_restore_ns: None,
+        },
+    );
+    let child = publish_with_cost(
+        &mut cache,
+        &chain_hist,
+        &proposal(Some(ancestor), 192, &[11], 3, 0),
+        RetentionRole::Anchor,
+        3,
+        CheckpointCost {
+            prefill_ns: 15_000_000,
+            snapshot_backing_pages: 8,
+            host_restore_ns: None,
+        },
+    );
     // Cost-zero role-preserving compaction of `ancestor` runs first without advancing `inflation_l`.
     let retired = cache.evict(EvictionTarget { pages: 0, snapshots: 1 });
     assert_eq!(retired.retired[0].checkpoint, ancestor);

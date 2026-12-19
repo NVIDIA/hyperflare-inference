@@ -1262,7 +1262,9 @@ impl RequestScheduler {
         }
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        if self.limits.snapshots == 0 {
+        if self.limits.snapshots == 0
+            || request.cache_write_policy == PrefixCacheWritePolicy::NoStore
+        {
             return (accounting, false, false);
         }
         let raw_anchor = request.checkpoint_anchor();
@@ -1667,7 +1669,9 @@ impl RequestScheduler {
         for (row, lane) in step.lanes.iter().enumerate() {
             let request = self.request(lane.request).unwrap();
             let kind = step.lane_kind(row);
-            if !kind.is_prefill() {
+            if !kind.is_prefill()
+                || request.cache_write_policy == PrefixCacheWritePolicy::NoStore
+            {
                 continue;
             }
             let (accounting, unknown, budget) = self.checkpoint_selection(request);
@@ -1804,6 +1808,7 @@ impl RequestScheduler {
             && request.consumed_tokens >= prompt_tokens as u64)
             .then_some((raw_anchor, prompt_tokens, anchor));
         let epoch = request.checkpoints.demand_epoch;
+        let allow_offload = request.cache_write_policy.allows_offload();
         let key = request.history.key_at(anchor as u64);
         if let Some(target) = latch
             && request.checkpoints.budgeted_anchor != Some(target)
@@ -1816,8 +1821,13 @@ impl RequestScheduler {
             if preserve_boundary {
                 self.cache.preserve_boundary(id)?;
             }
-            if promoted {
-                self.reoffer_publication(id);
+            if allow_offload {
+                for promoted_id in self.cache.promote_offload_chain(id)? {
+                    self.record_publication(promoted_id);
+                }
+                if promoted {
+                    self.reoffer_publication(id);
+                }
             }
         }
         Ok(())
@@ -2056,7 +2066,9 @@ impl RequestScheduler {
         handle: RequestHandle,
     ) -> Result<Option<SnapshotId>> {
         let request = self.request(handle)?;
-        if self.limits.snapshots == 0 {
+        if self.limits.snapshots == 0
+            || request.cache_write_policy == PrefixCacheWritePolicy::NoStore
+        {
             return Ok(None);
         }
         if request.deferred_prefill {
@@ -3475,7 +3487,7 @@ mod tests {
         let cost = scheduler.checkpoint_cost(snapshot, parent_tokens, consumed_tokens, None);
         scheduler
             .cache
-            .publish_with_retention_and_cost(
+            .publish_with_options(
                 &history,
                 &Publication {
                     parent,
@@ -3487,10 +3499,13 @@ mod tests {
                     },
                     ready_after: Fence(0),
                 },
-                role,
-                epoch,
-                true,
-                cost,
+                PublishOptions {
+                    role,
+                    use_epoch: epoch,
+                    record_existing_hit: true,
+                    cost,
+                    allow_offload: true,
+                },
             )
             .unwrap()
             .id()
