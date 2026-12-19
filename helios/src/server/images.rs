@@ -353,6 +353,13 @@ fn decode_request(
         )
     })?;
 
+    if object.contains_key("service_tier") {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "service_tier is not supported for image endpoints",
+        ));
+    }
+
     for field in UNSUPPORTED_STANDARD_IMAGE_FIELDS {
         if let Some(value) = object.get(field)
             && !value.is_null()
@@ -1276,6 +1283,12 @@ async fn parse_multipart_edit_payload(
                     })?;
                     fields.insert("core_parameters".into(), parsed);
                 }
+            }
+            "service_tier" => {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "service_tier is not supported for image endpoints",
+                ));
             }
             other if UNSUPPORTED_STANDARD_IMAGE_FIELDS.contains(&other) => {
                 let text = field.text().await.map_err(|error| {
@@ -2937,6 +2950,7 @@ mod tests {
             ("mtp_adaptive_verification_alpha", json!(0.25)),
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
+            ("scheduler_max_interactive_burst", json!(4)),
             ("sleep_on_idle_seconds", json!(60)),
             ("wake_on_request", json!(true)),
         ] {
@@ -3875,6 +3889,7 @@ mod tests {
 
         // Submit 2 text requests and 2 diffusion requests concurrently (4 > max_active = 2).
         let make_text_prompt = |seed: u64| Prompt {
+            service_tier: Default::default(),
             tokens: vec![b'h' as u32, b'i' as u32, 128],
             message_boundaries: Vec::new(),
             data: PromptData::default(),
@@ -5317,6 +5332,23 @@ mod tests {
         let small_png =
             encode_image_bytes(64, 32, 3, &pattern_rgb(64, 32, 3), OutputFormat::Png, 90).unwrap();
         let small_b64 = base64::engine::general_purpose::STANDARD.encode(&small_png);
+        for (status, _, bytes) in [
+            send_multipart(addr, "/v1/images/edits", "bound-tier", &[
+                ("image", Some(("in.png", "image/png")), &small_png),
+                ("prompt", None, b"paint sky blue"),
+                ("service_tier", None, b"flex"),
+            ]).await,
+            send_json(addr, "POST", "/v1/images/edits", Some(json!({
+                "image": format!("data:image/png;base64,{small_b64}"),
+                "prompt": "paint sky blue",
+                "service_tier": "priority"
+            }))).await,
+        ] {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let err: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err["error"]["code"], "unsupported_feature");
+            assert!(err["error"]["message"].as_str().unwrap().contains("service_tier"));
+        }
         let (mask_mp_status, _, mask_mp_bytes) = send_multipart(
             addr,
             "/v1/images/edits",
@@ -6256,6 +6288,9 @@ mod tests {
             ("moderation", json!("low")),
             ("partial_images", json!(2)),
             ("input_fidelity", json!("high")),
+            ("service_tier", json!("priority")),
+            ("service_tier", Value::Null),
+            ("service_tier", json!(false)),
         ] {
             let mut body = json!({ "prompt": "cat" });
             body[field] = val;

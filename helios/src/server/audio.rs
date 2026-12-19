@@ -1273,6 +1273,7 @@ async fn handle_speech(
     };
 
     let prompt = Prompt {
+        service_tier: crate::scheduler::ServiceTier::Standard,
         tokens,
         message_boundaries: Vec::new(),
         data: PromptData {
@@ -1705,6 +1706,7 @@ mod tests {
     #[test]
     fn prompt_cache_salt_separates_raw_and_speech_namespaces_and_chunks_pcm() {
         let base_prompt = |cache_salt: Option<&str>, audio: Option<PreparedAudioInput>| Prompt {
+            service_tier: crate::scheduler::ServiceTier::Standard,
             tokens: vec![1, 2, 3],
             message_boundaries: vec![],
             data: PromptData {

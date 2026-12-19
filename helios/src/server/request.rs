@@ -629,6 +629,7 @@ fn prepare_inference_inner(
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
+            service_tier: opts.service_tier,
             message_boundaries,
             data,
             conditioned_inputs,
