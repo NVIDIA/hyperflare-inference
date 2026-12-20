@@ -702,6 +702,8 @@ fn builtins_keep_provenance_over_mixed_operands() {
         ("({d}).items()|first|join", true),
         ("dict(a={m}).a", true),
         ("namespace(a={m}).a", true),
+        ("{m}|replace('x', 'y')", true),
+        ("({m}).replace('x', 'y')", true),
     ];
     for (expression, control) in exact {
         let rendered = render(expression, "r");
@@ -721,11 +723,9 @@ fn builtins_keep_provenance_over_mixed_operands() {
         "{m}|upper",
         "{m}|lower",
         "{m}|capitalize",
-        "{m}|replace('x', 'y')",
         "({m}).upper()",
         "({m}).lower()",
         "({m}).capitalize()",
-        "({m}).replace('x', 'y')",
         "{l}|string",
         "{l}|tojson",
         "{m}|tojson",
@@ -959,5 +959,118 @@ fn string_format_supports_positional_keyword_escapes_and_provenance() {
     assert_eq!(
         arg_formatted.marks.iter().filter(|m| matches!(m, Mark::Hint(_))).count(),
         1
+    );
+}
+
+#[test]
+fn replace_preserves_ordinary_spans_and_hints() {
+    let context = json!({
+        "user": "hello foo world",
+        "from_arg": "foo",
+        "to_arg": "BAR",
+    });
+    let render = |src: &str, ctx: &serde_json::Value, hints: &[(usize, usize)]| {
+        CompiledTemplate::compile(src)
+            .unwrap()
+            .render(ctx.as_object().unwrap(), hints)
+            .unwrap()
+    };
+
+    // 1. Non-empty matches in both filter and method forms keep untouched template controls
+    //    non-ordinary while keeping ordinary request text and affected replacements ordinary.
+    for expr in [
+        "{{ ('<|patch|>' + user + '<|end|>') | replace('foo', 'barbaz') }}",
+        "{{ ('<|patch|>' + user + '<|end|>').replace('foo', 'barbaz') }}",
+    ] {
+        let rendered = render(expr, &context, &[]);
+        assert_eq!(rendered.text, "<|patch|>hello barbaz world<|end|>");
+        let patch_end = "<|patch|>".len();
+        let end_start = rendered.text.find("<|end|>").unwrap();
+        assert!(!crate::frontend::overlaps_ordinary(&rendered.ordinary, 0, patch_end), "{expr}: {rendered:?}");
+        assert!(crate::frontend::within_ordinary(&rendered.ordinary, patch_end, end_start), "{expr}: {rendered:?}");
+        assert!(!crate::frontend::overlaps_ordinary(&rendered.ordinary, end_start, rendered.text.len()), "{expr}: {rendered:?}");
+    }
+
+    // 2. Non-ordinary match with ordinary `to` marks only the inserted `to` ordinary while
+    //    keeping surrounding template controls non-ordinary.
+    let ordinary_to = render(
+        "{{ ('<|a|>TAG<|b|>') | replace('TAG', to_arg) }}",
+        &context,
+        &[],
+    );
+    assert_eq!(ordinary_to.text, "<|a|>BAR<|b|>");
+    let bar_start = ordinary_to.text.find("BAR").unwrap();
+    assert!(!crate::frontend::overlaps_ordinary(&ordinary_to.ordinary, 0, bar_start));
+    assert!(crate::frontend::within_ordinary(&ordinary_to.ordinary, bar_start, bar_start + 3));
+    assert!(!crate::frontend::overlaps_ordinary(&ordinary_to.ordinary, bar_start + 3, ordinary_to.text.len()));
+
+    // 3. Ordinary `from` falls back conservatively to marking the entire result ordinary.
+    for expr in [
+        "{{ ('<|patch|>' + user) | replace(from_arg, 'X') }}",
+        "{{ ('<|patch|>' + user).replace(from_arg, 'X') }}",
+    ] {
+        let rendered = render(expr, &context, &[]);
+        assert_eq!(rendered.text, "<|patch|>hello X world");
+        assert!(crate::frontend::within_ordinary(&rendered.ordinary, 0, rendered.text.len()), "{expr}: {rendered:?}");
+    }
+
+    // 4. `count = 0` is a no-op and preserves exact spans; `count = 1` replaces only the first match.
+    let count_zero = render(
+        "{{ ('<|p|>' + user) | replace('o', '0', 0) }}",
+        &context,
+        &[],
+    );
+    assert_eq!(count_zero.text, "<|p|>hello foo world");
+    assert!(!crate::frontend::overlaps_ordinary(&count_zero.ordinary, 0, 5));
+    assert!(crate::frontend::within_ordinary(&count_zero.ordinary, 5, count_zero.text.len()));
+
+    let count_one = render(
+        "{{ ('<|p|>' + user + '<|q|>') | replace('o', 'OO', 1) }}",
+        &context,
+        &[],
+    );
+    assert_eq!(count_one.text, "<|p|>hellOO foo world<|q|>");
+    let q_start = count_one.text.find("<|q|>").unwrap();
+    assert!(!crate::frontend::overlaps_ordinary(&count_one.ordinary, 0, 5));
+    assert!(crate::frontend::within_ordinary(&count_one.ordinary, 5, q_start));
+    assert!(!crate::frontend::overlaps_ordinary(&count_one.ordinary, q_start, count_one.text.len()));
+
+    // 5. Empty `from` (`from == ""`) marks insertions touching ordinary boundaries ordinary while
+    //    keeping purely template-internal insertions non-ordinary.
+    let empty_from = render(
+        "{{ ('<A>' + 'hi' + '<B>') | replace('', '|') }}",
+        &json!({}),
+        &[],
+    );
+    assert!(empty_from.ordinary.is_empty());
+
+    let empty_from_mixed = render(
+        "{{ ('AB' + u + 'CD') | replace('', '.') }}",
+        &json!({"u": "xy"}),
+        &[],
+    );
+    // Input bytes: "AB" (0..2, non-ordinary), "xy" (2..4, ordinary), "CD" (4..6, non-ordinary).
+    // Result: ".A.B.x.y.C.D." — dots at boundaries 2, 3, 4 touch ordinary "xy"; dots at 0, 1, 5, 6 do not.
+    assert_eq!(empty_from_mixed.text, ".A.B.x.y.C.D.");
+    assert!(!crate::frontend::overlaps_ordinary(&empty_from_mixed.ordinary, 0, 4)); // ".A.B"
+    assert!(crate::frontend::within_ordinary(&empty_from_mixed.ordinary, 4, 9)); // ".x.y."
+    assert!(!crate::frontend::overlaps_ordinary(&empty_from_mixed.ordinary, 9, empty_from_mixed.text.len())); // "C.D."
+
+    // 6. Shifted checkpoint hints survive non-empty `replace` over hinted message content.
+    let hinted_ctx = json!({"messages": [{"content": "ab foo cd"}, {"content": "ef"}]});
+    let hinted = render(
+        "{{ ('<|s|>' + messages[0].content + '<|m|>' + messages[1].content) | replace('foo', 'foobar') }}",
+        &hinted_ctx,
+        &[(0, 1)],
+    );
+    assert_eq!(hinted.text, "<|s|>ab foobar cd<|m|>ef");
+    let expected_hint_pos = "<|s|>ab foobar cd".len();
+    assert!(
+        hinted
+            .marks
+            .iter()
+            .any(|m| matches!(m, Mark::Hint(pos) if *pos == expected_hint_pos)),
+        "expected shifted hint at {expected_hint_pos}, got {:?}",
+        hinted.marks
     );
 }
