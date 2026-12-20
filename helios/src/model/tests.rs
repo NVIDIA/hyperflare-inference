@@ -3381,6 +3381,7 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
         languages: vec!["en".into(), "es".into()],
         default_language: "en".into(),
         supports_instructions: true,
+        ..Default::default()
     });
     let mut manifest = manifest(&cfg);
     cfg.contract.graphs.push(GraphContract {

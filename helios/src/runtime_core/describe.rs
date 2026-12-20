@@ -589,6 +589,7 @@ pub(super) fn frontend_json(
             "wrapping_newlines": r.wrapping_newlines,
             "terminal_markers": r.terminal_markers,
         })),
+        "speech": contract.and_then(|c| c.speech.as_ref()),
         "assistant_marker": contract.map(|c| c.assistant_marker.clone()),
         "message_end_markers": contract.map(|c| c.message_end_markers.clone()),
         "rejected_tokens": contract.map_or(0, |c| c.rejected_tokens.len()),
@@ -1553,6 +1554,21 @@ mod tests {
         assert_eq!(frontend["prompt_encoder"], "DEEPSEEK_V41");
         assert_eq!(frontend["image_placeholder_token_id"], 7);
         assert!(frontend["tools"].is_null());
+    }
+
+    #[test]
+    fn frontend_description_reports_speech_output_limits() {
+        let contract = wire::FrontendContract {
+            speech: Some(wire::SpeechFrontend {
+                default_max_tokens_per_input_token: 10,
+                default_max_tokens_offset: 128,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let frontend = frontend_json(&Default::default(), Some(&contract));
+        assert_eq!(frontend["speech"]["default_max_tokens_per_input_token"], 10);
+        assert_eq!(frontend["speech"]["default_max_tokens_offset"], 128);
     }
 
     #[test]

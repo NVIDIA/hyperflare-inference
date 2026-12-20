@@ -814,6 +814,52 @@ mod tests {
     }
 
     #[test]
+    fn speech_limits_survive_core_loading_and_default_to_zero_when_absent() {
+        use crate::model::contract::SpeechFrontendContract;
+
+        let legacy = serde_json::json!({
+            "languages": ["en"], "default_language": "en", "supports_instructions": true
+        });
+        let wire: wire::SpeechFrontend = serde_json::from_value(legacy.clone()).unwrap();
+        let prepared: SpeechFrontendContract = serde_json::from_value(legacy).unwrap();
+        assert_eq!(wire.default_max_tokens_per_input_token, 0);
+        assert_eq!(wire.default_max_tokens_offset, 0);
+        assert_eq!(prepared.default_max_tokens_per_input_token, 0);
+        assert_eq!(prepared.default_max_tokens_offset, 0);
+
+        let legacy_bytes = b"\x0a\x02en\x12\x02en\x18\x01";
+        assert_eq!(wire::SpeechFrontend::decode(&legacy_bytes[..]).unwrap(), wire);
+        for (rate, offset) in [(0, 0), (10, 128), (0, u32::MAX), (u32::MAX, 0)] {
+            let contract = wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    frontend: Some(wire::FrontendContract {
+                        speech: Some(wire::SpeechFrontend {
+                            default_max_tokens_per_input_token: rate,
+                            default_max_tokens_offset: offset,
+                            ..wire.clone()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let decoded = wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+            let config = serving_contract(decoded, 1).unwrap();
+            let speech: SpeechFrontendContract = serde_json::from_value(
+                config["model_contract"]["frontend"]["speech"].clone(),
+            ).unwrap();
+            speech.validate().unwrap();
+            assert_eq!(speech, SpeechFrontendContract {
+                default_max_tokens_per_input_token: rate,
+                default_max_tokens_offset: offset,
+                ..prepared.clone()
+            });
+        }
+    }
+
+    #[test]
     fn history_region_replicated_reaches_prepared_contract_and_defaults_false() {
         let region = |replicated| wire::HistoryRegion {
             kind: wire::HistoryKind::PagedLatent as i32,

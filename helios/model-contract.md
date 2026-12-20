@@ -204,7 +204,16 @@ directly to `/v1/audio/speech` (`wav`, `pcm`, and RFC 9639 verbatim `flac` in
 one-shot, chunked binary, or SSE mode).
 `FrontendContract.speech` (`SpeechFrontend`) declares optional `languages`,
 `default_language`, and `supports_instructions`; autoregressive graphs may bind
-`LANGUAGE_INDEX` (`49`). Voice conditioning uses reference audio via
+`LANGUAGE_INDEX` (`49`). When a speech request omits `max_tokens`, the default
+is the remaining context after the full prompt, clamped to 1 through 4096.
+If either `default_max_tokens_per_input_token` or `default_max_tokens_offset`
+is nonzero, the default is also capped at the token count of `input` alone
+multiplied by the first value plus the second, with a minimum of one token.
+Instructions and reference transcripts consume context but do not increase
+this cap. Both fields default to zero. An explicit positive `max_tokens`
+replaces the default and remains subject to normal context validation.
+
+Voice conditioning uses reference audio via
 `ModelContract.audio_input` (`AudioInputCapacity`) and an exclusive
 `AUDIO_ENCODE` (`18`) graph binding `AUDIO_TENSOR` (`50`), `AUDIO_LENGTH`
 (`52`), and `AUDIO_FEATURE_SLOT` (`51`), which `PREFILL` reads via

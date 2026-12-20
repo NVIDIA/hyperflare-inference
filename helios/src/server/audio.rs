@@ -1041,6 +1041,23 @@ pub(super) async fn create_speech(
     }
 }
 
+fn default_speech_max_tokens(
+    max_sequence_tokens: usize,
+    prompt_tokens: usize,
+    input_tokens: usize,
+    per_input: u32,
+    offset: u32,
+) -> u32 {
+    let remaining = max_sequence_tokens.saturating_sub(prompt_tokens).clamp(1, 4096);
+    if per_input == 0 && offset == 0 {
+        return remaining as u32;
+    }
+    input_tokens
+        .saturating_mul(per_input as usize)
+        .saturating_add(offset as usize)
+        .clamp(1, remaining) as u32
+}
+
 async fn handle_speech(
     state: Arc<HttpState>,
     model_catalog: &super::models::ModelCatalog,
@@ -1235,19 +1252,21 @@ async fn handle_speech(
     };
     sampling.validate()?;
 
-    let mut prompt_text = req.input;
-    if let Some(ref_text) = resolved_ref_text.as_deref().filter(|s| !s.is_empty()) {
-        prompt_text = format!("{ref_text}\n{prompt_text}");
-    }
-    if let Some(inst) = req.instructions.as_deref().filter(|s| !s.is_empty()) {
-        prompt_text = format!("{inst}\n{prompt_text}");
-    }
-    let encoding = state
-        .frontend
-        .tokenizer()
-        .encode(prompt_text, true)
-        .map_err(|e| Error::admission(AdmissionError::Invalid, format!("tokenization failed: {e}")))?;
-    let tokens: Vec<u32> = encoding.get_ids().to_vec();
+    let instructions = req.instructions.as_deref().filter(|s| !s.is_empty());
+    let ref_text = resolved_ref_text.as_deref().filter(|s| !s.is_empty());
+    let conditioned = match (instructions, ref_text) {
+        (Some(inst), Some(text)) => Some(format!("{inst}\n{text}\n{}", req.input)),
+        (Some(prefix), None) | (None, Some(prefix)) => Some(format!("{prefix}\n{}", req.input)),
+        (None, None) => None,
+    };
+    let encode = |text: &str| {
+        state.frontend.tokenizer().encode(text, true).map_err(|e| {
+            Error::admission(AdmissionError::Invalid, format!("tokenization failed: {e}"))
+        })
+    };
+    let tokens = encode(conditioned.as_deref().unwrap_or(&req.input))?
+        .get_ids()
+        .to_vec();
     if tokens.is_empty() {
         return Err(Error::admission(
             AdmissionError::Invalid,
@@ -1263,15 +1282,26 @@ async fn handle_speech(
             ));
         }
         Some(limit) => limit,
-        None => runtime
-            .config()
-            .limits
-            .max_sequence_tokens
-            .saturating_sub(tokens.len())
-            .min(4096)
-            .max(1) as u32,
+        None => {
+            let per_input = speech.map_or(0, |s| s.default_max_tokens_per_input_token);
+            // Conditioning consumes context but is not spoken.
+            let input_tokens = if per_input != 0 && conditioned.is_some() {
+                encode(&req.input)?.len()
+            } else {
+                tokens.len()
+            };
+            default_speech_max_tokens(
+                runtime.config().limits.max_sequence_tokens,
+                tokens.len(),
+                input_tokens,
+                per_input,
+                speech.map_or(0, |s| s.default_max_tokens_offset),
+            )
+        }
     };
 
+    drop(conditioned);
+    drop(req.input);
     let prompt = Prompt {
         tokens,
         message_boundaries: Vec::new(),
@@ -1677,6 +1707,8 @@ mod tests {
             languages: vec![],
             default_language: String::new(),
             supports_instructions: false,
+            default_max_tokens_per_input_token: 0,
+            default_max_tokens_offset: 0,
             supports_ref_text: false,
             voice_cloning: true,
             audio_input_sample_rate: 24_000,
@@ -2326,6 +2358,7 @@ mod tests {
             languages: languages.into_iter().map(str::to_owned).collect(),
             default_language: String::new(),
             supports_instructions,
+            ..Default::default()
         });
         if let Some(speech) = cfg.contract.frontend.speech.as_mut() {
             if let Some(first) = speech.languages.first() {
@@ -2686,6 +2719,16 @@ mod tests {
                 supports_instructions,
                 supports_ref_text,
             );
+            Self::start_with_config(manifest, config, event_capacity, max_body_bytes, ingress_capacity).await
+        }
+
+        async fn start_with_config(
+            manifest: crate::execution::ExecutionManifest,
+            config: crate::model::ModelConfig,
+            event_capacity: usize,
+            max_body_bytes: usize,
+            ingress_capacity: usize,
+        ) -> Self {
             let capabilities =
                 Arc::new(crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap());
             let frontend = Arc::new(test_audio_frontend());
@@ -2929,6 +2972,61 @@ mod tests {
         assert_eq!(st, 400);
 
         srv.shutdown();
+    }
+
+    #[test]
+    fn speech_defaults_respect_context_and_saturate_before_clamping() {
+        assert_eq!(default_speech_max_tokens(8192, 2, 2, 0, 0), 4096);
+        assert_eq!(default_speech_max_tokens(256, 17, 2, 0, 0), 239);
+        assert_eq!(default_speech_max_tokens(8192, 500, 500, 10, 128), 4096);
+        assert_eq!(default_speech_max_tokens(256, 200, 2, 10, 128), 56);
+        assert_eq!(default_speech_max_tokens(256, 257, 2, 0, 0), 1);
+        assert_eq!(default_speech_max_tokens(256, 256, 2, 10, 128), 1);
+        assert_eq!(default_speech_max_tokens(256, 20, 2, 0, 64), 64);
+        assert_eq!(default_speech_max_tokens(256, 20, 2, 10, 0), 20);
+        assert_eq!(default_speech_max_tokens(256, 20, 0, 10, 0), 1);
+        assert_eq!(default_speech_max_tokens(8192, 1, usize::MAX / 2 + 1, 2, 0), 4096);
+        assert_eq!(default_speech_max_tokens(8192, 1, usize::MAX, 1, 1), 4096);
+    }
+
+    #[tokio::test]
+    async fn speech_without_eos_stops_at_the_spoken_input_bound_or_explicit_limit() {
+        let wav = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.5));
+        for (rate, offset, mut request, expected) in [
+            (0, 0, json!({"input": "hi"}), 510),
+            (10, 128, json!({"input": "hi"}), 148),
+            (10, 128, json!({"input": "hi", "instructions": "whisper"}), 148),
+            (10, 128, json!({"input": "hi", "ref_text": "sample"}), 148),
+            (10, 128, json!({"input": "hi", "instructions": "soft", "ref_text": "sample"}), 148),
+            (10, 128, json!({"input": "x".repeat(40)}), 472),
+            (10, 128, json!({"input": "hi", "instructions": "x".repeat(450)}), 59),
+            (10, 128, json!({"input": "hi", "max_tokens": 160}), 160),
+        ] {
+            let (manifest, mut config) = audio_speech_manifest_and_config(true, vec![], true, true);
+            config.limits.max_sequence_tokens = 512;
+            let speech = config.contract.frontend.speech.as_mut().unwrap();
+            speech.default_max_tokens_per_input_token = rate;
+            speech.default_max_tokens_offset = offset;
+            let srv = AudioTestServer::start_with_config(manifest, config, 64, 16 * 1024, 2).await;
+            srv.mock_cfg.lock().unwrap().decode_steps = 600;
+            request["ref_audio"] = json!(wav);
+            request["stream_format"] = json!("sse");
+            request["response_format"] = json!("pcm");
+            let (status, _, body) = http_call(
+                srv.addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                &serde_json::to_vec(&request).unwrap(),
+            ).await;
+            srv.shutdown();
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let sse = String::from_utf8(decode_chunked_body(&body).unwrap()).unwrap();
+            let last = sse.lines().rev().find_map(|line| line.strip_prefix("data: ")).unwrap();
+            let done: serde_json::Value = serde_json::from_str(last).unwrap();
+            assert_eq!(done["type"], "speech.audio.done", "{done}");
+            assert_eq!(done["usage"]["output_tokens"], expected, "{done}");
+        }
     }
 
     #[tokio::test]

@@ -771,7 +771,7 @@ pub struct FrontendContract {
     pub speech: Option<SpeechFrontendContract>,
 }
 
-/// Speech frontend metadata declaring supported languages and style instructions.
+/// Speech conditioning and default output limits for the spoken input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -788,6 +788,10 @@ pub struct SpeechFrontendContract {
     pub default_language: String,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub supports_instructions: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_per_input_token: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_offset: u32,
 }
 
 impl SpeechFrontendContract {

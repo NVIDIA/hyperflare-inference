@@ -621,6 +621,10 @@ message SpeechFrontend {
   repeated string languages = 1;
   string default_language = 2;
   bool supports_instructions = 3;
+  // Bound omitted max_tokens by spoken input tokens times the rate plus the offset.
+  // Two zeroes leave only the context and 4096-token caps.
+  uint32 default_max_tokens_per_input_token = 4;
+  uint32 default_max_tokens_offset = 5;
 }
 message Cluster {
   uint32 world = 1;

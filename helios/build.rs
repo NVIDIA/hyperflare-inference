@@ -81,6 +81,8 @@ fn main() {
             .field_attribute(".flare.runtime.SpeechFrontend.languages", "#[serde(default)]")
             .field_attribute(".flare.runtime.SpeechFrontend.default_language", "#[serde(default)]")
             .field_attribute(".flare.runtime.SpeechFrontend.supports_instructions", "#[serde(default)]")
+            .field_attribute(".flare.runtime.SpeechFrontend.default_max_tokens_per_input_token", "#[serde(default)]")
+            .field_attribute(".flare.runtime.SpeechFrontend.default_max_tokens_offset", "#[serde(default)]")
             .field_attribute(".flare.runtime.GraphContract.outputs", "#[serde(default)]")
             .field_attribute(".flare.runtime.OutputBinding.rate_hz", "#[serde(default)]")
             .field_attribute(".flare.runtime.OutputBinding.default_variant", "#[serde(default)]")

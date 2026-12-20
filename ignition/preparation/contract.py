@@ -442,12 +442,19 @@ def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
     )
 
 
-def speech_frontend(*, languages=(), default_language="", supports_instructions=False):
-    """Speech frontend metadata declaring languages and style instruction support."""
+def speech_frontend(*, languages=(), default_language="", supports_instructions=False,
+                    default_max_tokens_per_input_token=0, default_max_tokens_offset=0):
+    """Declare speech conditioning and an optional output limit based on spoken input length."""
+    for label, value in (("default_max_tokens_per_input_token", default_max_tokens_per_input_token),
+                         ("default_max_tokens_offset", default_max_tokens_offset)):
+        if not _is_int(value) or not 0 <= int(value) < 1 << 32:
+            raise ValueError(f"{label} must be a uint32")
     return dict(
         languages=list(languages),
         default_language=default_language,
         supports_instructions=bool(supports_instructions),
+        default_max_tokens_per_input_token=int(default_max_tokens_per_input_token),
+        default_max_tokens_offset=int(default_max_tokens_offset),
     )
 
 
