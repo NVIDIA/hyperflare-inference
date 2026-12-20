@@ -47,6 +47,23 @@ pub(crate) fn compiles_custom_tool_grammar(kind: ToolParserKind, syntax: &str) -
     }
 }
 
+pub(crate) fn compiles_forced_tool_choice(
+    kind: ToolParserKind,
+    has_lark_answer: bool,
+    start: Option<crate::output::tagged::OutputStart>,
+) -> bool {
+    use crate::output::tagged::OutputStart;
+    match kind {
+        ToolParserKind::DelimitedArgsJson => true,
+        ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => !has_lark_answer,
+        ToolParserKind::TmlJson => matches!(
+            start,
+            Some(OutputStart::RecipientHeader | OutputStart::RecipientFrame | OutputStart::Reasoning)
+        ),
+        _ => false,
+    }
+}
+
 pub(crate) struct StrictToolSpec<'a> {
     pub name: String,
     pub constraint: ToolConstraint<'a>,
@@ -2600,6 +2617,7 @@ impl GrammarCompiler {
         &self,
         answer_constraint: Option<AnswerConstraint<'_>>,
         forbid_lark: bool,
+        emit_subgrammar: bool,
         subgrammars: &mut Vec<GrammarWithLexer>,
     ) -> Result<bool> {
         match answer_constraint {
@@ -2608,32 +2626,42 @@ impl GrammarCompiler {
                 "custom Lark response grammars cannot be combined with strict function tools on tag-delimited models",
             )),
             Some(AnswerConstraint::Lark(source)) => {
-                validate_lark(source)?;
-                let mut g = GrammarWithLexer::from_lark(source.to_owned());
-                g.name = Some("answer".into());
-                subgrammars.push(g);
+                if emit_subgrammar {
+                    validate_lark(source)?;
+                    let mut g = GrammarWithLexer::from_lark(source.to_owned());
+                    g.name = Some("answer".into());
+                    subgrammars.push(g);
+                } else {
+                    self.compile_lark(source)?;
+                }
                 Ok(true)
             }
             Some(AnswerConstraint::JsonObject) => {
-                let mut g =
-                    TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"}))
-                        .grammars
-                        .remove(0);
-                g.name = Some("answer".into());
-                subgrammars.push(g);
+                if emit_subgrammar {
+                    let mut g =
+                        TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"}))
+                            .grammars
+                            .remove(0);
+                    g.name = Some("answer".into());
+                    subgrammars.push(g);
+                }
                 Ok(true)
             }
             Some(AnswerConstraint::Json(schema)) => {
-                if schema.to_string().len() > MAX_GRAMMAR_BYTES {
-                    return Err(grammar_err(format!(
-                        "JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
-                    )));
+                if emit_subgrammar {
+                    if schema.to_string().len() > MAX_GRAMMAR_BYTES {
+                        return Err(grammar_err(format!(
+                            "JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
+                        )));
+                    }
+                    let mut nodes = 0;
+                    validate_schema_nodes(schema, "$", 0, &mut nodes)?;
+                    let mut g = schema::grammar(schema.clone()).grammars.remove(0);
+                    g.name = Some("answer".into());
+                    subgrammars.push(g);
+                } else {
+                    self.compile_json_schema(schema)?;
                 }
-                let mut nodes = 0;
-                validate_schema_nodes(schema, "$", 0, &mut nodes)?;
-                let mut g = schema::grammar(schema.clone()).grammars.remove(0);
-                g.name = Some("answer".into());
-                subgrammars.push(g);
                 Ok(true)
             }
         }
@@ -2656,7 +2684,7 @@ impl GrammarCompiler {
         let mut rules = self.region("thinking_body", "<|end_message|>");
         let mut subgrammars = Vec::new();
         let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, false, &mut subgrammars)?;
+            self.prepare_answer_subgrammar(answer_constraint, false, true, &mut subgrammars)?;
         if has_structured_answer {
             rules.push_str(&format!(
                 "thinking: {} thinking_body {restart}\nanswer: {} @answer {end}\n",
@@ -2800,8 +2828,12 @@ impl GrammarCompiler {
             .zip(delimited.reasoning_close.as_deref());
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, false, &mut subgrammars)?;
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            false,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if let Some((open, close)) = reasoning {
             rules.push_str(&self.delimited_region(
                 "thinking_body",
@@ -2858,13 +2890,27 @@ impl GrammarCompiler {
             ""
         };
         let mut tool_rules = Vec::with_capacity(plan.tools.len());
+        let mut has_free_payload = false;
         for (index, tool) in plan.tools.iter().enumerate() {
             let schema = match tool.constraint {
-                ToolConstraint::StrictSchema(schema) => schema.clone(),
+                ToolConstraint::Free => {
+                    if !has_free_payload {
+                        let free_schema = serde_json::json!({"type": "object"});
+                        budget.value(&free_schema)?;
+                        let mut payload = TopLevelGrammar::from_json_schema(free_schema)
+                            .grammars
+                            .remove(0);
+                        payload.name = Some("free_payload".into());
+                        subgrammars.push(payload);
+                        has_free_payload = true;
+                    }
+                    None
+                }
+                ToolConstraint::StrictSchema(schema) => Some(schema.clone()),
                 ToolConstraint::CustomGrammar {
                     syntax: "regex",
                     source,
-                } => serde_json::json!({
+                } => Some(serde_json::json!({
                     "type": "object",
                     "properties": {
                         "input": {
@@ -2874,23 +2920,27 @@ impl GrammarCompiler {
                     },
                     "required": ["input"],
                     "additionalProperties": false,
-                }),
-                ToolConstraint::CustomGrammar { .. } => serde_json::json!({
+                })),
+                ToolConstraint::CustomGrammar { .. } => Some(serde_json::json!({
                     "type": "object",
                     "properties": {
                         "input": { "type": "string" }
                     },
                     "required": ["input"],
                     "additionalProperties": false,
-                }),
-                ToolConstraint::Free => serde_json::json!({"type": "object"}),
+                })),
             };
-            budget.value(&schema)?;
-            let mut payload = schema::grammar(schema).grammars.remove(0);
-            payload.name = Some(format!("payload_{index}"));
-            subgrammars.push(payload);
+            let payload_ref = if let Some(schema) = schema {
+                budget.value(&schema)?;
+                let mut payload = schema::grammar(schema).grammars.remove(0);
+                payload.name = Some(format!("payload_{index}"));
+                subgrammars.push(payload);
+                format!("@payload_{index}")
+            } else {
+                "@free_payload".to_owned()
+            };
             rules.push_str(&format!(
-                "tool_{index}: {call_open} {} {call_id_part}{args_tok} ws @payload_{index}\n",
+                "tool_{index}: {call_open} {} {call_id_part}{args_tok} ws {payload_ref}\n",
                 serde_json::to_string(&tool.name).unwrap()
             ));
             tool_rules.push(format!("tool_{index}"));
@@ -2908,8 +2958,11 @@ impl GrammarCompiler {
         }
         let ending = if plan.require_call {
             "tools"
-        } else {
+        } else if has_structured_answer {
             "(answer | tools)"
+        } else {
+            // Plain text may be empty or introduce a call. A structured answer is terminal.
+            "answer tools?"
         };
         match delimited.start {
             OutputStart::Reasoning => {
@@ -2954,7 +3007,7 @@ impl GrammarCompiler {
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
         let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+            self.prepare_answer_subgrammar(answer_constraint, true, true, &mut subgrammars)?;
         if !has_structured_answer && !plan.require_call {
             push_plain_answer_subgrammar(self, &mut subgrammars, &[dsml_str.as_str()], &[*dsml_id]);
         }
@@ -3292,8 +3345,12 @@ impl GrammarCompiler {
         let tc_to_tc = transition("QWEN_TC_TO_TC", &q_tc_pre, "<tool_call>");
         let tc_to_close = transition("QWEN_TC_TO_CLOSE", &q_tc_pre, "</tool_call>");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if !has_structured_answer && !plan.require_call {
             push_tagged_answer(
                 &mut subgrammars,
@@ -3593,8 +3650,12 @@ impl GrammarCompiler {
     ) -> Result<RequestGrammar> {
         let mut rules = String::from("GLM_WS1: /\\s+/\nws: GLM_WS1?\n");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if !has_structured_answer {
             push_tagged_answer(&mut subgrammars, r"<tool_call>");
         }
@@ -7929,7 +7990,7 @@ eof_line: \"*** End of File\" LF
         // Parallel calls accepted when single_call=false.
         assert!(accepts(compile(true, false), &two_calls));
 
-        // Auto allows either plain text (with optional [THINK]...[/THINK]) or strict tool call.
+        // Auto permits prose before calls without relaxing the argument schema.
         let mut auto_text = vec![think_open];
         auto_text.extend(bytes("thinking"));
         auto_text.push(think_close);
@@ -7937,6 +7998,12 @@ eof_line: \"*** End of File\" LF
         assert!(accepts(compile(false, false), &auto_text));
         assert!(accepts(compile(false, false), &valid_call));
         assert!(!accepts(compile(false, false), &invalid_call));
+        let mut prefaced = bytes("Checking now. ");
+        prefaced.extend_from_slice(&valid_call);
+        assert!(accepts(compile(false, true), &prefaced));
+        assert!(!accepts(compile(true, true), &prefaced));
+        prefaced.extend_from_slice(&valid_call);
+        assert!(!accepts(compile(false, true), &prefaced));
     }
 
     const EXEC_LARK: &str = r"start: /[\s\S]+/";

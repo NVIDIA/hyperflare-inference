@@ -5965,7 +5965,7 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
             &["{", "}", "\"", ":", "1"],
         );
         fixture.config.contract.frontend.tools = Some(ToolParser {
-            kind: ToolParserKind::QwenCoder,
+            kind: ToolParserKind::GemmaCall,
             wrapping_newlines: 0,
             tag_separator: String::new(),
             open: String::new(),

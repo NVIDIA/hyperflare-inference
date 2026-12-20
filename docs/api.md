@@ -565,10 +565,19 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   (returns parseable undeclared tool calls), `"none"`, `"required"` (Anthropic
   `{"type":"any"}`), and named function/custom/namespace tools. Named selection
   shows only that tool, hides answer text (keeping reasoning and usage), fails
-  on wrong-tool calls, and requires ≥1 completed call. Required mode adds a
-  system prompt instruction on Jinja/TMLv0 (none on DeepSeek V4/V4.1: thinking
-  renders like `"auto"`, non-thinking opens the DSML block) and validates ≥1
-  completed declared call (missing -> HTTP 500 or terminal SSE error).
+  on wrong-tool calls, and requires ≥1 completed call. `"required"` adds a
+  system instruction on Jinja/TMLv0, and both required and named choices
+  require a completed declared call (missing -> HTTP 500 or terminal SSE
+  error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
+  opens the DSML block only in non-thinking mode.
+  Qwen/ChatML, GLM, TMLv0 and `DELIMITED_ARGS_JSON` constrain required and
+  named calls during generation even for non-strict tools. Non-strict arguments
+  still stream without schema validation. With `DELIMITED_ARGS_JSON`, optional
+  reasoning and whitespace may precede a forced call, but prose and EOS cannot.
+  In `"auto"` mode, prose may introduce a call unless an answer format is set.
+  A forced choice alone does not add a grammar for assistant continuations,
+  custom token stops, `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content`
+  or `OutputStart::ToolBody`), or Lark answers on Qwen/ChatML and GLM.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
@@ -640,9 +649,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   400 (`invalid_grammar`).
 
   Strict calls buffer until validated (no partial SSE; limit/stop omits
-  incomplete calls, EOS inside errors). Active strict tools, generation-compiled
-  custom tool grammars, and structured
-  output grammars attach a whole-generation grammar enforced across both
+  incomplete calls, EOS inside errors). Active strict tools, generation-constrained
+  tool choices, compiled custom tool grammars and structured output constraints
+  attach a whole-generation grammar enforced across both
   reasoning and answer spans: cores declaring `Execution.grammar_delivery`
   evaluate conditional bitmasks asynchronously mid-graph at full speculative
   widths with up to 2 steps in flight on participating graphs, while cores

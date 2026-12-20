@@ -380,8 +380,28 @@ fn prepare_inference_inner(
                     })
             })
         });
+    let require_call = matches!(request.tool_choice, ToolChoice::Required | ToolChoice::Named(_));
+    let continuation = requests_continuation(
+        options
+            .get("continue_final_message")
+            .or_else(|| frontend.template_default("continue_final_message")),
+    );
+    // A call requirement constrains the wire format, not the argument schema. Keep
+    // completion-time validation alone when the request cannot use a tool grammar.
+    let constrain_choice = require_call
+        && raw.is_none()
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !continuation
+        && tool_syntax.as_ref().is_some_and(|syntax| {
+            crate::grammar::strict::compiles_forced_tool_choice(
+                syntax.0,
+                matches!(opts.constraint, Some(Constraint::Lark(_))),
+                output.as_ref().map(|out| out.content.start),
+            )
+        });
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
-        if has_active_strict_tool || has_compilable_custom_grammar {
+        if has_active_strict_tool || has_compilable_custom_grammar || constrain_choice {
             request
                 .tools
                 .iter()
@@ -428,10 +448,7 @@ fn prepare_inference_inner(
             syntax: tool_syntax,
             dsml_token,
             allow_undeclared: request.tool_choice == ToolChoice::Auto,
-            require_call: matches!(
-                request.tool_choice,
-                ToolChoice::Required | ToolChoice::Named(_)
-            ),
+            require_call,
             single_call: !request.parallel_tool_calls,
         };
         Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)
@@ -494,13 +511,7 @@ fn prepare_inference_inner(
     if grammar.is_some() && !stop_sequences.is_empty() {
         return Err("structured output cannot be combined with custom token stops".into());
     }
-    if grammar.is_some()
-        && requests_continuation(
-            options
-                .get("continue_final_message")
-                .or_else(|| frontend.template_default("continue_final_message")),
-        )
-    {
+    if grammar.is_some() && continuation {
         return Err("structured output cannot continue an existing assistant message".into());
     }
     // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
