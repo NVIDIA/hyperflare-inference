@@ -111,6 +111,10 @@ class LearningScheduler:
         self.config = config
         self.catalog = tuple(sorted(catalog, key=lambda g: g.name))
         self._graph_specs = {g.name: g for g in self.catalog}
+        self._decode_batches = tuple(sorted({
+            g.decode_capacity for g in self.catalog
+            if g.decode_capacity and not g.prefill_capacity
+        }))
         self._cold_seed_backoff = False
         self._cold_seed_misses = 0
         self._planned_cold_seed = False
@@ -216,6 +220,22 @@ class LearningScheduler:
     @staticmethod
     def _is_pure_prefill(graph) -> bool:
         return bool(graph.prefill_capacity and not graph.decode_capacity)
+
+    def _prev_decode_batch(self, batch: int) -> int:
+        prev = 0
+        for candidate in self._decode_batches:
+            if candidate < batch:
+                prev = candidate
+            else:
+                break
+        return prev
+
+    def _refresh_in_decode_domain(self, action: Action) -> bool:
+        graph = action.graph
+        if not graph.decode_capacity or graph.prefill_capacity:
+            return True
+        active_lanes = sum(1 for lane in action.lanes if not lane.prefill)
+        return active_lanes > self._prev_decode_batch(graph.decode_capacity)
 
     @staticmethod
     def _prefill_token_capacity(graph) -> int:
@@ -452,7 +472,8 @@ class LearningScheduler:
         elif self.config.policy == "retained-refresh":
             selected = incumbent
             stale = [action for action in measured if action.graph.name != incumbent.graph.name
-                     and now_ms >= self._observed_at[action.graph.name] + self.config.ttl_ms]
+                     and now_ms >= self._observed_at[action.graph.name] + self.config.ttl_ms
+                     and self._refresh_in_decode_domain(action)]
             opportunity = bool(stale) and self.credit_ms >= self.config.credit_cap_ms
             if opportunity:
                 selected = min(stale, key=lambda action: (

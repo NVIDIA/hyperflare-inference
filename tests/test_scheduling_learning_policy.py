@@ -1986,3 +1986,39 @@ def test_interpolated_discovery_guards_packed_prefill_and_exploratory_policies()
     d2 = exp.choose(views_next, 140.0)
     assert d2.action.graph.name == "decode-2"
     assert d2.category == "ordinary"
+
+
+def test_retained_refresh_skips_out_of_domain_decode_batches_until_concurrency_enters_domain():
+    graphs = (
+        GraphSpec("decode-b1-w8", decode_capacity=1, width=8),
+        GraphSpec("decode-b2-w8", decode_capacity=2, width=8),
+        GraphSpec("decode-b4-w8", decode_capacity=4, width=8),
+    )
+    s = scheduler("retained-refresh", catalog=graphs)
+    for name, duration in (("decode-b1-w8", 12.0), ("decode-b2-w8", 18.0), ("decode-b4-w8", 200.0)):
+        seed(s, name, duration, end=0.0)
+    # Keep B=1 fresh after TTL so only B=2 and B=4 are stale.
+    seed(s, "decode-b1-w8", 12.0, end=31_000.0)
+    s.credit_ms = 5.0
+    c1_views = [View("d0", 0, 128, (0.8,) * 7, last_service_ms=31_000.0)]
+    c1_decision = s.choose(c1_views, 31_001.0)
+    assert c1_decision.category == "ordinary"
+    assert c1_decision.action.graph.name == "decode-b1-w8"
+    assert not c1_decision.metadata["opportunity"]
+
+    # At C=3 (3 > prev_decode_batch(4) = 2), stale B=4 enters its domain and is refreshed.
+    now = finish(s, c1_decision, 12.0, operation=1)
+    seed(s, "decode-b2-w8", 18.0, end=now)
+    c3_views = [View(f"d{i}", 0, 128, (0.8,) * 7, last_service_ms=now) for i in range(3)]
+    c3_decision = s.choose(c3_views, now + 1.0)
+    assert c3_decision.category == "probe"
+    assert c3_decision.reason == "stale_refresh"
+    assert c3_decision.action.graph.name == "decode-b4-w8"
+    assert len(c3_decision.action.lanes) == 3
+    now = finish(s, c3_decision, 28.0, operation=2)
+    s.credit_ms = 5.0
+    after_decision = s.choose(
+        [View(f"d{i}", 0, 128, (0.8,) * 7, last_service_ms=now) for i in range(3)],
+        now + 1.0,
+    )
+    assert after_decision.category == "ordinary"

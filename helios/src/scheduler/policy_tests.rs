@@ -16001,10 +16001,51 @@ fn refresh_skips_out_of_domain_speculative_batches_until_concurrency_enters_doma
     }
     s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
     let c3_plan = s.plan().unwrap();
-    assert!(
-        matches!(c3_plan.origin, PlanOrigin::RefreshStart(key) if key.kind == GraphKind::Speculative && key.batch == 4),
-        "expected RefreshStart on B=4 speculative shape at C=3, got {:?}",
-        c3_plan.origin
-    );
+    let refreshed_key = match c3_plan.origin {
+        PlanOrigin::RefreshStart(key) if key.kind == GraphKind::Speculative && key.batch == 4 => key,
+        other => panic!("expected RefreshStart on B=4 speculative shape at C=3, got {other:?}"),
+    };
     assert_eq!(c3_plan.step.lanes.len(), 3);
+
+    // Completing the sub-full in-domain C=3 probe faster than the full B=4 prior must clear
+    // staleness (preventing repeated RefreshStart loops) while preserving the full B=4 prior
+    // in retained_durations().
+    let prior_ns = s.costs.duration_for_spec_bin(refreshed_key, 0).unwrap();
+    let faster_ns = (prior_ns / 2).max(MS);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&c3_plan, fence).unwrap();
+    s.advance_to(s.now_ns + faster_ns).unwrap();
+    let accepted = refreshed_key.drafts.min(refreshed_key.tokens.saturating_sub(1));
+    complete_timed(&mut s, &c3_plan, fence, accepted, true, gpu_time(faster_ns));
+    assert!(
+        s.costs.is_fresh_for_spec_bin(refreshed_key, 0),
+        "completed in-domain C=3 RefreshStart probe must clear staleness on {refreshed_key:?}"
+    );
+    assert_eq!(s.costs.duration_for_spec_bin(refreshed_key, 0), Some(faster_ns));
+    let retained_key = format!(
+        "{:?}:{}:{}:{}:{}:{}",
+        refreshed_key.kind,
+        refreshed_key.batch,
+        refreshed_key.drafts,
+        refreshed_key.tokens,
+        refreshed_key.prefill,
+        refreshed_key.packed
+    );
+    assert_eq!(
+        s.costs
+            .retained_durations()
+            .iter()
+            .find(|r| r.key == retained_key)
+            .unwrap()
+            .nanos,
+        prior_ns,
+        "sub-full C=3 refresh must retain full B=4 prior for persistence"
+    );
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let next_c3_plan = s.plan().unwrap();
+    assert_ne!(
+        next_c3_plan.origin,
+        PlanOrigin::RefreshStart(refreshed_key),
+        "refreshed B=4 shape must not re-enter RefreshStart on the next C=3 step"
+    );
 }
