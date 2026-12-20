@@ -299,29 +299,17 @@ fn registered_tool_name<'a>(tools: &'a [Value], candidate: &str) -> Option<&'a s
 
 /// Resolves an ATEM recipient or invocation name to its registered tool name.
 ///
-/// Exact matches win. An unregistered dotted `head.tail` spelling collapses to
-/// registered bare tool `head` when `tail == head` (for example `bash.bash` ->
-/// `bash`), or when no registered tool shares the `head.` namespace and `tail`
-/// is not a distinct registered tool name.
+/// Exact registered matches always win. Otherwise, an unregistered doubled
+/// `name.name` spelling collapses to registered bare tool `name` (for example
+/// `bash.bash` -> `bash`).
 fn resolve_tool_name<'a>(emitted: &str, tools: &'a [Value]) -> Option<&'a str> {
     if let Some(exact) = registered_tool_name(tools, emitted) {
         return Some(exact);
     }
     let (head, tail) = emitted.split_once('.')?;
-    let registered_head = registered_tool_name(tools, head)?;
-    if tail == head {
-        return Some(registered_head);
-    }
-    let has_namespace_sibling = tools.iter().any(|tool| {
-        tool["function"]["name"]
-            .as_str()
-            .and_then(|name| name.strip_prefix(head))
-            .is_some_and(|rest| rest.starts_with('.'))
-    });
-    if !has_namespace_sibling && registered_tool_name(tools, tail).is_none() {
-        return Some(registered_head);
-    }
-    None
+    (tail == head)
+        .then(|| registered_tool_name(tools, head))
+        .flatten()
 }
 
 fn attribute(value: &str) -> String {
@@ -741,14 +729,12 @@ mod tests {
     }
 
     #[test]
-    fn dotted_bare_tool_names_normalize_and_preserve_parameter_schemas() {
+    fn doubled_bare_tool_names_normalize_and_preserve_parameter_schemas() {
         for (recipient, invoke) in [
             ("lookup", "lookup.lookup"),
             ("lookup.lookup", "lookup.lookup"),
             ("lookup.lookup", "lookup"),
             ("tool", "lookup.lookup"),
-            ("lookup", "lookup.fetch"),
-            ("lookup", "lookup."),
         ] {
             let text = format!(
                 concat!(
@@ -793,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn dotted_normalization_respects_exact_names_siblings_and_distinct_tools() {
+    fn doubled_normalization_preserves_exact_names_and_rejects_other_dotted_spellings() {
         let with_sibling = vec![
             json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
             json!({"type": "function", "function": {"name": "lookup.temperature", "parameters": {"type": "object", "properties": {}}}}),
@@ -807,7 +793,7 @@ mod tests {
         );
         assert!(events.iter().any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "lookup.temperature")));
 
-        // Doubled bare tool name still collapses even when dotted siblings exist.
+        // Doubled bare tool name collapses even when dotted siblings exist.
         let mut p = parser_with_tools(with_sibling.clone());
         let events = feed(
             &mut p,
@@ -816,24 +802,45 @@ mod tests {
         );
         assert!(events.iter().any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "lookup")));
 
-        // Non-doubled suffix is rejected when a dotted sibling exists under `head.`.
-        let mut p = parser_with_tools(with_sibling);
-        assert!(
-            try_feed(
-                &mut p,
-                r#" to=lookup<|message|><atem:function_calls><atem:invoke name="lookup.fetch"></atem:invoke></atem:function_calls>"#,
-                0,
-            )
-            .is_err()
-        );
+        // Single-tool catalogs (as under ToolChoice::Named filtering) must still
+        // reject non-doubled dotted names, trailing dots, multi-dot/whitespace
+        // tails, and mismatched header/invoke pairs.
+        let single_tool = vec![
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        for (recipient, invoke) in [
+            ("lookup", "lookup.temperature"),
+            ("lookup", "lookup.fetch"),
+            ("lookup", "lookup."),
+            ("lookup", "lookup.lookup."),
+            ("lookup", "lookup.lookup.extra"),
+            ("lookup", "lookup. lookup"),
+            ("lookup.alpha", "lookup.beta"),
+            ("tool", "lookup.fetch"),
+            ("tool", "lookup."),
+            ("tool", "weather.lookup"),
+            ("lookup.fetch", "lookup"),
+        ] {
+            let mut p = parser_with_tools(single_tool.clone());
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls>"#
+            );
+            assert!(
+                try_feed(&mut p, &text, 0).is_err(),
+                "expected error for recipient={recipient} invoke={invoke}"
+            );
+        }
 
-        // Distinct registered tool in `tail` or unregistered `head` must not collapse.
+        // Distinct registered tools in `tail` must not collapse either.
         let two_bare = vec![
             json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}),
             json!({"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {}}}}),
         ];
         for (recipient, invoke) in [
             ("bash", "bash.read"),
+            ("bash", "bash.read."),
+            ("bash", "bash.read.extra"),
+            ("bash", "bash. read"),
             ("tool", "bash.read"),
             ("tool", "weather.read"),
             ("bash.read", "bash"),
