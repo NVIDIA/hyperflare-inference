@@ -382,7 +382,20 @@ and matching `(batch, width)` for `MIXED`). Entries turn stale after 30 s
 on the next valid sample (time never turns a measured graph unknown), except that
 a stale `Confirmed` speculative context bin receiving an isolated `> 20%` spike
 (`sample * 5 > prev * 6`) retains the prior duration in `StaleSingleSample` and
-replaces it on a follow-up replay within the freshness window. Packed
+replaces it on a follow-up replay within the freshness window (bypassed on
+occupancy upgrades from under-filled to fuller cohorts). For `SPECULATIVE`
+graphs, each context bin records `(nanos, lanes, tokens)` and guards full-batch
+costs by prepared batch domain (`active_lanes > prev_speculative_batch(batch)`,
+derived from prepared core metadata): out-of-domain executions never overwrite
+an existing in-domain or restored estimate, never trigger sibling clamping or
+funded `RefreshStart`, and never persist; token-under-filled samples never pull
+down a fuller-token estimate; multi-batch persistence requires a near-full
+(`>= 80%` active lanes and full target tokens) rolling median and otherwise
+falls back to the last near-full baseline; and both
+`mark_cold_siblings_stale` and `enforce_monotonic_durations` enforce full
+`(tokens, packed, prefill, drafts)` and occupancy dominance while preventing
+wider priors that undercut a strictly smaller-batch peer from backward-clamping
+narrower siblings. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 

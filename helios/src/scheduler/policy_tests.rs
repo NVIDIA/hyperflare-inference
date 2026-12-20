@@ -15956,3 +15956,55 @@ fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
     );
     s.cancel(po).unwrap();
 }
+
+#[test]
+fn refresh_skips_out_of_domain_speculative_batches_until_concurrency_enters_domain() {
+    let mut s = engine(4, true);
+    let h0 = add(&mut s, 1, 64, 4096);
+    ready(&mut s, &[h0]);
+    for batch in [1usize, 2, 4] {
+        for width in [1usize, 2, 4, 8] {
+            set_cost(&mut s, GraphKind::Speculative, batch, width, (batch as u64 * 4 + width as u64) * MS);
+        }
+        set_cost(&mut s, GraphKind::Decode, batch, 1, (batch as u64 * 20) * MS);
+    }
+    // Advance past TTL, then refresh ONLY B=1 shapes so B=2 and B=4 shapes remain stale.
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(s.now_ns + ttl + MS).unwrap();
+    for width in [1usize, 2, 4, 8] {
+        set_cost(&mut s, GraphKind::Speculative, 1, width, (4 + width as u64) * MS);
+    }
+    for batch in [1usize, 2, 4] {
+        set_cost(&mut s, GraphKind::Decode, batch, 1, (batch as u64 * 20) * MS);
+    }
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    // With C=1, stale B=2 and B=4 speculative shapes are out of domain (1 <= prev_batch),
+    // so RefreshStart must NOT dispatch an under-filled B=2 or B=4 speculative probe.
+    let c1_plan = s.plan().unwrap();
+    assert_eq!(c1_plan.origin, PlanOrigin::Ordinary);
+    assert_eq!(c1_plan.batch_capacity, 1);
+
+    // Once concurrency reaches C=3 (entering B=4's domain: 3 > prev_batch(4)=2),
+    // RefreshStart probes a stale B=4 speculative shape with all 3 active lanes.
+    let h1 = add(&mut s, 2, 64, 4096);
+    let h2 = add(&mut s, 3, 64, 4096);
+    ready(&mut s, &[h1, h2]);
+    // Keep B=2 speculative shapes fresh so only B=4 speculative shapes are stale.
+    for width in [1usize, 2, 4, 8] {
+        set_cost(&mut s, GraphKind::Speculative, 2, width, (8 + width as u64) * MS);
+    }
+    for width in [1usize, 2, 4, 8] {
+        set_cost(&mut s, GraphKind::Speculative, 1, width, (4 + width as u64) * MS);
+    }
+    for batch in [1usize, 2, 4] {
+        set_cost(&mut s, GraphKind::Decode, batch, 1, (batch as u64 * 20) * MS);
+    }
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let c3_plan = s.plan().unwrap();
+    assert!(
+        matches!(c3_plan.origin, PlanOrigin::RefreshStart(key) if key.kind == GraphKind::Speculative && key.batch == 4),
+        "expected RefreshStart on B=4 speculative shape at C=3, got {:?}",
+        c3_plan.origin
+    );
+    assert_eq!(c3_plan.step.lanes.len(), 3);
+}

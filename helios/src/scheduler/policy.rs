@@ -4159,8 +4159,12 @@ impl RequestScheduler {
                     }
                     if candidate.kind == GraphKind::Speculative {
                         let bin = self.active_spec_bin_for_mask(candidate.mask);
-                        if (candidate.cost_key() == ordinary.cost_key()
-                            && Some(bin) == ordinary_spec_bin)
+                        if !self.costs.spec_in_batch_domain(
+                                candidate.batch,
+                                candidate.mask.count_ones() as usize,
+                            )
+                            || (candidate.cost_key() == ordinary.cost_key()
+                                && Some(bin) == ordinary_spec_bin)
                             || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
                             || self.costs.is_fresh_for_spec_bin(target, bin)
                         {

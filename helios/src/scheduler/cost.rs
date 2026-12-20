@@ -83,6 +83,42 @@ const PREFILL_CTX_SCALE: f64 = 4096.0;
 const PREFILL_MAX_UPWARD_EXTRAPOLATION: f64 = 4.0;
 /// Context-length boundary separating shallow (`<64K`) and deep (`>=64K`) speculative decode bins.
 pub(super) const SPEC_DEEP_CONTEXT_THRESHOLD: u64 = 65_536;
+/// Minimum active-lane fill fraction (`80%`) for a multi-batch speculative observation to anchor
+/// persistence or clamp restored/unmeasured narrower siblings. Because the on-disk cost cache
+/// (`~/.cache/flare/scheduler-costs`) is shared across serving launches on the same core and GPU
+/// regardless of `--max-concurrency`, requiring near-full occupancy prevents a concurrency-capped
+/// launch (for example `C=3` on `batch=4`) from persisting partial-batch latency as a full prior.
+const SPEC_NEAR_FULL_MIN_FILL_NUM: usize = 4;
+const SPEC_NEAR_FULL_MIN_FILL_DEN: usize = 5;
+
+fn spec_target_tokens(key: Key) -> usize {
+    if key.packed > 0 {
+        key.packed
+    } else {
+        key.batch.saturating_mul(key.tokens)
+    }
+}
+
+fn spec_is_near_full(key: Key, active_lanes: usize, active_tokens: usize) -> bool {
+    active_lanes.saturating_mul(SPEC_NEAR_FULL_MIN_FILL_DEN)
+        >= key.batch.saturating_mul(SPEC_NEAR_FULL_MIN_FILL_NUM)
+        && active_tokens >= spec_target_tokens(key)
+}
+
+fn spec_is_full_for_persistence_with_prev(
+    key: Key,
+    prev_batch: usize,
+    lanes: usize,
+    tokens: usize,
+) -> bool {
+    if prev_batch > 0 {
+        lanes > prev_batch && spec_is_near_full(key, lanes, tokens)
+    } else if key.batch == 1 {
+        tokens >= spec_target_tokens(key)
+    } else {
+        lanes > 0
+    }
+}
 
 pub(super) fn spec_context_bin_for_pos(max_pos: u64) -> usize {
     usize::from(max_pos >= SPEC_DEEP_CONTEXT_THRESHOLD)
@@ -98,42 +134,105 @@ fn spec_context_bin(step: &ScheduledStep) -> usize {
     spec_context_bin_for_pos(max_pos)
 }
 
+#[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+#[derive(Clone, Copy)]
+struct MonotonicEntry {
+    key: Key,
+    nanos: u64,
+    /// Observed active lanes (`0` when restored/seeded without live occupancy metadata).
+    lanes: usize,
+    /// Observed offered target tokens capped at capacity (`0` when restored/seeded).
+    tokens: usize,
+    /// Whether this entry may serve as a backward-min upper bound for strictly narrower siblings.
+    can_clamp: bool,
+}
+
 /// Enforces monotonic non-decreasing durations per `(kind, batch)` ordered by
 /// `(tokens, packed, prefill, drafts)` via backward-min clamping across positive
-/// (measured) entries satisfying the work dominance order (`a.tokens <= b.tokens &&
-/// a.packed <= b.packed && a.prefill <= b.prefill`). Unmeasured (`0`) entries stay `0`.
+/// (measured) entries satisfying full work dominance (`a.tokens <= b.tokens &&
+/// a.packed <= b.packed && a.prefill <= b.prefill && a.drafts <= b.drafts`).
+///
+/// For `GraphKind::Speculative`, a wider sibling may backward-clamp a narrower
+/// sibling only when:
+/// - `wider.can_clamp` is true (confirmed in-domain observation or eligible prior),
+/// - `wider` does not undercut a strictly smaller-batch speculative peer performing
+///   at most as much work (guarding against under-filled probes in restored caches), and
+/// - `wider`'s execution occupancy dominates `cur`'s (`wider.lanes >= cur.lanes &&
+///   wider.tokens >= cur.tokens` for live pairs; near-full when clamping a seeded
+///   multi-batch prior; restored priors never clamp live measurements).
+/// Unmeasured (`0`) entries stay `0`.
 #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
-fn enforce_monotonic_durations(items: &mut [(Key, u64)]) {
+fn enforce_monotonic_durations(
+    items: &mut [MonotonicEntry],
+    prev_spec_batch: impl Fn(usize) -> usize,
+) {
+    let mut cross_batch_undercut = vec![false; items.len()];
+    for (idx, item) in items.iter().enumerate() {
+        if item.key.kind != GraphKind::Speculative || item.nanos == 0 {
+            continue;
+        }
+        cross_batch_undercut[idx] = items.iter().any(|smaller| {
+            smaller.key.kind == GraphKind::Speculative
+                && smaller.nanos > item.nanos
+                && smaller.key.batch < item.key.batch
+                && smaller.key.tokens <= item.key.tokens
+                && spec_target_tokens(smaller.key) <= spec_target_tokens(item.key)
+                && smaller.key.drafts <= item.key.drafts
+                && smaller.key.prefill <= item.key.prefill
+        });
+    }
     let mut groups: std::collections::HashMap<(GraphKind, usize), Vec<usize>> =
         std::collections::HashMap::new();
-    for (idx, (key, _)) in items.iter().enumerate() {
-        groups.entry((key.kind, key.batch)).or_default().push(idx);
+    for (idx, item) in items.iter().enumerate() {
+        groups.entry((item.key.kind, item.key.batch)).or_default().push(idx);
     }
     for mut group in groups.into_values() {
         group.sort_unstable_by_key(|&idx| {
-            let k = items[idx].0;
+            let k = items[idx].key;
             (k.tokens, k.packed, k.prefill, k.drafts)
         });
         for pos in (0..group.len()).rev() {
             let idx = group[pos];
-            let (cur_key, cur_ns) = items[idx];
-            if cur_ns == 0 {
+            let cur = items[idx];
+            if cur.nanos == 0 {
                 continue;
             }
-            let mut upper = cur_ns;
+            let mut upper = cur.nanos;
             for &wider_idx in &group[(pos + 1)..] {
-                let (wider_key, wider_ns) = items[wider_idx];
-                if wider_ns == 0 {
+                let wider = items[wider_idx];
+                if wider.nanos == 0 || !wider.can_clamp || cross_batch_undercut[wider_idx] {
                     continue;
                 }
-                if cur_key.tokens <= wider_key.tokens
-                    && cur_key.packed <= wider_key.packed
-                    && cur_key.prefill <= wider_key.prefill
+                if !(cur.key.tokens <= wider.key.tokens
+                    && cur.key.packed <= wider.key.packed
+                    && cur.key.prefill <= wider.key.prefill
+                    && cur.key.drafts <= wider.key.drafts)
                 {
-                    upper = upper.min(wider_ns);
+                    continue;
                 }
+                if cur.key.kind == GraphKind::Speculative {
+                    let occupancy_ok = if cur.lanes > 0 && wider.lanes > 0 {
+                        wider.lanes >= cur.lanes && wider.tokens >= cur.tokens
+                    } else if cur.lanes == 0 && wider.lanes > 0 {
+                        let prev_b = prev_spec_batch(wider.key.batch);
+                        spec_is_full_for_persistence_with_prev(
+                            wider.key,
+                            prev_b,
+                            wider.lanes,
+                            wider.tokens,
+                        )
+                    } else if cur.lanes > 0 && wider.lanes == 0 {
+                        false
+                    } else {
+                        true
+                    };
+                    if !occupancy_ok {
+                        continue;
+                    }
+                }
+                upper = upper.min(wider.nanos);
             }
-            items[idx].1 = upper;
+            items[idx].nanos = upper;
         }
     }
 }
@@ -763,13 +862,58 @@ enum ObservationState {
     Confirmed,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SpecSample {
+    nanos: u64,
+    lanes: usize,
+    tokens: usize,
+}
+
+#[derive(Default)]
+struct SpecReplayTimes {
+    ring: Ring9<SpecSample>,
+}
+
+impl SpecReplayTimes {
+    fn observe(&mut self, sample: SpecSample, fresh: bool) -> SpecSample {
+        if !fresh {
+            self.ring.reset();
+        }
+        self.ring.push(sample);
+        let (ordered, len) = self.ring.sorted_by(|a, b| {
+            a.nanos
+                .cmp(&b.nanos)
+                .then_with(|| a.lanes.cmp(&b.lanes))
+                .then_with(|| a.tokens.cmp(&b.tokens))
+        });
+        let middle = len / 2;
+        if len % 2 == 0 {
+            let lo = ordered[middle - 1];
+            let hi = ordered[middle];
+            SpecSample {
+                nanos: ((u128::from(lo.nanos) + u128::from(hi.nanos) + 1) / 2) as u64,
+                lanes: lo.lanes.min(hi.lanes),
+                tokens: lo.tokens.min(hi.tokens),
+            }
+        } else {
+            ordered[middle]
+        }
+    }
+}
+
 struct Estimate {
     nanos: u64,
     replays: ReplayTimes,
     /// Two-bin context stratification for `GraphKind::Speculative`:
     /// index `0` = shallow context (`<64K` tokens), index `1` = deep context (`>=64K` tokens).
-    spec_bins: [ReplayTimes; 2],
+    spec_bins: [SpecReplayTimes; 2],
     spec_bin_nanos: [u64; 2],
+    spec_bin_lanes: [usize; 2],
+    spec_bin_tokens: [usize; 2],
+    spec_bin_in_domain: [bool; 2],
+    /// Most recent near-full (or restored) duration per speculative context bin, retained
+    /// across partial-occupancy traffic for cost-cache persistence.
+    spec_bin_last_full_nanos: [u64; 2],
     spec_bin_observed_at_ns: [u64; 2],
     spec_bin_state: [ObservationState; 2],
     spec_bin_seeded: [bool; 2],
@@ -1145,8 +1289,20 @@ impl ActionCosts {
             estimate.nanos = nanos;
             estimate.replays.observe(nanos, false);
             if key.kind == GraphKind::Speculative {
-                estimate.spec_bins[0].observe(nanos, false);
+                let target_tokens = spec_target_tokens(key);
+                estimate.spec_bins[0].observe(
+                    SpecSample {
+                        nanos,
+                        lanes: key.batch,
+                        tokens: target_tokens,
+                    },
+                    false,
+                );
                 estimate.spec_bin_nanos[0] = nanos;
+                estimate.spec_bin_lanes[0] = key.batch;
+                estimate.spec_bin_tokens[0] = target_tokens;
+                estimate.spec_bin_in_domain[0] = true;
+                estimate.spec_bin_last_full_nanos[0] = nanos;
                 estimate.spec_bin_observed_at_ns[0] = self.now_ns;
                 estimate.spec_bin_state[0] = ObservationState::Confirmed;
                 estimate.spec_bin_seeded[0] = false;
@@ -1193,8 +1349,12 @@ impl ActionCosts {
                 Estimate {
                     nanos: 0,
                     replays: ReplayTimes::default(),
-                    spec_bins: [ReplayTimes::default(), ReplayTimes::default()],
+                    spec_bins: [SpecReplayTimes::default(), SpecReplayTimes::default()],
                     spec_bin_nanos: [0, 0],
+                    spec_bin_lanes: [0, 0],
+                    spec_bin_tokens: [0, 0],
+                    spec_bin_in_domain: [false, false],
+                    spec_bin_last_full_nanos: [0, 0],
                     spec_bin_observed_at_ns: [0, 0],
                     spec_bin_state: [ObservationState::Unmeasured; 2],
                     spec_bin_seeded: [false; 2],
@@ -1249,6 +1409,81 @@ impl ActionCosts {
         Ok(costs)
     }
 
+    /// Largest strictly smaller prepared `Speculative` batch capacity, or `0` when
+    /// `batch` is the smallest prepared speculative batch.
+    pub(super) fn prev_speculative_batch(&self, batch: usize) -> usize {
+        self.batches(GraphKind::Speculative)
+            .iter()
+            .copied()
+            .take_while(|&b| b < batch)
+            .last()
+            .unwrap_or(0)
+    }
+
+    /// True when `active_lanes` belongs to `batch`'s own prepared batch domain
+    /// (cannot fit inside a strictly smaller prepared `Speculative` batch).
+    pub(super) fn spec_in_batch_domain(&self, batch: usize, active_lanes: usize) -> bool {
+        active_lanes > self.prev_speculative_batch(batch)
+    }
+
+    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    fn spec_is_full_for_persistence(&self, key: Key, lanes: usize, tokens: usize) -> bool {
+        spec_is_full_for_persistence_with_prev(key, self.prev_speculative_batch(key.batch), lanes, tokens)
+    }
+
+    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    fn persistent_spec_bin_entry(
+        &self,
+        key: Key,
+        estimate: &Estimate,
+        bin: usize,
+    ) -> MonotonicEntry {
+        let bin_nanos = estimate.spec_bin_nanos[bin];
+        if bin_nanos > 0 {
+            if estimate.spec_bin_seeded[bin] {
+                return MonotonicEntry {
+                    key,
+                    nanos: bin_nanos,
+                    lanes: 0,
+                    tokens: 0,
+                    can_clamp: true,
+                };
+            }
+            let lanes = estimate.spec_bin_lanes[bin];
+            let tokens = estimate.spec_bin_tokens[bin];
+            if self.spec_is_full_for_persistence(key, lanes, tokens) {
+                return MonotonicEntry {
+                    key,
+                    nanos: bin_nanos,
+                    lanes,
+                    tokens,
+                    can_clamp: estimate.spec_bin_in_domain[bin]
+                        && estimate.spec_bin_state[bin] == ObservationState::Confirmed,
+                };
+            }
+            let fallback = estimate.spec_bin_last_full_nanos[bin];
+            return MonotonicEntry {
+                key,
+                nanos: fallback,
+                lanes: 0,
+                tokens: 0,
+                can_clamp: fallback > 0,
+            };
+        }
+        let fallback = if bin == 0 && estimate.spec_bin_nanos[1] == 0 {
+            estimate.nanos
+        } else {
+            0
+        };
+        MonotonicEntry {
+            key,
+            nanos: fallback,
+            lanes: 0,
+            tokens: 0,
+            can_clamp: fallback > 0,
+        }
+    }
+
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
     fn persistent_key(key: Key) -> String {
         format!(
@@ -1266,15 +1501,9 @@ impl ActionCosts {
         if key.kind == GraphKind::Speculative {
             // Keep shallow (`bin 0`, `< 64K`) and deep (`bin 1`, `>= 64K`) context bins separate
             // so a deep-only observation never contaminates the shallow prior across restarts.
-            let shallow = if estimate.spec_bin_nanos[0] > 0 {
-                estimate.spec_bin_nanos[0]
-            } else if estimate.spec_bin_nanos[1] > 0 {
-                0
-            } else {
-                estimate.nanos
-            };
-            let deep = (estimate.spec_bin_nanos[1] > 0).then_some(estimate.spec_bin_nanos[1]);
-            return (shallow, deep, None);
+            let shallow = self.persistent_spec_bin_entry(key, estimate, 0).nanos;
+            let deep_ns = self.persistent_spec_bin_entry(key, estimate, 1).nanos;
+            return (shallow, (deep_ns > 0).then_some(deep_ns), None);
         }
         if estimate.nanos == 0 {
             return (0, None, None);
@@ -1325,26 +1554,45 @@ impl ActionCosts {
 
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
     pub(super) fn retained_durations(&self) -> Vec<RetainedGraphCost> {
-        let mut shallow: Vec<(Key, u64)> = Vec::with_capacity(self.entries.len());
-        let mut deep: Vec<(Key, u64)> = Vec::with_capacity(self.entries.len());
+        let mut shallow: Vec<MonotonicEntry> = Vec::with_capacity(self.entries.len());
+        let mut deep: Vec<MonotonicEntry> = Vec::with_capacity(self.entries.len());
         let mut slopes: Vec<Option<f64>> = Vec::with_capacity(self.entries.len());
         for (key, estimate) in &self.entries {
-            let (base, spec_deep, slope) = self.persistent_duration(*key, estimate);
-            shallow.push((*key, base));
-            deep.push((*key, spec_deep.unwrap_or(0)));
-            slopes.push(slope);
+            if key.kind == GraphKind::Speculative {
+                shallow.push(self.persistent_spec_bin_entry(*key, estimate, 0));
+                deep.push(self.persistent_spec_bin_entry(*key, estimate, 1));
+                slopes.push(None);
+            } else {
+                let (base, _, slope) = self.persistent_duration(*key, estimate);
+                shallow.push(MonotonicEntry {
+                    key: *key,
+                    nanos: base,
+                    lanes: 0,
+                    tokens: 0,
+                    can_clamp: base > 0,
+                });
+                deep.push(MonotonicEntry {
+                    key: *key,
+                    nanos: 0,
+                    lanes: 0,
+                    tokens: 0,
+                    can_clamp: false,
+                });
+                slopes.push(slope);
+            }
         }
-        enforce_monotonic_durations(&mut shallow);
-        enforce_monotonic_durations(&mut deep);
+        let prev_spec = |batch| self.prev_speculative_batch(batch);
+        enforce_monotonic_durations(&mut shallow, prev_spec);
+        enforce_monotonic_durations(&mut deep, prev_spec);
         let mut records: Vec<_> = shallow
             .into_iter()
             .zip(deep)
             .zip(slopes)
-            .map(|(((key, nanos), (_, deep_ns)), slope)| RetainedGraphCost {
-                key: Self::persistent_key(key),
-                nanos,
-                spec_deep_nanos: (deep_ns > 0).then_some(deep_ns),
-                prefill_context_slope_ns: (nanos > 0).then_some(slope).flatten(),
+            .map(|((s, d), slope)| RetainedGraphCost {
+                key: Self::persistent_key(s.key),
+                nanos: s.nanos,
+                spec_deep_nanos: (d.nanos > 0).then_some(d.nanos),
+                prefill_context_slope_ns: (s.nanos > 0).then_some(slope).flatten(),
             })
             .collect();
         records.sort_unstable_by(|a, b| a.key.cmp(&b.key));
@@ -1377,8 +1625,8 @@ impl ActionCosts {
                 return Err("scheduler cost cache does not match the unmeasured graph catalog".into());
             }
         }
-        let mut shallow: Vec<(Key, u64)> = Vec::with_capacity(self.entries.len());
-        let mut deep: Vec<(Key, u64)> = Vec::with_capacity(self.entries.len());
+        let mut shallow: Vec<MonotonicEntry> = Vec::with_capacity(self.entries.len());
+        let mut deep: Vec<MonotonicEntry> = Vec::with_capacity(self.entries.len());
         let mut slopes: Vec<Option<f64>> = Vec::with_capacity(self.entries.len());
         for (key, estimate) in &self.entries {
             let Some(&record) = by_key.get(Self::persistent_key(*key).as_str()) else {
@@ -1392,21 +1640,37 @@ impl ActionCosts {
             {
                 return Err("scheduler cost cache context slope applies only to measured prefill/mixed graphs".into());
             }
-            shallow.push((*key, record.nanos));
-            deep.push((*key, record.spec_deep_nanos.unwrap_or(0)));
+            let deep_ns = record.spec_deep_nanos.unwrap_or(0);
+            shallow.push(MonotonicEntry {
+                key: *key,
+                nanos: record.nanos,
+                lanes: 0,
+                tokens: 0,
+                can_clamp: record.nanos > 0,
+            });
+            deep.push(MonotonicEntry {
+                key: *key,
+                nanos: deep_ns,
+                lanes: 0,
+                tokens: 0,
+                can_clamp: deep_ns > 0,
+            });
             slopes.push(record.prefill_context_slope_ns);
         }
-        enforce_monotonic_durations(&mut shallow);
-        enforce_monotonic_durations(&mut deep);
+        let prev_spec = |batch| self.prev_speculative_batch(batch);
+        enforce_monotonic_durations(&mut shallow, prev_spec);
+        enforce_monotonic_durations(&mut deep, prev_spec);
         let mut restored = 0;
         let mut restored_keys = Vec::new();
         let mut restored_deep_spec = false;
-        for (((key, estimate), (_, nanos)), ((_, deep_ns), slope)) in self
+        for (((key, estimate), s), (d, slope)) in self
             .entries
             .iter_mut()
             .zip(shallow)
             .zip(deep.into_iter().zip(slopes))
         {
+            let nanos = s.nanos;
+            let deep_ns = d.nanos;
             if key.kind == GraphKind::Speculative {
                 if nanos == 0 && deep_ns == 0 {
                     continue;
@@ -1415,6 +1679,10 @@ impl ActionCosts {
                 if nanos != 0 {
                     estimate.nanos = nanos;
                     estimate.spec_bin_nanos[0] = nanos;
+                    estimate.spec_bin_lanes[0] = 0;
+                    estimate.spec_bin_tokens[0] = 0;
+                    estimate.spec_bin_in_domain[0] = true;
+                    estimate.spec_bin_last_full_nanos[0] = nanos;
                     estimate.spec_bin_state[0] = ObservationState::Unmeasured;
                     estimate.spec_bin_seeded[0] = true;
                     estimate.state = ObservationState::Unmeasured;
@@ -1422,6 +1690,10 @@ impl ActionCosts {
                 }
                 if deep_ns != 0 {
                     estimate.spec_bin_nanos[1] = deep_ns;
+                    estimate.spec_bin_lanes[1] = 0;
+                    estimate.spec_bin_tokens[1] = 0;
+                    estimate.spec_bin_in_domain[1] = true;
+                    estimate.spec_bin_last_full_nanos[1] = deep_ns;
                     estimate.spec_bin_state[1] = ObservationState::Unmeasured;
                     estimate.spec_bin_seeded[1] = true;
                     restored_deep_spec = true;
@@ -2410,12 +2682,26 @@ impl ActionCosts {
                 .first()
                 .map_or((step.token_capacity, 0), |lane| (lane.tokens, lane.start_position))
         };
-        let spec_bin = if step.kind == GraphKind::Speculative {
-            spec_context_bin(step)
+        let key = Key::from_step(step);
+        let (spec_bin, spec_occupancy) = if step.kind == GraphKind::Speculative {
+            let target_tokens = spec_target_tokens(key);
+            let (lanes, tokens) = if step.lanes.is_empty() {
+                (key.batch, target_tokens)
+            } else {
+                let lanes = step.lanes.len();
+                let tokens = step
+                    .lanes
+                    .iter()
+                    .map(|lane| lane.tokens)
+                    .sum::<usize>()
+                    .min(target_tokens);
+                (lanes, tokens)
+            };
+            (spec_context_bin(step), (lanes, tokens))
         } else {
-            0
+            (0, (0, 0))
         };
-        self.observe_key_with_prefill(Key::from_step(step), timing, Some(prefill), spec_bin);
+        self.observe_key_with_prefill(key, timing, Some(prefill), spec_bin, spec_occupancy);
     }
 
     fn observe_key_with_prefill(
@@ -2424,6 +2710,7 @@ impl ActionCosts {
         timing: ExecutionTiming,
         prefill: Option<(usize, u64)>,
         spec_bin: usize,
+        spec_occupancy: (usize, usize),
     ) {
         let raw_sample = timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0);
         let Some(raw_sample) = raw_sample else {
@@ -2434,6 +2721,19 @@ impl ActionCosts {
             return;
         }
         if let Some(&index) = self.index.get(&key) {
+            let prev_batch = if key.kind == GraphKind::Speculative {
+                self.prev_speculative_batch(key.batch)
+            } else {
+                0
+            };
+            let target_tokens = if key.kind == GraphKind::Speculative {
+                spec_target_tokens(key)
+            } else {
+                0
+            };
+            let (active_lanes, active_tokens) = spec_occupancy;
+            let in_batch_domain = key.kind == GraphKind::Speculative && active_lanes > prev_batch;
+            let mut skipped = false;
             let (was_measured, is_measured, observed_deep_spec, spec_confirmed) = {
                 let estimate = &mut self.entries[index].1;
                 let was_measured = estimate.is_measured(key.kind);
@@ -2443,24 +2743,58 @@ impl ActionCosts {
                     estimate.fresh(self.now_ns, self.ttl_ns)
                 };
                 let mut observed_deep_spec = false;
-                let mut spec_confirmed: Option<(usize, u64)> = None;
+                let mut spec_confirmed: Option<(usize, u64, usize, usize)> = None;
                 if let Some(model) = estimate.prefill.as_mut() {
                     let (work, start_position) = prefill.unwrap_or((key.tokens, 0));
                     estimate.nanos = model.observe(sample, work, start_position, fresh);
                     estimate.state = ObservationState::Confirmed;
                     estimate.observed_at_ns = self.now_ns;
+                    (was_measured, estimate.is_measured(key.kind), observed_deep_spec, spec_confirmed)
                 } else if key.kind == GraphKind::Speculative {
                     let bin = spec_bin.min(1);
                     let bin_fresh = fresh;
                     let bin_state = estimate.spec_bin_state[bin];
                     let bin_prev = estimate.spec_bin_nanos[bin];
-                    let within_ttl = self
-                        .now_ns
-                        .saturating_sub(estimate.spec_bin_observed_at_ns[bin])
-                        < self.ttl_ns;
-                    let (keep_window, next_state) =
-                        if bin_state == ObservationState::StaleSingleSample
-                            && !estimate.spec_bin_seeded[bin]
+                    let prev_in_domain = estimate.spec_bin_in_domain[bin];
+                    let prev_seeded = estimate.spec_bin_seeded[bin];
+                    let prev_lanes = estimate.spec_bin_lanes[bin];
+                    let prev_tokens = estimate.spec_bin_tokens[bin];
+                    let has_authoritative_prev = bin_prev > 0 && (prev_in_domain || prev_seeded);
+                    // Reject out-of-domain executions (active lanes fit in a strictly smaller
+                    // prepared batch) once an in-domain or restored full-batch estimate exists,
+                    // and reject token-underfilled samples pulling down a fuller-token estimate.
+                    // Cold unmeasured (`bin_prev == 0`) out-of-domain executions still record
+                    // with `spec_bin_in_domain = false` so a cold catalog cannot loop on repeated
+                    // discovery probes, while remaining blocked from clamping siblings,
+                    // persisting to disk, or impeding a subsequent in-domain occupancy upgrade.
+                    let token_underfilled_lower = in_batch_domain
+                        && active_tokens < target_tokens
+                        && bin_prev > 0
+                        && sample < bin_prev
+                        && (prev_tokens > active_tokens
+                            || (prev_seeded && (prev_batch > 0 || key.batch == 1)));
+                    if (!in_batch_domain && has_authoritative_prev) || token_underfilled_lower {
+                        skipped = true;
+                        (was_measured, was_measured, false, None)
+                    } else {
+                        let within_ttl = self
+                            .now_ns
+                            .saturating_sub(estimate.spec_bin_observed_at_ns[bin])
+                            < self.ttl_ns;
+                        let occupancy_upgrade = in_batch_domain
+                            && bin_prev > 0
+                            && !prev_seeded
+                            && (!prev_in_domain
+                                || (prev_tokens > 0
+                                    && prev_tokens < target_tokens
+                                    && active_tokens > prev_tokens)
+                                || (prev_lanes > 0
+                                    && active_lanes.saturating_mul(4)
+                                        > prev_lanes.saturating_mul(5)));
+                        let (keep_window, next_state) = if occupancy_upgrade {
+                            (false, ObservationState::SingleSample)
+                        } else if bin_state == ObservationState::StaleSingleSample
+                            && !prev_seeded
                             && within_ttl
                         {
                             (false, ObservationState::Confirmed)
@@ -2475,44 +2809,93 @@ impl ActionCosts {
                         } else {
                             (true, ObservationState::Confirmed)
                         };
-                    // Require a follow-up confirmation before an isolated post-TTL >20% spike
-                    // displaces a previously measured speculative duration.
-                    let post_ttl_spike = bin_state == ObservationState::Confirmed
-                        && !bin_fresh
-                        && bin_prev > 0
-                        && u128::from(sample) * 5 > u128::from(bin_prev) * 6;
-                    let (nanos, state) = if post_ttl_spike {
-                        (bin_prev, ObservationState::StaleSingleSample)
-                    } else {
-                        (estimate.spec_bins[bin].observe(sample, keep_window), next_state)
-                    };
-                    estimate.spec_bin_nanos[bin] = nanos;
-                    estimate.spec_bin_observed_at_ns[bin] = self.now_ns;
-                    estimate.spec_bin_state[bin] = state;
-                    estimate.spec_bin_seeded[bin] = false;
-                    estimate.last_spec_bin = bin;
-                    if bin == 0 {
-                        estimate.nanos = estimate.spec_bin_nanos[0];
-                        estimate.state = estimate.spec_bin_state[0];
-                        estimate.observed_at_ns = self.now_ns;
-                        estimate.seeded = false;
-                    } else {
-                        observed_deep_spec = true;
-                    }
-                    if estimate.spec_bin_state[bin] == ObservationState::Confirmed {
-                        spec_confirmed = Some((bin, estimate.spec_bin_nanos[bin]));
+                        // Require a follow-up confirmation before an isolated post-TTL >20% spike
+                        // displaces a previously measured speculative duration (skipped on occupancy
+                        // upgrades where higher lane/token fill legitimately takes longer).
+                        let post_ttl_spike = !occupancy_upgrade
+                            && bin_state == ObservationState::Confirmed
+                            && !bin_fresh
+                            && bin_prev > 0
+                            && u128::from(sample) * 5 > u128::from(bin_prev) * 6;
+                        let (median, state) = if post_ttl_spike {
+                            (
+                                SpecSample {
+                                    nanos: bin_prev,
+                                    lanes: prev_lanes,
+                                    tokens: prev_tokens,
+                                },
+                                ObservationState::StaleSingleSample,
+                            )
+                        } else {
+                            (
+                                estimate.spec_bins[bin].observe(
+                                    SpecSample {
+                                        nanos: sample,
+                                        lanes: active_lanes,
+                                        tokens: active_tokens,
+                                    },
+                                    keep_window,
+                                ),
+                                next_state,
+                            )
+                        };
+                        estimate.spec_bin_nanos[bin] = median.nanos;
+                        estimate.spec_bin_lanes[bin] = median.lanes;
+                        estimate.spec_bin_tokens[bin] = median.tokens;
+                        if !post_ttl_spike {
+                            estimate.spec_bin_in_domain[bin] = in_batch_domain;
+                            if spec_is_full_for_persistence_with_prev(
+                                key,
+                                prev_batch,
+                                median.lanes,
+                                median.tokens,
+                            ) {
+                                estimate.spec_bin_last_full_nanos[bin] = median.nanos;
+                            }
+                        }
+                        estimate.spec_bin_observed_at_ns[bin] = self.now_ns;
+                        estimate.spec_bin_state[bin] = state;
+                        estimate.spec_bin_seeded[bin] = false;
+                        estimate.last_spec_bin = bin;
+                        if bin == 0 {
+                            estimate.nanos = estimate.spec_bin_nanos[0];
+                            estimate.state = estimate.spec_bin_state[0];
+                            estimate.observed_at_ns = self.now_ns;
+                            estimate.seeded = false;
+                        } else {
+                            observed_deep_spec = true;
+                        }
+                        if estimate.spec_bin_state[bin] == ObservationState::Confirmed
+                            && estimate.spec_bin_in_domain[bin]
+                        {
+                            spec_confirmed = Some((
+                                bin,
+                                estimate.spec_bin_nanos[bin],
+                                estimate.spec_bin_lanes[bin],
+                                estimate.spec_bin_tokens[bin],
+                            ));
+                        }
+                        (
+                            was_measured,
+                            estimate.is_measured(key.kind),
+                            observed_deep_spec,
+                            spec_confirmed,
+                        )
                     }
                 } else {
                     estimate.nanos = estimate.replays.observe(sample, fresh);
                     estimate.state = ObservationState::Confirmed;
                     estimate.observed_at_ns = self.now_ns;
                     estimate.seeded = false;
+                    (was_measured, estimate.is_measured(key.kind), observed_deep_spec, spec_confirmed)
                 }
-                if estimate.prefill.is_some() {
-                    estimate.seeded = false;
-                }
-                (was_measured, estimate.is_measured(key.kind), observed_deep_spec, spec_confirmed)
             };
+            if skipped {
+                return;
+            }
+            if self.entries[index].1.prefill.is_some() {
+                self.entries[index].1.seeded = false;
+            }
             if observed_deep_spec {
                 self.has_deep_spec_costs = true;
             }
@@ -2521,8 +2904,8 @@ impl ActionCosts {
             if is_measured {
                 self.reset_cold_seed_for(key);
             }
-            if let Some((bin, warm_nanos)) = spec_confirmed {
-                self.mark_cold_siblings_stale(key, warm_nanos, bin);
+            if let Some((bin, warm_nanos, warm_lanes, warm_tokens)) = spec_confirmed {
+                self.mark_cold_siblings_stale(key, warm_nanos, bin, warm_lanes, warm_tokens);
             }
             self.refresh_packed_durations();
             if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
@@ -2533,11 +2916,25 @@ impl ActionCosts {
     }
 
     /// Marks dominated single-sample speculative siblings (`tokens <= warm.tokens &&
-    /// packed <= warm.packed`) stale when slower than a confirmed sibling, and invalidates
-    /// confirmed strictly narrower siblings that are >5% slower (`*20 > *21`) than a confirmed
-    /// wider sibling in the same batch and context bin with immediate upper-bound clamping.
+    /// packed <= warm.packed && drafts <= warm.drafts`) stale when slower than a confirmed
+    /// sibling, and invalidates confirmed strictly narrower siblings that are >5% slower
+    /// (`*20 > *21`) than a confirmed wider sibling in the same batch and context bin with
+    /// immediate upper-bound clamping. Only in-domain executions whose occupancy dominates
+    /// the narrower sibling's observed occupancy (or near-full executions when clamping a
+    /// seeded/unmeasured multi-batch prior) may clamp narrower siblings.
     /// Strictly wider siblings are never marked anomalous for being slower than narrower ones.
-    fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64, bin: usize) {
+    fn mark_cold_siblings_stale(
+        &mut self,
+        warm_key: Key,
+        warm_nanos: u64,
+        bin: usize,
+        warm_lanes: usize,
+        warm_tokens: usize,
+    ) {
+        let prev_batch = self.prev_speculative_batch(warm_key.batch);
+        if warm_lanes <= prev_batch {
+            return;
+        }
         let Ok(batch_pos) = self
             .spec_entries_by_batch
             .binary_search_by_key(&warm_key.batch, |(batch, _)| *batch)
@@ -2546,15 +2943,31 @@ impl ActionCosts {
         };
         let now_ns = self.now_ns;
         let ttl_ns = self.ttl_ns;
+        let warm_full_for_persistence =
+            spec_is_full_for_persistence_with_prev(warm_key, prev_batch, warm_lanes, warm_tokens);
         let mut touched_deep = false;
         for &idx in &self.spec_entries_by_batch[batch_pos].1 {
             let (other_key, other) = &mut self.entries[idx];
             if *other_key == warm_key {
                 continue;
             }
-            let strictly_narrower = other_key.tokens <= warm_key.tokens
+            let dominated_work = other_key.tokens <= warm_key.tokens
                 && other_key.packed <= warm_key.packed
-                && (other_key.tokens < warm_key.tokens || other_key.packed < warm_key.packed);
+                && other_key.drafts <= warm_key.drafts;
+            let strictly_narrower = dominated_work
+                && (other_key.tokens < warm_key.tokens
+                    || other_key.packed < warm_key.packed
+                    || other_key.drafts < warm_key.drafts);
+            let other_lanes = other.spec_bin_lanes[bin];
+            let other_tokens = other.spec_bin_tokens[bin];
+            let occupancy_dominates = if other_lanes > 0 {
+                warm_lanes >= other_lanes && warm_tokens >= other_tokens
+            } else {
+                warm_full_for_persistence
+            };
+            if !occupancy_dominates {
+                continue;
+            }
             if !other.spec_bin_fresh(bin, now_ns, ttl_ns) {
                 if strictly_narrower && other.spec_nanos_for_bin(bin) > warm_nanos {
                     let live_stale_recheck = other.spec_bin_state[bin]
@@ -2562,15 +2975,31 @@ impl ActionCosts {
                         && !other.spec_bin_seeded[bin]
                         && now_ns.saturating_sub(other.spec_bin_observed_at_ns[bin]) < ttl_ns;
                     other.spec_bin_nanos[bin] = warm_nanos;
+                    if warm_full_for_persistence
+                        && (other.spec_bin_last_full_nanos[bin] == 0
+                            || other.spec_bin_last_full_nanos[bin] > warm_nanos)
+                    {
+                        other.spec_bin_last_full_nanos[bin] = warm_nanos;
+                    }
                     if !live_stale_recheck {
-                        other.spec_bin_seeded[bin] = true;
+                        if warm_full_for_persistence {
+                            other.spec_bin_lanes[bin] = 0;
+                            other.spec_bin_tokens[bin] = 0;
+                            other.spec_bin_seeded[bin] = true;
+                        } else {
+                            other.spec_bin_lanes[bin] = warm_lanes;
+                            other.spec_bin_tokens[bin] =
+                                warm_tokens.min(spec_target_tokens(*other_key));
+                            other.spec_bin_seeded[bin] = false;
+                        }
+                        other.spec_bin_in_domain[bin] = true;
                         other.spec_bin_state[bin] = ObservationState::Unmeasured;
                         other.spec_bin_observed_at_ns[bin] = 0;
                     }
                     if bin == 0 {
                         other.nanos = warm_nanos;
                         if !live_stale_recheck {
-                            other.seeded = true;
+                            other.seeded = warm_full_for_persistence;
                             other.state = ObservationState::Unmeasured;
                             other.observed_at_ns = 0;
                         }
@@ -2582,11 +3011,7 @@ impl ActionCosts {
             }
             let other_nanos = other.spec_bin_nanos[bin];
             let anomalous = match other.spec_bin_state[bin] {
-                ObservationState::SingleSample => {
-                    other_key.tokens <= warm_key.tokens
-                        && other_key.packed <= warm_key.packed
-                        && other_nanos > warm_nanos
-                }
+                ObservationState::SingleSample => dominated_work && other_nanos > warm_nanos,
                 ObservationState::Confirmed if strictly_narrower => {
                     u128::from(other_nanos) * 20 > u128::from(warm_nanos) * 21
                 }
@@ -2596,6 +3021,10 @@ impl ActionCosts {
                 other.spec_bin_state[bin] = ObservationState::StaleSingleSample;
                 if strictly_narrower && other_nanos > warm_nanos {
                     other.spec_bin_nanos[bin] = warm_nanos;
+                    if warm_full_for_persistence && other.spec_bin_last_full_nanos[bin] > warm_nanos
+                    {
+                        other.spec_bin_last_full_nanos[bin] = warm_nanos;
+                    }
                 }
                 if bin == 0 {
                     other.state = other.spec_bin_state[0];
@@ -4959,5 +5388,670 @@ mod tests {
             .find(|r| r.key == "TerminalPrefill:1:0:1024:0:0")
             .unwrap();
         assert_eq!(t1024_saved.nanos, 6 * MS);
+    }
+
+    #[test]
+    fn underfilled_speculative_probes_do_not_poison_or_backward_clamp_full_batch_costs() {
+        const TTL: u64 = 30_000_000_000;
+        let make_spec = |name: &str, batch: usize, drafts: usize, width: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+                output_bindings: vec![],
+                grammar_delivery: false,
+            }
+        };
+        let make_step = |batch: usize,
+                         drafts: usize,
+                         width: usize,
+                         packed: usize,
+                         active_lanes: usize,
+                         tokens_per_lane: usize,
+                         pos: u64| ScheduledStep {
+            draft_tokens: drafts,
+            kind: GraphKind::Speculative,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            mixed: None,
+            lanes: (0..active_lanes)
+                .map(|slot| super::super::ScheduledLane {
+                    request: super::super::RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    start_position: pos,
+                    tokens: tokens_per_lane,
+                })
+                .collect(),
+            requires_feedback: false,
+        };
+        let graphs = vec![
+            make_spec("tree1x8", 1, 7, 8, 8),
+            make_spec("s2x8", 2, 7, 8, 16),
+            make_spec("s4x1", 4, 0, 1, 4),
+            make_spec("s4d6p7", 4, 6, 8, 7),
+            make_spec("s4d7p8", 4, 7, 8, 8),
+            make_spec("s4d7p16", 4, 7, 8, 16),
+            make_spec("s4d7p28", 4, 7, 8, 28),
+            make_spec("s4d7p32", 4, 7, 8, 32),
+            make_spec("s32d7p128", 32, 7, 8, 128),
+            make_spec("s64x1", 64, 0, 1, 64),
+            make_spec("s64d7p96", 64, 7, 8, 96),
+            make_spec("s64d7p111", 64, 7, 8, 111),
+            make_spec("s64d7p128", 64, 7, 8, 128),
+        ];
+
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        // 1. Establish full-batch baseline costs across B=1, B=4, B=32, B=64.
+        let s1_8 = make_step(1, 7, 8, 8, 1, 8, 1_024);
+        let s4_7 = make_step(4, 6, 8, 7, 4, 7, 1_024);
+        let s4_8 = make_step(4, 7, 8, 8, 4, 8, 1_024);
+        let s4_16 = make_step(4, 7, 8, 16, 4, 8, 1_024);
+        let s4_28 = make_step(4, 7, 8, 28, 4, 8, 1_024);
+        let s32_128 = make_step(32, 7, 8, 128, 32, 8, 1_024);
+        let s64_x1 = make_step(64, 0, 1, 64, 60, 1, 1_024);
+        let s64_96 = make_step(64, 7, 8, 96, 60, 8, 1_024);
+        let s64_111 = make_step(64, 7, 8, 111, 60, 8, 1_024);
+        let s64_128 = make_step(64, 7, 8, 128, 60, 8, 1_024);
+
+        for (step, ns) in [
+            (&s1_8, 6_610_000u64),
+            (&s4_7, 7_630_000),
+            (&s4_8, 8_020_000),
+            (&s4_16, 10_970_000),
+            (&s4_28, 14_110_000),
+            (&s32_128, 33_420_000),
+            (&s64_x1, 21_840_000),
+            (&s64_96, 29_680_000),
+            (&s64_111, 31_650_000),
+            (&s64_128, 34_890_000),
+        ] {
+            costs.observe(step, make_test_timing(ns));
+            costs.observe(step, make_test_timing(ns));
+        }
+
+        let k4_7 = super::Key::from_step(&s4_7);
+        let k4_8 = super::Key::from_step(&s4_8);
+        let k4_16 = super::Key::from_step(&s4_16);
+        let k4_28 = super::Key::from_step(&s4_28);
+        let k64_x1 = super::Key::from_step(&s64_x1);
+        let k64_96 = super::Key::from_step(&s64_96);
+        let k64_111 = super::Key::from_step(&s64_111);
+        let k64_128 = super::Key::from_step(&s64_128);
+
+        // 2. Out-of-domain C=1 probes after TTL expiry must NOT overwrite B=4 or B=64 estimates
+        //    and must NOT backward-clamp Speculative:4:6:8:0:7 below tree1x8 (6.61 ms).
+        costs.advance_to(TTL + 5_000, TTL);
+        let c1_on_4_7 = make_step(4, 6, 8, 7, 1, 7, 1_024);
+        let c1_on_4_8 = make_step(4, 7, 8, 8, 1, 8, 1_024);
+        let c1_on_4_28 = make_step(4, 7, 8, 28, 1, 8, 1_024);
+        let c1_on_64_x1 = make_step(64, 0, 1, 64, 1, 1, 1_024);
+        for _ in 0..3 {
+            costs.observe(&c1_on_4_7, make_test_timing(6_200_000));
+            costs.observe(&c1_on_4_8, make_test_timing(6_100_000));
+            costs.observe(&c1_on_4_28, make_test_timing(7_870_000));
+            costs.observe(&c1_on_64_x1, make_test_timing(8_390_000));
+        }
+        assert_eq!(costs.duration_for_spec_bin(k4_7, 0), Some(7_630_000));
+        assert_eq!(costs.duration_for_spec_bin(k4_8, 0), Some(8_020_000));
+        assert_eq!(costs.duration_for_spec_bin(k4_16, 0), Some(10_970_000));
+        assert_eq!(costs.duration_for_spec_bin(k4_28, 0), Some(14_110_000));
+        assert_eq!(costs.duration_for_spec_bin(k64_x1, 0), Some(21_840_000));
+
+        // 3. Out-of-domain C=1 deep probes on unmeasured deep bin 1 must NOT backward-clamp
+        //    siblings and must NOT persist into retained_durations().
+        let c1_deep_4_8 = make_step(4, 7, 8, 8, 1, 8, 80_000);
+        costs.observe(&c1_deep_4_8, make_test_timing(4_790_000));
+        costs.observe(&c1_deep_4_8, make_test_timing(4_790_000));
+        assert_eq!(
+            costs.duration_for_spec_bin(k4_7, 1),
+            Some(7_630_000),
+            "out-of-domain C=1 deep probe on 4:7:8:0:8 must not clamp 4:6:8:0:7 deep fallback"
+        );
+        let saved_after_c1 = costs.retained_durations();
+        let rec_4_8 = saved_after_c1.iter().find(|r| r.key == "Speculative:4:7:8:0:8").unwrap();
+        assert_eq!(
+            rec_4_8.spec_deep_nanos, None,
+            "out-of-domain-only deep observation must not persist as a full-batch deep prior"
+        );
+
+        // 4. Partial in-domain B=64 ramp-down (35 lanes, 25.84 ms) on 64:7:8:0:128 must NOT
+        //    backward-clamp 64:7:8:0:96 (29.68 ms) or 64:7:8:0:111 (31.65 ms) live or on save,
+        //    and retained_durations() preserves 64:7:8:0:128's near-full 34.89 ms baseline.
+        let s64_128_partial = make_step(64, 7, 8, 128, 35, 8, 1_024);
+        costs.observe(&s64_128_partial, make_test_timing(25_840_000));
+        costs.observe(&s64_128_partial, make_test_timing(25_840_000));
+        assert_eq!(costs.duration_for_spec_bin(k64_128, 0), Some(25_840_000));
+        assert_eq!(
+            costs.duration_for_spec_bin(k64_96, 0),
+            Some(29_680_000),
+            "35-lane B=64 execution must not backward-clamp 60-lane 64:7:8:0:96"
+        );
+        assert_eq!(
+            costs.duration_for_spec_bin(k64_111, 0),
+            Some(31_650_000),
+            "35-lane B=64 execution must not backward-clamp 60-lane 64:7:8:0:111"
+        );
+        let saved_after_partial = costs.retained_durations();
+        assert_eq!(
+            saved_after_partial.iter().find(|r| r.key == "Speculative:64:7:8:0:96").unwrap().nanos,
+            29_680_000
+        );
+        assert_eq!(
+            saved_after_partial.iter().find(|r| r.key == "Speculative:64:7:8:0:111").unwrap().nanos,
+            31_650_000
+        );
+        assert_eq!(
+            saved_after_partial.iter().find(|r| r.key == "Speculative:64:7:8:0:128").unwrap().nanos,
+            34_890_000,
+            "partial-occupancy B=64 window must fall back to last near-full baseline on persistence"
+        );
+
+        // 5. Occupancy upgrade (35 -> 60 lanes) immediately discards the under-filled 25.84 ms
+        //    window and accepts 34.89 ms (+35%) without post_ttl_spike rejection.
+        costs.advance_to(2 * TTL + 10_000, TTL);
+        costs.observe(&s64_128, make_test_timing(34_890_000));
+        assert_eq!(costs.duration_for_spec_bin(k64_128, 0), Some(34_890_000));
+
+        // 6. Token-underfilled tail on B=1 (2 tokens before EOS) must not pull down 8-token tree1x8.
+        let s1_8_tail = make_step(1, 7, 8, 8, 1, 2, 1_024);
+        costs.observe(&s1_8_tail, make_test_timing(4_100_000));
+        assert_eq!(costs.duration_for_spec_bin(super::Key::from_step(&s1_8), 0), Some(6_610_000));
+    }
+
+    #[test]
+    fn restore_durations_blocks_cross_batch_undercut_backward_clamping() {
+        let make_spec = |name: &str, batch: usize, drafts: usize, width: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+                output_bindings: vec![],
+                grammar_delivery: false,
+            }
+        };
+        let graphs = vec![
+            make_spec("tree1x8", 1, 7, 8, 8),
+            make_spec("s4d6p7", 4, 6, 8, 7),
+            make_spec("s4d7p8", 4, 7, 8, 8),
+            make_spec("s32d7p128", 32, 7, 8, 128),
+            make_spec("s64d7p96", 64, 7, 8, 96),
+            make_spec("s64d7p111", 64, 7, 8, 111),
+            make_spec("s64d7p128", 64, 7, 8, 128),
+        ];
+        let mut records = ActionCosts::prepared(&graphs, 8).unwrap().retained_durations();
+        for rec in &mut records {
+            match rec.key.as_str() {
+                "Speculative:1:7:8:0:8" => {
+                    rec.nanos = 7_190_000;
+                    rec.spec_deep_nanos = Some(7_030_000);
+                }
+                "Speculative:4:6:8:0:7" => {
+                    rec.nanos = 7_630_000;
+                    rec.spec_deep_nanos = Some(7_460_000);
+                }
+                // Poisoned under-filled B=4 wider entry undercutting B=1:
+                "Speculative:4:7:8:0:8" => {
+                    rec.nanos = 6_760_000;
+                    rec.spec_deep_nanos = Some(4_790_000);
+                }
+                "Speculative:32:7:8:0:128" => {
+                    rec.nanos = 31_410_000;
+                    rec.spec_deep_nanos = Some(20_800_000);
+                }
+                "Speculative:64:7:8:0:96" => {
+                    rec.nanos = 29_680_000;
+                    rec.spec_deep_nanos = Some(19_500_000);
+                }
+                "Speculative:64:7:8:0:111" => {
+                    rec.nanos = 31_650_000;
+                    rec.spec_deep_nanos = Some(21_000_000);
+                }
+                // Poisoned under-filled B=64 wider entry undercutting B=32:
+                "Speculative:64:7:8:0:128" => {
+                    rec.nanos = 25_840_000;
+                    rec.spec_deep_nanos = Some(17_090_000);
+                }
+                _ => {}
+            }
+        }
+        let mut restored = ActionCosts::prepared(&graphs, 8).unwrap();
+        restored.restore_durations(&records).unwrap();
+        let after = restored.retained_durations();
+        let find = |k: &str| after.iter().find(|r| r.key == k).unwrap();
+        // 4:6:8:0:7 must NOT be backward-clamped down to 4:7:8:0:8's undercut values.
+        assert_eq!(find("Speculative:4:6:8:0:7").nanos, 7_630_000);
+        assert_eq!(find("Speculative:4:6:8:0:7").spec_deep_nanos, Some(7_460_000));
+        // 64:7:8:0:96 and 64:7:8:0:111 must NOT be backward-clamped down to 25.84 ms / 17.09 ms.
+        assert_eq!(find("Speculative:64:7:8:0:96").nanos, 29_680_000);
+        assert_eq!(find("Speculative:64:7:8:0:111").nanos, 31_650_000);
+        assert_eq!(find("Speculative:64:7:8:0:96").spec_deep_nanos, Some(19_500_000));
+        assert_eq!(find("Speculative:64:7:8:0:111").spec_deep_nanos, Some(21_000_000));
+        // Round-trip idempotence holds on restored records.
+        assert_eq!(after, records);
+    }
+
+    #[test]
+    fn spec_bin_last_full_nanos_requires_near_full_median_not_single_incoming_sample() {
+        const TTL: u64 = 30_000_000_000;
+        let make_spec = |name: &str, batch: usize, drafts: usize, width: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+                output_bindings: vec![],
+                grammar_delivery: false,
+            }
+        };
+        let make_step = |batch: usize, active_lanes: usize| ScheduledStep {
+            draft_tokens: 7,
+            kind: GraphKind::Speculative,
+            batch_capacity: batch,
+            token_capacity: 8,
+            packed_token_capacity: 128,
+            mixed: None,
+            lanes: (0..active_lanes)
+                .map(|slot| super::super::ScheduledLane {
+                    request: super::super::RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    start_position: 1_024,
+                    tokens: 8,
+                })
+                .collect(),
+            requires_feedback: false,
+        };
+        let graphs = vec![
+            make_spec("s32d7p128", 32, 7, 8, 128),
+            make_spec("s64d7p128", 64, 7, 8, 128),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        // Establish a near-full baseline (60/64 lanes, 35 ms) in spec_bin_last_full_nanos.
+        let s64_full = make_step(64, 60);
+        costs.observe(&s64_full, make_test_timing(35_000_000));
+        costs.observe(&s64_full, make_test_timing(35_000_000));
+
+        // After TTL expiry, collect five 45-lane partial-occupancy samples (28 ms).
+        costs.advance_to(TTL + 5_000, TTL);
+        let s64_45 = make_step(64, 45);
+        for _ in 0..5 {
+            costs.observe(&s64_45, make_test_timing(28_000_000));
+        }
+
+        // Feed one 52-lane near-full sample (52/64 = 81.25% >= 80%, while 52*4 <= 45*5 so
+        // occupancy_upgrade is false and keep_window is true). The 6-sample rolling median
+        // stays at 28 ms / 45 lanes; spec_bin_last_full_nanos must retain the 35 ms baseline.
+        let s64_52 = make_step(64, 52);
+        costs.observe(&s64_52, make_test_timing(34_000_000));
+        assert_eq!(costs.duration_for_spec_bin(super::Key::from_step(&s64_full), 0), Some(28_000_000));
+        let saved = costs.retained_durations();
+        assert_eq!(
+            saved.iter().find(|r| r.key == "Speculative:64:7:8:0:128").unwrap().nanos,
+            35_000_000,
+            "single near-full incoming sample must not overwrite last_full_nanos with a partial median"
+        );
+    }
+
+    #[test]
+    fn cross_batch_undercut_handles_rectangular_and_ragged_speculative_peers() {
+        let make_spec = |name: &str, batch: usize, drafts: usize, width: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+                output_bindings: vec![],
+                grammar_delivery: false,
+            }
+        };
+        // Case 1: rectangular B=1 (packed == 0, target 8 tokens) vs ragged B=4 (packed == 8).
+        let graphs_rect_small = vec![
+            make_spec("rect1x8", 1, 7, 8, 0),
+            make_spec("rag4d6p7", 4, 6, 8, 7),
+            make_spec("rag4d7p8", 4, 7, 8, 8),
+        ];
+        let mut records_1 = ActionCosts::prepared(&graphs_rect_small, 8)
+            .unwrap()
+            .retained_durations();
+        for rec in &mut records_1 {
+            match rec.key.as_str() {
+                "Speculative:1:7:8:0:0" => rec.nanos = 7_200_000,
+                "Speculative:4:6:8:0:7" => rec.nanos = 7_600_000,
+                // Under-filled ragged B=4 undercuts rectangular B=1:
+                "Speculative:4:7:8:0:8" => rec.nanos = 6_500_000,
+                _ => {}
+            }
+        }
+        let mut restored_1 = ActionCosts::prepared(&graphs_rect_small, 8).unwrap();
+        restored_1.restore_durations(&records_1).unwrap();
+        let after_1 = restored_1.retained_durations();
+        assert_eq!(
+            after_1.iter().find(|r| r.key == "Speculative:4:6:8:0:7").unwrap().nanos,
+            7_600_000,
+            "ragged B=4 undercutting rectangular B=1 must not backward-clamp narrower B=4 sibling"
+        );
+
+        // Case 2: ragged B=1 (packed == 8, target 8 tokens) vs rectangular B=4 (packed == 0, target 32 tokens).
+        let graphs_rag_small = vec![
+            make_spec("rag1x8", 1, 7, 8, 8),
+            make_spec("rect4d6", 4, 6, 8, 0),
+            make_spec("rect4d7", 4, 7, 8, 0),
+        ];
+        let mut records_2 = ActionCosts::prepared(&graphs_rag_small, 8)
+            .unwrap()
+            .retained_durations();
+        for rec in &mut records_2 {
+            match rec.key.as_str() {
+                "Speculative:1:7:8:0:8" => rec.nanos = 7_200_000,
+                "Speculative:4:6:8:0:0" => rec.nanos = 14_000_000,
+                // Under-filled rectangular B=4 undercuts ragged B=1:
+                "Speculative:4:7:8:0:0" => rec.nanos = 6_500_000,
+                _ => {}
+            }
+        }
+        let mut restored_2 = ActionCosts::prepared(&graphs_rag_small, 8).unwrap();
+        restored_2.restore_durations(&records_2).unwrap();
+        let after_2 = restored_2.retained_durations();
+        assert_eq!(
+            after_2.iter().find(|r| r.key == "Speculative:4:6:8:0:0").unwrap().nanos,
+            14_000_000,
+            "rectangular B=4 undercutting ragged B=1 must not backward-clamp narrower B=4 sibling"
+        );
+    }
+
+    #[test]
+    fn partial_in_domain_sibling_clamp_preserves_last_full_baseline_for_persistence() {
+        const TTL: u64 = 30_000_000_000;
+        let make_spec = |name: &str, batch: usize, drafts: usize, width: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+                output_bindings: vec![],
+                grammar_delivery: false,
+            }
+        };
+        let make_step = |packed: usize, active_lanes: usize, pos: u64| ScheduledStep {
+            draft_tokens: 7,
+            kind: GraphKind::Speculative,
+            batch_capacity: 64,
+            token_capacity: 8,
+            packed_token_capacity: packed,
+            mixed: None,
+            lanes: (0..active_lanes)
+                .map(|slot| super::super::ScheduledLane {
+                    request: super::super::RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    start_position: pos,
+                    tokens: 8,
+                })
+                .collect(),
+            requires_feedback: false,
+        };
+        let graphs = vec![
+            make_spec("s32d7p128", 32, 7, 8, 128),
+            make_spec("s64d7p96", 64, 7, 8, 96),
+            make_spec("s64d7p128", 64, 7, 8, 128),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        // Establish 60-lane near-full shallow baselines in spec_bin_last_full_nanos.
+        let s64_96_60 = make_step(96, 60, 1_024);
+        let s64_128_60 = make_step(128, 60, 1_024);
+        let k64_96 = super::Key::from_step(&s64_96_60);
+        for (step, ns) in [(&s64_96_60, 35_000_000u64), (&s64_128_60, 36_000_000)] {
+            costs.observe(step, make_test_timing(ns));
+            costs.observe(step, make_test_timing(ns));
+        }
+
+        // Case 1 (fresh sibling): after TTL, measure both shapes at 40 lanes (in-domain > 32,
+        // but 62.5% < 80% near-full threshold). 64:7:8:0:128 at 25 ms (>5% faster than 28 ms)
+        // clamps live 64:7:8:0:96 to 25 ms, while spec_bin_last_full_nanos and persistence
+        // retain the 60-lane 35 ms baseline.
+        costs.advance_to(TTL + 5_000, TTL);
+        let s64_96_40 = make_step(96, 40, 1_024);
+        let s64_128_40 = make_step(128, 40, 1_024);
+        costs.observe(&s64_96_40, make_test_timing(28_000_000));
+        costs.observe(&s64_96_40, make_test_timing(28_000_000));
+        costs.observe(&s64_128_40, make_test_timing(25_000_000));
+        costs.observe(&s64_128_40, make_test_timing(25_000_000));
+
+        assert_eq!(costs.duration_for_spec_bin(k64_96, 0), Some(25_000_000));
+        assert_eq!(costs.entry(k64_96).unwrap().spec_bin_last_full_nanos[0], 35_000_000);
+        let saved_fresh = costs.retained_durations();
+        assert_eq!(
+            saved_fresh.iter().find(|r| r.key == "Speculative:64:7:8:0:96").unwrap().nanos,
+            35_000_000,
+            "fresh 40-lane sibling clamp must retain 60-lane last_full baseline on persistence"
+        );
+        assert_eq!(
+            saved_fresh.iter().find(|r| r.key == "Speculative:64:7:8:0:128").unwrap().nanos,
+            36_000_000
+        );
+
+        // Case 2 (stale sibling): re-measure 64:7:8:0:96 at 40 lanes, expire TTL so it is stale
+        // (!live_stale_recheck), then observe 40-lane 64:7:8:0:128 at 24 ms. Stale clamping must
+        // keep spec_bin_seeded[0] == false, preserve spec_bin_last_full_nanos[0] == 35 ms, and
+        // never persist the 40-lane 24 ms duration.
+        costs.advance_to(2 * TTL + 10_000, TTL);
+        costs.observe(&s64_96_40, make_test_timing(28_000_000));
+        costs.observe(&s64_96_40, make_test_timing(28_000_000));
+        costs.advance_to(3 * TTL + 15_000, TTL);
+        assert!(!costs.is_fresh_for_spec_bin(k64_96, 0));
+        costs.observe(&s64_128_40, make_test_timing(24_000_000));
+        costs.observe(&s64_128_40, make_test_timing(24_000_000));
+
+        assert_eq!(costs.duration_for_spec_bin(k64_96, 0), Some(24_000_000));
+        let entry_96 = costs.entry(k64_96).unwrap();
+        assert!(!entry_96.spec_bin_seeded[0]);
+        assert_eq!(entry_96.spec_bin_lanes[0], 40);
+        assert_eq!(entry_96.spec_bin_last_full_nanos[0], 35_000_000);
+        let saved_stale = costs.retained_durations();
+        assert_eq!(
+            saved_stale.iter().find(|r| r.key == "Speculative:64:7:8:0:96").unwrap().nanos,
+            35_000_000,
+            "stale 40-lane sibling clamp must retain 60-lane last_full baseline on persistence"
+        );
+        assert_eq!(
+            saved_stale.iter().find(|r| r.key == "Speculative:64:7:8:0:128").unwrap().nanos,
+            36_000_000
+        );
+
+        // Case 3 (stale sibling without prior near-full baseline on deep bin 1): 40-lane clamp
+        // must leave spec_bin_last_full_nanos[1] == 0 and persist None for deep bin 1.
+        let s64_96_40_deep = make_step(96, 40, 80_000);
+        let s64_128_40_deep = make_step(128, 40, 80_000);
+        costs.observe(&s64_96_40_deep, make_test_timing(20_000_000));
+        costs.observe(&s64_96_40_deep, make_test_timing(20_000_000));
+        costs.advance_to(4 * TTL + 20_000, TTL);
+        costs.observe(&s64_128_40_deep, make_test_timing(17_000_000));
+        costs.observe(&s64_128_40_deep, make_test_timing(17_000_000));
+        let entry_96_deep = costs.entry(k64_96).unwrap();
+        assert!(!entry_96_deep.spec_bin_seeded[1]);
+        assert_eq!(entry_96_deep.spec_bin_last_full_nanos[1], 0);
+        let saved_deep = costs.retained_durations();
+        assert_eq!(
+            saved_deep.iter().find(|r| r.key == "Speculative:64:7:8:0:96").unwrap().spec_deep_nanos,
+            None,
+            "40-lane stale clamp without a near-full deep prior must not persist a partial deep cost"
+        );
+    }
+
+    #[test]
+    fn restored_batch_one_speculative_prior_rejects_token_underfilled_lower_tail() {
+        const TTL: u64 = 30_000_000_000;
+        let graphs = vec![GraphDescriptor {
+            name: "tree1x8".into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 7,
+            draft_tokens: 7,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: 8,
+            packed_token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: false,
+        }];
+        let mut records = ActionCosts::prepared(&graphs, 8).unwrap().retained_durations();
+        records[0].nanos = 6_610_000;
+
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.restore_durations(&records).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        let make_b1_step = |tokens: usize| ScheduledStep {
+            draft_tokens: 7,
+            kind: GraphKind::Speculative,
+            batch_capacity: 1,
+            token_capacity: 8,
+            packed_token_capacity: 8,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: 1_024,
+                tokens,
+            }],
+            requires_feedback: false,
+        };
+        let tail_step = make_b1_step(2);
+        let full_step = make_b1_step(8);
+        let key = super::Key::from_step(&full_step);
+
+        // Restored batch=1 prior (prev_seeded == true, prev_batch == 0) must reject a faster
+        // 2-token EOS tail so partial-width decode steps cannot pull down the full-width prior.
+        costs.observe(&tail_step, make_test_timing(4_100_000));
+        costs.observe(&tail_step, make_test_timing(4_100_000));
+        assert_eq!(costs.duration_for_spec_bin(key, 0), Some(6_610_000));
+        assert_eq!(costs.retained_durations()[0].nanos, 6_610_000);
+
+        // A full-width 8-token observation updates the restored prior normally.
+        costs.observe(&full_step, make_test_timing(6_200_000));
+        assert_eq!(costs.duration_for_spec_bin(key, 0), Some(6_200_000));
+        assert_eq!(costs.retained_durations()[0].nanos, 6_200_000);
+    }
+
+    #[test]
+    fn out_of_domain_non_power_of_two_batch_never_persists() {
+        const TTL: u64 = 30_000_000_000;
+        let make_spec = |name: &str, batch: usize, packed: usize| GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 7,
+            draft_tokens: 7,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: 8,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: false,
+        };
+        let graphs = vec![make_spec("s8", 8, 64), make_spec("s10", 10, 64)];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        // 8 active lanes on batch=10 satisfies 8/10 = 80%, but fits in prev_batch=8
+        // so it is out of batch=10's domain and must not persist or anchor last_full_nanos.
+        let out_of_domain = ScheduledStep {
+            draft_tokens: 7,
+            kind: GraphKind::Speculative,
+            batch_capacity: 10,
+            token_capacity: 8,
+            packed_token_capacity: 64,
+            mixed: None,
+            lanes: (0..8)
+                .map(|slot| super::super::ScheduledLane {
+                    request: super::super::RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    start_position: 1_024,
+                    tokens: 8,
+                })
+                .collect(),
+            requires_feedback: false,
+        };
+        costs.observe(&out_of_domain, make_test_timing(12_000_000));
+        costs.observe(&out_of_domain, make_test_timing(12_000_000));
+        let key10 = super::Key::from_step(&out_of_domain);
+        assert_eq!(costs.entry(key10).unwrap().spec_bin_last_full_nanos[0], 0);
+        let saved = costs.retained_durations();
+        assert_eq!(
+            saved
+                .iter()
+                .find(|r| r.key == "Speculative:10:7:8:0:64")
+                .unwrap()
+                .nanos,
+            0,
+            "out-of-domain 8-lane observation on batch=10 (prev_batch=8) must not persist"
+        );
     }
 }
