@@ -8584,7 +8584,7 @@ SOURCE: /[\s\S]+/
     fn custom_tool_lark_close_rewrite_intersects_ignore_spans_with_delimiters() {
         let compiler =
             GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
-        let source = "%ignore /[ \\t]+/\n%ignore /#[^\\n]*/\nstart: \"echo\" WORD\nWORD: /[a-z]+/\n";
+        let source = "%ignore /[ \\t\\r\\n]+/\n%ignore /#[^\\n]*/\nstart: \"echo\" WORD\nWORD: /[a-z]+/\n";
 
         let tok = byte_tokenizer_with(&["｜DSML｜"]);
         let dsml_id = tok.token_to_id("｜DSML｜").unwrap();
@@ -8617,6 +8617,17 @@ SOURCE: /[\s\S]+/
             "echo foo # comment",
             "DSML ignore comment",
         );
+        let mid_comment_wire = dsml_wire("", "exec", "echo # comment\nfoo");
+        assert_dsml_close_eos(
+            &dsml_compiler,
+            &dsml_env,
+            &dsml_plan,
+            "",
+            &mid_comment_wire,
+            dsml_id,
+            None,
+            "DSML ignore mid-body comment",
+        );
         for body in ["echo # ｜DSML｜\nfoo", "echo foo # ｜DSML｜"] {
             let wire = dsml_wire("", "exec", body);
             assert!(
@@ -8641,6 +8652,14 @@ SOURCE: /[\s\S]+/
             &qwen_wire(0, "exec", "echo foo # comment"),
             "</tool_call>",
             "Qwen ignore comment",
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &qwen_env,
+            &qwen_plan,
+            &qwen_wire(0, "exec", "echo # comment\nfoo"),
+            "</tool_call>",
+            "Qwen ignore mid-body comment",
         );
         for body in [
             "echo # </parameter>\nfoo",
@@ -8668,6 +8687,14 @@ SOURCE: /[\s\S]+/
             "</tool_call>",
             "GLM ignore comment",
         );
+        assert_wire_eos_at_close(
+            &compiler,
+            &glm_env,
+            &glm_plan,
+            &glm_wire("exec", "echo # comment\nfoo"),
+            "</tool_call>",
+            "GLM ignore mid-body comment",
+        );
         for body in [
             "echo # </arg_value>\nfoo",
             "echo # </tool_call>\nfoo",
@@ -8684,18 +8711,20 @@ SOURCE: /[\s\S]+/
             );
         }
 
-        let single_char = "%ignore /[^a-z]/\nstart: \"a\" \"b\"\n";
+        let single_char = "%ignore /[^XY]/\nstart: \"X\" \"Y\"\n";
         let (_, qwen_env, qwen_plan) =
             qwen_custom_setup(0, "exec", "lark", single_char, false, true, true);
-        assert_wire_eos_at_close(
-            &compiler,
-            &qwen_env,
-            &qwen_plan,
-            &qwen_wire(0, "exec", "a  b"),
-            "</tool_call>",
-            "Qwen single-char ignore accepted",
-        );
-        for body in ["a</parameter>b", "ab</tool_call>"] {
+        for body in ["X<tag>Y", "X  Y"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &qwen_env,
+                &qwen_plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("Qwen single-char ignore accepted body={body:?}"),
+            );
+        }
+        for body in ["X</parameter>Y", "X</function>Y", "XY</tool_call>"] {
             assert!(
                 !accepts_wire_bytes(
                     &compiler,
@@ -8706,6 +8735,289 @@ SOURCE: /[\s\S]+/
                 "Qwen single-char ignore smuggling must be rejected for body {body:?}"
             );
         }
+
+        let (_, dsml_env, dsml_plan) =
+            dsml_custom_setup(dsml_id, "", "exec", "lark", single_char, false, true);
+        for body in ["X<tag>Y", "X  Y"] {
+            let wire = dsml_wire("", "exec", body);
+            assert_dsml_close_eos(
+                &dsml_compiler,
+                &dsml_env,
+                &dsml_plan,
+                "",
+                &wire,
+                dsml_id,
+                None,
+                &format!("DSML single-char ignore accepted body={body:?}"),
+            );
+        }
+        for body in ["X｜DSML｜Y", "XY｜DSML｜"] {
+            let wire = dsml_wire("", "exec", body);
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &dsml_env,
+                    &dsml_plan,
+                    &wire,
+                    dsml_id,
+                    None
+                ),
+                "DSML single-char ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, glm_env, glm_plan) =
+            glm_custom_setup("exec", "lark", single_char, false, true, true);
+        for body in ["X<tag>Y", "X  Y"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &glm_env,
+                &glm_plan,
+                &glm_wire("exec", body),
+                "</tool_call>",
+                &format!("GLM single-char ignore accepted body={body:?}"),
+            );
+        }
+        for body in ["X</arg_value>Y", "XY</tool_call>"] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &glm_env,
+                    &glm_plan,
+                    &glm_wire("exec", body)
+                ),
+                "GLM single-char ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_blocks_two_half_ignore_smuggling() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let tok_plain = byte_tokenizer_with(&["｜DSML｜"]);
+        let dsml_plain_id = tok_plain.token_to_id("｜DSML｜").unwrap();
+        let dsml_plain_compiler = GrammarCompiler::new(
+            &tok_plain,
+            320,
+            &[256, 257],
+            &[(dsml_plain_id, "｜DSML｜".into())],
+        )
+        .unwrap();
+        let tok_special = byte_tokenizer_with_special(&["｜DSML｜"]);
+        let dsml_special_id = tok_special.token_to_id("｜DSML｜").unwrap();
+        let dsml_special_compiler = GrammarCompiler::new(
+            &tok_special,
+            320,
+            &[256, 257],
+            &[(dsml_special_id, "｜DSML｜".into())],
+        )
+        .unwrap();
+
+        let check_qwen = |source: &'static str, accepts: &[&str], rejects: &[&str]| {
+            for wrapping in [0usize, 1] {
+                let (_, env, plan) =
+                    qwen_custom_setup(wrapping, "exec", "lark", source, false, true, true);
+                for body in accepts {
+                    assert_wire_eos_at_close(
+                        &compiler,
+                        &env,
+                        &plan,
+                        &qwen_wire(wrapping, "exec", body),
+                        "</tool_call>",
+                        &format!(
+                            "Qwen wrapping={wrapping} source={source:?} accept body={body:?}"
+                        ),
+                    );
+                }
+                for body in rejects {
+                    assert!(
+                        !accepts_wire_bytes(
+                            &compiler,
+                            &env,
+                            &plan,
+                            &qwen_wire(wrapping, "exec", body)
+                        ),
+                        "Qwen wrapping={wrapping} source={source:?} must reject body={body:?}"
+                    );
+                }
+            }
+        };
+
+        let check_dsml = |source: &'static str, accepts: &[&str], rejects: &[&str]| {
+            for (special, dsml_id, dsml_compiler) in [
+                (false, dsml_plain_id, &dsml_plain_compiler),
+                (true, dsml_special_id, &dsml_special_compiler),
+            ] {
+                let (_, env, plan) =
+                    dsml_custom_setup(dsml_id, "", "exec", "lark", source, false, true);
+                for body in accepts {
+                    let wire = dsml_wire("", "exec", body);
+                    assert_dsml_close_eos(
+                        dsml_compiler,
+                        &env,
+                        &plan,
+                        "",
+                        &wire,
+                        dsml_id,
+                        None,
+                        &format!("DSML special={special} source={source:?} accept body={body:?}"),
+                    );
+                }
+                for body in rejects {
+                    let wire = dsml_wire("", "exec", body);
+                    assert!(
+                        !accepts_dsml_wire(
+                            dsml_compiler,
+                            &env,
+                            &plan,
+                            &wire,
+                            dsml_id,
+                            None
+                        ),
+                        "DSML special={special} source={source:?} must reject body={body:?}"
+                    );
+                }
+            }
+        };
+
+        let check_glm = |source: &'static str, accepts: &[&str], rejects: &[&str]| {
+            let (_, env, plan) =
+                glm_custom_setup("exec", "lark", source, false, true, true);
+            for body in accepts {
+                assert_wire_eos_at_close(
+                    &compiler,
+                    &env,
+                    &plan,
+                    &glm_wire("exec", body),
+                    "</tool_call>",
+                    &format!("GLM source={source:?} accept body={body:?}"),
+                );
+            }
+            for body in rejects {
+                assert!(
+                    !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("exec", body)),
+                    "GLM source={source:?} must reject body={body:?}"
+                );
+            }
+        };
+
+        let nullable_start = "%ignore /[^Z]/\nstart: \"Z\"?\n";
+        let nullable_accepts = ["", "   ", "</tag>", "Z", "  Z  ", "Z  "];
+        check_qwen(
+            nullable_start,
+            &nullable_accepts,
+            &["</parameter>", "</function>", "</tool_call>"],
+        );
+        check_dsml(nullable_start, &nullable_accepts, &["｜DSML｜"]);
+        check_glm(nullable_start, &nullable_accepts, &["</arg_value>", "</tool_call>"]);
+
+        let trailing_optional = "%ignore /[^XY]/\nstart: \"X\" \"Y\"?\n";
+        let trailing_accepts = ["X", "X  ", "  X  ", "X<tag>Y  ", "  X</tag>Y  "];
+        check_qwen(
+            trailing_optional,
+            &trailing_accepts,
+            &["X</parameter>", "X</function>", "X</tool_call>"],
+        );
+        check_dsml(trailing_optional, &trailing_accepts, &["X｜DSML｜"]);
+        check_glm(
+            trailing_optional,
+            &trailing_accepts,
+            &["X</arg_value>", "X</tool_call>"],
+        );
+
+        let nullable_frontier = "%ignore /[^XZ]/\nstart: \"X\" TAIL\nTAIL: /Z*/\n";
+        let frontier_accepts = ["X", "X  ", "X  ZZ  "];
+        check_qwen(
+            nullable_frontier,
+            &frontier_accepts,
+            &["X</parameter>", "X</function>", "X</tool_call>"],
+        );
+        check_dsml(nullable_frontier, &frontier_accepts, &["X｜DSML｜"]);
+        check_glm(
+            nullable_frontier,
+            &frontier_accepts,
+            &["X</arg_value>", "X</tool_call>"],
+        );
+
+        let nullable_helper = "%ignore /[^XY]/\nstart: \"X\" opt\nopt: \"Y\"?\n";
+        let helper_accepts = ["X", "X  Y  "];
+        check_qwen(nullable_helper, &helper_accepts, &["X</parameter>"]);
+        check_dsml(nullable_helper, &helper_accepts, &["X｜DSML｜"]);
+        check_glm(nullable_helper, &helper_accepts, &["X</arg_value>"]);
+
+        let recursive_nullable = "%ignore /[^XY]/\nstart: \"X\" start | \"Y\"?\n";
+        let recursive_accepts = ["", "X", "X  X  Y  "];
+        check_qwen(
+            recursive_nullable,
+            &recursive_accepts,
+            &["</parameter>", "X</parameter>", "X  X</parameter>"],
+        );
+        check_dsml(
+            recursive_nullable,
+            &recursive_accepts,
+            &["｜DSML｜", "X｜DSML｜", "X  X｜DSML｜"],
+        );
+        check_glm(
+            recursive_nullable,
+            &recursive_accepts,
+            &["</arg_value>", "X</arg_value>", "X  X</arg_value>"],
+        );
+
+        let mid_nullable = "%ignore /[^XYZ]/\nstart: \"X\" MID \"Y\"\nMID: /Z*/\n";
+        let mid_accepts = ["X  Y", "X  ZZ  Y"];
+        check_qwen(mid_nullable, &mid_accepts, &["X</parameter>Y"]);
+        check_dsml(mid_nullable, &mid_accepts, &["X｜DSML｜Y"]);
+        check_glm(mid_nullable, &mid_accepts, &["X</arg_value>Y"]);
+
+        let fused_trailing_opt = "%ignore /[ \\t]+/\nstart: BODY \"Y\"?\nBODY: /[^ \\tY]+/\n";
+        let fused_accepts = [
+            "hello",
+            "hello   ",
+            "   hello   ",
+            "helloY",
+            "hello   Y",
+            "   hello<tag>   Y   ",
+        ];
+        check_qwen(
+            fused_trailing_opt,
+            &fused_accepts,
+            &["hello</parameter>", "hello</function>   Y"],
+        );
+        check_dsml(
+            fused_trailing_opt,
+            &fused_accepts,
+            &["hello｜DSML｜", "hello｜DSML｜   Y"],
+        );
+        check_glm(
+            fused_trailing_opt,
+            &fused_accepts,
+            &["hello</arg_value>", "hello</tool_call>   Y"],
+        );
+
+        let nullable_fused = "%ignore /[ \\t]+/\nstart: \"X\" BODY\nBODY: /[^ \\t]*/\n";
+        let nullable_fused_accepts = ["X", "X   ", "Xhello", "X   hello   "];
+        check_qwen(
+            nullable_fused,
+            &nullable_fused_accepts,
+            &["X</parameter>", "X   </function>"],
+        );
+        check_dsml(
+            nullable_fused,
+            &nullable_fused_accepts,
+            &["X｜DSML｜", "X   ｜DSML｜"],
+        );
+        check_glm(
+            nullable_fused,
+            &nullable_fused_accepts,
+            &["X</arg_value>", "X   </tool_call>"],
+        );
+
+        let empty_only_term = "%ignore /[^X]/\nstart: \"X\" EMPTY\nEMPTY: \"\"\n";
+        let empty_only_accepts = ["X", "X  "];
+        check_qwen(empty_only_term, &empty_only_accepts, &["X</parameter>"]);
+        check_dsml(empty_only_term, &empty_only_accepts, &["X｜DSML｜"]);
+        check_glm(empty_only_term, &empty_only_accepts, &["X</arg_value>"]);
     }
 
     #[test]

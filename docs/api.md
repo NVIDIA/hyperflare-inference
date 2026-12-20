@@ -625,9 +625,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   rewrite subset—`@subgrammar` references, `<special_token>` references, rule
   attributes (`[stop=...]`, `[suffix=...]`, `[max_tokens=...]`, `[capture]`),
   `%json`/`%llguidance`/`%override`/`%regex`/`%lark`/`%if` directives,
-  parametric rules or templates, nesting deeper than 64 levels, and rewritten
-  grammars exceeding the 256 KiB composed grammar budget—return HTTP 400
-  (`invalid_grammar`).
+  parametric rules or templates, nesting deeper than 64 levels, rewritten
+  grammars exceeding the 256 KiB composed grammar budget, or grammars exceeding
+  overlap analysis limits—return HTTP 400 (`invalid_grammar`).
 
   Strict calls buffer until validated (no partial SSE; limit/stop omits
   incomplete calls, EOS inside errors). Active strict tools, generation-compiled
