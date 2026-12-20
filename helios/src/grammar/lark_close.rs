@@ -1399,6 +1399,7 @@ struct Rewriter<'a> {
     hoist_cache: HashMap<String, String>,
     terminal_nullable: HashMap<String, bool>,
     terminal_needs_close_cache: HashMap<String, bool>,
+    terminal_nonempty_cache: HashMap<String, bool>,
     rule_nullable: HashMap<String, bool>,
     rule_nonempty: HashMap<String, bool>,
     regex_nullable: HashMap<(String, String), bool>,
@@ -1446,6 +1447,7 @@ impl<'a> Rewriter<'a> {
             hoist_cache: HashMap::new(),
             terminal_nullable: HashMap::new(),
             terminal_needs_close_cache: HashMap::new(),
+            terminal_nonempty_cache: HashMap::new(),
             rule_nullable: HashMap::new(),
             rule_nonempty: HashMap::new(),
             regex_nullable: HashMap::new(),
@@ -2788,11 +2790,17 @@ impl<'a> Rewriter<'a> {
     }
 
     fn terminal_can_be_nonempty(&mut self, terminal_name: &str) -> Result<bool> {
+        if let Some(&cached) = self.terminal_nonempty_cache.get(terminal_name) {
+            return Ok(cached);
+        }
         let mut visiting = HashSet::new();
-        let Some(t_ref) = self.terminal_name_to_expr_ref(terminal_name, &mut visiting)? else {
-            return Ok(true);
+        let nonempty = match self.terminal_name_to_expr_ref(terminal_name, &mut visiting)? {
+            Some(t_ref) => self.expr_ref_is_nonempty(t_ref)?,
+            None => true,
         };
-        self.expr_ref_is_nonempty(t_ref)
+        self.terminal_nonempty_cache
+            .insert(terminal_name.to_owned(), nonempty);
+        Ok(nonempty)
     }
 
     fn ignore_can_be_nonempty(&mut self) -> Result<bool> {
@@ -3339,6 +3347,18 @@ LINE: /[^\\n]+/
         let edge = "flare_close999999999999999999 flare_close1000000000000000000";
         let (lower, upper) = fresh_prefixes(edge);
         assert!(!edge.contains(&lower) && !edge.contains(&upper));
+
+        // Dense 0..count occupation exercises window = count + 1, and
+        // offset == window exercises the strict `< window` guard.
+        let dense = "flare_close1 flare_close2 flare_close3 flare_close4";
+        let (lower, upper) = fresh_prefixes(dense);
+        assert_eq!(lower, "flare_close5");
+        assert_eq!(upper, "FLARE_CLOSE5");
+
+        let boundary = "flare_close3";
+        let (lower, upper) = fresh_prefixes(boundary);
+        assert_eq!(lower, "flare_close1");
+        assert_eq!(upper, "FLARE_CLOSE1");
     }
 
     #[test]
@@ -3492,7 +3512,62 @@ LINE: /[^\\n]+/
 
         let rewritten = rewrite_text("%ignore /[^X]/\nstart: \"X\" EMPTY\nEMPTY: \"\"\n");
         assert!(!rewritten.contains("FLARE_CLOSE_NE_"), "{rewritten}");
-        assert!(!rewritten.contains("EMPTY_CLOSE_T_"), "{rewritten}");
+        assert!(
+            rewritten.contains(
+                "flare_close_close_r_0: flare_close_skip_opt FLARE_CLOSE_T_0 flare_close_empty_close"
+            ),
+            "{rewritten}"
+        );
+        assert!(
+            !rewritten.contains("EMPTY flare_close_empty_close"),
+            "{rewritten}"
+        );
+        assert!(
+            !rewritten.contains("flare_close_close_r_1"),
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn repeated_nullable_terminal_references_under_ignore_memoize_nonemptiness() {
+        let refs = vec!["OPT"; MAX_OVERLAP_DFA_CHECKS + 40].join(" | ");
+        let source = format!("%ignore / /\nstart: \"x\" tail\ntail: {refs}\nOPT: /[a-z]*/\n");
+        let rewritten = rewrite_custom_lark_with_close(
+            &source,
+            ParameterClose::Text("</parameter>"),
+            &["</parameter>"],
+        )
+        .expect("repeated references to one nullable terminal should memoize nonemptiness");
+        assert!(
+            rewritten.contains("FLARE_CLOSE_NE_0: (OPT & /(?s:.+)/)"),
+            "{rewritten}"
+        );
+        assert!(!rewritten.contains("FLARE_CLOSE_NE_1"), "{rewritten}");
+    }
+
+    #[test]
+    fn distinct_nullable_terminals_under_ignore_enforce_nonemptiness_dfa_limit() {
+        let mut source = String::from("%ignore / /\nstart: mid \"x\"\nmid: ");
+        for i in 0..=MAX_OVERLAP_DFA_CHECKS {
+            if i > 0 {
+                source.push_str(" | ");
+            }
+            source.push_str(&format!("T{i}"));
+        }
+        source.push('\n');
+        for i in 0..=MAX_OVERLAP_DFA_CHECKS {
+            source.push_str(&format!("T{i}: /(a{i})*/\n"));
+        }
+        let error = rewrite_custom_lark_with_close(
+            &source,
+            ParameterClose::Text("</parameter>"),
+            &["</parameter>"],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("overlap analysis limits"),
+            "{error}"
+        );
     }
 
     #[test]
