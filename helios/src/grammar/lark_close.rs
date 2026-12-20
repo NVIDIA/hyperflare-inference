@@ -11,7 +11,7 @@ use super::strict::{ParameterClose, forbidden_text_expr, grammar_err};
 use super::MAX_GRAMMAR_BYTES;
 use crate::Result;
 use llguidance::derivre::{ExprRef, RegexAst, RegexBuilder};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_OVERLAP_EXPRSET_LEN: usize = 16_384;
 const MAX_OVERLAP_STEPS: usize = 32_768;
@@ -1254,28 +1254,12 @@ impl LarkParser {
     }
 
     fn parse_atom(&mut self, def_col: usize, _in_group: bool) -> Result<Atom> {
-        let mut negated = false;
         if matches!(self.peek().kind, TokKind::Tilde) {
             self.advance();
-            negated = true;
-        }
-        if negated {
-            if self.depth >= MAX_LARK_DEPTH {
-                return Err(self.error_here(format!(
-                    "custom tool Lark grammar exceeds maximum nesting depth ({MAX_LARK_DEPTH})"
-                )));
-            }
-            self.depth += 1;
-        }
-        let result = self.parse_atom_body(def_col);
-        if negated {
-            self.depth -= 1;
-        }
-        let atom = result?;
-        if negated {
+            let atom = self.with_nesting(|parser| parser.parse_atom_body(def_col))?;
             Ok(Atom::Not(Box::new(atom)))
         } else {
-            Ok(atom)
+            self.parse_atom_body(def_col)
         }
     }
 
@@ -1401,10 +1385,11 @@ struct Rewriter<'a> {
     terminal_needs_close_cache: HashMap<String, bool>,
     terminal_nonempty_cache: HashMap<String, bool>,
     rule_nullable: HashMap<String, bool>,
-    rule_nonempty: HashMap<String, bool>,
+    rule_closable: HashMap<String, bool>,
     regex_nullable: HashMap<(String, String), bool>,
     close_terminal_cache: HashMap<String, String>,
     closed_rule_cache: HashMap<String, String>,
+    closed_rule_queue: VecDeque<String>,
     nonempty_terminal_cache: HashMap<String, String>,
     generated_lines: Vec<String>,
     generated_bytes: usize,
@@ -1449,10 +1434,11 @@ impl<'a> Rewriter<'a> {
             terminal_needs_close_cache: HashMap::new(),
             terminal_nonempty_cache: HashMap::new(),
             rule_nullable: HashMap::new(),
-            rule_nonempty: HashMap::new(),
+            rule_closable: HashMap::new(),
             regex_nullable: HashMap::new(),
             close_terminal_cache: HashMap::new(),
             closed_rule_cache: HashMap::new(),
+            closed_rule_queue: VecDeque::new(),
             nonempty_terminal_cache: HashMap::new(),
             generated_lines: Vec::new(),
             generated_bytes: 0,
@@ -1501,15 +1487,15 @@ impl<'a> Rewriter<'a> {
         if !self.ast.ignores.is_empty() && self.ignore_can_be_nonempty()? {
             self.skip_opt = self.build_skip_opt();
             self.split_nullable_terminals_in_rules()?;
-            self.compute_rule_nonempty();
         }
+        self.compute_rule_closable()?;
         let start_name = self.u_start_name.clone();
         let start_nullable = self
             .rule_nullable
             .get(&start_name)
             .copied()
             .unwrap_or(false);
-        let closed_start = self.ensure_closed_rule(&start_name)?;
+        let closed_start = self.close_reachable_rules(&start_name)?;
         let start_line = match (closed_start, start_nullable) {
             (Some(closed), true) => {
                 let empty_close = self.ensure_empty_close()?;
@@ -1771,74 +1757,351 @@ impl<'a> Rewriter<'a> {
         name
     }
 
+    fn terminal_expansions(&self, name: &str) -> Option<&Expansions> {
+        match self.terminal_def_index.get(name).copied()? {
+            TerminalSource::Ast(index) => Some(&self.ast.terminals[index].expansions),
+            TerminalSource::Extra(index) => Some(&self.extra_terminals[index].expansions),
+        }
+    }
+
     fn compute_nullability(&mut self) -> Result<()> {
-        let mut terminal_defs: HashMap<String, Expansions> = HashMap::new();
-        for terminal in &self.ast.terminals {
-            terminal_defs.insert(terminal.name.clone(), terminal.expansions.clone());
-        }
-        for terminal in &self.extra_terminals {
-            terminal_defs.insert(terminal.name.clone(), terminal.expansions.clone());
-        }
-        let mut memo: HashMap<String, bool> = HashMap::new();
-        let mut visiting: HashSet<String> = HashSet::new();
-        let mut names: Vec<String> = terminal_defs.keys().cloned().collect();
+        self.compute_terminal_nullability()?;
+        self.compute_rule_nullability()?;
+        Ok(())
+    }
+
+    fn compute_terminal_nullability(&mut self) -> Result<()> {
+        let mut names: Vec<String> = self.terminal_def_index.keys().cloned().collect();
         names.sort();
-        for name in names {
-            let value = self.eval_terminal(
-                &name,
-                &terminal_defs,
-                &mut memo,
-                &mut visiting,
-            )?;
-            self.terminal_nullable.insert(name, value);
+        // Iterative 3-color DFS over terminal definitions avoids unbounded call
+        // depth on long flat chains while detecting circular terminal references.
+        // Map entries: false = active on current path, true = completed.
+        let mut state: HashMap<String, bool> = HashMap::with_capacity(names.len());
+        let mut stack: Vec<(String, bool)> = Vec::new();
+        for root in names {
+            if state.contains_key(&root) {
+                continue;
+            }
+            stack.push((root, false));
+            while let Some((name, expanded)) = stack.pop() {
+                if expanded {
+                    if state.get(&name) == Some(&true) {
+                        continue;
+                    }
+                    let expansions = self.terminal_expansions(&name).cloned().unwrap();
+                    let nullable = self.terminal_expansions_nullable(&expansions)?;
+                    self.terminal_nullable.insert(name.clone(), nullable);
+                    state.insert(name, true);
+                    continue;
+                }
+                match state.get(&name).copied() {
+                    Some(true) => continue,
+                    Some(false) => {
+                        return Err(grammar_err(format!(
+                            "custom tool Lark grammar has a circular terminal reference to {name:?}"
+                        )));
+                    }
+                    None => {}
+                }
+                state.insert(name.clone(), false);
+                stack.push((name.clone(), true));
+                let mut deps = Vec::new();
+                if let Some(expansions) = self.terminal_expansions(&name) {
+                    collect_terminal_refs(expansions, &mut deps);
+                }
+                for dep in deps.into_iter().rev() {
+                    if !self.terminal_def_index.contains_key(&dep) {
+                        continue;
+                    }
+                    match state.get(&dep).copied() {
+                        Some(true) => {}
+                        Some(false) => {
+                            return Err(grammar_err(format!(
+                                "custom tool Lark grammar has a circular terminal reference to {dep:?}"
+                            )));
+                        }
+                        None => stack.push((dep, false)),
+                    }
+                }
+            }
         }
         for imported in self.imported_sources.keys() {
             self.terminal_nullable.insert(imported.clone(), false);
         }
-
-        let names: Vec<String> = self.rewritten_rules.keys().cloned().collect();
-        for name in &names {
-            self.rule_nullable.insert(name.clone(), false);
-        }
-        loop {
-            let mut changed = false;
-            for name in &names {
-                let expansions = &self.rewritten_rules[name].expansions;
-                let nullable = self.rule_expansions_nullable(expansions)?;
-                if nullable && !self.rule_nullable[name] {
-                    self.rule_nullable.insert(name.clone(), true);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        self.compute_rule_nonempty();
         Ok(())
     }
 
-    fn compute_rule_nonempty(&mut self) {
-        self.rule_nonempty.clear();
-        let nonempty_names: Vec<String> = self.rewritten_rules.keys().cloned().collect();
-        for name in &nonempty_names {
-            self.rule_nonempty.insert(name.clone(), false);
+    fn compute_rule_nullability(&mut self) -> Result<()> {
+        let rule_count = self.rule_order.len();
+        let mut rule_index: HashMap<String, usize> = HashMap::with_capacity(rule_count);
+        for (idx, name) in self.rule_order.iter().enumerate() {
+            rule_index.insert(name.clone(), idx);
         }
-        loop {
-            let mut changed = false;
-            for name in &nonempty_names {
-                let nonempty = {
-                    let expansions = &self.rewritten_rules[name].expansions;
-                    self.rule_expansions_nonempty(expansions)
-                };
-                if nonempty && !self.rule_nonempty[name] {
-                    self.rule_nonempty.insert(name.clone(), true);
-                    changed = true;
+        let mut graph = NullableGraph::new(rule_count);
+        for (idx, name) in self.rule_order.iter().enumerate() {
+            let expansions = &self.rewritten_rules[name].expansions;
+            match self.compile_nullable_expansions(expansions, &rule_index, &mut graph)? {
+                NullableNode::Const(true) => graph.mark_true(idx),
+                NullableNode::Const(false) => {}
+                NullableNode::Id(child) => graph.parents[child].push(idx),
+            }
+        }
+        graph.propagate();
+        for (idx, name) in self.rule_order.iter().enumerate() {
+            self.rule_nullable
+                .insert(name.clone(), graph.remaining[idx] == 0);
+        }
+        Ok(())
+    }
+
+    fn compile_nullable_expansions(
+        &self,
+        expansions: &Expansions,
+        rule_index: &HashMap<String, usize>,
+        graph: &mut NullableGraph,
+    ) -> Result<NullableNode> {
+        let mut ids = Vec::new();
+        for alias in &expansions.0 {
+            match self.compile_nullable_alias(alias, rule_index, graph)? {
+                NullableNode::Const(true) => return Ok(NullableNode::Const(true)),
+                NullableNode::Const(false) => {}
+                NullableNode::Id(id) => ids.push(id),
+            }
+        }
+        match ids.len() {
+            0 => Ok(NullableNode::Const(false)),
+            1 => Ok(NullableNode::Id(ids[0])),
+            _ => {
+                let or_id = graph.add_node(1);
+                for id in ids {
+                    graph.parents[id].push(or_id);
+                }
+                Ok(NullableNode::Id(or_id))
+            }
+        }
+    }
+
+    fn compile_nullable_alias(
+        &self,
+        alias: &Alias,
+        rule_index: &HashMap<String, usize>,
+        graph: &mut NullableGraph,
+    ) -> Result<NullableNode> {
+        let mut ids = Vec::new();
+        for expansion in &alias.conjuncts {
+            match self.compile_nullable_expansion(expansion, rule_index, graph)? {
+                NullableNode::Const(false) => return Ok(NullableNode::Const(false)),
+                NullableNode::Const(true) => {}
+                NullableNode::Id(id) => ids.push(id),
+            }
+        }
+        match ids.len() {
+            0 => Ok(NullableNode::Const(true)),
+            1 => Ok(NullableNode::Id(ids[0])),
+            _ => {
+                let and_id = graph.add_node(ids.len() as u32);
+                for id in ids {
+                    graph.parents[id].push(and_id);
+                }
+                Ok(NullableNode::Id(and_id))
+            }
+        }
+    }
+
+    fn compile_nullable_expansion(
+        &self,
+        expansion: &Expansion,
+        rule_index: &HashMap<String, usize>,
+        graph: &mut NullableGraph,
+    ) -> Result<NullableNode> {
+        let mut ids = Vec::new();
+        for expr in &expansion.0 {
+            match self.compile_nullable_expr(expr, rule_index, graph)? {
+                NullableNode::Const(false) => return Ok(NullableNode::Const(false)),
+                NullableNode::Const(true) => {}
+                NullableNode::Id(id) => ids.push(id),
+            }
+        }
+        match ids.len() {
+            0 => Ok(NullableNode::Const(true)),
+            1 => Ok(NullableNode::Id(ids[0])),
+            _ => {
+                let and_id = graph.add_node(ids.len() as u32);
+                for id in ids {
+                    graph.parents[id].push(and_id);
+                }
+                Ok(NullableNode::Id(and_id))
+            }
+        }
+    }
+
+    fn compile_nullable_expr(
+        &self,
+        expr: &Expr,
+        rule_index: &HashMap<String, usize>,
+        graph: &mut NullableGraph,
+    ) -> Result<NullableNode> {
+        if let Some(range) = expr.range {
+            if range.min == 0 {
+                return Ok(NullableNode::Const(true));
+            }
+        } else if let Some(op) = expr.op {
+            if matches!(op, '?' | '*') {
+                return Ok(NullableNode::Const(true));
+            }
+        }
+        self.compile_nullable_atom(&expr.atom, rule_index, graph)
+    }
+
+    fn compile_nullable_atom(
+        &self,
+        atom: &Atom,
+        rule_index: &HashMap<String, usize>,
+        graph: &mut NullableGraph,
+    ) -> Result<NullableNode> {
+        match atom {
+            Atom::Group(expansions) => {
+                self.compile_nullable_expansions(expansions, rule_index, graph)
+            }
+            Atom::Maybe(_) => Ok(NullableNode::Const(true)),
+            Atom::Not(_) => Err(grammar_err(
+                "unexpected unhoisted negation atom in custom tool Lark rewrite",
+            )),
+            Atom::Value(value) => match value {
+                Value::LiteralString { decoded, .. } => Ok(NullableNode::Const(decoded.is_empty())),
+                Value::LiteralRegex { .. } | Value::LiteralRange { .. } => {
+                    Ok(NullableNode::Const(false))
+                }
+                Value::Name(name) => {
+                    if let Some(&rule_id) = rule_index.get(name) {
+                        Ok(NullableNode::Id(rule_id))
+                    } else if let Some(&nullable) = self.terminal_nullable.get(name) {
+                        Ok(NullableNode::Const(nullable))
+                    } else {
+                        Ok(NullableNode::Const(false))
+                    }
+                }
+            },
+        }
+    }
+
+    fn compute_rule_closable(&mut self) -> Result<()> {
+        self.rule_closable.clear();
+        let rule_count = self.rule_order.len();
+        let mut rule_index: HashMap<String, usize> = HashMap::with_capacity(rule_count);
+        for (idx, name) in self.rule_order.iter().enumerate() {
+            rule_index.insert(name.clone(), idx);
+        }
+        let mut closable = vec![false; rule_count];
+        let mut rev_deps: Vec<Vec<usize>> = vec![Vec::new(); rule_count];
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        for (idx, name) in self.rule_order.iter().enumerate() {
+            let expansions = &self.rewritten_rules[name].expansions;
+            let mut deps = Vec::new();
+            let direct =
+                self.collect_closable_expansions(expansions, &rule_index, &mut deps)?;
+            if direct {
+                closable[idx] = true;
+                queue.push_back(idx);
+            } else {
+                for dep in deps {
+                    rev_deps[dep].push(idx);
                 }
             }
-            if !changed {
-                break;
+        }
+        while let Some(dep) = queue.pop_front() {
+            for &parent in &rev_deps[dep] {
+                if !closable[parent] {
+                    closable[parent] = true;
+                    queue.push_back(parent);
+                }
             }
+        }
+        for (idx, name) in self.rule_order.iter().enumerate() {
+            self.rule_closable.insert(name.clone(), closable[idx]);
+        }
+        Ok(())
+    }
+
+    fn suffix_close_start(&self, exprs: &[Expr]) -> Result<usize> {
+        for i in (1..exprs.len()).rev() {
+            if !self.rule_expr_nullable(&exprs[i])? {
+                return Ok(i);
+            }
+        }
+        Ok(0)
+    }
+
+    fn collect_closable_expansions(
+        &self,
+        expansions: &Expansions,
+        rule_index: &HashMap<String, usize>,
+        deps: &mut Vec<usize>,
+    ) -> Result<bool> {
+        for alias in &expansions.0 {
+            if alias.conjuncts.len() != 1 {
+                continue;
+            }
+            if self.collect_closable_expansion(&alias.conjuncts[0].0, rule_index, deps)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn collect_closable_expansion(
+        &self,
+        exprs: &[Expr],
+        rule_index: &HashMap<String, usize>,
+        deps: &mut Vec<usize>,
+    ) -> Result<bool> {
+        if exprs.is_empty() {
+            return Ok(false);
+        }
+        let k = self.suffix_close_start(exprs)?;
+        for expr in &exprs[k..] {
+            if self.collect_closable_expr(expr, rule_index, deps)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn collect_closable_expr(
+        &self,
+        expr: &Expr,
+        rule_index: &HashMap<String, usize>,
+        deps: &mut Vec<usize>,
+    ) -> Result<bool> {
+        if matches!(expr.range, Some(QuantRange { min: 0, max: Some(0) })) {
+            return Ok(false);
+        }
+        self.collect_closable_atom(&expr.atom, rule_index, deps)
+    }
+
+    fn collect_closable_atom(
+        &self,
+        atom: &Atom,
+        rule_index: &HashMap<String, usize>,
+        deps: &mut Vec<usize>,
+    ) -> Result<bool> {
+        match atom {
+            Atom::Group(expansions) | Atom::Maybe(expansions) => {
+                self.collect_closable_expansions(expansions, rule_index, deps)
+            }
+            Atom::Not(_) => Ok(true),
+            Atom::Value(value) => match value {
+                Value::LiteralString { decoded, .. } => Ok(!decoded.is_empty()),
+                Value::LiteralRegex { .. } | Value::LiteralRange { .. } => Ok(true),
+                Value::Name(name) => {
+                    if let Some(&dep) = rule_index.get(name) {
+                        deps.push(dep);
+                        Ok(false)
+                    } else {
+                        Ok(true)
+                    }
+                }
+            },
         }
     }
 
@@ -1943,46 +2206,11 @@ impl<'a> Rewriter<'a> {
         ne_name
     }
 
-    fn eval_terminal(
-        &mut self,
-        name: &str,
-        defs: &HashMap<String, Expansions>,
-        memo: &mut HashMap<String, bool>,
-        visiting: &mut HashSet<String>,
-    ) -> Result<bool> {
-        if self.imported_sources.contains_key(name) {
-            return Ok(false);
-        }
-        if let Some(value) = memo.get(name) {
-            return Ok(*value);
-        }
-        let Some(expansions) = defs.get(name) else {
-            return Ok(false);
-        };
-        if !visiting.insert(name.to_owned()) {
-            return Err(grammar_err(format!(
-                "custom tool Lark grammar has a circular terminal reference to {name:?}"
-            )));
-        }
-        let value = self.terminal_expansions_nullable(expansions, defs, memo, visiting)?;
-        visiting.remove(name);
-        memo.insert(name.to_owned(), value);
-        Ok(value)
-    }
-
-    fn terminal_expansions_nullable(
-        &mut self,
-        expansions: &Expansions,
-        defs: &HashMap<String, Expansions>,
-        memo: &mut HashMap<String, bool>,
-        visiting: &mut HashSet<String>,
-    ) -> Result<bool> {
+    fn terminal_expansions_nullable(&mut self, expansions: &Expansions) -> Result<bool> {
         for alias in &expansions.0 {
             let mut alias_nullable = true;
             for expansion in &alias.conjuncts {
-                if !self
-                    .terminal_expansion_nullable(expansion, defs, memo, visiting)?
-                {
+                if !self.terminal_expansion_nullable(expansion)? {
                     alias_nullable = false;
                     break;
                 }
@@ -1994,28 +2222,16 @@ impl<'a> Rewriter<'a> {
         Ok(false)
     }
 
-    fn terminal_expansion_nullable(
-        &mut self,
-        expansion: &Expansion,
-        defs: &HashMap<String, Expansions>,
-        memo: &mut HashMap<String, bool>,
-        visiting: &mut HashSet<String>,
-    ) -> Result<bool> {
+    fn terminal_expansion_nullable(&mut self, expansion: &Expansion) -> Result<bool> {
         for expr in &expansion.0 {
-            if !self.terminal_expr_nullable(expr, defs, memo, visiting)? {
+            if !self.terminal_expr_nullable(expr)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn terminal_expr_nullable(
-        &mut self,
-        expr: &Expr,
-        defs: &HashMap<String, Expansions>,
-        memo: &mut HashMap<String, bool>,
-        visiting: &mut HashSet<String>,
-    ) -> Result<bool> {
+    fn terminal_expr_nullable(&mut self, expr: &Expr) -> Result<bool> {
         if let Some(range) = expr.range {
             if range.min == 0 {
                 return Ok(true);
@@ -2025,25 +2241,14 @@ impl<'a> Rewriter<'a> {
                 return Ok(true);
             }
         }
-        let inner = self.terminal_atom_nullable(&expr.atom, defs, memo, visiting)?;
-        Ok(inner)
+        self.terminal_atom_nullable(&expr.atom)
     }
 
-    fn terminal_atom_nullable(
-        &mut self,
-        atom: &Atom,
-        defs: &HashMap<String, Expansions>,
-        memo: &mut HashMap<String, bool>,
-        visiting: &mut HashSet<String>,
-    ) -> Result<bool> {
+    fn terminal_atom_nullable(&mut self, atom: &Atom) -> Result<bool> {
         match atom {
-            Atom::Group(expansions) => {
-                self.terminal_expansions_nullable(expansions, defs, memo, visiting)
-            }
+            Atom::Group(expansions) => self.terminal_expansions_nullable(expansions),
             Atom::Maybe(_) => Ok(true),
-            Atom::Not(inner) => {
-                Ok(!self.terminal_atom_nullable(inner, defs, memo, visiting)?)
-            }
+            Atom::Not(inner) => Ok(!self.terminal_atom_nullable(inner)?),
             Atom::Value(value) => match value {
                 Value::LiteralString { decoded, .. } => Ok(decoded.is_empty()),
                 Value::LiteralRegex { pattern, flags, .. } => {
@@ -2056,13 +2261,7 @@ impl<'a> Rewriter<'a> {
                     Ok(value)
                 }
                 Value::LiteralRange { .. } => Ok(false),
-                Value::Name(name) => {
-                    if defs.contains_key(name) || self.imported_sources.contains_key(name) {
-                        self.eval_terminal(name, defs, memo, visiting)
-                    } else {
-                        Ok(false)
-                    }
-                }
+                Value::Name(name) => Ok(self.terminal_nullable.get(name).copied().unwrap_or(false)),
             },
         }
     }
@@ -2129,37 +2328,6 @@ impl<'a> Rewriter<'a> {
                 }
             },
         }
-    }
-
-    fn rule_atom_nonempty(&self, atom: &Atom) -> bool {
-        match atom {
-            Atom::Group(expansions) | Atom::Maybe(expansions) => {
-                self.rule_expansions_nonempty(expansions)
-            }
-            Atom::Not(_) => true,
-            Atom::Value(value) => match value {
-                Value::LiteralString { decoded, .. } => !decoded.is_empty(),
-                Value::LiteralRegex { .. } | Value::LiteralRange { .. } => true,
-                Value::Name(name) => self.rule_nonempty.get(name).copied().unwrap_or(true),
-            },
-        }
-    }
-
-    fn rule_expr_nonempty(&self, expr: &Expr) -> bool {
-        if matches!(expr.range, Some(QuantRange { min: 0, max: Some(0) })) {
-            return false;
-        }
-        self.rule_atom_nonempty(&expr.atom)
-    }
-
-    fn rule_expansion_nonempty(&self, expansion: &Expansion) -> bool {
-        expansion.0.iter().any(|expr| self.rule_expr_nonempty(expr))
-    }
-
-    fn rule_expansions_nonempty(&self, expansions: &Expansions) -> bool {
-        expansions.0.iter().any(|alias| {
-            alias.conjuncts.len() == 1 && self.rule_expansion_nonempty(&alias.conjuncts[0])
-        })
     }
 
     fn combined_ignore_expr(&self) -> Option<String> {
@@ -2375,32 +2543,48 @@ impl<'a> Rewriter<'a> {
         }
     }
 
-    fn ensure_closed_rule(&mut self, emitted_name: &str) -> Result<Option<String>> {
-        let closed_name = if emitted_name == self.u_start_name {
+    fn closed_rule_name(&self, emitted_name: &str) -> String {
+        if emitted_name == self.u_start_name {
             format!("{}_c_start", self.lower)
         } else {
             format!("{}_c_{emitted_name}", self.lower)
-        };
+        }
+    }
+
+    fn queue_closed_rule(&mut self, emitted_name: &str) -> Result<Option<String>> {
         if !self.rewritten_rules.contains_key(emitted_name) {
             return Err(grammar_err(format!(
                 "custom tool Lark grammar references unknown rule {emitted_name:?}"
             )));
         }
-        if !self.rule_nonempty.get(emitted_name).copied().unwrap_or(false) {
+        if !self.rule_closable.get(emitted_name).copied().unwrap_or(false) {
             return Ok(None);
         }
-        if self.closed_rule_cache.contains_key(emitted_name) {
-            return Ok(Some(closed_name));
+        if let Some(closed_name) = self.closed_rule_cache.get(emitted_name) {
+            return Ok(Some(closed_name.clone()));
         }
+        let closed_name = self.closed_rule_name(emitted_name);
         self.closed_rule_cache
             .insert(emitted_name.to_owned(), closed_name.clone());
-        let rule = self.rewritten_rules.get(emitted_name).cloned().unwrap();
-        let Some(body) = self.close_expansions(&rule.expansions)? else {
-            self.closed_rule_cache.remove(emitted_name);
+        self.closed_rule_queue.push_back(emitted_name.to_owned());
+        Ok(Some(closed_name))
+    }
+
+    fn close_reachable_rules(&mut self, start_name: &str) -> Result<Option<String>> {
+        let Some(closed_start) = self.queue_closed_rule(start_name)? else {
             return Ok(None);
         };
-        self.push_generated_line(format!("{closed_name}: {body}\n"))?;
-        Ok(Some(closed_name))
+        while let Some(emitted_name) = self.closed_rule_queue.pop_front() {
+            let closed_name = self.closed_rule_name(&emitted_name);
+            let rule = self.rewritten_rules.get(&emitted_name).cloned().unwrap();
+            let body = self.close_expansions(&rule.expansions)?.ok_or_else(|| {
+                grammar_err(format!(
+                    "custom tool Lark grammar rule {emitted_name:?} cannot reach closing delimiter"
+                ))
+            })?;
+            self.push_generated_line(format!("{closed_name}: {body}\n"))?;
+        }
+        Ok(Some(closed_start))
     }
 
     fn close_expansions(&mut self, expansions: &Expansions) -> Result<Option<String>> {
@@ -2433,16 +2617,7 @@ impl<'a> Rewriter<'a> {
             return self.close_expr(&exprs[0]);
         }
         let n = exprs.len();
-        let mut suffix_nullable = vec![false; n];
-        suffix_nullable[n - 1] = true;
-        for i in (0..n - 1).rev() {
-            suffix_nullable[i] =
-                suffix_nullable[i + 1] && self.rule_expr_nullable(&exprs[i + 1])?;
-        }
-        let k = suffix_nullable
-            .iter()
-            .position(|&nullable| nullable)
-            .unwrap_or(n - 1);
+        let k = self.suffix_close_start(exprs)?;
         let mut prefix = String::new();
         for (index, expr) in exprs[..k].iter().enumerate() {
             if index > 0 {
@@ -2618,7 +2793,7 @@ impl<'a> Rewriter<'a> {
             Atom::Value(value) => match value {
                 Value::Name(name) => {
                     if self.rewritten_rules.contains_key(name) {
-                        self.ensure_closed_rule(name)
+                        self.queue_closed_rule(name)
                     } else {
                         self.close_terminal(name).map(Some)
                     }
@@ -2793,8 +2968,7 @@ impl<'a> Rewriter<'a> {
         if let Some(&cached) = self.terminal_nonempty_cache.get(terminal_name) {
             return Ok(cached);
         }
-        let mut visiting = HashSet::new();
-        let nonempty = match self.terminal_name_to_expr_ref(terminal_name, &mut visiting)? {
+        let nonempty = match self.terminal_name_to_expr_ref(terminal_name)? {
             Some(t_ref) => self.expr_ref_is_nonempty(t_ref)?,
             None => true,
         };
@@ -2806,8 +2980,10 @@ impl<'a> Rewriter<'a> {
     fn ignore_can_be_nonempty(&mut self) -> Result<bool> {
         let ignores = self.ast.ignores.clone();
         for ignore in &ignores {
-            let mut visiting = HashSet::new();
-            let Some(expr_ref) = self.expansions_to_expr_ref(ignore, &mut visiting)? else {
+            let mut deps = Vec::new();
+            collect_terminal_refs(ignore, &mut deps);
+            self.ensure_terminal_expr_refs(&deps)?;
+            let Some(expr_ref) = self.expansions_to_expr_ref(ignore)? else {
                 return Ok(true);
             };
             if self.expr_ref_is_nonempty(expr_ref)? {
@@ -2830,8 +3006,7 @@ impl<'a> Rewriter<'a> {
         if self.is_fixed_self_delimiting_terminal(terminal_name) {
             return Ok(false);
         }
-        let mut visiting = HashSet::new();
-        let Some(t_ref) = self.terminal_name_to_expr_ref(terminal_name, &mut visiting)? else {
+        let Some(t_ref) = self.terminal_name_to_expr_ref(terminal_name)? else {
             return Ok(true);
         };
         let any_bytes = if let Some(any_bytes) = self.overlap_any_bytes {
@@ -2870,56 +3045,93 @@ impl<'a> Rewriter<'a> {
         }
     }
 
-    fn terminal_name_to_expr_ref(
-        &mut self,
-        name: &str,
-        visiting: &mut HashSet<String>,
-    ) -> Result<Option<ExprRef>> {
+    fn terminal_name_to_expr_ref(&mut self, name: &str) -> Result<Option<ExprRef>> {
         if let Some(&cached) = self.terminal_expr_memo.get(name) {
             return Ok(cached);
         }
-        if self.overlap_steps >= MAX_OVERLAP_STEPS
-            || self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN
-        {
-            return Err(Self::overlap_limit_error());
-        }
-        self.overlap_steps += 1;
-        if let Some(source_path) = self.imported_sources.get(name).cloned() {
-            let result = match source_path.as_str() {
-                "common.LF" => self
-                    .overlap_builder
-                    .mk(&RegexAst::Literal("\n".to_owned()))
-                    .ok(),
-                "common.CR" => self
-                    .overlap_builder
-                    .mk(&RegexAst::Literal("\r".to_owned()))
-                    .ok(),
-                _ => None,
-            };
-            self.terminal_expr_memo.insert(name.to_owned(), result);
-            return Ok(result);
-        }
-        let Some(source) = self.terminal_def_index.get(name).copied() else {
-            return Ok(None);
-        };
-        let expansions = match source {
-            TerminalSource::Ast(index) => self.ast.terminals[index].expansions.clone(),
-            TerminalSource::Extra(index) => self.extra_terminals[index].expansions.clone(),
-        };
-        if !visiting.insert(name.to_owned()) {
-            return Ok(None);
-        }
-        let result = self.expansions_to_expr_ref(&expansions, visiting)?;
-        visiting.remove(name);
-        self.terminal_expr_memo.insert(name.to_owned(), result);
-        Ok(result)
+        self.ensure_terminal_expr_refs(&[name.to_owned()])?;
+        Ok(self.terminal_expr_memo.get(name).copied().flatten())
     }
 
-    fn expansions_to_expr_ref(
-        &mut self,
-        expansions: &Expansions,
-        visiting: &mut HashSet<String>,
-    ) -> Result<Option<ExprRef>> {
+    fn ensure_terminal_expr_refs(&mut self, roots: &[String]) -> Result<()> {
+        // Iterative 3-color DFS over terminal definitions avoids unbounded call
+        // depth on long flat chains while respecting overlap step and size limits.
+        let mut state: HashMap<String, bool> = HashMap::new();
+        let mut stack: Vec<(String, bool)> = Vec::new();
+        for root in roots.iter().rev() {
+            if !self.terminal_expr_memo.contains_key(root) {
+                stack.push((root.clone(), false));
+            }
+        }
+        while let Some((name, expanded)) = stack.pop() {
+            if self.terminal_expr_memo.contains_key(&name) {
+                state.insert(name, true);
+                continue;
+            }
+            if expanded {
+                let expansions = self.terminal_expansions(&name).cloned().unwrap();
+                let result = self.expansions_to_expr_ref(&expansions)?;
+                self.terminal_expr_memo.insert(name.clone(), result);
+                state.insert(name, true);
+                continue;
+            }
+            match state.get(&name).copied() {
+                Some(true) => continue,
+                Some(false) => {
+                    self.terminal_expr_memo.insert(name.clone(), None);
+                    state.insert(name, true);
+                    continue;
+                }
+                None => {}
+            }
+            if self.overlap_steps >= MAX_OVERLAP_STEPS
+                || self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN
+            {
+                return Err(Self::overlap_limit_error());
+            }
+            self.overlap_steps += 1;
+            if let Some(source_path) = self.imported_sources.get(&name).cloned() {
+                let result = match source_path.as_str() {
+                    "common.LF" => self
+                        .overlap_builder
+                        .mk(&RegexAst::Literal("\n".to_owned()))
+                        .ok(),
+                    "common.CR" => self
+                        .overlap_builder
+                        .mk(&RegexAst::Literal("\r".to_owned()))
+                        .ok(),
+                    _ => None,
+                };
+                self.terminal_expr_memo.insert(name.clone(), result);
+                state.insert(name, true);
+                continue;
+            }
+            let Some(expansions) = self.terminal_expansions(&name) else {
+                state.insert(name, true);
+                continue;
+            };
+            state.insert(name.clone(), false);
+            stack.push((name.clone(), true));
+            let mut deps = Vec::new();
+            collect_terminal_refs(expansions, &mut deps);
+            for dep in deps.into_iter().rev() {
+                if self.terminal_expr_memo.contains_key(&dep) {
+                    continue;
+                }
+                match state.get(&dep).copied() {
+                    Some(true) => {}
+                    Some(false) => {
+                        self.terminal_expr_memo.insert(dep.clone(), None);
+                        state.insert(dep, true);
+                    }
+                    None => stack.push((dep, false)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn expansions_to_expr_ref(&mut self, expansions: &Expansions) -> Result<Option<ExprRef>> {
         if self.overlap_steps >= MAX_OVERLAP_STEPS
             || self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN
         {
@@ -2932,7 +3144,7 @@ impl<'a> Rewriter<'a> {
             for expansion in &alias.conjuncts {
                 let mut seq = Vec::with_capacity(expansion.0.len());
                 for expr in &expansion.0 {
-                    let Some(expr_ref) = self.expr_to_expr_ref(expr, visiting)? else {
+                    let Some(expr_ref) = self.expr_to_expr_ref(expr)? else {
                         return Ok(None);
                     };
                     seq.push(RegexAst::ExprRef(expr_ref));
@@ -2970,18 +3182,14 @@ impl<'a> Rewriter<'a> {
         }
     }
 
-    fn expr_to_expr_ref(
-        &mut self,
-        expr: &Expr,
-        visiting: &mut HashSet<String>,
-    ) -> Result<Option<ExprRef>> {
+    fn expr_to_expr_ref(&mut self, expr: &Expr) -> Result<Option<ExprRef>> {
         if self.overlap_steps >= MAX_OVERLAP_STEPS
             || self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN
         {
             return Err(Self::overlap_limit_error());
         }
         self.overlap_steps += 1;
-        let Some(inner) = self.atom_to_expr_ref(&expr.atom, visiting)? else {
+        let Some(inner) = self.atom_to_expr_ref(&expr.atom)? else {
             return Ok(None);
         };
         if let Some(op) = expr.op {
@@ -3004,11 +3212,7 @@ impl<'a> Rewriter<'a> {
         Ok(Some(inner))
     }
 
-    fn atom_to_expr_ref(
-        &mut self,
-        atom: &Atom,
-        visiting: &mut HashSet<String>,
-    ) -> Result<Option<ExprRef>> {
+    fn atom_to_expr_ref(&mut self, atom: &Atom) -> Result<Option<ExprRef>> {
         if self.overlap_steps >= MAX_OVERLAP_STEPS
             || self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN
         {
@@ -3016,16 +3220,16 @@ impl<'a> Rewriter<'a> {
         }
         self.overlap_steps += 1;
         match atom {
-            Atom::Group(expansions) => self.expansions_to_expr_ref(expansions, visiting),
+            Atom::Group(expansions) => self.expansions_to_expr_ref(expansions),
             Atom::Maybe(expansions) => {
-                let Some(inner) = self.expansions_to_expr_ref(expansions, visiting)? else {
+                let Some(inner) = self.expansions_to_expr_ref(expansions)? else {
                     return Ok(None);
                 };
                 let ast = RegexAst::Repeat(Box::new(RegexAst::ExprRef(inner)), 0, 1);
                 Ok(self.overlap_builder.mk(&ast).ok())
             }
             Atom::Not(inner) => {
-                let Some(inner) = self.atom_to_expr_ref(inner, visiting)? else {
+                let Some(inner) = self.atom_to_expr_ref(inner)? else {
                     return Ok(None);
                 };
                 let ast = RegexAst::Not(Box::new(RegexAst::ExprRef(inner)));
@@ -3051,9 +3255,79 @@ impl<'a> Rewriter<'a> {
                     Ok(self.overlap_builder.mk(&RegexAst::Regex(rx)).ok())
                 }
                 Value::LiteralRange { .. } => Ok(None),
-                Value::Name(name) => self.terminal_name_to_expr_ref(name.as_str(), visiting),
+                Value::Name(name) => Ok(self.terminal_expr_memo.get(name).copied().flatten()),
             },
         }
+    }
+}
+
+enum NullableNode {
+    Const(bool),
+    Id(usize),
+}
+
+struct NullableGraph {
+    remaining: Vec<u32>,
+    parents: Vec<Vec<usize>>,
+    queue: VecDeque<usize>,
+}
+
+impl NullableGraph {
+    fn new(rule_count: usize) -> Self {
+        Self {
+            remaining: vec![1; rule_count],
+            parents: vec![Vec::new(); rule_count],
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn add_node(&mut self, remaining: u32) -> usize {
+        let id = self.remaining.len();
+        self.remaining.push(remaining);
+        self.parents.push(Vec::new());
+        id
+    }
+
+    fn mark_true(&mut self, id: usize) {
+        if self.remaining[id] > 0 {
+            self.remaining[id] = 0;
+            self.queue.push_back(id);
+        }
+    }
+
+    fn propagate(&mut self) {
+        while let Some(node) = self.queue.pop_front() {
+            for index in 0..self.parents[node].len() {
+                let parent = self.parents[node][index];
+                if self.remaining[parent] > 0 {
+                    self.remaining[parent] -= 1;
+                    if self.remaining[parent] == 0 {
+                        self.queue.push_back(parent);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_terminal_refs(expansions: &Expansions, out: &mut Vec<String>) {
+    for alias in &expansions.0 {
+        for expansion in &alias.conjuncts {
+            for expr in &expansion.0 {
+                collect_terminal_refs_atom(&expr.atom, out);
+            }
+        }
+    }
+}
+
+fn collect_terminal_refs_atom(atom: &Atom, out: &mut Vec<String>) {
+    match atom {
+        Atom::Group(expansions) | Atom::Maybe(expansions) => {
+            collect_terminal_refs(expansions, out);
+        }
+        Atom::Not(inner) => collect_terminal_refs_atom(inner, out),
+        Atom::Value(Value::Name(name)) => out.push(name.clone()),
+        Atom::Value(_) => {}
     }
 }
 
@@ -3222,6 +3496,32 @@ LINE: /[^\\n]+/
             )
             .is_err(), "{source}");
         }
+        let embedded = rewrite_custom_lark_with_close(
+            "start: %json\n",
+            ParameterClose::Text("</parameter>"),
+            &["</parameter>"],
+        )
+        .unwrap_err();
+        assert!(
+            embedded
+                .to_string()
+                .contains("embedded %json/%regex/%lark values are unsupported"),
+            "{embedded}"
+        );
+        for flagged_range in ["start: \"a\"i..\"z\"\n", "start: \"a\"..\"z\"i\n"] {
+            let error = rewrite_custom_lark_with_close(
+                flagged_range,
+                ParameterClose::Text("</parameter>"),
+                &["</parameter>"],
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("character ranges cannot carry flags"),
+                "{flagged_range}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -3261,6 +3561,18 @@ LINE: /[^\\n]+/
         )
         .unwrap_err();
         assert!(error.to_string().contains("nesting depth"), "{error}");
+
+        // Sequential non-nested groups must decrement depth cleanly on exit.
+        let siblings = format!("start:{}\n", " (\"a\")".repeat(70));
+        let rewritten = rewrite_text(&siblings);
+        assert!(rewritten.contains("start: flare_close_c_start"), "{rewritten}");
+
+        // Optional bracket syntax `[...]` rewrites both empty and non-empty branches.
+        let bracketed = rewrite_text("start: [\"a\"]\n");
+        assert!(
+            bracketed.contains("start: flare_close_c_start | flare_close_empty_close"),
+            "{bracketed}"
+        );
     }
 
     #[test]
@@ -3302,6 +3614,15 @@ LINE: /[^\\n]+/
         assert!(
             !rewritten.contains("FLARE_CLOSE_CLOSE_T_"),
             "common.LF alias must use the suffix-free path"
+        );
+        // Compound terminals referencing imported LF/CR resolve to literal "\n"/"\r"
+        // in ExprRef overlap analysis and stay suffix-free.
+        let compound = rewrite_text(
+            "%import common (LF, CR)\nstart: T1 | T2\nT1: \"a\" LF\nT2: \"b\" CR\n",
+        );
+        assert!(
+            !compound.contains("FLARE_CLOSE_CLOSE_T_"),
+            "compound LF/CR terminals must resolve without fused close:\n{compound}"
         );
     }
 
@@ -3476,6 +3797,84 @@ LINE: /[^\\n]+/
         assert!(rewriter.check_budget(0).is_ok());
         assert!(rewriter.check_budget(1).is_err());
         assert!(rewriter.check_budget(2).is_err());
+
+        let mut out = "x".repeat(MAX_GRAMMAR_BYTES);
+        assert!(push_out(&mut out, "").is_ok());
+        assert!(push_out(&mut out, "x").is_err());
+    }
+
+    fn grow_overlap_exprset_to(builder: &mut RegexBuilder, target_len: usize) {
+        let byte_a = builder
+            .mk(&RegexAst::ByteLiteral(vec![b'a']))
+            .expect("intern byte literal");
+        let mut cur = byte_a;
+        while builder.exprset().len() < target_len {
+            cur = builder
+                .mk(&RegexAst::Concat(vec![
+                    RegexAst::ExprRef(cur),
+                    RegexAst::ExprRef(byte_a),
+                ]))
+                .expect("grow exprset");
+        }
+    }
+
+    #[test]
+    fn overlap_exprset_len_guards_enforce_exact_cap() {
+        let make_rewriter = |src: &str| {
+            let ast = LarkParser::new(src).unwrap().parse_grammar().unwrap();
+            let mut rewriter = Rewriter::new(
+                ast,
+                ParameterClose::Text("</parameter>"),
+                None,
+                "flare_close".to_owned(),
+                "FLARE_CLOSE".to_owned(),
+            );
+            rewriter.collect_names().unwrap();
+            rewriter.normalize_rules().unwrap();
+            rewriter.compute_nullability().unwrap();
+            rewriter
+        };
+
+        // 1. expr_ref_is_nonempty boundary (exact cap succeeds; > cap fails).
+        let mut r = make_rewriter("start: T\nT: /a+/\n");
+        let t_ref = r.terminal_name_to_expr_ref("T").unwrap().unwrap();
+        let _ = r.overlap_nonempty_bytes().unwrap();
+        grow_overlap_exprset_to(&mut r.overlap_builder, MAX_OVERLAP_EXPRSET_LEN);
+        assert_eq!(r.overlap_builder.exprset().len(), MAX_OVERLAP_EXPRSET_LEN);
+        assert!(r.expr_ref_is_nonempty(t_ref).unwrap());
+        grow_overlap_exprset_to(&mut r.overlap_builder, MAX_OVERLAP_EXPRSET_LEN + 2);
+        assert!(r.expr_ref_is_nonempty(t_ref).is_err());
+
+        // 2. compute_terminal_needs_fused_close boundary.
+        let mut r = make_rewriter("start: T\nT: /a+/\n");
+        let _ = r.terminal_name_to_expr_ref("T").unwrap().unwrap();
+        r.overlap_any_bytes = Some(r.overlap_builder.mk_regex("(?s:.*)").unwrap());
+        grow_overlap_exprset_to(&mut r.overlap_builder, MAX_OVERLAP_EXPRSET_LEN);
+        assert_eq!(r.overlap_builder.exprset().len(), MAX_OVERLAP_EXPRSET_LEN);
+        assert!(!r.compute_terminal_needs_fused_close("T").unwrap());
+        grow_overlap_exprset_to(&mut r.overlap_builder, MAX_OVERLAP_EXPRSET_LEN + 2);
+        assert!(r.compute_terminal_needs_fused_close("T").is_err());
+
+        // 3. ensure_terminal_expr_refs boundary (including with overlap_steps == 0
+        //    and imported terminals that return before expansions_to_expr_ref).
+        let mut r = make_rewriter("start: T\nT: \"a\"\n");
+        let _ = r
+            .overlap_builder
+            .mk(&RegexAst::Literal("a".to_owned()))
+            .unwrap();
+        grow_overlap_exprset_to(&mut r.overlap_builder, MAX_OVERLAP_EXPRSET_LEN);
+        assert_eq!(r.overlap_builder.exprset().len(), MAX_OVERLAP_EXPRSET_LEN);
+        assert!(r.ensure_terminal_expr_refs(&["T".to_owned()]).is_ok());
+
+        let mut r_over = make_rewriter("%import common.LF\nstart: LF\n");
+        grow_overlap_exprset_to(&mut r_over.overlap_builder, MAX_OVERLAP_EXPRSET_LEN + 2);
+        assert_eq!(r_over.overlap_steps, 0);
+        assert!(r_over.ensure_terminal_expr_refs(&["LF".to_owned()]).is_err());
+
+        let mut r_steps = make_rewriter("%import common.LF\nstart: LF\n");
+        r_steps.overlap_steps = MAX_OVERLAP_STEPS;
+        assert!(r_steps.overlap_builder.exprset().len() <= MAX_OVERLAP_EXPRSET_LEN);
+        assert!(r_steps.ensure_terminal_expr_refs(&["LF".to_owned()]).is_err());
     }
 
     #[test]
@@ -3577,15 +3976,222 @@ LINE: /[^\\n]+/
             rewritten.contains("start: flare_close_empty_close"),
             "{rewritten}"
         );
-        let error = rewrite_custom_lark_with_close(
+        for unsatisfiable in [
             "start: start\n",
-            ParameterClose::Text("</parameter>"),
-            &["</parameter>"],
-        )
-        .unwrap_err();
+            "start: \"x\" start\n",
+            "start: \"x\" dead\ndead: dead\n",
+        ] {
+            let error = rewrite_custom_lark_with_close(
+                unsatisfiable,
+                ParameterClose::Text("</parameter>"),
+                &["</parameter>"],
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("cannot derive any string"),
+                "{unsatisfiable}: {error}"
+            );
+        }
+        let right_recursive = rewrite_text("start: \"x\" start | \"y\"\n");
         assert!(
-            error.to_string().contains("cannot derive any string"),
-            "{error}"
+            right_recursive.contains("flare_close_c_start:"),
+            "{right_recursive}"
         );
+    }
+
+    fn run_on_2mib_stack<F, T>(f: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        std::thread::Builder::new()
+            .name("lark-2mib-stack-test".to_owned())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn 2 MiB stack thread")
+            .join()
+            .expect("2 MiB stack thread must not overflow or panic")
+    }
+
+    #[test]
+    fn deep_acyclic_rule_chains_do_not_overflow_2mib_stack() {
+        run_on_2mib_stack(|| {
+            // 10,000-rule flat chain (~120 KiB source): cleanly hits the 256 KiB output budget.
+            let mut long_chain = String::from("start: r0\n");
+            for i in 0..9_999 {
+                long_chain.push_str(&format!("r{i}: \"x\" r{}\n", i + 1));
+            }
+            long_chain.push_str("r9999: \"x\"\n");
+            assert!(long_chain.len() <= MAX_GRAMMAR_BYTES);
+            let error = rewrite_custom_lark_with_close(
+                &long_chain,
+                ParameterClose::Text("</parameter>"),
+                &["</parameter>"],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("262144"), "{error}");
+
+            // 2,000-rule flat chain fits within 256 KiB and rewrites cleanly.
+            let mut fitting_chain = String::from("start: r0\n");
+            for i in 0..1_999 {
+                fitting_chain.push_str(&format!("r{i}: \"x\" r{}\n", i + 1));
+            }
+            fitting_chain.push_str("r1999: \"x\"\n");
+            let rewritten = rewrite_custom_lark_with_close(
+                &fitting_chain,
+                ParameterClose::Text("</parameter>"),
+                &["</parameter>"],
+            )
+            .expect("2,000-rule chain should rewrite cleanly on 2 MiB stack");
+            assert!(rewritten.contains("flare_close_c_r0:"));
+            assert!(rewritten.contains("flare_close_c_r1999:"));
+        });
+    }
+
+    #[test]
+    fn deep_acyclic_terminal_chains_and_cycles_do_not_overflow_2mib_stack() {
+        run_on_2mib_stack(|| {
+            // 10,000-terminal chain on right frontier: iterative nullability passes,
+            // iterative ExprRef lowering cleanly enforces MAX_OVERLAP_STEPS.
+            let mut long_term = String::from("start: T0\n");
+            for i in 0..9_999 {
+                long_term.push_str(&format!("T{i}: T{}\n", i + 1));
+            }
+            long_term.push_str("T9999: \"a\"\n");
+            assert!(long_term.len() <= MAX_GRAMMAR_BYTES);
+            let error = rewrite_custom_lark_with_close(
+                &long_term,
+                ParameterClose::Text("</parameter>"),
+                &["</parameter>"],
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("overlap analysis limits"),
+                "{error}"
+            );
+
+            // 10,000-terminal chain off the right frontier exercises iterative
+            // compute_terminal_nullability across all 10,000 definitions.
+            let mut off_frontier = String::from("start: T0 \"x\"\n");
+            for i in 0..9_999 {
+                off_frontier.push_str(&format!("T{i}: T{}\n", i + 1));
+            }
+            off_frontier.push_str("T9999: \"\"\n");
+            assert!(off_frontier.len() <= MAX_GRAMMAR_BYTES);
+            let ast = LarkParser::new(&off_frontier)
+                .unwrap()
+                .parse_grammar()
+                .unwrap();
+            let mut rewriter = Rewriter::new(
+                ast,
+                ParameterClose::Text("</parameter>"),
+                None,
+                "flare_close".to_owned(),
+                "FLARE_CLOSE".to_owned(),
+            );
+            rewriter.collect_names().unwrap();
+            rewriter.normalize_rules().unwrap();
+            rewriter.compute_nullability().unwrap();
+            assert_eq!(rewriter.terminal_nullable.get("T0"), Some(&true));
+
+            let budget_err = rewrite_custom_lark_with_close(
+                &off_frontier,
+                ParameterClose::Text("</parameter>"),
+                &["</parameter>"],
+            )
+            .unwrap_err();
+            assert!(budget_err.to_string().contains("262144"), "{budget_err}");
+
+            // 3,000-terminal chain on right frontier stays within MAX_OVERLAP_STEPS
+            // and 256 KiB budget, resolving cleanly without stack overflow.
+            let mut frontier_3k = String::from("start: T0\n");
+            for i in 0..2_999 {
+                frontier_3k.push_str(&format!("T{i}: T{}\n", i + 1));
+            }
+            frontier_3k.push_str("T2999: \"a\"\n");
+            let rewritten = rewrite_custom_lark_with_close(
+                &frontier_3k,
+                ParameterClose::Text("</parameter>"),
+                &["</parameter>"],
+            )
+            .expect("3,000-terminal chain should resolve iteratively on 2 MiB stack");
+            assert!(!rewritten.contains("CLOSE_T_"), "{rewritten}");
+
+            // Circular terminal references are rejected cleanly.
+            for cyclic in [
+                "start: T0\nT0: T1\nT1: T0\n",
+                "start: T0\nT0: \"\" | T0\n",
+            ] {
+                let error = rewrite_custom_lark_with_close(
+                    cyclic,
+                    ParameterClose::Text("</parameter>"),
+                    &["</parameter>"],
+                )
+                .unwrap_err();
+                assert!(
+                    error.to_string().contains("circular terminal reference"),
+                    "{cyclic}: {error}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn linear_nullability_and_closability_handle_long_chains_and_sequences() {
+        run_on_2mib_stack(|| {
+            // 18,000-rule nullable chain (~251 KiB <= 256 KiB): O(V+E) propagation.
+            let mut chain = String::from("start: r0\n");
+            for i in 0..17_999 {
+                chain.push_str(&format!("r{i}: r{}\n", i + 1));
+            }
+            chain.push_str("r17999: \"a\"?\n");
+            assert!(chain.len() <= MAX_GRAMMAR_BYTES);
+            let ast = LarkParser::new(&chain).unwrap().parse_grammar().unwrap();
+            let mut rewriter = Rewriter::new(
+                ast,
+                ParameterClose::Text("</parameter>"),
+                None,
+                "flare_close".to_owned(),
+                "FLARE_CLOSE".to_owned(),
+            );
+            rewriter.collect_names().unwrap();
+            rewriter.normalize_rules().unwrap();
+            rewriter.compute_nullability().unwrap();
+            rewriter.compute_rule_closable().unwrap();
+            assert_eq!(rewriter.rule_nullable.get(&rewriter.u_start_name), Some(&true));
+            assert_eq!(rewriter.rule_closable.get(&rewriter.u_start_name), Some(&true));
+
+            let error = rewrite_custom_lark_with_close(
+                &chain,
+                ParameterClose::Text("</parameter>"),
+                &["</parameter>"],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("262144"), "{error}");
+
+            // Multi-element sequence nullability (AND-node propagation).
+            let mut seq = String::from("start:");
+            for i in 0..500 {
+                seq.push_str(&format!(" r{i}"));
+            }
+            seq.push('\n');
+            for i in 0..499 {
+                seq.push_str(&format!("r{i}: r{}\n", i + 1));
+            }
+            seq.push_str("r499: \"\" | \"x\"\n");
+            let rewritten = rewrite_text(&seq);
+            assert!(
+                rewritten.contains("start: flare_close_c_start | flare_close_empty_close"),
+                "all-nullable sequence must make start nullable:\n{rewritten}"
+            );
+
+            // Flipping the tail to non-nullable makes the sequence non-nullable.
+            let non_nullable_seq = seq.replace("r499: \"\" | \"x\"", "r499: \"x\"");
+            let rewritten = rewrite_text(&non_nullable_seq);
+            assert!(
+                rewritten.contains("start: flare_close_c_start\n"),
+                "non-nullable element in sequence must keep start non-nullable:\n{rewritten}"
+            );
+        });
     }
 }
