@@ -791,7 +791,13 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `maxProperties`, `minLength`, `maxLength`, `pattern`, `format`, `minimum`,
   `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`); any other
   keyword (such as `deprecated`, `nullable`, or `uniqueItems`) is rejected with
-  HTTP 400. Active tools, thinking, and string stops (`stop`, `stop_sequences`)
+  HTTP 400. Response schemas and strict tools accept the `Decimal` string
+  patterns emitted by Pydantic 2.12 and 2.13. The `max_digits` variants have
+  an integer alternative that can match an empty prefix. Under JSON Schema
+  search semantics they exclude only empty strings and strings made entirely
+  of `+`, `-` and `.`. Validate digit limits in the application. Other regex
+  look-around remains unsupported.
+  Active tools, thinking, and string stops (`stop`, `stop_sequences`)
   stay available under output constraints; assistant continuation, custom token
   stops (`stop_token_ids`, `stop_token_sequences`), and `ignore_eos` cannot be
   combined with output constraints.

@@ -9,7 +9,7 @@
 
 use super::{
     GrammarCompiler, MAX_GRAMMAR_BYTES, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, OutputEnvelope,
-    RequestGrammar, TextGrammar, validate_lark, validate_schema_nodes,
+    RequestGrammar, TextGrammar, schema, validate_lark, validate_schema_nodes,
 };
 use crate::{AdmissionError, Error, Result, model::contract::ToolParserKind};
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
@@ -1651,6 +1651,8 @@ fn resolve_raw_ref<'a>(raw_root: &'a RawJson<'a>, target: &str) -> Option<&'a Ra
 }
 
 fn unanchored_regex(pat: &str) -> String {
+    let decimal = schema::decimal_pattern(pat);
+    let pat = decimal.as_deref().unwrap_or(pat);
     // The lexer matches complete strings. Extend each top-level alternative
     // separately; a bar inside a group, class or escape is not a branch here.
     let mut out = String::from("(?:");
@@ -2365,9 +2367,7 @@ fn push_json_param_subgrammar(
     param_schema: &Value,
 ) -> String {
     let embedded = embed_subschema_with_defs(root_schema, param_schema);
-    let mut g = TopLevelGrammar::from_json_schema(embedded)
-        .grammars
-        .remove(0);
+    let mut g = schema::grammar(embedded).grammars.remove(0);
     g.name = Some(sub_name.clone());
     subgrammars.push(g);
     format!("@{sub_name}")
@@ -2602,9 +2602,7 @@ impl GrammarCompiler {
                 }
                 let mut nodes = 0;
                 validate_schema_nodes(schema, "$", 0, &mut nodes)?;
-                let mut g = TopLevelGrammar::from_json_schema(schema.clone())
-                    .grammars
-                    .remove(0);
+                let mut g = schema::grammar(schema.clone()).grammars.remove(0);
                 g.name = Some("answer".into());
                 subgrammars.push(g);
                 Ok(true)
@@ -2699,9 +2697,7 @@ impl GrammarCompiler {
                 }),
             };
             budget.value(&wrapper)?;
-            let mut payload = TopLevelGrammar::from_json_schema(wrapper)
-                .grammars
-                .remove(0);
+            let mut payload = schema::grammar(wrapper).grammars.remove(0);
             payload.name = Some(format!("payload_{index}"));
             subgrammars.push(payload);
             rules.push_str(&format!(
@@ -2861,9 +2857,7 @@ impl GrammarCompiler {
                 ToolConstraint::Free => serde_json::json!({"type": "object"}),
             };
             budget.value(&schema)?;
-            let mut payload = TopLevelGrammar::from_json_schema(schema)
-                .grammars
-                .remove(0);
+            let mut payload = schema::grammar(schema).grammars.remove(0);
             payload.name = Some(format!("payload_{index}"));
             subgrammars.push(payload);
             rules.push_str(&format!(
@@ -3847,7 +3841,9 @@ impl GrammarCompiler {
 mod tests {
     use super::*;
     use crate::{
-        grammar::tests::{byte_tokenizer, byte_tokenizer_with, byte_tokenizer_with_special},
+        grammar::tests::{
+            byte_tokenizer, byte_tokenizer_with, byte_tokenizer_with_special, decimal_schema,
+        },
         model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind},
         output::{
             Event, Input, OutputConfig, OutputPipeline, Termination,
@@ -4946,6 +4942,78 @@ mod tests {
             let g = validate_raw(raw).unwrap();
             g.validate(valid).unwrap();
             assert!(g.validate(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn decimal_answers_and_raw_arguments_enforce_pattern_and_length_together() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let schema = json!({
+            "type":"object", "additionalProperties":false, "required":["price"],
+            "properties":{"price":{"type":"string", "minLength":2, "maxLength":3,
+                "pattern":decimal_schema()["anyOf"][1]["pattern"]}}
+        });
+        let env = OutputPipeline::grammar_envelope(&qwen_special_config(&schema, 0, false)).unwrap();
+        let plan = qwen_special_plan(&schema, 0, false, true);
+        let grammar = compiler
+            .compile_with_strict_tools(Some(AnswerConstraint::Json(&schema)), Some(&env), &plan)
+            .unwrap();
+        for (value, valid) in [
+            (".5", true),
+            ("1.0", true),
+            ("+.", false),
+            ("a1", false),
+            ("1a", false),
+            ("1e5", false),
+            ("1", false),
+            ("1.00", false),
+            ("١٢", false),
+        ] {
+            for text in [
+                json!({"price":value}).to_string(),
+                format!("<tool_call><function=weather><parameter=price>{value}</parameter></function></tool_call>"),
+            ] {
+                let mut request = grammar.clone();
+                let accepted = text
+                    .bytes()
+                    .map(u32::from)
+                    .chain([256])
+                    .all(|token| request.advance(token).is_ok());
+                assert_eq!(accepted, valid, "{text}");
+            }
+        }
+
+        // Without minLength/maxLength, anchored decimal_places raw parameters
+        // still reject prefix/suffix junk and excess fractional digits.
+        let places_schema = json!({
+            "type":"object", "additionalProperties":false, "required":["price"],
+            "properties":{"price":{"type":"string",
+                "pattern":r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,2}0*$"}}
+        });
+        let places_env =
+            OutputPipeline::grammar_envelope(&qwen_special_config(&places_schema, 0, false)).unwrap();
+        let places_plan = qwen_special_plan(&places_schema, 0, false, true);
+        let places_grammar = compiler
+            .compile_with_strict_tools(None, Some(&places_env), &places_plan)
+            .unwrap();
+        for (value, valid) in [
+            ("1.23", true),
+            ("1.2300", true),
+            ("1e5", false),
+            ("a1.2", false),
+            ("1.2a", false),
+            ("1.234", false),
+        ] {
+            let text = format!(
+                "<tool_call><function=weather><parameter=price>{value}</parameter></function></tool_call>"
+            );
+            let mut request = places_grammar.clone();
+            let accepted = text
+                .bytes()
+                .map(u32::from)
+                .chain([256])
+                .all(|token| request.advance(token).is_ok());
+            assert_eq!(accepted, valid, "{text}");
         }
     }
 
@@ -6398,6 +6466,8 @@ mod tests {
             Pattern,
             Enum,
             NumericRange,
+            Decimal,
+            NestedDecimal,
         }
 
         #[derive(Clone, Copy)]
@@ -6453,6 +6523,56 @@ mod tests {
                 valid: "weather<|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"value\":2}}<|end_message|>",
                 invalid: "weather<|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"value\":4}}<|end_message|>",
             },
+            Case {
+                name: "Qwen nested Decimal",
+                kind: ToolParserKind::QwenCoder,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &[],
+                constraint: Constraint::NestedDecimal,
+                valid: r#"<function=weather><parameter=value>{"price":"-.05"}</parameter></function>"#,
+                invalid: r#"<function=weather><parameter=value>{"price":"-."}</parameter></function>"#,
+            },
+            Case {
+                name: "GLM nested Decimal",
+                kind: ToolParserKind::GlmArgumentTags,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &[],
+                constraint: Constraint::NestedDecimal,
+                valid: r#"<tool_call>weather<arg_key>value</arg_key><arg_value>{"price":"0."}</arg_value></tool_call>"#,
+                invalid: r#"<tool_call>weather<arg_key>value</arg_key><arg_value>{"price":"."}</arg_value></tool_call>"#,
+            },
+            Case {
+                name: "DSML Decimal",
+                kind: ToolParserKind::Dsml,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &["｜DSML｜"],
+                constraint: Constraint::Decimal,
+                valid: r#"<｜DSML｜tool_calls><｜DSML｜invoke name="weather"><｜DSML｜parameter name="value" string="true">+.5</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
+                invalid: r#"<｜DSML｜tool_calls><｜DSML｜invoke name="weather"><｜DSML｜parameter name="value" string="true">+.</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
+            },
+            Case {
+                name: "TML Decimal",
+                kind: ToolParserKind::TmlJson,
+                separator: "",
+                start: OutputStart::RecipientHeader,
+                controls: &CONTROL_MARKERS,
+                constraint: Constraint::Decimal,
+                valid: r#"weather<|content_invoke_tool_json|>{"name":"weather","args":{"value":"-12."}}<|end_message|>"#,
+                invalid: r#"weather<|content_invoke_tool_json|>{"name":"weather","args":{"value":"1e5"}}<|end_message|>"#,
+            },
+            Case {
+                name: "Delimited JSON Decimal",
+                kind: ToolParserKind::DelimitedArgsJson,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &["[TOOL_CALLS]", "[ARGS]"],
+                constraint: Constraint::Decimal,
+                valid: r#"[TOOL_CALLS]weather[ARGS]{"value":"0."}"#,
+                invalid: r#"[TOOL_CALLS]weather[ARGS]{"value":"."}"#,
+            },
         ];
 
         for case in cases {
@@ -6463,6 +6583,12 @@ mod tests {
                 Constraint::NumericRange => {
                     json!({"type": "integer", "minimum": 1, "maximum": 3})
                 }
+                Constraint::Decimal => decimal_schema(),
+                // Function and argument tags cannot disambiguate raw strings from numbers.
+                Constraint::NestedDecimal => json!({
+                    "type": "object", "additionalProperties": false, "required": ["price"],
+                    "properties": {"price": decimal_schema()}
+                }),
             };
             let schema = json!({
                 "type": "object",
@@ -6484,9 +6610,17 @@ mod tests {
                 kind: case.kind,
                 wrapping_newlines: 0,
                 tag_separator: case.separator.into(),
-                open: String::new(),
+                open: if case.kind == ToolParserKind::DelimitedArgsJson {
+                    "[TOOL_CALLS]".into()
+                } else {
+                    String::new()
+                },
                 close: String::new(),
-                args_marker: String::new(),
+                args_marker: if case.kind == ToolParserKind::DelimitedArgsJson {
+                    "[ARGS]".into()
+                } else {
+                    String::new()
+                },
                 call_id_marker: String::new(),
             });
             let config = OutputConfig {

@@ -17,6 +17,7 @@ use tokenizers::Tokenizer;
 
 use crate::{AdmissionError, Error, Failure, Result};
 
+mod schema;
 #[cfg(feature = "server")]
 pub(crate) mod strict;
 
@@ -226,7 +227,7 @@ impl GrammarCompiler {
             ));
         }
         validate_schema_nodes(schema, "$", 0, &mut 0)?;
-        self.compile_envelope(TopLevelGrammar::from_json_schema(schema.clone()), envelope)
+        self.compile_envelope(schema::grammar(schema.clone()), envelope)
     }
 
     /// Compile the llguidance Lark dialect. Embedded JSON and compiler directives
@@ -625,7 +626,7 @@ impl GrammarCompiler {
     /// Compile a complete JSON byte language without sampling masks.
     pub(crate) fn compile_json_schema_text(&self, schema: &Value) -> Result<TextGrammar> {
         self.compile_text_grammar(
-            TopLevelGrammar::from_json_schema(schema.clone()),
+            schema::grammar(schema.clone()),
             "strict tool JSON schema",
         )
     }
@@ -1139,6 +1140,7 @@ fn validate_schema_nodes(
                     ));
                 }
             }
+            // Keep container traversal in sync with `schema::lower_patterns`.
             "$defs" | "definitions" | "properties" | "patternProperties" => {
                 let entries = value.as_object().ok_or_else(|| {
                     Error::admission(
@@ -1266,6 +1268,125 @@ pub(crate) mod tests {
             }
         }
         request.advance(eos).is_ok()
+    }
+
+    pub(super) fn decimal_schema() -> Value {
+        json!({"anyOf": [
+            {"type": "number"},
+            {"type": "string", "pattern": r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d*$"}
+        ]})
+    }
+
+    #[test]
+    fn decimal_response_preserves_referenced_number_and_string_branches() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let schema = json!({
+            "$defs": {"Price": decimal_schema()},
+            "type": "object", "additionalProperties": false, "required": ["prices"],
+            "properties": {"prices": {"type": "array", "items": {"$ref": "#/$defs/Price"}}}
+        });
+        assert!(accepts(&compiler, &schema, r#"{"prices":[1.25,"+.5"]}"#, 256));
+        assert!(!accepts(&compiler, &schema, r#"{"prices":["+."]}"#, 256));
+    }
+
+    #[test]
+    fn decimal_normalization_leaves_literal_objects_unchanged() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let literal = decimal_schema()["anyOf"][1].clone();
+        let schema = json!({"const": literal});
+        assert!(accepts(&compiler, &schema, &literal.to_string(), 256));
+    }
+
+    #[test]
+    fn decimal_patterns_preserve_json_schema_search_semantics() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let check = |field: Value, valid: &[&str], invalid: &[&str]| {
+            let schema = json!({
+                "$defs": {"Price": field},
+                "type": "object", "additionalProperties": false, "required": ["price"],
+                "properties": {"price": {"$ref": "#/$defs/Price"}}
+            });
+            let grammar = compiler.compile_json_schema(&schema).unwrap();
+            #[cfg(feature = "server")]
+            let validator = strict::validate_strict_tool_schema(&compiler, "quote", &schema).unwrap();
+            for (values, expected) in [(valid, true), (invalid, false)] {
+                for value in values {
+                    let text = json!({"price": value}).to_string();
+                    let mut request = grammar.clone();
+                    let accepted = text
+                        .bytes()
+                        .map(u32::from)
+                        .chain([256])
+                        .all(|token| request.advance(token).is_ok());
+                    assert_eq!(accepted, expected, "response {text} for {field}");
+                    #[cfg(feature = "server")]
+                    assert_eq!(
+                        validator.validate(&text).is_ok(),
+                        expected,
+                        "tool {text} for {field}"
+                    );
+                }
+            }
+        };
+        check(
+            decimal_schema(),
+            &["0", "+0", "-0", "00", "0.", "+0.", "-12.", ".0", "+.5", "-.05", "123.45", "000.001"],
+            &["", "+", "-", ".", "+.", "-.", "--", "..", "1..2", "abc", "1e5", " 1", "١"],
+        );
+        check(
+            json!({"type":"string", "pattern":r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,2}0*$"}),
+            &["000123", "1.", ".02", "-1.23000", "0.000"],
+            &[".", "+.", "1.234", ".001", "1.2.0"],
+        );
+        check(
+            json!({"type":"string", "pattern":r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,0}0*$"}),
+            &["-.0", "1.", "0.000", "-12"],
+            &[".", "+.", ".1", "0.01"],
+        );
+        // Pydantic's max_digits integer branch matches an empty prefix, not the whole string.
+        for pattern in [
+            r"^(?!^[-+.]*$)[+-]?0*(?:\d{0,3}|(?=[\d.]{1,4}0*$)\d*\.\d*0*$)",
+            r"^(?!^[-+.]*$)[+-]?0*(?:\d{0,1}|(?=[\d.]{1,4}0*$)\d{0,1}\.\d{0,2}0*$)",
+        ] {
+            check(
+                json!({"type":"string", "pattern":pattern}),
+                &["1.23", "99999", "abc", "-+.1", "1.0000"],
+                &["", "+", ".", "-.", "-+.."],
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_lookarounds_remain_grammar_errors() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        for pattern in [
+            r"^(?!foo)[a-z]+$",
+            r"^(?=.*[0-9]).+$",
+            r"(?<=a)b",
+            r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d*$|abc",
+            r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,2}0*$(?=x)",
+            r"^(?!^[-+.]*$)[+-]?0*(?:\d{0,3}|(?=[\d.]{1,4}0*$)\d*\.\d*0*$)$",
+        ] {
+            let schema = json!({
+                "type": "object", "additionalProperties": false, "required": ["price"],
+                "properties": {"price": {"type": "string", "pattern": pattern}}
+            });
+            assert!(
+                matches!(
+                    compiler.compile_json_schema(&schema),
+                    Err(Error::Admission(AdmissionError::Grammar(_)))
+                ),
+                "{pattern}"
+            );
+            #[cfg(feature = "server")]
+            assert!(
+                matches!(
+                    strict::validate_strict_tool_schema(&compiler, "quote", &schema),
+                    Err(Error::Admission(AdmissionError::Grammar(_)))
+                ),
+                "{pattern}"
+            );
+        }
     }
 
     #[test]
