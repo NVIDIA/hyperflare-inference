@@ -351,7 +351,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 14);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 15);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -2762,6 +2762,231 @@ mod coordinator_tests {
             shutdown.error
         );
         assert_eq!(*peer_trace.submitted.lock().unwrap(), vec![Fence(1)]);
+    }
+
+    #[test]
+    fn peer_undrained_migration_failure_delivers_grammar_while_latched_and_draining() {
+        use crate::cache::PageId;
+
+        let mut manifest = crate::execution::tests::manifest();
+        let req_cap = manifest.request_capacity();
+        let commit_cap = manifest.completion_token_capacity;
+        let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
+        manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: "grammar_proposal_mailbox".into(),
+            address: 0x40_0000,
+            nbytes: mb_words * 8,
+            dtype: Dtype::Int64,
+            shape: vec![mb_words],
+            strides: vec![1],
+        });
+        manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: "grammar_row_mask_index".into(),
+            address: 0x50_0000,
+            nbytes: 8 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![8],
+            strides: vec![1],
+        });
+        manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: "grammar_masks".into(),
+            address: 0x60_0000,
+            nbytes: 8 * 4 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![8, 4],
+            strides: vec![4, 1],
+        });
+        manifest.graphs[0].grammar_delivery = true;
+        let desc = crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "grammar_proposal_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: commit_cap,
+            readiness_interval: None,
+        };
+        let peer_ctrl =
+            crate::grammar_delivery::Controller::new_remote_peer_for_test(desc, req_cap, commit_cap)
+                .unwrap();
+        manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&peer_ctrl),
+            rank: 0,
+            event: 0x1234,
+        });
+
+        struct GrammarMigrationPeerEngine {
+            manifest: ExecutionManifest,
+            next_fence: u64,
+            in_flight: VecDeque<(Fence, usize)>,
+            mig_active: bool,
+            mig_release: Arc<AtomicBool>,
+        }
+        impl ParallelRankEngine for GrammarMigrationPeerEngine {
+            fn manifest(&self) -> &ExecutionManifest { &self.manifest }
+            fn outstanding(&self) -> usize { self.in_flight.len() }
+            fn park(&self) -> bool { false }
+            fn can_submit(&self, _grammar: bool) -> bool { self.in_flight.len() < 2 }
+            fn can_submit_step(&self, _g: usize, req_empty: bool, _b: bool) -> bool {
+                self.in_flight.len() < 2 && (!req_empty || self.in_flight.is_empty())
+            }
+            fn next_fence(&self) -> Result<Fence> { Ok(Fence(self.next_fence)) }
+            fn validate_submission_step(&mut self, graph: usize, _u: &[Upload<'_>], r: bool, b: bool) -> Result<Option<Fence>> {
+                Ok(self.can_submit_step(graph, r, b).then_some(Fence(self.next_fence)))
+            }
+            fn submit_step(&mut self, graph: usize, _u: &[Upload<'_>], r: bool, b: bool) -> Result<Option<Fence>> {
+                if !self.can_submit_step(graph, r, b) {
+                    return Ok(None);
+                }
+                let fence = Fence(self.next_fence);
+                self.next_fence += 1;
+                let gd = self.manifest.grammar_delivery.as_ref().unwrap();
+                gd.controller
+                    .test_begin_frame(gd.rank, fence.0, self.manifest.graphs[graph].sampling_rows())?;
+                self.in_flight.push_back((fence, graph));
+                Ok(Some(fence))
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                let Some(&(fence, graph)) = self.in_flight.front() else {
+                    return Ok(None);
+                };
+                let gd = self.manifest.grammar_delivery.as_ref().unwrap();
+                if gd.controller.has_pending_remote_frame() {
+                    return Ok(None);
+                }
+                self.in_flight.pop_front();
+                gd.controller.test_finish_frame(gd.rank, fence.0)?;
+                Ok(Some(FrameCompletion {
+                    fence,
+                    graph_index: graph,
+                    timing: Default::default(),
+                    records: vec![
+                        CompletionRecord {
+                            vector: Some(crate::execution::TokenVector {
+                                tokens: vec![-1; self.manifest.completion_token_capacity],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        self.manifest.request_capacity()
+                    ]
+                    .into(),
+                    logprobs: None,
+                    prompt_logprobs: None,
+                    proposal_confidence: None,
+                    speculative_survival: None,
+                    outputs: Vec::new(),
+                    video_outputs: Vec::new(),
+                }))
+            }
+            fn start_kv_migration(
+                &mut self,
+                _pairs: &[(PageId, PageId)],
+                _priority: OffloadPriority,
+                _required_fence: Fence,
+            ) -> Result<KvMigrationStart> {
+                self.mig_active = true;
+                Ok(KvMigrationStart::Pending)
+            }
+            fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+                if !self.mig_active || !self.mig_release.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                self.mig_active = false;
+                Ok(Some(KvMigrationOutcome::err(
+                    invalid("undrained peer copy fault"),
+                    false,
+                )))
+            }
+            fn migration_in_flight(&self) -> bool { self.mig_active }
+            fn run_tuning_graph(&mut self, _index: usize) -> Result<()> { Ok(()) }
+            fn finish_startup(&mut self) -> Result<()> { Ok(()) }
+            fn close(&mut self) -> Shutdown {
+                self.manifest.grammar_delivery.as_ref().unwrap().controller.cancel();
+                Shutdown { drained: true, error: None }
+            }
+            fn abandon(&mut self, error: Error) -> Shutdown {
+                self.manifest.grammar_delivery.as_ref().unwrap().controller.cancel();
+                Shutdown { drained: false, error: Some(error) }
+            }
+        }
+
+        let mig_release = Arc::new(AtomicBool::new(false));
+        let engine = GrammarMigrationPeerEngine {
+            manifest: manifest.clone(),
+            next_fence: 1,
+            in_flight: VecDeque::new(),
+            mig_active: false,
+            mig_release: Arc::clone(&mig_release),
+        };
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let handle = spawn_peer(
+            engine,
+            peer_stream,
+            Arc::new(WatchdogState::new()),
+            Duration::from_secs(5),
+        );
+        let mut coord_chan = Channel::new(root_stream).unwrap();
+
+        let rmi: Vec<u8> = [0i32, 1, -1, -1, -1, -1, -1, -1]
+            .into_iter()
+            .flat_map(i32::to_ne_bytes)
+            .collect();
+        let masks: Vec<u8> = [0x1111i32, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888]
+            .into_iter()
+            .flat_map(i32::to_ne_bytes)
+            .collect();
+
+        // 1. Prepare and commit Frame 1 (constrained, awaiting GRAMMAR(1)).
+        let mut prepare_buf = Vec::new();
+        wire::prepare_into(&mut prepare_buf, &manifest, Fence(1), 0, false, false, &[], |t, b| {
+            coord_chan.send(t, b)
+        })
+        .unwrap();
+        assert_eq!(read_identity(&coord_chan.receive(READY).unwrap()).unwrap(), (Fence(1), 0));
+        coord_chan
+            .send(COMMIT, &wire::commit_payload(Fence(1), 0, Some(2)))
+            .unwrap();
+
+        // 2. Prepare Frame 2 -> READY(2), then fail an overlapping KV migration undrained.
+        wire::prepare_into(&mut prepare_buf, &manifest, Fence(2), 0, false, false, &[], |t, b| {
+            coord_chan.send(t, b)
+        })
+        .unwrap();
+        assert_eq!(read_identity(&coord_chan.receive(READY).unwrap()).unwrap(), (Fence(2), 0));
+        let mig_payload =
+            encode_kv_migration_request(&[(PageId(0), PageId(16))], OffloadPriority::Urgent, Fence(0));
+        coord_chan.send(MIGRATE_KV, &mig_payload).unwrap();
+        mig_release.store(true, Ordering::Release);
+        let mig_reply = coord_chan.receive(MIGRATED_KV).unwrap();
+        assert!(!decode_kv_migration_outcome(1, &mig_reply).unwrap().drained);
+
+        // 3. Deliver GRAMMAR(1) while undrained migration error is latched awaiting COMMIT(2);
+        //    Frame 1 must complete without dropping the READY(2) decision.
+        let g1 = crate::grammar_delivery::BroadcastFrame::encode(1, 2, &rmi, &masks);
+        coord_chan.send(GRAMMAR, &g1.payload).unwrap();
+        let _c1 = coord_chan.receive(COMPLETE).unwrap();
+
+        // 4. Commit Frame 2 (constrained) -> peer enters drain_peer_outstanding_frames awaiting
+        //    GRAMMAR(2); deliver GRAMMAR(2) and verify Frame 2 drains cleanly before exit.
+        coord_chan
+            .send(COMMIT, &wire::commit_payload(Fence(2), 0, Some(2)))
+            .unwrap();
+        let g2 = crate::grammar_delivery::BroadcastFrame::encode(2, 2, &rmi, &masks);
+        coord_chan.send(GRAMMAR, &g2.payload).unwrap();
+        let _c2 = coord_chan.receive(COMPLETE).unwrap();
+
+        let shutdown = handle.join().unwrap();
+        assert!(!shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("undrained peer copy fault")),
+            "{:?}",
+            shutdown.error
+        );
     }
 
     #[test]

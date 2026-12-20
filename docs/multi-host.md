@@ -29,7 +29,7 @@ its completion records, timing (including `grammar_wait_ns` when present), and, 
 per binding, preceded by an 8-byte count word) so rank zero can verify cross-rank output
 agreement without shipping raw payloads over the control socket; the records and digest
 trailer of one frame must fit the 64 MiB packet. Ranks must match the rank-control protocol
-version (`14`); packet-framing changes do not require core re-export. When idle (no
+version (`15`); packet-framing changes do not require core re-export. When idle (no
 outstanding frames or KV migrations on any rank), rank zero coordinates GPU VMM sleep and
 wake over `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing
 local and peer CUDA streams before any rank unmaps physical VMM backing and re-creating

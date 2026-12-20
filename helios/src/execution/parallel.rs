@@ -2103,10 +2103,52 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
             watchdog_state.record_progress();
             continue;
         }
-        if Instant::now() >= deadline {
+        let awaiting_grammar = executor
+            .manifest()
+            .grammar_delivery
+            .as_ref()
+            .is_some_and(|gd| gd.controller.has_pending_remote_frame());
+        if awaiting_grammar {
+            #[cfg(not(unix))]
+            channel.nonblocking(true)?;
+            let message = channel.poll();
+            #[cfg(not(unix))]
+            channel.nonblocking(false)?;
+            match message? {
+                Some((GRAMMAR, bytes)) => {
+                    let gd = executor
+                        .manifest()
+                        .grammar_delivery
+                        .as_ref()
+                        .expect("awaiting_grammar requires grammar_delivery");
+                    let (sequence, dma_rows, row_mask_index, masks) =
+                        wire::decode_grammar_frame(&bytes)?;
+                    gd.controller
+                        .deliver_remote_frame(sequence, dma_rows, row_mask_index, masks)?;
+                    watchdog_state.record_progress();
+                    continue;
+                }
+                Some(_) => {
+                    // Drain past pipelined commands (such as PREPARE) to reach GRAMMAR.
+                    continue;
+                }
+                None => {}
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(invalid("rank graph completion deadline expired during drain"));
         }
-        if !executor.park() {
+        if awaiting_grammar {
+            #[cfg(unix)]
+            {
+                let _ = channel.poll_readable_once(remaining.min(COORDINATOR_HANDOFF_POLL_SLICE))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::thread::sleep(remaining.min(Duration::from_micros(50)));
+            }
+        } else if !executor.park() {
             std::thread::sleep(Duration::from_micros(50));
         }
     }
@@ -2194,11 +2236,12 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                 watchdog_state.mark_busy();
                 watchdog_state.record_progress();
             }
-            if latched_undrained_error.is_some() && tag != COMMIT {
+            if latched_undrained_error.is_some() && tag != COMMIT && tag != GRAMMAR {
                 // Once an undrained migration error is latched while awaiting a prepared frame's
-                // decision, `DRAIN` (or any unexpected command) proves `COMMIT` was never sent on
-                // this ordered control stream; drop the uncommitted frame, drain already-submitted
-                // frames, and exit without accepting further work.
+                // decision, `DRAIN` (or any command other than `COMMIT` or mid-step `GRAMMAR`)
+                // proves `COMMIT` was never sent on this ordered control stream; drop the
+                // uncommitted frame, drain already-submitted frames, and exit without accepting
+                // further work.
                 let error = latched_undrained_error.take().unwrap();
                 let drain = drain_peer_outstanding_frames(
                     executor,
