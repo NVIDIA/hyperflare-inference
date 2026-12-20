@@ -593,6 +593,8 @@ class StorageBackend(SerializableCallable):
             self._cuda_allocation_sizes = tuple(
                 int(size) for device, size in getattr(graph, "_flare_pool_sizes", ()) if device == "cuda"
             )
+        if not hasattr(self, "_cuda_carry_prefix_bytes") and graph is not None:
+            self._cuda_carry_prefix_bytes = getattr(graph, "_flare_carry_prefix_bytes", None)
         self._bound = None
         self.inputs = ()
         self.signature = ()
@@ -945,6 +947,16 @@ class BoundForward:
         return tuple(int(size) for device, size in self.backend.artifact._flare_graph._flare_pool_sizes
                      if device == "cuda")
 
+    @property
+    def capture_carry_prefix_bytes(self) -> int | None:
+        """Aligned large-pool carry output bytes when isolated outputs allocate ahead of work pools."""
+        backend = self.backend
+        if hasattr(backend, "_cuda_carry_prefix_bytes"):
+            return backend._cuda_carry_prefix_bytes
+        artifact = getattr(backend, "artifact", None)
+        graph = getattr(artifact, "_flare_graph", None)
+        return getattr(graph, "_flare_carry_prefix_bytes", None)
+
     def prepare_capture(self):
         """Retain execution guards and kernel owners after portable cache writes finish."""
         if isinstance(self.artifact, _CapturedForwardResources):
@@ -1060,19 +1072,23 @@ def _composite_single_segment_bytes(stages, templates) -> int:
     """Upper bound on one large-pool segment fitting a staged forward without a separate carry segment.
 
     PyTorch's CUDACachingAllocator routes requests ``<= 1 MiB`` to a disjoint small-block pool
-    and splits large blocks from the front with 512-byte alignment. Even if every large-pool
-    allocation of every carry-producing stage remains pinned without coalescing, the suffix
-    ``[prefix, W)`` stays contiguously free for every subsequent stage whenever ``W`` is at
-    least the returned byte count. Covers Inductor-planned ``AllocationPool``s recorded in
-    ``_flare_pool_sizes`` under default single-stream ``CUDACachingAllocator`` settings
-    (``roundup_power2_divisions`` and ``max_split_size_mb`` unset), excluding unplanned
-    custom-op or side-stream allocations.
+    and splits large blocks from the front with 512-byte alignment. When a carry-producing
+    stage proves via ``capture_carry_prefix_bytes`` that its isolated large output pools
+    allocate ahead of overlapping transient work pools (or strictly after all transient work
+    pools are freed), every freed transient pool coalesces back into the free tail and
+    ``prefix`` advances by only that stage's large output pools. Otherwise ``prefix``
+    conservatively adds all large-pool allocations of the stage so ``[prefix, W)`` stays
+    contiguously free even under worst-case allocation ordering without coalescing. Covers
+    Inductor-planned ``AllocationPool``s recorded in ``_flare_pool_sizes`` under default
+    single-stream ``CUDACachingAllocator`` settings (``roundup_power2_divisions`` and
+    ``max_split_size_mb`` unset), excluding unplanned custom-op or side-stream allocations.
     """
     prefix = 0
     peak = 0
     last = len(stages) - 1
     for index, stage in enumerate(stages):
-        allocs = templates[stage.template_key].capture_allocation_sizes
+        bound = templates[stage.template_key]
+        allocs = bound.capture_allocation_sizes
         large_bytes = sum(
             ((size + _CACHING_ALLOCATOR_BLOCK_ALIGN - 1) // _CACHING_ALLOCATOR_BLOCK_ALIGN)
             * _CACHING_ALLOCATOR_BLOCK_ALIGN
@@ -1083,7 +1099,8 @@ def _composite_single_segment_bytes(stages, templates) -> int:
             continue
         peak = max(peak, prefix + large_bytes)
         if index < last and stage.writes != ():
-            prefix += large_bytes
+            carry_prefix = getattr(bound, "capture_carry_prefix_bytes", None)
+            prefix += large_bytes if carry_prefix is None else min(carry_prefix, large_bytes)
     return peak
 
 

@@ -78,7 +78,14 @@ disposable (`zero_ranges`) so export never archives cuBLAS workspace scratch as
 multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
 for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while
 falling back to Inductor's allocator on symbolic, deferred, or degenerate
-live ranges. Entering `CoreStorage` binds
+live ranges. Under `"intermediates"` mode (used by carry-producing stages),
+`MemoryPlanner.plan` hoists large (`> 1 MiB`) isolated CUDA output pools ahead
+of overlapping transient work pools when static-shape, scope, transient-deallocation,
+and unplanned-allocation guards hold, recording `_flare_carry_prefix_bytes` on
+`CompiledFxGraph` so freed work pools coalesce into the free tail and
+`_composite_single_segment_bytes()` advances its running prefix by only the
+proved carry bytes (falling back conservatively to all large pools of the stage
+otherwise). Entering `CoreStorage` binds
 `b12x._lib.device_constants.persistent_constant_allocator` (when present) to
 route immutable b12x device constants into persistent VMM storage
 (`persistent_empty`), clearing the scope before unmapping in

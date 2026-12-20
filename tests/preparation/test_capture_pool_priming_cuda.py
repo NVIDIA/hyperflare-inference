@@ -35,9 +35,11 @@ def _pool_segment_sizes_mib(pool_id):
 class _StageBound:
     """Minimal compiled stage template stub executing real GPU allocations and arithmetic."""
 
-    def __init__(self, fn, allocs):
+    def __init__(self, fn, allocs, *, carry_prefix=None, on_retire=None):
         self._fn = fn
         self.capture_allocation_sizes = tuple(allocs)
+        self.capture_carry_prefix_bytes = carry_prefix
+        self._on_retire = on_retire
         self.cache_hit = True
 
     def run_for(self, owner, args=None):
@@ -47,7 +49,8 @@ class _StageBound:
         return 0
 
     def retire_after_capture(self):
-        pass
+        if self._on_retire is not None:
+            self._on_retire()
 
 
 class _MonoBound:
@@ -223,6 +226,7 @@ def _run_subprocess(case_name):
         "mono_absorbs_fitting_staged_carry",
         "mono_suffix_primes_10mib_while_absorbing_larger_staged_carry",
         "adversarial_multi_producer_keeps_separate_carry",
+        "compiled_hoisted_intermediates_carry_elision",
         "non_export_keeps_cublas_aux_segment",
         "non_export_single_segment_fit_keeps_carry_to_protect_cublas_aux",
     ],
@@ -235,6 +239,11 @@ def run_case(case_name):
     from ignition.preparation.aot import CompiledStage
     from ignition.preparation.capture import reset_captured_graphs
     from ignition.preparation.core_storage import CoreStorage
+
+    if case_name == "compiled_hoisted_intermediates_carry_elision":
+        from ignition import runtime_patches
+
+        runtime_patches.apply()
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -603,6 +612,99 @@ def run_case(case_name):
                 graphs["adv"].replay()
                 torch.cuda.synchronize(device)
                 assert torch.equal(adv_out, torch.full((16,), 12, dtype=torch.uint8, device=device))
+            finally:
+                reset_captured_graphs(graphs)
+
+        elif case_name == "compiled_hoisted_intermediates_carry_elision":
+            import re
+
+            from ignition.preparation.aot import BoundForward, StorageBackend
+            from ignition.preparation.capture import _staged_pool_prime_sizes
+
+            class _StemModule(torch.nn.Module):
+                def forward(self, inp, w1, w2):
+                    return (torch.mm(torch.mm(inp, w1), w2),)
+
+            # Stem: 48 MiB transient work (4096x6144 bf16) + 16 MiB isolated carry (4096x2048 bf16).
+            # Body: 64 MiB transient work. Mono: 96 MiB work segment.
+            # Unhoisted conservative bound = (48 + 16) + 64 = 128 MiB > 96 MiB (would prime a separate
+            # carry segment); hoisted carry-first bound = max(64, 16 + 64) = 80 MiB <= 96 MiB.
+            x = torch.full((4096, 128), 0.125, device=device, dtype=torch.bfloat16)
+            w1 = torch.full((128, 6144), 0.0625, device=device, dtype=torch.bfloat16)
+            w2 = torch.full((6144, 2048), 0.03125, device=device, dtype=torch.bfloat16)
+            compiled_out = torch.empty((16,), device=device, dtype=torch.bfloat16)
+
+            backend = StorageBackend(
+                _StemModule(),
+                (x, w1, w2),
+                options={"memory_pool": "intermediates", "max_autotune": False, "compile_threads": 1},
+            )
+            blob = StorageBackend.serialize_compile_artifacts(backend)
+            reloaded = StorageBackend.deserialize_compile_artifacts(blob)
+            graph = reloaded.artifact._flare_graph
+            assert graph._flare_carry_prefix_bytes == 16 * MIB
+            assert sorted(graph._flare_pool_sizes) == [("cuda", 16 * MIB), ("cuda", 48 * MIB)]
+
+            call_src = graph.source_code[graph.source_code.index("def call("):]
+            creates = re.findall(r"\b(pool\d+)\s*=\s*empty_strided_cuda\((.+)\)", call_src)
+            assert len(creates) == 2, f"expected 2 pool creations in generated wrapper:\n{call_src}"
+            assert "(4096, 2048)" in creates[0][1], f"expected 16 MiB carry pool created first: {creates}"
+            assert "(4096, 6144)" in creates[1][1], f"expected 48 MiB work pool created second: {creates}"
+
+            bound_stem = BoundForward.__new__(BoundForward)
+            bound_stem.artifact = SimpleNamespace(_artifacts=SimpleNamespace(compiled_fn=reloaded))
+            assert bound_stem.capture_carry_prefix_bytes == 16 * MIB
+            assert sorted(bound_stem.capture_allocation_sizes) == [16 * MIB, 48 * MIB]
+
+            s_stem = CompiledStage("compiled_stem", object(), None, writes=(("carry", 1),))
+            s_body = CompiledStage("body", object(), example_args=(), reads=("carry",), writes=None)
+
+            def run_body(args):
+                work = torch.empty((64 * MIB,), dtype=torch.uint8, device=device)
+                work[:16].fill_(1)
+                compiled_out.copy_(args[0][0, :16] + 1.0)
+                del work
+
+            staged = _make_composite(
+                (s_stem, s_body),
+                {
+                    s_stem.template_key: _StageBound(
+                        lambda: tuple(reloaded(x, w1, w2)),
+                        bound_stem.capture_allocation_sizes,
+                        carry_prefix=bound_stem.capture_carry_prefix_bytes,
+                        on_retire=reloaded.retire_after_capture,
+                    ),
+                    s_body.template_key: _StageBound(run_body, (64 * MIB,)),
+                },
+            )
+            assert staged.carry_allocation_bytes == 18 * MIB
+            assert staged.large_carry_allocation_bytes == 18 * MIB
+            assert staged.single_segment_allocation_bytes == 80 * MIB
+
+            mono = _MonoBound(
+                lambda: torch.empty((96 * MIB,), dtype=torch.uint8, device=device).zero_(),
+                (96 * MIB,),
+            )
+            assert _staged_pool_prime_sizes({"mono": mono, "staged": staged}, trim_cublas=True) == (96 * MIB,)
+
+            graphs, _ = _run_capture_with_compiled(
+                {"mono": mono, "staged": staged}, storage=storage, pool=storage.graph_pool.id, stream=stream
+            )
+            try:
+                segs = _pool_segment_sizes_mib(storage.graph_pool.id)
+                large_segs = [s for s in segs if s > 2]
+                assert large_segs == [96], f"expected hoisted carry inside 96 MiB work segment, got {segs}"
+                reloaded.retire_after_capture()
+                assert bound_stem.capture_carry_prefix_bytes == 16 * MIB
+                assert sorted(bound_stem.capture_allocation_sizes) == [16 * MIB, 48 * MIB]
+                compiled_out.zero_()
+                torch.cuda.synchronize(device)
+                graphs["staged"].replay()
+                torch.cuda.synchronize(device)
+                torch.testing.assert_close(
+                    compiled_out,
+                    torch.full((16,), 193.0, dtype=torch.bfloat16, device=device),
+                )
             finally:
                 reset_captured_graphs(graphs)
 
