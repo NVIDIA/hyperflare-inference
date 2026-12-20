@@ -1,7 +1,7 @@
 ------------------------- MODULE CopyEngineGate -------------------------
 EXTENDS Naturals, Sequences
 
-CONSTANTS MaxPeers, MaxOffload, MaxUrgentStreak, MaxBackgroundStreak, MaxBgDeferrals
+CONSTANTS MaxPeers, MaxOffload, MaxUrgentStreak, MaxBackgroundStreak, MaxBgDeferrals, MaxBgCohort
 VARIABLE state
 
 PeerTurn == 0
@@ -30,6 +30,7 @@ Initial == [
     bgDeferrals |-> 0,
     turn |-> PeerTurn,
     waveRemaining |-> 0,
+    bgCohortRemaining |-> 0,
     poisoned |-> FALSE,
     unconfirmedPeerLive |-> FALSE
 ]
@@ -53,6 +54,7 @@ BackgroundAgedOut(st) ==
 ArmUrgentWave(st, bgReady) ==
     [st EXCEPT !.turn = UrgentTurn,
                !.waveRemaining = st.urgentWaiting,
+               !.bgCohortRemaining = 0,
                !.urgentPeerStreak = 0,
                !.bgDeferrals = IF bgReady
                                THEN Min(st.bgDeferrals + 1, MaxBgDeferrals)
@@ -61,6 +63,7 @@ ArmUrgentWave(st, bgReady) ==
 ArmBackgroundWave(st) ==
     [st EXCEPT !.turn = BackgroundTurn,
                !.waveRemaining = st.bgWaiting,
+               !.bgCohortRemaining = 0,
                !.urgentPeerStreak = 0,
                !.bgPeerStreak = 0,
                !.bgDeferrals = 0]
@@ -93,6 +96,11 @@ OffloadMustWait(st, prio) ==
     ELSE
         IF st.urgentActive > 0 THEN TRUE
         ELSE IF st.turn = BackgroundTurn /\ st.waveRemaining > 0 THEN FALSE
+        ELSE IF st.turn = PeerTurn
+                /\ st.bgActive > 0
+                /\ st.bgCohortRemaining > 0
+                /\ st.urgentWaiting = 0
+             THEN FALSE
         ELSE st.turn = UrgentTurn \/ st.peerWaiting > 0 \/ st.urgentWaiting > 0
 
 DecWaiting(st, prio) ==
@@ -127,12 +135,17 @@ TakeOffloadLease(st, prio) ==
                            !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE st.turn]
             ELSE IF prio = UrgentPrio THEN
                 [st EXCEPT !.urgentPeerStreak = 0,
+                           !.bgCohortRemaining = 0,
                            !.bgDeferrals = IF st.bgWaiting > 0
                                            THEN Min(st.bgDeferrals + 1, MaxBgDeferrals)
                                            ELSE st.bgDeferrals]
             ELSE
                 [st EXCEPT !.bgPeerStreak = 0,
-                           !.bgDeferrals = 0]
+                           !.bgDeferrals = 0,
+                           !.bgCohortRemaining =
+                               IF st.bgActive = 0 THEN MaxBgCohort
+                               ELSE IF st.bgCohortRemaining > 0 THEN st.bgCohortRemaining - 1
+                               ELSE 0]
     IN IF prio = UrgentPrio
        THEN [base EXCEPT !.urgentActive = @ + 1]
        ELSE [base EXCEPT !.bgActive = @ + 1]
@@ -198,7 +211,8 @@ OffloadWaitStart(before, after, prio) ==
     /\ OffloadActive(before) + before.urgentWaiting + before.bgWaiting < MaxOffload
     /\ OffloadMustWait(before, prio)
     /\ after = IF prio = UrgentPrio
-               THEN [before EXCEPT !.urgentWaiting = @ + 1]
+               THEN [before EXCEPT !.urgentWaiting = @ + 1,
+                                   !.bgCohortRemaining = 0]
                ELSE [before EXCEPT !.bgWaiting = @ + 1]
 
 OffloadWakeAndEnter(before, after, prio) ==
@@ -228,7 +242,9 @@ OffloadExit(before, after, prio) ==
                           THEN ArmBackgroundWave(dec)
                           ELSE dec
        ELSE /\ before.bgActive > 0
-            /\ after = [before EXCEPT !.bgActive = @ - 1]
+            /\ LET nextBg == before.bgActive - 1
+               IN after = [before EXCEPT !.bgActive = nextBg,
+                                         !.bgCohortRemaining = IF nextBg = 0 THEN 0 ELSE before.bgCohortRemaining]
 
 ToggleBgUrgent(before, after, urgent) ==
     /\ ~before.poisoned
@@ -244,7 +260,8 @@ Poison(before, after) ==
                                   \/ before.peerActive > 0
                                   \/ OffloadActive(before) = 0,
                               !.turn = PeerTurn,
-                              !.waveRemaining = 0]
+                              !.waveRemaining = 0,
+                              !.bgCohortRemaining = 0]
 
 PeerAbortPoisoned(before, after) ==
     /\ before.poisoned
@@ -294,6 +311,7 @@ WellTyped(st) ==
     /\ st.bgWaiting = 0 => (st.bgPeerStreak = 0 /\ st.bgDeferrals = 0)
     /\ st.turn \in {PeerTurn, UrgentTurn, BackgroundTurn}
     /\ st.waveRemaining \in 0..MaxOffload
+    /\ st.bgCohortRemaining \in 0..MaxBgCohort
     /\ st.poisoned \in BOOLEAN
     /\ st.unconfirmedPeerLive \in BOOLEAN
 
@@ -319,6 +337,12 @@ OffloadWaveDrainableAt(st) ==
         /\ st.peerActive = 0
     /\ st.turn = PeerTurn => st.waveRemaining = 0
 
+BgCohortBoundedAt(st) ==
+    /\ st.bgCohortRemaining <= MaxBgCohort
+    /\ st.bgActive = 0 => st.bgCohortRemaining = 0
+    /\ (st.poisoned \/ st.urgentActive > 0 \/ st.urgentWaiting > 0 \/ st.turn # PeerTurn) =>
+           st.bgCohortRemaining = 0
+
 ProgressAvailableAt(st) ==
     (st.peerWaiting > 0 \/ st.urgentWaiting > 0 \/ st.bgWaiting > 0) =>
         IF st.poisoned THEN TRUE
@@ -335,6 +359,7 @@ ObservedSafe(st) ==
     /\ UnconfirmedPeerExcludesOffloadAt(st)
     /\ PoisonedHasNoWaveAt(st)
     /\ OffloadWaveDrainableAt(st)
+    /\ BgCohortBoundedAt(st)
     /\ ProgressAvailableAt(st)
 
 TypeOK == WellTyped(state)
@@ -342,6 +367,7 @@ MutualExclusion == MutualExclusionAt(state)
 UnconfirmedPeerExcludesOffload == UnconfirmedPeerExcludesOffloadAt(state)
 PoisonedHasNoWave == PoisonedHasNoWaveAt(state)
 OffloadWaveDrainable == OffloadWaveDrainableAt(state)
+BgCohortBounded == BgCohortBoundedAt(state)
 ProgressAvailable == ProgressAvailableAt(state)
 
 Projection(st) == <<
@@ -358,7 +384,8 @@ Projection(st) == <<
     st.turn,
     st.waveRemaining,
     BoolInt(st.poisoned),
-    BoolInt(st.unconfirmedPeerLive)
+    BoolInt(st.unconfirmedPeerLive),
+    st.bgCohortRemaining
 >>
 
 Decode(v) == [
@@ -375,7 +402,8 @@ Decode(v) == [
     turn |-> v[11],
     waveRemaining |-> v[12],
     poisoned |-> IntBool(v[13]),
-    unconfirmedPeerLive |-> IntBool(v[14])
+    unconfirmedPeerLive |-> IntBool(v[14]),
+    bgCohortRemaining |-> v[15]
 ]
 
 ObservedState(v) == Decode(v)

@@ -598,9 +598,20 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   immediately queued outbound windows) inside one lease while yielding at the
   next quantum/D2H boundary (at most one configured batch quantum, plus
   inter-chunk CPU emission on retained GPU-codec urgent waves) to waiting or
-  active urgent H2D restores or gate demotion. Non-urgent background captures
-  remain strictly single-quantum per wave to preserve low-concurrency decode
-  isolation.
+  active urgent H2D restores or gate demotion. On multi-rank PCIe deployments
+  (`local_ranks > 1`), entering an uncontended background window arms a bounded
+  `local_ranks - 1` sibling-rank cohort budget (`bg_cohort_remaining`),
+  decremented unconditionally on each subsequent sibling entry so sibling ranks
+  of the same checkpoint join the active window even if a peer-copy graph begins
+  waiting immediately afterward while strictly bounding the window to at most
+  `local_ranks` total acquisitions; the budget resets to zero once
+  active background leases reach zero, an urgent restore arrives, or the gate
+  poisons. Non-urgent raw D2H and CPU-codec staging batches also continue across
+  consecutive quanta during uncontended idle gaps (no waiting peer graphs,
+  waiting/active urgent restores, or poison) and yield at the next quantum
+  boundary as soon as foreground contention or poison appears; GPU-codec
+  non-urgent captures still release the gate before CPU slab emission to
+  preserve low-concurrency decode isolation.
   When a gated submission fails after cross-rank commit or an executor closes
   (including on `RankExecutor` drop) without confirming GPU drain,
   `CopyEngineGate::poison` terminally blocks all waiting and future peer-graph
@@ -646,12 +657,17 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   gauges separate ready records (`disk_records`/`disk_bytes`) from uncommitted
   reservations (`disk_reserved_*`). Terminal `CopyEngineGate::poison` surfaces
   as `ExecutionError::Poisoned` on failing offload or peer-copy operations.
-  Background copy-gate visibility is exposed via
+  Copy-gate visibility is exposed via
   `flare_host_cache_background_gate_wait_nanoseconds_total` (contended condvar
   wait time), `flare_host_cache_background_gate_quanta_total` (executed gated
   background D2H batch quanta: initial lease acquisitions plus continued
-  urgent-wave quanta), and `flare_host_cache_background_batch_bytes` (configured
-  quantum in bytes; `0` when ungated). Outbound queue retry promotion is
+  multi-quantum batches), `flare_host_cache_background_batch_bytes` (configured
+  quantum in bytes; `0` when ungated),
+  `flare_host_cache_peer_gate_wait_nanoseconds_total` (contended foreground
+  peer-copy graph wait time), `flare_host_cache_peer_gate_waits_total`
+  (contended foreground peer-copy graph wait count), and
+  `flare_host_cache_peer_gate_drains_total` (pipeline drain episodes triggered
+  by `PeerGraphLeases::should_drain_for_offload`). Outbound queue retry promotion is
   covered by the Linux-only `capture_pressure_tests` real-`DiskStore` suite and
   `phase_tests` ancestor-ordering regressions.
 
