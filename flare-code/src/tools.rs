@@ -795,7 +795,7 @@ impl ToolExecutor {
         }
     }
 
-    /// Loads a local PNG, JPEG, WebP, or GIF image (overlay-aware inside `modify`/`race` workers)
+    /// Loads a local PNG, JPEG, WebP, or GIF image (overlay-aware inside `modify` workers)
     /// and returns it as a multimodal `data:` URL alongside format, dimension, and size metadata.
     pub async fn view_image(
         &mut self,

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Isolated copy-on-write workspaces and 3-way merging for `scout`, `modify`, and `race`
+//! Isolated copy-on-write workspaces and 3-way merging for `scout`, `audit`, and `modify`
 //! workers.
 //!
 //! [`WorkspaceBackend`] is implemented by [`OverlayfsBackend`] (Linux rootless user-namespace

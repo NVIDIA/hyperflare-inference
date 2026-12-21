@@ -5,7 +5,7 @@
 
 //! Single immutable session tool catalog and grammar-only `TOOL_CHOICE_ALLOWED` subsets.
 //!
-//! All 8 tools (`scout`, `modify`, `race`, `read`, `edit`, `write`, `shell`, `finish`) are
+//! All 8 tools (`scout`, `audit`, `modify`, `read`, `edit`, `write`, `shell`, `finish`) are
 //! declared once at session creation with byte-identical `parameters_json`. Per-turn
 //! `TOOL_CHOICE_ALLOWED` allowlists restrict callable tools strictly in the speculative grammar
 //! and output validator without modifying token 0, enabling zero-duplication KV prefix sharing
@@ -21,18 +21,18 @@ use crate::proto::{
 };
 
 /// Callable tools on the main orchestrator trunk.
-pub const MAIN_ALLOWED_TOOLS: &[&str] = &["scout", "modify", "race"];
-/// Callable tools inside a `scout` (read-only isolated overlay) fork on text-only cores.
+pub const MAIN_ALLOWED_TOOLS: &[&str] = &["scout", "audit", "modify"];
+/// Callable tools inside a `scout` or `audit` (read-only isolated overlay) fork on text-only cores.
 pub const SCOUT_ALLOWED_TOOLS: &[&str] = &["read", "shell", "finish"];
-/// Callable tools inside a `scout` fork on vision-capable cores.
+/// Callable tools inside a `scout` or `audit` fork on vision-capable cores.
 pub const SCOUT_VISION_ALLOWED_TOOLS: &[&str] = &["read", "view_image", "shell", "finish"];
-/// Callable tools inside a `modify` or `race` (read-write isolated overlay) fork on text-only cores.
+/// Callable tools inside a `modify` (read-write isolated overlay) fork on text-only cores.
 pub const MODIFY_ALLOWED_TOOLS: &[&str] = &["read", "edit", "write", "shell", "finish"];
-/// Callable tools inside a `modify` or `race` fork on vision-capable cores.
+/// Callable tools inside a `modify` fork on vision-capable cores.
 pub const MODIFY_VISION_ALLOWED_TOOLS: &[&str] =
     &["read", "view_image", "edit", "write", "shell", "finish"];
 
-/// Returns the `scout` worker allowlist for the connected core's capabilities.
+/// Returns the read-only (`scout` / `audit`) worker allowlist for the connected core's capabilities.
 pub fn scout_allowed_tools(capabilities: &CapabilitiesResponse) -> &'static [&'static str] {
     if capabilities.supports_vision {
         SCOUT_VISION_ALLOWED_TOOLS
@@ -41,7 +41,7 @@ pub fn scout_allowed_tools(capabilities: &CapabilitiesResponse) -> &'static [&'s
     }
 }
 
-/// Returns the `modify`/`race` worker allowlist for the connected core's capabilities.
+/// Returns the `modify` worker allowlist for the connected core's capabilities.
 pub fn modify_allowed_tools(capabilities: &CapabilitiesResponse) -> &'static [&'static str] {
     if capabilities.supports_vision {
         MODIFY_VISION_ALLOWED_TOOLS
@@ -77,7 +77,7 @@ fn object_schema(properties: Vec<(&str, Value)>) -> Value {
 }
 
 /// Hard character ceiling enforced by strict grammar on transaction labels (`scout.question`,
-/// `modify.task`, `race.task`). Transactions run in your exact live context, so only a brief
+/// `audit.question`, `modify.task`). Transactions run in your exact live context, so only a brief
 /// scope label is needed.
 pub const MAX_FORK_PROMPT_CHARS: usize = 600;
 
@@ -88,7 +88,19 @@ fn static_scout_schema() -> Value {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_FORK_PROMPT_CHARS,
-            "description": "Concise 1-2 sentence orientation request (max 600 chars). The scout inherits your entire live conversation (user request and prior findings), so never restate context—just ask for the specific files, interfaces, or layout facts to retrieve, then move straight to modify."
+            "description": "Concise 1-2 sentence request for specific structured facts (max 600 chars): name target files, symbols, signatures, line ranges, invariants, or call sites—never ask for whole files or complete module contents. Good: \"List modules under src/ and locate where request validation and retry state are implemented (signatures and line ranges).\" Bad: \"Show the full contents of every module.\" The scout inherits your entire live conversation; skip scout and call modify directly when the task already implies reading most files."
+        }),
+    )])
+}
+
+fn static_audit_schema() -> Value {
+    object_schema(vec![(
+        "question",
+        json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_FORK_PROMPT_CHARS,
+            "description": "Concise 1-2 sentence targeted read-only review/audit request (max 600 chars): name specific files, symbols, or stages and the invariants or behavior to audit. Returns structured file:line violations, root causes, and targeted pins—never dumps whole files, edits, or prototypes. Good: \"Audit parser.rs and validator.rs against the strict-prefix and error-propagation invariants; report violations with file:line evidence.\" Bad: \"Read and dump every file in the repo.\" Skip audit and call modify directly for small self-contained edit tasks."
         }),
     )])
 }
@@ -109,28 +121,6 @@ fn static_modify_schema() -> Value {
             json!({
                 "type": ["boolean", "null"],
                 "description": "Optional (default false/null). When false or null, only eligible non-ignored source files are committed (or 3-way merged across parallel modify calls) while gitignored files, `.git/`, and build caches are discarded. Set `true` ONLY on a single `modify` call when you intentionally need the entire accepted worktree persisted as-is — for example: running git operations (`git init`, `git commit`, `git tag`, branch switches), writing gitignored config files (`.env`, `.env.local`), or producing final build/bundle artifacts in ignored directories (`dist/`, `build/`) for the user (plus symlinks, empty directories, and file modes). Combining `persist_all: true` with multiple `modify` calls in one turn is rejected with an error."
-            }),
-        ),
-    ])
-}
-
-fn static_race_schema() -> Value {
-    object_schema(vec![
-        (
-            "task",
-            json!({
-                "type": "string",
-                "minLength": 1,
-                "maxLength": MAX_FORK_PROMPT_CHARS,
-                "description": "Brief edit transaction label (1-2 sentences, max 600 chars) to run across N parallel speculative transactions with diverse sampling; the first successful transaction commits and aborts the rest."
-            }),
-        ),
-        (
-            "attempts",
-            json!({
-                "type": ["integer", "null"],
-                "minimum": 1,
-                "description": "Optional number of parallel attempts (any integer of at least 1; omit for the server default)."
             }),
         ),
     ])
@@ -260,21 +250,21 @@ fn static_finish_schema(supports_vision: bool) -> Value {
             "success",
             json!({
                 "type": "boolean",
-                "description": "True once the transaction's goal is achieved (for modify/race: edits complete and verified; for scout: intelligence retrieved and synthesized); false otherwise."
+                "description": "True once the transaction's goal is achieved (for modify: edits complete and verified; for scout/audit: intelligence or audit findings retrieved and synthesized); false otherwise."
             }),
         ),
         (
             "summary",
             json!({
                 "type": "string",
-                "description": "For scout: a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) delivering actionable intelligence so the main thread never needs a follow-up scout or raw file dump. For modify/race: a crisp authoritative summary of edits made, APIs added/updated, and verification results (or concrete failure reason)."
+                "description": "For scout: a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) delivering actionable intelligence so the main thread never needs a follow-up scout or raw file dump. For audit: structured file:line findings, invariant violations, and root causes without dumping whole files. For modify: a crisp authoritative summary of edits made, APIs added/updated, and verification results (or concrete failure reason)."
             }),
         ),
         (
             "pins",
             json!({
                 "type": "array",
-                "description": "Targeted in-repo UTF-8 line spans to hydrate verbatim from disk back into the main thread (typically empty for modify/race).",
+                "description": "Targeted in-repo UTF-8 line spans to hydrate verbatim from disk back into the main thread (typically empty for modify).",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -335,6 +325,17 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
             strict,
         },
         ToolDefinition {
+            name: "audit".into(),
+            description: if vision {
+                "Dispatch a targeted read-only code review or invariant audit (`read`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins (and optional visual image pins) without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.".into()
+            } else {
+                "Dispatch a targeted read-only code review or invariant audit (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to audit named files, symbols, or stages against stated invariants and report structured `file:line` violations, root causes, and targeted pins without dumping whole files, editing, or prototyping. Ideal for parallel fan-out across independent subsystems or read-only review requests; do not chain `scout` -> `audit` -> `modify` on small self-contained edit tasks where `modify` can own the single pass directly.".into()
+            },
+            parameters_json: serde_json::to_string(&static_audit_schema())
+                .expect("serialize audit schema"),
+            strict,
+        },
+        ToolDefinition {
             name: "modify".into(),
             description: if vision {
                 "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `view_image`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, inspects artifacts visually, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. By default (`persist_all` false/null), commits only eligible non-ignored source files (3-way merged across parallel `modify` calls; gitignored files, `.git/`, and build caches are discarded; overlapping edits emit conflict markers). Set `persist_all: true` ONLY on a single `modify` call (combining it with multiple `modify` calls in one turn returns an error) to apply the accepted worktree as-is — e.g., for git operations (`git init`/`commit`), writing gitignored files (`.env`), or producing final build/bundle artifacts (`dist/`, `build/`) for the user. Optional `image_pins` expand final artifacts visually.".into()
@@ -343,13 +344,6 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
             },
             parameters_json: serde_json::to_string(&static_modify_schema())
                 .expect("serialize modify schema"),
-            strict,
-        },
-        ToolDefinition {
-            name: "race".into(),
-            description: "Run parallel speculative copy-on-write edit transactions with diverse sampling for one hard or ambiguous change; the first transaction calling `finish(success=true)` commits and aborts the rest.".into(),
-            parameters_json: serde_json::to_string(&static_race_schema())
-                .expect("serialize race schema"),
             strict,
         },
         ToolDefinition {
@@ -531,7 +525,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "scout", "modify", "race", "read", "edit", "write", "shell", "finish"
+                "scout", "audit", "modify", "read", "edit", "write", "shell", "finish"
             ]
         );
 
@@ -556,15 +550,19 @@ mod tests {
                     );
                 }
             }
-            if matches!(a.name.as_str(), "scout" | "modify" | "race") {
-                let key = if a.name == "scout" { "question" } else { "task" };
+            if matches!(a.name.as_str(), "scout" | "audit" | "modify") {
+                let key = if matches!(a.name.as_str(), "scout" | "audit") {
+                    "question"
+                } else {
+                    "task"
+                };
                 assert_eq!(props[key]["maxLength"], json!(MAX_FORK_PROMPT_CHARS));
             }
         }
 
         let trunk = allowed_tool_choice(MAIN_ALLOWED_TOOLS, false);
         assert_eq!(trunk.mode, ToolChoiceMode::ToolChoiceAllowed as i32);
-        assert_eq!(trunk.allowed_tools, vec!["scout", "modify", "race"]);
+        assert_eq!(trunk.allowed_tools, vec!["scout", "audit", "modify"]);
         assert!(!trunk.require_tool_call);
 
         let scout = allowed_tool_choice(SCOUT_ALLOWED_TOOLS, true);

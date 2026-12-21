@@ -279,7 +279,7 @@ pub struct ToolActivityItem {
     pub worker: Option<ToolWorkerLane>,
 }
 
-/// One worker lane nested inside an active or completed `Scout` / `Modify` / `Race` fork card.
+/// One worker lane nested inside an active or completed `Scout` / `Audit` / `Modify` fork card.
 #[derive(Clone, Debug)]
 pub struct ForkWorkerCard {
     pub worker_index: u32,
@@ -287,7 +287,7 @@ pub struct ForkWorkerCard {
     pub tools: Vec<ToolActivityItem>,
 }
 
-/// Live or completed `Scout`, `Modify`, or `Race` fork block rendered inline in the transcript.
+/// Live or completed `Scout`, `Audit`, or `Modify` fork block rendered inline in the transcript.
 #[derive(Clone, Debug)]
 pub struct ForkActivityItem {
     pub fork_id: String,
@@ -891,15 +891,16 @@ impl TuiState {
                 if !fork_id.starts_with("btw-") {
                     self.finish_streaming_assistant();
                 }
-                // Attach `scout` and `modify` workers directly to their parent tool cards so
-                // 1-task and N-task batches share the exact same unified per-task card layout.
+                // Attach `scout`, `audit`, and `modify` workers directly to their parent tool
+                // cards so 1-task and N-task batches share the exact same unified per-task card
+                // layout.
                 if !fork_id.starts_with("btw-")
-                    && matches!(kind, ForkKind::Scout | ForkKind::Modify)
+                    && matches!(kind, ForkKind::Scout | ForkKind::Audit | ForkKind::Modify)
                 {
                     let parent_tool = match kind {
                         ForkKind::Scout => "scout",
+                        ForkKind::Audit => "audit",
                         ForkKind::Modify => "modify",
-                        ForkKind::Race => "race",
                     };
                     let matching_indices: Vec<usize> = self
                         .transcript
@@ -2961,8 +2962,8 @@ fn render_tool_block(lines: &mut Vec<Line<'static>>, layout: &CardLayout<'_>, to
     };
     let verb = match tool.name.as_str() {
         "scout" => "Scout",
+        "audit" => "Audit",
         "modify" => "Modify",
-        "race" => "Race",
         "read" => "Read",
         "view_image" => "View",
         "edit" => "Edit",
@@ -3404,12 +3405,12 @@ fn preview_tool_target(name: &str, args_json: &str) -> String {
         return String::new();
     };
     match name {
-        "scout" => val
+        "scout" | "audit" => val
             .get("question")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        "modify" | "race" => val
+        "modify" => val
             .get("task")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -3537,7 +3538,7 @@ fn commit_rows<B: Backend>(
 }
 
 /// Returns the single-worker fork that renders beneath the tool card at `tool_index`, when that
-/// card is the `scout`, `modify`, or `race` call that spawned it. Such a fork needs no badge or
+/// card is the `scout`, `audit`, or `modify` call that spawned it. Such a fork needs no badge or
 /// lane header of its own: the card already names the task and carries the fork's backend and
 /// outcome.
 fn folded_fork(transcript: &[TranscriptItem], tool_index: usize) -> Option<&ForkActivityItem> {
@@ -3552,8 +3553,8 @@ fn folded_fork(transcript: &[TranscriptItem], tool_index: usize) -> Option<&Fork
     }
     let parent_tool = match fork.kind {
         ForkKind::Scout => "scout",
+        ForkKind::Audit => "audit",
         ForkKind::Modify => "modify",
-        ForkKind::Race => "race",
     };
     (fork.workers.len() == 1 && tool.name == parent_tool).then_some(fork)
 }
@@ -3597,8 +3598,8 @@ fn render_fork_block(
         } else {
             match fork.kind {
                 ForkKind::Scout => p.cyan,
+                ForkKind::Audit => p.gold,
                 ForkKind::Modify => p.green,
-                ForkKind::Race => p.purple,
             }
         };
         let badge_label = if is_btw {
@@ -6129,7 +6130,7 @@ mod tests {
             "Use a BTreeMap instead."
         );
 
-        // Render BTW fork + BTW answer card + Race fork card + WorkerSteered dedup + pending STEER
+        // Render BTW fork + BTW answer card + Audit fork card + WorkerSteered dedup + pending STEER
         // bar at 80x24 and 140x40.
         state.apply_agent_event(AgentEvent::ForkStarted {
             fork_id: "btw-1".into(),
@@ -6164,19 +6165,19 @@ mod tests {
             formatted: String::new(),
         }));
         state.apply_agent_event(AgentEvent::ForkStarted {
-            fork_id: "fork-race-1".into(),
-            kind: ForkKind::Race,
-            labels: vec!["attempt 1: fix parser".into(), "attempt 2: fix parser".into()],
+            fork_id: "fork-audit-1".into(),
+            kind: ForkKind::Audit,
+            labels: vec!["audit 1: check parser".into(), "audit 2: check recovery".into()],
             backend: "overlayfs".into(),
         });
         state.apply_agent_event(AgentEvent::WorkerSteered {
-            fork_id: "fork-race-1".into(),
+            fork_id: "fork-audit-1".into(),
             worker_index: 0,
             steer_id: 99,
             message: "Keep public signatures unchanged.".into(),
         });
         state.apply_agent_event(AgentEvent::WorkerSteered {
-            fork_id: "fork-race-1".into(),
+            fork_id: "fork-audit-1".into(),
             worker_index: 1,
             steer_id: 99,
             message: "Keep public signatures unchanged.".into(),
@@ -6188,13 +6189,13 @@ mod tests {
             .count();
         assert_eq!(steer_cards, 1, "parallel worker steers must deduplicate by steer_id");
         state.apply_agent_event(AgentEvent::ForkCompleted {
-            fork_id: "fork-race-1".into(),
-            kind: ForkKind::Race,
-            succeeded: 1,
+            fork_id: "fork-audit-1".into(),
+            kind: ForkKind::Audit,
+            succeeded: 2,
             total: 2,
-            winner_index: Some(0),
+            winner_index: None,
             conflicts: Vec::new(),
-            summary: "attempt 1 won (+3 -1)".into(),
+            summary: "2 invariants checked".into(),
         });
         state.apply_agent_event(AgentEvent::LoopBroken {
             reason: "consecutive 48-char substring repeated 4 times in reasoning".into(),
@@ -6213,7 +6214,7 @@ mod tests {
                 "missing pending steer text at {w}x{h}"
             );
             assert!(
-                screen.contains("RACE") || screen.contains("COMPACTED"),
+                screen.contains("AUDIT") || screen.contains("COMPACTED"),
                 "missing fork/compaction badge at {w}x{h}"
             );
             assert!(
@@ -6454,7 +6455,7 @@ mod tests {
                 lane(worker, tools)
             })
             .collect();
-        let fork = fork_of(ForkKind::Race, workers, true);
+        let fork = fork_of(ForkKind::Audit, workers, true);
 
         let live = fork_card_rows(&fork);
         assert_eq!(
@@ -6620,7 +6621,7 @@ mod tests {
     #[test]
     fn multi_worker_fork_card_keeps_every_lane_header() {
         let fork = fork_of(
-            ForkKind::Race,
+            ForkKind::Audit,
             vec![
                 lane(0, vec![fork_tool_row("c0", 0, false)]),
                 lane(1, vec![fork_tool_row("c1", 0, false)]),

@@ -131,7 +131,7 @@ fn active_fork_call_id(start: &StartTurn) -> Option<String> {
             if let Some(message_part::Part::ToolResult(tr)) = &part.part
                 && (tr.content.starts_with("ACTIVE READ-ONLY TRANSACTION")
                     || tr.content.starts_with("ACTIVE EDIT TRANSACTION")
-                    || tr.content.starts_with("ACTIVE RACE TRANSACTION"))
+                    || tr.content.starts_with("ACTIVE READ-ONLY AUDIT TRANSACTION"))
             {
                 return Some(tr.id.clone());
             }
@@ -358,7 +358,7 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
                         .fetch_add(1, AtomicOrdering::Relaxed);
                     let cont_id = format!("turn-{seq}");
 
-                    if allowed == vec!["scout", "modify", "race"] {
+                    if allowed == vec!["scout", "audit", "modify"] {
                         if delta.contains("Investigate alpha and beta") {
                             state.lock().unwrap().trunk_fork_cont_id = Some(cont_id.clone());
                             send_tool_call_turn(
@@ -535,7 +535,7 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
         assert_eq!(
             st.created_tools[0].1,
             vec![
-                "scout", "modify", "race", "read", "edit", "write", "shell", "finish"
+                "scout", "audit", "modify", "read", "edit", "write", "shell", "finish"
             ]
         );
         assert!(st.created_tools[0].2);
@@ -673,7 +673,7 @@ async fn parallel_modify_3way_merges_writes_conflict_markers_auto_pins_and_disca
                         .fetch_add(1, AtomicOrdering::Relaxed);
                     let cont_id = format!("t-{seq}");
 
-                    if allowed == vec!["scout", "modify", "race"] {
+                    if allowed == vec!["scout", "audit", "modify"] {
                         if delta.contains("Run 3 parallel modifies") {
                             send_tool_call_turn(
                                 &tx,
@@ -829,350 +829,6 @@ async fn parallel_modify_3way_merges_writes_conflict_markers_auto_pins_and_disca
     assert!(seen.contains("L1: <<<<<<< task 1"));
     assert!(seen.contains("0 file changes were applied"));
     assert!(!st.deleted_ids.is_empty());
-
-    server_task.abort();
-}
-
-#[tokio::test]
-async fn race_or_join_cancels_siblings_on_first_success_and_all_fail_preserves_repo() {
-    #[derive(Default)]
-    struct State {
-        next_id: AtomicUsize,
-        seen_samplings: Vec<Option<SamplingConfig>>,
-        cancel_count: AtomicUsize,
-        deleted_ids: Vec<String>,
-    }
-    struct MockSvc(Arc<Mutex<State>>);
-
-    #[tonic::async_trait]
-    impl ContinuationService for MockSvc {
-        async fn get_capabilities(
-            &self,
-            _: Request<GetCapabilitiesRequest>,
-        ) -> Result<Response<CapabilitiesResponse>, Status> {
-            Ok(Response::new(CapabilitiesResponse {
-                model_id: "mock-model".into(),
-                max_model_len: 16_384,
-                max_concurrency: 4,
-                strict_tools: true,
-                speculative_grammar_delivery: true,
-                ..Default::default()
-            }))
-        }
-
-        async fn create_continuation(
-            &self,
-            _: Request<CreateContinuationRequest>,
-        ) -> Result<Response<ContinuationInfo>, Status> {
-            let seq = self.0.lock().unwrap().next_id.fetch_add(1, AtomicOrdering::Relaxed);
-            Ok(Response::new(cont_info(&format!("base-{seq}"), "", 80)))
-        }
-
-        async fn get_continuation(
-            &self,
-            req: Request<GetContinuationRequest>,
-        ) -> Result<Response<ContinuationInfo>, Status> {
-            Ok(Response::new(cont_info(
-                &req.into_inner().continuation_id,
-                "",
-                80,
-            )))
-        }
-
-        async fn delete_continuation(
-            &self,
-            req: Request<DeleteContinuationRequest>,
-        ) -> Result<Response<DeleteContinuationResponse>, Status> {
-            self.0
-                .lock()
-                .unwrap()
-                .deleted_ids
-                .push(req.into_inner().continuation_id);
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
-        }
-
-        async fn append(
-            &self,
-            req: Request<Streaming<AppendRequest>>,
-        ) -> Result<Response<AppendResponse>, Status> {
-            let mut s = req.into_inner();
-            while let Some(Ok(_)) = s.next().await {}
-            let seq = self.0.lock().unwrap().next_id.fetch_add(1, AtomicOrdering::Relaxed);
-            Ok(Response::new(AppendResponse {
-                continuation: Some(cont_info(&format!("app-{seq}"), "", 90)),
-                prompt_tokens: 90,
-                reused_tokens: 80,
-                elapsed_ms: 1,
-            }))
-        }
-
-        type SessionStream = ServerStream;
-
-        async fn session(
-            &self,
-            req: Request<Streaming<SessionClientEvent>>,
-        ) -> Result<Response<Self::SessionStream>, Status> {
-            let mut inbound = req.into_inner();
-            let state = self.0.clone();
-            let (tx, rx) = mpsc::channel(16);
-            tokio::spawn(async move {
-                while let Some(Ok(msg)) = inbound.next().await {
-                    match msg.event {
-                        Some(session_client_event::Event::Cancel(_)) => {
-                            state
-                                .lock()
-                                .unwrap()
-                                .cancel_count
-                                .fetch_add(1, AtomicOrdering::AcqRel);
-                            break;
-                        }
-                        Some(session_client_event::Event::Start(start)) => {
-                            let delta = extract_delta_text(&start);
-                            let allowed = allowed_tools(&start);
-                            let seq = state
-                                .lock()
-                                .unwrap()
-                                .next_id
-                                .fetch_add(1, AtomicOrdering::Relaxed);
-                            let cont_id = format!("r-{seq}");
-
-                            if allowed == vec!["scout", "modify", "race"] {
-                                if delta.contains("Race winner test") {
-                                    send_tool_call_turn(
-                                        &tx,
-                                        &cont_id,
-                                        vec![(
-                                            0,
-                                            "rc-1",
-                                            "race",
-                                            json!({"task": "RACE_WIN", "attempts": 3}).to_string(),
-                                        )],
-                                        200,
-                                    );
-                                } else if delta.contains("Race all fail test") {
-                                    send_tool_call_turn(
-                                        &tx,
-                                        &cont_id,
-                                        vec![(
-                                            0,
-                                            "rc-2",
-                                            "race",
-                                            json!({"task": "RACE_FAIL", "attempts": 2}).to_string(),
-                                        )],
-                                        200,
-                                    );
-                                } else {
-                                    send_text_turn(&tx, &cont_id, "Race complete.", 400);
-                                }
-                            } else {
-                                assert!(start.require_exact_prefix);
-                                match active_fork_call_id(&start).as_deref() {
-                                    Some("rc-1") => {
-                                        state.lock().unwrap().seen_samplings.push(start.sampling);
-                                        match start.sampling.as_ref().and_then(|s| s.temperature) {
-                                            // Worker 0 (default sampling): fails quickly; must NOT stop siblings.
-                                            None => {
-                                                send_tool_call_turn(
-                                                    &tx,
-                                                    &cont_id,
-                                                    vec![(
-                                                        0,
-                                                        "ed-0",
-                                                        "edit",
-                                                        json!({"path": "clash.rs", "target": "1", "replacement": "10"}).to_string(),
-                                                    )],
-                                                    120,
-                                                );
-                                            }
-                                            // Worker 1 (temp ~0.4): edits to 42 and wins after slight delay.
-                                            Some(t) if t < 0.45 => {
-                                                tokio::time::sleep(Duration::from_millis(30)).await;
-                                                send_tool_call_turn(
-                                                    &tx,
-                                                    &cont_id,
-                                                    vec![(
-                                                        0,
-                                                        "ed-1",
-                                                        "edit",
-                                                        json!({"path": "clash.rs", "target": "1", "replacement": "42"}).to_string(),
-                                                    )],
-                                                    120,
-                                                );
-                                            }
-                                            // Worker 2 (temp ~0.5): stalls until OR-join cancels it!
-                                            Some(_) => {
-                                                let _ = tx.try_send(Ok(SessionServerEvent {
-                                                    sequence: 1,
-                                                    event: Some(
-                                                        session_server_event::Event::Started(
-                                                            TurnStarted {
-                                                                turn_id: format!("slow-{cont_id}"),
-                                                                prompt_tokens: 120,
-                                                                reused_tokens: 80,
-                                                                speculative_grammar_active: true,
-                                                                parent_prefix_tokens: 100,
-                                                            },
-                                                        ),
-                                                    ),
-                                                }));
-                                                // Stay open until CancelTurn arrives from OR-join!
-                                            }
-                                        }
-                                    }
-                                    Some("rc-2") => {
-                                        send_tool_call_turn(
-                                            &tx,
-                                            &cont_id,
-                                            vec![(
-                                                0,
-                                                "edf",
-                                                "edit",
-                                                json!({"path": "clash.rs", "target": "42", "replacement": "999"}).to_string(),
-                                            )],
-                                            120,
-                                        );
-                                    }
-                                    _ if delta.contains("+pub const X: i32 = 42;") => {
-                                        send_finish_turn(
-                                            &tx,
-                                            &cont_id,
-                                            json!({
-                                                "success": true,
-                                                "summary": "Set X = 42 and verified",
-                                                "pins": [{"path": "clash.rs", "start_line": 1, "end_line": 1, "note": "winner"}]
-                                            }),
-                                            140,
-                                        );
-                                    }
-                                    _ => {
-                                        send_finish_turn(
-                                            &tx,
-                                            &cont_id,
-                                            json!({
-                                                "success": false,
-                                                "summary": "attempt failed",
-                                                "pins": []
-                                            }),
-                                            140,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        None => {}
-                    }
-                }
-            });
-            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
-        }
-    }
-
-    let repo = TempDir::new().unwrap();
-    let store_dir = TempDir::new().unwrap();
-    init_git_repo(repo.path());
-
-    let state = Arc::new(Mutex::new(State::default()));
-    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
-
-    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
-    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
-    cfg.allow_unsafe = true;
-
-    let mut session = AgentSession::connect_with_client(cfg, client)
-        .await
-        .unwrap()
-        .with_workspace_backend(Arc::from(
-            default_workspace_backend(repo.path()).expect("workspace backend"),
-        ));
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let mut events = Vec::new();
-
-    // 1. Race winner test: attempt 1 wins, cancels stalled attempt 2, applies ONLY 42.
-    let turn1 = session
-        .run_turn(
-            "Race winner test",
-            AnswerFormat::None,
-            cancel_rx.clone(),
-            |ev| events.push(ev),
-            &AutoAllowApproval,
-        )
-        .await
-        .unwrap();
-    assert_eq!(turn1.text, "Race complete.");
-    assert_eq!(
-        fs::read_to_string(repo.path().join("clash.rs")).unwrap(),
-        "pub const X: i32 = 42;\n"
-    );
-    assert!(events.iter().any(|e| matches!(
-        e,
-        AgentEvent::ForkCompleted {
-            kind: ForkKind::Race,
-            succeeded: 1,
-            total: 3,
-            winner_index: Some(1),
-            ..
-        }
-    )));
-    {
-        let st = state.lock().unwrap();
-        assert_eq!(st.seen_samplings.len(), 3);
-        assert!(st.seen_samplings.iter().any(Option::is_none));
-        assert!(
-            st.seen_samplings
-                .iter()
-                .filter_map(|s| s.as_ref().and_then(|c| c.temperature))
-                .count()
-                == 2
-        );
-        assert!(
-            st.cancel_count.load(AtomicOrdering::Acquire) >= 1,
-            "OR-join must send CancelTurn to stalled sibling"
-        );
-    }
-
-    // The winning result reports the losing attempts as negative evidence.
-    let race_card = &turn1.tool_cards[0];
-    assert!(!race_card.is_error);
-    assert!(
-        race_card
-            .content
-            .contains("Other attempts (no changes applied to the repository):"),
-        "winner must list the losing attempts: {}",
-        race_card.content
-    );
-    // Attempt 1 failed on its own; attempt 3 was cancelled by the OR-join. Attempt 2 won.
-    assert!(
-        race_card.content.contains("\n- attempt 1: attempt failed"),
-        "winner must report attempt 1's own failure summary: {}",
-        race_card.content
-    );
-    assert!(
-        race_card
-            .content
-            .contains("\n- attempt 3: cancelled when the winner succeeded"),
-        "winner must report the OR-join cancelled sibling: {}",
-        race_card.content
-    );
-    assert!(!race_card.content.contains("\n- attempt 2:"));
-
-    // 2. All-fail race test: repo remains untouched at 42.
-    let turn2 = session
-        .run_turn(
-            "Race all fail test",
-            AnswerFormat::None,
-            cancel_rx,
-            |_| {},
-            &AutoAllowApproval,
-        )
-        .await
-        .unwrap();
-    assert_eq!(turn2.text, "Race complete.");
-    assert_eq!(
-        fs::read_to_string(repo.path().join("clash.rs")).unwrap(),
-        "pub const X: i32 = 42;\n"
-    );
-    assert!(turn2.tool_cards[0].is_error);
-    assert!(turn2.tool_cards[0].content.contains("repository was left untouched"));
 
     server_task.abort();
 }

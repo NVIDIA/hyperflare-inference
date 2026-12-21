@@ -48,7 +48,7 @@ impl Palette {
         Style::new().bg(self.background).fg(self.text)
     }
 
-    /// Foreground color used on filled accent badges (such as `FLARE`, `BTW`, `RACE`) for crisp
+    /// Foreground color used on filled accent badges (such as `FLARE`, `BTW`, `AUDIT`) for crisp
     /// contrast across both dark and light themes.
     pub const fn badge_fg(self) -> Color {
         match self.background {

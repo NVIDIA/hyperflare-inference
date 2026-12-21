@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Structured orchestration helpers for `scout`, `modify`, and `race` forked workers,
+//! Structured orchestration helpers for `scout`, `audit`, and `modify` forked workers,
 //! disk-hydrated `pins`, unified diff formatting, and `85%` context compaction.
 
 use std::collections::BTreeSet;
@@ -20,10 +20,6 @@ use crate::{
     workspace::{MergeConflict, WorkspaceDiff},
 };
 
-/// Default parallel attempts for `race(task)` when `attempts` is omitted. This is a default,
-/// not a ceiling: an explicit `attempts` argument is honored up to the loaded core's
-/// `max_concurrency`.
-pub const DEFAULT_RACE_ATTEMPTS: u32 = 3;
 /// Default context occupancy ratio (`last_prompt_tokens / max_model_len`) triggering compaction.
 pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.85;
 /// Maximum mid-stream loop-guard restarts allowed in a single user turn.
@@ -38,17 +34,21 @@ pub const MIN_KEPT_REASONING_CHARS: usize = 64;
 pub enum ForkKind {
     #[serde(alias = "explore")]
     Scout,
+    Audit,
     Modify,
-    Race,
 }
 
 impl ForkKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Scout => "Scout",
+            Self::Audit => "Audit",
             Self::Modify => "Modify",
-            Self::Race => "Race",
         }
+    }
+
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::Scout | Self::Audit)
     }
 }
 
@@ -94,6 +94,21 @@ pub fn parse_scout_args(arguments_json: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+/// Parses `{"question": "..."}` arguments for `audit`.
+pub fn parse_audit_args(arguments_json: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct AuditArgs {
+        question: String,
+    }
+    let parsed: AuditArgs = serde_json::from_str(arguments_json)
+        .map_err(|err| format!("invalid audit arguments: {err}"))?;
+    let trimmed = parsed.question.trim();
+    if trimmed.is_empty() {
+        return Err("audit question must not be empty".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Parses `{"task": "...", "persist_all": true | false | null}` arguments for `modify`.
 pub fn parse_modify_args(arguments_json: &str) -> Result<(String, bool), String> {
     #[derive(Deserialize)]
@@ -109,28 +124,6 @@ pub fn parse_modify_args(arguments_json: &str) -> Result<(String, bool), String>
         return Err("modify task must not be empty".into());
     }
     Ok((trimmed.to_owned(), parsed.persist_all.unwrap_or(false)))
-}
-
-/// Parses `{"task": "...", "attempts": <integer >= 1> | null}` arguments for `race`.
-pub fn parse_race_args(arguments_json: &str) -> Result<(String, Option<u32>), String> {
-    #[derive(Deserialize)]
-    struct RaceArgs {
-        task: String,
-        #[serde(default)]
-        attempts: Option<i64>,
-    }
-    let parsed: RaceArgs = serde_json::from_str(arguments_json)
-        .map_err(|err| format!("invalid race arguments: {err}"))?;
-    let trimmed = parsed.task.trim();
-    if trimmed.is_empty() {
-        return Err("race task must not be empty".into());
-    }
-    let attempts = match parsed.attempts {
-        None => None,
-        Some(n) if n < 1 => return Err("race attempts must be at least 1".into()),
-        Some(n) => Some(n as u32),
-    };
-    Ok((trimmed.to_owned(), attempts))
 }
 
 /// Parses a worker's final `{success, summary, pins}` JSON response.
@@ -456,6 +449,10 @@ mod tests {
             "Where is auth?"
         );
         assert_eq!(
+            parse_audit_args(r#"{"question":"Audit auth.rs invariants"}"#).unwrap(),
+            "Audit auth.rs invariants"
+        );
+        assert_eq!(
             parse_modify_args(r#"{"task":"Fix parser"}"#).unwrap(),
             ("Fix parser".to_owned(), false)
         );
@@ -471,19 +468,6 @@ mod tests {
             parse_modify_args(r#"{"task":"Init git repo","persist_all":true}"#).unwrap(),
             ("Init git repo".to_owned(), true)
         );
-        assert_eq!(
-            parse_race_args(r#"{"task":"Fix race","attempts":null}"#).unwrap(),
-            ("Fix race".to_owned(), None)
-        );
-        assert_eq!(
-            parse_race_args(r#"{"task":"Fix race","attempts":9}"#).unwrap(),
-            ("Fix race".to_owned(), Some(9))
-        );
-        assert_eq!(
-            parse_race_args(r#"{"task":"Fix race","attempts":1}"#).unwrap(),
-            ("Fix race".to_owned(), Some(1))
-        );
-        assert!(parse_race_args(r#"{"task":"Fix race","attempts":0}"#).is_err());
 
         let ret = parse_worker_return_json(
             r#"{"success":true,"summary":"Found auth.","pins":[{"path":"src/auth.rs","start_line":10,"end_line":20,"note":"bearer check"}]}"#,
