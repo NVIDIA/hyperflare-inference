@@ -914,6 +914,7 @@ mod tests {
             ("tool", "lookup."),
             ("tool", "weather.lookup"),
             ("lookup.fetch", "lookup"),
+            ("lookup.fetch", "lookup.fetch"),
         ] {
             let mut p = parser_with_tools(single_tool.clone());
             let text = format!(
@@ -947,6 +948,39 @@ mod tests {
                 try_feed(&mut p, &text, 0).is_err(),
                 "expected error for recipient={recipient} invoke={invoke}"
             );
+        }
+
+        // Bare-recipient method-suffix normalization survives every UTF-8 split.
+        let bash_tool = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}}
+                }
+            }
+        })];
+        let streamed_text = r#" to=bash<|message|><atem:function_calls><atem:invoke name="bash.exec"><atem:parameter name="command">ls -la</atem:parameter></atem:invoke></atem:function_calls>"#;
+        for split in 0..=streamed_text.len() {
+            let mut p = parser_with_tools(bash_tool.clone());
+            let events = feed(&mut p, streamed_text, split);
+            assert!(
+                events.iter().any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "bash")),
+                "split={split}"
+            );
+            assert!(
+                events.iter().any(|e| matches!(e, Event::ToolEnd { .. })),
+                "split={split}"
+            );
+            let args = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ToolArguments { text, .. } => Some(serde_json::from_str::<Value>(text).unwrap()),
+                    _ => None,
+                })
+                .expect("expected streamed ToolArguments");
+            assert_eq!(args, json!({"command": "ls -la"}), "split={split}");
         }
     }
 }
