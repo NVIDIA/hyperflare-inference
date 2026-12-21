@@ -238,27 +238,18 @@ impl BranchWorkspace {
         Ok(build_workspace_diff(&changes))
     }
 
-    /// Promotes eligible non-ignored file creations, modifications, and deletions from this
-    /// workspace into `repo_root`, preserving Unix file permissions on written files.
+    /// Promotes eligible non-ignored file and symlink creations, modifications, and deletions from
+    /// this workspace into `repo_root`, preserving Unix file permissions on written files.
     pub fn promote_to_repo(&self) -> Result<WorkspaceDiff, WorkspaceError> {
         let changes = self.collect_changes()?;
         let upper = self.upper_dir();
         for change in &changes {
             let dest = self.repo_root.join(&change.rel_path);
-            match &change.after {
-                Some(bytes) => {
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let mode = unix_file_mode(&upper.join(&change.rel_path));
-                    atomic_write_bytes_with_mode(&dest, bytes, mode)?;
-                }
-                None => {
-                    if dest.exists() {
-                        let _ = fs::remove_file(&dest);
-                    }
-                }
-            }
+            let mode = match &change.after {
+                Some(RawEntryState::File(_)) => unix_file_mode(&upper.join(&change.rel_path)),
+                _ => None,
+            };
+            apply_entry_state(&dest, change.after.as_ref(), mode)?;
         }
         Ok(build_workspace_diff(&changes))
     }
@@ -330,8 +321,8 @@ pub fn merge_workspaces_into_repo(
     }
 
     struct PerPathEdits {
-        base: Option<Vec<u8>>,
-        edits: Vec<(String, Option<Vec<u8>>, Option<u32>)>,
+        base: Option<RawEntryState>,
+        edits: Vec<(String, Option<RawEntryState>, Option<u32>)>,
     }
 
     let mut by_path: BTreeMap<String, PerPathEdits> = BTreeMap::new();
@@ -339,10 +330,10 @@ pub fn merge_workspaces_into_repo(
         let changes = ws.collect_changes()?;
         let upper = ws.upper_dir();
         for change in changes {
-            let mode = change
-                .after
-                .as_ref()
-                .and_then(|_| unix_file_mode(&upper.join(&change.rel_path)));
+            let mode = match &change.after {
+                Some(RawEntryState::File(_)) => unix_file_mode(&upper.join(&change.rel_path)),
+                _ => None,
+            };
             let entry = by_path
                 .entry(change.rel_path)
                 .or_insert_with(|| PerPathEdits {
@@ -359,7 +350,7 @@ pub fn merge_workspaces_into_repo(
 
     for (rel_path, entry) in by_path {
         let dest = repo_root.join(&rel_path);
-        let (final_after, final_mode): (Option<Vec<u8>>, Option<u32>) = if entry.edits.len() == 1 {
+        let (final_after, final_mode): (Option<RawEntryState>, Option<u32>) = if entry.edits.len() == 1 {
             let (_, after, mode) = entry.edits.into_iter().next().unwrap();
             (after, mode)
         } else {
@@ -368,33 +359,80 @@ pub fn merge_workspaces_into_repo(
             if entry.edits.iter().all(|(_, after, _)| after == first) {
                 (first.clone(), first_mode)
             } else {
-                let mut modifiers: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut file_modifiers: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut symlink_modifiers: Vec<(String, PathBuf)> = Vec::new();
+                let mut first_non_delete: Option<(String, RawEntryState, Option<u32>)> = None;
                 let mut modifier_mode: Option<u32> = None;
                 let mut deleters: Vec<String> = Vec::new();
                 for (label, after, mode) in entry.edits {
                     match after {
-                        Some(bytes) => {
+                        Some(RawEntryState::File(bytes)) => {
                             if modifier_mode.is_none() {
                                 modifier_mode = mode;
                             }
-                            modifiers.push((label, bytes));
+                            if first_non_delete.is_none() {
+                                first_non_delete =
+                                    Some((label.clone(), RawEntryState::File(bytes.clone()), mode));
+                            }
+                            file_modifiers.push((label, bytes));
+                        }
+                        Some(RawEntryState::Symlink(target)) => {
+                            if first_non_delete.is_none() {
+                                first_non_delete = Some((
+                                    label.clone(),
+                                    RawEntryState::Symlink(target.clone()),
+                                    None,
+                                ));
+                            }
+                            symlink_modifiers.push((label, target));
                         }
                         None => deleters.push(label),
                     }
                 }
 
-                if modifiers.is_empty() {
+                if !symlink_modifiers.is_empty() {
+                    let (kept_label, kept_state, kept_mode) = first_non_delete
+                        .expect("non-empty symlink_modifiers implies at least one non-delete");
+                    let mut all_labels: Vec<&str> = symlink_modifiers
+                        .iter()
+                        .map(|(l, _)| l.as_str())
+                        .chain(file_modifiers.iter().map(|(l, _)| l.as_str()))
+                        .collect();
+                    let reason = if !deleters.is_empty() {
+                        format!(
+                            "symlink conflict on {rel_path} between {} and deletion ({}); kept {kept_label}",
+                            all_labels.join(", "),
+                            deleters.join(", ")
+                        )
+                    } else {
+                        all_labels.sort_unstable();
+                        format!(
+                            "symlink conflict on {rel_path} between {}; kept {kept_label}",
+                            all_labels.join(", ")
+                        )
+                    };
+                    conflicts.push(MergeConflict {
+                        rel_path: rel_path.clone(),
+                        reason,
+                        conflict_spans: Vec::new(),
+                    });
+                    (Some(kept_state), kept_mode)
+                } else if file_modifiers.is_empty() {
                     (None, None)
                 } else {
+                    let base_file_bytes = match &entry.base {
+                        Some(RawEntryState::File(bytes)) => Some(bytes.as_slice()),
+                        _ => None,
+                    };
                     let MergedFileResult {
                         bytes: merged_bytes,
                         mut text_conflicts,
                         binary_conflict,
-                    } = merge_modified_versions(&rel_path, entry.base.as_deref(), &modifiers)?;
+                    } = merge_modified_versions(&rel_path, base_file_bytes, &file_modifiers)?;
 
                     if !deleters.is_empty() {
                         let mod_labels: Vec<&str> =
-                            modifiers.iter().map(|(l, _)| l.as_str()).collect();
+                            file_modifiers.iter().map(|(l, _)| l.as_str()).collect();
                         let reason = if !text_conflicts.is_empty() {
                             format!(
                                 "overlapping edits ({}) and deletion ({}); kept merged file with conflict markers",
@@ -430,7 +468,7 @@ pub fn merge_workspaces_into_repo(
                         });
                     } else if !text_conflicts.is_empty() {
                         let labels: Vec<&str> =
-                            modifiers.iter().map(|(l, _)| l.as_str()).collect();
+                            file_modifiers.iter().map(|(l, _)| l.as_str()).collect();
                         conflicts.push(MergeConflict {
                             rel_path: rel_path.clone(),
                             reason: format!(
@@ -442,26 +480,14 @@ pub fn merge_workspaces_into_repo(
                         });
                     }
 
-                    (Some(merged_bytes), modifier_mode)
+                    (Some(RawEntryState::File(merged_bytes)), modifier_mode)
                 }
             }
         };
 
-        match &final_after {
-            Some(bytes) => {
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                atomic_write_bytes_with_mode(&dest, bytes, final_mode)?;
-            }
-            None => {
-                if dest.exists() {
-                    let _ = fs::remove_file(&dest);
-                }
-            }
-        }
+        apply_entry_state(&dest, final_after.as_ref(), final_mode)?;
 
-        if entry.base.as_deref() != final_after.as_deref() {
+        if entry.base.as_ref() != final_after.as_ref() {
             modified_paths.push(rel_path.clone());
             net_changes.push(RawFileChange {
                 rel_path,
@@ -901,27 +927,28 @@ pub fn extract_conflict_spans(text: &str) -> Vec<ConflictSpan> {
     spans
 }
 
+fn entry_state_diff_bytes(state: Option<&RawEntryState>) -> Vec<u8> {
+    match state {
+        Some(RawEntryState::File(bytes)) => bytes.clone(),
+        Some(RawEntryState::Symlink(target)) => {
+            format!("symlink -> {}\n", target.display()).into_bytes()
+        }
+        None => Vec::new(),
+    }
+}
+
 fn build_workspace_diff(changes: &[RawFileChange]) -> WorkspaceDiff {
     let mut out = WorkspaceDiff::default();
     for change in changes {
-        let (kind, diff, added, removed) = match &change.after {
-            Some(after_bytes) => match &change.before {
-                Some(before_bytes) => {
-                    let (diff, a, r) =
-                        format_bytes_diff(&change.rel_path, before_bytes, after_bytes);
-                    (FileChangeKind::Modified, diff, a, r)
-                }
-                None => {
-                    let (diff, a, r) = format_bytes_diff(&change.rel_path, &[], after_bytes);
-                    (FileChangeKind::Created, diff, a, r)
-                }
-            },
-            None => {
-                let before_bytes = change.before.as_deref().unwrap_or(&[]);
-                let (diff, a, r) = format_bytes_diff(&change.rel_path, before_bytes, &[]);
-                (FileChangeKind::Deleted, diff, a, r)
-            }
+        let before_bytes = entry_state_diff_bytes(change.before.as_ref());
+        let after_bytes = entry_state_diff_bytes(change.after.as_ref());
+        let kind = match (&change.before, &change.after) {
+            (None, Some(_)) => FileChangeKind::Created,
+            (Some(_), Some(_)) => FileChangeKind::Modified,
+            (_, None) => FileChangeKind::Deleted,
         };
+        let (diff, added, removed) =
+            format_bytes_diff(&change.rel_path, &before_bytes, &after_bytes);
         out.total_added += added;
         out.total_removed += removed;
         if !diff.is_empty() {
@@ -1050,10 +1077,31 @@ impl WorkspaceBackend for OverlayfsBackend {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RawEntryState {
+    File(Vec<u8>),
+    Symlink(PathBuf),
+}
+
 struct RawFileChange {
     rel_path: String,
-    before: Option<Vec<u8>>,
-    after: Option<Vec<u8>>,
+    before: Option<RawEntryState>,
+    after: Option<RawEntryState>,
+}
+
+fn read_entry_state(path: &Path, meta: &fs::Metadata) -> Option<RawEntryState> {
+    if meta.file_type().is_symlink() {
+        fs::read_link(path).ok().map(RawEntryState::Symlink)
+    } else if meta.is_file() {
+        fs::read(path).ok().map(RawEntryState::File)
+    } else {
+        None
+    }
+}
+
+fn read_path_entry_state(path: &Path) -> Option<RawEntryState> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    read_entry_state(path, &meta)
 }
 
 fn create_unique_temp_dir(prefix: &str) -> Result<PathBuf, WorkspaceError> {
@@ -1267,16 +1315,17 @@ fn collect_lower_files_deleted_by_opaque_dir(
             collect_lower_files_deleted_by_opaque_dir(
                 repo_root, upper_dir, &rel, gitignore, seen_paths, out,
             )?;
-        } else if meta.is_file() {
+        } else if meta.is_file() || meta.file_type().is_symlink() {
             if is_ignored_rel(repo_root, &rel, false, gitignore) {
                 continue;
             }
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             let upper_path = upper_dir.join(&rel);
-            let recreated_as_file = fs::symlink_metadata(&upper_path)
-                .is_ok_and(|m| m.is_file() && !is_overlay_whiteout(&upper_path));
-            if !recreated_as_file && seen_paths.insert(rel_str.clone()) {
-                let before = fs::read(&lower_path).ok();
+            let recreated_as_entry = fs::symlink_metadata(&upper_path).is_ok_and(|m| {
+                (m.is_file() || m.file_type().is_symlink()) && !is_overlay_whiteout(&upper_path)
+            });
+            if !recreated_as_entry && seen_paths.insert(rel_str.clone()) {
+                let before = read_entry_state(&lower_path, &meta);
                 out.push(RawFileChange {
                     rel_path: rel_str,
                     before,
@@ -1322,13 +1371,13 @@ fn walk_overlay_upper(
                 collect_lower_files_deleted_by_opaque_dir(
                     repo_root, upper_dir, &rel, gitignore, seen_paths, out,
                 )?;
-            } else if lower_meta.is_file() {
+            } else if lower_meta.is_file() || lower_meta.file_type().is_symlink() {
                 if is_ignored_rel(repo_root, &rel, false, gitignore) {
                     continue;
                 }
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 if seen_paths.insert(rel_str.clone()) {
-                    let before = fs::read(&lower_path).ok();
+                    let before = read_entry_state(&lower_path, &lower_meta);
                     out.push(RawFileChange {
                         rel_path: rel_str,
                         before,
@@ -1349,18 +1398,31 @@ fn walk_overlay_upper(
                 )?;
             }
             walk_overlay_upper(repo_root, upper_dir, &rel, gitignore, seen_paths, out)?;
+        } else if meta.file_type().is_symlink() {
+            if is_ignored_rel(repo_root, &rel, false, gitignore) {
+                continue;
+            }
+            let after = RawEntryState::Symlink(fs::read_link(&upper_path)?);
+            let lower_path = repo_root.join(&rel);
+            let before = read_path_entry_state(&lower_path);
+            if before.as_ref() != Some(&after) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if seen_paths.insert(rel_str.clone()) {
+                    out.push(RawFileChange {
+                        rel_path: rel_str,
+                        before,
+                        after: Some(after),
+                    });
+                }
+            }
         } else if meta.is_file() {
             if is_ignored_rel(repo_root, &rel, false, gitignore) {
                 continue;
             }
-            let after = fs::read(&upper_path)?;
+            let after = RawEntryState::File(fs::read(&upper_path)?);
             let lower_path = repo_root.join(&rel);
-            let before = if lower_path.is_file() {
-                fs::read(&lower_path).ok()
-            } else {
-                None
-            };
-            if before.as_deref() != Some(after.as_slice()) {
+            let before = read_path_entry_state(&lower_path);
+            if before.as_ref() != Some(&after) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 if seen_paths.insert(rel_str.clone()) {
                     out.push(RawFileChange {
@@ -1407,6 +1469,57 @@ fn atomic_write_bytes_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) ->
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+fn atomic_write_symlink(path: &Path, target: &Path) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = WORKSPACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".flare-code-promote-link-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &tmp)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+fn apply_entry_state(
+    dest: &Path,
+    state: Option<&RawEntryState>,
+    mode: Option<u32>,
+) -> io::Result<()> {
+    match state {
+        Some(RawEntryState::File(bytes)) => {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir()) {
+                fs::remove_dir_all(dest)?;
+            }
+            atomic_write_bytes_with_mode(dest, bytes, mode)
+        }
+        Some(RawEntryState::Symlink(target)) => {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir()) {
+                fs::remove_dir_all(dest)?;
+            }
+            atomic_write_symlink(dest, target)
+        }
+        None => {
+            if let Ok(meta) = fs::symlink_metadata(dest) {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir_all(dest);
+                } else {
+                    let _ = fs::remove_file(dest);
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn atomic_copy_file_preserving_mode(src: &Path, dest: &Path) -> io::Result<()> {
@@ -2139,5 +2252,119 @@ mod tests {
             fallback_three_way_merge("a", "alpha\nbeta", "alpha\nold", "b", "alpha\nbeta");
         assert!(!same_conflict);
         assert_eq!(same, "alpha\nbeta");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn default_overlay_promotion_preserves_symlinks_replacements_opaque_dirs_and_conflicts() {
+        let repo = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        if let Err(reason) = OverlayfsBackend::is_available_for(repo.path()) {
+            eprintln!("skipping overlayfs test: {reason}");
+            return;
+        }
+        fs::write(repo.path().join("replace_me.txt"), "regular\n").unwrap();
+        std::os::unix::fs::symlink("keep.txt", repo.path().join("to_file.link")).unwrap();
+        std::os::unix::fs::symlink("missing_target", repo.path().join("dangling.link")).unwrap();
+        fs::create_dir_all(repo.path().join("opaque")).unwrap();
+        fs::write(repo.path().join("opaque/swapped.txt"), "old-file\n").unwrap();
+        std::os::unix::fs::symlink("keep.txt", repo.path().join("opaque/removed.link")).unwrap();
+
+        let backend = OverlayfsBackend;
+        let ws = backend.create_branch(repo.path(), 0).unwrap();
+        let mut exec = ws.tool_executor(logs.path().to_path_buf());
+        let cmd = "\
+            ln -s keep.txt created.link && \
+            rm replace_me.txt && ln -s keep.txt replace_me.txt && \
+            rm to_file.link && echo now-regular > to_file.link && \
+            rm dangling.link && \
+            rm -rf opaque && mkdir opaque && ln -s ../keep.txt opaque/swapped.txt\
+        ";
+        let sh = exec
+            .shell(
+                "symlink-ops",
+                cmd,
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!sh.is_error, "overlay shell failed: {}", sh.content);
+
+        let merged =
+            merge_workspaces_into_repo(repo.path(), &[("worker-1".into(), &ws)], false).unwrap();
+        drop(ws);
+        assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+
+        assert_eq!(
+            fs::read_link(repo.path().join("created.link")).unwrap(),
+            PathBuf::from("keep.txt")
+        );
+        assert_eq!(
+            fs::read_link(repo.path().join("replace_me.txt")).unwrap(),
+            PathBuf::from("keep.txt")
+        );
+        assert!(
+            fs::symlink_metadata(repo.path().join("to_file.link"))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path().join("to_file.link")).unwrap(),
+            "now-regular\n"
+        );
+        assert!(fs::symlink_metadata(repo.path().join("dangling.link")).is_err());
+        assert_eq!(
+            fs::read_link(repo.path().join("opaque/swapped.txt")).unwrap(),
+            PathBuf::from("../keep.txt")
+        );
+        assert!(fs::symlink_metadata(repo.path().join("opaque/removed.link")).is_err());
+
+        // Parallel workers creating conflicting symlinks at the same path must surface a conflict.
+        let w1 = backend.create_branch(repo.path(), 1).unwrap();
+        let w2 = backend.create_branch(repo.path(), 2).unwrap();
+        let mut e1 = w1.tool_executor(logs.path().to_path_buf());
+        let mut e2 = w2.tool_executor(logs.path().to_path_buf());
+        assert!(
+            !e1.shell(
+                "sym-a",
+                "ln -s lib.rs clash.link",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await
+            .is_error
+        );
+        assert!(
+            !e2.shell(
+                "sym-b",
+                "ln -s keep.txt clash.link",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await
+            .is_error
+        );
+        let clash = merge_workspaces_into_repo(
+            repo.path(),
+            &[("worker-a".into(), &w1), ("worker-b".into(), &w2)],
+            false,
+        )
+        .unwrap();
+        drop(w1);
+        drop(w2);
+        assert_eq!(clash.conflicts.len(), 1);
+        assert_eq!(clash.conflicts[0].rel_path, "clash.link");
+        assert!(clash.conflicts[0].reason.contains("symlink conflict"));
+        assert_eq!(
+            fs::read_link(repo.path().join("clash.link")).unwrap(),
+            PathBuf::from("lib.rs")
+        );
     }
 }

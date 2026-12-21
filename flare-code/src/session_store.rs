@@ -142,9 +142,9 @@ pub fn repo_hash(repo_root: &Path) -> String {
 }
 
 /// Resolves the default user session store directory (`~/.local/share/flare-code/sessions`,
-/// falling back to the system temp directory if the user home directory cannot be resolved).
-pub fn default_sessions_base_dir() -> PathBuf {
-    if let Some(home) = crate::theme::user_home_dir() {
+/// falling back to the system temp directory when `home` is `None`).
+pub fn default_sessions_base_dir(home: Option<&Path>) -> PathBuf {
+    if let Some(home) = home {
         return home
             .join(".local")
             .join("share")
@@ -161,8 +161,8 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    pub fn for_repo(repo_root: &Path) -> Self {
-        Self::with_base_dir(default_sessions_base_dir(), repo_root)
+    pub fn for_repo(repo_root: &Path, home: Option<&Path>) -> Self {
+        Self::with_base_dir(default_sessions_base_dir(home), repo_root)
     }
 
     pub fn with_base_dir(base_dir: PathBuf, repo_root: &Path) -> Self {

@@ -1113,7 +1113,7 @@ async fn run_session_loop(
                                                     Some(session_client_event::Event::Cancel(_))
                                                 ) {
                                                     if let Some(turn) = active_turn.take() {
-                                                        turn.abort();
+                                                        turn.cancel().await;
                                                     }
                                                     // Drop the backpressured event from the cancelled turn.
                                                     break;

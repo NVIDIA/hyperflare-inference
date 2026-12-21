@@ -92,12 +92,13 @@ struct ExecArgs {
     prompt: String,
 }
 
-/// Server connection defaults resolved once by `flare-cli` from `Configuration::load`
-/// (`~/.config/flare/config.toml` or `--config`).
+/// Server connection and host defaults resolved once by `flare-cli` from `Configuration::load`
+/// (`~/.config/flare/config.toml` or `--config`) and `flare::environment::home_directory()`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CliServerDefaults {
     pub server_url: Option<String>,
     pub api_key: Option<String>,
+    pub home_dir: Option<PathBuf>,
 }
 
 fn build_harness_config(
@@ -113,6 +114,7 @@ fn build_harness_config(
     let mut config = HarnessConfig::new(repo_root);
     config.server_url = cli.url.clone().or_else(|| defaults.server_url.clone());
     config.api_key = cli.api_key.clone().or_else(|| defaults.api_key.clone());
+    config.home_dir = defaults.home_dir.clone();
     config.resume_session_id = resume_override.or_else(|| cli.resume.clone());
     config.allow_unsafe = cli.allow_unsafe;
     config.load_agents_md = !cli.no_agents_md;
@@ -229,7 +231,8 @@ async fn run_interactive(cli: &Cli, defaults: &CliServerDefaults) -> ExitCode {
         }
     };
     // Saved interactive TUI preferences fill defaults while explicit CLI flags win.
-    let mut prefs = TuiPreferences::load_default();
+    let home_dir = defaults.home_dir.as_deref();
+    let mut prefs = TuiPreferences::load_default(home_dir);
     if !cli.allow_unsafe && prefs.auto_approve_all {
         config.allow_unsafe = true;
     }
@@ -300,10 +303,10 @@ async fn run_interactive(cli: &Cli, defaults: &CliServerDefaults) -> ExitCode {
         prefs.last_server_url = Some(session.client().base_url().to_owned());
         prefs.last_server_name = discovered_name;
         prefs.last_server_model = Some(session.capabilities().model_id.clone());
-        let _ = prefs.save_default();
+        let _ = prefs.save_default(home_dir);
     }
 
-    match tui::run_tui(session, cli.prompt.clone()).await {
+    match tui::run_tui(session, cli.prompt.clone(), defaults.home_dir.clone()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("flare code: {err}");
@@ -422,6 +425,7 @@ mod tests {
         let defaults = CliServerDefaults {
             server_url: Some("http://127.0.0.1:8123".into()),
             api_key: Some("cfg-secret".into()),
+            home_dir: Some(PathBuf::from("/tmp/flare-home")),
         };
 
         let inherited_cli =

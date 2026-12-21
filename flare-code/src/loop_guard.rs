@@ -5,7 +5,7 @@
 
 //! Streaming repetition and reasoning-loop detector for mid-turn `CancelTurn` recovery.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 /// Minimum length (in Unicode scalar values) of a consecutively repeated substring that trips the
 /// substring loop detector.
@@ -57,6 +57,29 @@ const LOW_NOVELTY_MIN_CHARS: usize = 12 * 1024;
 const LOW_NOVELTY_WINDOW_WORDS: usize = 300;
 /// Unique-to-total word ratio below which long reasoning is classified as stalled.
 const LOW_NOVELTY_MAX_RATIO: f64 = 0.15;
+/// Minimum newly appended bytes between full-window substring Z-array scans in prose/reasoning
+/// and non-file tool arguments.
+const SUBSTRING_SCAN_STRIDE_BYTES: usize = 16;
+/// Minimum newly appended bytes between full-window substring Z-array scans in `write`/`edit`
+/// file-content tool arguments.
+const FILE_SUBSTRING_SCAN_STRIDE_BYTES: usize = 64;
+/// Minimum newly completed words between sliding-window n-gram and low-novelty scans.
+const WORD_SCAN_STRIDE: usize = 4;
+/// Power-of-two bucket count for the flat n-gram hash table (at most 385 n-grams in the window).
+const NGRAM_TABLE_BUCKETS: usize = 1024;
+/// Power-of-two slot count for the open-addressed unique-word novelty table (at most 400 words).
+const NOVELTY_TABLE_SIZE: usize = 1024;
+/// Odd polynomial base for O(1)-step rolling n-gram hashes mod 2^64.
+const ROLLING_HASH_BASE: u64 = 0x9e37_79b9_7f4a_7c15;
+const ROLLING_HASH_HIGH_POW: u64 = {
+    let mut pow = 1u64;
+    let mut i = 1usize;
+    while i < MIN_NGRAM_WORDS {
+        pow = pow.wrapping_mul(ROLLING_HASH_BASE);
+        i += 1;
+    }
+    pow
+};
 
 /// Diagnostic returned when [`LoopGuard`] detects degenerate repetition in a live turn stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,8 +92,79 @@ pub struct LoopDetection {
     pub pre_loop_prefix: String,
 }
 
-/// Per-stream incremental buffer and bounded word ring so streaming checks stay O(W) per delta
-/// instead of rescanning and re-tokenizing from byte 0.
+/// Reusable scratch buffers for linear-time reversed Z-array substring repetition scans.
+#[derive(Clone, Debug, Default)]
+struct SubstringScratch {
+    tail_chars: Vec<(usize, char)>,
+    z_rev: Vec<usize>,
+}
+
+/// One exact n-gram equivalence class inside [`NgramScratch`], storing its last
+/// [`MIN_NGRAM_REPEATS`] non-overlapping starting word indices inline.
+#[derive(Clone, Debug)]
+struct NgramGroup {
+    hash: u64,
+    first_start: u16,
+    last_start: u16,
+    count: u16,
+    next: u16,
+    recent: [u16; MIN_NGRAM_REPEATS],
+}
+
+/// Reusable flat hash-table scratch space for n-gram cycle and unique-word novelty checks so
+/// steady-state streaming scans perform zero heap allocations.
+#[derive(Clone, Debug, Default)]
+struct NgramScratch {
+    heads: Vec<u16>,
+    groups: Vec<NgramGroup>,
+    novelty_table: Vec<u16>,
+}
+
+impl NgramScratch {
+    fn reset_buckets(&mut self) {
+        if self.heads.len() != NGRAM_TABLE_BUCKETS {
+            self.heads.resize(NGRAM_TABLE_BUCKETS, u16::MAX);
+        } else {
+            self.heads.fill(u16::MAX);
+        }
+        self.groups.clear();
+        if self.groups.capacity() < NGRAM_WINDOW_WORDS {
+            self.groups
+                .reserve(NGRAM_WINDOW_WORDS - self.groups.capacity());
+        }
+    }
+
+    fn count_unique_words(&mut self, words: &VecDeque<WordSpan>, start: usize, end: usize) -> usize {
+        if self.novelty_table.len() != NOVELTY_TABLE_SIZE {
+            self.novelty_table.resize(NOVELTY_TABLE_SIZE, u16::MAX);
+        } else {
+            self.novelty_table.fill(u16::MAX);
+        }
+        let mask = NOVELTY_TABLE_SIZE - 1;
+        let mut unique = 0usize;
+        for idx in start..end {
+            let word = &words[idx];
+            let mut slot = (word.hash as usize) & mask;
+            loop {
+                let existing = self.novelty_table[slot];
+                if existing == u16::MAX {
+                    self.novelty_table[slot] = idx as u16;
+                    unique += 1;
+                    break;
+                }
+                let prev = &words[existing as usize];
+                if prev.hash == word.hash && prev.norm == word.norm {
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        unique
+    }
+}
+
+/// Per-stream incremental buffer and bounded word ring so streaming checks stay O(W) per scan
+/// without rescanning or re-tokenizing from byte 0.
 #[derive(Clone, Debug, Default)]
 struct StreamTracker {
     buf: String,
@@ -79,6 +173,12 @@ struct StreamTracker {
     tail_scan_byte: usize,
     /// Whether the final entry in `words` was a partial word without trailing whitespace yet.
     has_trailing_partial_word: bool,
+    /// `buf.len()` at the previous substring Z-array scan (`0` before the first scan).
+    last_substring_scan_len: usize,
+    /// Monotonic count of completed words observed across the stream.
+    completed_words: usize,
+    /// `completed_words` snapshot at the previous word-window scan (`0` before the first scan).
+    last_word_scan_at: usize,
 }
 
 impl StreamTracker {
@@ -87,13 +187,14 @@ impl StreamTracker {
         self.words.clear();
         self.tail_scan_byte = 0;
         self.has_trailing_partial_word = false;
+        self.last_substring_scan_len = 0;
+        self.completed_words = 0;
+        self.last_word_scan_at = 0;
     }
 
-    /// Appends `delta` and incrementally updates the bounded word ring, returning `true` if a
-    /// word boundary was crossed or the word count changed.
-    fn push(&mut self, delta: &str) -> bool {
-        let prev_words = self.words.len();
-        let had_partial = self.has_trailing_partial_word;
+    /// Appends `delta`, incrementally updates the bounded word ring, and returns
+    /// `(run_substring_scan, run_word_scans)` throttled by byte and word strides.
+    fn push(&mut self, delta: &str) -> (bool, bool) {
         self.buf.push_str(delta);
 
         if self.has_trailing_partial_word {
@@ -104,7 +205,6 @@ impl StreamTracker {
         let scan_start = self.tail_scan_byte.min(self.buf.len());
         let mut i = scan_start;
         let len = self.buf.len();
-        let mut completed_any_word = false;
 
         while i < len {
             while i < len && self.buf[i..].chars().next().is_some_and(char::is_whitespace) {
@@ -135,7 +235,7 @@ impl StreamTracker {
                 hash,
             });
             if i < len {
-                completed_any_word = true;
+                self.completed_words = self.completed_words.saturating_add(1);
                 self.tail_scan_byte = i;
             } else {
                 self.tail_scan_byte = word_start;
@@ -143,11 +243,36 @@ impl StreamTracker {
             }
         }
 
-        completed_any_word
-            || self.words.len() != prev_words
-            || (had_partial && !self.has_trailing_partial_word)
-            || delta.chars().any(char::is_whitespace)
+        let min_short_total =
+            MIN_SHORT_REPEAT_SUBSTRING_CHARS * MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS;
+        let run_substring_scan = self.buf.len() >= min_short_total
+            && (self.last_substring_scan_len == 0
+                || self.buf.len().saturating_sub(self.last_substring_scan_len)
+                    >= SUBSTRING_SCAN_STRIDE_BYTES);
+        if run_substring_scan {
+            self.last_substring_scan_len = self.buf.len();
+        }
+
+        let min_ngram_words = MIN_NGRAM_WORDS * MIN_NGRAM_REPEATS;
+        let eligible_for_words = self.words.len() >= min_ngram_words
+            || (self.buf.len() >= LOW_NOVELTY_MIN_CHARS
+                && self.words.len() >= LOW_NOVELTY_WINDOW_WORDS);
+        let run_word_scans = eligible_for_words
+            && (self.last_word_scan_at == 0
+                || self.completed_words.saturating_sub(self.last_word_scan_at)
+                    >= WORD_SCAN_STRIDE);
+        if run_word_scans {
+            self.last_word_scan_at = self.completed_words.max(1);
+        }
+
+        (run_substring_scan, run_word_scans)
     }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ToolArgTracker {
+    buf: String,
+    last_scan_len: usize,
 }
 
 /// Per-turn streaming monitor for `ReasoningDelta`, `TextDelta`, and `ToolCallDelta` chunks.
@@ -155,7 +280,9 @@ impl StreamTracker {
 pub struct LoopGuard {
     reasoning: StreamTracker,
     text: StreamTracker,
-    tool_args_bufs: HashMap<u32, String>,
+    tool_args_bufs: HashMap<u32, ToolArgTracker>,
+    substring_scratch: SubstringScratch,
+    ngram_scratch: NgramScratch,
 }
 
 impl LoopGuard {
@@ -164,7 +291,7 @@ impl LoopGuard {
     }
 
     /// Resets accumulated reasoning, text, and tool-argument buffers before a restarted or new
-    /// round.
+    /// round while retaining scratch capacities.
     pub fn reset(&mut self) {
         self.reasoning.clear();
         self.text.clear();
@@ -185,8 +312,15 @@ impl LoopGuard {
         if delta.is_empty() {
             return None;
         }
-        let word_boundary = self.reasoning.push(delta);
-        detect_loop(&self.reasoning, true, word_boundary)
+        let (run_substring_scan, run_word_scans) = self.reasoning.push(delta);
+        detect_loop(
+            &self.reasoning,
+            true,
+            run_substring_scan,
+            run_word_scans,
+            &mut self.substring_scratch,
+            &mut self.ngram_scratch,
+        )
     }
 
     /// Appends a streaming `TextDelta` chunk and returns a [`LoopDetection`] if repetition
@@ -195,8 +329,15 @@ impl LoopGuard {
         if delta.is_empty() {
             return None;
         }
-        let word_boundary = self.text.push(delta);
-        detect_loop(&self.text, false, word_boundary)
+        let (run_substring_scan, run_word_scans) = self.text.push(delta);
+        detect_loop(
+            &self.text,
+            false,
+            run_substring_scan,
+            run_word_scans,
+            &mut self.substring_scratch,
+            &mut self.ngram_scratch,
+        )
     }
 
     /// Appends a streaming `ToolCallDelta.arguments_delta` chunk for `call_index` and detects
@@ -212,15 +353,37 @@ impl LoopGuard {
         if delta.is_empty() {
             return None;
         }
-        let buf = self.tool_args_bufs.entry(call_index).or_default();
-        buf.push_str(delta);
+        let tracker = self.tool_args_bufs.entry(call_index).or_default();
+        tracker.buf.push_str(delta);
         let is_file_content = matches!(tool_name, "write" | "edit");
-        let (period, repeats, prefix_end) = if is_file_content {
-            detect_file_content_repeat(buf)?
+        let (min_total, stride) = if is_file_content {
+            (
+                FILE_MIN_REPEAT_RUN_CHARS.min(
+                    MIN_SHORT_REPEAT_SUBSTRING_CHARS * FILE_MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS,
+                ),
+                FILE_SUBSTRING_SCAN_STRIDE_BYTES,
+            )
         } else {
-            detect_consecutive_substring_repeat(buf)?
+            (
+                MIN_SHORT_REPEAT_SUBSTRING_CHARS * MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS,
+                SUBSTRING_SCAN_STRIDE_BYTES,
+            )
         };
-        let prefix = buf[..prefix_end].trim_end().to_owned();
+        if tracker.buf.len() < min_total {
+            return None;
+        }
+        if tracker.last_scan_len != 0
+            && tracker.buf.len().saturating_sub(tracker.last_scan_len) < stride
+        {
+            return None;
+        }
+        tracker.last_scan_len = tracker.buf.len();
+        let (period, repeats, prefix_end) = if is_file_content {
+            detect_file_content_repeat(&tracker.buf, &mut self.substring_scratch)?
+        } else {
+            detect_consecutive_substring_repeat(&tracker.buf, &mut self.substring_scratch)?
+        };
+        let prefix = tracker.buf[..prefix_end].trim_end().to_owned();
         Some(LoopDetection {
             in_reasoning: false,
             reason: format!(
@@ -234,10 +397,16 @@ impl LoopGuard {
 fn detect_loop(
     tracker: &StreamTracker,
     in_reasoning: bool,
-    run_word_checks: bool,
+    run_substring_scan: bool,
+    run_word_scans: bool,
+    substring_scratch: &mut SubstringScratch,
+    ngram_scratch: &mut NgramScratch,
 ) -> Option<LoopDetection> {
     let buf = &tracker.buf;
-    if let Some((period, repeats, prefix_end)) = detect_consecutive_substring_repeat(buf) {
+    if run_substring_scan
+        && let Some((period, repeats, prefix_end)) =
+            detect_consecutive_substring_repeat(buf, substring_scratch)
+    {
         let prefix = buf[..prefix_end].trim_end().to_owned();
         return Some(LoopDetection {
             in_reasoning,
@@ -249,8 +418,10 @@ fn detect_loop(
         });
     }
 
-    if run_word_checks {
-        if let Some((occurrences, prefix_end)) = detect_ngram_cycle(&tracker.words) {
+    if run_word_scans {
+        if let Some((occurrences, prefix_end)) =
+            detect_ngram_cycle(&tracker.words, ngram_scratch)
+        {
             let prefix = buf[..prefix_end].trim_end().to_owned();
             return Some(LoopDetection {
                 in_reasoning,
@@ -263,7 +434,8 @@ fn detect_loop(
         }
 
         if in_reasoning
-            && let Some(prefix_end) = detect_low_novelty_reasoning(&tracker.words, buf.len())
+            && let Some(prefix_end) =
+                detect_low_novelty_reasoning(&tracker.words, buf.len(), ngram_scratch)
         {
             let prefix = buf[..prefix_end].trim_end().to_owned();
             return Some(LoopDetection {
@@ -281,24 +453,27 @@ fn detect_loop(
 /// (`>= 40` chars repeated `>= 4` times or `12..40` chars repeated `>= 8` times when the period
 /// has at least [`MIN_PERIOD_DISTINCT_ALNUM`] distinct alphanumeric characters, plus a
 /// [`LOW_DIVERSITY_RUNAWAY_CHARS`] safety cap for low-diversity alphanumeric fills).
-fn detect_consecutive_substring_repeat(buf: &str) -> Option<(usize, usize, usize)> {
+fn detect_consecutive_substring_repeat(
+    buf: &str,
+    scratch: &mut SubstringScratch,
+) -> Option<(usize, usize, usize)> {
     let min_short_total =
         MIN_SHORT_REPEAT_SUBSTRING_CHARS * MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS;
     if buf.len() < min_short_total {
         return None;
     }
 
-    let tail_chars = collect_tail_chars(buf, SUBSTRING_WINDOW_CHARS);
-    let n = tail_chars.len();
+    collect_tail_chars_into(buf, SUBSTRING_WINDOW_CHARS, &mut scratch.tail_chars);
+    let n = scratch.tail_chars.len();
     if n < min_short_total {
         return None;
     }
 
-    let z_rev = compute_z_reversed(&tail_chars);
+    compute_z_reversed_into(&scratch.tail_chars, &mut scratch.z_rev);
 
     if let Some(hit) = scan_consecutive_period_range_z(
-        &tail_chars,
-        &z_rev,
+        &scratch.tail_chars,
+        &scratch.z_rev,
         MIN_REPEAT_SUBSTRING_CHARS,
         n / MIN_CONSECUTIVE_SUBSTRING_REPEATS,
         MIN_CONSECUTIVE_SUBSTRING_REPEATS,
@@ -311,8 +486,8 @@ fn detect_consecutive_substring_repeat(buf: &str) -> Option<(usize, usize, usize
     let short_max =
         (MIN_REPEAT_SUBSTRING_CHARS - 1).min(n / MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS);
     if let Some(hit) = scan_consecutive_period_range_z(
-        &tail_chars,
-        &z_rev,
+        &scratch.tail_chars,
+        &scratch.z_rev,
         MIN_SHORT_REPEAT_SUBSTRING_CHARS,
         short_max,
         MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS,
@@ -322,12 +497,19 @@ fn detect_consecutive_substring_repeat(buf: &str) -> Option<(usize, usize, usize
         return Some(hit);
     }
 
-    detect_low_diversity_runaway(&tail_chars, &z_rev, LOW_DIVERSITY_RUNAWAY_CHARS)
+    detect_low_diversity_runaway(
+        &scratch.tail_chars,
+        &scratch.z_rev,
+        LOW_DIVERSITY_RUNAWAY_CHARS,
+    )
 }
 
 /// Finds runaway repetition in `write`/`edit` file-content payloads without false-positiving on
 /// dense literal data such as pixel-art grids, tilemaps, lookup tables, or test fixtures.
-fn detect_file_content_repeat(buf: &str) -> Option<(usize, usize, usize)> {
+fn detect_file_content_repeat(
+    buf: &str,
+    scratch: &mut SubstringScratch,
+) -> Option<(usize, usize, usize)> {
     let min_total = FILE_MIN_REPEAT_RUN_CHARS.min(
         MIN_SHORT_REPEAT_SUBSTRING_CHARS * FILE_MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS,
     );
@@ -335,17 +517,17 @@ fn detect_file_content_repeat(buf: &str) -> Option<(usize, usize, usize)> {
         return None;
     }
 
-    let tail_chars = collect_tail_chars(buf, FILE_SUBSTRING_WINDOW_CHARS);
-    let n = tail_chars.len();
+    collect_tail_chars_into(buf, FILE_SUBSTRING_WINDOW_CHARS, &mut scratch.tail_chars);
+    let n = scratch.tail_chars.len();
     if n < min_total {
         return None;
     }
 
-    let z_rev = compute_z_reversed(&tail_chars);
+    compute_z_reversed_into(&scratch.tail_chars, &mut scratch.z_rev);
 
     if let Some(hit) = scan_consecutive_period_range_z(
-        &tail_chars,
-        &z_rev,
+        &scratch.tail_chars,
+        &scratch.z_rev,
         MIN_REPEAT_SUBSTRING_CHARS,
         n / FILE_MIN_CONSECUTIVE_SUBSTRING_REPEATS,
         FILE_MIN_CONSECUTIVE_SUBSTRING_REPEATS,
@@ -358,8 +540,8 @@ fn detect_file_content_repeat(buf: &str) -> Option<(usize, usize, usize)> {
     let short_max =
         (MIN_REPEAT_SUBSTRING_CHARS - 1).min(n / FILE_MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS);
     if let Some(hit) = scan_consecutive_period_range_z(
-        &tail_chars,
-        &z_rev,
+        &scratch.tail_chars,
+        &scratch.z_rev,
         MIN_SHORT_REPEAT_SUBSTRING_CHARS,
         short_max,
         FILE_MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS,
@@ -369,27 +551,35 @@ fn detect_file_content_repeat(buf: &str) -> Option<(usize, usize, usize)> {
         return Some(hit);
     }
 
-    detect_low_diversity_runaway(&tail_chars, &z_rev, FILE_LOW_DIVERSITY_RUNAWAY_CHARS)
+    detect_low_diversity_runaway(
+        &scratch.tail_chars,
+        &scratch.z_rev,
+        FILE_LOW_DIVERSITY_RUNAWAY_CHARS,
+    )
 }
 
-fn collect_tail_chars(buf: &str, window_chars: usize) -> Vec<(usize, char)> {
+fn collect_tail_chars_into(buf: &str, window_chars: usize, out: &mut Vec<(usize, char)>) {
+    out.clear();
     let start_byte = tail_start_byte(buf, window_chars);
-    let mut tail_chars = Vec::with_capacity(window_chars.min(buf.len() - start_byte));
-    for (rel, ch) in buf[start_byte..].char_indices() {
-        tail_chars.push((start_byte + rel, ch));
+    let needed = window_chars.min(buf.len() - start_byte);
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
     }
-    tail_chars
+    for (rel, ch) in buf[start_byte..].char_indices() {
+        out.push((start_byte + rel, ch));
+    }
 }
 
-/// Computes the linear-time Z-array over the reversed character sequence of `tail_chars`.
+/// Computes the linear-time Z-array over the reversed character sequence of `tail_chars` into `z`.
 ///
 /// `z[period]` equals the longest suffix run where `tail_chars[n - offset] == tail_chars[n - offset - period]`
 /// for `offset = 1..=z[period]`, guaranteeing O(W) worst-case period scanning even on repeating-character tails.
-fn compute_z_reversed(tail_chars: &[(usize, char)]) -> Vec<usize> {
+fn compute_z_reversed_into(tail_chars: &[(usize, char)], z: &mut Vec<usize>) {
     let n = tail_chars.len();
-    let mut z = vec![0usize; n];
+    z.clear();
+    z.resize(n, 0);
     if n == 0 {
-        return z;
+        return;
     }
     z[0] = n;
     let mut l = 0usize;
@@ -408,7 +598,6 @@ fn compute_z_reversed(tail_chars: &[(usize, char)]) -> Vec<usize> {
             r = i + z[i];
         }
     }
-    z
 }
 
 /// Catches extreme runaway repetition even when the repeating unit has `< 4` distinct alphanumeric
@@ -541,19 +730,11 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn ngram_hash(words: &VecDeque<WordSpan>, start: usize) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for word in words.iter().skip(start).take(MIN_NGRAM_WORDS) {
-        h ^= word.hash;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-#[inline]
 fn ngrams_equal(words: &VecDeque<WordSpan>, a: usize, b: usize) -> bool {
     for offset in 0..MIN_NGRAM_WORDS {
-        if words[a + offset].norm != words[b + offset].norm {
+        if words[a + offset].hash != words[b + offset].hash
+            || words[a + offset].norm != words[b + offset].norm
+        {
             return false;
         }
     }
@@ -564,44 +745,87 @@ fn ngrams_equal(words: &VecDeque<WordSpan>, a: usize, b: usize) -> bool {
 /// non-overlapping times in the recent word window whose spanned region exhibits low lexical
 /// novelty (`unique / total < NGRAM_SPAN_MAX_NOVELTY_RATIO`), separating true reasoning/text
 /// cycles from productive code-shaped boilerplate across distinct structs or test cases.
-fn detect_ngram_cycle(words: &VecDeque<WordSpan>) -> Option<(usize, usize)> {
+fn detect_ngram_cycle(
+    words: &VecDeque<WordSpan>,
+    scratch: &mut NgramScratch,
+) -> Option<(usize, usize)> {
     if words.len() < MIN_NGRAM_WORDS * MIN_NGRAM_REPEATS {
         return None;
     }
 
-    // Group candidate starting indices by 64-bit n-gram hash without allocating Vec<&str> keys;
-    // verify exact normalized word equality on match to rule out hash collisions.
-    let mut buckets: HashMap<u64, Vec<Vec<usize>>> = HashMap::new();
-    for start in 0..=words.len() - MIN_NGRAM_WORDS {
-        let key_hash = ngram_hash(words, start);
-        let groups = buckets.entry(key_hash).or_default();
-        let entry = match groups
-            .iter_mut()
-            .find(|group| ngrams_equal(words, group[0], start))
-        {
-            Some(group) => group,
-            None => {
-                groups.push(vec![start]);
-                continue;
+    scratch.reset_buckets();
+    let bucket_mask = NGRAM_TABLE_BUCKETS - 1;
+    let mut rolling_hash = 0u64;
+    for word in words.iter().take(MIN_NGRAM_WORDS) {
+        rolling_hash = rolling_hash
+            .wrapping_mul(ROLLING_HASH_BASE)
+            .wrapping_add(word.hash);
+    }
+
+    let max_start = words.len() - MIN_NGRAM_WORDS;
+    for start in 0..=max_start {
+        if start > 0 {
+            let outgoing = words[start - 1].hash.wrapping_mul(ROLLING_HASH_HIGH_POW);
+            rolling_hash = rolling_hash
+                .wrapping_sub(outgoing)
+                .wrapping_mul(ROLLING_HASH_BASE)
+                .wrapping_add(words[start + MIN_NGRAM_WORDS - 1].hash);
+        }
+
+        let bucket = (rolling_hash as usize) & bucket_mask;
+        let mut group_idx = scratch.heads[bucket];
+        let mut matched_idx = u16::MAX;
+        while group_idx != u16::MAX {
+            let group = &scratch.groups[group_idx as usize];
+            if group.hash == rolling_hash && ngrams_equal(words, group.first_start as usize, start)
+            {
+                matched_idx = group_idx;
+                break;
+            }
+            group_idx = group.next;
+        }
+
+        if matched_idx == u16::MAX {
+            let new_idx = scratch.groups.len() as u16;
+            let mut recent = [0u16; MIN_NGRAM_REPEATS];
+            recent[0] = start as u16;
+            scratch.groups.push(NgramGroup {
+                hash: rolling_hash,
+                first_start: start as u16,
+                last_start: start as u16,
+                count: 1,
+                next: scratch.heads[bucket],
+                recent,
+            });
+            scratch.heads[bucket] = new_idx;
+            continue;
+        }
+
+        let candidate_span = {
+            let group = &mut scratch.groups[matched_idx as usize];
+            if start >= group.last_start as usize + MIN_NGRAM_WORDS {
+                let count_before = group.count as usize;
+                group.recent[count_before % MIN_NGRAM_REPEATS] = start as u16;
+                group.count = group.count.saturating_add(1);
+                group.last_start = start as u16;
+                if group.count as usize >= MIN_NGRAM_REPEATS {
+                    let oldest_slot = (group.count as usize) % MIN_NGRAM_REPEATS;
+                    Some(group.recent[oldest_slot] as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
         };
-        if entry
-            .last()
-            .is_none_or(|&prev| start >= prev + MIN_NGRAM_WORDS)
-        {
-            entry.push(start);
-            if entry.len() >= MIN_NGRAM_REPEATS {
-                let tail_start = entry.len() - MIN_NGRAM_REPEATS;
-                let first_word_idx = entry[tail_start];
-                let span_end = start + MIN_NGRAM_WORDS;
-                let span_len = span_end - first_word_idx;
-                let unique: HashSet<&str> = (first_word_idx..span_end)
-                    .map(|idx| words[idx].norm.as_str())
-                    .collect();
-                let novelty = unique.len() as f64 / span_len as f64;
-                if novelty < NGRAM_SPAN_MAX_NOVELTY_RATIO {
-                    return Some((MIN_NGRAM_REPEATS, words[first_word_idx].byte_start));
-                }
+
+        if let Some(first_word_idx) = candidate_span {
+            let span_end = start + MIN_NGRAM_WORDS;
+            let span_len = span_end - first_word_idx;
+            let unique = scratch.count_unique_words(words, first_word_idx, span_end);
+            let novelty = unique as f64 / span_len as f64;
+            if novelty < NGRAM_SPAN_MAX_NOVELTY_RATIO {
+                return Some((MIN_NGRAM_REPEATS, words[first_word_idx].byte_start));
             }
         }
     }
@@ -610,15 +834,17 @@ fn detect_ngram_cycle(words: &VecDeque<WordSpan>) -> Option<(usize, usize)> {
 }
 
 /// Flags excessively long reasoning whose recent word window exhibits very low lexical novelty.
-fn detect_low_novelty_reasoning(words: &VecDeque<WordSpan>, total_bytes: usize) -> Option<usize> {
+fn detect_low_novelty_reasoning(
+    words: &VecDeque<WordSpan>,
+    total_bytes: usize,
+    scratch: &mut NgramScratch,
+) -> Option<usize> {
     if total_bytes < LOW_NOVELTY_MIN_CHARS || words.len() < LOW_NOVELTY_WINDOW_WORDS {
         return None;
     }
     let start_idx = words.len() - LOW_NOVELTY_WINDOW_WORDS;
-    let unique: HashSet<&str> = (start_idx..words.len())
-        .map(|idx| words[idx].norm.as_str())
-        .collect();
-    let ratio = unique.len() as f64 / LOW_NOVELTY_WINDOW_WORDS as f64;
+    let unique = scratch.count_unique_words(words, start_idx, words.len());
+    let ratio = unique as f64 / LOW_NOVELTY_WINDOW_WORDS as f64;
     if ratio < LOW_NOVELTY_MAX_RATIO {
         Some(words[start_idx].byte_start)
     } else {
@@ -864,5 +1090,33 @@ mod tests {
         for _ in 0..500 {
             assert!(divider_guard.push_text("========").is_none());
         }
+    }
+
+    #[test]
+    fn streaming_reuses_scratch_buffers_without_steady_state_reallocation() {
+        let mut guard = LoopGuard::new();
+        // Warm past both the 4096-char substring window and the 12 KiB low-novelty threshold.
+        for i in 0..2200 {
+            assert!(guard.push_reasoning(&format!("token_{i:04} ")).is_none());
+        }
+        let tail_cap = guard.substring_scratch.tail_chars.capacity();
+        let z_cap = guard.substring_scratch.z_rev.capacity();
+        let heads_cap = guard.ngram_scratch.heads.capacity();
+        let groups_cap = guard.ngram_scratch.groups.capacity();
+        let novelty_cap = guard.ngram_scratch.novelty_table.capacity();
+        assert!(tail_cap >= SUBSTRING_WINDOW_CHARS);
+        assert!(z_cap >= SUBSTRING_WINDOW_CHARS);
+        assert_eq!(heads_cap, NGRAM_TABLE_BUCKETS);
+        assert!(groups_cap >= NGRAM_WINDOW_WORDS);
+        assert_eq!(novelty_cap, NOVELTY_TABLE_SIZE);
+
+        for i in 2200..3000 {
+            assert!(guard.push_reasoning(&format!("token_{i:04} ")).is_none());
+        }
+        assert_eq!(guard.substring_scratch.tail_chars.capacity(), tail_cap);
+        assert_eq!(guard.substring_scratch.z_rev.capacity(), z_cap);
+        assert_eq!(guard.ngram_scratch.heads.capacity(), heads_cap);
+        assert_eq!(guard.ngram_scratch.groups.capacity(), groups_cap);
+        assert_eq!(guard.ngram_scratch.novelty_table.capacity(), novelty_cap);
     }
 }

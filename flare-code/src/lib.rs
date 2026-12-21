@@ -138,6 +138,9 @@ pub struct HarnessConfig {
     pub system_prompt: Option<String>,
     /// Appends the repository's `AGENTS.md` guidance to the trunk system prompt.
     pub load_agents_md: bool,
+    /// Optional resolved user home directory (provided by `flare-cli` via
+    /// `flare::environment::home_directory()`) for default session and preference paths.
+    pub home_dir: Option<PathBuf>,
     pub session_store_dir: Option<PathBuf>,
     /// Context occupancy fraction (`last_prompt_tokens / max_model_len`) triggering compaction.
     pub compaction_threshold: f64,
@@ -153,6 +156,7 @@ impl HarnessConfig {
             allow_unsafe: false,
             system_prompt: None,
             load_agents_md: true,
+            home_dir: None,
             session_store_dir: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
         }
@@ -995,7 +999,7 @@ impl AgentSession {
 
         let store = match &config.session_store_dir {
             Some(base) => SessionStore::with_base_dir(base.clone(), &config.repo_root),
-            None => SessionStore::for_repo(&config.repo_root),
+            None => SessionStore::for_repo(&config.repo_root, config.home_dir.as_deref()),
         };
         let screener = SafetyScreener::from_client(&client);
         let allow_session = Arc::new(AtomicBool::new(config.allow_unsafe));
@@ -1768,11 +1772,13 @@ impl AgentSession {
                             loop_break_base_len = Some(delta_messages.len());
                         }
                         let kept = clean_reasoning.chars().count();
+                        let use_continue =
+                            supports_continue && kept >= MIN_KEPT_REASONING_CHARS;
                         on_event(AgentEvent::LoopBroken {
                             reason: detection.reason.clone(),
-                            kept_reasoning_chars: if supports_continue { kept } else { 0 },
+                            kept_reasoning_chars: if use_continue { kept } else { 0 },
                         });
-                        if supports_continue && kept >= MIN_KEPT_REASONING_CHARS {
+                        if use_continue {
                             kept_break_reasoning = Some(clean_reasoning.clone());
                             delta_messages.push(ConversationMessage {
                                 role: Role::Assistant as i32,
@@ -2409,7 +2415,7 @@ impl AgentSession {
                 chunk.iter().zip(workspaces.iter()).enumerate()
             {
                 let label = labels[idx].clone();
-                let scout_user_prompt = if self.capabilities.supports_vision && !all_turn_calls.is_empty() {
+                let scout_user_prompt = if self.capabilities.supports_vision {
                     format!(
                         "[SCOUT — SUB-MISSION] You have ENTERED an isolated read-only scout workspace.\n\
 Callable tools right now: `read`, `view_image`, `shell`, `finish`.\n\

@@ -149,6 +149,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     flare_code::cli::CliServerDefaults {
                         server_url,
                         api_key,
+                        home_dir: Some(home),
                     },
                     &args,
                 ));

@@ -6526,6 +6526,221 @@ async fn vision_worker_views_image_and_expands_image_pins_to_main_thread() {
 }
 
 #[tokio::test]
+async fn vision_probe_receives_vision_scout_prompt_and_hydrates_image_pins() {
+    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out
+    }
+
+    struct State {
+        store: BoundedMockStore,
+        probe_round: usize,
+        saw_probe_prompt: Option<String>,
+        saw_probe_images: Vec<String>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-vlm".into(),
+                max_model_len: 32_768,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                tool_parser_kind: "dsml".into(),
+                supports_vision: true,
+                max_image_bytes: 4 * 1024 * 1024,
+                max_images_per_prompt: 16,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 80)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 80)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let mut st = self.0.lock().unwrap();
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: st.store.delete(&req.into_inner().continuation_id),
+            }))
+        }
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut stream = req.into_inner();
+            while let Some(Ok(_)) = stream.next().await {}
+            let id = self.0.lock().unwrap().store.put("append");
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&id, "", 100)),
+                prompt_tokens: 100,
+                reused_tokens: 80,
+                elapsed_ms: 2,
+            }))
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let tools = allowed_tools(&start);
+                assert!(
+                    tools.contains(&"view_image"),
+                    "/probe on vision core must allow view_image: {tools:?}"
+                );
+                let (round, id) = {
+                    let mut st = state.lock().unwrap();
+                    let r = st.probe_round;
+                    st.probe_round += 1;
+                    if r == 0 {
+                        let prompt = start
+                            .delta_messages
+                            .iter()
+                            .filter(|m| m.role == Role::User as i32)
+                            .flat_map(|m| m.parts.iter())
+                            .filter_map(|p| match &p.part {
+                                Some(message_part::Part::Text(t)) => Some(t.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        st.saw_probe_prompt = Some(prompt);
+                    } else if r == 1 {
+                        for msg in &start.delta_messages {
+                            for part in &msg.parts {
+                                if let Some(message_part::Part::ToolResult(tr)) = &part.part {
+                                    st.saw_probe_images.extend(tr.image_urls.iter().cloned());
+                                }
+                            }
+                        }
+                    }
+                    (r, st.store.put("probe"))
+                };
+                if round == 0 {
+                    send_tool_call_turn(
+                        &tx,
+                        &id,
+                        vec![(
+                            0,
+                            "vi-probe",
+                            "view_image",
+                            json!({"path": "shot.png"}).to_string(),
+                        )],
+                        95,
+                    );
+                } else {
+                    send_finish_turn(
+                        &tx,
+                        &id,
+                        json!({
+                            "success": true,
+                            "summary": "Inspected shot.png via /probe.",
+                            "pins": [],
+                            "image_pins": [
+                                {"path": "shot.png", "note": "probe screenshot"}
+                            ]
+                        }),
+                        120,
+                    );
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    fs::write(repo.path().join("shot.png"), tiny_png(4, 4)).unwrap();
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(32),
+        probe_round: 0,
+        saw_probe_prompt: None,
+        saw_probe_images: Vec::new(),
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let probe = session
+        .run_probe("Inspect shot.png", cancel_rx, &AutoAllowApproval)
+        .await
+        .unwrap();
+
+    assert!(probe.success);
+    assert_eq!(probe.image_pins.len(), 1);
+    assert_eq!(probe.image_pins[0].path, "shot.png");
+    assert!(probe.image_pins[0].data_url.starts_with("data:image/png;base64,"));
+
+    let st = state.lock().unwrap();
+    let prompt = st
+        .saw_probe_prompt
+        .as_deref()
+        .expect("probe must send a Role::User scout prompt");
+    assert!(
+        prompt.contains("`view_image`") && prompt.contains("image_pins"),
+        "/probe on vision core must receive vision scout prompt, got: {prompt}"
+    );
+    assert_eq!(st.saw_probe_images.len(), 1);
+    assert_eq!(st.saw_probe_images[0], probe.image_pins[0].data_url);
+
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn modify_persist_all_rejects_parallel_batch_and_persists_single_worktree_as_is() {
     struct State {
         store: BoundedMockStore,

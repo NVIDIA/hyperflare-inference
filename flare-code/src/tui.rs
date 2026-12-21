@@ -4200,6 +4200,7 @@ pub async fn run_startup_server_picker(
 pub async fn run_tui(
     session: AgentSession,
     initial_prompt: Option<String>,
+    home_dir: Option<PathBuf>,
 ) -> Result<(), HarnessError> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         return Err(HarnessError::Session {
@@ -4235,7 +4236,7 @@ pub async fn run_tui(
         code: "TTY_ERROR".into(),
         message: err.to_string(),
     })?;
-    let prefs = TuiPreferences::load_default();
+    let prefs = TuiPreferences::load_default(home_dir.as_deref());
     let initial_palette = prefs.palette();
     // Push any pre-existing shell output cleanly off the visible screen into terminal scrollback
     // and paint the upper rows with the active theme's transcript background so the TUI opens
@@ -4266,7 +4267,7 @@ pub async fn run_tui(
     state.allow_session = session.allow_session();
     state.compaction_threshold = session.compaction_threshold();
     state.load_agents_md = session.load_agents_md();
-    state.preferences_path = Some(default_tui_config_path());
+    state.preferences_path = Some(default_tui_config_path(home_dir.as_deref()));
     // Pre-seed the baseline transcript window before frame 1 so `take_commit` never eagerly
     // flushes rows that still fit inside the live region on startup.
     state.transcript_window_rows = live_rows.saturating_sub(4).max(3) as usize;

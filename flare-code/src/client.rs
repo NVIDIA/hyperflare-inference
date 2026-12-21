@@ -367,12 +367,7 @@ pub fn select_startup_server(
 }
 
 fn local_hostname_label() -> Option<String> {
-    #[cfg(target_os = "linux")]
     let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    #[cfg(not(target_os = "linux"))]
-    let raw = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
