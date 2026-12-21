@@ -102,6 +102,7 @@ def text_inputs(kind):
                    b("prefill_positions", p.PROMPT_POSITION, p.PACKED_TOKEN),
                    b("vision_token_indices", p.IMAGE_FEATURE_INDEX, p.PACKED_TOKEN),
                    b("vision_feature_slot", p.IMAGE_FEATURE_SLOT, p.SCALAR, padding=-1),
+                   b("vision_feature_slots", p.IMAGE_FEATURE_SLOT, padding=-1),
                    b("vision_left", p.IMAGE_LEFT_CONTEXT, p.PACKED_TOKEN),
                    b("vision_right", p.IMAGE_RIGHT_CONTEXT, p.PACKED_TOKEN),
                    b("lookahead_token_ids", p.PROMPT_LOOKAHEAD_TOKEN, p.PACKED_TOKEN),

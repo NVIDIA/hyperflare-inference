@@ -7451,6 +7451,116 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
 }
 
 #[test]
+fn parallel_image_preparation_handles_concurrent_cpu_gpu_raw_cancellation_and_drop() {
+    use crate::frontend::images::{
+        ImageInput, ImageLimits, ImageProcessor, ImageSettings, ImageSource, PreparedImageInput,
+        RgbImage,
+    };
+
+    let make_fixture = || {
+        let mut fixture = Fixture::new();
+        fixture.config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 64,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+            patch_features: 0,
+        };
+        fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+            include_str!("../../../tests/support/contracts/qwen38.json"),
+        )
+        .unwrap()
+        .frontend;
+        let processor = Arc::new(
+            ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap(),
+        );
+        let pixels = Arc::new(RgbImage::new(112, 112, vec![77; 112 * 112 * 3]).unwrap());
+        let descriptor = PreparedImageInput::new(
+            ImageInput {
+                description: processor.describe_image(&pixels).unwrap(),
+                source: ImageSource::Decoded(pixels),
+            },
+            10..26,
+            0..16,
+            processor.clone(),
+        );
+        (fixture, processor, descriptor)
+    };
+
+    // 1. Concurrent CPU-preprocessed preparation prepares multiple active images simultaneously.
+    {
+        let (fixture, processor, descriptor) = make_fixture();
+        let (sender, receiver) = mpsc::channel();
+        let (mut r0, _g0) = fixture.incoming(vec![0; 30], 4);
+        r0.prompt.conditioned_inputs = vec![descriptor.clone()];
+        let (mut r1, _g1) = fixture.incoming(vec![1; 30], 4);
+        r1.prompt.conditioned_inputs = vec![descriptor];
+        sender.send(WorkerMessage::Text(vec![r0, r1])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.vision_gpu_preprocess = false;
+        worker.parallel_image_preparation = Some(ParallelImagePreparation::new(None, 0));
+        let _ = worker.admit().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.active[0].as_ref().unwrap().prepared_image.is_none()
+            || worker.active[1].as_ref().unwrap().prepared_image.is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parallel CPU image preparation did not finish both active requests"
+            );
+            let _ = worker.admit().unwrap();
+            std::thread::yield_now();
+        }
+        assert!(worker.preparing_images.is_empty());
+        assert_eq!(processor.preparation_counts().prepared_images, 2);
+    }
+
+    // 2. Concurrent GPU-raw-RGB preparation + mid-flight cancellation drains stale replies cleanly.
+    {
+        let (fixture, processor, descriptor) = make_fixture();
+        let (sender, receiver) = mpsc::channel();
+        let (mut r0, g0) = fixture.incoming(vec![0; 30], 4);
+        r0.prompt.conditioned_inputs = vec![descriptor.clone()];
+        let (mut r1, _g1) = fixture.incoming(vec![1; 30], 4);
+        r1.prompt.conditioned_inputs = vec![descriptor];
+        sender.send(WorkerMessage::Text(vec![r0, r1])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.vision_gpu_preprocess = true;
+        worker.parallel_image_preparation = Some(ParallelImagePreparation::new(None, 64 * 1024));
+        let _ = worker.admit().unwrap();
+        // Cancel request 0 while preparation may be in flight.
+        g0.cancelled.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.active[1]
+            .as_ref()
+            .unwrap()
+            .prepared_raw_image
+            .is_none()
+            || !worker.preparing_images.is_empty()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parallel GPU-raw image preparation did not settle after cancellation"
+            );
+            let _ = worker.admit().unwrap();
+            std::thread::yield_now();
+        }
+        assert!(worker.active[0].is_none());
+        let raw = worker.active[1]
+            .as_ref()
+            .unwrap()
+            .prepared_raw_image
+            .as_ref()
+            .unwrap();
+        assert_eq!(raw.rgb.pixels().len(), 112 * 112 * 3);
+        assert_eq!(processor.preparation_counts().prepared_images, 0);
+        // Dropping worker joins all parallel image preparation threads cleanly without deadlock.
+        drop(worker);
+    }
+}
+
+#[test]
 fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampling() {
     use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
     use crate::frontend::images::{

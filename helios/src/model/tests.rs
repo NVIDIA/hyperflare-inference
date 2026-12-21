@@ -3746,3 +3746,547 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
     assert_eq!(selected.graph_name, "ar_decode");
     assert_eq!(selected.sample_rate, 24_000);
 }
+
+#[cfg(feature = "images")]
+#[test]
+fn batched_vision_catalog_validation_upload_batch_and_gpu_raw_packing() {
+    use std::sync::Arc;
+    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
+    use crate::frontend::images::{ImageGeometry, RawPreparedImage, RgbImage};
+    use crate::model::inputs::UploadBatch;
+    use crate::scheduler::RequestHandle;
+
+    // 1. UploadBatch::put_shared_rgb borrows pixel bytes zero-copy and clear_shared_rgb drops Arcs.
+    let rgb0 = Arc::new(RgbImage::new(3, 3, (0u8..27).collect()).unwrap());
+    let rgb1 = Arc::new(RgbImage::new(2, 2, (100u8..112).collect()).unwrap());
+    let mut batch = UploadBatch::default();
+    batch.put_bytes("meta", 0, &[1, 2, 3, 4]);
+    batch.put_shared_rgb("vision_raw_rgb", 0, Arc::clone(&rgb0));
+    batch.put_shared_rgb("vision_raw_rgb", 32, Arc::clone(&rgb1));
+    assert_eq!(Arc::strong_count(&rgb0), 2);
+    {
+        let uploads = batch.uploads();
+        assert_eq!(uploads.len(), 3);
+        assert_eq!(uploads[0].buffer, "meta");
+        assert_eq!(uploads[0].bytes, &[1, 2, 3, 4]);
+        assert_eq!(uploads[1].buffer, "vision_raw_rgb");
+        assert_eq!(uploads[1].offset, 0);
+        assert_eq!(uploads[1].bytes.as_ptr(), rgb0.pixels().as_ptr());
+        assert_eq!(uploads[2].buffer, "vision_raw_rgb");
+        assert_eq!(uploads[2].offset, 32);
+        assert_eq!(uploads[2].bytes.as_ptr(), rgb1.pixels().as_ptr());
+    }
+    batch.clear_shared_rgb();
+    assert_eq!(Arc::strong_count(&rgb0), 1);
+    assert_eq!(Arc::strong_count(&rgb1), 1);
+    assert_eq!(batch.uploads().len(), 1);
+
+    // 2. Catalog + Inputs validation for batched GPU-preprocessed Vision graphs.
+    let mut cfg = config();
+    cfg.limits.max_active = 4;
+    cfg.limits.request_slots = 4;
+    cfg.speculative_widths.clear();
+    cfg.speculative_token_capacity = 0;
+    cfg.contract.frontend.image_layout = Some(ImageLayoutKind::Bracketed);
+    cfg.contract.frontend.image_preparation = Some(ImagePreparationKind::PatchMerge);
+    cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 42,
+        span: None,
+    });
+    cfg.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 4,
+        features_per_request: 64,
+        max_images: 4,
+        patches_per_feature: 4,
+        patch_capacities: vec![16, 64],
+        patch_features: 588,
+    };
+
+    let mut m = testing::manifest(&cfg);
+    m.graphs.retain(|g| {
+        !matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed | GraphKind::Vision)
+            && (g.kind != GraphKind::Prefill || g.batch_capacity == 1)
+    });
+    cfg.contract
+        .graphs
+        .retain(|g| m.graphs.iter().any(|mg| mg.name == g.graph));
+
+    let raw_cap = 64usize;
+    let max_b = 4usize;
+    let extra_buffers = vec![
+        ("vision_raw_rgb", Dtype::Uint8, vec![raw_cap], raw_cap),
+        ("vision_img_meta", Dtype::Int32, vec![max_b, 10], max_b * 10 * 4),
+        ("vision_req_gens", Dtype::Int64, vec![max_b], max_b * 8),
+        ("vision_cu_seqlens_b", Dtype::Int32, vec![max_b + 1], (max_b + 1) * 4),
+        ("vision_num_images", Dtype::Int32, vec![1], 4),
+        ("vision_num_patches", Dtype::Int32, vec![1], 4),
+        ("vision_num_features", Dtype::Int32, vec![1], 4),
+    ];
+    let mut host_offset = m.input_frame_bytes;
+    let mut gpu_addr = 0x70_0000usize;
+    let mut vision_input_bindings = m.graphs[0].input_bindings[..2].to_vec();
+    for (name, dtype, shape, nbytes) in &extra_buffers {
+        host_offset = host_offset.next_multiple_of(8);
+        let mut strides = vec![1; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        m.buffers.push(BufferDescriptor {
+            name: (*name).into(),
+            address: gpu_addr,
+            nbytes: *nbytes,
+            dtype: *dtype,
+            shape: shape.clone(),
+            strides,
+        });
+        vision_input_bindings.push(InputBinding {
+            buffer_name: (*name).into(),
+            host_offset,
+            nbytes: *nbytes,
+        });
+        host_offset += nbytes;
+        gpu_addr += nbytes.next_multiple_of(256);
+    }
+    m.input_frame_bytes = host_offset.next_multiple_of(8);
+
+    let vision_semantic_inputs = vec![
+        ValueBinding {
+            buffer: "vision_raw_rgb".into(),
+            source: ValueSource::ImageTensor,
+            indexing: InputIndexing::Scalar,
+            value_offset: 0,
+            padding: 0,
+            tensor: "vision_raw_rgb".into(),
+            parameter: String::new(),
+        },
+        ValueBinding {
+            buffer: "vision_img_meta".into(),
+            source: ValueSource::ImageTensor,
+            indexing: InputIndexing::Scalar,
+            value_offset: 0,
+            padding: 0,
+            tensor: "vision_img_meta".into(),
+            parameter: String::new(),
+        },
+        ValueBinding {
+            buffer: "vision_req_gens".into(),
+            source: ValueSource::ImageTensor,
+            indexing: InputIndexing::Scalar,
+            value_offset: 0,
+            padding: 0,
+            tensor: "vision_req_gens".into(),
+            parameter: String::new(),
+        },
+        ValueBinding {
+            buffer: "vision_cu_seqlens_b".into(),
+            source: ValueSource::ImageTensor,
+            indexing: InputIndexing::Scalar,
+            value_offset: 0,
+            padding: 0,
+            tensor: "vision_cu_seqlens".into(),
+            parameter: String::new(),
+        },
+        ValueBinding {
+            buffer: "vision_num_images".into(),
+            source: ValueSource::ImageTensor,
+            indexing: InputIndexing::Scalar,
+            value_offset: 0,
+            padding: 0,
+            tensor: "vision_num_images".into(),
+            parameter: String::new(),
+        },
+        ValueBinding {
+            buffer: "vision_num_patches".into(),
+            source: ValueSource::ImageTensor,
+            indexing: InputIndexing::Scalar,
+            value_offset: 0,
+            padding: 0,
+            tensor: "vision_num_patches".into(),
+            parameter: String::new(),
+        },
+        ValueBinding {
+            buffer: "vision_num_features".into(),
+            source: ValueSource::ImageTensor,
+            indexing: InputIndexing::Scalar,
+            value_offset: 0,
+            padding: 0,
+            tensor: "vision_num_features".into(),
+            parameter: String::new(),
+        },
+    ];
+
+    // Register mixed batch capacities: (batch=2, tokens=16) and (batch=4, tokens=64).
+    for (name, batch_cap, tokens) in [("vision_b2_p16", 2usize, 16usize), ("vision_b4_p64", 4, 64)] {
+        m.graphs.push(GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Vision,
+            handle: m.graphs.len() + 1,
+            batch_capacity: batch_cap,
+            token_capacity: tokens,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 0,
+            sampling_mode: SamplingMode::General,
+            input_bindings: vision_input_bindings.clone(),
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: false,
+        });
+        cfg.contract.graphs.push(GraphContract {
+            graph: name.into(),
+            kind: GraphOperation::Vision,
+            state_rows_per_request: 1,
+            inputs: vision_semantic_inputs.clone(),
+            state: vec![],
+            tuned_bindings: vec![],
+            pending_token: None,
+            draft_cursor: None,
+            embedding_tables: vec![],
+            outputs: vec![],
+        });
+    }
+    for (index, graph) in m.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+
+    catalog::validate(&cfg, &m).unwrap();
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+
+    // Missing a declared patch_capacity must fail catalog validation.
+    let mut missing_cap = m.clone();
+    missing_cap.graphs.retain(|g| g.name != "vision_b2_p16");
+    let mut missing_cfg = cfg.clone();
+    missing_cfg.contract.graphs.retain(|g| g.graph != "vision_b2_p16");
+    assert!(catalog::validate(&missing_cfg, &missing_cap).is_err());
+
+    // Batch > 1 vision graph without vision_raw_rgb must fail Inputs::new.
+    let mut no_raw_cfg = cfg.clone();
+    for g in &mut no_raw_cfg.contract.graphs {
+        if g.kind == GraphOperation::Vision {
+            g.inputs.retain(|i| i.tensor != "vision_raw_rgb");
+        }
+    }
+    assert!(Inputs::new(&no_raw_cfg, &m).is_err());
+
+    // Pack 2 images (27 bytes + 12 bytes -> second aligned to offset 32, total 44 <= 64).
+    let raw0 = RawPreparedImage {
+        rgb: Arc::clone(&rgb0),
+        geometry: ImageGeometry {
+            width: 28,
+            height: 28,
+            grid_thw: [1, 2, 2],
+            patches: 4,
+            tokens: 1,
+        },
+    };
+    let raw1 = RawPreparedImage {
+        rgb: Arc::clone(&rgb1),
+        geometry: ImageGeometry {
+            width: 56,
+            height: 28,
+            grid_thw: [1, 2, 4],
+            patches: 8,
+            tokens: 2,
+        },
+    };
+    let h0 = RequestHandle { slot: 0, generation: 11 };
+    let h1 = RequestHandle { slot: 2, generation: 22 };
+    let step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Vision,
+        batch_capacity: 4,
+        token_capacity: 64,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![
+            crate::scheduler::ScheduledLane { request: h0, start_position: 0, tokens: 0 },
+            crate::scheduler::ScheduledLane { request: h1, start_position: 0, tokens: 0 },
+        ],
+        requires_feedback: false,
+    };
+    inputs
+        .pack_vision_batch(&step, &cfg, &[(h0, 1, &raw0, 0), (h1, 3, &raw1, 5)])
+        .unwrap();
+    {
+        let ups = inputs.uploads();
+        let raw_ups: Vec<_> = ups.iter().filter(|u| u.buffer == "vision_raw_rgb").collect();
+        assert_eq!(raw_ups.len(), 2);
+        assert_eq!(raw_ups[0].offset, 0);
+        assert_eq!(raw_ups[0].bytes.as_ptr(), rgb0.pixels().as_ptr());
+        assert_eq!(raw_ups[1].offset, 32);
+        assert_eq!(raw_ups[1].bytes.as_ptr(), rgb1.pixels().as_ptr());
+
+        let read_i32 = |name: &str| -> Vec<i32> {
+            ups.iter()
+                .find(|u| u.buffer == name)
+                .unwrap()
+                .bytes
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let read_i64 = |name: &str| -> Vec<i64> {
+            ups.iter()
+                .find(|u| u.buffer == name)
+                .unwrap()
+                .bytes
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        assert_eq!(read_i32("vision_num_images"), vec![2]);
+        assert_eq!(read_i32("vision_num_patches"), vec![12]);
+        assert_eq!(read_i32("vision_num_features"), vec![3]);
+        assert_eq!(read_i32("vision_cu_seqlens_b"), vec![0, 4, 12, 12, 12]);
+        assert_eq!(read_i64("vision_req_gens"), vec![11, 22, 0, 0]);
+        let meta = read_i32("vision_img_meta");
+        assert_eq!(&meta[0..10], &[0, 3, 3, 2, 2, 0, 0, 1, 0, 0]);
+        assert_eq!(&meta[10..20], &[32, 2, 2, 2, 4, 4, 1, 3, 5, 2]);
+        assert!(meta[20..40].iter().all(|&v| v == 0));
+    }
+    assert_eq!(Arc::strong_count(&rgb0), 3); // rgb0 + raw0.rgb + staging.shared_rgb
+    inputs.release_transient_uploads();
+    assert_eq!(Arc::strong_count(&rgb0), 2);
+
+    // Reject exceeding raw_rgb buffer capacity (32 + 27 + aligned 27 > 64).
+    assert!(
+        inputs
+            .pack_vision_batch(&step, &cfg, &[(h0, 1, &raw0, 0), (h1, 2, &raw0, 0), (h0, 3, &raw0, 0)])
+            .is_err()
+    );
+    // Reject exceeding batch_capacity (3 items into batch_capacity = 2).
+    let step_b2 = crate::scheduler::ScheduledStep {
+        batch_capacity: 2,
+        token_capacity: 16,
+        ..step
+    };
+    assert!(
+        inputs
+            .pack_vision_batch(&step_b2, &cfg, &[(h0, 0, &raw1, 0), (h1, 1, &raw1, 0), (h0, 2, &raw1, 0)])
+            .is_err()
+    );
+}
+
+#[test]
+fn packed_prefill_with_vision_feature_slots_packs_mixed_image_and_text_lanes() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+
+    let mut cfg = config();
+    cfg.limits.max_active = 4;
+    cfg.limits.request_slots = 4;
+    cfg.limits.prefill_chunk_size = 512;
+    cfg.speculative_widths.clear();
+    cfg.speculative_token_capacity = 0;
+
+    let mut m = testing::manifest(&cfg);
+    m.graphs.retain(|g| {
+        !matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed | GraphKind::Vision)
+            && (g.kind != GraphKind::Prefill || g.batch_capacity == 1)
+    });
+    cfg.contract
+        .graphs
+        .retain(|g| m.graphs.iter().any(|mg| mg.name == g.graph));
+
+    let slots_offset = m.input_frame_bytes.next_multiple_of(8);
+    m.buffers.push(BufferDescriptor {
+        name: "vision_feature_slots".into(),
+        address: 0x80_0000,
+        nbytes: 4 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4],
+        strides: vec![1],
+    });
+    m.input_frame_bytes = (slots_offset + 16).next_multiple_of(8);
+
+    let base_prefill = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .unwrap()
+        .clone();
+    let base_contract = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == base_prefill.name)
+        .unwrap()
+        .clone();
+
+    let mut packed_graph = base_prefill.clone();
+    packed_graph.name = "terminal-prefill-vision-b4-w128-p512".into();
+    packed_graph.kind = GraphKind::TerminalPrefill;
+    packed_graph.handle = m.graphs.len() + 1;
+    packed_graph.batch_capacity = 4;
+    packed_graph.token_capacity = 128;
+    packed_graph.packed_token_capacity = 512;
+    packed_graph
+        .input_bindings
+        .retain(|b| b.buffer_name != "vision_feature_slot");
+    packed_graph.input_bindings.push(InputBinding {
+        buffer_name: "vision_feature_slots".into(),
+        host_offset: slots_offset,
+        nbytes: 16,
+    });
+    m.graphs.push(packed_graph.clone());
+    for (index, graph) in m.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+
+    let mut packed_contract = base_contract;
+    packed_contract.graph = packed_graph.name.clone();
+    packed_contract.kind = GraphOperation::TerminalPrefill;
+    packed_contract.inputs.retain(|i| {
+        !matches!(
+            i.source,
+            ValueSource::ImageFeatureSlot
+                | ValueSource::ImageLeftContext
+                | ValueSource::ImageRightContext
+        )
+    });
+    packed_contract.inputs.push(testing::binding(
+        "vision_feature_slots",
+        ValueSource::ImageFeatureSlot,
+        InputIndexing::SubmissionRow,
+        0,
+        -1,
+    ));
+    cfg.contract.graphs.push(packed_contract);
+
+    catalog::validate(&cfg, &m).unwrap();
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+
+    cfg.contract.vision.features_per_request = 16;
+    let mut caps = scheduler_capabilities(&cfg);
+    caps.vision.feature_slots = 4;
+    caps.vision.features_per_request = 16;
+    caps.vision.max_images = 1;
+    caps.vision.patches_per_feature = 4;
+    caps.vision.patch_capacities = vec![16];
+    let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, caps).unwrap();
+    scheduler
+        .prefill_graphs(&[cfg.limits.prefill_chunk_size])
+        .unwrap();
+    scheduler
+        .packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 4, 128, 512)])
+        .unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    let h_occupy = scheduler
+        .admit(RequestSpec {
+            prompt: (50..66).collect(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    scheduler.set_vision_images(h_occupy, &[16]).unwrap();
+    assert_eq!(scheduler.request(h_occupy).unwrap().image_slot, Some(0));
+
+    let h_img = scheduler
+        .admit(RequestSpec {
+            prompt: (100..164).collect(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 8,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    scheduler.set_vision_images(h_img, &[16]).unwrap();
+    assert_eq!(scheduler.request(h_img).unwrap().image_slot, Some(1));
+    let mut img_indices = vec![-1i32; 64];
+    img_indices[4] = 0;
+    img_indices[5] = 1;
+    admissions[h_img.slot as usize] = Some(Admission {
+        handle: h_img,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 8,
+        prompt: (100..164).collect(),
+        data: PromptData {
+            positions: (0..64).map(|p| [p as i64; 3]).collect(),
+            vision_token_indices: img_indices.clone(),
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+
+    let h_txt = scheduler
+        .admit(RequestSpec {
+            prompt: (200..232).collect(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 8,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    admissions[h_txt.slot as usize] = Some(Admission {
+        handle: h_txt,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 8,
+        prompt: (200..232).collect(),
+        data: PromptData {
+            positions: (0..32).map(|p| [p as i64; 3]).collect(),
+            vision_token_indices: vec![-1; 32],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+
+    let step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::TerminalPrefill,
+        batch_capacity: 4,
+        token_capacity: 128,
+        packed_token_capacity: 512,
+        mixed: None,
+        lanes: vec![
+            crate::scheduler::ScheduledLane { request: h_img, start_position: 0, tokens: 64 },
+            crate::scheduler::ScheduledLane { request: h_txt, start_position: 0, tokens: 32 },
+        ],
+        requires_feedback: true,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions).unwrap();
+    let ups = inputs.uploads();
+    let slots: Vec<i32> = ups
+        .iter()
+        .find(|u| u.buffer == "vision_feature_slots")
+        .unwrap()
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(slots, vec![1, -1, -1, -1]);
+
+    let mut packed_indices = Vec::new();
+    for u in ups.iter().filter(|u| u.buffer == "vision_token_indices") {
+        packed_indices.extend(
+            u.bytes
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap())),
+        );
+    }
+    let mut expected_indices = img_indices;
+    expected_indices.extend(std::iter::repeat_n(-1i32, 32));
+    assert_eq!(packed_indices, expected_indices);
+}

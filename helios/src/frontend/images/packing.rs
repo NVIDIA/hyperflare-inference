@@ -49,14 +49,31 @@ pub(crate) fn pixel_row_width(
     Ok(super::fixed_patch_features(prep).expect("every non-Bracketed layout has fixed width"))
 }
 
+#[cfg(test)]
 pub(crate) fn tensor_layout(
     kind: ImageLayoutKind,
     vision: &VisionCapabilities,
     name: &str,
     patches: usize,
 ) -> Result<(Dtype, usize)> {
-    use Dtype::{Float32, Int32, Int64};
+    tensor_layout_with_batch(kind, vision, name, patches, 1)
+}
+
+pub(crate) fn tensor_layout_with_batch(
+    kind: ImageLayoutKind,
+    vision: &VisionCapabilities,
+    name: &str,
+    patches: usize,
+    batch: usize,
+) -> Result<(Dtype, usize)> {
+    use Dtype::{Float32, Int32, Int64, Uint8};
+    let max_b = batch.max(1);
     let layout = match (kind, name) {
+        (_, "vision_raw_rgb") => (Uint8, 1),
+        (_, "vision_img_meta") => (Int32, max_b * 10),
+        (_, "vision_req_gens") => (Int64, max_b),
+        (_, "vision_num_images") => (Int32, 1),
+        (_, "vision_cu_seqlens") if max_b > 1 => (Int32, max_b + 1),
         (kind, "vision_pixel_values") => {
             let width = pixel_row_width(kind, vision)?;
             let elements = patches
@@ -555,16 +572,22 @@ fn merged_grid_upload(
         .checked_mul(patch_width)
         .ok_or("vision pixel offset overflows")?;
     let mut staging = UploadBatch::default();
+    let slice = images
+        .pixel_values
+        .get(pixel_start..pixel_end)
+        .ok_or("truncated vision pixels")?;
+    #[cfg(target_endian = "little")]
+    {
+        let byte_len = std::mem::size_of_val(slice);
+        // SAFETY: `f32` has no uninitialized padding bytes and little-endian byte order matches `to_le_bytes`.
+        let raw_bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+        staging.put_bytes("vision_pixel_values", 0, raw_bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
     staging.put(
         "vision_pixel_values",
         0,
-        images
-            .pixel_values
-            .get(pixel_start..pixel_end)
-            .ok_or("truncated vision pixels")?
-            .iter()
-            .copied()
-            .flat_map(f32::to_le_bytes),
+        slice.iter().copied().flat_map(f32::to_le_bytes),
     );
     staging.i64(
         "vision_position_ids",
@@ -586,6 +609,119 @@ fn merged_grid_upload(
         [destination_feature_offset as i32],
     );
     Ok(staging)
+}
+
+/// Packs `1..=max_batch` decoded RGB8 images into `staging` for GPU-preprocessed
+/// batched vision graphs using zero-copy shared pixel buffers.
+pub(crate) fn prepare_gpu_batch_into<F>(
+    config: &ModelConfig,
+    max_batch: usize,
+    patch_capacity: usize,
+    raw_rgb_capacity: usize,
+    items: &[(RequestHandle, usize, &super::RawPreparedImage, usize)],
+    staging: &mut UploadBatch,
+    mut resolve_target: F,
+) -> Result<()>
+where
+    F: FnMut(&str, usize) -> Result<String>,
+{
+    let patches_per_feature = config.contract.vision.patches_per_feature;
+    let merge_side = square_merge_side(patches_per_feature)?;
+    if items.is_empty() || items.len() > max_batch {
+        return Err("batched vision submission exceeds prepared batch capacity".into());
+    }
+    let mut total_rgb = 0usize;
+    let mut total_patches = 0usize;
+    let mut total_features = 0usize;
+    for &(handle, image_slot, raw, dst_off) in items {
+        let g = raw.geometry;
+        let [t, h, w] = g.grid_thw;
+        if t != 1
+            || h <= 0
+            || w <= 0
+            || h % merge_side != 0
+            || w % merge_side != 0
+            || (h as usize).checked_mul(w as usize) != Some(g.patches)
+            || g.tokens.checked_mul(patches_per_feature) != Some(g.patches)
+            || dst_off
+                .checked_add(g.tokens)
+                .is_none_or(|end| end > config.contract.vision.features_per_request)
+            || image_slot >= config.contract.vision.feature_slots
+            || handle.slot as usize >= config.limits.max_active
+            || handle.generation == 0
+            || handle.generation > i64::MAX as u64
+        {
+            return Err("invalid batched GPU vision item".into());
+        }
+        total_rgb = total_rgb
+            .checked_next_multiple_of(16)
+            .and_then(|aligned| aligned.checked_add(raw.rgb.pixels.len()))
+            .ok_or("batched vision RGB bytes overflow")?;
+        total_patches = total_patches
+            .checked_add(g.patches)
+            .ok_or("batched vision patches overflow")?;
+        total_features = total_features
+            .checked_add(g.tokens)
+            .ok_or("batched vision features overflow")?;
+    }
+    if total_patches > patch_capacity {
+        return Err("batched vision patches exceed graph capacity".into());
+    }
+    if total_rgb > raw_rgb_capacity {
+        return Err("batched vision RGB bytes exceed GPU raw_rgb buffer capacity".into());
+    }
+
+    let raw_buf_name = resolve_target("vision_raw_rgb", total_rgb)?;
+    let meta_buf_name = resolve_target("vision_img_meta", max_batch * 10 * 4)?;
+    let gens_buf_name = resolve_target("vision_req_gens", max_batch * 8)?;
+    let cu_buf_name = resolve_target("vision_cu_seqlens", (max_batch + 1) * 4)?;
+    let num_images_buf = resolve_target("vision_num_images", 4)?;
+    let num_patches_buf = resolve_target("vision_num_patches", 4)?;
+    let num_features_buf = resolve_target("vision_num_features", 4)?;
+
+    let mut meta = vec![0i32; max_batch * 10];
+    let mut gens = vec![0i64; max_batch];
+    let mut cu = vec![total_patches as i32; max_batch + 1];
+    cu[0] = 0;
+
+    staging.clear();
+    let mut rgb_off = 0usize;
+    let mut patch_off = 0usize;
+    let mut feat_off = 0usize;
+    for (idx, &(handle, image_slot, raw, dst_off)) in items.iter().enumerate() {
+        rgb_off = rgb_off
+            .checked_next_multiple_of(16)
+            .ok_or("batched vision RGB offset overflow")?;
+        let px = &raw.rgb.pixels;
+        if !px.is_empty() {
+            staging.put_shared_rgb(&raw_buf_name, rgb_off, std::sync::Arc::clone(&raw.rgb));
+        }
+        let g = raw.geometry;
+        let base = idx * 10;
+        meta[base] = i32::try_from(rgb_off).map_err(|_| "rgb offset exceeds i32")?;
+        meta[base + 1] = i32::try_from(raw.rgb.height()).map_err(|_| "src_h exceeds i32")?;
+        meta[base + 2] = i32::try_from(raw.rgb.width()).map_err(|_| "src_w exceeds i32")?;
+        meta[base + 3] = i32::try_from(g.grid_thw[1]).map_err(|_| "grid_h exceeds i32")?;
+        meta[base + 4] = i32::try_from(g.grid_thw[2]).map_err(|_| "grid_w exceeds i32")?;
+        meta[base + 5] = i32::try_from(patch_off).map_err(|_| "patch_off exceeds i32")?;
+        meta[base + 6] = i32::try_from(feat_off).map_err(|_| "feat_off exceeds i32")?;
+        meta[base + 7] = i32::try_from(image_slot).map_err(|_| "image_slot exceeds i32")?;
+        meta[base + 8] = i32::try_from(dst_off).map_err(|_| "dst_off exceeds i32")?;
+        meta[base + 9] = i32::try_from(handle.slot).map_err(|_| "req_slot exceeds i32")?;
+        gens[idx] = handle.generation as i64;
+        rgb_off += px.len();
+        patch_off += g.patches;
+        feat_off += g.tokens;
+        cu[idx + 1] = patch_off as i32;
+    }
+
+    staging.i32(&meta_buf_name, 0, meta);
+    staging.i64(&gens_buf_name, 0, gens);
+    staging.i32(&cu_buf_name, 0, cu);
+    staging.i32(&num_images_buf, 0, [items.len() as i32]);
+    staging.i32(&num_patches_buf, 0, [total_patches as i32]);
+    staging.i32(&num_features_buf, 0, [total_features as i32]);
+    Ok(())
 }
 
 fn bracketed(

@@ -923,6 +923,8 @@ impl RequestScheduler {
             terminal_prefill_window: 0,
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
+            packed_prefill_vision_shapes: std::collections::HashSet::new(),
+            vision_raw_rgb_capacity: 0,
             mixed_catalog: Vec::new(),
             mixed_prefill_catalog: Vec::new(),
             forecasts: rounds::Forecasts::new(1),

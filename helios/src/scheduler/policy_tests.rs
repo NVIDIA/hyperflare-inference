@@ -15570,11 +15570,20 @@ fn audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion() {
     // Packed prefill must exclude the audio-conditioned request while admitting text-only requests.
     let text_req2 = add(&mut scheduler, 4, 32, 8);
     initialize(&mut scheduler, text_req2);
-    assert!(!RequestScheduler::is_text_only_prefill_request(
-        scheduler.request(audio_req).unwrap()
+    assert!(!scheduler.is_packable_prefill_request(
+        scheduler.request(audio_req).unwrap(),
+        0,
+        false,
     ));
-    assert!(RequestScheduler::is_text_only_prefill_request(
-        scheduler.request(text_req2).unwrap()
+    assert!(!scheduler.is_packable_prefill_request(
+        scheduler.request(audio_req).unwrap(),
+        0,
+        true,
+    ));
+    assert!(scheduler.is_packable_prefill_request(
+        scheduler.request(text_req2).unwrap(),
+        0,
+        false,
     ));
 
     // Audio slot is retained until retirement and released back to free_audio_slots once retired.
@@ -15828,4 +15837,334 @@ fn pipelined_decode_and_speculative_error_drains_cleanly_without_forecast_pollut
         assert_eq!(s.finish(h).unwrap(), pre_error_prefix);
         s.assert_idle().unwrap();
     }
+}
+
+#[test]
+fn batched_vision_knapsack_respects_patch_rgb_budgets_require_mask_and_joint_prefill() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let limits = SchedulerLimits {
+        max_active: 8,
+        request_slots: 8,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 1024,
+        pages: 512,
+        snapshots: 64,
+    };
+    let caps = SchedulerCapabilities {
+        completion_token_capacity: 16,
+        vocabulary: 1024,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities {
+            feature_slots: 8,
+            features_per_request: 256,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![512, 2048],
+            patch_features: 588,
+        },
+        draft_pages_per_request: 0,
+        completion_inputs: vec![],
+        async_grammar_graphs: vec![],
+        speculative_allocations: vec![],
+        state_rows_per_request: None,
+        core_parameters: vec![],
+    };
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| g.kind != GraphKind::Vision);
+    for (name, kind, b, w, p, ns) in [
+        ("vision_b1_p512", GraphKind::Vision, 1usize, 512usize, 0usize, 8 * MS),
+        ("vision_b4_p512", GraphKind::Vision, 4, 512, 0, 10 * MS),
+        ("vision_b8_p2048", GraphKind::Vision, 8, 2048, 0, 16 * MS),
+        ("tp_b1_w1024", GraphKind::TerminalPrefill, 1, 1024, 0, 8 * MS),
+        ("tp_b4_w256_p1024", GraphKind::TerminalPrefill, 4, 256, 1024, 10 * MS),
+    ] {
+        graphs.push(GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: false,
+        });
+    }
+
+    let mut s = RequestScheduler::new([9; 32], limits, caps).unwrap();
+    s.prefill_graphs(&[64, 128, 256, 512, 1024]).unwrap();
+    s.terminal_prefill_graphs(&[1024]).unwrap();
+    let packed = [(GraphKind::TerminalPrefill, 4, 256, 1024)];
+    s.packed_prefill_graphs(&packed).unwrap();
+    s.set_vision_execution_capabilities(100, &packed);
+    s.measured_graph_durations(&graphs).unwrap();
+    for batch in [1, 2, 4, 8] {
+        set_cost(&mut s, GraphKind::Init, batch, 1, MS);
+        set_cost(&mut s, GraphKind::Decode, batch, 1, 2 * MS);
+    }
+    set_cost(&mut s, GraphKind::Vision, 1, 512, 8 * MS);
+    set_cost(&mut s, GraphKind::Vision, 4, 512, 10 * MS);
+    set_cost(&mut s, GraphKind::Vision, 8, 2048, 16 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 1024, 8 * MS);
+    s.costs.set_measured(
+        &ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 4,
+            token_capacity: 256,
+            packed_token_capacity: 1024,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: true,
+        },
+        10 * MS,
+    );
+
+    // 1. Two-order knapsack (value vs density) + 16-byte-aligned RGB budget + require_mask.
+    let h0 = add(&mut s, 1, 128, 8);
+    let h1 = add(&mut s, 2, 128, 8);
+    let h2 = add(&mut s, 3, 128, 8);
+    s.set_vision_images(h0, &[100]).unwrap();
+    s.set_vision_images(h1, &[448]).unwrap();
+    s.set_vision_images(h2, &[200]).unwrap();
+    for h in [h0, h1, h2] {
+        s.request_mut(h).unwrap().phase = RequestPhase::Vision;
+    }
+    // h0 has higher density (20/100=0.2) than h1 (90/450=0.2? use 95 -> 0.211 vs 20/50=0.4).
+    s.conditioned_inputs_ready_with_bytes(h0, true, 30).unwrap();
+    s.conditioned_inputs_ready_with_bytes(h1, true, 40).unwrap();
+    s.conditioned_inputs_ready_with_bytes(h2, true, 45).unwrap();
+    // Value pass picks h1 (val=95, patches=450); density pass picks h0 (20/100) + h2 (30/200) = 50.
+    // Two-order greedy selects h1 (95 > 50).
+    let offers = [
+        (h0.slot as usize, 20.0),
+        (h1.slot as usize, 95.0),
+        (h2.slot as usize, 30.0),
+    ];
+    assert_eq!(
+        s.select_vision_batch_cohort(&offers, 4, 512, 0),
+        Some(1u64 << h1.slot)
+    );
+    // RGB alignment test: h0 (30 -> next_multiple_of(16)=32) + h1 (40 -> 72 -> next_multiple_of(16)=80)
+    // + h2 (45 -> 125 > 100), so at most 2 fit under rgb_cap = 100 even when patches fit 2048.
+    let sel_rgb = s
+        .select_vision_batch_cohort(&offers, 4, 2048, 0)
+        .unwrap();
+    assert_eq!(sel_rgb.count_ones(), 2);
+    assert_eq!(sel_rgb, (1u64 << h1.slot) | (1u64 << h2.slot));
+    // require_mask forces h0 even though h1 + h2 has higher value.
+    let sel_req = s
+        .select_vision_batch_cohort(&offers, 4, 2048, 1u64 << h0.slot)
+        .unwrap();
+    assert_ne!(sel_req & (1u64 << h0.slot), 0);
+    assert_eq!(sel_req.count_ones(), 2);
+
+    // 2. End-to-end scheduler selection: 4 ready images (400 patches each -> total 1600 > 512,
+    //    20 bytes raw each -> 4*aligned <= 100) choose batched Vision(8, 2048) packing all 4 lanes.
+    let h3 = add(&mut s, 4, 128, 8);
+    s.set_vision_images(h3, &[400]).unwrap();
+    for (idx, h) in [h0, h1, h2, h3].into_iter().enumerate() {
+        let req = s.request_mut(h).unwrap();
+        req.phase = RequestPhase::Vision;
+        req.vision_patches.clear();
+        req.vision_patches.push_back(400);
+        let _ = idx;
+        s.conditioned_inputs_ready_with_bytes(h, true, 16).unwrap();
+    }
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Vision);
+    assert_eq!(plan.batch_capacity, 8);
+    assert_eq!(plan.token_capacity, 2048);
+    assert_eq!(plan.lanes.len(), 4);
+    // Measured Vision graph pipelines (blocks_following == false).
+    assert!(!plan.requires_feedback);
+
+    // 3. TTFT overdue Vision request co-packs with ready Vision peers in batched Vision graph.
+    let mut ttft_out = Vec::new();
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut curves = policy::CurveCache::new(false);
+    s.ttft_candidates(&mut ttft_out, s.request(h0).unwrap(), &values, age_price, &mut curves);
+    assert!(
+        ttft_out.iter().any(|c| {
+            c.kind == GraphKind::Vision
+                && c.batch == 8
+                && (c.mask & (1u64 << h0.slot)) != 0
+                && c.mask.count_ones() == 4
+        }),
+        "ttft_candidates must co-pack overdue Vision request with ready Vision peers"
+    );
+}
+
+#[test]
+fn packed_prefill_vision_shapes_gate_image_lanes_and_release_image_slot_on_decode() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let limits = SchedulerLimits {
+        max_active: 4,
+        request_slots: 4,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 512,
+        pages: 512,
+        snapshots: 64,
+    };
+    let caps = SchedulerCapabilities {
+        completion_token_capacity: 16,
+        vocabulary: 1024,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: 128,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![64],
+            patch_features: 588,
+        },
+        draft_pages_per_request: 0,
+        completion_inputs: vec![],
+        async_grammar_graphs: vec![],
+        speculative_allocations: vec![],
+        state_rows_per_request: None,
+        core_parameters: vec![],
+    };
+    let mut graphs = super::tests::duration_graphs(4);
+    for (name, kind, b, w, p, ns) in [
+        ("prefill_text_b4_w64_p256", GraphKind::Prefill, 4usize, 64usize, 256usize, 4 * MS),
+        ("tp_vision_b4_w128_p512", GraphKind::TerminalPrefill, 4, 128, 512, 5 * MS),
+        ("tp_b1_w128", GraphKind::TerminalPrefill, 1, 128, 0, 7 * MS),
+    ] {
+        graphs.push(GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: false,
+        });
+    }
+
+    let mut s = RequestScheduler::new([11; 32], limits, caps).unwrap();
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    s.terminal_prefill_graphs(&[128]).unwrap();
+    let all_packed = [
+        (GraphKind::Prefill, 4, 64, 256),
+        (GraphKind::TerminalPrefill, 4, 128, 512),
+    ];
+    let vision_packed = [(GraphKind::TerminalPrefill, 4, 128, 512)];
+    s.packed_prefill_graphs(&all_packed).unwrap();
+    // Only TerminalPrefill(4, 128, 512) binds vision_feature_slots; Prefill(4, 64, 256) is text-only.
+    s.set_vision_execution_capabilities(0, &vision_packed);
+    s.measured_graph_durations(&graphs).unwrap();
+    for batch in [1, 2, 4] {
+        set_cost(&mut s, GraphKind::Init, batch, 1, MS);
+        set_cost(&mut s, GraphKind::Decode, batch, 1, 2 * MS);
+    }
+    for cap in [64, 128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, 8 * MS);
+    }
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 128, 7 * MS);
+    s.costs.set_measured(
+        &ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 4,
+            token_capacity: 64,
+            packed_token_capacity: 256,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        },
+        4 * MS,
+    );
+    s.costs.set_measured(
+        &ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 4,
+            token_capacity: 128,
+            packed_token_capacity: 512,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: true,
+        },
+        5 * MS,
+    );
+
+    // Occupy both image_slots (feature_slots = 2) with v0 and v1; t0 is text-only.
+    let v0 = add(&mut s, 10, 64, 8);
+    let v1 = add(&mut s, 11, 64, 8);
+    let t0 = add(&mut s, 12, 64, 8);
+    s.set_vision_images(v0, &[64]).unwrap();
+    s.set_vision_images(v1, &[64]).unwrap();
+    assert!(!s.has_available_image_slot());
+    for h in [v0, v1] {
+        let req = s.request_mut(h).unwrap();
+        req.vision_patches.clear();
+        req.phase = RequestPhase::Prefill;
+    }
+    s.request_mut(t0).unwrap().phase = RequestPhase::Prefill;
+
+    // Text-only packed shape rejects v0, vision-binding packed shape accepts v0.
+    assert!(!s.is_packable_prefill_request(s.request(v0).unwrap(), 0, false));
+    assert!(s.is_packable_prefill_request(s.request(v0).unwrap(), 0, true));
+
+    // Scheduler selects vision-binding TerminalPrefill(4, 128, 512) packing v0, v1, and t0 together.
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+    assert_eq!(plan.batch_capacity, 4);
+    assert_eq!(plan.packed_token_capacity, 512);
+    assert_eq!(plan.lanes.len(), 3);
+
+    // TTFT candidates for overdue v0 include the vision-binding packed prefill cohort.
+    let mut ttft = Vec::new();
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut curves = policy::CurveCache::new(false);
+    s.ttft_candidates(&mut ttft, s.request(v0).unwrap(), &values, age_price, &mut curves);
+    assert!(
+        ttft.iter().any(|c| {
+            c.kind == GraphKind::TerminalPrefill
+                && c.batch == 4
+                && (c.mask & (1u64 << v0.slot)) != 0
+                && c.mask.count_ones() == 3
+        }),
+        "ttft_candidates must include packed prefill cohort containing overdue request"
+    );
+
+    // Completing packed TerminalPrefill finishes prompt consumption (transitioning to Decode or
+    // prompt-end Snapshot before Decode) and releases both image_slots immediately.
+    let fence = Fence(1);
+    s.commit(&plan, fence).unwrap();
+    assert!(!s.has_available_image_slot());
+    complete(&mut s, &plan, fence, 0, true);
+    assert!(matches!(
+        s.request(v0).unwrap().phase,
+        RequestPhase::Decode | RequestPhase::Snapshot
+    ));
+    assert!(matches!(
+        s.request(v1).unwrap().phase,
+        RequestPhase::Decode | RequestPhase::Snapshot
+    ));
+    assert_eq!(s.request(v0).unwrap().image_slot, None);
+    assert_eq!(s.request(v1).unwrap().image_slot, None);
+    assert!(s.has_available_image_slot());
+
+    // A newly admitted image request can immediately acquire a released image_slot while v0/v1 decode.
+    let v2 = add(&mut s, 13, 64, 8);
+    s.set_vision_images(v2, &[64]).unwrap();
+    assert!(s.request(v2).unwrap().image_slot.is_some());
 }

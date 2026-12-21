@@ -82,12 +82,14 @@ impl Inputs {
                                 .frontend
                                 .image_layout
                                 .ok_or("image tensor has no prepared layout")?;
-                            let (dtype, minimum) = crate::frontend::images::packing::tensor_layout(
-                                layout,
-                                &config.contract.vision,
-                                &binding.tensor,
-                                graph.token_capacity,
-                            )?;
+                            let (dtype, minimum) =
+                                crate::frontend::images::packing::tensor_layout_with_batch(
+                                    layout,
+                                    &config.contract.vision,
+                                    &binding.tensor,
+                                    graph.token_capacity,
+                                    graph.batch_capacity,
+                                )?;
                             if buffer.dtype != dtype || elements < minimum {
                                 return Err(
                                     "image tensor type or extent differs from its layout".into()
@@ -164,17 +166,27 @@ impl Inputs {
                                 matches!(binding.indexing, SubmissionRow | RequestRow | ActiveRow)
                             }
                             LiveRows | PrefillRow => binding.indexing == Scalar,
-                            ImageFeatureSlot => binding.indexing == Scalar && elements == 1
+                            ImageFeatureSlot => (binding.indexing == Scalar
+                                && elements == 1
                                 && (matches!(graph.kind, GraphKind::Vision | GraphKind::Mixed)
-                                    || (graph.kind.is_prefill() && graph.batch_capacity == 1)),
+                                    || (graph.kind.is_prefill() && graph.batch_capacity == 1)))
+                                || (binding.indexing == SubmissionRow
+                                    && graph.kind.is_prefill()
+                                    && graph.batch_capacity >= 2),
                             PageTable | LiveStateRows => binding.indexing == RequestRow,
                             PromptToken | PromptTargetToken
                             | PromptLookaheadToken
                             | PromptAndPendingToken
                             | PromptPosition => binding.indexing == PackedToken,
-                            ImageFeatureIndex
-                            | ImageLeftContext
-                            | ImageRightContext => {
+                            ImageFeatureIndex => {
+                                binding.indexing == PackedToken
+                                    && (!(graph.kind.is_prefill() && graph.batch_capacity >= 2)
+                                        || semantics.inputs.iter().any(|b| {
+                                            b.source == ImageFeatureSlot
+                                                && b.indexing == SubmissionRow
+                                        }))
+                            }
+                            ImageLeftContext | ImageRightContext => {
                                 binding.indexing == PackedToken
                                     && !(graph.kind.is_prefill() && graph.batch_capacity >= 2)
                             }
@@ -343,6 +355,33 @@ impl Inputs {
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
+        #[cfg(feature = "images")]
+        {
+            let mut saw_raw_vision = false;
+            let mut saw_cpu_vision = false;
+            for graph in graphs.iter().flatten().filter(|g| g.kind == GraphKind::Vision) {
+                let binds_raw = graph.inputs.iter().any(|i| {
+                    i.binding.source == ValueSource::ImageTensor
+                        && i.binding.tensor == "vision_raw_rgb"
+                });
+                if graph.batch > 1 && !binds_raw {
+                    return Err(
+                        "batched vision graph requires vision_raw_rgb GPU preprocessing inputs"
+                            .into(),
+                    );
+                }
+                if binds_raw {
+                    saw_raw_vision = true;
+                } else {
+                    saw_cpu_vision = true;
+                }
+            }
+            if saw_raw_vision && saw_cpu_vision {
+                return Err(
+                    "vision catalog cannot mix raw-RGB and CPU-preprocessed vision graphs".into(),
+                );
+            }
+        }
         let core_parameter_capacity = if graphs
             .iter()
             .flatten()
@@ -381,6 +420,11 @@ impl Inputs {
 
     pub fn uploads(&self) -> Vec<Upload<'_>> {
         self.staging.uploads()
+    }
+
+    pub fn release_transient_uploads(&mut self) {
+        #[cfg(feature = "images")]
+        self.staging.clear_shared_rgb();
     }
 
     pub fn completion_contract(
@@ -520,16 +564,84 @@ impl Inputs {
                     {
                         return Err("image tensor exceeds prepared graph capacity".into());
                     }
-                    staging.put(
+                    staging.put_bytes(
                         &input.binding.buffer,
                         tensor.offset,
-                        tensor.bytes.iter().copied(),
+                        tensor.bytes,
                     );
                     Ok(())
                 }
                 _ => Err("invalid image graph value source".into()),
             }
         })
+    }
+
+    #[cfg(feature = "images")]
+    pub fn pack_vision_batch(
+        &mut self,
+        step: &crate::scheduler::ScheduledStep,
+        config: &ModelConfig,
+        items: &[(
+            crate::scheduler::RequestHandle,
+            usize,
+            &crate::frontend::images::RawPreparedImage,
+            usize,
+        )],
+    ) -> Result<()> {
+        let graph = self
+            .contract
+            .graphs
+            .iter()
+            .flatten()
+            .find(|g| {
+                g.kind == GraphKind::Vision
+                    && g.batch == step.batch_capacity
+                    && g.tokens == step.token_capacity
+            })
+            .ok_or("batched vision submission lacks a prepared packing plan")?;
+        let raw_cap = graph
+            .inputs
+            .iter()
+            .find(|i| {
+                i.binding.source == ValueSource::ImageTensor && i.binding.tensor == "vision_raw_rgb"
+            })
+            .map_or(0, |i| i.elements);
+        if raw_cap == 0 {
+            return Err("batched GPU vision graph lacks vision_raw_rgb buffer".into());
+        }
+        for input in &graph.inputs {
+            if input.binding.source != ValueSource::ImageTensor {
+                return Err("invalid batched vision graph value source".into());
+            }
+        }
+        let inputs = &graph.inputs;
+        self.unconstrained_masks.retain(|(name, _, _)| {
+            inputs
+                .iter()
+                .any(|input| input.cache_mask && input.binding.buffer == *name)
+        });
+        crate::frontend::images::packing::prepare_gpu_batch_into(
+            config,
+            graph.batch,
+            step.token_capacity,
+            raw_cap,
+            items,
+            &mut self.staging,
+            |tensor_name, nbytes| {
+                let input = inputs
+                    .iter()
+                    .find(|i| {
+                        i.binding.source == ValueSource::ImageTensor
+                            && i.binding.tensor == tensor_name
+                    })
+                    .ok_or("batched vision graph lacks a required tensor binding")?;
+                if nbytes > input.elements * input.dtype.size() {
+                    return Err("batched vision tensor exceeds prepared graph capacity".into());
+                }
+                Ok(input.binding.buffer.clone())
+            },
+        )?;
+        Ok(())
     }
 
     pub fn pack_audio_encode(
@@ -632,13 +744,17 @@ impl Inputs {
             })
             .ok_or("submission has no resolved packing plan")?;
         if graph.kind.is_prefill() && graph.batch >= 2 {
+            let binds_vision_slots = graph.inputs.iter().any(|i| {
+                i.binding.source == ValueSource::ImageFeatureSlot
+                    && i.binding.indexing == InputIndexing::SubmissionRow
+            });
             let mut total_tokens = 0usize;
             for lane in &frame.step.lanes {
                 if lane.tokens > graph.tokens {
                     return Err("packed prefill lane exceeds per-request token capacity".into());
                 }
                 let live = frame.scheduler.request(lane.request)?;
-                if live.image_slot.is_some() {
+                if live.image_slot.is_some() && !binds_vision_slots {
                     return Err("packed prefill graph does not support image-conditioned lanes".into());
                 }
                 if live.audio_slot.is_some() {
@@ -919,6 +1035,9 @@ impl Inputs {
                     AudioFeatureSlot => values.push(
                         live.audio_slot
                             .map_or(binding.padding, |s| s as i64),
+                    ),
+                    ImageFeatureSlot => values.push(
+                        live.image_slot.map_or(-1, |s| s as i64),
                     ),
                     QueryLength | SpeculativePrefixLimit => values.push(lane.tokens as i64),
                     PromptLookaheadLength => values.push(lookahead[row].1 as i64),

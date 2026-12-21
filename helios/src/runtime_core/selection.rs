@@ -357,8 +357,12 @@ impl LoadOptions {
                                 })
                         }
                     }
-                    GraphKind::ScoredPrefill | GraphKind::Vision => {
+                    GraphKind::ScoredPrefill => {
                         graph.batch_capacity == 1 && graph.token_capacity > 0
+                    }
+                    GraphKind::Vision => {
+                        (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
+                            && graph.token_capacity > 0
                     }
                     GraphKind::AudioEncode => {
                         graph.batch_capacity == 1 && graph.token_capacity == 1
@@ -671,7 +675,7 @@ fn within_batch_limit(
         return graph.batch_capacity <= limits.diffusion_max_batch;
     }
     if graph.kind == "vision" {
-        return graph.batch_capacity == 1;
+        return (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity);
     }
     let needs_multiple = graph.kind == "mixed"
         || graph.batch_capacity >= 2
