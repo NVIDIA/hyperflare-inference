@@ -1640,8 +1640,10 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
     {
         return Err(invalid("pruned cubin has invalid program header table"));
     }
+    let mut load_segments = Vec::new();
     for pi in 0..phnum {
         let p = phoff + pi * phentsize;
+        let p_type = number(image, p, 4)? as u32;
         let p_offset = number(image, p + 8, 8)? as usize;
         let p_filesz = number(image, p + 32, 8)? as usize;
         let p_memsz = number(image, p + 40, 8)? as usize;
@@ -1650,11 +1652,15 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
             || p_offset
                 .checked_add(p_filesz)
                 .is_none_or(|end| end > image.len())
+            || p_offset.checked_add(p_memsz).is_none()
             || p_align == 0
             || !p_align.is_power_of_two()
             || p_offset % p_align != 0
         {
             return Err(invalid("pruned cubin has invalid program header extent"));
+        }
+        if p_type == PT_LOAD {
+            load_segments.push((p_offset, p_offset + p_filesz, p_offset + p_memsz));
         }
     }
 
@@ -1685,6 +1691,22 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
             elf.contents(si)?;
         } else if s.offset > image.len() {
             return Err(invalid("pruned cubin NOBITS section offset exceeds image"));
+        }
+        if (s.flags & SHF_ALLOC) != 0 && (s.flags & SHF_CUDA_MERCURY) == 0 {
+            let end = s
+                .offset
+                .checked_add(s.size)
+                .ok_or_else(|| invalid("pruned cubin ALLOC section extent overflows"))?;
+            let covered = load_segments
+                .iter()
+                .any(|&(seg_off, seg_file_end, seg_mem_end)| {
+                    s.offset >= seg_off
+                        && end <= seg_mem_end
+                        && (is_nobits_kind(s.kind) || end <= seg_file_end)
+                });
+            if !covered {
+                return Err(invalid("pruned cubin ALLOC section lies outside PT_LOAD"));
+            }
         }
         if s.link >= elf.sections.len() {
             return Err(invalid("pruned cubin section sh_link out of bounds"));
@@ -2994,6 +3016,21 @@ mod tests {
             8,
         );
         assert!(validate_pruned_cubin(&misaligned_nobits).is_err());
+
+        // Under-size the RW PT_LOAD p_memsz below the surviving RW NOBITS section extent,
+        // and under-size the RX PT_LOAD p_filesz/p_memsz below a file-backed ALLOC section.
+        let phoff = number(&pruned, 32, 8).unwrap() as usize;
+        let rw_p = phoff + 3 * 56;
+        let rw_memsz = number(&pruned, rw_p + 40, 8).unwrap();
+        let mut short_rw_memsz = pruned.clone();
+        put(&mut short_rw_memsz, rw_p + 40, rw_memsz - 1, 8);
+        assert!(validate_pruned_cubin(&short_rw_memsz).is_err());
+
+        let rx_p = phoff + 2 * 56;
+        let rx_sz = number(&pruned, rx_p + 32, 8).unwrap();
+        let mut short_rx_filesz = pruned.clone();
+        put(&mut short_rx_filesz, rx_p + 32, rx_sz - 1, 8);
+        assert!(validate_pruned_cubin(&short_rx_filesz).is_err());
     }
 
     #[test]
