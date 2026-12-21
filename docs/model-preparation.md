@@ -66,8 +66,9 @@ OpenSSL headers, Python headers, and liburing headers (on Ubuntu:
 `sudo apt-get install build-essential cmake ninja-build pkg-config protobuf-compiler libssl-dev python3-dev liburing-dev`).
 Windows builds also need Perl for bundled static OpenSSL (resulting binaries
 need no OpenSSL DLLs); JPEG decoding builds bundled libjpeg-turbo. Preparation
-needs the CUDA toolkit (`nvcc`, CUPTI); export compiles the GPU KV-cache codec
-(`kv_codec_gpu.cu`) with `nvcc`, caching cubins under
+needs the CUDA toolkit (`nvcc`, CUPTI); unless `--no-gpu-kv-codec` is passed,
+export compiles the GPU KV-cache codec (`kv_codec_gpu.cu`) with `nvcc`, caching
+cubins under
 `[paths] kernel_cache/kv_codec` or a private mode-`0700` fallback under
 `$TMPDIR`. `[paths] cuda` selects a toolkit directory; otherwise non-Windows
 hosts follow `CUDA_HOME` and `/usr/local/cuda` rules in

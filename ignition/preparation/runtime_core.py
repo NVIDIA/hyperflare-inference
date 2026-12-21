@@ -557,7 +557,9 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         and isinstance(model_contract.get("cache"), dict)
         and bool(model_contract["cache"].get("codec_layout"))
     )
-    if has_codec_layout:
+    from .core_snapshot import should_embed_gpu_kv_codec
+
+    if has_codec_layout and should_embed_gpu_kv_codec():
         from .kv_codec import (
             GPU_CODEC_MODULE_NAME,
             codec_sm_headroom_warning,

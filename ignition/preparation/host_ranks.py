@@ -1117,6 +1117,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 lcm_atom_dir=prep_atom_dir,
                 lcm_shards=prep_lcm_shards,
                 reserve_kv_codec_sms=False if prep_options is None else prep_options.reserve_kv_codec_sms,
+                embed_gpu_kv_codec=True if prep_options is None else prep_options.embed_gpu_kv_codec,
             )
             if (prep_options is not None or prep_lcm_shards is not None)
             else contextlib.nullcontext()
@@ -1177,6 +1178,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                     lcm_atom_dir=export_atom_dir,
                     lcm_shards=settings.lcm_shards,
                     reserve_kv_codec_sms=settings.reserve_kv_codec_sms,
+                    embed_gpu_kv_codec=settings.embed_gpu_kv_codec,
                 )
                 with context:
                     core = export_model(model, recorder, storage, path, options=options,

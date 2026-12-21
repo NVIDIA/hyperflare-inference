@@ -644,6 +644,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         observed["prep_atom_dir"] = None if active is None else active.lcm_atom_dir
         observed["prep_kernel_cache"] = None if active is None else active.kernel_cache
         observed["prep_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
+        observed["prep_embed_gpu_kv_codec"] = core_snapshot.should_embed_gpu_kv_codec()
         return SimpleNamespace(
             memory_report={},
             manifest=lambda: None,
@@ -697,6 +698,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         observed["export_remote_cache"] = active.remote_cache
         observed["export_kernel_cache"] = active.kernel_cache
         observed["export_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
+        observed["export_embed_gpu_kv_codec"] = core_snapshot.should_embed_gpu_kv_codec()
         observed["export_progress"] = kwargs.get("progress")
         return SimpleNamespace(memory_inventory={}, native_output=None, owners=("model",))
 
@@ -707,7 +709,8 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         remote_cache=cache_enabled,
         lcm_atom_dir=atom_dir,
         lcm_shards=4,
-        reserve_kv_codec_sms=True,
+        reserve_kv_codec_sms=False,
+        embed_gpu_kv_codec=False,
     )
     assignment = {
         "config": BasePreparationConfig(kernel_cache=rank0_cache),
@@ -758,9 +761,11 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
     assert (observed["prep_cache"] is not None) is cache_enabled
     assert observed["prep_lcm_shards"] == 4
     assert observed["prep_kernel_cache"] == Path(peer_cache)
-    assert observed["prep_reserve_kv_codec_sms"] is True
+    assert observed["prep_reserve_kv_codec_sms"] is False
+    assert observed["prep_embed_gpu_kv_codec"] is False
     assert observed["export_lcm_shards"] == 4
-    assert observed["export_reserve_kv_codec_sms"] is True
+    assert observed["export_reserve_kv_codec_sms"] is False
+    assert observed["export_embed_gpu_kv_codec"] is False
     assert observed["export_progress"] is peer_progress
     assert (observed["export_cache"] is not None) is cache_enabled
     assert observed["export_remote_cache"] is cache_enabled

@@ -122,6 +122,10 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                            help="comma-separated tensor-parallel sizes to export into one shared core, e.g. 1,2,4")
     exporting.add_argument("--fail-on-divergence", action="store_true",
                            help="fail unified multi-TP export if any shared or partitioned tensor diverges across deployments")
+    exporting.add_argument("--no-gpu-kv-codec", action="store_true",
+                           help="omit embedded GPU KV-cache codec kernels and do not reserve their CUDA Green"
+                                " Context SM partition during preparation; exported cores support"
+                                " --lossless-kv-compression off and cpu")
     exporting.add_argument("--_export-destination", dest="export_destination", type=Path,
                            help=argparse.SUPPRESS)
     exporting.add_argument("--_lcm-shards", dest="lcm_shards", type=int,

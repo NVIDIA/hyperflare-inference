@@ -23,6 +23,7 @@ class ExportOptions:
     lcm_atom_dir: Path | None = None
     lcm_shards: int | None = None
     reserve_kv_codec_sms: bool = False
+    embed_gpu_kv_codec: bool = True
 
 
 def current_lcm_shards() -> int | None:
@@ -35,6 +36,12 @@ def should_reserve_kv_codec_sms() -> bool:
     """Return True when the active export reserves SMs for the GPU KV codec partition."""
     opts = _OPTIONS.get()
     return bool(opts is not None and opts.reserve_kv_codec_sms)
+
+
+def should_embed_gpu_kv_codec() -> bool:
+    """Return True when the active export compiles and embeds GPU KV codec kernels."""
+    opts = _OPTIONS.get()
+    return True if opts is None else bool(opts.embed_gpu_kv_codec)
 
 
 @contextmanager
@@ -52,7 +59,8 @@ def bind_export_options(options: ExportOptions | None):
 
 @contextmanager
 def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=None, remote_cache=False,
-                   lcm_atom_dir=None, lcm_shards=None, reserve_kv_codec_sms=False):
+                   lcm_atom_dir=None, lcm_shards=None, reserve_kv_codec_sms=False,
+                   embed_gpu_kv_codec=True):
     token = _OPTIONS.set(
         ExportOptions(
             None if cache is None else Path(cache),
@@ -63,6 +71,7 @@ def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=
             None if lcm_atom_dir is None else Path(lcm_atom_dir),
             lcm_shards,
             bool(reserve_kv_codec_sms),
+            bool(embed_gpu_kv_codec),
         )
     )
     try:
