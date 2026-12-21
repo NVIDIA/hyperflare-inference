@@ -1006,10 +1006,10 @@ fn filter_value<'a>(
             let to_val = args
                 .get(1)
                 .ok_or_else(|| Error::new("replace requires two arguments"))?;
-            let from = from_val.text();
-            let to = to_val.text();
             let count = args.get(2).and_then(Value::integer).map(|n| n.max(0) as usize);
             let Some(text) = v.as_str() else {
+                let from = from_val.text();
+                let to = to_val.text();
                 let text = v.text();
                 let output = match count {
                     Some(count) => text.replacen(&from, &to, count),
@@ -1020,22 +1020,19 @@ fn filter_value<'a>(
             if count == Some(0) {
                 return Ok(v);
             }
+            let from: std::borrow::Cow<'_, str> = from_val
+                .as_str()
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| std::borrow::Cow::Owned(from_val.text()));
+            let to: std::borrow::Cow<'_, str> = to_val
+                .as_str()
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| std::borrow::Cow::Owned(to_val.text()));
             let text_full_range = [0..text.len()];
             let v_ordinary: &[std::ops::Range<usize>] = match &v {
                 Value::Text(_) => &text_full_range,
                 Value::String(s) => &s.1.ordinary,
                 _ => &[],
-            };
-            let push_ordinary = |notes: &mut Notes, range: std::ops::Range<usize>| {
-                if range.is_empty() {
-                    return;
-                }
-                if let Some(last) = notes.ordinary.last_mut().filter(|last| last.end == range.start)
-                {
-                    last.end = range.end;
-                } else {
-                    notes.ordinary.push(range);
-                }
             };
             let append_slice = |out: &mut String,
                                 notes: &mut Notes,
@@ -1053,8 +1050,7 @@ fn filter_value<'a>(
                 while k < v_ordinary.len() && v_ordinary[k].start < slice.end {
                     let s = v_ordinary[k].start.max(slice.start);
                     let e = v_ordinary[k].end.min(slice.end);
-                    push_ordinary(
-                        notes,
+                    notes.push_ordinary(
                         base_out + (s - slice.start)..base_out + (e - slice.start),
                     );
                     if v_ordinary[k].end <= slice.end {
@@ -1078,29 +1074,33 @@ fn filter_value<'a>(
                     if touches_ordinary {
                         let start = out.len();
                         out.push_str(&to);
-                        push_ordinary(&mut notes, start..out.len());
+                        notes.push_ordinary(start..out.len());
                     } else {
-                        to_val.append(&mut out, &mut notes);
+                        to_val.append_text_and_ordinary(&mut out, &mut notes);
                     }
                     cursor = at;
                 }
                 append_slice(&mut out, &mut notes, cursor..text.len(), &mut ord_idx);
-                notes.hints.clear();
                 return Ok(Value::annotated(out, notes));
             }
-            let replacements: Vec<_> = text
-                .match_indices(&from)
+            let mut matches = text
+                .match_indices(&*from)
                 .take(count.unwrap_or(usize::MAX))
                 .map(|(at, _)| at)
-                .collect();
-            if replacements.is_empty() {
+                .peekable();
+            if matches.peek().is_none() {
                 return Ok(v);
             }
+            let track_hints = !v.hints().is_empty();
+            let mut replacements = Vec::new();
             let mut out = String::with_capacity(text.len());
             let mut notes = Notes::default();
             let mut cursor = 0usize;
             let mut ord_idx = 0usize;
-            for &at in &replacements {
+            for at in matches {
+                if track_hints {
+                    replacements.push(at);
+                }
                 append_slice(&mut out, &mut notes, cursor..at, &mut ord_idx);
                 while ord_idx < v_ordinary.len() && v_ordinary[ord_idx].end <= at {
                     ord_idx += 1;
@@ -1110,17 +1110,16 @@ fn filter_value<'a>(
                 if touches_ordinary {
                     let start = out.len();
                     out.push_str(&to);
-                    push_ordinary(&mut notes, start..out.len());
+                    notes.push_ordinary(start..out.len());
                 } else {
-                    to_val.append(&mut out, &mut notes);
+                    to_val.append_text_and_ordinary(&mut out, &mut notes);
                 }
                 cursor = at + from.len();
             }
             append_slice(&mut out, &mut notes, cursor..text.len(), &mut ord_idx);
-            notes.hints = if v.hints().is_empty() {
-                Vec::new()
-            } else {
-                v.hints()
+            if track_hints {
+                notes.hints = v
+                    .hints()
                     .iter()
                     .filter_map(|&end| {
                         let mut position = end;
@@ -1134,8 +1133,8 @@ fn filter_value<'a>(
                         }
                         Some(position)
                     })
-                    .collect()
-            };
+                    .collect();
+            }
             Ok(Value::annotated(out, notes))
         }
         "items" => Ok(Value::list(

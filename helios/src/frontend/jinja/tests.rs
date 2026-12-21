@@ -1073,4 +1073,71 @@ fn replace_preserves_ordinary_spans_and_hints() {
         "expected shifted hint at {expected_hint_pos}, got {:?}",
         hinted.marks
     );
+
+    // 7. Cross-boundary matches spanning template and ordinary text mark the replacement
+    //    ordinary while preserving untouched template controls.
+    let left_cross = render(
+        "{{ ('<|p|><|a|>' + user + '<|end|>') | replace('a|>hello', '<|c|>') }}",
+        &context,
+        &[],
+    );
+    assert_eq!(left_cross.text, "<|p|><|<|c|> foo world<|end|>");
+    let c_start = left_cross.text.find("<|c|>").unwrap();
+    let end_start = left_cross.text.find("<|end|>").unwrap();
+    assert!(!crate::frontend::overlaps_ordinary(&left_cross.ordinary, 0, c_start));
+    assert!(crate::frontend::within_ordinary(&left_cross.ordinary, c_start, end_start));
+    assert!(!crate::frontend::overlaps_ordinary(&left_cross.ordinary, end_start, left_cross.text.len()));
+
+    let right_cross = render(
+        "{{ ('<|p|>' + user + '<|b|><|end|>') | replace('world<|b', '<|c|>') }}",
+        &context,
+        &[],
+    );
+    assert_eq!(right_cross.text, "<|p|>hello foo <|c|>|><|end|>");
+    let p_end = "<|p|>".len();
+    let tail_start = right_cross.text.find("|><|end|>").unwrap();
+    assert!(!crate::frontend::overlaps_ordinary(&right_cross.ordinary, 0, p_end));
+    assert!(crate::frontend::within_ordinary(&right_cross.ordinary, p_end, tail_start));
+    assert!(!crate::frontend::overlaps_ordinary(&right_cross.ordinary, tail_start, right_cross.text.len()));
+
+    // 8. Empty `from` (`from == ""`) with an ordinary `to` marks every inserted `to` ordinary
+    //    while keeping untouched template characters non-ordinary.
+    let empty_ordinary_to_pure = render(
+        "{{ 'AB' | replace('', to_arg) }}",
+        &context,
+        &[],
+    );
+    assert_eq!(empty_ordinary_to_pure.text, "BARABARBBAR");
+    assert_eq!(empty_ordinary_to_pure.ordinary, vec![0..3, 4..7, 8..11]);
+
+    let empty_ordinary_to_mixed = render(
+        "{{ ('AB' + u + 'CD') | replace('', to_arg) }}",
+        &json!({"u": "xy", "to_arg": "BAR"}),
+        &[],
+    );
+    // "BAR" + "A" + "BAR" + "B" + "BARxBARyBAR" + "C" + "BAR" + "D" + "BAR"
+    assert_eq!(empty_ordinary_to_mixed.text, "BARABARBBARxBARyBARCBARDBAR");
+    assert_eq!(
+        empty_ordinary_to_mixed.ordinary,
+        vec![0..3, 4..7, 8..19, 20..23, 24..27]
+    );
+
+    // 9. Deletion (`to == ""`) coalesces adjacent ordinary spans cleanly, and mixed-provenance
+    //    `to` preserves template vs ordinary parts on non-ordinary matches.
+    let deleted = render(
+        "{{ ('<|p|>' + u1 + 'SEP' + u2 + '<|q|>') | replace('SEP', '') }}",
+        &json!({"u1": "foo", "u2": "bar"}),
+        &[],
+    );
+    assert_eq!(deleted.text, "<|p|>foobar<|q|>");
+    assert_eq!(deleted.ordinary, vec![5..11]);
+
+    let mixed_to = render(
+        "{{ '<|a|>TAG<|b|>' | replace('TAG', '<|t|>' + to_arg + '</|t|>') }}",
+        &context,
+        &[],
+    );
+    assert_eq!(mixed_to.text, "<|a|><|t|>BAR</|t|><|b|>");
+    let bar_start = mixed_to.text.find("BAR").unwrap();
+    assert_eq!(mixed_to.ordinary, vec![bar_start..bar_start + 3]);
 }

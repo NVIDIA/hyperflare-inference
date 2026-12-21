@@ -24,6 +24,17 @@ impl Notes {
     pub fn hints(hints: Vec<usize>) -> Self {
         Self { hints, ..Self::default() }
     }
+
+    pub(super) fn push_ordinary(&mut self, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        if let Some(last) = self.ordinary.last_mut().filter(|last| last.end == range.start) {
+            last.end = range.end;
+        } else {
+            self.ordinary.push(range);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -170,21 +181,19 @@ impl<'a> Value<'a> {
         notes
             .hints
             .extend(self.hints().iter().map(|end| start + end));
+        self.append_text_and_ordinary(output, notes);
+    }
+
+    pub(super) fn append_text_and_ordinary(&self, output: &mut String, notes: &mut Notes) {
+        let start = output.len();
         self.write(output);
-        let mut append_range = |range: std::ops::Range<usize>| {
-            if range.is_empty() {
-                return;
-            }
-            let range = start + range.start..start + range.end;
-            if let Some(last) = notes.ordinary.last_mut().filter(|last| last.end == range.start) {
-                last.end = range.end;
-            } else {
-                notes.ordinary.push(range);
-            }
-        };
         match self {
-            Self::String(s) => s.1.ordinary.iter().cloned().for_each(append_range),
-            _ if self.has_ordinary() => append_range(0..output.len() - start),
+            Self::String(s) => {
+                for range in &s.1.ordinary {
+                    notes.push_ordinary(start + range.start..start + range.end);
+                }
+            }
+            _ if self.has_ordinary() => notes.push_ordinary(start..output.len()),
             _ => {}
         }
     }
