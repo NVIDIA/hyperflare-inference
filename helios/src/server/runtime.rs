@@ -3697,6 +3697,7 @@ impl<'a> Worker<'a> {
             ));
         }
         let wake_timeout = std::time::Duration::from_secs(600);
+        let wake_started = std::time::Instant::now();
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.wake_peers(current_level, wake_timeout)?;
         let local = match controller.wake() {
@@ -3720,8 +3721,10 @@ impl<'a> Worker<'a> {
         };
         // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
         // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
-        // replay across multi-host `Execution.async_transfers` ranks before marking the server awake.
-        executor.replay_wake_tuning(wake_timeout)?;
+        // replay across multi-host `Execution.async_transfers` ranks within the remaining wake
+        // budget before marking the server awake.
+        let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
+        executor.replay_wake_tuning(remaining_wake)?;
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));

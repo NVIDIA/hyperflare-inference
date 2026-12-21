@@ -2251,6 +2251,7 @@ impl DiffusionWorker {
             ));
         }
         let wake_timeout = Duration::from_secs(600);
+        let wake_started = Instant::now();
         let transition =
             PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_SLEEPING);
         let peer = match executor.wake_peers(current_level, wake_timeout) {
@@ -2281,7 +2282,8 @@ impl DiffusionWorker {
                 return Err(err);
             }
         };
-        executor.replay_wake_tuning(wake_timeout)?;
+        let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
+        executor.replay_wake_tuning(remaining_wake)?;
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));

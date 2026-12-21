@@ -15,12 +15,18 @@ use std::{
 /// tuning here).
 pub(crate) const STARTUP_TUNING_TIMEOUT: Duration = Duration::from_secs(120);
 /// Aggregate maximum time post-wake startup tuning graphs on one rank may run (covers large NVMe
-/// pool pre-warm while staying below the 600 s multi-rank peer wake timeout).
+/// pool pre-warm while staying within the 600 s `/v1/wake_up` budget).
 pub(super) const WAKE_TUNING_TIMEOUT: Duration = Duration::from_secs(540);
 /// Bounded drain grace period after a failed or timed-out wake tuning graph before retaining
 /// pinned status buffers and marking the executor undrained.
 pub(super) const WAKE_TUNING_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WAKE_TUNING_POLL_INTERVAL: Duration = Duration::from_micros(50);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TuningPhase {
+    Startup,
+    Wake,
+}
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
@@ -1501,7 +1507,7 @@ impl GraphExecutor {
             return Err("startup tuning graph order differs from the manifest".into());
         }
         let deadline = Instant::now() + STARTUP_TUNING_TIMEOUT;
-        self.execute_tuning_graph(index, deadline, true)?;
+        self.execute_tuning_graph(index, deadline, TuningPhase::Startup)?;
         self.startup_next += 1;
         Ok(())
     }
@@ -1555,14 +1561,14 @@ impl GraphExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        self.execute_tuning_graph(index, deadline, false)
+        self.execute_tuning_graph(index, deadline, TuningPhase::Wake)
     }
 
     fn execute_tuning_graph(
         &mut self,
         index: usize,
         deadline: Instant,
-        startup: bool,
+        phase: TuningPhase,
     ) -> Result<()> {
         let graph = &self.manifest.tuning_graphs[index];
         let status_buf = self.manifest.buffer(&graph.status_buffer)?;
@@ -1600,17 +1606,18 @@ impl GraphExecutor {
                     if let Some(collectives) = &self.manifest.collectives {
                         collectives.health()?;
                     }
-                    return Err(if startup {
-                        "startup tuning graph completion deadline expired".into()
-                    } else {
-                        Error::execution(
+                    return Err(match phase {
+                        TuningPhase::Startup => {
+                            "startup tuning graph completion deadline expired".into()
+                        }
+                        TuningPhase::Wake => Error::execution(
                             ExecutionError::Drain,
                             format!(
                                 "wake tuning graph {:?} exceeded {} s aggregate completion deadline",
                                 graph.name,
                                 WAKE_TUNING_TIMEOUT.as_secs()
                             ),
-                        )
+                        ),
                     });
                 }
                 if let Some(collectives) = &self.manifest.collectives {
@@ -1628,10 +1635,9 @@ impl GraphExecutor {
         if let Err(error) = result {
             let mut drained = !enqueued;
             if enqueued && resources.model.record(&completed).is_ok() {
-                let drain_deadline = if startup {
-                    deadline
-                } else {
-                    Instant::now() + WAKE_TUNING_DRAIN_TIMEOUT
+                let drain_deadline = match phase {
+                    TuningPhase::Startup => deadline,
+                    TuningPhase::Wake => Instant::now() + WAKE_TUNING_DRAIN_TIMEOUT,
                 };
                 loop {
                     match completed.completed() {
@@ -1653,7 +1659,7 @@ impl GraphExecutor {
                 }
             }
             if !drained {
-                if startup {
+                if phase == TuningPhase::Startup {
                     // Constructor failure cannot return an undrained ownership lease.
                     eprintln!(
                         "startup tuning failed before CUDA drain: {error}; terminating the CUDA process"
@@ -1665,30 +1671,37 @@ impl GraphExecutor {
                 std::mem::forget(completed);
                 self.tuning_undrained = true;
             }
-            if !startup {
+            if phase == TuningPhase::Wake {
                 self.poison = Some(error.clone());
             }
             return Err(error);
         }
         let status = i32::from_ne_bytes(readback.bytes().try_into().unwrap());
         if status != 0 {
-            let error = if startup {
-                format!("startup tuning graph {:?} failed with status {status}", graph.name).into()
-            } else {
-                Error::execution(
+            let error = match phase {
+                TuningPhase::Startup => format!(
+                    "startup tuning graph {:?} failed with status {status}",
+                    graph.name
+                )
+                .into(),
+                TuningPhase::Wake => Error::execution(
                     ExecutionError::Worker,
                     format!(
                         "wake tuning graph {:?} failed with status {status}",
                         graph.name
                     ),
-                )
+                ),
             };
-            if !startup {
+            if phase == TuningPhase::Wake {
                 self.poison = Some(error.clone());
             }
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(super) fn poison_error(&self) -> Option<Error> {
+        self.poison.clone()
     }
 
     pub(super) fn has_undrained_tuning(&self) -> bool {

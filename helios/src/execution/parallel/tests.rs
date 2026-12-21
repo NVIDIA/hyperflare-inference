@@ -3484,6 +3484,7 @@ mod coordinator_tests {
             emit(&mut st, [27, 2, 0], &|s| {
                 s.sleep_state = 0;
                 s.tune_next = 0;
+                s.peer_wake_tune_state = [0; 2];
             });
 
             assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
@@ -3583,12 +3584,14 @@ mod coordinator_tests {
             if undrained {
                 emit(&mut st, [29, 2, 0], &|s| {
                     s.poisoned = true;
+                    s.peer_wake_tune_state = [0; 2];
                     s.peer_undrained_tuning[0] = true;
                     s.peer_phase[0] = 4;
                 });
             } else {
                 emit(&mut st, [28, 2, 0], &|s| {
                     s.poisoned = true;
+                    s.peer_wake_tune_state = [0; 2];
                 });
             }
 

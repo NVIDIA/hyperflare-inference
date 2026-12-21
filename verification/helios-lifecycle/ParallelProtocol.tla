@@ -377,7 +377,8 @@ CoordWakePeersOk(before, after) ==
         !.peerWakeTuneState = [p \in Peers |-> "Ready"]]
 
 \* Coordinator dispatches TUNE(g) to all peers before launching locally; every peer must have
-\* completed WAKE (Ready -> Active on first TUNE, Active -> Active on subsequent graphs).
+\* completed WAKE (Ready -> Active on first TUNE, Active -> Active on intermediate graphs, and
+\* auto-closing back to Closed once the final tuning graph completes).
 CoordTuneGraphOk(before, after, g) ==
     /\ ClusterIdle(before)
     /\ before.sleepState = "WakeTuning"
@@ -385,7 +386,7 @@ CoordTuneGraphOk(before, after, g) ==
     /\ before.tuneNext = g
     /\ \A p \in Peers : before.peerWakeTuneState[p] \in {"Ready", "Active"}
     /\ after = [before EXCEPT
-        !.peerWakeTuneState = [p \in Peers |-> "Active"],
+        !.peerWakeTuneState = [p \in Peers |-> IF g = MaxTuningGraphs THEN "Closed" ELSE "Active"],
         !.sleepState = IF g = MaxTuningGraphs THEN "Awake" ELSE "WakeTuning",
         !.tuneNext = IF g = MaxTuningGraphs THEN 0 ELSE g + 1,
         !.tunedWithoutWake = @ \/ (\E p \in Peers : before.peerWakeTuneState[p] = "Closed")]
@@ -401,7 +402,7 @@ CoordTuneGraphFailDrained(before, after, g, p) ==
     /\ \A q \in Peers : before.peerWakeTuneState[q] \in {"Ready", "Active"}
     /\ after = [before EXCEPT
         !.poisoned = TRUE,
-        !.peerWakeTuneState = [q \in Peers |-> "Active"],
+        !.peerWakeTuneState = [q \in Peers |-> "Closed"],
         !.tunedWithoutWake = @ \/ (\E q \in Peers : before.peerWakeTuneState[q] = "Closed")]
 
 \* Peer p fails TUNE(g) with an undrained CUDA stream: replies TUNED(err), exits immediately
@@ -415,7 +416,7 @@ CoordTuneGraphFailUndrained(before, after, g, p) ==
     /\ \A q \in Peers : before.peerWakeTuneState[q] \in {"Ready", "Active"}
     /\ after = [before EXCEPT
         !.poisoned = TRUE,
-        !.peerWakeTuneState = [q \in Peers |-> "Active"],
+        !.peerWakeTuneState = [q \in Peers |-> "Closed"],
         !.peerUndrainedTuning[p] = TRUE,
         !.peerPhase[p] = "Abandoned",
         !.tunedWithoutWake = @ \/ (\E q \in Peers : before.peerWakeTuneState[q] = "Closed")]
@@ -520,6 +521,8 @@ WakeTuningRequiresPriorWakeAt(st) ==
     /\ ~st.servedWhileUntuned
     /\ (st.sleepState = "WakeTuning" /\ ~st.poisoned) =>
         (\A p \in Peers : st.peerWakeTuneState[p] \in {"Ready", "Active"})
+    /\ (st.sleepState = "Awake" /\ ~st.poisoned) =>
+        (\A p \in Peers : st.peerWakeTuneState[p] = "Closed")
 
 UndrainedTuningAbandonsPeerAt(st) ==
     /\ ~st.partialSleepWithoutPoison

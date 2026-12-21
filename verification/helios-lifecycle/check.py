@@ -1861,17 +1861,40 @@ def main():
                 "execution::parallel::socket_tests::peer_wake_tuning_deadline_starts_at_first_tune_and_rejects_unsolicited_tune",
                 [
                     ("peer accepts unsolicited TUNE without preceding WAKE",
-                     "                    let deadline = match wake_tuning_state {\n"
+                     "                    let (deadline, next_pos) = match wake_tuning_state {\n"
                      "                        WakeTuningState::Closed => {\n"
                      "                            return Err(invalid(\n"
                      "                                \"rank wake tuning arrived without a preceding successful WAKE\",\n"
                      "                            ));\n"
                      "                        }",
-                     "                    let deadline = match wake_tuning_state {\n"
-                     "                        WakeTuningState::Closed => {\n"
-                     "                            Instant::now() + super::transport::WAKE_TUNING_TIMEOUT\n"
-                     "                        }",
+                     "                    let (deadline, next_pos) = match wake_tuning_state {\n"
+                     "                        WakeTuningState::Closed => (Instant::now() + peer_budget, 0),",
                      "peer must reject TUNE when WakeTuningState is Closed"),
+                    ("peer ignores manifest order during post-wake TUNE",
+                     "                    if order.get(next_pos) != Some(&index) {",
+                     "                    if false && order.get(next_pos) != Some(&index) {",
+                     "peer must reject out-of-order post-wake TUNE graphs"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::replay_wake_tuning_pre_broadcast_checks_prevent_stranding_peers_in_collective",
+                [
+                    ("replay_wake_tuning skips pre-broadcast local health checks",
+                     "                if let Some(collectives) = &self.local.manifest().collectives {\n"
+                     "                    collectives.check_running()?;\n"
+                     "                }\n"
+                     "                self.local.manifest().check_async_transfers()?;",
+                     "                let _ = &self.local.manifest().collectives;",
+                     "rank zero must check local collectives and async_transfers before broadcasting TUNE"),
+                    ("replay_wake_tuning skips local poison check before broadcast",
+                     "        if let Some(error) = self.local.poison_error() {\n"
+                     "            self.poison = Some(error.clone());\n"
+                     "            return Err(error);\n"
+                     "        }",
+                     "        let _ = self.local.poison_error();",
+                     "rank zero must reject local poison before broadcasting TUNE"),
                 ],
             )
             check_mutations(
