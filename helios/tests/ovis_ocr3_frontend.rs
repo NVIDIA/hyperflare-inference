@@ -211,6 +211,7 @@ fn bracketed_layout_preserves_3d_mrope_positions_for_multimodal_and_text_prompts
             max_patches_per_image: 32_768,
             max_total_patches: 65_536,
             patches_per_feature: 4,
+            ..ImageLimits::default()
         },
     )
     .unwrap();

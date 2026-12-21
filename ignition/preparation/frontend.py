@@ -455,10 +455,9 @@ def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSp
             processor_config = {}
         else:
             path = snapshot / image_spec.default_preprocessor if preprocessor is None else Path(preprocessor)
-            if path.is_file():
-                processor_config = json.loads(path.read_text())
-            elif (
-                preprocessor is None
+            if (
+                not path.is_file()
+                and preprocessor is None
                 and image_spec.default_preprocessor == "preprocessor_config.json"
                 and (snapshot / "processor_config.json").is_file()
             ):

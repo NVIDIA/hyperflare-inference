@@ -721,9 +721,10 @@ fn nemotron_parse(
     let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
     let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
     let end = start + geometry.patches;
+    let merge = super::nemotron_parse::PATCHES_PER_FEATURE;
     let [t, h, w] = geometry.grid_thw;
     let expected_tokens = (h as usize)
-        .checked_mul((w as usize) / 4)
+        .checked_mul((w as usize) / merge)
         .and_then(|n| n.checked_add(1));
     let max_patches = *config
         .contract
@@ -734,10 +735,10 @@ fn nemotron_parse(
     if t != 1
         || h <= 0
         || w <= 0
-        || w % 4 != 0
+        || w % merge as i64 != 0
         || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
         || Some(geometry.tokens) != expected_tokens
-        || config.contract.vision.patches_per_feature != 4
+        || config.contract.vision.patches_per_feature != merge
         || geometry.patches > max_patches
         || geometry
             .patches
@@ -1002,6 +1003,17 @@ mod tests {
                 ImageLimits::default(),
                 ImageLayoutKind::ClassToken,
                 4,
+                0,
+            ),
+            (
+                ImageSettings::NemotronParse {},
+                ImageLimits {
+                    patches_per_feature: super::super::nemotron_parse::PATCHES_PER_FEATURE,
+                    extra_features_per_image: 1,
+                    ..ImageLimits::default()
+                },
+                ImageLayoutKind::NemotronParse,
+                super::super::nemotron_parse::PATCHES_PER_FEATURE,
                 0,
             ),
             (

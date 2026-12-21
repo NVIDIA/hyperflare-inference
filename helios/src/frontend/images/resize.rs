@@ -163,15 +163,19 @@ pub(super) fn resize_composited(input: &RgbImage, width: usize, height: usize) -
     resample(input, width, height, false, false, input.alpha.as_deref())
 }
 
-pub(super) fn pillow(input: &RgbImage, width: usize, height: usize) -> Vec<u8> {
+fn pillow_resample(input: &RgbImage, width: usize, height: usize, linear: bool) -> Vec<u8> {
     // Pillow resizes vertically first only when shrinking an image taller than
     // 100 times its width. Each pass rounds to uint8, so the order affects RGB.
-    if input.height > height && input.height > input.width * 100 {
-        let pixels = resample(input, input.width, height, true, false, None);
+    if input.height > height && input.height > input.width.saturating_mul(100) {
+        let pixels = resample(input, input.width, height, true, linear, None);
         let intermediate = RgbImage::new(input.width, height, pixels).unwrap();
-        return resample(&intermediate, width, height, true, false, None);
+        return resample(&intermediate, width, height, true, linear, None);
     }
-    resample(input, width, height, true, false, None)
+    resample(input, width, height, true, linear, None)
+}
+
+pub(super) fn pillow(input: &RgbImage, width: usize, height: usize) -> Vec<u8> {
+    pillow_resample(input, width, height, false)
 }
 
 pub(super) fn bilinear(input: &RgbImage, width: usize, height: usize) -> Vec<u8> {
@@ -179,13 +183,7 @@ pub(super) fn bilinear(input: &RgbImage, width: usize, height: usize) -> Vec<u8>
 }
 
 pub(super) fn pillow_bilinear(input: &RgbImage, width: usize, height: usize) -> Vec<u8> {
-    // Matches Pillow's vertical-first pass rule for images taller than 100 times their width.
-    if input.height > height && input.height > input.width.saturating_mul(100) {
-        let pixels = resample(input, input.width, height, true, true, None);
-        let intermediate = RgbImage::new(input.width, height, pixels).unwrap();
-        return resample(&intermediate, width, height, true, true, None);
-    }
-    resample(input, width, height, true, true, None)
+    pillow_resample(input, width, height, true)
 }
 
 #[inline]

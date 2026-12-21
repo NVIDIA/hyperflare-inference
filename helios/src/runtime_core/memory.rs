@@ -3276,8 +3276,12 @@ fn source_window_bytes(
     } else if contract.vision.enabled() {
         let context_tokens = usize::try_from(context)
             .map_err(|_| invalid("prepared context ceiling exceeds usize"))?;
-        crate::frontend::images::ImageLimits::for_vision(&contract.vision, context_tokens)?
-            .source_retention_bytes()
+        crate::frontend::images::ImageLimits::for_vision_with_extra(
+            &contract.vision,
+            context_tokens,
+            contract.frontend.extra_features_per_image(),
+        )?
+        .source_retention_bytes()
     } else {
         crate::frontend::images::ImageLimits::default().source_retention_bytes()
     }

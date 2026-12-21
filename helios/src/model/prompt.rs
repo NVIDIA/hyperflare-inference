@@ -169,19 +169,14 @@ pub(crate) fn validate_conditioned_inputs(
     let mut token_end = 0;
     let mut feature_end = 0;
     let vision = &config.contract.vision;
-    let nemotron_parse = config.contract.frontend.image_layout
-        == Some(crate::model::contract::ImageLayoutKind::NemotronParse);
+    let extra = config.contract.frontend.extra_features_per_image();
     for input in inputs {
-        let expected_patches = if nemotron_parse {
-            input
-                .geometry
-                .tokens
-                .checked_sub(1)
-                .filter(|&tokens| tokens > 0)
-                .and_then(|tokens| tokens.checked_mul(vision.patches_per_feature))
-        } else {
-            input.geometry.tokens.checked_mul(vision.patches_per_feature)
-        };
+        let expected_patches = input
+            .geometry
+            .tokens
+            .checked_sub(extra)
+            .filter(|&tokens| tokens > 0)
+            .and_then(|tokens| tokens.checked_mul(vision.patches_per_feature));
         if input.token_span.start < token_end || input.token_span.start >= input.token_span.end
             || input.token_span.end > tokens.len() || input.feature_range.start != feature_end
             || input.feature_range.end.checked_sub(feature_end) != Some(input.geometry.tokens)

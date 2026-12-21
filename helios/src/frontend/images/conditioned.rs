@@ -383,15 +383,18 @@ mod tests {
                 pooling_kernel_size: 3,
                 max_soft_tokens: 280,
             }),
+            ImageSettings::NemotronParse {},
         ]
     }
 
     fn processor(settings: ImageSettings) -> Arc<ImageProcessor> {
-        let patches_per_feature = match &settings {
-            ImageSettings::AreaBudget(area_budget) => {
-                area_budget.pooling_kernel_size * area_budget.pooling_kernel_size
-            }
-            _ => 1,
+        let (patches_per_feature, extra_features_per_image) = match &settings {
+            ImageSettings::AreaBudget(area_budget) => (
+                area_budget.pooling_kernel_size * area_budget.pooling_kernel_size,
+                0,
+            ),
+            ImageSettings::NemotronParse {} => (super::super::nemotron_parse::PATCHES_PER_FEATURE, 1),
+            _ => (1, 0),
         };
         Arc::new(
             ImageProcessor::load(
@@ -400,6 +403,7 @@ mod tests {
                     max_patches_per_image: 65536,
                     max_total_patches: 65536,
                     patches_per_feature,
+                    extra_features_per_image,
                     ..Default::default()
                 },
             )

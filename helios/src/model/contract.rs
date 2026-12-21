@@ -70,6 +70,17 @@ contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xt
 contract_enum!(ReasoningParserKind { ThinkTags = 1, XtmlThink = 2, MmThink = 3, ChannelThought = 4, RecipientHeaders = 5, ContentHeaders = 6 });
 contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11, MaxSidePatchMerge = 12, NemotronParse = 13 });
 contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10, RowBroken = 11, NemotronParse = 12 });
+
+impl ImageLayoutKind {
+    /// Additional non-patch feature tokens emitted per image beyond `patches / patches_per_feature`
+    /// (for example, the summary token appended by the Nemotron Parse vision neck).
+    pub const fn extra_features_per_image(self) -> usize {
+        match self {
+            Self::NemotronParse => 1,
+            _ => 0,
+        }
+    }
+}
 contract_enum!(GraphOperation {
     Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6,
     Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12, TerminalPrefill = 14,
@@ -1628,6 +1639,14 @@ fn valid_delimiters(open: &str, close: &str, fixed: Option<(&str, &str)>) -> boo
 }
 
 impl FrontendContract {
+    /// Additional non-patch feature tokens emitted per image by the declared image layout.
+    pub const fn extra_features_per_image(&self) -> usize {
+        match self.image_layout {
+            Some(layout) => layout.extra_features_per_image(),
+            None => 0,
+        }
+    }
+
     #[cfg(test)]
     fn validate(&self) -> Result<()> {
         self.validate_for(false)

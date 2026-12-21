@@ -80,6 +80,7 @@ fn scheduler_with_concurrency(snapshots: u32, mtp: bool, page_tokens: usize, act
                 patch_capacities: vec![256, 1024, 4096, 16384],
                 patch_features: 0,
             },
+            extra_features_per_image: 0,
             draft_pages_per_request: 1,
             completion_inputs: vec![],
             async_grammar_graphs: vec![],

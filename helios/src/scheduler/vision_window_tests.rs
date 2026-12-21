@@ -42,6 +42,7 @@ fn scheduler_with_resources(
                 patch_capacities: vec![256, 1024, 4096, 16_384],
                 patch_features: 0,
             },
+            extra_features_per_image: 0,
             draft_pages_per_request: 1,
             completion_inputs: vec![],
             async_grammar_graphs: vec![],
@@ -596,4 +597,380 @@ fn an_external_checkpoint_pin_keeps_window_storage_failure_retryable() {
     assert!(scheduler.request(handle).unwrap().window_snapshot.is_some());
     assert!(scheduler.cache.checkpoint(checkpoint).is_err());
     scheduler.cancel(handle).unwrap();
+}
+
+#[test]
+fn extra_features_per_image_enforces_feature_range_and_vision_storage_caps() {
+    let make_scheduler = |features_per_request: usize| {
+        let mut scheduler = RequestScheduler::new(
+            [23; 32],
+            SchedulerLimits {
+                request_slots: 2,
+                max_active: 1,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 1024,
+                pages: 64,
+                snapshots: 4,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 16,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities {
+                    feature_slots: 1,
+                    features_per_request,
+                    max_images: 4,
+                    patches_per_feature: 4,
+                    patch_capacities: vec![32, 256],
+                    patch_features: 0,
+                },
+                extra_features_per_image: 1,
+                draft_pages_per_request: 1,
+                completion_inputs: vec![],
+                async_grammar_graphs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: Some(1),
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        scheduler
+            .measured_graph_durations(&tests::duration_graphs(1))
+            .unwrap();
+        scheduler
+    };
+
+    // 32 patches / 4 + 1 extra = 9 features per image; 2 images need 18 features, which
+    // exceeds features_per_request = 17 even though raw patches/merge = 16 <= 17.
+    let mut tight = make_scheduler(17);
+    let handle = tight.admit(tests::spec(64, 1)).unwrap();
+    let err = tight.set_vision_images(handle, &[32, 32]).unwrap_err();
+    assert!(
+        err.to_string().contains("prepared feature storage"),
+        "expected feature storage rejection for 2 images needing 18 features in 17-feature arena, got {err:?}"
+    );
+    tight.cancel(handle).unwrap();
+
+    // Exact 18-feature arena accepts two 32-patch images (9 + 9 = 18).
+    let mut exact = make_scheduler(18);
+    let handle = exact.admit(tests::spec(64, 1)).unwrap();
+    exact.set_vision_images(handle, &[32, 32]).unwrap();
+    exact.cancel(handle).unwrap();
+
+    // set_conditioned_inputs rejects feature_range lacking the +1 per-image feature.
+    let missing_extra = vec![ConditionedInput {
+        token_span: 0..8,
+        feature_range: 0..8,
+        patches: 32,
+    }];
+    let handle = exact.admit(specification(&missing_extra)).unwrap();
+    let err = exact
+        .set_conditioned_inputs(handle, &missing_extra)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("prepared vision geometry"),
+        "expected vision geometry rejection when feature_range omits extra feature, got {err:?}"
+    );
+    exact.cancel(handle).unwrap();
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn nemotron_parse_prepare_input_admits_single_and_multi_image_windows() {
+    use crate::frontend::{
+        Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, RenderedPrompt,
+        TemplateEncoding, TokenizerSettings,
+        images::{ImageLimits, ImageProcessor, ImageSettings, RgbImage},
+    };
+    use crate::model::{
+        ModelConfig, SamplingParameters, VisionCapabilities,
+        contract::{
+            CacheContract, FrontendContract, ImageLayoutKind, ImagePreparationKind,
+            ImageTokenLayout, PreparedContract,
+        },
+        prepare_input, scheduler_capabilities,
+    };
+    use sha2::{Digest, Sha256};
+
+    let vocab: tokenizers::models::bpe::Vocab = [
+        ("<s>".to_string(), 0u32),
+        ("<pad>".to_string(), 1u32),
+        ("</s>".to_string(), 2u32),
+        ("a".to_string(), 3u32),
+        ("b".to_string(), 4u32),
+    ]
+    .into_iter()
+    .collect();
+    let bpe = tokenizers::models::bpe::BPE::builder()
+        .vocab_and_merges(vocab, vec![])
+        .build()
+        .unwrap();
+    let mut tokenizer = tokenizers::Tokenizer::new(bpe);
+    tokenizer
+        .add_special_tokens([
+            tokenizers::AddedToken::from("<s>", true),
+            tokenizers::AddedToken::from("<pad>", true),
+            tokenizers::AddedToken::from("</s>", true),
+        ])
+        .unwrap();
+    let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flare-nemotron-parse-sched-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tok_path = tmp_dir.join("tokenizer.json");
+    let tmpl_path = tmp_dir.join("chat_template.jinja");
+    let tmpl_bytes = b"{% mark %}{{ messages[0].content }}";
+    std::fs::write(&tok_path, &tok_bytes).unwrap();
+    std::fs::write(&tmpl_path, tmpl_bytes).unwrap();
+    let settings = FrontendSettings {
+        prompt_encoder: PromptEncoder::Jinja,
+        image_placeholder_token_id: Some(1),
+        tokenizer: TokenizerSettings {
+            bos_token: Some("<s>".into()),
+            eos_token: Some("</s>".into()),
+            pad_token: Some("<pad>".into()),
+            ..Default::default()
+        },
+        eos_token_ids: vec![2],
+        template_encoding: TemplateEncoding::TokenSegments,
+        image: Some(ImageSettings::NemotronParse {}),
+    };
+    let assets = FrontendAssets {
+        tokenizer: Asset {
+            path: tok_path,
+            range: None,
+            sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+        },
+        tokens: settings.tokenizer.clone(),
+        chat_template: Some(Asset {
+            path: tmpl_path,
+            range: None,
+            sha256: format!("{:x}", Sha256::digest(tmpl_bytes)),
+        }),
+    };
+    let frontend = Frontend::load_with_settings(assets, serde_json::Map::new(), &settings).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // features_per_request = 18 fits two 100x50 images (9 features each: 32/4 + 1 = 9)
+    // in window 1, forcing a 3-image request to split cleanly into two windows (18 + 9).
+    let config = ModelConfig {
+        completion_token_capacity: 16,
+        max_top_logprobs: 0,
+        logprob_token_id_capacity: 0,
+        prepared_sequence_tokens: 4096,
+        contract: PreparedContract {
+            version: 3,
+            vocabulary: 16,
+            input_vocabulary: 16,
+            vision: VisionCapabilities {
+                feature_slots: 1,
+                features_per_request: 18,
+                max_images: 4,
+                patches_per_feature: 4,
+                patch_capacities: vec![32, 256],
+                patch_features: 0,
+            },
+            audio_input: Default::default(),
+            cache: CacheContract {
+                page_tokens: 16,
+                regions: vec![],
+                page_tables: vec![],
+                codec_layout: None,
+            },
+            graphs: vec![],
+            frontend: FrontendContract {
+                tools: None,
+                reasoning: None,
+                image_preparation: Some(ImagePreparationKind::NemotronParse),
+                image_layout: Some(ImageLayoutKind::NemotronParse),
+                rejected_tokens: vec![],
+                position_dimensions: 0,
+                assistant_marker: String::new(),
+                message_end_markers: vec![],
+                prefix_boundary: None,
+                image_tokens: Some(ImageTokenLayout {
+                    feature_token: 1,
+                    span: None,
+                }),
+                speech: None,
+            },
+            core_parameters: vec![],
+            iteration_bounds: None,
+        },
+        model_id: "nemotron-parse-sched-test".into(),
+        identity: [29; 32],
+        limits: SchedulerLimits {
+            request_slots: 2,
+            max_active: 1,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 1024,
+            pages: 256,
+            snapshots: 8,
+        },
+        eos_token_ids: vec![2],
+        sampling_ranges: Default::default(),
+        sampling_defaults: SamplingParameters::default(),
+        max_new_tokens: 16,
+        speculative_widths: vec![],
+        speculative_fixed_width: None,
+        speculative_token_capacity: 0,
+        decode_weight_bytes: 0,
+        device_pages: None,
+    };
+
+    let mut caps = scheduler_capabilities(&config);
+    assert_eq!(caps.extra_features_per_image, 1);
+    caps.state_rows_per_request = Some(1);
+    let mut scheduler = RequestScheduler::new([29; 32], config.limits.clone(), caps).unwrap();
+    scheduler
+        .measured_graph_durations(&tests::duration_graphs(1))
+        .unwrap();
+
+    let limits = ImageLimits::for_vision_with_extra(
+        &config.contract.vision,
+        config.limits.max_sequence_tokens,
+        config.contract.frontend.extra_features_per_image(),
+    )
+    .unwrap();
+    let processor = ImageProcessor::load(ImageSettings::NemotronParse {}, limits).unwrap();
+
+    // 1. Single-image NemotronParse admission: prepare_input -> conditioned_input -> scheduler.
+    let rendered_one = RenderedPrompt {
+        text: "<pad>a".into(),
+        token_ids: vec![1, 3],
+        message_boundaries: vec![],
+        image_sources: vec![],
+        image_checkpoint_hints: vec![],
+        ordinary: vec![],
+    };
+    let img_one = RgbImage::new(100, 50, vec![180u8; 100 * 50 * 3]).unwrap();
+    let prepared_one =
+        prepare_input(&config, &frontend, Some(&processor), &rendered_one, vec![img_one]).unwrap();
+    let conditioned_one: Vec<_> = prepared_one
+        .conditioned_inputs
+        .iter()
+        .map(|input| input.conditioned_input())
+        .collect();
+    assert_eq!(conditioned_one.len(), 1);
+    assert_eq!(conditioned_one[0].patches, 32);
+    assert_eq!(conditioned_one[0].feature_range, 0..9);
+
+    let mut spec_one = tests::spec(prepared_one.tokens.len(), 1);
+    spec_one.prompt = prepared_one.tokens.clone();
+    spec_one.conditioning = vec![ConditioningEvent {
+        position: conditioned_one[0].token_span.start as u64,
+        identity: [1; 32],
+    }];
+    let handle_one = scheduler.admit(spec_one).unwrap();
+    scheduler
+        .set_conditioned_inputs(handle_one, &conditioned_one)
+        .unwrap();
+    assert_eq!(scheduler.request(handle_one).unwrap().vision_patches, vec![32]);
+    assert_eq!(
+        scheduler
+            .request(handle_one)
+            .unwrap()
+            .conditioned_windows
+            .len(),
+        1
+    );
+    for _ in 0..32 {
+        if scheduler.request(handle_one).unwrap().phase == RequestPhase::Finishing {
+            break;
+        }
+        step(&mut scheduler, handle_one);
+    }
+    assert_eq!(
+        scheduler.request(handle_one).unwrap().phase,
+        RequestPhase::Finishing
+    );
+    scheduler.finish(handle_one).unwrap();
+
+    // 2. Multi-image windowed NemotronParse admission: 3 images * 9 features = 27 features
+    // across an 18-feature arena splits into 2 windows ([32, 32] then [32]) and completes cleanly.
+    let rendered_three = RenderedPrompt {
+        text: "<pad>a<pad>b<pad>a".into(),
+        token_ids: vec![1, 3, 1, 4, 1, 3],
+        message_boundaries: vec![],
+        image_sources: vec![],
+        image_checkpoint_hints: vec![],
+        ordinary: vec![],
+    };
+    let imgs_three: Vec<_> = (0..3)
+        .map(|i| RgbImage::new(100, 50, vec![(i * 40 + 20) as u8; 100 * 50 * 3]).unwrap())
+        .collect();
+    let prepared_three = prepare_input(
+        &config,
+        &frontend,
+        Some(&processor),
+        &rendered_three,
+        imgs_three,
+    )
+    .unwrap();
+    let conditioned_three: Vec<_> = prepared_three
+        .conditioned_inputs
+        .iter()
+        .map(|input| input.conditioned_input())
+        .collect();
+    assert_eq!(conditioned_three.len(), 3);
+    assert_eq!(conditioned_three[0].feature_range, 0..9);
+    assert_eq!(conditioned_three[1].feature_range, 9..18);
+    assert_eq!(conditioned_three[2].feature_range, 18..27);
+
+    let mut spec_three = tests::spec(prepared_three.tokens.len(), 1);
+    spec_three.prompt = prepared_three.tokens.clone();
+    spec_three.conditioning = conditioned_three
+        .iter()
+        .enumerate()
+        .map(|(i, input)| ConditioningEvent {
+            position: input.token_span.start as u64,
+            identity: [(i + 10) as u8; 32],
+        })
+        .collect();
+    let mut handle = scheduler.admit(spec_three).unwrap();
+    scheduler
+        .set_conditioned_inputs(handle, &conditioned_three)
+        .unwrap();
+    assert_eq!(
+        scheduler.request(handle).unwrap().conditioned_windows.len(),
+        2
+    );
+    assert_eq!(
+        scheduler.request(handle).unwrap().vision_patches,
+        vec![32, 32]
+    );
+
+    let mut renewals = 0;
+    let mut vision_jobs = 0;
+    for _ in 0..64 {
+        let request = scheduler.request(handle).unwrap();
+        if request.phase == RequestPhase::Finishing {
+            break;
+        }
+        if request.conditioned_window_ready() {
+            handle = scheduler.resume_conditioned_window(handle).unwrap();
+            renewals += 1;
+            assert_eq!(scheduler.request(handle).unwrap().vision_patches, vec![32]);
+            assert_eq!(
+                scheduler
+                    .request(handle)
+                    .unwrap()
+                    .feature_index(18)
+                    .unwrap(),
+                0
+            );
+        }
+        let executed = step(&mut scheduler, handle);
+        vision_jobs += usize::from(executed.kind == GraphKind::Vision);
+    }
+    assert_eq!(renewals, 1);
+    assert_eq!(vision_jobs, 3);
+    assert_eq!(
+        scheduler.request(handle).unwrap().phase,
+        RequestPhase::Finishing
+    );
+    scheduler.finish(handle).unwrap();
 }

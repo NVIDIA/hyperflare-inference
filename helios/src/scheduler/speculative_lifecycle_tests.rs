@@ -38,6 +38,7 @@ fn ready(geometry: Geometry, prompt: usize, budget: u32) -> (RequestScheduler, V
             vocabulary: 1024,
             page_tokens: geometry.page,
             vision: crate::model::VisionCapabilities::disabled(),
+            extra_features_per_image: 0,
             draft_pages_per_request: 2,
             completion_inputs: vec![],
             async_grammar_graphs: vec![],

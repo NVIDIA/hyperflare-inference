@@ -425,7 +425,7 @@ impl Bootstrap {
                 frontend_settings
                     .image
                     .ok_or("vision requires prepared image settings")?,
-                image_limits(&model.contract.vision, model.limits.max_sequence_tokens)?,
+                image_limits_for_contract(&model.contract, model.limits.max_sequence_tokens)?,
             )?;
             validate_loaded_image_processor(&model, &mut processor, Some(&frontend))?;
             Some(processor)
@@ -993,8 +993,23 @@ pub(crate) fn validate_loaded_image_processor(
     Ok(())
 }
 
-pub(crate) fn image_limits(vision: &crate::model::VisionCapabilities, context_tokens: usize) -> Result<ImageLimits> {
+#[cfg(test)]
+pub(crate) fn image_limits(
+    vision: &crate::model::VisionCapabilities,
+    context_tokens: usize,
+) -> Result<ImageLimits> {
     ImageLimits::for_vision(vision, context_tokens)
+}
+
+pub(crate) fn image_limits_for_contract(
+    contract: &crate::model::PreparedContract,
+    context_tokens: usize,
+) -> Result<ImageLimits> {
+    ImageLimits::for_vision_with_extra(
+        &contract.vision,
+        context_tokens,
+        contract.frontend.extra_features_per_image(),
+    )
 }
 
 #[cfg(test)]
@@ -2285,6 +2300,85 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(layout_err.contains("nemotron-parse"), "{layout_err}");
+
+        // Verify ImageLimits and /v1/models token caps reserve the +1 summary token per image
+        // across features_per_request = 1000, 3328, and 3329.
+        for (features_per_request, expected_max_patches, expected_max_tokens, accepts_max_page) in [
+            (1000usize, 3996usize, 1000usize, false),
+            (3328, 13_308, 3328, false),
+            (3329, 13_312, 3329, true),
+        ] {
+            let mut bounded = model.clone();
+            bounded.contract.vision.features_per_request = features_per_request;
+            bounded.limits.max_sequence_tokens = 8192;
+            let limits =
+                image_limits_for_contract(&bounded.contract, bounded.limits.max_sequence_tokens)
+                    .unwrap();
+            assert_eq!(limits.extra_features_per_image, 1);
+            assert_eq!(limits.max_patches_per_image, expected_max_patches);
+            assert_eq!(limits.max_image_tokens_per_image(), expected_max_tokens);
+
+            let manifest = crate::model::testing::manifest(&bounded);
+            let capabilities =
+                crate::model::CoreCapabilities::from_contract(&bounded.contract, &manifest)
+                    .unwrap();
+            let catalog =
+                super::super::models::ModelCatalog::new(&bounded, &capabilities, &[], None);
+            assert_eq!(
+                catalog.card()["flare"]["max_image_tokens_per_image"],
+                expected_max_tokens
+            );
+
+            let bounded_proc = ImageProcessor::load(ImageSettings::NemotronParse {}, limits).unwrap();
+            // Maximal 1664x2048 page requires 13,312 patches = 3,329 feature tokens.
+            let max_geom = bounded_proc.geometry(1664, 2048);
+            if accepts_max_page {
+                let g = max_geom.unwrap();
+                assert_eq!((g.patches, g.tokens), (13_312, 3329));
+            } else {
+                let err = max_geom.unwrap_err();
+                assert!(matches!(
+                    err,
+                    crate::Error::Frontend(crate::FrontendError::Input(_))
+                ));
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("3329 image tokens (13312 patches)")
+                        && msg.contains(&format!(
+                            "max_image_tokens_per_image is {expected_max_tokens} ({expected_max_patches} patches)"
+                        )),
+                    "{msg}"
+                );
+            }
+        }
+
+        // Verify check_budget accounts for +1 summary token per image across multi-image requests.
+        let mut small_ctx = model.clone();
+        small_ctx.limits.max_sequence_tokens = 100;
+        let small_limits = image_limits_for_contract(&small_ctx.contract, 100).unwrap();
+        let small_proc = ImageProcessor::load(ImageSettings::NemotronParse {}, small_limits).unwrap();
+        // 10 images * 36 patches -> 10 * (9 + 1) = 100 tokens <= 100 (fits).
+        assert!(small_proc.check_budget(10, 360, None).is_ok());
+        // 11 images * 36 patches -> 11 * (9 + 1) = 110 tokens > 100 even though 396 <= 400 patches.
+        let budget_err = small_proc
+            .check_budget(
+                11,
+                396,
+                Some(crate::frontend::images::ImageOverrun {
+                    ordinal: 11,
+                    width: 64,
+                    height: 144,
+                    tokens: 10,
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            budget_err.contains("request needs 110 image tokens (396 patches)")
+                && budget_err.contains("max_image_tokens_per_prompt is 100 (400 patches)")
+                && budget_err.contains("image 11 of 11"),
+            "{budget_err}"
+        );
     }
 
     #[test]

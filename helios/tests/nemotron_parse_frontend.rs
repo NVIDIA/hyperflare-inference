@@ -194,12 +194,8 @@ fn nemotron_parse_model_config(max_patches: usize, features_per_request: usize) 
 
 #[test]
 fn nemotron_parse_image_processor_handles_resize_padding_and_normalization() {
-    let limits = ImageLimits {
-        max_patches_per_image: 13_312,
-        max_total_patches: 13_312,
-        patches_per_feature: 4,
-        ..ImageLimits::default()
-    };
+    let config = nemotron_parse_model_config(13_312, 3329);
+    let limits = ImageLimits::for_vision_with_extra(&config.contract.vision, 8192, 1).unwrap();
     let processor = ImageProcessor::load(ImageSettings::NemotronParse {}, limits).unwrap();
 
     // Unresized page (1241x1754) -> pads to 1280x1760 (110x80 = 8800 patches, 2201 features).
@@ -250,14 +246,9 @@ fn nemotron_parse_token_segments_and_prompt_preparation_roundtrip() {
     assert_eq!(r2.token_ids, expected);
 
     // Prepare full prompt + conditioned image input and verify materialization.
-    let limits = ImageLimits {
-        max_patches_per_image: 13_312,
-        max_total_patches: 13_312,
-        patches_per_feature: 4,
-        ..ImageLimits::default()
-    };
-    let processor = ImageProcessor::load(ImageSettings::NemotronParse {}, limits).unwrap();
     let config = nemotron_parse_model_config(13_312, 3329);
+    let limits = ImageLimits::for_vision_with_extra(&config.contract.vision, 8192, 1).unwrap();
+    let processor = ImageProcessor::load(ImageSettings::NemotronParse {}, limits).unwrap();
     // 100x50 -> pads to 128x64 -> 32 patches -> 9 feature tokens (8 spatial + 1 summary).
     let img = RgbImage::new(100, 50, vec![180u8; 100 * 50 * 3]).unwrap();
     let prepared = prepare_input(&config, &frontend, Some(&processor), &r1, vec![img]).unwrap();
@@ -274,4 +265,128 @@ fn nemotron_parse_token_segments_and_prompt_preparation_roundtrip() {
     let materialized = prepared.conditioned_inputs[0].materialize().unwrap();
     assert_eq!(materialized.position_ids, vec![[64, 128], [50, 100]]);
     assert_eq!(materialized.cu_seqlens, vec![0, 42]);
+}
+
+fn pattern_rgb(width: usize, height: usize) -> RgbImage {
+    RgbImage::new(
+        width,
+        height,
+        (0..width * height * 3)
+            .map(|i| ((i * 37 + 11) % 256) as u8)
+            .collect(),
+    )
+    .unwrap()
+}
+
+fn decode_hex(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len() % 2, 0);
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).unwrap();
+            u8::from_str_radix(text, 16).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn nemotron_parse_matches_upstream_hf_processor_fixture() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/frontend/nemotron_parse.json")).unwrap();
+    let config = nemotron_parse_model_config(13_312, 3329);
+    let limits = ImageLimits::for_vision_with_extra(&config.contract.vision, 8192, 1).unwrap();
+    let processor = ImageProcessor::load(ImageSettings::NemotronParse {}, limits).unwrap();
+
+    for case in fixture["geometry"].as_array().unwrap() {
+        let w = case["input"][0].as_u64().unwrap() as usize;
+        let h = case["input"][1].as_u64().unwrap() as usize;
+        let padded = [
+            case["padded"][0].as_i64().unwrap(),
+            case["padded"][1].as_i64().unwrap(),
+        ];
+        let content = [
+            case["content"][0].as_i64().unwrap(),
+            case["content"][1].as_i64().unwrap(),
+        ];
+        let patches = case["patches"].as_u64().unwrap() as usize;
+        let tokens = case["tokens"].as_u64().unwrap() as usize;
+
+        let img = RgbImage::new(w, h, vec![255u8; w * h * 3]).unwrap();
+        let out = processor.process(&[img]).unwrap();
+        assert_eq!(out.geometry.len(), 1, "{w}x{h}");
+        assert_eq!(out.geometry[0].patches, patches, "{w}x{h}");
+        assert_eq!(out.geometry[0].tokens, tokens, "{w}x{h}");
+        assert_eq!(out.position_ids, vec![padded, content], "{w}x{h}");
+        assert_eq!(out.cu_seqlens, vec![0, (patches + 10) as i32], "{w}x{h}");
+    }
+
+    for case in fixture["cases"].as_array().unwrap() {
+        let w = case["input"][0].as_u64().unwrap() as usize;
+        let h = case["input"][1].as_u64().unwrap() as usize;
+        let padded = [
+            case["padded"][0].as_i64().unwrap(),
+            case["padded"][1].as_i64().unwrap(),
+        ];
+        let content = [
+            case["content"][0].as_i64().unwrap(),
+            case["content"][1].as_i64().unwrap(),
+        ];
+        let patches = case["patches"].as_u64().unwrap() as usize;
+        let tokens = case["tokens"].as_u64().unwrap() as usize;
+
+        let out = processor.process(&[pattern_rgb(w, h)]).unwrap();
+        assert_eq!(out.geometry[0].patches, patches, "{w}x{h}");
+        assert_eq!(out.geometry[0].tokens, tokens, "{w}x{h}");
+        assert_eq!(out.position_ids, vec![padded, content], "{w}x{h}");
+        assert_eq!(out.cu_seqlens, vec![0, (patches + 10) as i32], "{w}x{h}");
+        assert_eq!(out.pixel_values.len(), patches * 768, "{w}x{h}");
+
+        let indices = case["indices"].as_array().unwrap();
+        let expected = case["pixels"].as_array().unwrap();
+        assert_eq!(indices.len(), expected.len());
+        for (idx, exp) in indices.iter().zip(expected.iter()) {
+            let idx = idx.as_u64().unwrap() as usize;
+            let exp = exp.as_f64().unwrap() as f32;
+            let actual = out.pixel_values[idx];
+            assert!(
+                (actual - exp).abs() <= 1e-5,
+                "{w}x{h} pixel_values[{idx}]: actual={actual}, expected={exp}"
+            );
+        }
+    }
+
+    for case in fixture["encoded_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let bytes = decode_hex(case["png_hex"].as_str().unwrap());
+        let padded = [
+            case["padded"][0].as_i64().unwrap(),
+            case["padded"][1].as_i64().unwrap(),
+        ];
+        let content = [
+            case["content"][0].as_i64().unwrap(),
+            case["content"][1].as_i64().unwrap(),
+        ];
+        let patches = case["patches"].as_u64().unwrap() as usize;
+        let tokens = case["tokens"].as_u64().unwrap() as usize;
+
+        let img = processor.decode_png(&bytes).unwrap();
+        let out = processor.process(&[img]).unwrap();
+        assert_eq!(out.geometry[0].patches, patches, "{name}");
+        assert_eq!(out.geometry[0].tokens, tokens, "{name}");
+        assert_eq!(out.position_ids, vec![padded, content], "{name}");
+        assert_eq!(out.cu_seqlens, vec![0, (patches + 10) as i32], "{name}");
+
+        let indices = case["indices"].as_array().unwrap();
+        let expected = case["pixels"].as_array().unwrap();
+        assert_eq!(indices.len(), expected.len());
+        for (idx, exp) in indices.iter().zip(expected.iter()) {
+            let idx = idx.as_u64().unwrap() as usize;
+            let exp = exp.as_f64().unwrap() as f32;
+            let actual = out.pixel_values[idx];
+            assert!(
+                (actual - exp).abs() <= 1e-5,
+                "{name} pixel_values[{idx}]: actual={actual}, expected={exp}"
+            );
+        }
+    }
 }

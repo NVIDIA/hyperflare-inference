@@ -12,13 +12,13 @@ repository replaces them for one invocation.
 from collections.abc import Sequence
 from contextlib import contextmanager
 import contextvars
+import copy
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import stat
-from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, CheckpointOverlay, Recipe
 from ignition.errors import FetchError, UsageError
@@ -332,14 +332,14 @@ def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
         and config_path.with_name("model_index.json").exists()
     ):
         metadata_name = "model_index.json"
-    raw_config: MappingProxyType[str, object] | None = None
+    raw_config: dict[str, object] | None = None
     try:
         if metadata_name == "config.json":
             parsed = json.loads(config_path.read_text())
             if not isinstance(parsed, dict):
                 raise TypeError("config.json must contain a JSON object")
             architectures = parsed["architectures"]
-            raw_config = MappingProxyType(parsed)
+            raw_config = parsed
         else:
             architectures = _checkpoint_architectures(config_path, allow_model_index=allow_model_index)
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -349,7 +349,6 @@ def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
         *(recipe for recipe in recipes if recipe.matches_config is None),
     )
     for recipe in ordered_recipes:
-        config_matched: bool | None = None
         for checkpoint in recipe.checkpoints:
             if not (isinstance(architectures, list) and checkpoint.architecture in architectures):
                 continue
@@ -361,9 +360,15 @@ def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
             if recipe.matches_config is not None:
                 if raw_config is None:
                     break
-                if config_matched is None:
-                    config_matched = bool(recipe.matches_config(raw_config))
-                if not config_matched:
+                try:
+                    matched = bool(recipe.matches_config(copy.deepcopy(raw_config)))
+                except UsageError:
+                    raise
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                    raise UsageError(
+                        f"{source}: recipe {recipe.name!r} matches_config failed: {error}"
+                    ) from error
+                if not matched:
                     break
             return recipe, checkpoint
     if overlays:

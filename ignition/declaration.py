@@ -271,14 +271,19 @@ class Recipe:
     and `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
     `matches_config`, when provided, is called as `matches_config(config)` with
-    the parsed read-only `config.json` mapping during architecture-based
-    checkpoint resolution whenever a checkpoint in this recipe matches the
-    checkpoint architecture and overlay packaging. Recipes that declare
-    `matches_config` are evaluated before fallback recipes without
+    a fresh deep copy (`dict`) of the parsed `config.json` during
+    architecture-based checkpoint resolution whenever a checkpoint in this
+    recipe matches the checkpoint architecture and overlay packaging. Recipes
+    that declare `matches_config` are evaluated before fallback recipes without
     `matches_config` (preserving declaration order within each group), allowing
     multiple recipes that share an architecture string to disambiguate on
-    checkpoint configuration fields. Checkpoints described only by
-    `model_index.json` do not match recipes with `matches_config`.
+    checkpoint configuration fields without leaking mutations across recipes.
+    Predicates sharing an architecture with a fallback recipe should guard
+    optional or nested keys defensively (for example via `.get()`).
+    Lookup or type exceptions raised by `matches_config` are reported as typed
+    `UsageError` failures naming the checkpoint source and recipe. Checkpoints
+    described only by `model_index.json` do not match recipes with
+    `matches_config`.
     """
 
     name: str

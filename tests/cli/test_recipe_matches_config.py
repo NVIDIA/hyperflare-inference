@@ -84,26 +84,39 @@ def test_matches_config_disambiguates_shared_architecture_regardless_of_recipe_o
         assert resolve(str(generic_dir), recipes=order).recipe.name == "generic_vlm"
 
 
-def test_matches_config_only_runs_for_matching_architecture_with_readonly_mapping(tmp_path):
+def test_matches_config_only_runs_for_matching_architecture_with_isolated_dict_copy(tmp_path):
     seen_types: list[type] = []
 
-    def strict_predicate(cfg):
+    def mutating_first(cfg):
         seen_types.append(type(cfg))
-        with pytest.raises(TypeError):
-            cfg["mutated"] = True  # type: ignore[index]
-        # Indexing an architecture-specific nested key must not fail for unrelated architectures.
+        assert isinstance(cfg, dict)
+        # Mutating both top-level and nested dicts must not leak to sibling recipes.
+        cfg["mutated"] = True
+        cfg["vision_config"]["variant"] = "corrupted"
+        return False
+
+    def inspecting_second(cfg):
+        seen_types.append(type(cfg))
+        assert isinstance(cfg, dict)
+        assert "mutated" not in cfg
         return cfg["vision_config"]["variant"] == "v2"
 
-    vlm = _make_recipe(
+    vlm_first = _make_recipe(
+        "vlm_v1",
+        "vlm-v1",
+        "SharedVlmForConditionalGeneration",
+        matches_config=mutating_first,
+    )
+    vlm_second = _make_recipe(
         "vlm_v2",
         "vlm-v2",
         "SharedVlmForConditionalGeneration",
-        matches_config=strict_predicate,
+        matches_config=inspecting_second,
     )
     other = _make_recipe("other_lm", "other-lm", "OtherForCausalLM")
 
     other_dir = _write_checkpoint(tmp_path / "other", {"architectures": ["OtherForCausalLM"]})
-    assert resolve(str(other_dir), recipes=(vlm, other)).recipe.name == "other_lm"
+    assert resolve(str(other_dir), recipes=(vlm_first, vlm_second, other)).recipe.name == "other_lm"
     assert seen_types == []
 
     vlm_dir = _write_checkpoint(
@@ -113,8 +126,34 @@ def test_matches_config_only_runs_for_matching_architecture_with_readonly_mappin
             "vision_config": {"variant": "v2"},
         },
     )
-    assert resolve(str(vlm_dir), recipes=(vlm, other)).recipe.name == "vlm_v2"
-    assert seen_types == [MappingProxyType]
+    assert resolve(str(vlm_dir), recipes=(vlm_first, vlm_second, other)).recipe.name == "vlm_v2"
+    assert seen_types == [dict, dict]
+
+
+def test_matches_config_lookup_and_type_errors_surface_as_usage_error(tmp_path):
+    key_err_recipe = _make_recipe(
+        "strict_key",
+        "strict-key",
+        "SharedArch",
+        matches_config=lambda cfg: cfg["vision_config"]["variant"] == "v2",
+    )
+    type_err_recipe = _make_recipe(
+        "strict_type",
+        "strict-type",
+        "SharedArch",
+        matches_config=lambda cfg: len(cfg.get("vision_config")) > 0,  # type: ignore[arg-type]
+    )
+    fallback = _make_recipe("fallback", "fallback", "SharedArch")
+
+    missing_nested_dir = _write_checkpoint(
+        tmp_path / "missing_nested",
+        {"architectures": ["SharedArch"]},
+    )
+    with pytest.raises(UsageError, match="strict_key.*matches_config failed"):
+        resolve(str(missing_nested_dir), recipes=(key_err_recipe, fallback))
+
+    with pytest.raises(UsageError, match="strict_type.*matches_config failed"):
+        resolve(str(missing_nested_dir), recipes=(type_err_recipe, fallback))
 
 
 def test_matches_config_rejects_unmatched_config_and_skips_model_index_checkpoints(tmp_path):

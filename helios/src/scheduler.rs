@@ -174,6 +174,8 @@ pub struct SchedulerCapabilities {
     /// Recurrent state and sliding windows occupy separately reserved continuation rows.
     pub page_tokens: usize,
     pub vision: crate::model::VisionCapabilities,
+    /// Additional non-patch feature tokens emitted per image beyond `patches / patches_per_feature`.
+    pub extra_features_per_image: usize,
     pub draft_pages_per_request: usize,
     /// Host completion inputs keyed by kind, batch, draft depth, width, packed rows and prefill rows.
     /// Graphs requiring these values drain before another generation round.
@@ -3787,6 +3789,7 @@ impl RequestScheduler {
             .unwrap_or(0);
         let capacity = self.capabilities.vision.features_per_request;
         let merge = self.capabilities.vision.patches_per_feature;
+        let extra = self.capabilities.extra_features_per_image;
         let request = self.request(handle)?;
         if request.last_use != Fence(0)
             || request.conditioned_features.is_some()
@@ -3804,7 +3807,9 @@ impl RequestScheduler {
                     || input.patches > maximum
                     || merge == 0
                     || input.patches % merge != 0
-                    || input.feature_range.len() != input.patches / merge
+                    || (input.patches / merge)
+                        .checked_add(extra)
+                        .is_none_or(|expected| input.feature_range.len() != expected)
             })
         {
             return Err("conditioned inputs violate prompt or prepared vision geometry".into());
@@ -3951,8 +3956,16 @@ impl RequestScheduler {
             .ok_or("vision is unsupported")?;
         let maximum_features = vision.features_per_request;
         let merge = vision.patches_per_feature;
-        if patches.iter().try_fold(0usize, |total, count| total.checked_add(count / merge))
-            .is_none_or(|total| total > maximum_features)
+        let extra = self.capabilities.extra_features_per_image;
+        if merge == 0
+            || patches
+                .iter()
+                .try_fold(0usize, |total, count| {
+                    (count / merge)
+                        .checked_add(extra)
+                        .and_then(|features| total.checked_add(features))
+                })
+                .is_none_or(|total| total > maximum_features)
         {
             return Err("images exceed prepared feature storage".into());
         }
@@ -5574,6 +5587,7 @@ mod tail_balance_tests {
             vocabulary: 129_280,
             page_tokens: 128,
             vision: VisionCapabilities::disabled(),
+            extra_features_per_image: 0,
             draft_pages_per_request: 0,
             completion_inputs: Vec::new(),
             async_grammar_graphs: Vec::new(),

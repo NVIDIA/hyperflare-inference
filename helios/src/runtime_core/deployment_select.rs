@@ -382,8 +382,17 @@ impl DeploymentCapabilities {
             };
             let context_tokens = usize::try_from(max_sequence_tokens)
                 .map_err(|_| invalid("prepared context ceiling exceeds usize"))?;
-            crate::frontend::images::ImageLimits::for_vision(&vision, context_tokens)?
-                .source_retention_bytes()?
+            let extra_features = model_contract
+                .and_then(|contract| contract.frontend.as_ref())
+                .and_then(|frontend| frontend.image_layout)
+                .and_then(|raw| crate::model::contract::ImageLayoutKind::try_from(raw).ok())
+                .map_or(0, crate::model::contract::ImageLayoutKind::extra_features_per_image);
+            crate::frontend::images::ImageLimits::for_vision_with_extra(
+                &vision,
+                context_tokens,
+                extra_features,
+            )?
+            .source_retention_bytes()?
         } else {
             crate::frontend::images::ImageLimits::default().source_retention_bytes()?
         };

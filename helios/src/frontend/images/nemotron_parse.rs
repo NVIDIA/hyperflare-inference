@@ -22,15 +22,17 @@ use super::{
     ImageGeometry, ImageLimits, ProcessedImages, RgbImage, check_image_patches, check_input_extent,
     resize,
 };
-use crate::Result;
+use crate::{Error, Failure, FrontendError, Result};
 
 pub(super) const PATCH: usize = 16;
-pub(super) const WIDTH_ALIGN: usize = 64; // patch_size (16) * horizontal neck compression (4)
+pub(super) const PATCHES_PER_FEATURE: usize = 4;
+pub(super) const WIDTH_ALIGN: usize = PATCH * PATCHES_PER_FEATURE; // 64
 pub(super) const MAX_HEIGHT: usize = 2048;
 pub(super) const MAX_WIDTH: usize = 1664;
 pub(super) const MAX_PATCHES: usize = (MAX_HEIGHT / PATCH) * (MAX_WIDTH / PATCH); // 13,312
 pub(super) const CLS_TOKENS: usize = 10;
 pub(super) const FEATURES: usize = 3 * PATCH * PATCH; // 768
+const MAX_RESIZE_WORKING_BYTES: usize = 64 * 1024 * 1024;
 
 const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
@@ -61,12 +63,18 @@ pub(super) fn geometry(limits: ImageLimits, width: usize, height: usize) -> Resu
     let patches = rows
         .checked_mul(cols)
         .ok_or("NemotronParse patch count overflows")?;
+    debug_assert!(patches <= MAX_PATCHES);
     check_image_patches(limits, patches)?;
-    if patches > MAX_PATCHES {
-        return Err("image exceeds NemotronParse NaViT patch capacity (13312)".into());
+    if (content_w, content_h) != (width, height)
+        && resize::working_memory_bytes(width, height, content_w, content_h)
+            .is_none_or(|bytes| bytes > MAX_RESIZE_WORKING_BYTES)
+    {
+        return Err(Error::frontend(FrontendError::Input(Failure::new(
+            "NemotronParse image resize exceeds working memory budget",
+        ))));
     }
     // The vision neck compresses width by 4x and appends 1 summary token.
-    let tokens = rows * (cols / 4) + 1;
+    let tokens = rows * (cols / PATCHES_PER_FEATURE) + 1;
     Ok(ImageGeometry {
         width: pad_w,
         height: pad_h,
@@ -213,10 +221,21 @@ mod tests {
         let tight = ImageLimits {
             max_patches_per_image: 8,
             max_total_patches: 8,
-            patches_per_feature: 4,
+            patches_per_feature: PATCHES_PER_FEATURE,
+            extra_features_per_image: 1,
             ..ImageLimits::default()
         };
         assert!(geometry(tight, 100, 100).is_err());
+
+        // Rejects extreme-aspect images whose bilinear resize tap tables exceed the 64 MiB cap.
+        for (w, h) in [(1, 64_000_000), (64_000_000, 1)] {
+            let err = geometry(limits, w, h).unwrap_err();
+            assert!(
+                matches!(err, Error::Frontend(FrontendError::Input(_))),
+                "expected FrontendError::Input for {w}x{h}, got {err:?}"
+            );
+            assert!(err.to_string().contains("working memory budget"), "{err}");
+        }
     }
 
     #[test]
