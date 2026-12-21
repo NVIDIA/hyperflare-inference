@@ -471,7 +471,7 @@ checkout = "  ~/src/hyperflare-inference  "
             format!(
                 r#"
 [server]
-api_key_file = {}
+api_key_file = "{}"
 scheduler_policy = "throughput"
 
 [defaults]
@@ -489,7 +489,7 @@ pool_ca = "~/ca.pem"
 served_model_name = "demo-alias"
 embedding_table_storage = "disk"
 "#,
-                toml::Value::String(key_file.to_string_lossy().into_owned())
+                key_file.display()
             ),
         )
         .unwrap();
