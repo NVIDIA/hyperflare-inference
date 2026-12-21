@@ -621,7 +621,10 @@ def test_serve_peer_remaps_kernel_cache_and_forwards_export_options(tmp_path, mo
 
 
 @pytest.mark.parametrize("cache_enabled", [True, False])
-def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tmp_path, monkeypatch, cache_enabled):
+@pytest.mark.parametrize("gpu_kv_codec_enabled", [True, False])
+def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(
+    tmp_path, monkeypatch, cache_enabled, gpu_kv_codec_enabled,
+):
     import contextlib
     import signal
     from pathlib import Path
@@ -709,8 +712,8 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         remote_cache=cache_enabled,
         lcm_atom_dir=atom_dir,
         lcm_shards=4,
-        reserve_kv_codec_sms=False,
-        embed_gpu_kv_codec=False,
+        reserve_kv_codec_sms=gpu_kv_codec_enabled,
+        embed_gpu_kv_codec=gpu_kv_codec_enabled,
     )
     assignment = {
         "config": BasePreparationConfig(kernel_cache=rank0_cache),
@@ -761,11 +764,11 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
     assert (observed["prep_cache"] is not None) is cache_enabled
     assert observed["prep_lcm_shards"] == 4
     assert observed["prep_kernel_cache"] == Path(peer_cache)
-    assert observed["prep_reserve_kv_codec_sms"] is False
-    assert observed["prep_embed_gpu_kv_codec"] is False
+    assert observed["prep_reserve_kv_codec_sms"] is gpu_kv_codec_enabled
+    assert observed["prep_embed_gpu_kv_codec"] is gpu_kv_codec_enabled
     assert observed["export_lcm_shards"] == 4
-    assert observed["export_reserve_kv_codec_sms"] is False
-    assert observed["export_embed_gpu_kv_codec"] is False
+    assert observed["export_reserve_kv_codec_sms"] is gpu_kv_codec_enabled
+    assert observed["export_embed_gpu_kv_codec"] is gpu_kv_codec_enabled
     assert observed["export_progress"] is peer_progress
     assert (observed["export_cache"] is not None) is cache_enabled
     assert observed["export_remote_cache"] is cache_enabled
@@ -1343,5 +1346,3 @@ def test_host_session_run_child_aborts_dispatched_peers_if_dispatch_fails():
                 s.close()
             except OSError:
                 pass
-
-

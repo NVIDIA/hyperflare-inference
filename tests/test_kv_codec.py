@@ -650,3 +650,32 @@ def test_query_and_reserve_codec_sm_budget_live_gpu():
         assert active_codec_sm_budget(0) == budget
         assert get_active_sm_count(0) == min(baseline, budget.target_compute_sms)
     assert get_active_sm_count(0) == baseline
+
+
+def test_export_options_rejects_reserving_codec_sms_without_embedding_and_records_repro_arg(tmp_path):
+    from ignition.parameters import RecipeParameters
+    from ignition.preparation.core_snapshot import ExportOptions, export_options
+    from ignition.preparation.rebuild_manifest import reproduction_arguments
+
+    with pytest.raises(ValueError, match="cannot reserve KV codec SMs"):
+        ExportOptions(None, reserve_kv_codec_sms=True, embed_gpu_kv_codec=False)
+
+    with pytest.raises(ValueError, match="cannot reserve KV codec SMs"):
+        with export_options(tmp_path, reserve_kv_codec_sms=True, embed_gpu_kv_codec=False):
+            pass
+
+    params = RecipeParameters()
+    model = SimpleNamespace(directory=None)
+    plan = SimpleNamespace(
+        checkpoint=SimpleNamespace(repository="org/demo", revision="a" * 40),
+        parameters=params,
+        recipe=SimpleNamespace(parameters=params, page_tokens=64),
+        gpus=(),
+        world_size=1,
+    )
+    default_repro = reproduction_arguments(model, plan, prog="ignition")
+    assert "--no-gpu-kv-codec" not in default_repro
+
+    with export_options(tmp_path, reserve_kv_codec_sms=False, embed_gpu_kv_codec=False):
+        nogpu_repro = reproduction_arguments(model, plan, prog="ignition")
+    assert "--no-gpu-kv-codec" in nogpu_repro

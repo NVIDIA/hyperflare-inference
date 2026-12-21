@@ -53,7 +53,8 @@ suggesting `cpu` or re-export). Passing `--no-gpu-kv-codec` to `ignition export`
 omits the embedded `kv_codec_gpu` cubin and skips the GPU KV codec SM
 reservation so preparation tunes and captures against the full device SM count
 (useful on small-SM unified-memory GPUs where `off` or `cpu` KV compression is
-used). When GPU KV codec embedding is enabled (the default for paged-KV
+used; enabling `--lossless-kv-compression gpu` later requires re-exporting
+without `--no-gpu-kv-codec`). When GPU KV codec embedding is enabled (the default for paged-KV
 recipes), Ignition
 queries the device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and
 caps the active preparation SM budget to the compute SMs remaining after

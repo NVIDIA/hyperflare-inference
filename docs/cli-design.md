@@ -171,6 +171,12 @@ errors, and resolved values serialize into `PreparationManifest`.
   Unified export variants apply their declared `strip_flags` and `extra_args`
   to each child deployment's `explicit_flags` during planning and
   `adjust_resolved` as well as child argv rewriting.
+- **GPU KV codec opt-out (`--no-gpu-kv-codec`, `export` only).** Omits the
+  embedded `kv_codec_gpu` cubin and skips the GPU KV codec CUDA Green Context
+  SM reservation during preparation so kernels tune and capture against the
+  full device SM count. Exported cores support `--lossless-kv-compression off`
+  and `cpu`; enabling `--lossless-kv-compression gpu` later requires
+  re-exporting without `--no-gpu-kv-codec`.
 - **Speculative catalogs.** Complete programs are identified by `(B, D, W, P)`
   (request capacity, actual proposal draws, per-request width, aggregate target
   rows); standalone proposal/verification graphs are not loadable. `--no-mtp`

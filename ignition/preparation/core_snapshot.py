@@ -25,6 +25,12 @@ class ExportOptions:
     reserve_kv_codec_sms: bool = False
     embed_gpu_kv_codec: bool = True
 
+    def __post_init__(self) -> None:
+        if self.reserve_kv_codec_sms and not self.embed_gpu_kv_codec:
+            raise ValueError(
+                "ExportOptions cannot reserve KV codec SMs when embed_gpu_kv_codec is False"
+            )
+
 
 def current_lcm_shards() -> int | None:
     """Return the active unified multi-TP LCM shard count, or None outside unified export."""
@@ -35,7 +41,9 @@ def current_lcm_shards() -> int | None:
 def should_reserve_kv_codec_sms() -> bool:
     """Return True when the active export reserves SMs for the GPU KV codec partition."""
     opts = _OPTIONS.get()
-    return bool(opts is not None and opts.reserve_kv_codec_sms)
+    return bool(
+        opts is not None and opts.reserve_kv_codec_sms and opts.embed_gpu_kv_codec
+    )
 
 
 def should_embed_gpu_kv_codec() -> bool:
