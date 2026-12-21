@@ -587,6 +587,16 @@ impl Stage {
         } else if self.total.is_none()
             && self.counter == Counter::Network
             && done_in_stage == 0
+            && snapshot.local_source_bytes > 0
+            && snapshot.phase == AcquisitionPhase::Downloading
+        {
+            format!(
+                "reusing {} from local cache",
+                format_bytes(snapshot.local_source_bytes)
+            )
+        } else if self.total.is_none()
+            && self.counter == Counter::Network
+            && done_in_stage == 0
             && matches!(
                 snapshot.phase,
                 AcquisitionPhase::Resolving | AcquisitionPhase::Checking
@@ -612,10 +622,15 @@ impl Stage {
         if self.total.is_none()
             && self.counter == Counter::Network
             && snapshot.network_bytes == self.baseline
-            && snapshot.local_source_bytes == 0
-            && snapshot.verification_bytes == 0
         {
-            self.detail = "already up-to-date".to_owned();
+            if snapshot.local_source_bytes > 0 {
+                self.detail = format!(
+                    "reused {} from local cache",
+                    format_bytes(snapshot.local_source_bytes)
+                );
+            } else if snapshot.verification_bytes == 0 {
+                self.detail = "already up-to-date".to_owned();
+            }
         }
         self.phase.finish(self.detail);
     }
@@ -893,6 +908,26 @@ mod tests {
         display.finish();
         let finished = observation.snapshot().expect("finished snapshot");
         assert_eq!(finished.detail, "already up-to-date");
+    }
+
+    #[test]
+    fn local_cache_reuse_displays_reused_bytes_during_download_and_completion() {
+        let (startup, observation) = StartupProgress::observed();
+        let counters = AcquisitionProgress::new();
+        let display = AcquisitionDisplay::new(&startup, &counters);
+        display.stage("Acquire core", Counter::Network, None);
+        counters.set_phase(AcquisitionPhase::Downloading);
+        counters.record_local_source_bytes(4 << 20);
+        {
+            let mut slot = display.stage.lock().unwrap();
+            slot.as_mut().unwrap().refresh(&counters);
+        }
+        let reusing = observation.snapshot().expect("reusing snapshot");
+        assert_eq!(reusing.detail, "reusing 4.0 MiB from local cache");
+        counters.set_phase(AcquisitionPhase::Complete);
+        display.finish();
+        let finished = observation.snapshot().expect("finished snapshot");
+        assert_eq!(finished.detail, "reused 4.0 MiB from local cache");
     }
 
     #[test]
