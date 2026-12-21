@@ -7144,7 +7144,7 @@ pub mod tests {
     fn running_groups_are_stopped_and_outlive_their_controller_session() {
         let harness = harness(5);
         let mut session = pair_accept_first(&harness);
-        let script = "#!/bin/sh\necho started\ntrap 'echo stopped; exit 7' TERM\nwhile true; do sleep 0.1; done\n";
+        let script = "#!/bin/sh\ntrap 'echo stopped; exit 7' TERM\necho started\nwhile true; do sleep 0.1; done\n";
         let name = cache::binary_name(script.as_bytes());
         put(&mut session, "binary", &name, script.as_bytes(), None);
         put(
@@ -7246,7 +7246,7 @@ pub mod tests {
     fn groups_run_together_on_disjoint_gpus_and_status_lists_them() {
         let harness = harness(8);
         let mut session = pair_accept_first(&harness);
-        let script = "#!/bin/sh\necho \"gpus=$CUDA_VISIBLE_DEVICES args=$*\"\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n";
+        let script = "#!/bin/sh\ntrap 'exit 0' TERM\necho \"gpus=$CUDA_VISIBLE_DEVICES args=$*\"\nwhile true; do sleep 0.1; done\n";
         let name = cache::binary_name(script.as_bytes());
         put(&mut session, "binary", &name, script.as_bytes(), None);
         put(
@@ -7317,6 +7317,18 @@ pub mod tests {
                 &run_request(&grant_on_gpus(&harness, "second", &[b]), 0, &name),
             )
             .unwrap();
+        let second_line = loop {
+            let (tag, body) = running_second.read_frame().unwrap();
+            assert_eq!(tag, frame::LOG);
+            if !body.is_empty() {
+                break String::from_utf8(body).unwrap();
+            }
+        };
+        assert!(
+            second_line.starts_with(&format!("gpus={b} args=run "))
+                && second_line.ends_with("--gpus 0"),
+            "{second_line}"
+        );
         let mut session = connect(&harness, &harness.controller);
         let status: Value =
             serde_json::from_slice(&session.request(frame::STATUS, &json!({})).unwrap()).unwrap();
