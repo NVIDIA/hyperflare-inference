@@ -73,7 +73,6 @@ pub(crate) fn tensor_layout_with_batch(
         (_, "vision_img_meta") => (Int32, max_b * 10),
         (_, "vision_req_gens") => (Int64, max_b),
         (_, "vision_num_images") => (Int32, 1),
-        (_, "vision_cu_seqlens") if max_b > 1 => (Int32, max_b + 1),
         (kind, "vision_pixel_values") => {
             let width = pixel_row_width(kind, vision)?;
             let elements = patches
@@ -85,6 +84,7 @@ pub(crate) fn tensor_layout_with_batch(
         (ImageLayoutKind::ClassToken, "vision_position_ids") => (Int64, (patches + 1) * 2),
         (_, "vision_position_ids") => (Int64, patches * 2),
         (ImageLayoutKind::Step, "vision_cu_seqlens") => (Int32, super::step::MAX_VIEWS + 1),
+        (_, "vision_cu_seqlens") if max_b > 1 => (Int32, max_b + 1),
         (_, "vision_cu_seqlens") => (Int32, 2),
         (_, "vision_num_patches" | "vision_feature_offset" | "vision_num_features") => (Int32, 1),
         (

@@ -5062,11 +5062,12 @@ impl<'a> Worker<'a> {
         }
         let capacity = preparation.capacity();
         let gpu_preprocess = self.vision_gpu_preprocess;
+        let start = self.image_preparation_cursor;
         for offset in 0..total_slots {
             if self.preparing_images.len() >= capacity {
                 break;
             }
-            let slot = (self.image_preparation_cursor + offset) % total_slots;
+            let slot = (start + offset) % total_slots;
             let candidate = if let Some(active) = self.active.get(slot).and_then(Option::as_ref) {
                 if self.preparing_images.contains(&active.request)
                     || active.prepared_image.is_some()

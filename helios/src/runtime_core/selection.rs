@@ -447,7 +447,7 @@ impl LoadOptions {
             }
             let limits = batch_limits(&execution.graphs, enabled, active);
             execution.graphs.retain(|graph| {
-                within_batch_limit(graph, active, limits)
+                within_batch_limit(graph, active, &limits)
                     && (is_diffusion_kind(&graph.kind)
                         || graph.speculation_enabled.is_none_or(|value| value == enabled))
                     && (graph.kind != "decode" || !enabled)
@@ -632,10 +632,10 @@ fn is_diffusion_kind(kind: &str) -> bool {
         .is_ok_and(crate::execution::GraphKind::is_diffusion)
 }
 
-#[derive(Clone, Copy)]
 struct BatchLimits {
     text_max_batch: u64,
     diffusion_max_batch: u64,
+    vision_max_batch_by_tokens: std::collections::HashMap<u64, u64>,
 }
 
 fn batch_limits(
@@ -660,22 +660,39 @@ fn batch_limits(
         .map(|g| g.batch_capacity)
         .min()
         .unwrap_or(active as u64);
+    let mut vision_max_batch_by_tokens = std::collections::HashMap::<u64, u64>::new();
+    for g in graphs
+        .iter()
+        .filter(|g| g.kind == "vision" && g.batch_capacity >= active as u64)
+    {
+        vision_max_batch_by_tokens
+            .entry(g.token_capacity)
+            .and_modify(|max_b| *max_b = (*max_b).min(g.batch_capacity))
+            .or_insert(g.batch_capacity);
+    }
     BatchLimits {
         text_max_batch,
         diffusion_max_batch,
+        vision_max_batch_by_tokens,
     }
 }
 
 fn within_batch_limit(
     graph: &super::protobuf::wire::ExecutionGraph,
     active: usize,
-    limits: BatchLimits,
+    limits: &BatchLimits,
 ) -> bool {
     if is_diffusion_kind(&graph.kind) {
         return graph.batch_capacity <= limits.diffusion_max_batch;
     }
     if graph.kind == "vision" {
-        return (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity);
+        let max_batch = limits
+            .vision_max_batch_by_tokens
+            .get(&graph.token_capacity)
+            .copied()
+            .unwrap_or(active as u64);
+        return (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
+            && graph.batch_capacity <= max_batch;
     }
     let needs_multiple = graph.kind == "mixed"
         || graph.batch_capacity >= 2
@@ -753,7 +770,7 @@ pub(super) fn fixed_batch_staging(
     let graphs = &execution.graphs;
     let speculative = graphs.iter().any(|g| g.kind == "speculative");
     let limits = batch_limits(graphs, speculative, 1);
-    let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, limits);
+    let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, &limits);
     let same_embedding = embedding_tokens.is_none_or(|tokens| {
         graphs
             .iter()
@@ -787,7 +804,7 @@ pub(super) fn batch_catalog_ranges(core: &Core, maximum: usize) -> Vec<(usize, u
         let limits = batch_limits(graphs, speculative, slots);
         let count = graphs
             .iter()
-            .filter(|g| within_batch_limit(g, slots, limits))
+            .filter(|g| within_batch_limit(g, slots, &limits))
             .count();
         if count != previous_count || slots == 1 {
             ranges.push((slots, slots));
@@ -815,7 +832,7 @@ pub(super) fn reduce_batch_catalog(
     let before = execution.graphs.len();
     execution
         .graphs
-        .retain(|g| within_batch_limit(g, active, limits));
+        .retain(|g| within_batch_limit(g, active, &limits));
     if execution.graphs.len() == before {
         return Ok(false);
     }
@@ -3396,6 +3413,56 @@ mod tests {
                 "speculative omni selection dropped required graph kind {required_kind}"
             );
         }
+    }
+
+    #[test]
+    fn vision_batch_limits_prune_oversized_batches_per_patch_bucket_without_stranding() {
+        let vision = |name: &str, batch: u64, patches: u64| {
+            crate::runtime_core::protobuf::wire::ExecutionGraph {
+                name: name.into(),
+                kind: "vision".into(),
+                batch_capacity: batch,
+                token_capacity: patches,
+                ..Default::default()
+            }
+        };
+        let graphs = vec![
+            vision("v_b1_p512", 1, 512),
+            vision("v_b4_p512", 4, 512),
+            vision("v_b8_p512", 8, 512),
+            // p=2048 only has B=8; lowered active must keep it so the bucket is not stranded.
+            vision("v_b8_p2048", 8, 2048),
+        ];
+
+        // active = 2 -> p=512 keeps B=1, B=4 and prunes B=8; p=2048 retains its only graph B=8.
+        let limits_2 = batch_limits(&graphs, false, 2);
+        let kept_2: Vec<&str> = graphs
+            .iter()
+            .filter(|g| within_batch_limit(g, 2, &limits_2))
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(kept_2, vec!["v_b1_p512", "v_b4_p512", "v_b8_p2048"]);
+
+        // active = 1 -> p=512 keeps only B=1; p=2048 still retains B=8.
+        let limits_1 = batch_limits(&graphs, false, 1);
+        let kept_1: Vec<&str> = graphs
+            .iter()
+            .filter(|g| within_batch_limit(g, 1, &limits_1))
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(kept_1, vec!["v_b1_p512", "v_b8_p2048"]);
+
+        // active = 8 -> all graphs kept.
+        let limits_8 = batch_limits(&graphs, false, 8);
+        let kept_8: Vec<&str> = graphs
+            .iter()
+            .filter(|g| within_batch_limit(g, 8, &limits_8))
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(
+            kept_8,
+            vec!["v_b1_p512", "v_b4_p512", "v_b8_p512", "v_b8_p2048"]
+        );
     }
 
 }

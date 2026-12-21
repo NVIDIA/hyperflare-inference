@@ -4683,4 +4683,367 @@ mod confidence_tests {
             driver.check("cuCtxDestroy_v2", (driver.context_destroy)(context));
         }
     }
+
+    #[cfg(feature = "images")]
+    #[test]
+    fn pipelined_batched_vision_shared_rgb_uploads_complete_on_gpu() {
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        use crate::execution::{
+            ABI_VERSION, BufferDescriptor, DEFAULT_COMPLETION_TOKEN_CAPACITY, Dtype,
+            ExecutionManifest, GraphDescriptor, GraphKind, InputBinding, SamplingMode,
+        };
+        use crate::frontend::images::RgbImage;
+        use crate::model::inputs::UploadBatch;
+        use std::ffi::c_void;
+        use std::sync::Arc;
+
+        const BATCH: usize = 2;
+        const RAW_BYTES: usize = 64;
+        const RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + DEFAULT_COMPLETION_TOKEN_CAPACITY;
+        const RECORDS_BYTES: usize = 2 * BATCH * RECORD_FIELDS * 8;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct CopyEndpoint {
+            x_bytes: usize,
+            y: usize,
+            z: usize,
+            lod: usize,
+            memory_type: u32,
+            host: *const c_void,
+            device: u64,
+            array: *mut c_void,
+            reserved: *mut c_void,
+            pitch: usize,
+            height: usize,
+        }
+        #[repr(C)]
+        struct CopyParams {
+            source: CopyEndpoint,
+            destination: CopyEndpoint,
+            width: usize,
+            height: usize,
+            depth: usize,
+        }
+        struct Driver {
+            _lib: libloading::Library,
+            init: unsafe extern "C" fn(u32) -> i32,
+            device: unsafe extern "C" fn(*mut i32, i32) -> i32,
+            context_create: unsafe extern "C" fn(*mut *mut c_void, u32, i32) -> i32,
+            context_set: unsafe extern "C" fn(*mut c_void) -> i32,
+            context_destroy: unsafe extern "C" fn(*mut c_void) -> i32,
+            allocate: unsafe extern "C" fn(*mut u64, usize) -> i32,
+            zero: unsafe extern "C" fn(u64, u8, usize) -> i32,
+            dtoh: unsafe extern "C" fn(*mut c_void, u64, usize) -> i32,
+            free: unsafe extern "C" fn(u64) -> i32,
+            graph_create: unsafe extern "C" fn(*mut *mut c_void, u32) -> i32,
+            graph_copy: unsafe extern "C" fn(
+                *mut *mut c_void,
+                *mut c_void,
+                *const *mut c_void,
+                usize,
+                *const CopyParams,
+                *mut c_void,
+            ) -> i32,
+            graph_instantiate: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> i32,
+            executable_destroy: unsafe extern "C" fn(*mut c_void) -> i32,
+            graph_destroy: unsafe extern "C" fn(*mut c_void) -> i32,
+        }
+        impl Driver {
+            fn load() -> Self {
+                unsafe {
+                    let lib = libloading::Library::new("libcuda.so.1").unwrap();
+                    let sym = |name: &[u8]| *lib.get::<*const c_void>(name).unwrap();
+                    Self {
+                        init: std::mem::transmute(sym(b"cuInit\0")),
+                        device: std::mem::transmute(sym(b"cuDeviceGet\0")),
+                        context_create: std::mem::transmute(sym(b"cuCtxCreate_v2\0")),
+                        context_set: std::mem::transmute(sym(b"cuCtxSetCurrent\0")),
+                        context_destroy: std::mem::transmute(sym(b"cuCtxDestroy_v2\0")),
+                        allocate: std::mem::transmute(sym(b"cuMemAlloc_v2\0")),
+                        zero: std::mem::transmute(sym(b"cuMemsetD8_v2\0")),
+                        dtoh: std::mem::transmute(sym(b"cuMemcpyDtoH_v2\0")),
+                        free: std::mem::transmute(sym(b"cuMemFree_v2\0")),
+                        graph_create: std::mem::transmute(sym(b"cuGraphCreate\0")),
+                        graph_copy: std::mem::transmute(sym(b"cuGraphAddMemcpyNode\0")),
+                        graph_instantiate: std::mem::transmute(sym(
+                            b"cuGraphInstantiateWithFlags\0",
+                        )),
+                        executable_destroy: std::mem::transmute(sym(b"cuGraphExecDestroy\0")),
+                        graph_destroy: std::mem::transmute(sym(b"cuGraphDestroy\0")),
+                        _lib: lib,
+                    }
+                }
+            }
+            fn check(&self, op: &str, code: i32) {
+                assert_eq!(code, 0, "{op} failed with CUDA error {code}");
+            }
+        }
+
+        let driver = Driver::load();
+        let mut context = std::ptr::null_mut();
+        let mut device = 0;
+        let mut allocations = Vec::new();
+        let alloc = |allocations: &mut Vec<u64>, nbytes: usize| -> u64 {
+            let mut ptr = 0u64;
+            unsafe {
+                driver.check("cuMemAlloc_v2", (driver.allocate)(&mut ptr, nbytes));
+                driver.check("cuMemsetD8_v2", (driver.zero)(ptr, 0, nbytes));
+            }
+            allocations.push(ptr);
+            ptr
+        };
+        unsafe {
+            driver.check("cuInit", (driver.init)(0));
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0));
+            driver.check(
+                "cuCtxCreate_v2",
+                (driver.context_create)(&mut context, 0, device),
+            );
+            driver.check("cuCtxSetCurrent", (driver.context_set)(context));
+        }
+
+        let frame_index = alloc(&mut allocations, 4);
+        let submission_sequence = alloc(&mut allocations, 8);
+        let completion_records = alloc(&mut allocations, RECORDS_BYTES);
+        let vision_raw_rgb = alloc(&mut allocations, RAW_BYTES);
+        let out_a = alloc(&mut allocations, RAW_BYTES);
+        let out_b = alloc(&mut allocations, RAW_BYTES);
+
+        let build_copy_graph = |dst: u64| -> (*mut c_void, *mut c_void) {
+            let mut graph = std::ptr::null_mut();
+            let mut executable = std::ptr::null_mut();
+            unsafe {
+                driver.check("cuGraphCreate", (driver.graph_create)(&mut graph, 0));
+                let endpoint = |addr| CopyEndpoint {
+                    memory_type: 2,
+                    device: addr,
+                    pitch: RAW_BYTES,
+                    height: 1,
+                    ..CopyEndpoint::default()
+                };
+                let params = CopyParams {
+                    source: endpoint(vision_raw_rgb),
+                    destination: endpoint(dst),
+                    width: RAW_BYTES,
+                    height: 1,
+                    depth: 1,
+                };
+                let mut node = std::ptr::null_mut();
+                driver.check(
+                    "cuGraphAddMemcpyNode",
+                    (driver.graph_copy)(
+                        &mut node,
+                        graph,
+                        std::ptr::null(),
+                        0,
+                        &params,
+                        context,
+                    ),
+                );
+                driver.check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut executable, graph, 0),
+                );
+            }
+            (graph, executable)
+        };
+        let (graph_a, exec_a) = build_copy_graph(out_a);
+        let (graph_b, exec_b) = build_copy_graph(out_b);
+
+        let raw_host_offset = 64;
+        let input_frame_bytes = raw_host_offset + RAW_BYTES;
+        let vision_bindings = vec![
+            InputBinding {
+                buffer_name: "frame_index".into(),
+                host_offset: 0,
+                nbytes: 4,
+            },
+            InputBinding {
+                buffer_name: "submission_sequence".into(),
+                host_offset: 8,
+                nbytes: 8,
+            },
+            InputBinding {
+                buffer_name: "vision_raw_rgb".into(),
+                host_offset: raw_host_offset,
+                nbytes: RAW_BYTES,
+            },
+        ];
+
+        let manifest = ExecutionManifest {
+            abi_version: ABI_VERSION,
+            completion_token_capacity: DEFAULT_COMPLETION_TOKEN_CAPACITY,
+            context: context as usize,
+            device,
+            max_active: BATCH,
+            input_frame_bytes,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            cache: None,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "frame_index".into(),
+                    address: frame_index as usize,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "submission_sequence".into(),
+                    address: submission_sequence as usize,
+                    nbytes: 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "completion_records".into(),
+                    address: completion_records as usize,
+                    nbytes: RECORDS_BYTES,
+                    dtype: Dtype::Int64,
+                    shape: vec![2, BATCH, RECORD_FIELDS],
+                    strides: vec![BATCH * RECORD_FIELDS, RECORD_FIELDS, 1],
+                },
+                BufferDescriptor {
+                    name: "vision_raw_rgb".into(),
+                    address: vision_raw_rgb as usize,
+                    nbytes: RAW_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![RAW_BYTES],
+                    strides: vec![1],
+                },
+            ],
+            graphs: vec![
+                GraphDescriptor {
+                    name: "vision_b2_p16".into(),
+                    kind: GraphKind::Vision,
+                    sampling_mode: SamplingMode::General,
+                    handle: exec_a as usize,
+                    batch_capacity: BATCH,
+                    token_capacity: 16,
+                    packed_token_capacity: 0,
+                    prefill_capacity: 0,
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    estimated_duration_ns: 0,
+                    input_bindings: vision_bindings.clone(),
+                    tuned_bindings: vec![],
+                    output_bindings: vec![],
+                    grammar_delivery: false,
+                },
+                GraphDescriptor {
+                    name: "vision_b2_p32".into(),
+                    kind: GraphKind::Vision,
+                    sampling_mode: SamplingMode::General,
+                    handle: exec_b as usize,
+                    batch_capacity: BATCH,
+                    token_capacity: 32,
+                    packed_token_capacity: 0,
+                    prefill_capacity: 0,
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    estimated_duration_ns: 0,
+                    input_bindings: vision_bindings,
+                    tuned_bindings: vec![],
+                    output_bindings: vec![],
+                    grammar_delivery: false,
+                },
+            ],
+            peer_copy_graphs: vec![],
+            video_outputs: vec![],
+            audio_output_graphs: Vec::new(),
+            tuning_graphs: vec![],
+            persistent_workers: vec![],
+            engram: None,
+            shared_host_kv: None,
+            copy_gate: None,
+            offload: None,
+            collectives: None,
+            async_transfers: None,
+            grammar_delivery: None,
+        };
+
+        let mut executor = unsafe { GraphExecutor::new(manifest) }.unwrap();
+
+        let img_a0 = Arc::new(RgbImage::new(3, 3, (1u8..=27).collect()).unwrap());
+        let img_a1 = Arc::new(RgbImage::new(2, 2, (40u8..52).collect()).unwrap());
+        let img_b0 = Arc::new(RgbImage::new(3, 3, (101u8..=127).collect()).unwrap());
+        let img_b1 = Arc::new(RgbImage::new(2, 2, (200u8..212).collect()).unwrap());
+
+        let mut batch_a = UploadBatch::default();
+        batch_a.put_shared_rgb("vision_raw_rgb", 0, Arc::clone(&img_a0));
+        batch_a.put_shared_rgb("vision_raw_rgb", 32, Arc::clone(&img_a1));
+
+        let mut batch_b = UploadBatch::default();
+        batch_b.put_shared_rgb("vision_raw_rgb", 0, Arc::clone(&img_b0));
+        batch_b.put_shared_rgb("vision_raw_rgb", 32, Arc::clone(&img_b1));
+
+        // Submit two pipelined GraphKind::Vision frames back-to-back (requires_empty_queue = false,
+        // blocks_following = false) and immediately release transient Arc<RgbImage> upload borrows.
+        assert!(executor.can_submit_step(0, false, false));
+        let fence_a = executor
+            .submit_step(0, &batch_a.uploads(), false, false)
+            .unwrap()
+            .expect("first pipelined Vision frame must submit");
+        batch_a.clear_shared_rgb();
+        assert_eq!(Arc::strong_count(&img_a0), 1);
+        assert_eq!(Arc::strong_count(&img_a1), 1);
+
+        assert!(executor.can_submit_step(1, false, false));
+        let fence_b = executor
+            .submit_step(1, &batch_b.uploads(), false, false)
+            .unwrap()
+            .expect("second pipelined Vision frame must submit while first is in flight");
+        batch_b.clear_shared_rgb();
+        assert_eq!(Arc::strong_count(&img_b0), 1);
+        assert_eq!(Arc::strong_count(&img_b1), 1);
+        assert_eq!((fence_a, fence_b), (Fence(1), Fence(2)));
+        assert_eq!(executor.outstanding(), 2);
+
+        let mut completed = Vec::new();
+        while completed.len() < 2 {
+            if let Some(done) = executor.poll().unwrap() {
+                completed.push(done.fence);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(completed, vec![Fence(1), Fence(2)]);
+
+        let shutdown = executor.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+
+        let mut host_a = vec![0u8; RAW_BYTES];
+        let mut host_b = vec![0u8; RAW_BYTES];
+        unsafe {
+            driver.check(
+                "cuMemcpyDtoH_v2",
+                (driver.dtoh)(host_a.as_mut_ptr().cast(), out_a, RAW_BYTES),
+            );
+            driver.check(
+                "cuMemcpyDtoH_v2",
+                (driver.dtoh)(host_b.as_mut_ptr().cast(), out_b, RAW_BYTES),
+            );
+        }
+        assert_eq!(&host_a[0..27], img_a0.pixels());
+        assert_eq!(&host_a[32..44], img_a1.pixels());
+        assert_eq!(&host_b[0..27], img_b0.pixels());
+        assert_eq!(&host_b[32..44], img_b1.pixels());
+
+        unsafe {
+            driver.check("cuGraphExecDestroy", (driver.executable_destroy)(exec_a));
+            driver.check("cuGraphExecDestroy", (driver.executable_destroy)(exec_b));
+            driver.check("cuGraphDestroy", (driver.graph_destroy)(graph_a));
+            driver.check("cuGraphDestroy", (driver.graph_destroy)(graph_b));
+            for ptr in allocations {
+                driver.check("cuMemFree_v2", (driver.free)(ptr));
+            }
+            driver.check("cuCtxDestroy_v2", (driver.context_destroy)(context));
+        }
+    }
 }

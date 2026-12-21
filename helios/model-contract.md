@@ -189,7 +189,10 @@ is rejected at load time:
   `MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION`); tiled/multi-crop and
   specialized-alpha/CMYK layouts or profiles (`DEEPSEEK_*`, `STEP_*`,
   `CLASS_TOKEN_IMAGE_LAYOUT`, `PADDED_GRID_IMAGE_PREPARATION`, `MOONVIT_*`) are
-  rejected at load time.
+  rejected at load time. Diffusion image-editing cores (`DIFFUSION_ENCODE`
+  binding `IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`) require CPU-preprocessed
+  `VISION` graphs (`batch_capacity = 1`) and reject raw-RGB `VISION` graphs at
+  load time.
 
 ### Typed output bindings and capability derivation
 

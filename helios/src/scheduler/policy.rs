@@ -3142,7 +3142,10 @@ impl RequestScheduler {
             let mut wave_indices = [0usize; REQUEST_LANES];
             let mut wave_n = 0usize;
             for i in 0..count {
-                if used[i] || wave_n >= batch {
+                if wave_n >= batch {
+                    break;
+                }
+                if used[i] {
                     continue;
                 }
                 let (slot, work, val) = promoted[i];

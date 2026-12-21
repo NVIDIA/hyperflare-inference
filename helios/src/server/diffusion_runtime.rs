@@ -1846,11 +1846,12 @@ impl DiffusionWorker {
         if total_slots == 0 {
             return Ok(false);
         }
+        let start = self.image_preparation_cursor;
         for offset in 0..total_slots {
             if self.preparing_images.len() >= preparation.capacity() {
                 break;
             }
-            let slot = (self.image_preparation_cursor + offset) % total_slots;
+            let slot = (start + offset) % total_slots;
             let Some(active) = self.active[slot].as_ref() else {
                 continue;
             };

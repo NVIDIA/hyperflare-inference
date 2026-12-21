@@ -385,7 +385,6 @@ impl Inputs {
                     );
                 }
                 if let Some(raw_input) = raw_rgb_input {
-                    crate::frontend::images::packing::validate_raw_rgb_vision_contract(config)?;
                     if raw_input.elements == 0 || raw_input.elements % 16 != 0 {
                         return Err(
                             "vision_raw_rgb buffer size must be a positive multiple of 16 bytes"
@@ -421,6 +420,24 @@ impl Inputs {
                 return Err(
                     "vision catalog cannot mix raw-RGB and CPU-preprocessed vision graphs".into(),
                 );
+            }
+            if saw_raw_vision {
+                crate::frontend::images::packing::validate_raw_rgb_vision_contract(config)?;
+                let diffusion_uses_vision = config.contract.graphs.iter().any(|g| {
+                    g.kind == crate::model::contract::GraphOperation::DiffusionEncode
+                        && g.inputs.iter().any(|b| {
+                            matches!(
+                                b.source,
+                                ValueSource::ImageFeatureSlot | ValueSource::ImageTensor
+                            )
+                        })
+                });
+                if diffusion_uses_vision {
+                    return Err(
+                        "raw-RGB vision graphs are not supported on diffusion image-editing cores"
+                            .into(),
+                    );
+                }
             }
         }
         let core_parameter_capacity = if graphs

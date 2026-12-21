@@ -7693,6 +7693,113 @@ fn vision_raw_rgb_capacity_resolves_semantically_by_binding_and_takes_minimum() 
 }
 
 #[test]
+fn start_image_preparation_dispatches_all_ready_slots_in_one_pass() {
+    use crate::frontend::images::{
+        ImageInput, ImageLimits, ImageProcessor, ImageSettings, ImageSource,
+        PatchMergeImageSettings, PreparedImageInput, RgbImage,
+    };
+
+    for (total_slots, initial_cursor) in [(4usize, 0usize), (8, 0), (8, 5)] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_active = total_slots;
+        fixture.config.limits.request_slots = total_slots;
+        fixture.config.limits.pages = (total_slots * 8) as u32;
+        fixture.config.limits.snapshots = (total_slots * 4) as u32;
+        fixture.config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: total_slots,
+            features_per_request: 64,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+            patch_features: 588,
+        };
+        fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+            include_str!("../../../tests/support/contracts/qwen38.json"),
+        )
+        .unwrap()
+        .frontend;
+        let processor = Arc::new(
+            ImageProcessor::load(
+                ImageSettings::PatchMerge(PatchMergeImageSettings {
+                    patch_size: 14,
+                    min_pixels: 28 * 28,
+                    max_pixels: 224 * 224,
+                    image_mean: [0.5, 0.5, 0.5],
+                    image_std: [0.5, 0.5, 0.5],
+                    image_token: "<|image_pad|>".into(),
+                    start_token: "<|vision_start|>".into(),
+                    end_token: "<|vision_end|>".into(),
+                }),
+                ImageLimits::default(),
+            )
+            .unwrap(),
+        );
+        let pixels = Arc::new(RgbImage::new(112, 112, vec![33; 112 * 112 * 3]).unwrap());
+        let descriptor = PreparedImageInput::new(
+            ImageInput {
+                description: processor.describe_image(&pixels).unwrap(),
+                source: ImageSource::Decoded(pixels),
+            },
+            10..26,
+            0..16,
+            processor.clone(),
+        );
+
+        let (sender, receiver) = mpsc::channel();
+        let mut batch = Vec::with_capacity(total_slots);
+        let mut _gens = Vec::with_capacity(total_slots);
+        for i in 0..total_slots {
+            let (mut req, generation) = fixture.incoming(vec![i as u32; 30], 4);
+            req.prompt.conditioned_inputs = vec![descriptor.clone()];
+            batch.push(req);
+            _gens.push(generation);
+        }
+        sender.send(WorkerMessage::Text(batch)).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        worker.queue_capacity = total_slots;
+        // Admit all requests while image_preparation is None so none are dispatched yet.
+        for _ in 0..total_slots * 2 {
+            if worker.active.iter().flatten().count() >= total_slots {
+                break;
+            }
+            let _ = worker.admit().unwrap();
+        }
+        assert_eq!(worker.active.iter().flatten().count(), total_slots);
+
+        // Attach a channel-backed pool with capacity >= total_slots and no worker thread so we
+        // can inspect every job dispatched by a SINGLE start_image_preparation() call.
+        let (job_tx, job_rx) = mpsc::sync_channel::<ImagePreparationJob>(total_slots + 4);
+        let (_res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(total_slots + 4);
+        worker.image_preparation = Some(ImagePreparation {
+            sender: Some(job_tx),
+            receiver: Some(res_rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            capacity: total_slots + 4,
+        });
+        worker.image_preparation_cursor = initial_cursor;
+
+        assert!(worker.start_image_preparation().unwrap());
+        let mut dispatched = Vec::new();
+        while let Ok((handle, _, _, _)) = job_rx.try_recv() {
+            dispatched.push(handle.slot as usize);
+        }
+        assert_eq!(
+            dispatched.len(),
+            total_slots,
+            "expected all {total_slots} ready slots dispatched in one pass from cursor {initial_cursor}, got {dispatched:?}"
+        );
+        let expected: Vec<usize> = (0..total_slots)
+            .map(|o| (initial_cursor + o) % total_slots)
+            .collect();
+        assert_eq!(dispatched, expected);
+        assert_eq!(worker.preparing_images.len(), total_slots);
+        assert_eq!(worker.image_preparation_cursor, initial_cursor);
+    }
+}
+
+#[test]
 fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampling() {
     use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
     use crate::frontend::images::{

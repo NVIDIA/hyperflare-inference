@@ -4052,6 +4052,30 @@ fn batched_vision_catalog_validation_upload_batch_and_gpu_raw_packing() {
         );
     }
 
+    // Raw-RGB Vision graphs must be rejected when diffusion image-editing is declared.
+    let mut omni_cfg = cfg.clone();
+    omni_cfg.contract.graphs.push(GraphContract {
+        graph: "diffusion_encode".into(),
+        kind: GraphOperation::DiffusionEncode,
+        state_rows_per_request: 1,
+        inputs: vec![ValueBinding {
+            buffer: "vision_feature_slot".into(),
+            source: ValueSource::ImageFeatureSlot,
+            indexing: InputIndexing::Scalar,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        }],
+        state: vec![],
+        tuned_bindings: vec![],
+        pending_token: None,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        outputs: vec![],
+    });
+    assert!(Inputs::new(&omni_cfg, &m).is_err());
+
     // Pack 2 images (27 bytes + 12 bytes -> second aligned to offset 32, total 44 <= 64).
     let raw0 = RawPreparedImage {
         rgb: Arc::clone(&rgb0),
