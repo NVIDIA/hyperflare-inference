@@ -392,7 +392,11 @@ metadata): out-of-domain executions never overwrite an existing in-domain or
 restored estimate, never trigger sibling clamping or stale-marking, never
 trigger funded `RefreshStart`, and never persist; per-lane token-under-filled
 tails (`active_tokens < min(active_lanes * min(width, drafts + 1), target_tokens)`)
-never pull down a fuller-token estimate or restored prior; persistence across all
+never pull down a fuller-token estimate or restored prior and never trigger
+funded `RefreshStart` (`RefreshStart` requires both
+`active_lanes > prev_speculative_batch(batch)` and
+`active_tokens >= min(active_lanes * min(width, drafts + 1), target_tokens)`);
+persistence across all
 speculative batches (including `batch == 1` and catalogs whose minimum batch
 exceeds `1`) requires an in-domain, near-full (`>= 80%` active lanes and full
 active-cohort tokens `active_tokens >= min(active_lanes * min(width, drafts + 1), target_tokens)`)

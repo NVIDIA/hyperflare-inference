@@ -1464,6 +1464,19 @@ impl ActionCosts {
         active_lanes > self.prev_speculative_batch(batch)
     }
 
+    /// True when `active_lanes` belongs to `key.batch`'s prepared batch domain and
+    /// `active_tokens` meets `key`'s effective-width cohort token target so a funded
+    /// `RefreshStart` probe will not be discarded by `token_underfilled_lower`.
+    pub(super) fn spec_in_refresh_domain(
+        &self,
+        key: Key,
+        active_lanes: usize,
+        active_tokens: usize,
+    ) -> bool {
+        self.spec_in_batch_domain(key.batch, active_lanes)
+            && active_tokens >= spec_cohort_target_tokens(key, active_lanes)
+    }
+
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
     fn spec_is_full_for_persistence(&self, key: Key, lanes: usize, tokens: usize) -> bool {
         spec_is_full_for_persistence_with_prev(key, self.prev_speculative_batch(key.batch), lanes, tokens)
@@ -2742,6 +2755,7 @@ impl ActionCosts {
                 let tokens = step
                     .lanes
                     .iter()
+                    .take(lanes)
                     .map(|lane| lane.tokens)
                     .sum::<usize>()
                     .min(spec_cohort_target_tokens(key, lanes));

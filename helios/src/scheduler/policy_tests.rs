@@ -16049,3 +16049,135 @@ fn refresh_skips_out_of_domain_speculative_batches_until_concurrency_enters_doma
         "refreshed B=4 shape must not re-enter RefreshStart on the next C=3 step"
     );
 }
+
+#[test]
+fn refresh_skips_token_underfilled_speculative_cohorts_until_offered_tokens_meet_target() {
+    let mut s = engine(4, true);
+    let h0 = add(&mut s, 1, 64, 4096);
+    ready(&mut s, &[h0]);
+    for batch in [1usize, 2, 4] {
+        for width in [1usize, 2, 4, 8] {
+            set_cost(
+                &mut s,
+                GraphKind::Speculative,
+                batch,
+                width,
+                (batch as u64 * 4 + width as u64) * MS,
+            );
+        }
+        set_cost(&mut s, GraphKind::Decode, batch, 1, (batch as u64 * 20) * MS);
+    }
+
+    // Advance past TTL, keep B=1 W=1 and all Decode shapes fresh, and leave wider
+    // B=1 speculative shapes (W=2, 4, 8) stale.
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(s.now_ns + ttl + MS).unwrap();
+    set_cost(&mut s, GraphKind::Speculative, 1, 1, 5 * MS);
+    for batch in [1usize, 2, 4] {
+        set_cost(&mut s, GraphKind::Decode, batch, 1, (batch as u64 * 20) * MS);
+    }
+
+    // With synchronous grammar decoding active on h0 (no async grammar graph),
+    // speculative_tokens returns 1 regardless of width. C=1 is inside B=1's batch
+    // domain, but offered tokens (1) fall below spec_cohort_target_tokens (2, 4, 8),
+    // so RefreshStart must skip stale wider B=1 shapes rather than dispatching probes
+    // that token_underfilled_lower would discard.
+    s.set_grammar_constrained(h0, true).unwrap();
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let sync_grammar_plan = s.plan().unwrap();
+    assert_eq!(sync_grammar_plan.origin, PlanOrigin::Ordinary);
+    assert_eq!(sync_grammar_plan.batch_capacity, 1);
+
+    // Clearing the synchronous grammar constraint restores full offered tokens on h0,
+    // allowing RefreshStart to probe and clear a stale wider B=1 speculative shape.
+    s.set_grammar_constrained(h0, false).unwrap();
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let unrestricted_plan = s.plan().unwrap();
+    let b1_refreshed = match unrestricted_plan.origin {
+        PlanOrigin::RefreshStart(key)
+            if key.kind == GraphKind::Speculative && key.batch == 1 && key.tokens > 1 =>
+        {
+            key
+        }
+        other => panic!(
+            "expected RefreshStart on wider B=1 speculative shape once full tokens are offered, got {other:?}"
+        ),
+    };
+    let b1_prior_ns = s.costs.duration_for_spec_bin(b1_refreshed, 0).unwrap();
+    let b1_faster_ns = (b1_prior_ns / 2).max(MS);
+    let fence1 = Fence(s.submitted.0 + 1);
+    s.commit(&unrestricted_plan, fence1).unwrap();
+    s.advance_to(s.now_ns + b1_faster_ns).unwrap();
+    let b1_accepted = b1_refreshed.drafts.min(b1_refreshed.tokens.saturating_sub(1));
+    complete_timed(&mut s, &unrestricted_plan, fence1, b1_accepted, true, gpu_time(b1_faster_ns));
+    assert!(
+        s.costs.is_fresh_for_spec_bin(b1_refreshed, 0),
+        "full-token B=1 RefreshStart probe must clear staleness on {b1_refreshed:?}"
+    );
+
+    // Multi-lane near-EOS cohort: C=3 enters B=4's batch domain (3 > prev_batch(4)=2),
+    // while h2 has only 2 remaining output tokens. Keep B=1, B=2, B=4 W=1/2, and Decode
+    // shapes fresh so only B=4 W=4 and W=8 are stale (cohort targets 12 and 24).
+    let h1 = add(&mut s, 2, 64, 4096);
+    let h2 = add(&mut s, 3, 64, 4096);
+    ready(&mut s, &[h1, h2]);
+    let h2_generated = s.request(h2).unwrap().generated_tokens;
+    s.request_mut(h2).unwrap().max_new_tokens = h2_generated + 2;
+
+    s.advance_to(s.now_ns + ttl + MS).unwrap();
+    for batch in [1usize, 2] {
+        for width in [1usize, 2, 4, 8] {
+            set_cost(
+                &mut s,
+                GraphKind::Speculative,
+                batch,
+                width,
+                (batch as u64 * 4 + width as u64) * MS,
+            );
+        }
+    }
+    for width in [1usize, 2] {
+        set_cost(&mut s, GraphKind::Speculative, 4, width, (16 + width as u64) * MS);
+    }
+    for batch in [1usize, 2, 4] {
+        set_cost(&mut s, GraphKind::Decode, batch, 1, (batch as u64 * 20) * MS);
+    }
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+
+    // Offered tokens are [4, 4, 2] = 10 < 12 for B=4 W=4 and [8, 8, 2] = 18 < 24 for B=4 W=8,
+    // so RefreshStart must skip stale B=4 W=4/8 shapes.
+    let near_eos_plan = s.plan().unwrap();
+    assert_eq!(near_eos_plan.origin, PlanOrigin::Ordinary);
+
+    // Once h2 has sufficient remaining output budget to offer full width, RefreshStart
+    // dispatches a stale B=4 W=4/8 probe and clears staleness on a faster completion.
+    s.request_mut(h2).unwrap().max_new_tokens = 4096;
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let full_c3_plan = s.plan().unwrap();
+    let b4_refreshed = match full_c3_plan.origin {
+        PlanOrigin::RefreshStart(key)
+            if key.kind == GraphKind::Speculative && key.batch == 4 && key.tokens >= 4 =>
+        {
+            key
+        }
+        other => panic!(
+            "expected RefreshStart on stale B=4 W>=4 shape once offered tokens meet cohort target, got {other:?}"
+        ),
+    };
+    assert_eq!(full_c3_plan.step.lanes.len(), 3);
+    assert_eq!(
+        full_c3_plan.step.lanes.iter().map(|lane| lane.tokens).sum::<usize>(),
+        3 * b4_refreshed.tokens.min(b4_refreshed.drafts + 1)
+    );
+    let b4_prior_ns = s.costs.duration_for_spec_bin(b4_refreshed, 0).unwrap();
+    let b4_faster_ns = (b4_prior_ns / 2).max(MS);
+    let fence2 = Fence(s.submitted.0 + 1);
+    s.commit(&full_c3_plan, fence2).unwrap();
+    s.advance_to(s.now_ns + b4_faster_ns).unwrap();
+    let b4_accepted = b4_refreshed.drafts.min(b4_refreshed.tokens.saturating_sub(1));
+    complete_timed(&mut s, &full_c3_plan, fence2, b4_accepted, true, gpu_time(b4_faster_ns));
+    assert!(
+        s.costs.is_fresh_for_spec_bin(b4_refreshed, 0),
+        "full-token C=3 B=4 RefreshStart probe must clear staleness on {b4_refreshed:?}"
+    );
+}

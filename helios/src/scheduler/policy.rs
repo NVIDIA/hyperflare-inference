@@ -4159,15 +4159,27 @@ impl RequestScheduler {
                     }
                     if candidate.kind == GraphKind::Speculative {
                         let bin = self.active_spec_bin_for_mask(candidate.mask);
-                        if !self.costs.spec_in_batch_domain(
-                                candidate.batch,
-                                candidate.mask.count_ones() as usize,
-                            )
+                        let active_lanes = candidate.mask.count_ones() as usize;
+                        if !self.costs.spec_in_batch_domain(target.batch, active_lanes)
                             || (candidate.cost_key() == ordinary.cost_key()
                                 && Some(bin) == ordinary_spec_bin)
                             || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
                             || self.costs.is_fresh_for_spec_bin(target, bin)
                         {
+                            return false;
+                        }
+                        let active_tokens = if candidate.packed_token_capacity != 0 {
+                            let lengths = self.candidate_round_lengths(candidate);
+                            bits(candidate.mask).map(|slot| lengths[slot]).sum::<usize>()
+                        } else {
+                            bits(candidate.mask)
+                                .map(|slot| {
+                                    let r = self.slots[slot].request.as_ref().unwrap();
+                                    self.lane_tokens(r, GraphKind::Speculative, candidate.capacity)
+                                })
+                                .sum::<usize>()
+                        };
+                        if !self.costs.spec_in_refresh_domain(target, active_lanes, active_tokens) {
                             return false;
                         }
                     }
