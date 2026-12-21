@@ -71,7 +71,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 `ring`-backed `rustls` TLS stack and Tokio/Tonic/Ratatui dependencies).
 
 - **Single-prefix pure-orchestrator trunk and direct full-context forks:**
-  Session creation declares all tools once at token 0 (`explore`, `modify`,
+  Session creation declares all tools once at token 0 (`scout`, `modify`,
   `race`, `read`, `edit`, `write`, `shell`, `finish`, plus `view_image` and
   `finish.image_pins` when `GetCapabilities.supports_vision == true`). `flare-code` enables
   `ToolDefinition.strict = true` (and grammar-constrained compaction) only when
@@ -85,20 +85,20 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   dispatch rejects out-of-scope tool calls with explicit error messages. Per-turn
   `TOOL_CHOICE_ALLOWED` subsets restrict callable tools without invalidating
   token 0:
-  - Main trunk (`allowed_tools = ["explore", "modify", "race"]`,
+  - Main trunk (`allowed_tools = ["scout", "modify", "race"]`,
     `require_tool_call = false`): answers non-repository questions directly and
     orchestrates repository work through three fork tools (each string prompt
     argument is strict-grammar bounded at `maxLength: 600` characters so trunk
     delegation stays concise rather than duplicating inherited KV context):
-    - `explore(question)`: forks the live trunk continuation directly
+    - `scout(question)`: forks the live trunk continuation directly
       (`require_exact_prefix = true`, `allowed_tools = ["read", "shell",
       "finish"]`, `require_tool_call = true`) inside a kernel-enforced read-only
       bind mount over the repository source tree (with only `target/` writable
       via a discarded per-worker overlay so test builds still run without
-      mutating source files). Multiple `explore` calls in
+      mutating source files). Multiple `scout` calls in
       one turn run concurrently off the same trunk continuation and return
-      `{success, summary}` (a rich, self-contained summary so the main thread
-      does not need entire raw file contents) plus verbatim disk-hydrated
+      `{success, summary}` (a rapid, actionable field report so the main thread
+      does not need raw file contents) plus verbatim disk-hydrated
       `pins`.
     - `modify(task, persist_all?)`: forks the live trunk continuation directly
       (`require_exact_prefix = true`, `allowed_tools = ["read", "edit",
@@ -158,10 +158,10 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   on the 4th without capping distinct progress), per-file redundant and
   micro-read guards (counting consecutive redundant-read rounds at most once
   per parallel batch and resetting on fresh progress or workspace mutation),
-  read-only `explore` write-attempt and consecutive no-op shell guards
+  read-only `scout` write-attempt and consecutive no-op shell guards
   (redirecting and cleanly ending transactions that attempt source writes or
   grammar-steered probe loops instead of calling `finish`), a stream error, or
-  context compaction. No round cap, time cap, or batch concurrency cap applies, so a turn issues any number of concurrent `explore`, `modify`,
+  context compaction. No round cap, time cap, or batch concurrency cap applies, so a turn issues any number of concurrent `scout`, `modify`,
   or race attempts. Fork activation deltas embed the active transaction scope
   on both single and parallel calls and number every sibling call so chat
   templates that omit `tool_call_id` route each fork unambiguously. When `exec` specifies `--output-schema` or
@@ -194,9 +194,11 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   dimension/size metadata, allowing workers to iterate over screenshots
   ephemerally and promote only final visual artifacts to the main thread.
 - **Zero-duplication trunk-to-fork KV sharing and bounded continuation
-  lifetimes:** Every `explore`, `modify`, and `race` fork branches directly from
-  the trunk's live post-tool-call continuation via a short `ToolResult`
-  activation delta inside the same user turn, keeping full conversation history,
+  lifetimes:** Every `scout`, `modify`, and `race` fork branches directly from
+  the trunk's live post-tool-call continuation via a concise `ToolResult`
+  transaction status (`ACTIVE READ-ONLY TRANSACTION`, `ACTIVE EDIT TRANSACTION`,
+  or `ACTIVE RACE TRANSACTION`) followed by a trailing `Role::User` sub-mission
+  prompt, keeping full conversation history,
   tool results, hydrated pins, and current-turn reasoning intact in KV cache
   with zero duplicate worker base lineages. Workers eagerly delete their
   previous intermediate continuation via `DeleteContinuation` on every round and
@@ -255,7 +257,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   twelve rows — its header stays pinned above an `… N earlier row(s)` row and
   the newest body rows — and its diff preview is cut to the card bound with a
   single `… N more diff lines` row, so settling never makes a card taller.
-  Every `Explore` and `Modify` task — whether single or parallel — attaches its
+  Every `Scout` and `Modify` task — whether single or parallel — attaches its
   worker lane directly to its own task card header and gets an independent
   bounded scroll window (`7` body rows per running task, scaling evenly across
   3+ concurrent tasks to stay simultaneously visible, with live `shell` output
@@ -296,7 +298,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   steers render above the composer and can be pulled back into an empty composer
   with `Up` to edit or clear before delivery. During trunk streaming, a steer
   cancels the in-flight generation and restarts from the active continuation
-  with exact KV prefix reuse. During forked transactions (`explore`, `modify`,
+  with exact KV prefix reuse. During forked transactions (`scout`, `modify`,
   or `race`, including parallel fan-out), the steer broadcasts to every active
   worker—cancelling in-flight worker streams or injecting at the next tool
   boundary while skipping unstarted calls in the same tool batch—and when

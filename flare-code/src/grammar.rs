@@ -5,7 +5,7 @@
 
 //! Single immutable session tool catalog and grammar-only `TOOL_CHOICE_ALLOWED` subsets.
 //!
-//! All 8 tools (`explore`, `modify`, `race`, `read`, `edit`, `write`, `shell`, `finish`) are
+//! All 8 tools (`scout`, `modify`, `race`, `read`, `edit`, `write`, `shell`, `finish`) are
 //! declared once at session creation with byte-identical `parameters_json`. Per-turn
 //! `TOOL_CHOICE_ALLOWED` allowlists restrict callable tools strictly in the speculative grammar
 //! and output validator without modifying token 0, enabling zero-duplication KV prefix sharing
@@ -21,23 +21,23 @@ use crate::proto::{
 };
 
 /// Callable tools on the main orchestrator trunk.
-pub const MAIN_ALLOWED_TOOLS: &[&str] = &["explore", "modify", "race"];
-/// Callable tools inside an `explore` (read-only isolated overlay) fork on text-only cores.
-pub const EXPLORE_ALLOWED_TOOLS: &[&str] = &["read", "shell", "finish"];
-/// Callable tools inside an `explore` fork on vision-capable cores.
-pub const EXPLORE_VISION_ALLOWED_TOOLS: &[&str] = &["read", "view_image", "shell", "finish"];
+pub const MAIN_ALLOWED_TOOLS: &[&str] = &["scout", "modify", "race"];
+/// Callable tools inside a `scout` (read-only isolated overlay) fork on text-only cores.
+pub const SCOUT_ALLOWED_TOOLS: &[&str] = &["read", "shell", "finish"];
+/// Callable tools inside a `scout` fork on vision-capable cores.
+pub const SCOUT_VISION_ALLOWED_TOOLS: &[&str] = &["read", "view_image", "shell", "finish"];
 /// Callable tools inside a `modify` or `race` (read-write isolated overlay) fork on text-only cores.
 pub const MODIFY_ALLOWED_TOOLS: &[&str] = &["read", "edit", "write", "shell", "finish"];
 /// Callable tools inside a `modify` or `race` fork on vision-capable cores.
 pub const MODIFY_VISION_ALLOWED_TOOLS: &[&str] =
     &["read", "view_image", "edit", "write", "shell", "finish"];
 
-/// Returns the `explore` worker allowlist for the connected core's capabilities.
-pub fn explore_allowed_tools(capabilities: &CapabilitiesResponse) -> &'static [&'static str] {
+/// Returns the `scout` worker allowlist for the connected core's capabilities.
+pub fn scout_allowed_tools(capabilities: &CapabilitiesResponse) -> &'static [&'static str] {
     if capabilities.supports_vision {
-        EXPLORE_VISION_ALLOWED_TOOLS
+        SCOUT_VISION_ALLOWED_TOOLS
     } else {
-        EXPLORE_ALLOWED_TOOLS
+        SCOUT_ALLOWED_TOOLS
     }
 }
 
@@ -76,19 +76,19 @@ fn object_schema(properties: Vec<(&str, Value)>) -> Value {
     Value::Object(root)
 }
 
-/// Hard character ceiling enforced by strict grammar on transaction labels (`explore.question`,
+/// Hard character ceiling enforced by strict grammar on transaction labels (`scout.question`,
 /// `modify.task`, `race.task`). Transactions run in your exact live context, so only a brief
 /// scope label is needed.
 pub const MAX_FORK_PROMPT_CHARS: usize = 600;
 
-fn static_explore_schema() -> Value {
+fn static_scout_schema() -> Value {
     object_schema(vec![(
         "question",
         json!({
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_FORK_PROMPT_CHARS,
-            "description": "Brief 1-2 sentence focused question or scope (max 600 chars) — opens a fast, read-only transaction sharing your live context to gather information and return a rich summary plus targeted pins while keeping raw reads off the main thread. Liberally emit multiple focused explore calls in one turn to investigate independent files, modules, or questions concurrently."
+            "description": "Concise 1-2 sentence orientation request (max 600 chars). The scout inherits your entire live conversation (user request and prior findings), so never restate context—just ask for the specific files, interfaces, or layout facts to retrieve, then move straight to modify."
         }),
     )])
 }
@@ -101,7 +101,7 @@ fn static_modify_schema() -> Value {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": MAX_FORK_PROMPT_CHARS,
-                "description": "High-level 1-2 sentence direction and goal (max 600 chars) — inherits your live context, and the transaction reads any full source files it needs and works out the exact edits on its own."
+                "description": "Concise 1-2 sentence objective (max 600 chars). The builder inherits your entire live conversation (the user's full request and every prior scout brief/pin), so never overexplain, repeat context, or prescribe line-by-line fixes—trust it to read all needed files, diagnose details, implement, and verify."
             }),
         ),
         (
@@ -260,14 +260,14 @@ fn static_finish_schema(supports_vision: bool) -> Value {
             "success",
             json!({
                 "type": "boolean",
-                "description": "True once the transaction's goal is achieved (for modify/race: edits complete and verified; for explore: question answered); false otherwise."
+                "description": "True once the transaction's goal is achieved (for modify/race: edits complete and verified; for scout: intelligence retrieved and synthesized); false otherwise."
             }),
         ),
         (
             "summary",
             json!({
                 "type": "string",
-                "description": "For explore: a rich, self-contained summary (exact file paths, symbols, types, signatures, invariants, line numbers) so the main thread gets complete technical context without raw files. For modify/race: a concise summary of edits made, APIs added/updated, and verification results (or concrete failure reason)."
+                "description": "For scout: a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) delivering actionable intelligence so the main thread never needs a follow-up scout or raw file dump. For modify/race: a crisp authoritative summary of edits made, APIs added/updated, and verification results (or concrete failure reason)."
             }),
         ),
         (
@@ -324,22 +324,22 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
     let vision = capabilities.supports_vision;
     let mut defs = vec![
         ToolDefinition {
-            name: "explore".into(),
+            name: "scout".into(),
             description: if vision {
-                "Open a fast, isolated read-only transaction (`read`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to gather information or inspect images while keeping raw reads off the main thread; returns a rich, self-contained summary plus targeted disk-hydrated pins and optional visual image pins. Liberally fan out multiple focused `explore` calls in one turn to research independent areas concurrently.".into()
+                "Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `view_image`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts or inspect images and return actionable intelligence plus targeted pins and optional visual image pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).".into()
             } else {
-                "Open a fast, isolated read-only transaction (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to gather information while keeping raw reads and command output off the main thread; returns a rich, self-contained summary plus targeted disk-hydrated pins. Liberally fan out multiple focused `explore` calls in one turn to research independent areas concurrently.".into()
+                "Dispatch a rapid, surgical read-only information-retrieval and synthesis scout (`read`, `shell`, `finish`; source tree mounted read-only) sharing your live KV prefix to retrieve specific facts and return actionable intelligence plus targeted pins. Batch independent questions into one parallel `scout` round, then delegate implementation to `modify` (leave prototyping, coding, and verification to `modify`).".into()
             },
-            parameters_json: serde_json::to_string(&static_explore_schema())
-                .expect("serialize explore schema"),
+            parameters_json: serde_json::to_string(&static_scout_schema())
+                .expect("serialize scout schema"),
             strict,
         },
         ToolDefinition {
             name: "modify".into(),
             description: if vision {
-                "Open an isolated copy-on-write edit transaction (`read`, `view_image`, `edit`, `write`, `shell`, `finish`) with your full live context to read, visually inspect, edit, and verify changes. By default (`persist_all` false/null), commits only eligible non-ignored source files (3-way merged across parallel `modify` calls; gitignored files, `.git/`, and build caches are discarded; overlapping edits emit conflict markers). Set `persist_all: true` ONLY on a single `modify` call (combining it with multiple `modify` calls in one turn returns an error) to apply the accepted worktree as-is — e.g., for git operations (`git init`/`commit`), writing gitignored files (`.env`), or producing final build/bundle artifacts (`dist/`, `build/`) for the user. Optional `image_pins` expand final artifacts visually.".into()
+                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `view_image`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, inspects artifacts visually, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. By default (`persist_all` false/null), commits only eligible non-ignored source files (3-way merged across parallel `modify` calls; gitignored files, `.git/`, and build caches are discarded; overlapping edits emit conflict markers). Set `persist_all: true` ONLY on a single `modify` call (combining it with multiple `modify` calls in one turn returns an error) to apply the accepted worktree as-is — e.g., for git operations (`git init`/`commit`), writing gitignored files (`.env`), or producing final build/bundle artifacts (`dist/`, `build/`) for the user. Optional `image_pins` expand final artifacts visually.".into()
             } else {
-                "Open an isolated copy-on-write edit transaction (`read`, `edit`, `write`, `shell`, `finish`) with your full live context to read, edit, and verify changes. By default (`persist_all` false/null), commits only eligible non-ignored source files (3-way merged across parallel `modify` calls; gitignored files, `.git/`, and build caches are discarded; overlapping edits emit conflict markers). Set `persist_all: true` ONLY on a single `modify` call (combining it with multiple `modify` calls in one turn returns an error) to apply the accepted worktree as-is — e.g., for git operations (`git init`/`commit`), writing gitignored files (`.env`), or producing final build/bundle artifacts (`dist/`, `build/`) for the user.".into()
+                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. By default (`persist_all` false/null), commits only eligible non-ignored source files (3-way merged across parallel `modify` calls; gitignored files, `.git/`, and build caches are discarded; overlapping edits emit conflict markers). Set `persist_all: true` ONLY on a single `modify` call (combining it with multiple `modify` calls in one turn returns an error) to apply the accepted worktree as-is — e.g., for git operations (`git init`/`commit`), writing gitignored files (`.env`), or producing final build/bundle artifacts (`dist/`, `build/`) for the user.".into()
             },
             parameters_json: serde_json::to_string(&static_modify_schema())
                 .expect("serialize modify schema"),
@@ -520,9 +520,9 @@ mod tests {
         )
         .unwrap();
         assert!(finish_vision["properties"].get("image_pins").is_some());
-        assert!(explore_allowed_tools(&vc).contains(&"view_image"));
+        assert!(scout_allowed_tools(&vc).contains(&"view_image"));
         assert!(modify_allowed_tools(&vc).contains(&"view_image"));
-        assert!(!explore_allowed_tools(&c).contains(&"view_image"));
+        assert!(!scout_allowed_tools(&c).contains(&"view_image"));
         assert!(!modify_allowed_tools(&c).contains(&"view_image"));
         let non_spec_tools = build_session_tool_definitions(&caps(true, false));
         assert!(non_spec_tools.iter().all(|t| !t.strict));
@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "explore", "modify", "race", "read", "edit", "write", "shell", "finish"
+                "scout", "modify", "race", "read", "edit", "write", "shell", "finish"
             ]
         );
 
@@ -556,20 +556,20 @@ mod tests {
                     );
                 }
             }
-            if matches!(a.name.as_str(), "explore" | "modify" | "race") {
-                let key = if a.name == "explore" { "question" } else { "task" };
+            if matches!(a.name.as_str(), "scout" | "modify" | "race") {
+                let key = if a.name == "scout" { "question" } else { "task" };
                 assert_eq!(props[key]["maxLength"], json!(MAX_FORK_PROMPT_CHARS));
             }
         }
 
         let trunk = allowed_tool_choice(MAIN_ALLOWED_TOOLS, false);
         assert_eq!(trunk.mode, ToolChoiceMode::ToolChoiceAllowed as i32);
-        assert_eq!(trunk.allowed_tools, vec!["explore", "modify", "race"]);
+        assert_eq!(trunk.allowed_tools, vec!["scout", "modify", "race"]);
         assert!(!trunk.require_tool_call);
 
-        let explore = allowed_tool_choice(EXPLORE_ALLOWED_TOOLS, true);
-        assert_eq!(explore.allowed_tools, vec!["read", "shell", "finish"]);
-        assert!(explore.require_tool_call);
+        let scout = allowed_tool_choice(SCOUT_ALLOWED_TOOLS, true);
+        assert_eq!(scout.allowed_tools, vec!["read", "shell", "finish"]);
+        assert!(scout.require_tool_call);
 
         let modify = allowed_tool_choice(MODIFY_ALLOWED_TOOLS, true);
         assert_eq!(

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Structured orchestration helpers for `explore`, `modify`, and `race` forked workers,
+//! Structured orchestration helpers for `scout`, `modify`, and `race` forked workers,
 //! disk-hydrated `pins`, unified diff formatting, and `85%` context compaction.
 
 use std::collections::BTreeSet;
@@ -36,7 +36,8 @@ pub const MIN_KEPT_REASONING_CHARS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForkKind {
-    Explore,
+    #[serde(alias = "explore")]
+    Scout,
     Modify,
     Race,
 }
@@ -44,7 +45,7 @@ pub enum ForkKind {
 impl ForkKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Explore => "Explore",
+            Self::Scout => "Scout",
             Self::Modify => "Modify",
             Self::Race => "Race",
         }
@@ -62,9 +63,9 @@ pub struct WorkerReturn {
     pub image_pins: Vec<ImagePin>,
 }
 
-/// Complete outcome of executing one `explore(question)` call or `/btw <question>` command.
+/// Complete outcome of executing one `scout(question)` call or `/btw <question>` command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExploreResult {
+pub struct ScoutResult {
     pub question: String,
     pub success: bool,
     pub summary: String,
@@ -78,17 +79,17 @@ pub struct ExploreResult {
     pub formatted: String,
 }
 
-/// Parses `{"question": "..."}` arguments for `explore`.
-pub fn parse_explore_args(arguments_json: &str) -> Result<String, String> {
+/// Parses `{"question": "..."}` arguments for `scout`.
+pub fn parse_scout_args(arguments_json: &str) -> Result<String, String> {
     #[derive(Deserialize)]
-    struct ExploreArgs {
+    struct ScoutArgs {
         question: String,
     }
-    let parsed: ExploreArgs = serde_json::from_str(arguments_json)
-        .map_err(|err| format!("invalid explore arguments: {err}"))?;
+    let parsed: ScoutArgs = serde_json::from_str(arguments_json)
+        .map_err(|err| format!("invalid scout arguments: {err}"))?;
     let trimmed = parsed.question.trim();
     if trimmed.is_empty() {
-        return Err("explore question must not be empty".into());
+        return Err("scout question must not be empty".into());
     }
     Ok(trimmed.to_owned())
 }
@@ -280,19 +281,19 @@ pub fn format_pins_block(pins: &[HydratedPin], dropped: usize) -> String {
     out
 }
 
-/// Formats one `explore` worker outcome returned to the main trunk.
-pub fn format_explore_output(
+/// Formats one `scout` worker outcome returned to the main trunk.
+pub fn format_scout_output(
     success: bool,
     summary: &str,
     pins: &[HydratedPin],
     dropped_pins: usize,
 ) -> String {
-    format_explore_output_with_images(success, summary, pins, dropped_pins, &[], 0)
+    format_scout_output_with_images(success, summary, pins, dropped_pins, &[], 0)
 }
 
-/// Formats one `explore` worker outcome returned to the main trunk, including companion metadata
+/// Formats one `scout` worker outcome returned to the main trunk, including companion metadata
 /// for any disk-hydrated visual `image_pins`.
-pub fn format_explore_output_with_images(
+pub fn format_scout_output_with_images(
     success: bool,
     summary: &str,
     pins: &[HydratedPin],
@@ -449,9 +450,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_explore_modify_race_and_worker_return_json() {
+    fn parses_scout_modify_race_and_worker_return_json() {
         assert_eq!(
-            parse_explore_args(r#"{"question":"Where is auth?"}"#).unwrap(),
+            parse_scout_args(r#"{"question":"Where is auth?"}"#).unwrap(),
             "Where is auth?"
         );
         assert_eq!(

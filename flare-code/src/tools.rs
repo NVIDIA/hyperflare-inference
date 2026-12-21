@@ -383,7 +383,7 @@ pub struct OverlayMountSpec {
     pub upper_dir: PathBuf,
     pub work_dir: PathBuf,
     pub merged_dir: PathBuf,
-    /// When true (`explore` forks), bind-mount `lower_dir` read-only inside the private mount
+    /// When true (`scout` forks), bind-mount `lower_dir` read-only inside the private mount
     /// namespace so shell commands cannot mutate source files while keeping `target/` writable
     /// inside an isolated per-worker overlay for test/check builds.
     pub read_only: bool,
@@ -524,7 +524,7 @@ impl ToolExecutor {
         self.file_cache.clear();
     }
 
-    /// Dispatches only read-only worker tools (`read`, `view_image`, and `shell`) for `explore` workers.
+    /// Dispatches only read-only worker tools (`read`, `view_image`, and `shell`) for `scout` workers.
     pub async fn execute_readonly_json(
         &mut self,
         call_id: &str,
@@ -540,7 +540,7 @@ impl ToolExecutor {
             }
             other => err_outcome(
                 other,
-                format!("tool {other:?} is not permitted in explore workers (allowed: read, view_image, shell)"),
+                format!("tool {other:?} is not permitted in scout workers (allowed: read, view_image, shell)"),
             ),
         }
     }

@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     AgentEvent, AgentSession, AnswerFormat, ApprovalDecision, ApprovalHandler, ApprovalRequest,
-    BoxFuture, ExploreResult, ForkKind, HarnessError, PendingSteer, SteerChannel, ToolCard,
+    BoxFuture, ForkKind, HarnessError, PendingSteer, ScoutResult, SteerChannel, ToolCard,
     TurnCheckpoint, TurnResult,
     client::{
         DEFAULT_MDNS_DISCOVERY_TIMEOUT, DiscoveredServer, MetricsSnapshot, discover_servers,
@@ -249,7 +249,7 @@ pub enum ToolCardState {
     Failed,
 }
 
-/// Worker lane attached directly to its parent `explore` or `modify` tool card so single-task and
+/// Worker lane attached directly to its parent `scout` or `modify` tool card so single-task and
 /// parallel multi-task transactions render with identical per-task headers and independent scroll
 /// areas.
 #[derive(Clone, Debug)]
@@ -279,7 +279,7 @@ pub struct ToolActivityItem {
     pub worker: Option<ToolWorkerLane>,
 }
 
-/// One worker lane nested inside an active or completed `Explore` / `Modify` / `Race` fork card.
+/// One worker lane nested inside an active or completed `Scout` / `Modify` / `Race` fork card.
 #[derive(Clone, Debug)]
 pub struct ForkWorkerCard {
     pub worker_index: u32,
@@ -287,7 +287,7 @@ pub struct ForkWorkerCard {
     pub tools: Vec<ToolActivityItem>,
 }
 
-/// Live or completed `Explore`, `Modify`, or `Race` fork block rendered inline in the transcript.
+/// Live or completed `Scout`, `Modify`, or `Race` fork block rendered inline in the transcript.
 #[derive(Clone, Debug)]
 pub struct ForkActivityItem {
     pub fork_id: String,
@@ -319,7 +319,7 @@ pub enum TranscriptItem {
     },
     Tool(ToolActivityItem),
     Fork(ForkActivityItem),
-    Probe(ExploreResult),
+    Probe(ScoutResult),
     SystemNote {
         text: String,
         is_warning: bool,
@@ -891,13 +891,13 @@ impl TuiState {
                 if !fork_id.starts_with("btw-") {
                     self.finish_streaming_assistant();
                 }
-                // Attach `explore` and `modify` workers directly to their parent tool cards so
+                // Attach `scout` and `modify` workers directly to their parent tool cards so
                 // 1-task and N-task batches share the exact same unified per-task card layout.
                 if !fork_id.starts_with("btw-")
-                    && matches!(kind, ForkKind::Explore | ForkKind::Modify)
+                    && matches!(kind, ForkKind::Scout | ForkKind::Modify)
                 {
                     let parent_tool = match kind {
-                        ForkKind::Explore => "explore",
+                        ForkKind::Scout => "scout",
                         ForkKind::Modify => "modify",
                         ForkKind::Race => "race",
                     };
@@ -2960,7 +2960,7 @@ fn render_tool_block(lines: &mut Vec<Line<'static>>, layout: &CardLayout<'_>, to
         ToolCardState::Failed => ("✗", p.red),
     };
     let verb = match tool.name.as_str() {
-        "explore" => "Explore",
+        "scout" => "Scout",
         "modify" => "Modify",
         "race" => "Race",
         "read" => "Read",
@@ -3404,7 +3404,7 @@ fn preview_tool_target(name: &str, args_json: &str) -> String {
         return String::new();
     };
     match name {
-        "explore" => val
+        "scout" => val
             .get("question")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -3537,7 +3537,7 @@ fn commit_rows<B: Backend>(
 }
 
 /// Returns the single-worker fork that renders beneath the tool card at `tool_index`, when that
-/// card is the `explore`, `modify`, or `race` call that spawned it. Such a fork needs no badge or
+/// card is the `scout`, `modify`, or `race` call that spawned it. Such a fork needs no badge or
 /// lane header of its own: the card already names the task and carries the fork's backend and
 /// outcome.
 fn folded_fork(transcript: &[TranscriptItem], tool_index: usize) -> Option<&ForkActivityItem> {
@@ -3551,7 +3551,7 @@ fn folded_fork(transcript: &[TranscriptItem], tool_index: usize) -> Option<&Fork
         return None;
     }
     let parent_tool = match fork.kind {
-        ForkKind::Explore => "explore",
+        ForkKind::Scout => "scout",
         ForkKind::Modify => "modify",
         ForkKind::Race => "race",
     };
@@ -3596,7 +3596,7 @@ fn render_fork_block(
             p.purple
         } else {
             match fork.kind {
-                ForkKind::Explore => p.cyan,
+                ForkKind::Scout => p.cyan,
                 ForkKind::Modify => p.green,
                 ForkKind::Race => p.purple,
             }
@@ -3828,7 +3828,7 @@ fn render_probe_card(
     lines: &mut Vec<Line<'static>>,
     margin: &str,
     width: usize,
-    probe: &ExploreResult,
+    probe: &ScoutResult,
     p: Palette,
 ) {
     let max_q = width.saturating_sub(24).max(12);
@@ -4044,7 +4044,7 @@ enum UiUpdate {
     TurnFinished(Result<TurnResult, String>),
     BtwFinished {
         id: u64,
-        result: Result<ExploreResult, String>,
+        result: Result<ScoutResult, String>,
     },
     Rewound(Result<(TurnCheckpoint, SessionRecord), String>),
     Forked(Result<SessionRecord, String>),
@@ -6132,20 +6132,20 @@ mod tests {
         // bar at 80x24 and 140x40.
         state.apply_agent_event(AgentEvent::ForkStarted {
             fork_id: "btw-1".into(),
-            kind: ForkKind::Explore,
+            kind: ForkKind::Scout,
             labels: vec!["btw: Where is parse_config?".into()],
             backend: "overlayfs".into(),
         });
         state.apply_agent_event(AgentEvent::ForkCompleted {
             fork_id: "btw-1".into(),
-            kind: ForkKind::Explore,
+            kind: ForkKind::Scout,
             succeeded: 1,
             total: 1,
             winner_index: None,
             conflicts: Vec::new(),
             summary: "parse_config lives in src/lib.rs.".into(),
         });
-        state.transcript.push(TranscriptItem::Probe(ExploreResult {
+        state.transcript.push(TranscriptItem::Probe(ScoutResult {
             question: "Where is parse_config?".into(),
             success: true,
             summary: "parse_config lives in src/lib.rs.".into(),
@@ -6921,7 +6921,7 @@ mod tests {
                 reasoning: Some(format!("Thinking {i}")),
                 tool_calls: vec![StoredToolCall {
                     id: format!("call-{i}"),
-                    name: "explore".into(),
+                    name: "scout".into(),
                     arguments_json: format!(r#"{{"question":"Inspect item {i}"}}"#),
                 }],
                 tool_call_id: None,
@@ -6935,7 +6935,7 @@ mod tests {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: Some(format!("call-{i}")),
-                tool_name: Some("explore".into()),
+                tool_name: Some("scout".into()),
                 is_error: false,
                 image_urls: Vec::new(),
             });
@@ -6978,10 +6978,10 @@ mod tests {
     }
 
     #[test]
-    fn parallel_explore_and_modify_render_identically_with_independent_scroll_areas_and_scaled_height()
+    fn parallel_scout_and_modify_render_identically_with_independent_scroll_areas_and_scaled_height()
     {
         for (kind, tool_name, badge_word, arg_key) in [
-            (ForkKind::Explore, "explore", "EXPLORE", "question"),
+            (ForkKind::Scout, "scout", "SCOUT", "question"),
             (ForkKind::Modify, "modify", "MODIFY", "task"),
         ] {
             let mut single = sample_state();
@@ -7577,19 +7577,19 @@ mod tests {
         let mut state = sample_state();
         state.apply_agent_event(AgentEvent::ToolCall {
             call_id: "c-img".into(),
-            name: "explore".into(),
+            name: "scout".into(),
             arguments_json: r#"{"question":"Inspect screenshots/title.png"}"#.into(),
         });
         state.apply_agent_event(AgentEvent::ForkStarted {
             fork_id: "fork-img".into(),
-            kind: ForkKind::Explore,
-            labels: vec!["explore 1: Inspect screenshots/title.png".into()],
+            kind: ForkKind::Scout,
+            labels: vec!["scout 1: Inspect screenshots/title.png".into()],
             backend: "overlayfs".into(),
         });
         state.apply_agent_event(AgentEvent::WorkerToolResult {
             fork_id: "fork-img".into(),
             worker_index: 0,
-            label: "explore 1: Inspect screenshots/title.png".into(),
+            label: "scout 1: Inspect screenshots/title.png".into(),
             card: ToolCard {
                 call_id: "w-view".into(),
                 name: "view_image".into(),
@@ -7604,7 +7604,7 @@ mod tests {
         });
         state.apply_agent_event(AgentEvent::ForkCompleted {
             fork_id: "fork-img".into(),
-            kind: ForkKind::Explore,
+            kind: ForkKind::Scout,
             succeeded: 1,
             total: 1,
             winner_index: None,
@@ -7614,7 +7614,7 @@ mod tests {
         state.apply_agent_event(AgentEvent::ToolResult {
             card: ToolCard {
                 call_id: "c-img".into(),
-                name: "explore".into(),
+                name: "scout".into(),
                 arguments_json: r#"{"question":"Inspect screenshots/title.png"}"#.into(),
                 summary: "Inspected title screen (1 image(s))".into(),
                 content: "success: true\nSummary: Inspected title screen.\n\nImage pins (attached visually in order from disk):\n[image 1] screenshots/title.png (image/png, 1024x640, 275.6 KiB) — Title screen\n".into(),
@@ -7626,10 +7626,10 @@ mod tests {
         });
         let screen = render_screen(&mut state, 120, 24);
         let lines: Vec<&str> = screen.lines().collect();
-        let explore_idx = lines
+        let scout_idx = lines
             .iter()
-            .position(|l| l.contains("✓ Explore"))
-            .expect("Explore line present");
+            .position(|l| l.contains("✓ Scout"))
+            .expect("Scout line present");
         let worker_view_idx = lines
             .iter()
             .position(|l| l.contains("│ ✓ View screenshots/title.png"))
@@ -7640,13 +7640,13 @@ mod tests {
             .expect("Viewed image line present");
         assert!(
             viewed_idx > worker_view_idx,
-            "Viewed image must render AFTER the explore card and its nested worker tools:\n{screen}"
+            "Viewed image must render AFTER the scout card and its nested worker tools:\n{screen}"
         );
-        let explore_indent = lines[explore_idx].find('✓').unwrap();
+        let scout_indent = lines[scout_idx].find('✓').unwrap();
         let viewed_indent = lines[viewed_idx].find('▣').unwrap();
         assert_eq!(
-            viewed_indent, explore_indent,
-            "Viewed image must match the Explore card's indent level (not nested under │):\n{screen}"
+            viewed_indent, scout_indent,
+            "Viewed image must match the Scout card's indent level (not nested under │):\n{screen}"
         );
         assert!(lines[viewed_idx].contains("1024x640"));
 
@@ -7659,7 +7659,7 @@ mod tests {
                 reasoning: None,
                 tool_calls: vec![crate::session_store::StoredToolCall {
                     id: "c-img".into(),
-                    name: "explore".into(),
+                    name: "scout".into(),
                     arguments_json: r#"{"question":"Inspect screenshots/title.png"}"#.into(),
                 }],
                 tool_call_id: None,
@@ -7673,7 +7673,7 @@ mod tests {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c-img".into()),
-                tool_name: Some("explore".into()),
+                tool_name: Some("scout".into()),
                 is_error: false,
                 image_urls: vec!["data:image/png;base64,AAAA".into()],
             },

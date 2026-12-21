@@ -129,9 +129,9 @@ fn active_fork_call_id(start: &StartTurn) -> Option<String> {
     for msg in &start.delta_messages {
         for part in &msg.parts {
             if let Some(message_part::Part::ToolResult(tr)) = &part.part
-                && (tr.content.starts_with("[READ-ONLY TRANSACTION]")
-                    || tr.content.starts_with("[EDIT TRANSACTION]")
-                    || tr.content.starts_with("[SPECULATIVE TRANSACTION"))
+                && (tr.content.starts_with("ACTIVE READ-ONLY TRANSACTION")
+                    || tr.content.starts_with("ACTIVE EDIT TRANSACTION")
+                    || tr.content.starts_with("ACTIVE RACE TRANSACTION"))
             {
                 return Some(tr.id.clone());
             }
@@ -358,7 +358,7 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
                         .fetch_add(1, AtomicOrdering::Relaxed);
                     let cont_id = format!("turn-{seq}");
 
-                    if allowed == vec!["explore", "modify", "race"] {
+                    if allowed == vec!["scout", "modify", "race"] {
                         if delta.contains("Investigate alpha and beta") {
                             state.lock().unwrap().trunk_fork_cont_id = Some(cont_id.clone());
                             send_tool_call_turn(
@@ -368,13 +368,13 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
                                     (
                                         0,
                                         "exp-1",
-                                        "explore",
+                                        "scout",
                                         json!({"question": "Where is alpha?"}).to_string(),
                                     ),
                                     (
                                         1,
                                         "exp-2",
-                                        "explore",
+                                        "scout",
                                         json!({"question": "Where is beta?"}).to_string(),
                                     ),
                                 ],
@@ -535,7 +535,7 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
         assert_eq!(
             st.created_tools[0].1,
             vec![
-                "explore", "modify", "race", "read", "edit", "write", "shell", "finish"
+                "scout", "modify", "race", "read", "edit", "write", "shell", "finish"
             ]
         );
         assert!(st.created_tools[0].2);
@@ -556,10 +556,10 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
     }
 
     // Live worker tool events streamed under the ForkStarted / ForkCompleted card.
-    assert!(events.iter().any(|e| matches!(e, AgentEvent::ForkStarted { kind: ForkKind::Explore, .. })));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::ForkStarted { kind: ForkKind::Scout, .. })));
     assert!(events.iter().any(|e| matches!(e, AgentEvent::WorkerToolCall { name, .. } if name == "read")));
     assert!(events.iter().any(|e| matches!(e, AgentEvent::WorkerToolCall { name, .. } if name == "shell")));
-    assert!(events.iter().any(|e| matches!(e, AgentEvent::ForkCompleted { kind: ForkKind::Explore, succeeded: 2, total: 2, .. })));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::ForkCompleted { kind: ForkKind::Scout, succeeded: 2, total: 2, .. })));
 
     // `/probe` runs read-only explore without mutating main trunk continuation ID.
     let trunk_before_probe = session.continuation_id().to_owned();
@@ -673,7 +673,7 @@ async fn parallel_modify_3way_merges_writes_conflict_markers_auto_pins_and_disca
                         .fetch_add(1, AtomicOrdering::Relaxed);
                     let cont_id = format!("t-{seq}");
 
-                    if allowed == vec!["explore", "modify", "race"] {
+                    if allowed == vec!["scout", "modify", "race"] {
                         if delta.contains("Run 3 parallel modifies") {
                             send_tool_call_turn(
                                 &tx,
@@ -936,7 +936,7 @@ async fn race_or_join_cancels_siblings_on_first_success_and_all_fail_preserves_r
                                 .fetch_add(1, AtomicOrdering::Relaxed);
                             let cont_id = format!("r-{seq}");
 
-                            if allowed == vec!["explore", "modify", "race"] {
+                            if allowed == vec!["scout", "modify", "race"] {
                                 if delta.contains("Race winner test") {
                                     send_tool_call_turn(
                                         &tx,
@@ -1649,7 +1649,7 @@ async fn worker_eagerly_deletes_intermediate_continuations_across_many_rounds_an
                         continue;
                     }
 
-                    if tools.contains(&"explore") {
+                    if tools.contains(&"scout") {
                         if delta.contains("Summary:") {
                             let id = st.store.put("trunk-final");
                             drop(st);
@@ -1663,7 +1663,7 @@ async fn worker_eagerly_deletes_intermediate_continuations_across_many_rounds_an
                                 vec![(
                                     0,
                                     "exp-deep",
-                                    "explore",
+                                    "scout",
                                     json!({"question": "Run 15 mixed read/shell rounds"}).to_string(),
                                 )],
                                 150,
@@ -1895,7 +1895,7 @@ async fn cancelled_turn_cleans_up_ephemeral_continuations_and_preserves_next_tur
                             continue;
                         }
 
-                        if tools.contains(&"explore") {
+                        if tools.contains(&"scout") {
                             if delta.contains("cancel me") {
                                 st.cancel_turn_round = 1;
                                 let id = st.store.put("ephemeral-r1");
@@ -1905,7 +1905,7 @@ async fn cancelled_turn_cleans_up_ephemeral_continuations_and_preserves_next_tur
                                     vec![(
                                         0,
                                         "exp-c1",
-                                        "explore",
+                                        "scout",
                                         json!({"question": "Quick read before cancel"}).to_string(),
                                     )],
                                     120,
@@ -1935,7 +1935,7 @@ async fn cancelled_turn_cleans_up_ephemeral_continuations_and_preserves_next_tur
                                     vec![(
                                         0,
                                         "exp-num",
-                                        "explore",
+                                        "scout",
                                         json!({"question": "Return the number"}).to_string(),
                                     )],
                                     120,
@@ -2144,7 +2144,7 @@ async fn evicted_trunk_continuation_recovers_automatically_on_next_turn_and_prob
                         continue;
                     }
 
-                    if tools.contains(&"explore") {
+                    if tools.contains(&"scout") {
                         if delta.contains("Turn 1") {
                             let id = st.store.put("t1-call");
                             drop(st);
@@ -2154,7 +2154,7 @@ async fn evicted_trunk_continuation_recovers_automatically_on_next_turn_and_prob
                                 vec![(
                                     0,
                                     "exp-1",
-                                    "explore",
+                                    "scout",
                                     json!({"question": "Check alpha"}).to_string(),
                                 )],
                                 120,
@@ -2602,7 +2602,7 @@ async fn multi_round_trunk_eagerly_deletes_superseded_trunk_continuations() {
                         continue;
                     }
 
-                    if tools.contains(&"explore") {
+                    if tools.contains(&"scout") {
                         let round = st.trunk_round;
                         st.trunk_round += 1;
                         let id = st.store.put(&format!("trunk-r{round}"));
@@ -2614,7 +2614,7 @@ async fn multi_round_trunk_eagerly_deletes_superseded_trunk_continuations() {
                                 vec![(
                                     0,
                                     &format!("exp-r{round}"),
-                                    "explore",
+                                    "scout",
                                     json!({"question": format!("Round {round}")}).to_string(),
                                 )],
                                 120 + round as u64 * 10,
@@ -2706,11 +2706,12 @@ fn fork_activation_deltas_unambiguously_identify_active_call_without_relying_on_
         &calls,
         "c2",
         "FEATURE B: transactions",
-        "[FORK: modify active]",
+        "ACTIVE EDIT TRANSACTION",
+        "[MODIFY — AUTONOMOUS BUILDER]\nFEATURE B: transactions",
     );
-    assert_eq!(deltas.len(), 3);
-    let texts: Vec<String> = deltas
-        .into_iter()
+    assert_eq!(deltas.len(), 4);
+    let texts: Vec<String> = deltas[..3]
+        .iter()
         .map(|m| match &m.parts[0].part {
             Some(message_part::Part::ToolResult(tr)) => tr.content.clone(),
             other => panic!("expected ToolResult, got {other:?}"),
@@ -2721,6 +2722,7 @@ fn fork_activation_deltas_unambiguously_identify_active_call_without_relying_on_
     assert!(texts[0].contains("call 2 of 3"));
     assert!(texts[0].contains("FEATURE B: transactions"));
 
+    assert!(texts[1].contains("ACTIVE EDIT TRANSACTION"));
     assert!(texts[1].contains("ACTIVE CALL 2 OF 3"));
     assert!(texts[1].contains("FEATURE B: transactions"));
     assert!(!texts[1].contains("FEATURE C"));
@@ -2730,24 +2732,40 @@ fn fork_activation_deltas_unambiguously_identify_active_call_without_relying_on_
     assert!(texts[2].contains("call 2 of 3"));
     assert!(texts[2].contains("FEATURE B: transactions"));
 
-    // Single-call activation must also echo the active transaction scope.
+    assert_eq!(deltas[3].role, Role::User as i32);
+    match &deltas[3].parts[0].part {
+        Some(message_part::Part::Text(t)) => assert!(t.contains("FEATURE B: transactions")),
+        other => panic!("expected trailing User Text directive, got {other:?}"),
+    }
+
+    // Single-call activation must emit a concise Tool status plus a trailing User prompt.
     let single = vec![make_tool_call_part(
         "only",
-        "explore",
+        "scout",
         r#"{"question":"Check Cargo.toml dependencies"}"#,
     )];
     let single_deltas = build_fork_activation_deltas(
         &single,
         "only",
         "Check Cargo.toml dependencies",
-        "[READ-ONLY TRANSACTION]",
+        "ACTIVE READ-ONLY TRANSACTION",
+        "[SCOUT — SUB-MISSION]\nCheck Cargo.toml dependencies",
     );
-    assert_eq!(single_deltas.len(), 1);
+    assert_eq!(single_deltas.len(), 2);
     let single_text = match &single_deltas[0].parts[0].part {
         Some(message_part::Part::ToolResult(tr)) => tr.content.clone(),
         other => panic!("expected ToolResult, got {other:?}"),
     };
+    assert!(single_text.contains("ACTIVE READ-ONLY TRANSACTION"));
     assert!(single_text.contains("ACTIVE TRANSACTION SCOPE: Check Cargo.toml dependencies"));
+    assert_eq!(single_deltas[1].role, Role::User as i32);
+    match &single_deltas[1].parts[0].part {
+        Some(message_part::Part::Text(t)) => {
+            assert!(t.contains("[SCOUT — SUB-MISSION]"));
+            assert!(t.contains("Check Cargo.toml dependencies"));
+        }
+        other => panic!("expected trailing User Text directive, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -2890,7 +2908,7 @@ async fn loop_guard_on_strict_tools_avoids_continue_final_message_on_trunk_and_w
                             }
                         };
 
-                        if tools.contains(&"explore") {
+                        if tools.contains(&"scout") {
                             let attempt = st.trunk_attempts;
                             st.trunk_attempts += 1;
                             if attempt == 0 {
@@ -2908,7 +2926,7 @@ async fn loop_guard_on_strict_tools_avoids_continue_final_message_on_trunk_and_w
                                     vec![(
                                         0,
                                         "exp-strict",
-                                        "explore",
+                                        "scout",
                                         json!({"question": "Trigger worker loop too"}).to_string(),
                                     )],
                                     160,
@@ -3102,7 +3120,7 @@ async fn output_schema_instructs_user_delta_and_repeated_identical_tool_calls_br
                         continue;
                     }
 
-                    if tools.contains(&"explore") {
+                    if tools.contains(&"scout") {
                         st.trunk_starts.push(start.clone());
                         let id = st.store.put("t");
                         drop(st);
@@ -3116,7 +3134,7 @@ async fn output_schema_instructs_user_delta_and_repeated_identical_tool_calls_br
                                 vec![(
                                     0,
                                     "dup-exp",
-                                    "explore",
+                                    "scout",
                                     json!({"question": "ez merge"}).to_string(),
                                 )],
                                 150,
@@ -3323,7 +3341,7 @@ async fn lark_answer_format_defers_to_tool_free_final_turn_under_strict_tools() 
                         continue;
                     }
 
-                    if tools.contains(&"explore") {
+                    if tools.contains(&"scout") {
                         st.trunk_starts.push(start.clone());
                         let round = st.trunk_starts.len();
                         let id = st.store.put(&format!("t-{round}"));
@@ -3335,7 +3353,7 @@ async fn lark_answer_format_defers_to_tool_free_final_turn_under_strict_tools() 
                                 vec![(
                                     0,
                                     "exp-lark",
-                                    "explore",
+                                    "scout",
                                     json!({"question": "Count tests"}).to_string(),
                                 )],
                                 120,
@@ -3503,7 +3521,7 @@ async fn worker_blocks_redundant_rereads_and_jittered_read_cycles_while_allowing
                         continue;
                     };
                     let tools = allowed_tools(&start);
-                    let is_trunk = tools.contains(&"explore");
+                    let is_trunk = tools.contains(&"scout");
                     let is_modify = tools.contains(&"edit");
                     let mut st = state.lock().unwrap();
                     if is_trunk {
@@ -3512,7 +3530,7 @@ async fn worker_blocks_redundant_rereads_and_jittered_read_cycles_while_allowing
                             m.parts.iter().any(|p| {
                                 matches!(
                                     &p.part,
-                                    Some(message_part::Part::ToolResult(tr)) if tr.name == "explore"
+                                    Some(message_part::Part::ToolResult(tr)) if tr.name == "scout"
                                 )
                             })
                         });
@@ -3546,7 +3564,7 @@ async fn worker_blocks_redundant_rereads_and_jittered_read_cycles_while_allowing
                                 vec![(
                                     0,
                                     "exp-1",
-                                    "explore",
+                                    "scout",
                                     json!({"question": "Inspect lib.rs"}).to_string(),
                                 )],
                                 120,
@@ -3832,7 +3850,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
                         continue;
                     }
 
-                    if tools.contains(&"explore") {
+                    if tools.contains(&"scout") {
                         let r = st.trunk_round;
                         st.trunk_round += 1;
                         let id = st.store.put("trunk");
@@ -3844,7 +3862,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
                                 vec![(
                                     0,
                                     "exp-ro",
-                                    "explore",
+                                    "scout",
                                     json!({"question": "Inspect lib.rs only"}).to_string(),
                                 )],
                                 120,
@@ -3855,7 +3873,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
                                 vec![(
                                     0,
                                     "exp-noop",
-                                    "explore",
+                                    "scout",
                                     json!({"question": "Check directory layout"}).to_string(),
                                 )],
                                 150,
@@ -4035,7 +4053,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
         st.explore_one_deltas[2].0
             && st.explore_one_deltas[2]
                 .1
-                .contains("[READ-ONLY TRANSACTION — WRITE BLOCKED]"),
+                .contains("[SCOUT — READ-ONLY WRITE BLOCKED]"),
         "expected EROFS redirect, got: {:?}",
         st.explore_one_deltas[2]
     );
@@ -4393,7 +4411,7 @@ async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_
                                 vec![(
                                     0,
                                     "exp-1",
-                                    "explore",
+                                    "scout",
                                     json!({"question": "Inspect lib.rs"}).to_string(),
                                 )],
                                 120,
@@ -4422,7 +4440,7 @@ async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_
                                     (
                                         0,
                                         "bad-explore",
-                                        "explore",
+                                        "scout",
                                         json!({"question": "nested explore"}).to_string(),
                                     ),
                                     (
@@ -4533,7 +4551,7 @@ async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_
     assert!(
         st.worker_deltas
             .iter()
-            .any(|(err, msg)| *err && msg.contains("Tool `explore` is only callable on the main thread")),
+            .any(|(err, msg)| *err && msg.contains("Tool `scout` is only callable on the main thread")),
         "explore worker must reject nested explore cleanly: {:?}",
         st.worker_deltas
     );
@@ -4747,7 +4765,7 @@ async fn parallel_fanout_steer_broadcasts_to_all_workers_and_informs_trunk_on_re
                                 (
                                     i - 1,
                                     format!("exp-{i}"),
-                                    "explore".to_owned(),
+                                    "scout".to_owned(),
                                     json!({
                                         "question": format!("Inspect module {i}")
                                     })
@@ -5468,7 +5486,7 @@ async fn premature_zero_tool_finish_reprompts_worker_until_it_inspects_workspace
                 if is_worker {
                     let (wround, id) = {
                         let mut st = state.lock().unwrap();
-                        if delta.contains("You are NOW INSIDE the freshly opened read-only transaction")
+                        if delta.contains("You are NOW INSIDE the freshly opened read-only scout workspace")
                         {
                             st.reprompt_seen = true;
                         }
@@ -5527,7 +5545,7 @@ async fn premature_zero_tool_finish_reprompts_worker_until_it_inspects_workspace
                             vec![(
                                 0,
                                 "exp-1",
-                                "explore",
+                                "scout",
                                 json!({"question": "Inspect lib.rs"}).to_string(),
                             )],
                             90,
@@ -5757,7 +5775,7 @@ async fn steer_after_single_shell_append_avoids_exact_prefix_bpe_boundary_violat
                             vec![(
                                 0,
                                 "exp-append",
-                                "explore",
+                                "scout",
                                 json!({"question": "Run shell check"}).to_string(),
                             )],
                             90,
@@ -6412,7 +6430,7 @@ async fn vision_worker_views_image_and_expands_image_pins_to_main_thread() {
                             vec![(
                                 0,
                                 "call-exp",
-                                "explore",
+                                "scout",
                                 json!({"question": "Inspect before.png"}).to_string(),
                             )],
                             90,

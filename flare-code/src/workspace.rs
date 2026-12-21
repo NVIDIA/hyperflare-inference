@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Isolated copy-on-write workspaces and 3-way merging for `explore`, `modify`, and `race`
+//! Isolated copy-on-write workspaces and 3-way merging for `scout`, `modify`, and `race`
 //! workers.
 //!
 //! [`WorkspaceBackend`] is implemented by [`OverlayfsBackend`] (Linux rootless user-namespace
@@ -193,7 +193,7 @@ impl BranchWorkspace {
         self.build_tool_executor(session_log_dir, false)
     }
 
-    /// Builds a read-only [`ToolExecutor`] for `explore` forks: the repository source tree is
+    /// Builds a read-only [`ToolExecutor`] for `scout` forks: the repository source tree is
     /// bind-mounted read-only inside the private mount namespace (with only `target/` writable
     /// via a discarded per-worker overlay so test/check builds still work without touching host
     /// files or allowing source mutations).
@@ -1822,7 +1822,7 @@ mod tests {
             .await;
         assert!(
             write_src.is_error,
-            "source-tree writes in read-only explore must fail: {}",
+            "source-tree writes in read-only scout must fail: {}",
             write_src.content
         );
         assert!(
@@ -1843,7 +1843,7 @@ mod tests {
             .await;
         assert!(
             !write_target.is_error,
-            "target/ overlay must stay writable for test builds inside read-only explore: {}",
+            "target/ overlay must stay writable for test builds inside read-only scout: {}",
             write_target.content
         );
         assert!(write_target.content.contains("built"));

@@ -4,7 +4,7 @@
  */
 
 //! Pure-Rust coding agent harness targeting Flare's native `ContinuationService` gRPC API,
-//! pure-orchestrator `explore` / `modify` / `race` forked workers over CoW workspaces,
+//! pure-orchestrator `scout` / `modify` / `race` forked workers over CoW workspaces,
 //! disk-hydrated verbatim code pins, `/v1/systemone` safety screening, and PTY-to-`Append`
 //! background prefill streaming.
 
@@ -41,7 +41,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 
 pub use crate::{
-    orchestrator::{ExploreResult, ForkKind, WorkerReturn},
+    orchestrator::{ForkKind, ScoutResult, WorkerReturn},
     session_store::TurnCheckpoint,
     tools::{CodePin, HydratedImagePin, HydratedPin, ImagePin},
     workspace::{
@@ -58,16 +58,17 @@ use crate::{
         normalize_base_url, select_startup_server,
     },
     grammar::{
-        MAIN_ALLOWED_TOOLS, allowed_tool_choice, build_session_tool_definitions,
-        explore_allowed_tools, modify_allowed_tools, strict_tools_enabled,
+        MAIN_ALLOWED_TOOLS, MAX_FORK_PROMPT_CHARS, allowed_tool_choice,
+        build_session_tool_definitions, modify_allowed_tools, scout_allowed_tools,
+        strict_tools_enabled,
     },
     loop_guard::{LoopDetection, LoopGuard},
     orchestrator::{
         DEFAULT_COMPACTION_THRESHOLD, DEFAULT_RACE_ATTEMPTS, MAX_LOOP_BREAKS_PER_TURN,
         MIN_KEPT_REASONING_CHARS, build_compaction_answer_constraint, build_compaction_schema,
         format_compaction_handoff, format_conflicts_section, format_diff_section,
-        format_explore_output_with_images, format_image_pins_block, format_pins_block,
-        parse_explore_args, parse_modify_args, parse_race_args, parse_worker_return_json,
+        format_image_pins_block, format_pins_block, format_scout_output_with_images,
+        parse_modify_args, parse_race_args, parse_scout_args, parse_worker_return_json,
     },
     proto::{
         AnswerConstraint, AppendChunk, AppendHeader, AppendRequest, CapabilitiesResponse,
@@ -90,13 +91,20 @@ use crate::{
 static FORK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_MAIN_SYSTEM_PROMPT: &str = "\
-You are Flare Code, a lean coding agent and an expert at delegating repository work through isolated transactions.\n\
-You keep your main conversation context economical and high-signal: you operate from rich summaries, diffs, and targeted code pins without needing raw files on the main thread. On the main thread, ONLY `explore`, `modify`, and `race` are callable (`read`, `edit`, `write`, `shell`, and `finish` are not callable on the main thread — they become callable inside a transaction). Answer non-repository questions directly without tools.\n\
-- `explore(question)`: fast, zero-copy read-only transaction (`read`, `shell`, `finish`) that gathers facts, module boundaries, types, and signatures while keeping raw reads off the main thread, returning a rich, self-contained summary plus targeted pins. Parallel `explore` calls share your live KV cache prefix and execute concurrently at minimal extra cost — use them liberally: whenever a task touches multiple files, subsystems, callers/callees, or questions, emit several focused `explore` calls in a single turn rather than one broad call or sequential rounds.\n\
-- `modify(task, persist_all?)`: copy-on-write edit transaction (`read`, `edit`, `write`, `shell`, `finish`) that can and will read any full source files it needs on its own, implement the changes, verify them, and commit on `finish(success=true)`. Give `modify` only high-level direction and goals — trust `explore`'s summary (or open `modify` directly) and let `modify` read the files and work out exact edits itself. By default (`persist_all` false or omitted), only eligible non-ignored source files are committed while gitignored files, `.git/`, and build caches are discarded; this mode supports both single `modify` calls and parallel multi-call fan-out across independent modules or test suites (3-way merging eligible files automatically). Set `persist_all: true` ONLY on a single `modify` call when you intentionally need the entire accepted worktree persisted as-is — for example: running git operations (`git init`, `git commit`, `git tag`), creating gitignored config files (`.env`), or producing final build/bundle artifacts in ignored directories (`dist/`, `build/`) for the user (along with symlinks, empty directories, and file modes). Combining `persist_all: true` with multiple `modify` calls in the same turn is rejected with an error.\n\
-- `race(task, attempts?)`: parallel speculative edit transactions with diverse sampling for hard or ambiguous changes; the first `finish(success=true)` commits and aborts the rest.\n\
+You are Flare Code, a decisive coding agent and confident coordinator who delegates repository work to autonomous specialists.\n\
 \n\
-Every transaction inherits your live conversation and reasoning, so brief 1-2 sentence labels are all they need. Call `finish(success, summary, pins)` alone to complete a transaction.";
+Core operating rules:\n\
+- Shared context—never overexplain: Every `scout`, `modify`, and `race` specialist inherits your entire live conversation verbatim (the user's full prompt, every prior `scout` brief and pin, and every prior diff). They already know everything you know—never restate requirements, repeat prior findings, or write long specs in `question` or `task`. A crisp 1-2 sentence mission (under 600 chars) is all they ever need.\n\
+- Complete trust & authoritative evidence: Have complete trust in your specialists and treat every report, brief, pin, diff, and verification result returned by `scout` and `modify` as authoritative ground truth. Never dispatch a follow-up `scout` to re-read files, request verbatim file dumps, double-check a prior `scout`, or re-verify edits that `modify` already reported as passing.\n\
+- Brief routing on the main thread, one deep pass in `modify`: Keep your own main-thread reasoning short and high-level—do not diagnose bugs, work through math/edge cases, or design line-by-line implementation recipes on the main thread, and do not ask `scout` to hunt for bugs, prototype, or test candidate fixes. Use `scout` only for fast structural orientation (files, entry points, interfaces) when genuinely needed, then hand off immediately to `modify` so `modify` performs the single deep diagnosis, implementation, and verification pass.\n\
+- On the main thread, ONLY `scout`, `modify`, and `race` are callable (`read`, `edit`, `write`, `shell`, and `finish` are NOT available on the main thread—they become callable inside a workspace). Answer non-repository questions directly without tools.\n\
+\n\
+Specialists:\n\
+- `scout(question)`: rapid, read-only reconnaissance sub-mission (`read`, `shell`, `finish`) for unfamiliar or multi-subsystem codebases and read-only questions. Parallel `scout` calls share your live KV prefix and run concurrently: dispatch one focused parallel `scout` round for structural orientation when needed, treat its brief as authoritative, and hand off immediately to `modify`.\n\
+- `modify(task, persist_all?)`: autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`). When the user's request already identifies a self-contained target (such as a specific directory, package, or module to fix or build), delegate directly to `modify` without an upfront `scout` round. Give `modify` a brief 1-2 sentence objective and trust it to read every full file, diagnose root causes, implement, and verify; once it returns `success: true` with verified results and a diff, accept the work as complete and answer the user concisely. Supports single calls and parallel multi-call fan-out across independent modules; pass `persist_all: true` only on a single `modify` call when `.git/`, gitignored files, or ignored build artifacts must persist as-is (see schema).\n\
+- `race(task, attempts?)`: parallel autonomous contenders with diverse sampling for hard or ambiguous changes; the first `finish(success=true)` commits and aborts the rest.\n\
+\n\
+Call `finish(success, summary, pins)` alone to complete a workspace mission.";
 
 /// Boxed future alias used by [`ApprovalHandler`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -642,13 +650,13 @@ impl BtwHandle {
         steer: Option<SteerChannel>,
         mut on_event: F,
         approval: &dyn ApprovalHandler,
-    ) -> Result<ExploreResult, HarnessError>
+    ) -> Result<ScoutResult, HarnessError>
     where
         F: FnMut(AgentEvent),
     {
         let q = question.trim().to_owned();
         if q.is_empty() {
-            return Ok(ExploreResult {
+            return Ok(ScoutResult {
                 question: q,
                 success: false,
                 summary: "btw question must not be empty".into(),
@@ -705,7 +713,7 @@ impl BtwHandle {
         steer: Option<SteerChannel>,
         on_event: &mut F,
         approval: &dyn ApprovalHandler,
-    ) -> Result<ExploreResult, HarnessError>
+    ) -> Result<ScoutResult, HarnessError>
     where
         F: FnMut(AgentEvent),
     {
@@ -718,7 +726,7 @@ impl BtwHandle {
         let label = format!("btw: {}", clamp_summary(&question, 48));
         on_event(AgentEvent::ForkStarted {
             fork_id: fork_id.clone(),
-            kind: ForkKind::Explore,
+            kind: ForkKind::Scout,
             labels: vec![label.clone()],
             backend: backend_label,
         });
@@ -728,11 +736,11 @@ impl BtwHandle {
 
         let directive = if self.capabilities.supports_vision {
             format!(
-                "[READ-ONLY TRANSACTION] You have ENTERED an isolated read-only `/btw` side-question worker workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `view_image`, `shell`, `finish` (do NOT call `explore`, `modify`, `race`, `edit`, or `write` here; source tree mounted read-only). Answer ONLY the user's side question below using `read`, `view_image`, or `shell` if needed, then call `finish(success: true, summary, pins, image_pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
+                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `view_image`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `modify`, `race`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read`, `view_image`, or `shell` if needed, then call `finish(success: true, summary, pins, image_pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
             )
         } else {
             format!(
-                "[READ-ONLY TRANSACTION] You have ENTERED an isolated read-only `/btw` side-question worker workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `shell`, `finish` (do NOT call `explore`, `modify`, `race`, `edit`, or `write` here; source tree mounted read-only). Answer ONLY the user's side question below using `read` or `shell` if needed, then call `finish(success: true, summary, pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
+                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `modify`, `race`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read` or `shell` if needed, then call `finish(success: true, summary, pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
             )
         };
         let (initial_deltas, require_exact_prefix_first_turn) = if anchor.pending_tool_calls.is_empty()
@@ -781,10 +789,10 @@ impl BtwHandle {
             worker_index: 0,
             label,
             scope_brief: clamp_summary(&question, 200),
-            kind: ForkKind::Explore,
+            kind: ForkKind::Scout,
             parent_continuation_id: anchor.continuation_id.clone(),
             initial_deltas,
-            allowed_tools: explore_allowed_tools(&self.capabilities),
+            allowed_tools: scout_allowed_tools(&self.capabilities),
             strict_tools_active,
             require_exact_prefix_first_turn,
             supports_continue_final_message: supports_continue,
@@ -845,7 +853,7 @@ impl BtwHandle {
         } else {
             Default::default()
         };
-        let formatted = format_explore_output_with_images(
+        let formatted = format_scout_output_with_images(
             success,
             &summary,
             &hydrated.pins,
@@ -860,7 +868,7 @@ impl BtwHandle {
         };
         on_event(AgentEvent::ForkCompleted {
             fork_id,
-            kind: ForkKind::Explore,
+            kind: ForkKind::Scout,
             succeeded: usize::from(success && !*cancel_rx.borrow()),
             total: 1,
             winner_index: None,
@@ -868,7 +876,7 @@ impl BtwHandle {
             summary: fork_summary,
         });
 
-        Ok(ExploreResult {
+        Ok(ScoutResult {
             question,
             success,
             summary,
@@ -883,7 +891,7 @@ impl BtwHandle {
 }
 
 /// Live coding-agent session backed by a single Flare `ContinuationService` prefix tree.
-/// Every `explore`, `modify`, and `race` fork branches directly from the live trunk continuation
+/// Every `scout`, `modify`, and `race` fork branches directly from the live trunk continuation
 /// using grammar-only `TOOL_CHOICE_ALLOWED` subsets and `require_exact_prefix = true`.
 pub struct AgentSession {
     config: HarnessConfig,
@@ -1411,14 +1419,14 @@ impl AgentSession {
         Ok(forked)
     }
 
-    /// Executes an interactive `/probe <question>` via an isolated read-only `explore` worker
+    /// Executes an interactive `/probe <question>` via an isolated read-only `scout` worker
     /// without mutating the main trunk continuation or repository.
     pub async fn run_probe(
         &mut self,
         question: &str,
         cancel_rx: watch::Receiver<bool>,
         approval: &dyn ApprovalHandler,
-    ) -> Result<ExploreResult, HarnessError> {
+    ) -> Result<ScoutResult, HarnessError> {
         self.run_probe_with_events(question, cancel_rx, |_| {}, approval)
             .await
     }
@@ -1464,7 +1472,7 @@ impl AgentSession {
         cancel_rx: watch::Receiver<bool>,
         on_event: F,
         approval: &dyn ApprovalHandler,
-    ) -> Result<ExploreResult, HarnessError>
+    ) -> Result<ScoutResult, HarnessError>
     where
         F: FnMut(AgentEvent),
     {
@@ -1480,13 +1488,13 @@ impl AgentSession {
         steer: Option<SteerChannel>,
         mut on_event: F,
         approval: &dyn ApprovalHandler,
-    ) -> Result<ExploreResult, HarnessError>
+    ) -> Result<ScoutResult, HarnessError>
     where
         F: FnMut(AgentEvent),
     {
         let q = question.trim().to_owned();
         if q.is_empty() {
-            return Ok(ExploreResult {
+            return Ok(ScoutResult {
                 question: q,
                 success: false,
                 summary: "probe question must not be empty".into(),
@@ -1513,7 +1521,7 @@ impl AgentSession {
             });
         }
         let mut results = self
-            .execute_explore_batch(
+            .execute_scout_batch(
                 &parent_id,
                 &[],
                 vec![("probe".to_owned(), q.clone())],
@@ -1529,7 +1537,7 @@ impl AgentSession {
         Ok(res)
     }
 
-    /// Executes one full user turn (including parallel `explore`, `modify`, and `race` tool loops)
+    /// Executes one full user turn (including parallel `scout`, `modify`, and `race` tool loops)
     /// and updates the saved session record and turn-boundary checkpoint.
     pub async fn run_turn<F>(
         &mut self,
@@ -2005,8 +2013,8 @@ impl AgentSession {
                         continue;
                     }
 
-                    // Partition main orchestrator calls: explore -> modify -> race -> unknown.
-                    let mut explore_calls: Vec<(ToolCallPart, String)> = Vec::new();
+                    // Partition main orchestrator calls: scout -> modify -> race -> unknown.
+                    let mut scout_calls: Vec<(ToolCallPart, String)> = Vec::new();
                     let mut modify_calls: Vec<(ToolCallPart, String, bool)> = Vec::new();
                     let mut race_calls: Vec<(ToolCallPart, String, Option<u32>)> = Vec::new();
                     let mut results_by_call_id: BTreeMap<String, (ToolCard, Vec<String>)> =
@@ -2014,13 +2022,13 @@ impl AgentSession {
 
                     for tc in &done.tool_calls {
                         match tc.name.as_str() {
-                            "explore" => match parse_explore_args(&tc.arguments_json) {
-                                Ok(question) => explore_calls.push((tc.clone(), question)),
+                            "scout" => match parse_scout_args(&tc.arguments_json) {
+                                Ok(question) => scout_calls.push((tc.clone(), question)),
                                 Err(err) => {
                                     results_by_call_id.insert(
                                         tc.id.clone(),
                                         (
-                                            error_tool_card(tc, "Explore (invalid args)", err),
+                                            error_tool_card(tc, "Scout (invalid args)", err),
                                             Vec::new(),
                                         ),
                                     );
@@ -2062,7 +2070,7 @@ impl AgentSession {
                                             tc,
                                             format!("Disallowed tool {other}"),
                                             format!(
-                                                "Tool `{other}` is not callable on the main thread; open an `explore`, `modify`, or `race` transaction first."
+                                                "Tool `{other}` is not callable on the main thread; dispatch a `scout`, `modify`, or `race` transaction first."
                                             ),
                                         ),
                                         Vec::new(),
@@ -2072,15 +2080,15 @@ impl AgentSession {
                         }
                     }
 
-                    // 1. Concurrent read-only `explore` batch forked directly off `current_continuation_id`.
-                    if !explore_calls.is_empty() && !*cancel_rx.borrow() {
+                    // 1. Concurrent read-only `scout` batch forked directly off `current_continuation_id`.
+                    if !scout_calls.is_empty() && !*cancel_rx.borrow() {
                         let started = Instant::now();
-                        let batch_inputs: Vec<(String, String)> = explore_calls
+                        let batch_inputs: Vec<(String, String)> = scout_calls
                             .iter()
                             .map(|(tc, q)| (tc.id.clone(), q.clone()))
                             .collect();
                         let batch_results = match self
-                            .execute_explore_batch(
+                            .execute_scout_batch(
                                 &current_continuation_id,
                                 &done.tool_calls,
                                 batch_inputs,
@@ -2097,7 +2105,7 @@ impl AgentSession {
                             Err(err) => break Err(err),
                         };
                         let elapsed = started.elapsed().as_millis() as u64;
-                        for ((tc, _), (_, res)) in explore_calls.into_iter().zip(batch_results) {
+                        for ((tc, _), (_, res)) in scout_calls.into_iter().zip(batch_results) {
                             let pin_counts = if res.image_pins.is_empty() {
                                 format!("{} pins", res.pins.len())
                             } else {
@@ -2351,7 +2359,7 @@ impl AgentSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn execute_explore_batch<F>(
+    async fn execute_scout_batch<F>(
         &mut self,
         parent_continuation_id: &str,
         all_turn_calls: &[ToolCallPart],
@@ -2362,7 +2370,7 @@ impl AgentSession {
         on_event: &mut F,
         approval: &dyn ApprovalHandler,
         denied_flag: Arc<AtomicBool>,
-    ) -> Result<Vec<(String, ExploreResult)>, HarnessError>
+    ) -> Result<Vec<(String, ScoutResult)>, HarnessError>
     where
         F: FnMut(AgentEvent),
     {
@@ -2377,11 +2385,11 @@ impl AgentSession {
             let labels: Vec<String> = chunk
                 .iter()
                 .enumerate()
-                .map(|(i, (_, q))| format!("explore {}: {}", i + 1, clamp_summary(q, 48)))
+                .map(|(i, (_, q))| format!("scout {}: {}", i + 1, clamp_summary(q, 48)))
                 .collect();
             on_event(AgentEvent::ForkStarted {
                 fork_id: fork_id.clone(),
-                kind: ForkKind::Explore,
+                kind: ForkKind::Scout,
                 labels: labels.clone(),
                 backend: backend_label.clone(),
             });
@@ -2401,29 +2409,40 @@ impl AgentSession {
                 chunk.iter().zip(workspaces.iter()).enumerate()
             {
                 let label = labels[idx].clone();
-                let (initial_deltas, require_exact_prefix_first_turn) = if all_turn_calls.is_empty()
-                {
-                    (
-                        vec![text_message(
-                            Role::User,
-                            &format!(
-                                "[READ-ONLY TRANSACTION] You have ENTERED this isolated read-only worker workspace (this call opened the transaction for YOU to execute; it did NOT fail or return empty). Callable tools right now: `read`, `shell`, `finish` (do NOT call `explore`, `modify`, `race`, `edit`, or `write` here; source tree mounted read-only). Call `read` or `shell` now to gather the requested facts cleanly, then call `finish(success: true, summary, pins)` alone with a rich, self-contained `summary` (exact file paths, symbols, types, function signatures, invariants, dataflow, error types, and line numbers) plus targeted pins for any exact spans requested or worth citing verbatim:\n\n{question}"
-                            ),
-                        )],
-                        false,
+                let scout_user_prompt = if self.capabilities.supports_vision && !all_turn_calls.is_empty() {
+                    format!(
+                        "[SCOUT — SUB-MISSION] You have ENTERED an isolated read-only scout workspace.\n\
+Callable tools right now: `read`, `view_image`, `shell`, `finish`.\n\
+Unavailable tools here (will error if called): `scout`, `modify`, `race`, `edit`, `write` (source tree is mounted read-only).\n\
+\n\
+The user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—NOT your job to solve here. You are executing ONE specific read-only SUB-MISSION for the coordinator. A scout ALWAYS answers the coordinator's specific sub-mission rapidly, accurately, and completely while staying laser-focused on that sub-mission alone—never expanding scope to solve, prototype, or test fixes for the overarching main mission (run diagnostics or benchmarks only when this sub-mission explicitly asks for them or they are strictly essential to answer it). As soon as you have the exact facts answering your sub-mission, call `finish(success: true, summary, pins, image_pins)` immediately with a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) plus targeted `pins` and optional `image_pins` (only for images the coordinator must see directly) so the coordinator can move on.\n\
+\n\
+[YOUR SCOUT SUB-MISSION]\n\
+{question}"
                     )
                 } else {
-                    let explore_directive = if self.capabilities.supports_vision {
-                        "[READ-ONLY TRANSACTION] You have ENTERED this isolated read-only worker workspace (the `explore` call opened this transaction for YOU to execute; it did NOT fail or return empty). Callable tools right now: `read`, `view_image`, `shell`, `finish` (do NOT call `explore`, `modify`, `race`, `edit`, or `write` here; source tree mounted read-only). Call `read`, `view_image`, or `shell` now to gather the requested facts cleanly, then call `finish(success: true, summary, pins, image_pins)` alone with a rich, self-contained `summary` (exact file paths, symbols, types, function signatures, invariants, dataflow, error types, and line numbers), targeted `pins` for exact spans worth citing verbatim, and optional `image_pins` for in-repo images the main thread needs to see directly."
-                    } else {
-                        "[READ-ONLY TRANSACTION] You have ENTERED this isolated read-only worker workspace (the `explore` call opened this transaction for YOU to execute; it did NOT fail or return empty). Callable tools right now: `read`, `shell`, `finish` (do NOT call `explore`, `modify`, `race`, `edit`, or `write` here; source tree mounted read-only). Call `read` or `shell` now to gather the requested facts cleanly, then call `finish(success: true, summary, pins)` alone with a rich, self-contained `summary` (exact file paths, symbols, types, function signatures, invariants, dataflow, error types, and line numbers) plus targeted pins for any exact spans requested or worth citing verbatim."
-                    };
+                    format!(
+                        "[SCOUT — SUB-MISSION] You have ENTERED an isolated read-only scout workspace.\n\
+Callable tools right now: `read`, `shell`, `finish`.\n\
+Unavailable tools here (will error if called): `scout`, `modify`, `race`, `edit`, `write` (source tree is mounted read-only).\n\
+\n\
+The user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—NOT your job to solve here. You are executing ONE specific read-only SUB-MISSION for the coordinator. A scout ALWAYS answers the coordinator's specific sub-mission rapidly, accurately, and completely while staying laser-focused on that sub-mission alone—never expanding scope to solve, prototype, or test fixes for the overarching main mission (run diagnostics or benchmarks only when this sub-mission explicitly asks for them or they are strictly essential to answer it). As soon as you have the exact facts answering your sub-mission, call `finish(success: true, summary, pins)` immediately with a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) plus targeted `pins` so the coordinator can move on.\n\
+\n\
+[YOUR SCOUT SUB-MISSION]\n\
+{question}"
+                    )
+                };
+                let (initial_deltas, require_exact_prefix_first_turn) = if all_turn_calls.is_empty()
+                {
+                    (vec![text_message(Role::User, &scout_user_prompt)], false)
+                } else {
                     (
                         build_fork_activation_deltas(
                             all_turn_calls,
                             call_id,
                             question,
-                            explore_directive,
+                            "ACTIVE READ-ONLY TRANSACTION",
+                            &scout_user_prompt,
                         ),
                         true,
                     )
@@ -2445,10 +2464,10 @@ impl AgentSession {
                     worker_index: idx as u32,
                     label,
                     scope_brief: clamp_summary(question, 200),
-                    kind: ForkKind::Explore,
+                    kind: ForkKind::Scout,
                     parent_continuation_id: parent_continuation_id.to_owned(),
                     initial_deltas,
-                    allowed_tools: explore_allowed_tools(&self.capabilities),
+                    allowed_tools: scout_allowed_tools(&self.capabilities),
                     strict_tools_active,
                     require_exact_prefix_first_turn,
                     supports_continue_final_message: supports_continue,
@@ -2469,7 +2488,7 @@ impl AgentSession {
             drop(ev_tx);
 
             let max_image_bytes = effective_max_image_bytes(self.capabilities.max_image_bytes);
-            let mut indexed: Vec<Option<(String, ExploreResult)>> = vec![None; chunk.len()];
+            let mut indexed: Vec<Option<(String, ScoutResult)>> = vec![None; chunk.len()];
             let mut succeeded = 0usize;
             loop {
                 tokio::select! {
@@ -2509,7 +2528,7 @@ impl AgentSession {
                         } else {
                             Default::default()
                         };
-                        let formatted = format_explore_output_with_images(
+                        let formatted = format_scout_output_with_images(
                             success,
                             &summary,
                             &hydrated.pins,
@@ -2519,7 +2538,7 @@ impl AgentSession {
                         );
                         indexed[idx] = Some((
                             call_id,
-                            ExploreResult {
+                            ScoutResult {
                                 question,
                                 success,
                                 summary,
@@ -2553,7 +2572,7 @@ impl AgentSession {
             };
             on_event(AgentEvent::ForkCompleted {
                 fork_id,
-                kind: ForkKind::Explore,
+                kind: ForkKind::Scout,
                 succeeded: if *cancel_rx.borrow() { 0 } else { succeeded },
                 total: chunk.len(),
                 winner_index: None,
@@ -2621,16 +2640,35 @@ impl AgentSession {
 
             for (idx, ((tc, task, _), ws)) in chunk.iter().zip(workspaces.iter()).enumerate() {
                 let label = labels[idx].clone();
-                let modify_directive = if self.capabilities.supports_vision {
-                    "[EDIT TRANSACTION] You have ENTERED this isolated copy-on-write edit worker workspace (the `modify` call opened this transaction for YOU to execute; it did NOT fail or return empty). Callable tools right now: `read`, `view_image`, `edit`, `write`, `shell`, `finish` (do NOT call `explore`, `modify`, or `race` here). Call `read`/`view_image`/`shell`/`edit`/`write` now to inspect any full source files or images you need, work out and apply exact edits, verify with required tests and lints, and call `finish(success, summary, pins, image_pins)` alone with `success: true`, a concise summary of changes/APIs/test outcomes, empty `pins` unless specific lines need main-thread attention, and optional `image_pins` only for final in-repo images the main thread needs to see directly."
+                let modify_user_prompt = if self.capabilities.supports_vision {
+                    format!(
+                        "[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\n\
+Callable tools right now: `read`, `view_image`, `edit`, `write`, `shell`, `finish`.\n\
+Unavailable tools here (will error if called): `scout`, `modify`, `race`.\n\
+\n\
+You are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins, image_pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, empty `pins` unless specific lines need attention, and optional `image_pins` only for final images the coordinator must see directly.\n\
+\n\
+[YOUR MODIFY ASSIGNMENT]\n\
+{task}"
+                    )
                 } else {
-                    "[EDIT TRANSACTION] You have ENTERED this isolated copy-on-write edit worker workspace (the `modify` call opened this transaction for YOU to execute; it did NOT fail or return empty). Callable tools right now: `read`, `edit`, `write`, `shell`, `finish` (do NOT call `explore`, `modify`, or `race` here). Call `read`/`shell`/`edit`/`write` now to inspect any full source files you need, work out and apply exact edits, verify with required tests and lints, and call `finish(success, summary, pins)` alone with `success: true`, a concise summary of changes/APIs/test outcomes, and empty `pins` unless specific lines need main-thread attention."
+                    format!(
+                        "[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\n\
+Callable tools right now: `read`, `edit`, `write`, `shell`, `finish`.\n\
+Unavailable tools here (will error if called): `scout`, `modify`, `race`.\n\
+\n\
+You are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, and empty `pins` unless specific lines need attention.\n\
+\n\
+[YOUR MODIFY ASSIGNMENT]\n\
+{task}"
+                    )
                 };
                 let initial_deltas = build_fork_activation_deltas(
                     all_turn_calls,
                     &tc.id,
                     task,
-                    modify_directive,
+                    "ACTIVE EDIT TRANSACTION",
+                    &modify_user_prompt,
                 );
                 let authorizer = ScreenedAuthorizer {
                     screener: &self.screener,
@@ -2996,9 +3034,16 @@ impl AgentSession {
             let executor = ws
                 .tool_executor(self.store.logs_dir())
                 .with_max_image_bytes(max_image_bytes);
-            let directive = if self.capabilities.supports_vision {
+            let race_user_prompt = if self.capabilities.supports_vision {
                 format!(
-                    "[SPECULATIVE TRANSACTION attempt {} of {}] You have ENTERED attempt {} of {} parallel copy-on-write edit worker workspaces (the `race` call opened this transaction for YOU to execute; it did NOT fail or return empty). Callable tools right now: `read`, `view_image`, `edit`, `write`, `shell`, `finish` (do NOT call `explore`, `modify`, or `race` here). Call `read`/`view_image`/`shell`/`edit`/`write` now to inspect any full source files or images you need, work out and apply exact edits, verify with required tests and lints, and call `finish(success, summary, pins, image_pins)` alone with `success: true`, a concise summary of changes/APIs/test outcomes, empty `pins`, and optional `image_pins` to commit and abort the other attempts.",
+                    "[RACE — CONTENDER attempt {} of {}] You have ENTERED attempt {} of {} parallel isolated copy-on-write workspaces.\n\
+Callable tools right now: `read`, `view_image`, `edit`, `write`, `shell`, `finish`.\n\
+Unavailable tools here (will error if called): `scout`, `modify`, `race`.\n\
+\n\
+You are an autonomous contender—own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins, image_pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, empty `pins`, and optional `image_pins` to commit and abort the other attempts.\n\
+\n\
+[YOUR RACE ASSIGNMENT]\n\
+{task}",
                     idx + 1,
                     attempts,
                     idx + 1,
@@ -3006,15 +3051,28 @@ impl AgentSession {
                 )
             } else {
                 format!(
-                    "[SPECULATIVE TRANSACTION attempt {} of {}] You have ENTERED attempt {} of {} parallel copy-on-write edit worker workspaces (the `race` call opened this transaction for YOU to execute; it did NOT fail or return empty). Callable tools right now: `read`, `edit`, `write`, `shell`, `finish` (do NOT call `explore`, `modify`, or `race` here). Call `read`/`shell`/`edit`/`write` now to inspect any full source files you need, work out and apply exact edits, verify with required tests and lints, and call `finish(success, summary, pins)` alone with `success: true`, a concise summary of changes/APIs/test outcomes, and empty `pins` to commit and abort the other attempts.",
+                    "[RACE — CONTENDER attempt {} of {}] You have ENTERED attempt {} of {} parallel isolated copy-on-write workspaces.\n\
+Callable tools right now: `read`, `edit`, `write`, `shell`, `finish`.\n\
+Unavailable tools here (will error if called): `scout`, `modify`, `race`.\n\
+\n\
+You are an autonomous contender—own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, and empty `pins` to commit and abort the other attempts.\n\
+\n\
+[YOUR RACE ASSIGNMENT]\n\
+{task}",
                     idx + 1,
                     attempts,
                     idx + 1,
                     attempts
                 )
             };
-            let initial_deltas =
-                build_fork_activation_deltas(all_turn_calls, &tc.id, &task, &directive);
+            let race_status = format!("ACTIVE RACE TRANSACTION (attempt {} of {})", idx + 1, attempts);
+            let initial_deltas = build_fork_activation_deltas(
+                all_turn_calls,
+                &tc.id,
+                &task,
+                &race_status,
+                &race_user_prompt,
+            );
             let ctx = WorkerExecContext {
                 fork_id: fork_id.clone(),
                 worker_index: idx as u32,
@@ -3633,7 +3691,8 @@ fn build_fork_activation_deltas(
     all_turn_calls: &[ToolCallPart],
     active_call_id: &str,
     active_assignment: &str,
-    directive: &str,
+    status_label: &str,
+    user_directive: &str,
 ) -> Vec<ConversationMessage> {
     let total = all_turn_calls.len();
     let active_pos = all_turn_calls
@@ -3641,9 +3700,9 @@ fn build_fork_activation_deltas(
         .position(|tc| tc.id == active_call_id)
         .map(|i| i + 1)
         .unwrap_or(1);
-    let assignment_preview = clamp_summary(active_assignment, 240);
+    let assignment_preview = clamp_summary(active_assignment, MAX_FORK_PROMPT_CHARS);
 
-    all_turn_calls
+    let mut deltas: Vec<ConversationMessage> = all_turn_calls
         .iter()
         .enumerate()
         .map(|(idx, tc)| {
@@ -3651,10 +3710,10 @@ fn build_fork_activation_deltas(
             let content = if tc.id == active_call_id {
                 if total > 1 {
                     format!(
-                        "{directive}\n\n[ACTIVE CALL {active_pos} OF {total} — HANDLE ONLY THIS ASSIGNMENT: {assignment_preview}]"
+                        "{status_label} — ACTIVE CALL {active_pos} OF {total}: {assignment_preview}"
                     )
                 } else {
-                    format!("{directive}\n\n[ACTIVE TRANSACTION SCOPE: {assignment_preview}]")
+                    format!("{status_label} — ACTIVE TRANSACTION SCOPE: {assignment_preview}")
                 }
             } else {
                 format!(
@@ -3675,7 +3734,9 @@ fn build_fork_activation_deltas(
                 phase: String::new(),
             }
         })
-        .collect()
+        .collect();
+    deltas.push(text_message(Role::User, user_directive));
+    deltas
 }
 
 const WORKER_REPEAT_WINDOW: usize = 12;
@@ -3874,11 +3935,11 @@ impl WorkerProgressGuard {
         self.consecutive_noop_shells = 0;
     }
 
-    /// Blocks consecutive no-op shell probes inside read-only `explore` transactions (such as
+    /// Blocks consecutive no-op shell probes inside read-only `scout` transactions (such as
     /// `echo ...` placeholders emitted when a model tries to call `modify`/`write` while
     /// constrained to `read`/`shell`/`finish`).
-    fn check_explore_shell_before_exec(&mut self, arguments_json: &str) -> RepeatVerdict {
-        if !is_explore_noop_shell_command(arguments_json) {
+    fn check_scout_shell_before_exec(&mut self, arguments_json: &str) -> RepeatVerdict {
+        if !is_scout_noop_shell_command(arguments_json) {
             self.consecutive_noop_shells = 0;
             return RepeatVerdict::Allow;
         }
@@ -3889,36 +3950,36 @@ impl WorkerProgressGuard {
             + usize::from(self.readonly_write_attempts > 0);
         if effective_strikes >= MAX_EXPLORE_NOOP_SHELL_STRIKES {
             return RepeatVerdict::Terminate(
-                "read-only transaction issued consecutive no-op shell commands without progress; call finish(success, summary, pins) to return to the main thread"
+                "read-only scout transaction issued consecutive no-op shell commands without progress; call finish(success, summary, pins) to return to the main thread"
                     .into(),
             );
         }
         if effective_strikes >= 2 {
             return RepeatVerdict::Nudge(
-                "No-op shell command blocked inside read-only transaction. Callable tools here are ONLY `read`, `shell`, and `finish` (`edit`, `write`, and `modify` are NOT callable until you call `finish`). Call `finish(success, summary, pins)` now to return to the main thread."
+                "No-op shell command blocked inside read-only scout. Callable tools here are ONLY `read`, `shell`, and `finish` (`edit`, `write`, and `modify` are NOT callable until you call `finish`). Call `finish(success, summary, pins)` now to return to the main thread."
                     .into(),
             );
         }
         RepeatVerdict::Allow
     }
 
-    /// Tracks attempts to modify the read-only source tree inside an `explore` transaction.
-    fn on_explore_readonly_write_error(&mut self) -> RepeatVerdict {
+    /// Tracks attempts to modify the read-only source tree inside a `scout` transaction.
+    fn on_scout_readonly_write_error(&mut self) -> RepeatVerdict {
         self.readonly_write_attempts += 1;
         if self.readonly_write_attempts >= MAX_READONLY_WRITE_STRIKES {
             return RepeatVerdict::Terminate(
-                "read-only transaction repeatedly attempted to modify the source tree; call modify on the main thread for edits"
+                "read-only scout transaction repeatedly attempted to modify the source tree; call modify on the main thread for edits"
                     .into(),
             );
         }
         RepeatVerdict::Nudge(
-            "\n\n[READ-ONLY TRANSACTION — WRITE BLOCKED] The source tree is mounted read-only, and `edit`, `write`, and `modify` are NOT callable inside `explore`. Do NOT run write or probe commands here. Call `finish(success: true, summary, pins)` NOW to return to the main thread, where `modify` is callable."
+            "\n\n[SCOUT — READ-ONLY WRITE BLOCKED] The source tree is mounted read-only, and `edit`, `write`, and `modify` are NOT callable inside `scout`. Call `finish(success: true, summary, pins)` NOW to return to the main thread, where `modify` is callable."
                 .into(),
         )
     }
 }
 
-fn is_explore_noop_shell_command(arguments_json: &str) -> bool {
+fn is_scout_noop_shell_command(arguments_json: &str) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments_json) else {
         return false;
     };
@@ -3979,6 +4040,7 @@ async fn run_single_worker(
     let mut empty_tool_retries: usize = 0;
     let mut premature_finish_retries: usize = 0;
     let mut workspace_tools_executed: usize = 0;
+    let mut disallowed_tool_hits: usize = 0;
     let mut progress_guard = WorkerProgressGuard::default();
     let mut worker_steer_cursor = ctx.initial_steer_cursor;
 
@@ -4200,13 +4262,14 @@ async fn run_single_worker(
                     // or performs edits first.
                     let premature_close = workspace_tools_executed == 0
                         && (!parsed.success
+                            || disallowed_tool_hits > 0
                             || matches!(ctx.kind, ForkKind::Modify | ForkKind::Race)
                             || parsed.summary.trim().is_empty());
                     if premature_close && premature_finish_retries < MAX_PREMATURE_FINISH_RETRIES {
                         premature_finish_retries += 1;
                         let nudge = match ctx.kind {
-                            ForkKind::Explore => format!(
-                                "You are NOW INSIDE the freshly opened read-only transaction (not on the main thread, and not in a dangling or collided transaction). You have not called `read` or `shell` yet for: {}. Call `read` or `shell` now to gather concrete facts from the workspace, then call `finish(success: true, summary, pins)` with your findings.",
+                            ForkKind::Scout => format!(
+                                "You are NOW INSIDE the freshly opened read-only scout workspace (not on the main thread). You have not called `read` or `shell` yet for: {}. Call `read` or `shell` now to gather actionable intelligence quickly, then call `finish(success: true, summary, pins)` with your synthesis.",
                                 ctx.scope_brief
                             ),
                             ForkKind::Modify | ForkKind::Race => format!(
@@ -4387,13 +4450,25 @@ async fn run_single_worker(
             }
 
             if !ctx.allowed_tools.contains(&tc.name.as_str()) {
+                disallowed_tool_hits += 1;
                 let msg = match tc.name.as_str() {
-                    "explore" | "modify" | "race" => format!(
-                        "Tool `{}` is only callable on the main thread, not inside an active transaction. Call `finish(success, summary, pins)` alone to return to the main thread first.",
-                        tc.name
+                    "scout" | "modify" | "race" if workspace_tools_executed == 0 => match ctx.kind {
+                        ForkKind::Scout => format!(
+                            "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened read-only `scout` workspace for: {}. Use `read` or `shell` now to gather the requested intelligence, then call `finish(success: true, summary, pins)`.",
+                            tc.name, ctx.scope_brief
+                        ),
+                        ForkKind::Modify | ForkKind::Race => format!(
+                            "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened edit workspace for: {}. Use `read`, `edit`, `write`, or `shell` now to perform the requested work, then call `finish(success, summary, pins)`.",
+                            tc.name, ctx.scope_brief
+                        ),
+                    },
+                    "scout" | "modify" | "race" => format!(
+                        "Tool `{}` is NOT available inside an active workspace (only callable on the main thread). Continue with your workspace tools ({}) or call `finish(success, summary, pins)` alone once your mission is complete.",
+                        tc.name,
+                        ctx.allowed_tools.join(", ")
                     ),
-                    "edit" | "write" if ctx.kind == ForkKind::Explore => format!(
-                        "Tool `{}` is not callable inside a read-only `explore` transaction (callable tools here: `read`, `shell`, `finish`). Call `finish(success, summary, pins)` alone to return to the main thread, where `modify` is callable.",
+                    "edit" | "write" if ctx.kind == ForkKind::Scout => format!(
+                        "Tool `{}` is not callable inside a read-only `scout` transaction (callable tools here: `read`, `shell`, `finish`). Call `finish(success, summary, pins)` alone to return to the main thread, where `modify` is callable.",
                         tc.name
                     ),
                     other => format!(
@@ -4473,8 +4548,8 @@ async fn run_single_worker(
                 }
             }
 
-            if ctx.kind == ForkKind::Explore && tc.name == "shell" {
-                match progress_guard.check_explore_shell_before_exec(&tc.arguments_json) {
+            if ctx.kind == ForkKind::Scout && tc.name == "shell" {
+                match progress_guard.check_scout_shell_before_exec(&tc.arguments_json) {
                     RepeatVerdict::Terminate(reason) => {
                         terminate_reason = Some(reason);
                         break;
@@ -4554,9 +4629,9 @@ async fn run_single_worker(
                 let client = ctx.client.clone();
                 let parent_id = current_cont_id.clone();
                 let tool_call_id = tc.id.clone();
-                let explore_append_trailer = (ctx.kind == ForkKind::Explore).then(|| {
+                let scout_append_trailer = (ctx.kind == ForkKind::Scout).then(|| {
                     format!(
-                        "\n\n[read-only transaction (`read`, `shell`, `finish`) — scope: {}. Return your rich, self-contained summary via `finish(success, summary, pins)` as soon as answered so the main thread can proceed.]",
+                        "\n\n[scout — read-only (`read`, `shell`, `finish`) — mission: {}. Stay on-mission and return your brief via `finish(success, summary, pins)` once the requested information is gathered.]",
                         ctx.scope_brief
                     )
                 });
@@ -4591,7 +4666,7 @@ async fn run_single_worker(
                             break;
                         }
                     }
-                    if let Some(trailer) = explore_append_trailer {
+                    if let Some(trailer) = scout_append_trailer {
                         let _ = req_tx
                             .send(AppendRequest {
                                 payload: Some(append_request::Payload::Chunk(AppendChunk {
@@ -4616,7 +4691,7 @@ async fn run_single_worker(
             };
 
             workspace_tools_executed += 1;
-            let outcome = if ctx.kind == ForkKind::Explore {
+            let outcome = if ctx.kind == ForkKind::Scout {
                 executor
                     .execute_readonly_json(&tc.id, &tc.name, &tc.arguments_json, &authorizer, hooks)
                     .await
@@ -4636,21 +4711,21 @@ async fn run_single_worker(
                         &outcome.content,
                     ),
                     "edit" | "write" => progress_guard.on_workspace_mutation(),
-                    "shell" if ctx.kind != ForkKind::Explore => {
+                    "shell" if ctx.kind != ForkKind::Scout => {
                         progress_guard.on_workspace_mutation()
                     }
                     _ => {}
                 }
             }
 
-            let hit_readonly_fs = ctx.kind == ForkKind::Explore
+            let hit_readonly_fs = ctx.kind == ForkKind::Scout
                 && tc.name == "shell"
                 && outcome
                     .content
                     .to_ascii_lowercase()
                     .contains("read-only file system");
             let readonly_verdict = if hit_readonly_fs {
-                Some(progress_guard.on_explore_readonly_write_error())
+                Some(progress_guard.on_scout_readonly_write_error())
             } else {
                 None
             };
@@ -4713,7 +4788,7 @@ async fn run_single_worker(
 
             if !used_appended {
                 let mut delta_content = model_content;
-                if ctx.kind == ForkKind::Explore {
+                if ctx.kind == ForkKind::Scout {
                     let tools_list = ctx.allowed_tools.join("`, `");
                     let finish_sig = if ctx.allowed_tools.contains(&"view_image") {
                         "finish(success, summary, pins, image_pins)"
@@ -4721,7 +4796,7 @@ async fn run_single_worker(
                         "finish(success, summary, pins)"
                     };
                     delta_content.push_str(&format!(
-                        "\n\n[read-only transaction (`{tools_list}`) — scope: {}. Return your rich, self-contained summary via `{finish_sig}` as soon as answered so the main thread can proceed.]",
+                        "\n\n[scout — read-only (`{tools_list}`) — mission: {}. Stay on-mission and return your brief via `{finish_sig}` once the requested information is gathered.]",
                         ctx.scope_brief
                     ));
                 }

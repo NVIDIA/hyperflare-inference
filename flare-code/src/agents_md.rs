@@ -7,7 +7,7 @@
 //!
 //! Guidance is read once per system-prompt construction (session creation, continuation rebuild,
 //! and compaction) so every continuation of a session starts from the same message 0 and the
-//! `explore` / `modify` / `race` forks that reuse it through `require_exact_prefix` inherit the
+//! `scout` / `modify` / `race` forks that reuse it through `require_exact_prefix` inherit the
 //! same guidance.
 
 use std::{
