@@ -362,15 +362,21 @@ def _prepare_cublaslt_core(root: Path) -> None:
     torch.cuda.set_device(0)
     with ModuleImages() as images, CoreStorage() as storage:
         gen = torch.Generator(device="cpu").manual_seed(20261220)
-        lhs = torch.randn((64, 128), generator=gen, dtype=torch.float16).cuda()
-        rhs = torch.randn((128, 64), generator=gen, dtype=torch.float16).cuda()
-        out = torch.zeros((64, 64), device="cuda", dtype=torch.float16)
+        # Use a decode-shaped GEMV (1x1024 @ 1024x1024) followed by an elementwise multiply so
+        # Blackwell exports capture shipped multi-kernel SM100+/SM120 Mercury library cubins
+        # (cuBLASLt GEMV and libtorch_cuda MulFunctor) rather than a single-kernel legacy GEMM.
+        lhs = torch.randn((1, 1024), generator=gen, dtype=torch.float16).cuda()
+        rhs = torch.randn((1024, 1024), generator=gen, dtype=torch.float16).cuda()
+        scale = torch.randn((1, 1024), generator=gen, dtype=torch.float16).cuda()
+        mm_out = torch.zeros((1, 1024), device="cuda", dtype=torch.float16)
+        out = torch.zeros((1, 1024), device="cuda", dtype=torch.float16)
         frame = torch.zeros(1, device="cuda", dtype=torch.int32)
         sequence = torch.zeros(1, device="cuda", dtype=torch.int64)
         records = torch.zeros((2, 1, 24), device="cuda", dtype=torch.int64)
 
         def forward():
-            torch.matmul(lhs, rhs, out=out)
+            torch.matmul(lhs, rhs, out=mm_out)
+            torch.mul(mm_out, scale, out=out)
 
         stream = torch.cuda.Stream()
         graphs, _ = capture_forwards(
@@ -385,10 +391,12 @@ def _prepare_cublaslt_core(root: Path) -> None:
             compile_decoder=False,
         )
         # Capture reference output from the exact same CUDA graph replay before export.
+        mm_out.zero_()
         out.zero_()
         graphs["decode"].replay()
         torch.cuda.synchronize()
         expected_bytes = out.detach().cpu().view(torch.uint8).numpy().tobytes()
+        mm_out.zero_()
         out.zero_()
         torch.cuda.synchronize()
 
@@ -396,6 +404,8 @@ def _prepare_cublaslt_core(root: Path) -> None:
             buffers = dict(
                 lhs=lhs,
                 rhs=rhs,
+                scale=scale,
+                mm_out=mm_out,
                 out=out,
                 frame_index=frame,
                 submission_sequence=sequence,

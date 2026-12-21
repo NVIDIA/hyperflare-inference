@@ -653,15 +653,16 @@ fn add_str<'a>(
     str_buf: &mut Vec<u8>,
     str_cache: &mut BTreeMap<&'a [u8], u32>,
     name: &'a [u8],
-) -> u32 {
+) -> ExportResult<u32> {
     if let Some(&off) = str_cache.get(name) {
-        return off;
+        return Ok(off);
     }
-    let off = str_buf.len() as u32;
+    let off = u32::try_from(str_buf.len())
+        .map_err(|_| invalid("cubin .strtab offset exceeded 32-bit range"))?;
     str_buf.extend_from_slice(name);
     str_buf.push(0);
     str_cache.insert(name, off);
-    off
+    Ok(off)
 }
 
 fn rebuild_symtab<'a>(
@@ -669,7 +670,7 @@ fn rebuild_symtab<'a>(
     old_to_new_sec: &[Option<usize>],
     str_buf: &mut Vec<u8>,
     str_cache: &mut BTreeMap<&'a [u8], u32>,
-) -> (Vec<u8>, BTreeSet<usize>) {
+) -> ExportResult<(Vec<u8>, BTreeSet<usize>)> {
     let mut dead_syms: BTreeSet<usize> = BTreeSet::new();
     let mut new_symtab = Vec::with_capacity(syms.len() * 24);
     for (idx, sym) in syms.iter().enumerate() {
@@ -679,7 +680,7 @@ fn rebuild_symtab<'a>(
             continue;
         }
         if sym.shndx == 0 || sym.shndx >= SHN_LORESERVE {
-            let n_off = add_str(str_buf, str_cache, sym.name);
+            let n_off = add_str(str_buf, str_cache, sym.name)?;
             put(&mut entry, 0, n_off as u64, 4);
             entry[4] = sym.info;
             entry[5] = sym.other;
@@ -687,7 +688,7 @@ fn rebuild_symtab<'a>(
             put(&mut entry, 8, sym.value, 8);
             put(&mut entry, 16, sym.size, 8);
         } else if let Some(new_shx) = old_to_new_sec.get(sym.shndx as usize).copied().flatten() {
-            let n_off = add_str(str_buf, str_cache, sym.name);
+            let n_off = add_str(str_buf, str_cache, sym.name)?;
             put(&mut entry, 0, n_off as u64, 4);
             entry[4] = sym.info;
             entry[5] = sym.other;
@@ -701,7 +702,7 @@ fn rebuild_symtab<'a>(
         }
         new_symtab.extend_from_slice(&entry);
     }
-    (new_symtab, dead_syms)
+    Ok((new_symtab, dead_syms))
 }
 
 fn parse_prunable_layout<'a>(
@@ -1170,9 +1171,9 @@ fn emit_pruned_cubin(
     let mut str_cache: BTreeMap<&[u8], u32> = BTreeMap::new();
     str_cache.insert(b"", 0);
     let (mut new_symtab, dead_syms) =
-        rebuild_symtab(syms, &old_to_new_sec, &mut str_buf, &mut str_cache);
+        rebuild_symtab(syms, &old_to_new_sec, &mut str_buf, &mut str_cache)?;
     let (mut new_merc_symtab, dead_merc_syms) = if merc_symtab_idx.is_some() {
-        rebuild_symtab(merc_syms, &old_to_new_sec, &mut str_buf, &mut str_cache)
+        rebuild_symtab(merc_syms, &old_to_new_sec, &mut str_buf, &mut str_cache)?
     } else {
         (Vec::new(), BTreeSet::new())
     };

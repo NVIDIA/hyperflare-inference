@@ -3389,10 +3389,17 @@ extern "C" __global__ void calls_printf_then_trap(int *out, int x) {
                                 || s.name.starts_with(b".nv.merc.text.")
                         })
                         .count();
+                    // `rebuild_symtab` preserves the binding nibble (`STB_LOCAL`/`STB_GLOBAL`/
+                    // `STB_WEAK`) in `st_info` so `sh_info` stays valid while clearing name,
+                    // symbol type, visibility, section index, value, and size.
                     let count_zeroed_syms = |data: &[u8]| {
                         data.chunks_exact(24)
                             .skip(1)
-                            .filter(|entry| *entry == [0u8; 24])
+                            .filter(|entry| {
+                                entry[..4] == [0; 4]
+                                    && (entry[4] & 0x0f) == 0
+                                    && entry[5..] == [0; 19]
+                            })
                             .count()
                     };
                     let zeroed_std_syms: usize = secs
