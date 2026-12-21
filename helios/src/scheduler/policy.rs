@@ -4237,7 +4237,7 @@ impl RequestScheduler {
                 );
             }
         }
-        if self.refresh.acceptance_ready() && self.speculative_fixed_width.is_none() {
+        if self.refresh.acceptance_ready() && !self.all_batches_fixed_width() {
             if let Some(candidate) = self.acceptance_probe(ordinary, values, age_price) {
                 return self.available_plan_inner(
                     candidate,

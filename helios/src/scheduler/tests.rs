@@ -6,6 +6,16 @@
 
 use super::*;
 
+#[test]
+fn per_batch_fixed_width_schedule_lookup() {
+    set_spec_width_by_batch(&[(1, 1), (2, 1), (4, 1), (8, 3)]);
+    assert_eq!(spec_width_for_batch(1), Some(1));
+    assert_eq!(spec_width_for_batch(3), Some(1));
+    assert_eq!(spec_width_for_batch(8), Some(3));
+    assert_eq!(spec_width_for_batch(16), Some(3));
+    set_spec_width_by_batch(&[]);
+}
+
 pub(super) fn measured_costs(graphs: &[crate::execution::GraphDescriptor]) -> cost::ActionCosts {
     let mut costs = cost::ActionCosts::prepared(graphs, 16).unwrap();
     for graph in graphs {

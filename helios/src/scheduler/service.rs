@@ -190,7 +190,7 @@ impl RequestScheduler {
             };
             if matches!(kind, GraphKind::Speculative) {
                 let spec_bin = self.active_spec_bin_for_mask(mask);
-                if self.speculative_fixed_width.is_some() {
+                if self.all_batches_fixed_width() {
                     let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
                     let mut sorted_lengths = [0usize; REQUEST_LANES];
                     for shape in self.costs.packed_round_shapes_for_bin(spec_bin) {

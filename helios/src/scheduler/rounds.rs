@@ -606,7 +606,7 @@ impl RequestScheduler {
     pub(super) fn round_lengths_optimistic(&self, mask: u64, batch: usize, drafts: usize, width: usize, packed: usize, optimistic: bool) -> [usize; REQUEST_LANES] {
         let ceilings = self.round_ceilings(mask, drafts, width);
         if self.gpu_prefix_allocation(batch, drafts, width, packed)
-            || self.speculative_fixed_width.is_some() || ceilings.iter().sum::<usize>() <= packed {
+            || self.batch_fixed_width(batch).is_some() || ceilings.iter().sum::<usize>() <= packed {
             return ceilings;
         }
         let (values, _, _) = self.lane_values(self.window_remaining().unwrap_or(0));
@@ -623,7 +623,7 @@ impl RequestScheduler {
         let mut lengths = [0; REQUEST_LANES];
         let ceiling = self.round_ceilings(mask, drafts, width);
         let gpu = self.gpu_prefix_allocation(batch, drafts, width, packed);
-        if (gpu && preserve_gpu_ceilings) || (!gpu && self.speculative_fixed_width.is_some())
+        if (gpu && preserve_gpu_ceilings) || (!gpu && self.batch_fixed_width(batch).is_some())
             || ceiling.iter().sum::<usize>() <= packed { return ceiling; }
         for slot in bits(mask) { lengths[slot] = 1; }
         let remaining = packed.saturating_sub(mask.count_ones() as usize);
@@ -766,7 +766,7 @@ impl RequestScheduler {
 
     pub(super) fn speculative_duration(&self, request: &LiveRequest, batch: usize, width: usize) -> Option<u64> {
         let spec_bin = cost::spec_context_bin_for_pos(request.scheduled_consumed);
-        if self.speculative_fixed_width.is_none() {
+        if self.batch_fixed_width(batch).is_none() {
             // The full B x W graph is among the rounds this table minimizes over.
             return self.costs.packed_round_duration_for_bin(spec_bin, batch, width);
         }
@@ -1149,7 +1149,7 @@ impl RequestScheduler {
             let alpha = self.policy.alpha_for_batch(shape.batch);
             let alpha_bits = alpha.to_bits();
             let cache_key = (alpha_bits, shape.drafts, shape.width);
-            if self.speculative_fixed_width.is_some()
+            if self.batch_fixed_width(shape.batch).is_some()
                 && !self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {
                 let prefix_idx = if let Some(pos) = scratch.fixed_prefixes[..scratch.fixed_prefixes_len]
                     .iter()

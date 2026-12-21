@@ -1468,6 +1468,10 @@ pub struct ServingOptions {
     #[arg(long, value_name = "N", help_heading = "Speculation options")]
     pub mtp_draft_tokens: Option<usize>,
 
+    /// Fix verification width by physical batch schedule, e.g. `1:1,8:3`.
+    #[arg(long, value_name = "MAX_BATCH:WIDTH,...", help_heading = "Speculation options")]
+    pub mtp_verification_width_by_batch: Option<String>,
+
     /// Adapt verification width to acceptance estimates and execution cost [default: core setting].
     #[arg(
         long,
@@ -1661,6 +1665,7 @@ impl Run {
                 no_embedding_table_prefetch: false,
                 embedding_table_workers: None,
                 mtp_draft_tokens: None,
+                mtp_verification_width_by_batch: None,
                 mtp_adaptive_verification: false,
                 no_mtp_adaptive_verification: false,
                 lossless_kv_compression: None,
@@ -1786,6 +1791,9 @@ impl ServingOptions {
         if let Some(workers) = self.embedding_table_workers {
             options.extend(["--embedding-table-workers".into(), workers.to_string()]);
         }
+        if let Some(schedule) = &self.mtp_verification_width_by_batch {
+            options.extend(["--mtp-verification-width-by-batch".into(), schedule.clone()]);
+        }
         if let Some(bytes) = self.embedding_table_cache_size {
             options.extend(["--embedding-table-cache-size".into(), bytes.to_string()]);
         }
@@ -1866,6 +1874,7 @@ impl ServingOptions {
             embedding_table_workers: self.embedding_table_workers,
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
+            mtp_verification_width_by_batch: self.mtp_verification_width_by_batch.clone(),
             mtp_verification_token_budget: None,
             mtp_max_verification_token_budget: None,
             adaptive_verification: if self.mtp_adaptive_verification {

@@ -917,6 +917,9 @@ impl RequestScheduler {
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
+            speculative_batch_fixed: crate::scheduler::SPEC_WIDTH_BY_BATCH
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock().unwrap().clone(),
             speculative_catalog: Default::default(),
             prefill_catalog: Vec::new(),
             terminal_prefill_catalog: Vec::new(),

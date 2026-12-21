@@ -883,6 +883,26 @@ pub struct Admitted {
 
 /// Scheduler-owned destination of one host-to-GPU restore. Its pages, snapshot,
 /// and pin on the GPU ancestor outlive the requests waiting for it.
+pub(crate) static SPEC_WIDTH_BY_BATCH: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, usize>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_spec_width_by_batch(schedule: &[(usize, usize)]) {
+    let map = SPEC_WIDTH_BY_BATCH.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    *map.lock().unwrap() = schedule.iter().copied().collect();
+}
+
+pub fn spec_width_for_batch(batch: usize) -> Option<usize> {
+    let map = SPEC_WIDTH_BY_BATCH.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let guard = map.lock().unwrap();
+    guard.iter()
+        .filter(|(max_batch, _)| batch <= **max_batch)
+        .min_by_key(|(max_batch, _)| **max_batch)
+        .map(|(_, width)| *width)
+        .or_else(|| guard.iter()
+            .max_by_key(|(max_batch, _)| **max_batch)
+            .map(|(_, width)| *width))
+}
+
 struct Ticket {
     parent: Option<CheckpointId>,
     pages: Vec<PageId>,
@@ -940,6 +960,7 @@ pub struct RequestScheduler {
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
+    speculative_batch_fixed: HashMap<usize, usize>,
     speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
@@ -1063,6 +1084,9 @@ impl RequestScheduler {
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
+            speculative_batch_fixed: SPEC_WIDTH_BY_BATCH
+                .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+                .lock().unwrap().clone(),
             speculative_catalog: Default::default(),
             prefill_catalog: prefill_capacities(limits.prefill_chunk_size).collect(),
             terminal_prefill_catalog: Vec::new(),
@@ -1467,6 +1491,23 @@ impl RequestScheduler {
         self.refresh_speculative_catalog();
         Ok(())
     }
+    pub(super) fn batch_fixed_width(&self, batch: usize) -> Option<usize> {
+        self.speculative_fixed_width
+            .or_else(|| self.speculative_batch_fixed.iter()
+                .filter(|(max_batch, _)| batch <= **max_batch)
+                .min_by_key(|(max_batch, _)| **max_batch)
+                .map(|(_, width)| *width)
+                .or_else(|| self.speculative_batch_fixed.iter()
+                    .max_by_key(|(max_batch, _)| **max_batch)
+                    .map(|(_, width)| *width)))
+    }
+    pub(super) fn all_batches_fixed_width(&self) -> bool {
+        self.speculative_fixed_width.is_some()
+            || (!self.speculative_catalog.is_empty()
+                && self.speculative_catalog.iter().all(|(_, ws)| {
+                    ws.len() <= 1 && self.speculative_batch_fixed.iter().any(|_| true)
+                }))
+    }
     pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
         self.speculative_catalog
             .binary_search_by_key(&batch, |&(b, _)| b)
@@ -1479,6 +1520,13 @@ impl RequestScheduler {
             self.speculative_fixed_width,
             self.limits.request_slots,
         );
+        if self.speculative_fixed_width.is_none() {
+            for (batch, widths) in &mut self.speculative_catalog {
+                if let Some(fixed) = self.speculative_batch_fixed.get(batch).copied().filter(|w| widths.contains(w)) {
+                    widths.retain(|w| *w == fixed);
+                }
+            }
+        }
     }
     /// Restricts scheduling to graph shapes present in the loaded execution manifest.
     pub fn speculative_graphs(&mut self, shapes: &[(usize, usize)]) -> Result<()> {
@@ -1489,11 +1537,11 @@ impl RequestScheduler {
         for &(batch, width) in shapes {
             if !(1..=self.limits.request_slots).contains(&batch)
                 || !self.speculative_widths.contains(&width)
-                || self
-                    .speculative_fixed_width
-                    .is_some_and(|fixed| fixed != width && width != 1)
             {
                 return Err("loaded speculative shape is outside runtime limits".into());
+            }
+            if self.batch_fixed_width(batch).is_some_and(|fixed| fixed != width && width != 1) {
+                continue;
             }
             let widths = catalog.entry(batch).or_default();
             if widths.contains(&width) {
@@ -1501,9 +1549,9 @@ impl RequestScheduler {
             }
             widths.push(width);
         }
-        for widths in catalog.values_mut() {
+        for (&batch, widths) in catalog.iter_mut() {
             widths.sort_unstable();
-            if let Some(fixed) = self.speculative_fixed_width.filter(|fixed| widths.contains(fixed)) {
+            if let Some(fixed) = self.batch_fixed_width(batch).filter(|fixed| widths.contains(fixed)) {
                 widths.retain(|w| *w == fixed);
             }
         }
@@ -4359,7 +4407,7 @@ impl RequestScheduler {
         };
         self.refresh.validate(origin)?;
         if origin.is_acceptance()
-            && (self.speculative_fixed_width.is_some() || step.token_capacity <= 1
+            && (self.batch_fixed_width(step.batch_capacity).is_some() || step.token_capacity <= 1
                 || !matches!(step.kind, GraphKind::Speculative | GraphKind::Mixed)) {
             return Err("acceptance learning requires an adaptive speculative choice".into());
         }

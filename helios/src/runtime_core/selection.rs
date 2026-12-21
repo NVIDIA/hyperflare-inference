@@ -47,6 +47,8 @@ pub struct LoadOptions {
     pub embedding_table_workers: Option<usize>,
     pub max_concurrency: Option<usize>,
     pub mtp_draft_tokens: Option<usize>,
+    /// Verification width schedule by maximum batch: `max_batch:width,...`.
+    pub mtp_verification_width_by_batch: Option<String>,
     /// Select one exact packed verification capacity per batch before proposal sampling.
     pub mtp_verification_token_budget: Option<usize>,
     /// Retain every captured packed verification capacity at or below this total-row ceiling.
@@ -116,6 +118,28 @@ impl LoadOptions {
     }
 
     pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
+        if let Some(spec) = &self.mtp_verification_width_by_batch {
+            let mut schedule = Vec::new();
+            let mut previous = 0usize;
+            for entry in spec.split(',') {
+                let (batch_text, width_text) = entry.split_once(':').ok_or_else(|| invalid(
+                    "verification width schedule entries must use max_batch:width"
+                ))?;
+                let batch = batch_text.parse::<usize>().ok().filter(|&b| b > 0)
+                    .ok_or_else(|| invalid("verification width schedule batch limits must be positive integers"))?;
+                let width = width_text.parse::<usize>().ok().filter(|&w| w > 0)
+                    .ok_or_else(|| invalid("verification width schedule widths must be positive integers"))?;
+                if batch <= previous {
+                    return Err(invalid("verification width schedule batch limits must be strictly ascending"));
+                }
+                previous = batch;
+                schedule.push((batch, width));
+            }
+            if schedule.is_empty() {
+                return Err(invalid("verification width schedule must not be empty"));
+            }
+            crate::scheduler::set_spec_width_by_batch(&schedule);
+        }
         self.prefix_cache
             .validate_compression()
             .and_then(|()| self.prefix_cache.validate_topology(self.cluster_rank.is_some()))
