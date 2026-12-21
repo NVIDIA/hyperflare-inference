@@ -49,14 +49,30 @@ pub(crate) fn pixel_row_width(
     Ok(super::fixed_patch_features(prep).expect("every non-Bracketed layout has fixed width"))
 }
 
+#[cfg(test)]
 pub(crate) fn tensor_layout(
     kind: ImageLayoutKind,
     vision: &VisionCapabilities,
     name: &str,
     patches: usize,
 ) -> Result<(Dtype, usize)> {
-    use Dtype::{Float32, Int32, Int64};
+    tensor_layout_with_batch(kind, vision, name, patches, 1)
+}
+
+pub(crate) fn tensor_layout_with_batch(
+    kind: ImageLayoutKind,
+    vision: &VisionCapabilities,
+    name: &str,
+    patches: usize,
+    batch: usize,
+) -> Result<(Dtype, usize)> {
+    use Dtype::{Float32, Int32, Int64, Uint8};
+    let max_b = batch.max(1);
     let layout = match (kind, name) {
+        (_, "vision_raw_rgb") => (Uint8, 1),
+        (_, "vision_img_meta") => (Int32, max_b * 10),
+        (_, "vision_req_gens") => (Int64, max_b),
+        (_, "vision_num_images") => (Int32, 1),
         (kind, "vision_pixel_values") => {
             let width = pixel_row_width(kind, vision)?;
             let elements = patches
@@ -68,18 +84,9 @@ pub(crate) fn tensor_layout(
         (ImageLayoutKind::ClassToken, "vision_position_ids") => (Int64, (patches + 1) * 2),
         (_, "vision_position_ids") => (Int64, patches * 2),
         (ImageLayoutKind::Step, "vision_cu_seqlens") => (Int32, super::step::MAX_VIEWS + 1),
+        (_, "vision_cu_seqlens") if max_b > 1 => (Int32, max_b + 1),
         (_, "vision_cu_seqlens") => (Int32, 2),
-        (_, "vision_num_patches" | "vision_feature_offset") => (Int32, 1),
-        (
-            ImageLayoutKind::Bracketed | ImageLayoutKind::Mimo
-            | ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor
-            | ImageLayoutKind::Moonvit
-            | ImageLayoutKind::Step
-            | ImageLayoutKind::Radio
-            | ImageLayoutKind::ClassToken
-            | ImageLayoutKind::RowBroken,
-            "vision_num_features",
-        ) => (Int32, 1),
+        (_, "vision_num_patches" | "vision_feature_offset" | "vision_num_features") => (Int32, 1),
         (
             ImageLayoutKind::Qwen
             | ImageLayoutKind::Moonvit
@@ -555,16 +562,22 @@ fn merged_grid_upload(
         .checked_mul(patch_width)
         .ok_or("vision pixel offset overflows")?;
     let mut staging = UploadBatch::default();
+    let slice = images
+        .pixel_values
+        .get(pixel_start..pixel_end)
+        .ok_or("truncated vision pixels")?;
+    #[cfg(target_endian = "little")]
+    {
+        let byte_len = std::mem::size_of_val(slice);
+        // SAFETY: `f32` has no uninitialized padding bytes and little-endian byte order matches `to_le_bytes`.
+        let raw_bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+        staging.put_bytes("vision_pixel_values", 0, raw_bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
     staging.put(
         "vision_pixel_values",
         0,
-        images
-            .pixel_values
-            .get(pixel_start..pixel_end)
-            .ok_or("truncated vision pixels")?
-            .iter()
-            .copied()
-            .flat_map(f32::to_le_bytes),
+        slice.iter().copied().flat_map(f32::to_le_bytes),
     );
     staging.i64(
         "vision_position_ids",
@@ -586,6 +599,166 @@ fn merged_grid_upload(
         [destination_feature_offset as i32],
     );
     Ok(staging)
+}
+
+/// Validates that a core's image layout, preparation profile, and merge geometry
+/// are supported by the GPU-preprocessed raw-RGB vision graph contract.
+pub(crate) fn validate_raw_rgb_vision_contract(config: &ModelConfig) -> Result<()> {
+    use crate::model::contract::ImagePreparationKind;
+    let layout = config
+        .contract
+        .frontend
+        .image_layout
+        .ok_or("raw-RGB vision graph requires a prepared image layout")?;
+    if !matches!(
+        layout,
+        ImageLayoutKind::Bracketed
+            | ImageLayoutKind::RowBroken
+            | ImageLayoutKind::Qwen
+            | ImageLayoutKind::Glm
+            | ImageLayoutKind::Mimo
+            | ImageLayoutKind::Radio
+    ) {
+        return Err(
+            "raw-RGB vision graphs only support non-tiled square-merge image layouts (Bracketed, RowBroken, Qwen, Glm, Mimo, Radio)"
+                .into(),
+        );
+    }
+    let prep = config
+        .contract
+        .frontend
+        .image_preparation
+        .ok_or("raw-RGB vision graph requires a prepared image preparation profile")?;
+    if !matches!(
+        prep,
+        ImagePreparationKind::Qwen
+            | ImagePreparationKind::Glm
+            | ImagePreparationKind::Mimo
+            | ImagePreparationKind::Radio
+            | ImagePreparationKind::PatchMerge
+            | ImagePreparationKind::AreaBudget
+            | ImagePreparationKind::MaxSidePatchMerge
+    ) {
+        return Err(
+            "raw-RGB vision graphs only support RGB8 square-merge image preparation profiles (Qwen, Glm, Mimo, Radio, PatchMerge, AreaBudget, MaxSidePatchMerge)"
+                .into(),
+        );
+    }
+    square_merge_side(config.contract.vision.patches_per_feature)?;
+    Ok(())
+}
+
+/// Packs `1..=max_batch` decoded RGB8 images into `staging` for GPU-preprocessed
+/// batched vision graphs using zero-copy shared pixel buffers.
+pub(crate) fn prepare_gpu_batch_into<F>(
+    config: &ModelConfig,
+    max_batch: usize,
+    patch_capacity: usize,
+    raw_rgb_capacity: usize,
+    items: &[(RequestHandle, usize, &super::RawPreparedImage, usize)],
+    staging: &mut UploadBatch,
+    mut resolve_target: F,
+) -> Result<()>
+where
+    F: FnMut(&str, usize) -> Result<String>,
+{
+    let patches_per_feature = config.contract.vision.patches_per_feature;
+    let merge_side = square_merge_side(patches_per_feature)?;
+    if items.is_empty() || items.len() > max_batch {
+        return Err("batched vision submission exceeds prepared batch capacity".into());
+    }
+    let mut total_rgb = 0usize;
+    let mut total_patches = 0usize;
+    let mut total_features = 0usize;
+    for &(handle, image_slot, raw, dst_off) in items {
+        let g = raw.geometry;
+        let [t, h, w] = g.grid_thw;
+        if t != 1
+            || h <= 0
+            || w <= 0
+            || h % merge_side != 0
+            || w % merge_side != 0
+            || (h as usize).checked_mul(w as usize) != Some(g.patches)
+            || g.tokens.checked_mul(patches_per_feature) != Some(g.patches)
+            || dst_off
+                .checked_add(g.tokens)
+                .is_none_or(|end| end > config.contract.vision.features_per_request)
+            || image_slot >= config.contract.vision.feature_slots
+            || handle.slot as usize >= config.limits.max_active
+            || handle.generation == 0
+            || handle.generation > i64::MAX as u64
+        {
+            return Err("invalid batched GPU vision item".into());
+        }
+        total_rgb = total_rgb
+            .checked_next_multiple_of(16)
+            .and_then(|aligned| aligned.checked_add(raw.rgb.pixels.len()))
+            .ok_or("batched vision RGB bytes overflow")?;
+        total_patches = total_patches
+            .checked_add(g.patches)
+            .ok_or("batched vision patches overflow")?;
+        total_features = total_features
+            .checked_add(g.tokens)
+            .ok_or("batched vision features overflow")?;
+    }
+    if total_patches > patch_capacity {
+        return Err("batched vision patches exceed graph capacity".into());
+    }
+    if total_rgb > raw_rgb_capacity {
+        return Err("batched vision RGB bytes exceed GPU raw_rgb buffer capacity".into());
+    }
+
+    let raw_buf_name = resolve_target("vision_raw_rgb", total_rgb)?;
+    let meta_buf_name = resolve_target("vision_img_meta", max_batch * 10 * 4)?;
+    let gens_buf_name = resolve_target("vision_req_gens", max_batch * 8)?;
+    let cu_buf_name = resolve_target("vision_cu_seqlens", (max_batch + 1) * 4)?;
+    let num_images_buf = resolve_target("vision_num_images", 4)?;
+    let num_patches_buf = resolve_target("vision_num_patches", 4)?;
+    let num_features_buf = resolve_target("vision_num_features", 4)?;
+
+    let mut meta = vec![0i32; max_batch * 10];
+    let mut gens = vec![0i64; max_batch];
+    let mut cu = vec![total_patches as i32; max_batch + 1];
+    cu[0] = 0;
+
+    staging.clear();
+    let mut rgb_off = 0usize;
+    let mut patch_off = 0usize;
+    let mut feat_off = 0usize;
+    for (idx, &(handle, image_slot, raw, dst_off)) in items.iter().enumerate() {
+        rgb_off = rgb_off
+            .checked_next_multiple_of(16)
+            .ok_or("batched vision RGB offset overflow")?;
+        let px = &raw.rgb.pixels;
+        if !px.is_empty() {
+            staging.put_shared_rgb(&raw_buf_name, rgb_off, std::sync::Arc::clone(&raw.rgb));
+        }
+        let g = raw.geometry;
+        let base = idx * 10;
+        meta[base] = i32::try_from(rgb_off).map_err(|_| "rgb offset exceeds i32")?;
+        meta[base + 1] = i32::try_from(raw.rgb.height()).map_err(|_| "src_h exceeds i32")?;
+        meta[base + 2] = i32::try_from(raw.rgb.width()).map_err(|_| "src_w exceeds i32")?;
+        meta[base + 3] = i32::try_from(g.grid_thw[1]).map_err(|_| "grid_h exceeds i32")?;
+        meta[base + 4] = i32::try_from(g.grid_thw[2]).map_err(|_| "grid_w exceeds i32")?;
+        meta[base + 5] = i32::try_from(patch_off).map_err(|_| "patch_off exceeds i32")?;
+        meta[base + 6] = i32::try_from(feat_off).map_err(|_| "feat_off exceeds i32")?;
+        meta[base + 7] = i32::try_from(image_slot).map_err(|_| "image_slot exceeds i32")?;
+        meta[base + 8] = i32::try_from(dst_off).map_err(|_| "dst_off exceeds i32")?;
+        meta[base + 9] = i32::try_from(handle.slot).map_err(|_| "req_slot exceeds i32")?;
+        gens[idx] = handle.generation as i64;
+        rgb_off += px.len();
+        patch_off += g.patches;
+        feat_off += g.tokens;
+        cu[idx + 1] = patch_off as i32;
+    }
+
+    staging.i32(&meta_buf_name, 0, meta);
+    staging.i64(&gens_buf_name, 0, gens);
+    staging.i32(&cu_buf_name, 0, cu);
+    staging.i32(&num_images_buf, 0, [items.len() as i32]);
+    staging.i32(&num_patches_buf, 0, [total_patches as i32]);
+    staging.i32(&num_features_buf, 0, [total_features as i32]);
+    Ok(())
 }
 
 fn bracketed(
@@ -1051,5 +1224,109 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(pos_err.contains("vision position extent"), "{pos_err}");
+    }
+
+    #[test]
+    fn raw_rgb_tensor_layout_and_packing_support_qwen_glm_and_reject_unsupported_profiles() {
+        use std::sync::Arc;
+        use crate::frontend::images::{RawPreparedImage, RgbImage};
+        use crate::model::contract::ImagePreparationKind;
+
+        let vision = VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 128,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![64],
+            patch_features: 0,
+        };
+        for (layout, prep) in [
+            (ImageLayoutKind::Qwen, ImagePreparationKind::Qwen),
+            (ImageLayoutKind::Glm, ImagePreparationKind::Glm),
+        ] {
+            assert_eq!(
+                tensor_layout_with_batch(layout, &vision, "vision_num_features", 64, 4).unwrap(),
+                (Dtype::Int32, 1),
+            );
+            assert_eq!(
+                tensor_layout_with_batch(layout, &vision, "vision_cu_seqlens", 64, 4).unwrap(),
+                (Dtype::Int32, 5),
+            );
+            assert_eq!(
+                tensor_layout_with_batch(layout, &vision, "vision_img_meta", 64, 4).unwrap(),
+                (Dtype::Int32, 40),
+            );
+            let mut cfg = crate::frontend::test_support::model_config(
+                crate::model::testing::metadata(),
+            );
+            cfg.limits.max_active = 4;
+            cfg.limits.request_slots = 4;
+            cfg.contract.vision = vision.clone();
+            cfg.contract.frontend.image_layout = Some(layout);
+            cfg.contract.frontend.image_preparation = Some(prep);
+            validate_raw_rgb_vision_contract(&cfg).unwrap();
+
+            let rgb = Arc::new(RgbImage::new(4, 4, vec![9u8; 4 * 4 * 3]).unwrap());
+            let raw = RawPreparedImage {
+                rgb,
+                geometry: ImageGeometry {
+                    width: 32,
+                    height: 32,
+                    grid_thw: [1, 2, 2],
+                    patches: 4,
+                    tokens: 1,
+                },
+            };
+            let handle = RequestHandle { slot: 0, generation: 7 };
+            let mut staging = UploadBatch::default();
+            prepare_gpu_batch_into(
+                &cfg,
+                4,
+                64,
+                64,
+                &[(handle, 1, &raw, 0)],
+                &mut staging,
+                |name, _nbytes| Ok(name.to_owned()),
+            )
+            .unwrap();
+            let ups = staging.uploads();
+            let nf = i32::from_le_bytes(
+                ups.iter()
+                    .find(|u| u.buffer == "vision_num_features")
+                    .unwrap()
+                    .bytes[..4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(nf, 1);
+        }
+
+        // Unsupported layouts and profiles must be rejected cleanly.
+        let mut cfg = crate::frontend::test_support::model_config(
+            crate::model::testing::metadata(),
+        );
+        cfg.contract.vision = vision;
+        for bad_layout in [
+            ImageLayoutKind::Deepseek,
+            ImageLayoutKind::DeepseekRowMajor,
+            ImageLayoutKind::Step,
+            ImageLayoutKind::ClassToken,
+            ImageLayoutKind::Moonvit,
+        ] {
+            cfg.contract.frontend.image_layout = Some(bad_layout);
+            cfg.contract.frontend.image_preparation = Some(ImagePreparationKind::PatchMerge);
+            assert!(validate_raw_rgb_vision_contract(&cfg).is_err());
+        }
+        for bad_prep in [
+            ImagePreparationKind::Deepseek,
+            ImagePreparationKind::DeepseekRowMajor,
+            ImagePreparationKind::Step,
+            ImagePreparationKind::PaddedGrid,
+            ImagePreparationKind::Moonvit,
+        ] {
+            cfg.contract.frontend.image_layout = Some(ImageLayoutKind::Bracketed);
+            cfg.contract.frontend.image_preparation = Some(bad_prep);
+            assert!(validate_raw_rgb_vision_contract(&cfg).is_err());
+        }
     }
 }

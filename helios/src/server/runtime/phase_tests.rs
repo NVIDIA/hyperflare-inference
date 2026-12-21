@@ -7249,10 +7249,12 @@ fn prepared_image_window_stays_global_until_pack_or_cancellation() {
     }
     assert!(worker.active[0].is_none());
     assert_eq!(processor.preparation_counts().prepared_images, 2);
-    assert_eq!(
-        worker.preparing_image,
-        Some(worker.active[1].as_ref().unwrap().request)
+    assert!(
+        worker
+            .preparing_images
+            .contains(&worker.active[1].as_ref().unwrap().request)
     );
+    assert_eq!(worker.preparing_images.len(), 1);
 }
 
 #[test]
@@ -7312,7 +7314,8 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
     }
     let first_handle = worker.active[0].as_ref().unwrap().request;
     let second_handle = worker.active[1].as_ref().unwrap().request;
-    assert_eq!(worker.preparing_image, Some(first_handle));
+    assert!(worker.preparing_images.contains(&first_handle));
+    assert_eq!(worker.preparing_images.len(), 1);
     assert!(worker.active[1].as_ref().unwrap().prepared_image.is_none());
 
     // Move slot 0 into Finishing via a completed Init step so `worker.park` executes cleanly
@@ -7340,7 +7343,7 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
     worker.park(0, &[], 4).unwrap();
     assert!(worker.active[0].is_none());
     assert!(worker.admissions[0].is_none());
-    assert_eq!(worker.preparing_image, None);
+    assert!(worker.preparing_images.is_empty());
 
     while worker.active[1].as_ref().unwrap().prepared_image.is_none() {
         assert!(
@@ -7350,11 +7353,12 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
         let _ = worker.admit().unwrap();
         std::thread::yield_now();
     }
-    assert_eq!(worker.preparing_image, Some(second_handle));
+    assert!(worker.preparing_images.contains(&second_handle));
+    assert_eq!(worker.preparing_images.len(), 1);
     assert_eq!(processor.preparation_counts().prepared_images, 2);
 
     // Case 2: device error teardown in `publish()` while holding `prepared_image` must
-    // release `worker.preparing_image` so the second multimodal request proceeds.
+    // release `worker.preparing_images` so the second multimodal request proceeds.
     let (fixture, processor, descriptor) = make_worker();
     let (sender, receiver) = mpsc::channel();
     let (mut first, mut first_generation) = fixture.incoming(vec![0; 30], 4);
@@ -7373,7 +7377,8 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
     }
     let first_handle = worker.active[0].as_ref().unwrap().request;
     let second_handle = worker.active[1].as_ref().unwrap().request;
-    assert_eq!(worker.preparing_image, Some(first_handle));
+    assert!(worker.preparing_images.contains(&first_handle));
+    assert_eq!(worker.preparing_images.len(), 1);
 
     // Drive an Initialize step for slot 0 that completes with a device error (status = 3).
     let step = worker.scheduler.plan().unwrap();
@@ -7398,7 +7403,7 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
     assert!(worker.publish().unwrap());
     assert!(worker.active[0].is_none());
     assert!(worker.admissions[0].is_none());
-    assert_eq!(worker.preparing_image, None);
+    assert!(worker.preparing_images.is_empty());
     assert!(matches!(
         first_generation.events.try_recv().unwrap(),
         GenerationEvent::Error(Error::Execution(ExecutionError::Device { code: 77 }))
@@ -7412,7 +7417,8 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
         let _ = worker.admit().unwrap();
         std::thread::yield_now();
     }
-    assert_eq!(worker.preparing_image, Some(second_handle));
+    assert!(worker.preparing_images.contains(&second_handle));
+    assert_eq!(worker.preparing_images.len(), 1);
     assert_eq!(processor.preparation_counts().prepared_images, 2);
 }
 
@@ -7431,23 +7437,366 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
         sender: Some(_job_tx),
         receiver: Some(res_rx),
         stop: Arc::new(AtomicBool::new(false)),
-        thread: None,
+        threads: Vec::new(),
+        capacity: 1,
     });
     // Simulate a job currently in flight on the background thread (prepared_image is None).
-    worker.preparing_image = Some(handle);
+    worker.preparing_images.insert(handle);
     assert!(worker.active[0].as_ref().unwrap().prepared_image.is_none());
     worker.clear_active_slot(0);
-    assert_eq!(worker.preparing_image, Some(handle));
+    assert!(worker.preparing_images.contains(&handle));
 
-    // When the stale reply finally arrives, complete_image_preparation clears preparing_image.
+    // When the stale reply finally arrives, complete_image_preparation clears the permit.
     res_tx
         .send((
             handle,
-            Ok(Some(crate::frontend::images::ProcessedImages::default())),
+            Ok(Some(PreparedImagePayload::Cpu(
+                crate::frontend::images::ProcessedImages::default(),
+            ))),
         ))
         .unwrap();
     worker.complete_image_preparation().unwrap();
-    assert_eq!(worker.preparing_image, None);
+    assert!(worker.preparing_images.is_empty());
+}
+
+#[test]
+fn parallel_image_preparation_handles_concurrent_cpu_gpu_raw_cancellation_and_drop() {
+    use crate::frontend::images::{
+        ImageInput, ImageLimits, ImageProcessor, ImageSettings, ImageSource,
+        PatchMergeImageSettings, PreparedImageInput, RgbImage,
+    };
+
+    let make_fixture = || {
+        let mut fixture = Fixture::new();
+        fixture.config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 64,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+            patch_features: 588,
+        };
+        fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+            include_str!("../../../tests/support/contracts/qwen38.json"),
+        )
+        .unwrap()
+        .frontend;
+        let processor = Arc::new(
+            ImageProcessor::load(
+                ImageSettings::PatchMerge(PatchMergeImageSettings {
+                    patch_size: 14,
+                    min_pixels: 28 * 28,
+                    max_pixels: 224 * 224,
+                    image_mean: [0.5, 0.5, 0.5],
+                    image_std: [0.5, 0.5, 0.5],
+                    image_token: "<|image_pad|>".into(),
+                    start_token: "<|vision_start|>".into(),
+                    end_token: "<|vision_end|>".into(),
+                }),
+                ImageLimits::default(),
+            )
+            .unwrap(),
+        );
+        let pixels = Arc::new(RgbImage::new(112, 112, vec![77; 112 * 112 * 3]).unwrap());
+        let descriptor = PreparedImageInput::new(
+            ImageInput {
+                description: processor.describe_image(&pixels).unwrap(),
+                source: ImageSource::Decoded(pixels),
+            },
+            10..26,
+            0..16,
+            processor.clone(),
+        );
+        (fixture, processor, descriptor)
+    };
+
+    // 1. Concurrent CPU-preprocessed preparation prepares multiple active images simultaneously.
+    {
+        let (fixture, processor, descriptor) = make_fixture();
+        let (sender, receiver) = mpsc::channel();
+        let (mut r0, _g0) = fixture.incoming(vec![0; 30], 4);
+        r0.prompt.conditioned_inputs = vec![descriptor.clone()];
+        let (mut r1, _g1) = fixture.incoming(vec![1; 30], 4);
+        r1.prompt.conditioned_inputs = vec![descriptor];
+        sender.send(WorkerMessage::Text(vec![r0, r1])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.vision_gpu_preprocess = false;
+        worker.image_preparation = Some(ImagePreparation::parallel(None, 0));
+        let _ = worker.admit().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.active[0].as_ref().unwrap().prepared_image.is_none()
+            || worker.active[1].as_ref().unwrap().prepared_image.is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parallel CPU image preparation did not finish both active requests"
+            );
+            let _ = worker.admit().unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(worker.preparing_images.len(), 2);
+        assert_eq!(processor.preparation_counts().prepared_images, 2);
+    }
+
+    // 2. Concurrent GPU-raw-RGB preparation + mid-flight cancellation drains stale replies cleanly,
+    //    and `retry_late_pool_answers` never drains image prep or aborts `plan_unified()`.
+    {
+        let (fixture, processor, descriptor) = make_fixture();
+        let (sender, receiver) = mpsc::channel();
+        let (mut r0, g0) = fixture.incoming(vec![0; 30], 4);
+        r0.prompt.conditioned_inputs = vec![descriptor.clone()];
+        let (mut r1, _g1) = fixture.incoming(vec![1; 30], 4);
+        r1.prompt.conditioned_inputs = vec![descriptor];
+        sender.send(WorkerMessage::Text(vec![r0, r1])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.vision_gpu_preprocess = true;
+        worker.image_preparation = Some(ImagePreparation::parallel(None, 64 * 1024));
+        let _ = worker.admit().unwrap();
+        // Cancel request 0 while preparation may be in flight.
+        g0.cancelled.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.active[1]
+            .as_ref()
+            .unwrap()
+            .prepared_raw_image
+            .is_none()
+            || worker.preparing_images.len() != 1
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parallel GPU-raw image preparation did not settle after cancellation"
+            );
+            let _ = worker.admit().unwrap();
+            std::thread::yield_now();
+        }
+        assert!(worker.active[0].is_none());
+        let h1 = worker.active[1].as_ref().unwrap().request;
+        assert!(worker.preparing_images.contains(&h1));
+        let raw = worker.active[1]
+            .as_ref()
+            .unwrap()
+            .prepared_raw_image
+            .as_ref()
+            .unwrap();
+        assert_eq!(raw.rgb.pixels().len(), 112 * 112 * 3);
+        assert_eq!(processor.preparation_counts().prepared_images, 0);
+        // Clearing slot 1 while holding `prepared_raw_image` must release its permit.
+        worker.clear_active_slot(1);
+        assert!(worker.preparing_images.is_empty());
+        // Dropping worker joins all parallel image preparation threads cleanly without deadlock.
+        drop(worker);
+    }
+
+    // 3. `retry_late_pool_answers` must not drain image preparation or abort `plan_unified()`.
+    {
+        let (fixture, _processor, _descriptor) = make_fixture();
+        let (sender, receiver) = mpsc::channel();
+        let (r0, _g0) = fixture.incoming(vec![0; 16], 4);
+        sender.send(WorkerMessage::Text(vec![r0])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let (_job_tx, _job_rx) = mpsc::sync_channel::<ImagePreparationJob>(4);
+        let (res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(4);
+        worker.image_preparation = Some(ImagePreparation {
+            sender: Some(_job_tx),
+            receiver: Some(res_rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            capacity: 4,
+        });
+        res_tx.send((handle, Ok(None))).unwrap();
+        assert!(!worker.retry_late_pool_answers().unwrap());
+        let (plan, aborted) = worker.plan_unified().unwrap();
+        assert!(!aborted);
+        assert!(plan.is_some());
+        // The queued image preparation reply remains available for `complete_image_preparation`.
+        assert!(worker.complete_image_preparation().unwrap());
+    }
+}
+
+#[test]
+fn vision_raw_rgb_capacity_resolves_semantically_by_binding_and_takes_minimum() {
+    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, SamplingMode};
+    use crate::model::contract::{GraphContract, GraphOperation, InputIndexing, ValueBinding, ValueSource};
+
+    let fixture = Fixture::new();
+    let mut contract = fixture.config.contract.clone();
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    manifest.graphs.retain(|g| g.kind != GraphKind::Vision);
+    contract.graphs.retain(|g| g.kind != GraphOperation::Vision);
+
+    // An unrelated buffer literally named "vision_raw_rgb" must not enable raw-RGB mode.
+    manifest.buffers.push(BufferDescriptor {
+        name: "vision_raw_rgb".into(),
+        address: 0x90_0000,
+        nbytes: 4096,
+        dtype: Dtype::Uint8,
+        shape: vec![4096],
+        strides: vec![1],
+    });
+    assert_eq!(vision_raw_rgb_capacity(&contract, &manifest), 0);
+
+    // Two Vision graphs binding differently-named physical buffers to tensor "vision_raw_rgb"
+    // must resolve semantically and take the minimum capacity.
+    for (buf_name, nbytes, graph_name, batch_cap, tokens) in [
+        ("custom_rgb_large", 8192usize, "vision_b4", 4usize, 64usize),
+        ("custom_rgb_small", 2048usize, "vision_b2", 2usize, 32usize),
+    ] {
+        manifest.buffers.push(BufferDescriptor {
+            name: buf_name.into(),
+            address: 0x91_0000,
+            nbytes,
+            dtype: Dtype::Uint8,
+            shape: vec![nbytes],
+            strides: vec![1],
+        });
+        manifest.graphs.push(GraphDescriptor {
+            name: graph_name.into(),
+            kind: GraphKind::Vision,
+            handle: manifest.graphs.len() + 1,
+            batch_capacity: batch_cap,
+            token_capacity: tokens,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 0,
+            sampling_mode: SamplingMode::General,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: false,
+        });
+        contract.graphs.push(GraphContract {
+            graph: graph_name.into(),
+            kind: GraphOperation::Vision,
+            state_rows_per_request: 1,
+            inputs: vec![ValueBinding {
+                buffer: buf_name.into(),
+                source: ValueSource::ImageTensor,
+                indexing: InputIndexing::Scalar,
+                value_offset: 0,
+                padding: 0,
+                tensor: "vision_raw_rgb".into(),
+                parameter: String::new(),
+            }],
+            state: vec![],
+            tuned_bindings: vec![],
+            pending_token: None,
+            draft_cursor: None,
+            embedding_tables: vec![],
+            outputs: vec![],
+        });
+    }
+    assert_eq!(vision_raw_rgb_capacity(&contract, &manifest), 2048);
+}
+
+#[test]
+fn start_image_preparation_dispatches_all_ready_slots_in_one_pass() {
+    use crate::frontend::images::{
+        ImageInput, ImageLimits, ImageProcessor, ImageSettings, ImageSource,
+        PatchMergeImageSettings, PreparedImageInput, RgbImage,
+    };
+
+    for (total_slots, initial_cursor) in [(4usize, 0usize), (8, 0), (8, 5)] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_active = total_slots;
+        fixture.config.limits.request_slots = total_slots;
+        fixture.config.limits.pages = (total_slots * 8) as u32;
+        fixture.config.limits.snapshots = (total_slots * 4) as u32;
+        fixture.config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: total_slots,
+            features_per_request: 64,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+            patch_features: 588,
+        };
+        fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+            include_str!("../../../tests/support/contracts/qwen38.json"),
+        )
+        .unwrap()
+        .frontend;
+        let processor = Arc::new(
+            ImageProcessor::load(
+                ImageSettings::PatchMerge(PatchMergeImageSettings {
+                    patch_size: 14,
+                    min_pixels: 28 * 28,
+                    max_pixels: 224 * 224,
+                    image_mean: [0.5, 0.5, 0.5],
+                    image_std: [0.5, 0.5, 0.5],
+                    image_token: "<|image_pad|>".into(),
+                    start_token: "<|vision_start|>".into(),
+                    end_token: "<|vision_end|>".into(),
+                }),
+                ImageLimits::default(),
+            )
+            .unwrap(),
+        );
+        let pixels = Arc::new(RgbImage::new(112, 112, vec![33; 112 * 112 * 3]).unwrap());
+        let descriptor = PreparedImageInput::new(
+            ImageInput {
+                description: processor.describe_image(&pixels).unwrap(),
+                source: ImageSource::Decoded(pixels),
+            },
+            10..26,
+            0..16,
+            processor.clone(),
+        );
+
+        let (sender, receiver) = mpsc::channel();
+        let mut batch = Vec::with_capacity(total_slots);
+        let mut _gens = Vec::with_capacity(total_slots);
+        for i in 0..total_slots {
+            let (mut req, generation) = fixture.incoming(vec![i as u32; 30], 4);
+            req.prompt.conditioned_inputs = vec![descriptor.clone()];
+            batch.push(req);
+            _gens.push(generation);
+        }
+        sender.send(WorkerMessage::Text(batch)).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        worker.queue_capacity = total_slots;
+        // Admit all requests while image_preparation is None so none are dispatched yet.
+        for _ in 0..total_slots * 2 {
+            if worker.active.iter().flatten().count() >= total_slots {
+                break;
+            }
+            let _ = worker.admit().unwrap();
+        }
+        assert_eq!(worker.active.iter().flatten().count(), total_slots);
+
+        // Attach a channel-backed pool with capacity >= total_slots and no worker thread so we
+        // can inspect every job dispatched by a SINGLE start_image_preparation() call.
+        let (job_tx, job_rx) = mpsc::sync_channel::<ImagePreparationJob>(total_slots + 4);
+        let (_res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(total_slots + 4);
+        worker.image_preparation = Some(ImagePreparation {
+            sender: Some(job_tx),
+            receiver: Some(res_rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            capacity: total_slots + 4,
+        });
+        worker.image_preparation_cursor = initial_cursor;
+
+        assert!(worker.start_image_preparation().unwrap());
+        let mut dispatched = Vec::new();
+        while let Ok((handle, _, _, _)) = job_rx.try_recv() {
+            dispatched.push(handle.slot as usize);
+        }
+        assert_eq!(
+            dispatched.len(),
+            total_slots,
+            "expected all {total_slots} ready slots dispatched in one pass from cursor {initial_cursor}, got {dispatched:?}"
+        );
+        let expected: Vec<usize> = (0..total_slots)
+            .map(|o| (initial_cursor + o) % total_slots)
+            .collect();
+        assert_eq!(dispatched, expected);
+        assert_eq!(worker.preparing_images.len(), total_slots);
+        assert_eq!(worker.image_preparation_cursor, initial_cursor);
+    }
 }
 
 #[test]

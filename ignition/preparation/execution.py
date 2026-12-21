@@ -185,8 +185,10 @@ class GraphSignature:
                     "packed prefill graphs require aligned total token capacity within the batch and per-request bounds"
                 )
             if any(name in self.inputs for name in (
-                    "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right")):
-                raise ValueError("packed prefill graphs do not support vision inputs")
+                    "vision_feature_slot", "vision_left", "vision_right")) or (
+                    ("vision_token_indices" in self.inputs)
+                    != ("vision_feature_slots" in self.inputs)):
+                raise ValueError("packed prefill graphs require paired vision_token_indices and vision_feature_slots")
         elif self.packed_token_capacity and (
                 self.kind != "speculative"
                 or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity):

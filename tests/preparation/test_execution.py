@@ -448,10 +448,18 @@ def test_strided_initializer_spec_validates_geometry_and_serializes():
     assert execution.deployment_id == "gb202-tp1-fixed"
 
 
-def test_packed_prefill_signature_validates_geometry_and_rejects_vision(monkeypatch):
+def test_packed_prefill_signature_validates_geometry_and_vision_bindings(monkeypatch):
     for kind in ("prefill", "terminal_prefill"):
         sig = GraphSignature(kind, 4, 128, ("tokens",), packed_token_capacity=512)
         assert (sig.batch_capacity, sig.token_capacity, sig.packed_token_capacity) == (4, 128, 512)
+        vis_sig = GraphSignature(
+            kind,
+            4,
+            128,
+            ("token_ids", "vision_token_indices", "vision_feature_slots"),
+            packed_token_capacity=512,
+        )
+        assert "vision_feature_slots" in vis_sig.inputs
         partial = GraphSignature(kind, 8, 256, ("tokens",), packed_token_capacity=1024)
         assert partial.packed_token_capacity == 1024
         execution = _execution(graphs={f"{kind}_b4": object()}, signatures={f"{kind}_b4": sig})
@@ -459,6 +467,13 @@ def test_packed_prefill_signature_validates_geometry_and_rejects_vision(monkeypa
         monkeypatch.setattr(execution, "_validate_resources", lambda: (9, [11], spans))
         graph = execution.manifest()["graphs"][0]
         assert (graph["batch_capacity"], graph["token_capacity"], graph["packed_token_capacity"]) == (4, 128, 512)
+
+    from ignition.preparation import contract as contract_mod, runtime_core_pb2 as pb
+
+    slots_binding = contract_mod.text_inputs("terminal_prefill")["vision_feature_slots"]
+    assert slots_binding["source"] == pb.IMAGE_FEATURE_SLOT
+    assert slots_binding["indexing"] == pb.SUBMISSION_ROW
+    assert slots_binding["padding"] == -1
 
     for bad in (
         dict(kind="prefill", batch_capacity=1, token_capacity=128, packed_token_capacity=128),
@@ -472,6 +487,8 @@ def test_packed_prefill_signature_validates_geometry_and_rejects_vision(monkeypa
              inputs=("token_ids", "vision_feature_slot")),
         dict(kind="prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
              inputs=("token_ids", "vision_token_indices")),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("token_ids", "vision_feature_slots")),
         dict(kind="scored_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
              inputs=("prompt_target_tokens",)),
     ):

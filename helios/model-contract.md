@@ -141,12 +141,58 @@ Under contract version 3, a prepared model may additionally declare multi-reques
 `1 <= W <= P`, 64-aligned `max(64, B) <= P <= B * W`,
 `P <= prefill_chunk_size`, `draft_tokens == 0`). Single-request prefill (`B == 1`)
 retains `packed_token_capacity == 0`, and `SCORED_PREFILL` stays `B == 1`.
-Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
-`IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and `IMAGE_RIGHT_CONTEXT` when
-`B >= 2`. `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
-`QUERY_LENGTH` and `SAMPLE_ENABLED` (enabling sampling independently per
-completing lane), packs active tokens contiguously within `P`, and rejects
-image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
+Packed prefill graphs (`B >= 2`) forbid scalar `IMAGE_FEATURE_SLOT`,
+`IMAGE_LEFT_CONTEXT`, and `IMAGE_RIGHT_CONTEXT`, as well as audio-conditioned
+lanes. A packed prefill graph accepts image-conditioned lanes only when it binds
+the paired inputs `IMAGE_FEATURE_SLOT` (`SUBMISSION_ROW`, `padding = -1`) and
+`IMAGE_FEATURE_INDEX` (`PACKED_TOKEN`); shared validation rejects either binding
+without the other. `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
+`QUERY_LENGTH`, `SAMPLE_ENABLED` (enabling sampling independently per completing
+lane), and (when bound) per-row `IMAGE_FEATURE_SLOT` (`-1` for text-only and
+inactive rows), packs active tokens contiguously within `P`, and rejects
+audio-conditioned lanes, image-conditioned lanes on shapes without paired vision
+bindings, or token sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
+
+### Vision encoding and feature arena
+
+`VISION` graphs encode image inputs into the shared vision feature arena
+(`feature_slots` x `features_per_request`). For autoregressive requests with a
+single conditioned window, the scheduler releases the request's
+`IMAGE_FEATURE_SLOT` upon `DECODE` entry once all prompt tokens are consumed,
+no vision patches remain pending, and no in-flight prefill references the slot
+(for diffusion requests, release occurs on `DIFFUSION_ENCODE` completion).
+
+All `VISION` graphs in one core operate in a single preprocessing mode; mixing
+CPU-preprocessed and GPU-preprocessed raw-RGB `VISION` graphs in the same core
+is rejected at load time:
+
+- **CPU-preprocessed vision (`batch_capacity = 1`):** binds layout-specific
+  `IMAGE_TENSOR` inputs alongside scalar `IMAGE_FEATURE_SLOT`, `REQUEST_SLOT`,
+  and `REQUEST_GENERATION`.
+- **GPU-preprocessed raw-RGB vision (`batch_capacity` in `1..=request_slots`):**
+  required whenever `batch_capacity > 1` and also permitted for
+  `batch_capacity = 1`. Every raw-RGB `VISION` graph binds only `IMAGE_TENSOR`
+  inputs (`SCALAR` indexing) covering all seven required tensors:
+  `vision_raw_rgb` (`uint8`, positive 16-byte-aligned byte capacity),
+  `vision_img_meta` (`int32[B, 10]`, per-image `[rgb_offset, src_h, src_w,
+  grid_h, grid_w, patch_offset, feat_offset, image_slot, dst_offset, req_slot]`),
+  `vision_req_gens` (`int64[B]`), `vision_cu_seqlens` (`int32[B + 1]`),
+  `vision_num_images` (`int32[1]`), `vision_num_patches` (`int32[1]`), and
+  `vision_num_features` (`int32[1]`). Each image's raw RGB8 byte slice starts on
+  a 16-byte-aligned offset within `vision_raw_rgb` in ascending request-slot
+  order. Raw-RGB vision supports non-tiled square-merge layouts
+  (`BRACKETED_IMAGE_LAYOUT`, `ROW_BROKEN_IMAGE_LAYOUT`, `QWEN_IMAGE_LAYOUT`,
+  `GLM_IMAGE_LAYOUT`, `MIMO_IMAGE_LAYOUT`, `RADIO_IMAGE_LAYOUT`) paired with
+  RGB8 square-merge preparation profiles (`QWEN_IMAGE_PREPARATION`,
+  `GLM_IMAGE_PREPARATION`, `MIMO_IMAGE_PREPARATION`, `RADIO_IMAGE_PREPARATION`,
+  `PATCH_MERGE_IMAGE_PREPARATION`, `AREA_BUDGET_IMAGE_PREPARATION`,
+  `MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION`); tiled/multi-crop and
+  specialized-alpha/CMYK layouts or profiles (`DEEPSEEK_*`, `STEP_*`,
+  `CLASS_TOKEN_IMAGE_LAYOUT`, `PADDED_GRID_IMAGE_PREPARATION`, `MOONVIT_*`) are
+  rejected at load time. Diffusion image-editing cores (`DIFFUSION_ENCODE`
+  binding `IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`) require CPU-preprocessed
+  `VISION` graphs (`batch_capacity = 1`) and reject raw-RGB `VISION` graphs at
+  load time.
 
 ### Typed output bindings and capability derivation
 

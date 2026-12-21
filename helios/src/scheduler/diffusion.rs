@@ -317,6 +317,17 @@ impl DiffusionCatalog {
                 if graph.batch_capacity != 1 || graph.token_capacity == 0 {
                     return Err("vision graphs require batch_capacity == 1 and positive token_capacity".into());
                 }
+                if contract.graph(&graph.name).is_ok_and(|cg| {
+                    cg.inputs.iter().any(|b| {
+                        b.source == crate::model::contract::ValueSource::ImageTensor
+                            && b.tensor == "vision_raw_rgb"
+                    })
+                }) {
+                    return Err(
+                        "diffusion vision graphs do not support raw-RGB GPU preprocessing inputs"
+                            .into(),
+                    );
+                }
                 let profile = u32::try_from(graph.token_capacity)
                     .map_err(|_| "vision graph token_capacity exceeds u32")?;
                 let key = DiffusionCostKey {
@@ -923,6 +934,9 @@ impl RequestScheduler {
             terminal_prefill_window: 0,
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
+            packed_prefill_vision_shapes: std::collections::HashSet::new(),
+            packed_prefill_vision_catalog: Vec::new(),
+            vision_raw_rgb_capacity: 0,
             mixed_catalog: Vec::new(),
             mixed_prefill_catalog: Vec::new(),
             forecasts: rounds::Forecasts::new(1),
@@ -6440,6 +6454,29 @@ mod omni_tests {
         let catalog = DiffusionCatalog::from_contract(&manifest, &contract).unwrap();
         assert!(catalog.supports_vision);
         assert_eq!(catalog.vision.feature_slots, 1);
+
+        // Diffusion image-editing cores must reject batch_capacity == 1 raw-RGB Vision graphs at load time.
+        let mut raw_rgb_contract = contract.clone();
+        if let Some(vision_cg) = raw_rgb_contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphOperation::Vision)
+        {
+            vision_cg.inputs.push(ValueBinding {
+                buffer: "vision_raw_rgb".into(),
+                source: ValueSource::ImageTensor,
+                indexing: InputIndexing::Scalar,
+                value_offset: 0,
+                padding: 0,
+                tensor: "vision_raw_rgb".into(),
+                parameter: String::new(),
+            });
+        }
+        let raw_err = DiffusionCatalog::from_contract(&manifest, &raw_rgb_contract).unwrap_err();
+        assert!(
+            raw_err.to_string().contains("raw-RGB"),
+            "unexpected error for diffusion raw-RGB vision graph: {raw_err}"
+        );
 
         let mut scheduler = DiffusionScheduler::new(catalog, DiffusionPolicyConfig::default()).unwrap();
         let slots = scheduler.catalog().state_rows;

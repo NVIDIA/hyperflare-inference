@@ -260,6 +260,94 @@ impl PreparedImageInput {
         }
         Ok(result)
     }
+
+    /// Returns a decoded RGB8 image and validated patch geometry for vision graphs
+    /// that perform resizing and patchification on GPU.
+    ///
+    /// Reuses the retained decoded `RgbImage` without CPU resizing or float32 patch
+    /// conversion whenever its pixels fit within `max_rgb_bytes` and no alpha
+    /// compositing is required. Outliers exceeding `max_rgb_bytes` fall back to CPU
+    /// resizing to the target geometry so staging stays within the prepared buffer.
+    pub fn materialize_raw_rgb(&self, max_rgb_bytes: usize) -> Result<RawPreparedImage> {
+        if matches!(
+            self.processor.profile,
+            super::Profile::DeepSeek4
+                | super::Profile::DeepseekRowMajor(_)
+                | super::Profile::Step
+                | super::Profile::PaddedGrid
+                | super::Profile::Moonvit
+        ) {
+            return Err(
+                "image preparation profile does not support raw-RGB GPU vision preprocessing"
+                    .into(),
+            );
+        }
+        let (image, verify_identity) = match &self.source {
+            ImageSource::Decoded(image) => (
+                RetainedDecoded {
+                    image: image.clone(),
+                    _lease: None,
+                },
+                true,
+            ),
+            ImageSource::Encoded {
+                encoding,
+                bytes,
+                decoded,
+            } => {
+                let retained = decoded.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match retained {
+                    Some(image) => (image, false),
+                    None => (
+                        RetainedDecoded {
+                            image: Arc::new(self.processor.decode_encoded(*encoding, bytes)?),
+                            _lease: None,
+                        },
+                        true,
+                    ),
+                }
+            }
+        };
+        if verify_identity && self.processor.semantic_identity(&image.image) != self.identity {
+            return Err("image source differs from its prompt description".into());
+        }
+        let composited = if matches!(
+            self.processor.profile,
+            super::Profile::AreaBudget(_) | super::Profile::MaxSidePatchMerge(_)
+        ) && let Some(alpha) = image.image.alpha.as_deref()
+        {
+            let pixels = super::area_budget::composite_alpha_rgb(&image.image.pixels, alpha);
+            Arc::new(RgbImage::new(
+                image.image.width(),
+                image.image.height(),
+                pixels,
+            )?)
+        } else {
+            image.image.clone()
+        };
+        let rgb = if composited.pixels.len() <= max_rgb_bytes {
+            composited
+        } else {
+            let dst_h = self.geometry.height.max(1);
+            let dst_w = self.geometry.width.max(1);
+            let resized = super::resize::resize(&composited, dst_w, dst_h);
+            if resized.len() > max_rgb_bytes {
+                return Err("resized image exceeds GPU raw_rgb staging buffer capacity".into());
+            }
+            Arc::new(RgbImage::new(dst_w, dst_h, resized)?)
+        };
+        Ok(RawPreparedImage {
+            rgb,
+            geometry: self.geometry,
+        })
+    }
+}
+
+/// Decoded RGB8 image and validated patch geometry ready for GPU-side vision preprocessing.
+#[derive(Clone, Debug)]
+pub struct RawPreparedImage {
+    pub rgb: Arc<RgbImage>,
+    pub geometry: ImageGeometry,
 }
 
 impl ImageProcessor {
@@ -820,5 +908,53 @@ mod tests {
         let mut trailing = valid.clone();
         trailing.push(0);
         assert!(ProcessedImages::decode(&trailing).is_err());
+    }
+
+    #[test]
+    fn materialize_raw_rgb_reuses_decoded_composites_alpha_and_resizes_outliers() {
+        let proc = processor(ImageSettings::AreaBudget(
+            crate::frontend::images::AreaBudgetImageSettings {
+                patch_size: 14,
+                pooling_kernel_size: 2,
+                max_soft_tokens: 16,
+            },
+        ));
+
+        // 1. Retained encoded decode is reused zero-copy when within max_rgb_bytes.
+        let src = image(56, 56, 5);
+        let desc = proc.describe_image(&src).unwrap();
+        let encoded = proc.encoded_source(ImageEncoding::Png, png(&src), Some(src.clone()));
+        let prepared = input(proc.clone(), encoded, desc.clone());
+        let counts_before = proc.preparation_counts();
+        let raw = prepared.materialize_raw_rgb(64 * 1024).unwrap();
+        assert_eq!(raw.rgb.width(), 56);
+        assert_eq!(raw.rgb.height(), 56);
+        assert_eq!(raw.rgb.pixels(), src.pixels());
+        assert_eq!(proc.preparation_counts().decoded_images, counts_before.decoded_images);
+        assert_eq!(proc.preparation_counts().prepared_images, counts_before.prepared_images);
+
+        // 2. Identity mismatch on Decoded source is rejected.
+        let other = Arc::new(image(56, 56, 9));
+        let bad = input(proc.clone(), ImageSource::Decoded(other), desc);
+        assert!(bad.materialize_raw_rgb(64 * 1024).is_err());
+
+        // 3. AreaBudget RGBA source composites alpha onto white before GPU upload.
+        let mut rgba = RgbImage::new(28, 28, vec![0; 28 * 28 * 3]).unwrap();
+        rgba.alpha = Some(vec![0; 28 * 28]);
+        let rgba_desc = proc.describe_image(&rgba).unwrap();
+        let rgba_in = input(proc.clone(), ImageSource::Decoded(Arc::new(rgba)), rgba_desc);
+        let composited = rgba_in.materialize_raw_rgb(64 * 1024).unwrap();
+        assert!(composited.rgb.pixels().iter().all(|&b| b == 255));
+
+        // 4. Oversized outlier falls back to CPU resize to geometry dimensions; still-too-large fails.
+        let big = Arc::new(image(224, 224, 3));
+        let big_desc = proc.describe_image(&big).unwrap();
+        let resized_bytes = big_desc.geometry.width * big_desc.geometry.height * 3;
+        assert!(resized_bytes < big.pixels().len());
+        let big_in = input(proc.clone(), ImageSource::Decoded(big), big_desc.clone());
+        let fitted = big_in.materialize_raw_rgb(resized_bytes).unwrap();
+        assert_eq!(fitted.rgb.width(), big_desc.geometry.width);
+        assert_eq!(fitted.rgb.height(), big_desc.geometry.height);
+        assert!(big_in.materialize_raw_rgb(resized_bytes - 1).is_err());
     }
 }

@@ -20,7 +20,9 @@ mod orientation;
 mod conditioned;
 mod padded_grid;
 mod record;
-pub use conditioned::{ImageDescription, ImageEncoding, ImageInput, ImageSource, PreparedImageInput};
+pub use conditioned::{
+    ImageDescription, ImageEncoding, ImageInput, ImageSource, PreparedImageInput, RawPreparedImage,
+};
 pub(crate) mod packing;
 mod patches;
 mod patch_merge;

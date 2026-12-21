@@ -2343,3 +2343,67 @@ fn bind_audio_outputs_scopes_allows_audio_output_samples_strictly_to_ar_audio_gr
     diffusion.audio_output_graphs = vec![0];
     assert!(diffusion.validate().is_err());
 }
+
+#[test]
+fn batched_vision_manifest_validation_enforces_request_capacity_and_pipelines() {
+    assert!(GraphKind::Vision.pipelines());
+
+    let mut base = manifest();
+    let reserved = base.graphs[0].input_bindings[..2].to_vec();
+    base.graphs = vec![GraphDescriptor {
+        name: "vision_b4_p1024".into(),
+        kind: GraphKind::Vision,
+        handle: 1,
+        batch_capacity: 4,
+        token_capacity: 1024,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 0,
+        sampling_mode: SamplingMode::General,
+        input_bindings: reserved.clone(),
+        tuned_bindings: vec![],
+        output_bindings: vec![],
+        grammar_delivery: false,
+    }];
+    base.validate().unwrap();
+    assert!(base.graphs[0].can_pipeline());
+
+    // Batch capacity 1..=request_capacity() succeeds.
+    let mut b1 = base.clone();
+    b1.graphs[0].batch_capacity = 1;
+    b1.validate().unwrap();
+
+    // Batch capacity 0, exceeding request_capacity(), or token_capacity 0 must fail.
+    for (batch, tokens) in [
+        (0, 1024),
+        (base.request_capacity() + 1, 1024),
+        (4, 0),
+    ] {
+        let mut bad = base.clone();
+        bad.graphs[0].batch_capacity = batch;
+        bad.graphs[0].token_capacity = tokens;
+        assert!(
+            bad.validate().is_err(),
+            "Vision(batch={batch}, tokens={tokens}) must fail manifest validation"
+        );
+    }
+
+    // Declaring an output binding disables pipelining on Vision just like other graphs.
+    let mut with_out = base;
+    with_out.buffers.push(BufferDescriptor {
+        name: "vision_out".into(),
+        address: 0x95_0000,
+        nbytes: 4 * 16,
+        dtype: Dtype::Uint8,
+        shape: vec![4, 16],
+        strides: vec![16, 1],
+    });
+    with_out.graphs[0].output_bindings.push(OutputReadback {
+        buffer_name: "vision_out".into(),
+        rank_zero_only: true,
+    });
+    with_out.validate().unwrap();
+    assert!(!with_out.graphs[0].can_pipeline());
+}

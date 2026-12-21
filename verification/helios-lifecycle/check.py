@@ -1529,7 +1529,7 @@ def main():
                 "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
                 [
                     ("packed prefill image lane bypass",
-                     "                if live.image_slot.is_some() {\n"
+                     "                if live.image_slot.is_some() && !binds_vision_slots {\n"
                      "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
                      "                }",
                      "                if false {\n"

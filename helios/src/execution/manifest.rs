@@ -100,7 +100,11 @@ impl GraphKind {
     pub fn pipelines(self) -> bool {
         matches!(
             self,
-            Self::Decode | Self::Speculative | Self::Prefill | Self::DiffusionDenoise
+            Self::Decode
+                | Self::Speculative
+                | Self::Prefill
+                | Self::Vision
+                | Self::DiffusionDenoise
         )
     }
 
@@ -1649,7 +1653,10 @@ impl ExecutionManifest {
                             || (graph.token_capacity >= 64
                                 && graph.token_capacity.is_multiple_of(64)))
                 }
-                GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                GraphKind::Vision => {
+                    (1..=self.request_capacity()).contains(&graph.batch_capacity)
+                        && graph.token_capacity > 0
+                }
                 GraphKind::AudioEncode => graph.batch_capacity == 1 && graph.token_capacity == 1,
                 GraphKind::DiffusionEncode
                 | GraphKind::DiffusionDenoise

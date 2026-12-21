@@ -367,15 +367,35 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         SamplingMode::General,
     )?;
     for &tokens in &config.contract.vision.patch_capacities {
-        select(
-            config,
-            manifest,
-            GraphKind::Vision,
-            1,
-            tokens,
-            0,
-            SamplingMode::General,
-        )?;
+        let batches: std::collections::BTreeSet<usize> = manifest
+            .graphs
+            .iter()
+            .filter(|graph| graph.kind == GraphKind::Vision && graph.token_capacity == tokens)
+            .map(|graph| graph.batch_capacity)
+            .collect();
+        if batches.is_empty() {
+            select(
+                config,
+                manifest,
+                GraphKind::Vision,
+                1,
+                tokens,
+                0,
+                SamplingMode::General,
+            )?;
+        } else {
+            for batch in batches {
+                select(
+                    config,
+                    manifest,
+                    GraphKind::Vision,
+                    batch,
+                    tokens,
+                    0,
+                    SamplingMode::General,
+                )?;
+            }
+        }
     }
     if config.contract.audio_input.enabled() {
         select(
@@ -497,7 +517,8 @@ pub fn select_shape_with_drafts(
                     && tokens.is_multiple_of(64)
             }
             GraphKind::Vision => {
-                batch == 1 && config.contract.vision.patch_capacities.contains(&tokens)
+                (1..=config.limits.request_slots).contains(&batch)
+                    && config.contract.vision.patch_capacities.contains(&tokens)
             }
             GraphKind::AudioEncode => {
                 batch == 1 && tokens == 1 && packed == 0 && config.contract.audio_input.enabled()

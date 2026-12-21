@@ -998,7 +998,7 @@ pub(super) fn reap_cancelled_diffusion(
     waiting: &mut VecDeque<IncomingDiffusion>,
     active: &mut [Option<ActiveDiffusion>],
     metrics: &super::metrics::Metrics,
-    mut preparing_image: Option<&mut Option<RequestHandle>>,
+    mut preparing_images: Option<&mut std::collections::HashSet<RequestHandle>>,
 ) -> bool {
     let mut changed = false;
     let mut idx = 0;
@@ -1017,10 +1017,9 @@ pub(super) fn reap_cancelled_diffusion(
         {
             let entry = slot.take().unwrap();
             if entry.prepared_image.is_some()
-                && let Some(preparing) = preparing_image.as_deref_mut()
-                && *preparing == Some(entry.handle)
+                && let Some(preparing) = preparing_images.as_deref_mut()
             {
-                *preparing = None;
+                preparing.remove(&entry.handle);
             }
             let _ = scheduler.cancel_diffusion(entry.handle);
             metrics.cancelled.fetch_add(1, Ordering::Relaxed);
@@ -1349,7 +1348,7 @@ pub(super) fn submit_diffusion_plan<F>(
     config: &ModelConfig,
     catalog: &DiffusionCatalog,
     active: &mut [Option<ActiveDiffusion>],
-    preparing_image: &mut Option<RequestHandle>,
+    preparing_images: &mut std::collections::HashSet<RequestHandle>,
     vision_inputs: Option<&mut crate::model::Inputs>,
     diffusion_inputs: &mut DiffusionInputs,
     metrics: &super::metrics::Metrics,
@@ -1399,7 +1398,7 @@ where
         scheduler.commit_diffusion(plan, fence)?;
         active_diff.prepared_image = None;
         active_diff.next_image += 1;
-        *preparing_image = None;
+        preparing_images.remove(&handle);
         scheduler.diffusion_conditioned_inputs_ready(handle, false)?;
         let uploads = vision_inputs.uploads();
         let submitted = submit_step(
@@ -1664,7 +1663,7 @@ struct DiffusionWorker {
     waiting: VecDeque<IncomingDiffusion>,
     active: Vec<Option<ActiveDiffusion>>,
     image_preparation: Option<super::runtime::ImagePreparation>,
-    preparing_image: Option<RequestHandle>,
+    preparing_images: std::collections::HashSet<RequestHandle>,
     image_preparation_cursor: usize,
 }
 
@@ -1710,7 +1709,7 @@ impl DiffusionWorker {
             waiting: VecDeque::new(),
             active,
             image_preparation,
-            preparing_image: None,
+            preparing_images: std::collections::HashSet::new(),
             image_preparation_cursor: 0,
         }
     }
@@ -1800,16 +1799,26 @@ impl DiffusionWorker {
                 .filter(|active| active.handle == handle)
             {
                 match prepared {
-                    Ok(Some(images)) => {
+                    Ok(Some(super::runtime::PreparedImagePayload::Cpu(images))) => {
                         active.prepared_image = Some(images);
                         self.scheduler
                             .diffusion_conditioned_inputs_ready(handle, true)?;
                     }
+                    Ok(Some(super::runtime::PreparedImagePayload::GpuRaw(_))) => {
+                        self.preparing_images.remove(&handle);
+                        let _ = self.scheduler.cancel(handle);
+                        let removed = self.active[slot].take().unwrap();
+                        removed.incoming.fail(Error::execution(
+                            ExecutionError::Worker,
+                            "diffusion received raw RGB image payload instead of processed tensors",
+                        ));
+                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                    }
                     Ok(None) => {
-                        self.preparing_image = None;
+                        self.preparing_images.remove(&handle);
                     }
                     Err(error) => {
-                        self.preparing_image = None;
+                        self.preparing_images.remove(&handle);
                         let _ = self.scheduler.cancel(handle);
                         let removed = self.active[slot].take().unwrap();
                         removed.incoming.fail(error);
@@ -1817,9 +1826,7 @@ impl DiffusionWorker {
                     }
                 }
             } else {
-                if self.preparing_image == Some(handle) {
-                    self.preparing_image = None;
-                }
+                self.preparing_images.remove(&handle);
                 continue;
             }
             progress = true;
@@ -1829,40 +1836,50 @@ impl DiffusionWorker {
 
     fn start_image_preparation(&mut self) -> Result<bool> {
         let mut progress = false;
-        if self.preparing_image.is_none()
-            && let Some(preparation) = &self.image_preparation
-        {
-            let total_slots = self.active.len();
-            if total_slots == 0 {
-                return Ok(false);
+        let Some(preparation) = &self.image_preparation else {
+            return Ok(false);
+        };
+        if self.preparing_images.len() >= preparation.capacity() {
+            return Ok(false);
+        }
+        let total_slots = self.active.len();
+        if total_slots == 0 {
+            return Ok(false);
+        }
+        let start = self.image_preparation_cursor;
+        for offset in 0..total_slots {
+            if self.preparing_images.len() >= preparation.capacity() {
+                break;
             }
-            for offset in 0..total_slots {
-                let slot = (self.image_preparation_cursor + offset) % total_slots;
-                let Some(active) = self.active[slot].as_ref() else {
-                    continue;
-                };
-                if !self.scheduler.diffusion_awaits_vision(active.handle)
-                    || active.prepared_image.is_some()
-                {
-                    continue;
+            let slot = (start + offset) % total_slots;
+            let Some(active) = self.active[slot].as_ref() else {
+                continue;
+            };
+            if self.preparing_images.contains(&active.handle)
+                || !self.scheduler.diffusion_awaits_vision(active.handle)
+                || active.prepared_image.is_some()
+            {
+                continue;
+            }
+            let Some(image) = active.incoming.request.vision_images.get(active.next_image) else {
+                continue;
+            };
+            let handle = active.handle;
+            let job = (
+                handle,
+                image.clone(),
+                active.incoming.cancelled_handle(),
+                false,
+            );
+            match preparation.try_send(job) {
+                Ok(()) => {
+                    self.preparing_images.insert(handle);
+                    self.image_preparation_cursor = (slot + 1) % total_slots;
+                    progress = true;
                 }
-                let Some(image) = active.incoming.request.vision_images.get(active.next_image)
-                else {
-                    continue;
-                };
-                let handle = active.handle;
-                let job = (handle, image.clone(), active.incoming.cancelled_handle());
-                match preparation.try_send(job) {
-                    Ok(()) => {
-                        self.preparing_image = Some(handle);
-                        self.image_preparation_cursor = (slot + 1) % total_slots;
-                        progress = true;
-                        break;
-                    }
-                    Err(mpsc::TrySendError::Full(_)) => break,
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        return Err("image preparation worker disconnected".into());
-                    }
+                Err(mpsc::TrySendError::Full(_)) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err("image preparation worker disconnected".into());
                 }
             }
         }
@@ -1875,7 +1892,7 @@ impl DiffusionWorker {
             &mut self.waiting,
             &mut self.active,
             &self.metrics,
-            Some(&mut self.preparing_image),
+            Some(&mut self.preparing_images),
         )
     }
 
@@ -1932,7 +1949,7 @@ impl DiffusionWorker {
                 &self.config,
                 &self.catalog,
                 &mut self.active,
-                &mut self.preparing_image,
+                &mut self.preparing_images,
                 self.vision_inputs.as_mut(),
                 &mut self.inputs,
                 &self.metrics,
@@ -2122,7 +2139,7 @@ impl DiffusionWorker {
             while !self.waiting.is_empty()
                 || self.active.iter().any(Option::is_some)
                 || self.scheduler.has_active_or_queued()
-                || self.preparing_image.is_some()
+                || !self.preparing_images.is_empty()
                 || executor.outstanding() > 0
             {
                 if self.stop.load(Ordering::Acquire) {
@@ -2333,7 +2350,7 @@ impl DiffusionWorker {
                 }
             } else if self.waiting.is_empty()
                 && !self.scheduler.has_active_or_queued()
-                && self.preparing_image.is_none()
+                && self.preparing_images.is_empty()
             {
                 match self.receiver.recv_timeout(Duration::from_millis(5)) {
                     Ok(batch) => {

@@ -326,6 +326,7 @@ pub struct LiveRequest {
     audio_encode_pending: bool,
     conditioned_features: Option<Vec<std::ops::Range<usize>>>,
     conditioned_inputs_ready: bool,
+    conditioned_raw_bytes: usize,
     conditioned_windows: VecDeque<ConditionedWindow>,
     window_snapshot: Option<SnapshotId>,
     window_snapshot_ready: bool,
@@ -946,6 +947,9 @@ pub struct RequestScheduler {
     terminal_prefill_window: usize,
     scored_prefill_catalog: Vec<usize>,
     packed_prefill_catalog: Vec<(GraphKind, usize, usize, usize)>,
+    packed_prefill_vision_shapes: std::collections::HashSet<(GraphKind, usize, usize, usize)>,
+    packed_prefill_vision_catalog: Vec<(GraphKind, usize, usize, usize)>,
+    vision_raw_rgb_capacity: usize,
     mixed_catalog: Vec<(usize, usize, usize)>,
     /// `mixed_catalog` as (prompt capacity, physical rows, decode width), ascending. Prefill
     /// normalizers read it in this order to apply padding dominance across shapes.
@@ -1069,6 +1073,9 @@ impl RequestScheduler {
             terminal_prefill_window: 0,
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
+            packed_prefill_vision_shapes: std::collections::HashSet::new(),
+            packed_prefill_vision_catalog: Vec::new(),
+            vision_raw_rgb_capacity: 0,
             mixed_catalog: Vec::new(),
             mixed_prefill_catalog: Vec::new(),
             forecasts,
@@ -1191,7 +1198,46 @@ impl RequestScheduler {
             );
         }
         self.packed_prefill_catalog = catalog;
+        self.rebuild_packed_prefill_vision_catalog();
         Ok(())
+    }
+
+    /// Declares vision execution capacities derived from the loaded manifest and contract:
+    /// the byte limit of the `vision_raw_rgb` staging buffer (zero for CPU-preprocessed
+    /// vision) and the packed prefill shapes whose graph contracts bind per-row
+    /// `ImageFeatureSlot` inputs.
+    pub fn set_vision_execution_capabilities(
+        &mut self,
+        vision_raw_rgb_capacity: usize,
+        packed_prefill_vision_shapes: &[(GraphKind, usize, usize, usize)],
+    ) {
+        self.vision_raw_rgb_capacity = vision_raw_rgb_capacity;
+        self.packed_prefill_vision_shapes = packed_prefill_vision_shapes.iter().copied().collect();
+        self.rebuild_packed_prefill_vision_catalog();
+    }
+
+    fn rebuild_packed_prefill_vision_catalog(&mut self) {
+        self.packed_prefill_vision_catalog = self
+            .packed_prefill_catalog
+            .iter()
+            .copied()
+            .filter(|shape| self.packed_prefill_vision_shapes.contains(shape))
+            .collect();
+    }
+
+    pub(super) fn packed_prefill_shape_binds_vision(
+        &self,
+        kind: GraphKind,
+        batch: usize,
+        width: usize,
+        packed: usize,
+    ) -> bool {
+        self.packed_prefill_vision_shapes
+            .contains(&(kind, batch, width, packed))
+    }
+
+    pub(super) fn any_packed_prefill_binds_vision(&self) -> bool {
+        !self.packed_prefill_vision_catalog.is_empty()
     }
 
     fn recompute_terminal_prefill_window(&mut self) {
@@ -3296,6 +3342,7 @@ impl RequestScheduler {
             audio_encode_pending: false,
             conditioned_features: None,
             conditioned_inputs_ready: true,
+            conditioned_raw_bytes: 0,
             conditioned_windows: VecDeque::new(),
             window_snapshot: None,
             window_snapshot_ready: false,
@@ -3694,8 +3741,19 @@ impl RequestScheduler {
         handle: RequestHandle,
         ready: bool,
     ) -> Result<()> {
+        self.conditioned_inputs_ready_with_bytes(handle, ready, 0)
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn conditioned_inputs_ready_with_bytes(
+        &mut self,
+        handle: RequestHandle,
+        ready: bool,
+        raw_bytes: usize,
+    ) -> Result<()> {
         let request = self.request_mut(handle)?;
         request.conditioned_inputs_ready = ready;
+        request.conditioned_raw_bytes = if ready { raw_bytes } else { 0 };
         request.epoch += 1;
         Ok(())
     }
@@ -4980,6 +5038,15 @@ impl RequestScheduler {
             }
             if request.pending == 0 {
                 request.scheduled_consumed = request.consumed_tokens;
+                if request.phase == RequestPhase::Decode
+                    && request.consumed_tokens >= request.prompt_tokens as u64
+                    && request.vision_patches.is_empty()
+                    && request.conditioned_windows.len() <= 1
+                {
+                    if let Some(img_slot) = request.image_slot.take() {
+                        self.free_image_slots.insert(img_slot);
+                    }
+                }
             }
         }
         for row_population in population {

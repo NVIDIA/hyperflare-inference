@@ -27,7 +27,6 @@ pub(super) fn hash_composited_rgb(pixels: &[u8], alpha: &[u8], hash: &mut sha2::
     }
 }
 
-#[cfg(test)]
 pub(super) fn composite_alpha_rgb(pixels: &[u8], alpha: &[u8]) -> Vec<u8> {
     // Matches Pillow's Image.alpha_composite onto opaque white (255, 255, 255, 255)
     // as applied by Transformers on decoded RGBA inputs.

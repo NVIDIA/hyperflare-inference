@@ -39,9 +39,9 @@ weights dominates feed-forward layer latency up to roughly 512–1,024 tokens:
 | Layer | Location | Packed Prefill Behavior |
 |---|---|---|
 | Helios manifest & catalog | `helios/src/execution/manifest.rs`, `helios/src/model/catalog.rs`, `helios/src/runtime_core/selection.rs` | Accepts `GraphKind::Prefill` and `GraphKind::TerminalPrefill` with `B >= 2`, `1 <= W_req <= P`, 64-aligned `P` (`max(64, B) <= P <= B * W_req`, `draft_tokens == 0`; `P <= prefill_chunk_size` enforced in catalog, selection, scheduler, and Ignition while `ExecutionManifest::validate` validates structural geometry with `max_chunk = None`), keeping `ScoredPrefill` and `B == 1` prefill unchanged and dropping `B >= 2` graphs when `--max-concurrency 1`. |
-| Helios input packing | `helios/src/model/packing.rs` | Rejects vision bindings (`ImageFeatureSlot`, `ImageFeatureIndex`, `ImageLeftContext`, `ImageRightContext`) on `B >= 2` prefill graphs, sizes `InputIndexing::PackedToken` inputs to `P`, enforces `lane.tokens <= W_req` and `sum(lane.tokens) <= P`, and packs per-lane `QueryLength` and `SampleEnabled`. |
+| Helios input packing | `helios/src/model/packing.rs` | Rejects scalar `ImageFeatureSlot`, `ImageLeftContext`, and `ImageRightContext` on `B >= 2` prefill graphs, allows paired `SubmissionRow` `ImageFeatureSlot` (`vision_feature_slots`) plus `PackedToken` `ImageFeatureIndex` (`vision_token_indices`) when declared, rejects image lanes on graphs without `SubmissionRow` `ImageFeatureSlot`, sizes `InputIndexing::PackedToken` inputs to `P`, enforces `lane.tokens <= W_req` and `sum(lane.tokens) <= P`, and packs per-lane `QueryLength`, `SampleEnabled`, and `ImageFeatureSlot`. |
 | Helios scheduler & cost model | `helios/src/scheduler.rs`, `helios/src/scheduler/cost.rs`, `helios/src/scheduler/policy.rs`, `helios/src/scheduler/checkpoints.rs`, `helios/src/scheduler/cache_memory.rs` | Indexes packed `(kind, B, W_req, P)` shapes with `ReplayTimes` cost tracking, pre-filters unpairable offers (`work + min_partner <= P`) before two-order greedy cohort packing (with `Init`/`Restore` continuation valuation and padding pruning), tracks non-terminal vs. terminal packed steps across checkpoints, and advances a read-only snapshot pool simulation (`SnapshotQuotePool`) across packed lanes for disjoint snapshot reservation and cumulative Anchor waiting. |
-| Ignition graph signatures | `ignition/preparation/execution.py`, `ignition/direct/scheduler.py` | Validates `(B >= 2, W_req, P)` prefill and `terminal_prefill` signatures, forbids vision bindings on packed prefill signatures, and keeps direct-mode solo prefill catalogs isolated from `B >= 2` packed graphs. |
+| Ignition graph signatures | `ignition/preparation/execution.py`, `ignition/preparation/contract.py`, `ignition/direct/scheduler.py` | Validates `(B >= 2, W_req, P)` prefill and `terminal_prefill` signatures, allows paired `vision_token_indices` and `vision_feature_slots` (rejecting scalar `vision_feature_slot`, `vision_left`, `vision_right`, or unpaired vision inputs), and keeps direct-mode solo prefill catalogs isolated from `B >= 2` packed graphs. |
 | Recipe batch & draft components (`local-inference-lab/hyperflare-recipes`) | `hyperflare_recipes/components/paged_batch.py`, `hyperflare_recipes/components/dspark.py` | `PreparedBatch` and `RotaryBatch` validate and pack `B >= 2` text-only prefill rows (`0 < lengths[i] <= W_req`, `sum(lengths) <= P`) with per-row rotary offset commits; `PreparedFeedbackCapture` and `PreparedContext` retain all `P` rows when `rows > 1`. |
 | DeepSeek V4.1 recipe (`local-inference-lab/hyperflare-recipes`) | `hyperflare_recipes/recipes/deepseek41/{recipe,bootstrap,decoder}.py` | Adds `--packed-prefill` / `--no-packed-prefill` preparing compact text-only `terminal_prefill` shapes (`W_req <= 128`, `P <= 2048`), executing all 40 layers without `PreparedDecoderSuffix` truncation and sizing DMA/RoCE gather buffers accordingly. |
 
@@ -81,11 +81,18 @@ change.
   `InputIndexing::PackedToken` extent and enforces `lane.tokens <= graph.token_capacity`
   per active lane and `sum(lane.tokens) <= graph.packed_token_capacity` across
   the batch.
-- Packed prefill graphs (`B >= 2`) omit `ValueSource::ImageFeatureSlot` and
-  other vision bindings. Helios derives text-only eligibility strictly from the
-  absence of vision bindings on the candidate graph: requests with pending image
-  features or prompt-logprob requirements continue using solo `B == 1` prefill
-  graphs without model-specific checks.
+- Packed prefill graphs (`B >= 2`) omit scalar `ImageFeatureSlot`,
+  `ImageLeftContext`, and `ImageRightContext`. A packed prefill graph may
+  optionally bind `ValueSource::ImageFeatureSlot` with
+  `InputIndexing::SubmissionRow` (`vision_feature_slots`, `-1` for active
+  text-only lanes and inactive rows) paired with `ValueSource::ImageFeatureIndex`
+  (`InputIndexing::PackedToken`, `vision_token_indices`). Helios derives
+  per-shape vision eligibility strictly from those declared bindings: shapes
+  declaring `SubmissionRow` `ImageFeatureSlot` admit single-window
+  image-conditioned requests alongside text-only requests, while shapes without
+  that binding exclude image-conditioned requests, and multi-window image,
+  audio-conditioned, and prompt-logprob requests continue using solo `B == 1`
+  prefill graphs without model-specific checks.
 - `GraphKind::TerminalPrefill` with `B >= 2` emits one sampled output record per
   lane with `SampleEnabled == 1`, matching `GraphKind::Decode` and
   `GraphKind::Speculative` completion handling. Inactive lanes carry

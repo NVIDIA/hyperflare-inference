@@ -493,8 +493,8 @@ score; `commit` verifies ownership, epochs, resources, and feedback
 dependencies without rerunning selection. Cancellation stops selection
 immediately while pinning pages and slots through the last submitted fence.
 
-The transport has two frame slots. Ordinary decode and complete speculative
-rounds can fill both. While any decoder, resuming request, or terminal cleanup
+The transport has two frame slots. Ordinary decode, complete speculative
+rounds, and measured `VISION` graphs without `output_bindings` can fill both. While any decoder, resuming request, or terminal cleanup
 has a positive age price, every `PREFILL` chunk requires an empty queue and
 blocks following work until completion. A queued decode projects delivery at
 its expected finish, so its projected age can be zero before it publishes
@@ -525,7 +525,7 @@ arming fence so completing an earlier `PREFILL` chunk preserves captures
 armed for a chained tail chunk while releasing unconsumed captures whose
 fence has completed.
 
-`SCORED_PREFILL`, `MIXED`, `VISION`, `DIFFUSION_ENCODE`,
+`SCORED_PREFILL`, `MIXED`, `DIFFUSION_ENCODE`,
 `DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`,
 state-lifecycle graphs that cannot chain, costs requiring isolated measurement,
 synchronous host-uploaded grammar constraints, copy-only proposals, host-fed

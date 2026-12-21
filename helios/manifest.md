@@ -350,9 +350,17 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   single-request `prefill`, `terminal_prefill`, and `scored_prefill` use
   `batch_capacity = 1`, `packed_token_capacity = 0`, and token capacities `1`,
   `16`, or a positive multiple of `64`.
-- `vision` uses `batch_capacity = 1` and positive patch capacities listed in
-  increasing order in `vision.patch_capacities`, each a multiple of
-  `patches_per_feature`.
+- `vision` uses `batch_capacity` in `1..=request_slots` and positive patch
+  capacities listed in increasing order in `vision.patch_capacities`, each a
+  multiple of `patches_per_feature`. Cores use either CPU-preprocessed `vision`
+  graphs (`batch_capacity = 1` only) or GPU-preprocessed raw-RGB `vision` graphs
+  (`batch_capacity >= 1`, required when `batch_capacity > 1`), and cannot mix
+  the two modes. Raw-RGB `vision` graphs bind only `ImageTensor` inputs covering
+  `vision_raw_rgb` (positive 16-byte-aligned byte capacity), `vision_img_meta`,
+  `vision_req_gens`, `vision_cu_seqlens`, `vision_num_images`,
+  `vision_num_patches`, and `vision_num_features`, and support non-tiled
+  square-merge layouts and RGB8 preparation profiles as specified in
+  [model-contract.md](model-contract.md#vision-encoding-and-feature-arena).
 - `audio_encode` uses `batch_capacity = 1` and `token_capacity = 1`, encoding
   one reference-audio input into a prepared speaker-embedding feature slot.
 - `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode` use
@@ -524,9 +532,9 @@ live lane.
 The executor allocates two pinned input frames and two pinned completion frames
 over a model stream and a copy stream synchronized by production and completion
 events. A frame stays occupied until its transfer finishes and its completion is
-consumed. `decode`, complete `speculative`, `diffusion_denoise` (when it
-declares no `output_bindings`), and non-terminal `prefill` can occupy both
-frames. Non-terminal `prefill` requires an empty window and blocks following
+consumed. `decode`, complete `speculative`, `vision` (when measured and declaring no
+`output_bindings`), `diffusion_denoise` (when it declares no `output_bindings`),
+and non-terminal `prefill` can occupy both frames. Non-terminal `prefill` requires an empty window and blocks following
 work until completion while a decoder, resuming request, or terminal cleanup
 has a positive age price. This lets the scheduler compare prompt progress with
 observed decode service after every chunk. Checkpoint capture, prompt logprobs,
@@ -542,10 +550,9 @@ prefill cost alone does not force a drain. The state-lifecycle graphs `init`,
 and may chain on the same executors behind one non-blocking `decode`,
 `speculative`, or `prefill` frame on disjoint request slots. Chaining requires
 a fresh state step cost, no completion inputs, no probe, and no synchronous
-grammar constraint on the state step's lanes. `scored_prefill`, `mixed`, `vision`,
-`audio_encode`, `diffusion_encode`, `diffusion_decode`, any graph with non-empty
-`output_bindings`, and state-lifecycle graphs that cannot chain drain the
-window before replay. Synchronous host-uploaded device grammar enforcement
+grammar constraint on the state step's lanes. `scored_prefill`, `mixed`, `audio_encode`, `diffusion_encode`,
+`diffusion_decode`, any graph with non-empty `output_bindings`, and
+state-lifecycle graphs that cannot chain drain the window before replay. Synchronous host-uploaded device grammar enforcement
 requires an empty window, whereas asynchronous mid-graph grammar delivery
 (`Execution.grammar_delivery`) and host string or token-sequence stops keep
 two-frame pipelining active on participating graphs. Scheduler dependencies

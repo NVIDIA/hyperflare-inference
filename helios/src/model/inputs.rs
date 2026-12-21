@@ -138,11 +138,30 @@ pub fn append_pages(
 pub struct UploadBatch {
     uploads: Vec<OwnedUpload>,
     used: usize,
+    #[cfg(feature = "images")]
+    shared_rgb: Vec<(String, usize, std::sync::Arc<crate::frontend::images::RgbImage>)>,
 }
 
 impl UploadBatch {
     pub fn clear(&mut self) {
         self.used = 0;
+        #[cfg(feature = "images")]
+        self.shared_rgb.clear();
+    }
+    #[cfg(feature = "images")]
+    pub fn clear_shared_rgb(&mut self) {
+        self.shared_rgb.clear();
+    }
+    #[cfg(feature = "images")]
+    pub fn put_shared_rgb(
+        &mut self,
+        name: &str,
+        offset: usize,
+        rgb: std::sync::Arc<crate::frontend::images::RgbImage>,
+    ) {
+        if !rgb.pixels().is_empty() {
+            self.shared_rgb.push((name.to_owned(), offset, rgb));
+        }
     }
     pub fn put(&mut self, name: &str, offset: usize, bytes: impl Iterator<Item = u8>) {
         if self.used == self.uploads.len() {
@@ -160,6 +179,23 @@ impl UploadBatch {
         upload.bytes.extend(bytes);
         self.used += 1;
     }
+    #[cfg(any(feature = "images", test))]
+    pub fn put_bytes(&mut self, name: &str, offset: usize, bytes: &[u8]) {
+        if self.used == self.uploads.len() {
+            self.uploads.push(OwnedUpload {
+                buffer: String::new(),
+                offset: 0,
+                bytes: Vec::new(),
+            });
+        }
+        let upload = &mut self.uploads[self.used];
+        upload.buffer.clear();
+        upload.buffer.push_str(name);
+        upload.offset = offset;
+        upload.bytes.clear();
+        upload.bytes.extend_from_slice(bytes);
+        self.used += 1;
+    }
     pub fn i32(&mut self, name: &str, offset: usize, values: impl IntoIterator<Item = i32>) {
         self.put(name, offset, values.into_iter().flat_map(i32::to_le_bytes));
     }
@@ -167,13 +203,23 @@ impl UploadBatch {
         self.put(name, offset, values.into_iter().flat_map(i64::to_le_bytes));
     }
     pub fn uploads(&self) -> Vec<Upload<'_>> {
-        self.uploads[..self.used]
+        #[cfg_attr(not(feature = "images"), allow(unused_mut))]
+        let mut out: Vec<Upload<'_>> = self.uploads[..self.used]
             .iter()
             .map(|upload| Upload {
                 buffer: &upload.buffer,
                 offset: upload.offset,
                 bytes: &upload.bytes,
             })
-            .collect()
+            .collect();
+        #[cfg(feature = "images")]
+        for (buffer, offset, rgb) in &self.shared_rgb {
+            out.push(Upload {
+                buffer,
+                offset: *offset,
+                bytes: rgb.pixels(),
+            });
+        }
+        out
     }
 }
