@@ -391,11 +391,11 @@ guards full-batch costs by prepared batch domain
 metadata): out-of-domain executions never overwrite an existing in-domain or
 restored estimate, never trigger sibling clamping or stale-marking, never
 trigger funded `RefreshStart`, and never persist; per-lane token-under-filled
-tails (`active_tokens < min(active_lanes * width, target_tokens)`) never pull
-down a fuller-token estimate or restored prior; persistence across all
+tails (`active_tokens < min(active_lanes * min(width, drafts + 1), target_tokens)`)
+never pull down a fuller-token estimate or restored prior; persistence across all
 speculative batches (including `batch == 1` and catalogs whose minimum batch
 exceeds `1`) requires an in-domain, near-full (`>= 80%` active lanes and full
-active-cohort tokens `active_tokens >= min(active_lanes * width, target_tokens)`)
+active-cohort tokens `active_tokens >= min(active_lanes * min(width, drafts + 1), target_tokens)`)
 rolling median and otherwise falls back to the last near-full baseline; and both
 `mark_cold_siblings_stale` and `enforce_monotonic_durations` enforce full
 `(tokens, packed, prefill, drafts)` and occupancy dominance while preventing

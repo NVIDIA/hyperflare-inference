@@ -100,6 +100,10 @@ const SPEC_NEAR_FULL_MIN_FILL_DEN: usize = 5;
 const SPEC_OCCUPANCY_UPGRADE_NUM: usize = 5;
 const SPEC_OCCUPANCY_UPGRADE_DEN: usize = 4;
 
+fn spec_effective_width(key: Key) -> usize {
+    key.tokens.min(key.drafts.saturating_add(1))
+}
+
 fn spec_target_tokens(key: Key) -> usize {
     if key.packed > 0 {
         key.packed
@@ -109,7 +113,9 @@ fn spec_target_tokens(key: Key) -> usize {
 }
 
 fn spec_cohort_target_tokens(key: Key, active_lanes: usize) -> usize {
-    active_lanes.saturating_mul(key.tokens).min(spec_target_tokens(key))
+    active_lanes
+        .saturating_mul(spec_effective_width(key))
+        .min(spec_target_tokens(key))
 }
 
 fn spec_is_near_full(key: Key, active_lanes: usize, active_tokens: usize) -> bool {
@@ -1328,7 +1334,7 @@ impl ActionCosts {
             estimate.nanos = nanos;
             estimate.replays.observe(nanos, false);
             if key.kind == GraphKind::Speculative {
-                let target_tokens = spec_target_tokens(key);
+                let target_tokens = spec_cohort_target_tokens(key, key.batch);
                 let bin0 = &mut estimate.spec_bins[0];
                 bin0.replays.observe(
                     SpecSample {
@@ -2356,7 +2362,7 @@ impl ActionCosts {
             if key.kind != GraphKind::Speculative || key.packed == 0 {
                 continue;
             }
-            let maximum = (key.drafts + 1).min(key.tokens).min(key.packed);
+            let maximum = spec_effective_width(*key).min(key.packed);
             for bin in 0..bins {
                 let Some(row) = self.packed_round_durations[bin].get_mut(key.batch) else {
                     continue;
@@ -2714,11 +2720,10 @@ impl ActionCosts {
         };
         let key = Key::from_step(step);
         let (spec_bin, spec_occupancy) = if step.kind == GraphKind::Speculative {
-            let target_tokens = spec_target_tokens(key);
             let (lanes, tokens) = if step.lanes.is_empty() {
                 #[cfg(test)]
                 {
-                    (key.batch, target_tokens)
+                    (key.batch, spec_cohort_target_tokens(key, key.batch))
                 }
                 #[cfg(not(test))]
                 {
@@ -2739,7 +2744,7 @@ impl ActionCosts {
                     .iter()
                     .map(|lane| lane.tokens)
                     .sum::<usize>()
-                    .min(target_tokens);
+                    .min(spec_cohort_target_tokens(key, lanes));
                 (lanes, tokens)
             };
             (spec_context_bin(step), (lanes, tokens))
@@ -2775,8 +2780,8 @@ impl ActionCosts {
             } else {
                 0
             };
-            let target_tokens = if key.kind == GraphKind::Speculative {
-                spec_target_tokens(key)
+            let full_cohort_target_tokens = if key.kind == GraphKind::Speculative {
+                spec_cohort_target_tokens(key, key.batch)
             } else {
                 0
             };
@@ -2822,7 +2827,7 @@ impl ActionCosts {
                     // Reject out-of-domain executions (active lanes fit in a strictly smaller
                     // prepared batch) once an in-domain or restored full-batch estimate exists,
                     // and reject per-lane token-underfilled tails (below the active cohort's
-                    // full-width capacity `cohort_target_tokens`) pulling down a fuller-token
+                    // effective-width capacity `cohort_target_tokens`) pulling down a fuller-token
                     // estimate or restored prior. Cold unmeasured (`bin_prev == 0`) out-of-domain
                     // executions still record with `in_domain = false` so a cold catalog cannot
                     // loop on repeated discovery probes, while remaining blocked from clamping
@@ -2841,7 +2846,7 @@ impl ActionCosts {
                             && bin_prev > 0
                             && !prev_seeded
                             && (!prev_in_domain
-                                || (prev_tokens < target_tokens
+                                || (prev_tokens < full_cohort_target_tokens
                                     && spec_is_occupancy_upgrade_ratio(prev_tokens, active_tokens))
                                 || spec_is_occupancy_upgrade_ratio(prev_lanes, active_lanes));
                         let (keep_window, next_state) = if occupancy_upgrade {
@@ -3027,7 +3032,8 @@ impl ActionCosts {
                         && now_ns.saturating_sub(slot.observed_at_ns) < ttl_ns;
                     slot.nanos = warm_nanos;
                     if warm_full_for_persistence
-                        && (slot.last_full_nanos == 0 || slot.last_full_nanos > warm_nanos)
+                        && ((!live_stale_recheck && slot.last_full_nanos == 0)
+                            || slot.last_full_nanos > warm_nanos)
                     {
                         slot.last_full_nanos = warm_nanos;
                     }
@@ -6643,5 +6649,299 @@ mod tests {
             super::ObservationState::SingleSample
         );
         assert_eq!(costs.duration_for_spec_bin(k64_x1, 0), Some(24_000_000));
+    }
+
+    #[test]
+    fn narrowed_draft_packed_speculative_graphs_persist_and_clear_staleness_at_effective_width() {
+        const TTL: u64 = 30_000_000_000;
+        let make_spec = |name: &str, batch: usize, drafts: usize, width: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+                output_bindings: vec![],
+                grammar_delivery: false,
+            }
+        };
+        let make_step = |batch: usize,
+                         drafts: usize,
+                         width: usize,
+                         packed: usize,
+                         lane_tokens: &[usize]| ScheduledStep {
+            draft_tokens: drafts,
+            kind: GraphKind::Speculative,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            mixed: None,
+            lanes: lane_tokens
+                .iter()
+                .enumerate()
+                .map(|(slot, &tokens)| super::super::ScheduledLane {
+                    request: super::super::RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    start_position: 1_024,
+                    tokens,
+                })
+                .collect(),
+            requires_feedback: false,
+        };
+        // Narrowed-draft packed graphs (`drafts + 1 < token_capacity`):
+        // effective per-lane width is `min(6, 3 + 1) = 4`, so 100%-occupancy token counts are
+        // 4 on `B=1, D=3, W=6, P=6` and 16 on `B=4, D=3, W=6, P=24`.
+        let graphs = vec![
+            make_spec("s1d3w6p6", 1, 3, 6, 6),
+            make_spec("s2d3w6p12", 2, 3, 6, 12),
+            make_spec("s4d3w6p24", 4, 3, 6, 24),
+            make_spec("s4d5w6p24", 4, 5, 6, 24),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 6).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        let b1_eos = make_step(1, 3, 6, 6, &[2]);
+        let b1_full = make_step(1, 3, 6, 6, &[4]);
+        let b4_eos = make_step(4, 3, 6, 24, &[4, 4, 4, 2]);
+        let b4_c3 = make_step(4, 3, 6, 24, &[4, 4, 4]);
+        let b4_full = make_step(4, 3, 6, 24, &[4, 4, 4, 4]);
+        let b4_wider_c3 = make_step(4, 5, 6, 24, &[6, 6, 6]);
+        let b4_wider_full = make_step(4, 5, 6, 24, &[6, 6, 6, 6]);
+        let k1 = super::Key::from_step(&b1_full);
+        let k4 = super::Key::from_step(&b4_full);
+
+        // 1. Per-lane EOS tails below effective cohort width (2 < 4 on B=1, 14 < 16 on B=4)
+        //    must not anchor last_full_nanos or persist.
+        costs.observe(&b1_eos, make_test_timing(4_500_000));
+        costs.observe(&b1_eos, make_test_timing(4_500_000));
+        costs.observe(&b4_eos, make_test_timing(9_000_000));
+        costs.observe(&b4_eos, make_test_timing(9_000_000));
+        assert_eq!(costs.entry(k1).unwrap().spec_bins[0].last_full_nanos, 0);
+        assert_eq!(costs.entry(k4).unwrap().spec_bins[0].last_full_nanos, 0);
+        let saved_eos = costs.retained_durations();
+        assert_eq!(saved_eos.iter().find(|r| r.key == "Speculative:1:3:6:0:6").unwrap().nanos, 0);
+        assert_eq!(saved_eos.iter().find(|r| r.key == "Speculative:4:3:6:0:24").unwrap().nanos, 0);
+
+        // 2. 100%-occupancy observations at effective width (1x4=4 and 4x4=16) anchor
+        //    last_full_nanos and persist via retained_durations().
+        costs.advance_to(TTL + 5_000, TTL);
+        costs.observe(&b1_full, make_test_timing(6_400_000));
+        costs.observe(&b1_full, make_test_timing(6_400_000));
+        costs.observe(&b4_full, make_test_timing(12_800_000));
+        costs.observe(&b4_full, make_test_timing(12_800_000));
+        assert_eq!(costs.entry(k1).unwrap().spec_bins[0].last_full_nanos, 6_400_000);
+        assert_eq!(costs.entry(k4).unwrap().spec_bins[0].last_full_nanos, 12_800_000);
+        let saved_full = costs.retained_durations();
+        assert_eq!(
+            saved_full.iter().find(|r| r.key == "Speculative:1:3:6:0:6").unwrap().nanos,
+            6_400_000
+        );
+        assert_eq!(
+            saved_full.iter().find(|r| r.key == "Speculative:4:3:6:0:24").unwrap().nanos,
+            12_800_000
+        );
+
+        // 3. Restored Schema-4 priors reject faster EOS tails while accepting faster
+        //    effective-width full-occupancy live observations and clearing staleness.
+        let mut restored = ActionCosts::prepared(&graphs, 6).unwrap();
+        restored.restore_durations(&saved_full).unwrap();
+        restored.advance_to(1_000, TTL);
+        restored.observe(&b1_eos, make_test_timing(4_000_000));
+        restored.observe(&b4_eos, make_test_timing(8_500_000));
+        assert!(!restored.is_fresh_for_spec_bin(k1, 0));
+        assert!(!restored.is_fresh_for_spec_bin(k4, 0));
+        assert_eq!(restored.duration_for_spec_bin(k1, 0), Some(6_400_000));
+        assert_eq!(restored.duration_for_spec_bin(k4, 0), Some(12_800_000));
+
+        restored.observe(&b1_full, make_test_timing(5_800_000));
+        restored.observe(&b4_full, make_test_timing(11_400_000));
+        assert!(restored.is_fresh_for_spec_bin(k1, 0));
+        assert!(restored.is_fresh_for_spec_bin(k4, 0));
+        assert_eq!(restored.duration_for_spec_bin(k1, 0), Some(5_800_000));
+        assert_eq!(restored.duration_for_spec_bin(k4, 0), Some(11_400_000));
+        assert_eq!(restored.entry(k1).unwrap().spec_bins[0].last_full_nanos, 5_800_000);
+        assert_eq!(restored.entry(k4).unwrap().spec_bins[0].last_full_nanos, 11_400_000);
+
+        // 4. After both partial-occupancy and full-occupancy sibling clamping from wider
+        //    B=4, D=5, W=6, P=24 onto stale B=4, D=3, W=6, P=24, clamped tokens respect
+        //    effective cohort width (12 for 3 lanes) and a faster full-occupancy observation
+        //    updates cleanly and clears staleness without looping RefreshStart.
+        restored.advance_to(TTL + 5_000, TTL);
+        restored.observe(&b4_c3, make_test_timing(11_000_000));
+        restored.observe(&b4_c3, make_test_timing(11_000_000));
+        restored.advance_to(2 * TTL + 10_000, TTL);
+        restored.observe(&b4_wider_c3, make_test_timing(10_200_000));
+        restored.observe(&b4_wider_c3, make_test_timing(10_200_000));
+        assert_eq!(restored.entry(k4).unwrap().spec_bins[0].lanes, 3);
+        assert_eq!(restored.entry(k4).unwrap().spec_bins[0].tokens, 12);
+        assert!(!restored.is_fresh_for_spec_bin(k4, 0));
+        restored.observe(&b4_c3, make_test_timing(9_800_000));
+        assert!(restored.is_fresh_for_spec_bin(k4, 0));
+        assert_eq!(restored.duration_for_spec_bin(k4, 0), Some(9_800_000));
+
+        restored.advance_to(3 * TTL + 15_000, TTL);
+        restored.observe(&b4_wider_full, make_test_timing(9_500_000));
+        restored.observe(&b4_wider_full, make_test_timing(9_500_000));
+        assert!(restored.entry(k4).unwrap().spec_bins[0].seeded);
+        assert!(!restored.is_fresh_for_spec_bin(k4, 0));
+        restored.observe(&b4_full, make_test_timing(9_100_000));
+        assert!(restored.is_fresh_for_spec_bin(k4, 0));
+        assert_eq!(restored.duration_for_spec_bin(k4, 0), Some(9_100_000));
+        assert_eq!(restored.entry(k4).unwrap().spec_bins[0].last_full_nanos, 9_100_000);
+
+        // 5. set_measured records full effective cohort tokens (16, not 24) so a subsequent
+        //    faster full-occupancy live observation is not rejected as token-underfilled.
+        let mut seeded_by_helper = ActionCosts::prepared(&graphs, 6).unwrap();
+        seeded_by_helper.advance_to(1_000, TTL);
+        seeded_by_helper.set_measured(&b4_full, 12_000_000);
+        assert_eq!(seeded_by_helper.entry(k4).unwrap().spec_bins[0].tokens, 16);
+        seeded_by_helper.advance_to(TTL + 5_000, TTL);
+        seeded_by_helper.observe(&b4_full, make_test_timing(10_500_000));
+        assert!(seeded_by_helper.is_fresh_for_spec_bin(k4, 0));
+        assert_eq!(seeded_by_helper.duration_for_spec_bin(k4, 0), Some(10_500_000));
+    }
+
+    #[test]
+    fn near_full_wider_sibling_clamp_keeps_last_full_consistent_across_repeated_samples() {
+        const TTL: u64 = 30_000_000_000;
+        let make_spec = |name: &str, batch: usize, drafts: usize, width: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+                output_bindings: vec![],
+                grammar_delivery: false,
+            }
+        };
+        let make_step = |batch: usize,
+                         drafts: usize,
+                         width: usize,
+                         packed: usize,
+                         lane_tokens: &[usize]| ScheduledStep {
+            draft_tokens: drafts,
+            kind: GraphKind::Speculative,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            mixed: None,
+            lanes: lane_tokens
+                .iter()
+                .enumerate()
+                .map(|(slot, &tokens)| super::super::ScheduledLane {
+                    request: super::super::RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    start_position: 1_024,
+                    tokens,
+                })
+                .collect(),
+            requires_feedback: false,
+        };
+        let graphs = vec![
+            make_spec("s2d7p16", 2, 7, 8, 16),
+            make_spec("s4d3p16", 4, 3, 4, 16),
+            make_spec("s4d7p32", 4, 7, 8, 32),
+        ];
+        let narrow_c3 = make_step(4, 3, 4, 16, &[4, 4, 4]);
+        let narrow_full = make_step(4, 3, 4, 16, &[4, 4, 4, 4]);
+        let wide_full = make_step(4, 7, 8, 32, &[8, 8, 8, 8]);
+        let k_narrow = super::Key::from_step(&narrow_full);
+
+        // Case 1: narrower sibling observed only at partial occupancy (C=3 on B=4,
+        // last_full_nanos == 0). Repeated faster near-full observations on the wider sibling
+        // clamp the live estimate while keeping last_full_nanos == 0 and persisted nanos == 0
+        // identically after both the first (fresh branch) and follow-up (live_stale_recheck)
+        // clamping passes.
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, TTL);
+        costs.observe(&narrow_c3, make_test_timing(14_000_000));
+        costs.observe(&narrow_c3, make_test_timing(14_000_000));
+        assert_eq!(costs.entry(k_narrow).unwrap().spec_bins[0].last_full_nanos, 0);
+
+        // First confirmed near-full wider clamping pass (12 ms < 14 ms by >5%): fresh branch.
+        costs.observe(&wide_full, make_test_timing(12_000_000));
+        costs.observe(&wide_full, make_test_timing(12_000_000));
+        assert_eq!(costs.duration_for_spec_bin(k_narrow, 0), Some(12_000_000));
+        assert_eq!(
+            costs.entry(k_narrow).unwrap().spec_bins[0].state,
+            super::ObservationState::StaleSingleSample
+        );
+        assert_eq!(costs.entry(k_narrow).unwrap().spec_bins[0].last_full_nanos, 0);
+        assert_eq!(
+            costs
+                .retained_durations()
+                .iter()
+                .find(|r| r.key == "Speculative:4:3:4:0:16")
+                .unwrap()
+                .nanos,
+            0
+        );
+
+        // Follow-up faster near-full wider observations lowering the median to 11.5 ms then
+        // 11.0 ms enter the !spec_bin_fresh live_stale_recheck path and keep last_full_nanos == 0.
+        costs.observe(&wide_full, make_test_timing(11_000_000));
+        costs.observe(&wide_full, make_test_timing(11_000_000));
+        costs.observe(&wide_full, make_test_timing(11_000_000));
+        assert_eq!(costs.duration_for_spec_bin(k_narrow, 0), Some(11_000_000));
+        assert_eq!(costs.entry(k_narrow).unwrap().spec_bins[0].last_full_nanos, 0);
+        assert_eq!(
+            costs
+                .retained_durations()
+                .iter()
+                .find(|r| r.key == "Speculative:4:3:4:0:16")
+                .unwrap()
+                .nanos,
+            0
+        );
+
+        // Case 2: narrower sibling already carries a near-full baseline (13 ms), then observes
+        // fresh partial-occupancy 14 ms. Both the first (12 ms) and follow-up (11 ms) near-full
+        // wider clamping passes tighten last_full_nanos consistently.
+        let mut with_baseline = ActionCosts::prepared(&graphs, 8).unwrap();
+        with_baseline.advance_to(1_000, TTL);
+        with_baseline.observe(&narrow_full, make_test_timing(13_000_000));
+        with_baseline.observe(&narrow_full, make_test_timing(13_000_000));
+        with_baseline.advance_to(TTL + 5_000, TTL);
+        with_baseline.observe(&narrow_c3, make_test_timing(14_000_000));
+        with_baseline.observe(&narrow_c3, make_test_timing(14_000_000));
+        assert_eq!(with_baseline.entry(k_narrow).unwrap().spec_bins[0].last_full_nanos, 13_000_000);
+
+        with_baseline.observe(&wide_full, make_test_timing(12_000_000));
+        with_baseline.observe(&wide_full, make_test_timing(12_000_000));
+        assert_eq!(with_baseline.entry(k_narrow).unwrap().spec_bins[0].last_full_nanos, 12_000_000);
+        with_baseline.observe(&wide_full, make_test_timing(11_000_000));
+        with_baseline.observe(&wide_full, make_test_timing(11_000_000));
+        with_baseline.observe(&wide_full, make_test_timing(11_000_000));
+        assert_eq!(with_baseline.entry(k_narrow).unwrap().spec_bins[0].last_full_nanos, 11_000_000);
+        assert_eq!(
+            with_baseline
+                .retained_durations()
+                .iter()
+                .find(|r| r.key == "Speculative:4:3:4:0:16")
+                .unwrap()
+                .nanos,
+            11_000_000
+        );
     }
 }
