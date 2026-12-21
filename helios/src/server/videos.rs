@@ -1905,6 +1905,8 @@ mod tests {
             image_editing: false,
             preview_images: false,
             image_outputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            speech: None,
             video_outputs: vec![
                 VideoOutputVariant {
                     graph_name: "decode_720p_5s".into(),
@@ -2348,6 +2350,8 @@ mod tests {
             ids: AtomicU64::new(1),
             api_key: None,
             videos: Some(store),
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -2363,6 +2367,7 @@ mod tests {
             shutdown_tx: tokio::sync::watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let app = super::super::router(state, &served_names, 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

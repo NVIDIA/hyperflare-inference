@@ -7,7 +7,6 @@
 use crate::{
     Error, InboundTicket, JobId, PageId, PrefixKey, PublishedCheckpoint, Result, SharedCopier,
     StateSlotId,
-    disk::DiskThread,
     disk_store::{DiskTransport, FetchSegment, Staged, TransportEvent},
     geometry::invalid,
     record::{self, HEADER_BYTES, Header, Scanned},
@@ -1327,7 +1326,7 @@ pub fn transport(
     transfers: SharedCopier,
     peers: Vec<Link>,
 ) -> Result<Box<dyn DiskTransport>> {
-    let local = Staged::new(staging, transfers, DiskThread::start("flare-offload-disk")?);
+    let local = Staged::start(staging, transfers, "flare-offload-disk")?;
     Ok(Box::new(Sharded::new(local, peers)?))
 }
 

@@ -16,7 +16,7 @@ pub fn load(
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    let (authorized, publisher, _) = load_with(
+    let (authorized, publisher, _, _) = load_with(
         root,
         args,
         progress,
@@ -29,18 +29,47 @@ pub fn load(
     )?;
     Ok((authorized, publisher))
 }
+fn has_multi_host_transport_flags(args: &crate::cli::Run) -> bool {
+    args.rendezvous.is_some() || args.roce_ring || args.roce_chain
+}
+
+fn selection_load_options(args: &crate::cli::Run) -> flare_helios::runtime_core::LoadOptions {
+    let mut options = args.load_options();
+    if options.cluster_rank.is_none()
+        && (!args.hosts.is_empty() || has_multi_host_transport_flags(args))
+    {
+        options.cluster_rank = Some(0);
+    }
+    options
+}
+
+fn requested_tensor_parallel(args: &crate::cli::Run, deployment_id: Option<&str>) -> Option<u32> {
+    let multi_host_launch = args.rank.is_some() || has_multi_host_transport_flags(args);
+    args.hub.tensor_parallel.first().copied().or_else(|| {
+        if !args.hosts.is_empty() {
+            Some((args.hosts.len() + 1) as u32)
+        } else if deployment_id.is_none() && !multi_host_launch && !args.gpus.is_empty() {
+            Some(args.gpus.len() as u32)
+        } else {
+            None
+        }
+    })
+}
+
 fn build_capability_selection(
     args: &crate::cli::Run,
 ) -> (
     flare_helios::runtime_core::CapabilitySelection,
     flare_helios::runtime_core::RankCapability,
+    Option<flare_helios::runtime_core::policy::GpuTopology>,
 ) {
     let ordinals: Vec<i32> = if !args.gpus.is_empty() {
         (0..args.gpus.len() as i32).collect()
     } else {
         Vec::new()
     };
-    let (devices, host_ram) = match crate::hardware::probe_capabilities_isolated(&ordinals) {
+    let (devices, host_ram, topology) = match crate::hardware::probe_capabilities_isolated(&ordinals)
+    {
         Ok(probed) => {
             if let Some(err) = probed.probe_error.as_deref() {
                 eprintln!("warning: pre-context device capability probe failed: {err}");
@@ -50,11 +79,16 @@ fn build_capability_selection(
                 probed
                     .host_ram
                     .or_else(flare_helios::runtime_core::host_ram_bytes),
+                probed.topology.map(|topo| topo.to_policy()),
             )
         }
         Err(err) => {
             eprintln!("warning: pre-context device capability probe failed: {err}");
-            (Vec::new(), flare_helios::runtime_core::host_ram_bytes())
+            (
+                Vec::new(),
+                flare_helios::runtime_core::host_ram_bytes(),
+                None,
+            )
         }
     };
     let rank0 = flare_helios::runtime_core::RankCapability {
@@ -65,9 +99,10 @@ fn build_capability_selection(
         flare_helios::runtime_core::CapabilitySelection {
             devices,
             host_ram,
-            options: args.load_options(),
+            options: selection_load_options(args),
         },
         rank0,
+        topology,
     )
 }
 
@@ -80,6 +115,7 @@ pub fn load_for_run(
     AuthorizedCore,
     Publisher,
     flare_helios::runtime_core::RankCapability,
+    Option<flare_helios::runtime_core::policy::GpuTopology>,
 )> {
     load_with(
         root,
@@ -101,7 +137,7 @@ pub fn load_deployment(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) = load_with(
+    let (authorized, publisher, _, _) = load_with(
         root,
         args,
         progress,
@@ -122,7 +158,7 @@ pub fn load_deployment_readonly(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) =
+    let (authorized, publisher, _, _) =
         load_with(root, args, progress, origin, true, effective, false, false, false)?;
     Ok((authorized, publisher))
 }
@@ -134,7 +170,7 @@ pub fn load_metadata_deployment(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) = load_with(
+    let (authorized, publisher, _, _) = load_with(
         root,
         args,
         progress,
@@ -155,7 +191,7 @@ pub fn load_metadata_deployment_readonly(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) =
+    let (authorized, publisher, _, _) =
         load_with(root, args, progress, origin, false, effective, false, false, false)?;
     Ok((authorized, publisher))
 }
@@ -174,26 +210,89 @@ fn load_with(
     AuthorizedCore,
     Publisher,
     flare_helios::runtime_core::RankCapability,
+    Option<flare_helios::runtime_core::policy::GpuTopology>,
+)> {
+    let (review, acceptance, rank0_capability, probed_topology) = review_with(
+        root,
+        args,
+        progress,
+        origin,
+        deployment_id,
+        probe_capabilities,
+        interactive,
+        persist_trust,
+    )?;
+    let first_use = !review.disclosure.remembered;
+    let (authorized, publisher) = if persist_trust {
+        review.accept(
+            &acceptance,
+            args.verify_weights,
+            verify_payloads,
+            Some(progress),
+        )?
+    } else {
+        review.authorize_without_persisting(
+            &acceptance,
+            args.verify_weights,
+            verify_payloads,
+            Some(progress),
+        )?
+    };
+    if persist_trust && first_use {
+        eprintln!("Signing key accepted for {}.\n", acceptance.namespace);
+    }
+    Ok((authorized, publisher, rank0_capability, probed_topology))
+}
+
+#[cfg(unix)]
+pub fn preload_deployment(
+    root: &Path,
+    args: &crate::cli::Run,
+    progress: &mut flare_helios::startup::StartupProgress,
+    deployment_id: &str,
+) -> Result<(AuthorizedCore, flare::trust::PendingAcceptance)> {
+    let (review, acceptance, _, _) = review_with(
+        root,
+        args,
+        progress,
+        None,
+        Some(deployment_id),
+        false,
+        false,
+        false,
+    )?;
+    let (authorized, _, pending) =
+        review.accept_deferred(&acceptance, args.verify_weights, true, Some(progress))?;
+    Ok((authorized, pending))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn review_with(
+    root: &Path,
+    args: &crate::cli::Run,
+    progress: &mut flare_helios::startup::StartupProgress,
+    origin: Option<&str>,
+    deployment_id: Option<&str>,
+    probe_capabilities: bool,
+    interactive: bool,
+    persist_trust: bool,
+) -> Result<(
+    flare::trust::Review,
+    Acceptance,
+    flare_helios::runtime_core::RankCapability,
+    Option<flare_helios::runtime_core::policy::GpuTopology>,
 )> {
     if args.hub.tensor_parallel.len() > 1 {
         return Err("select one tensor-parallel size for a run".into());
     }
-    let tensor_parallel = args.hub.tensor_parallel.first().copied().or_else(|| {
-        if !args.hosts.is_empty() {
-            Some((args.hosts.len() + 1) as u32)
-        } else if deployment_id.is_none() && args.rank.is_none() && !args.gpus.is_empty() {
-            Some(args.gpus.len() as u32)
-        } else {
-            None
-        }
-    });
+    let tensor_parallel = requested_tensor_parallel(args, deployment_id);
     let phase = progress.phase("Verify core", None);
-    let (capability_selection, rank0_capability) = if probe_capabilities {
+    let (capability_selection, rank0_capability, probed_topology) = if probe_capabilities {
         phase.detail("probing GPUs");
-        let (selection, rank0) = build_capability_selection(args);
-        (Some(selection), rank0)
+        let (selection, rank0, topology) = build_capability_selection(args);
+        (Some(selection), rank0, topology)
     } else {
-        (None, flare_helios::runtime_core::RankCapability::default())
+        (None, flare_helios::runtime_core::RankCapability::default(), None)
     };
     phase.detail("checking signatures");
     let review = flare::trust::review(
@@ -274,31 +373,13 @@ fn load_with(
         }
         response
     };
-    let first_use = !disclosure.remembered;
     let acceptance = Acceptance {
         fingerprint: disclosure.fingerprint.clone(),
         namespace: accepted,
     };
-    let (authorized, publisher) = if persist_trust {
-        review.accept(
-            &acceptance,
-            args.verify_weights,
-            verify_payloads,
-            Some(progress),
-        )?
-    } else {
-        review.authorize_without_persisting(
-            &acceptance,
-            args.verify_weights,
-            verify_payloads,
-            Some(progress),
-        )?
-    };
-    if persist_trust && first_use {
-        eprintln!("Signing key accepted for {}.\n", acceptance.namespace);
-    }
-    Ok((authorized, publisher, rank0_capability))
+    Ok((review, acceptance, rank0_capability, probed_topology))
 }
+
 pub fn revoke(fingerprint: &str, path: Option<&Path>) -> Result<()> {
     flare::trust::revoke(fingerprint, path)?;
     eprintln!("Removed trust for signer {fingerprint}.");
@@ -653,7 +734,7 @@ mod tests {
 
         let mut progress = flare_helios::startup::StartupProgress::silent();
         let ok_args = make_run(&["--deployment", &dep_id]);
-        let (authorized, _, _) = load_for_run(&core, &ok_args, &mut progress, None).unwrap();
+        let (authorized, _, _, _) = load_for_run(&core, &ok_args, &mut progress, None).unwrap();
         assert_eq!(authorized.deployment_id(), Some(dep_id.as_str()));
 
         let bad_dep = make_run(&["--deployment", "nonexistent-deployment"]);
@@ -694,5 +775,210 @@ mod tests {
             .to_string();
         assert!(err.contains("unattended first use requires"), "{err}");
         assert!(!trust_store.exists());
+    }
+
+    #[test]
+    fn multi_host_rank_zero_and_zero_arg_review_succeed_on_single_gpu_host() {
+        use clap::Parser as _;
+        use flare_helios::core::{PayloadId, container, export, schema::wire};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = temp.path().join("tp2-cluster-core");
+        std::fs::create_dir_all(&core).unwrap();
+        let weights = b"multi-host tp2 weights".repeat(4);
+        let id = PayloadId::of(&weights);
+        let raw = temp.path().join("weights.bin");
+        std::fs::write(&raw, &weights).unwrap();
+        let graph = temp.path().join("graph.bin");
+        std::fs::write(&graph, b"graph-bytes").unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Offline Cluster".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let contract = flare_helios::runtime_core::wire::ServingContract {
+            model_id: "spark-tp2".into(),
+            identity: "spark-tp2-gb10".into(),
+            max_sequence_tokens: 8,
+            prefill_chunk_size: 1,
+            pages: 1,
+            state_rows: 1,
+            page_tokens: 1,
+            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                vocabulary: 8,
+                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                    graph: "decode".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let make_rank = |rank: u32| export::PublishRank {
+            body: wire::RankBody {
+                rank,
+                deployment_id: "gb10-tp2-cluster".into(),
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: "device-0".into(),
+                    nbytes: weights.len() as u64,
+                    alignment: 4096,
+                    ..Default::default()
+                }],
+                initializers: vec![wire::Initializer {
+                    allocation: "device-0".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            payloads: vec![export::PublishPayload {
+                role: wire::PayloadRole::Weights,
+                relative: format!("weights/rank-{rank}.safetensors"),
+                tensor: Some(container::COMPANION_TENSOR.into()),
+                source: container::Slice::new(
+                    std::sync::Arc::new(std::fs::File::open(&raw).unwrap()),
+                    0,
+                    weights.len() as u64,
+                )
+                .unwrap()
+                .into(),
+                id,
+            }],
+            resources: vec![export::PublishResource {
+                kind: wire::ExecutableKind::Graph,
+                path: graph.clone(),
+                nbytes: 11,
+            }],
+        };
+        let request = export::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/spark-tp2".into(),
+                hardware_identity: "gb10".into(),
+                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![export::PublishDeployment {
+                payloads: vec![],
+                body: wire::DeploymentBody {
+                    deployment_id: "gb10-tp2-cluster".into(),
+                    architecture: vec![12, 1],
+                    tensor_parallel: 2,
+                    cluster: Some(flare_helios::runtime_core::wire::Cluster {
+                        world: 2,
+                        export_id: "spark-tp2-export".into(),
+                    }),
+                    contract: Some(contract),
+                    ..Default::default()
+                },
+                ranks: vec![make_rank(0), make_rank(1)],
+            }],
+            core_id: [29u8; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        export::publish(&request, &key, export::Destination::Directory(&core)).unwrap();
+        let profile_path = temp.path().join("publisher.json");
+        std::fs::write(
+            &profile_path,
+            serde_json::to_vec(&vec![publisher.clone()]).unwrap(),
+        )
+        .unwrap();
+        let trust_store = temp.path().join("trust.toml");
+
+        let make_run = |extra: &[&str]| {
+            let mut argv = vec![
+                "flare".to_owned(),
+                "run".to_owned(),
+                core.display().to_string(),
+                "--publisher-keys".to_owned(),
+                profile_path.display().to_string(),
+                "--trust-store".to_owned(),
+                trust_store.display().to_string(),
+                "--offline".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            }
+        };
+
+        let single_spark = flare_helios::runtime_core::DeviceCapability {
+            architecture: [12, 1],
+            integrated: true,
+            memory: flare_helios::runtime_core::MemorySnapshot {
+                free: 112 << 30,
+                total: 128 << 30,
+            },
+            multi_processor_count: Some(48),
+        };
+
+        for extra in [
+            &["--rank", "0", "--rendezvous", "127.0.0.1:29800"][..],
+            &["--gpus", "0", "--rendezvous", "127.0.0.1:29800"][..],
+            &[][..],
+        ] {
+            let args = make_run(extra);
+            let tp = requested_tensor_parallel(&args, None);
+            assert_eq!(tp, None, "extra={extra:?}");
+            let options = selection_load_options(&args);
+            assert_eq!(
+                options.cluster_rank.is_some(),
+                !extra.is_empty(),
+                "extra={extra:?}"
+            );
+            let review = flare::trust::review(
+                &core,
+                &ReviewOptions {
+                    publisher_keys: args.publisher_keys.clone(),
+                    profiles: Vec::new(),
+                    hub: (&args.hub).into(),
+                    trust_store: args.trust_store.clone(),
+                    rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
+                    tensor_parallel: tp,
+                    deployment_id: None,
+                    capability_selection: Some(flare_helios::runtime_core::CapabilitySelection {
+                        devices: vec![single_spark],
+                        host_ram: Some(flare_helios::runtime_core::MemorySnapshot {
+                            free: 112 << 30,
+                            total: 128 << 30,
+                        }),
+                        options,
+                    }),
+                },
+            )
+            .unwrap();
+            assert_eq!(review.core().deployment_id(), Some("gb10-tp2-cluster"));
+        }
     }
 }

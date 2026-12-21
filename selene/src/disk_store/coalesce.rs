@@ -25,7 +25,7 @@ use super::{
     Buffers, FetchSegment, Owner, Resources, TransportEvent, WINDOWS_IN_FLIGHT, WindowPlan,
     copier::{self, Direction},
     disk::{self, Operation},
-    invalid, is_packed_content_error, lock, plan_windows,
+    invalid, is_packed_content_error, lock, packed_window_range, plan_windows,
     record::Header,
 };
 
@@ -89,15 +89,18 @@ struct WindowKey {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SharedFileState {
-    /// No `disk::Job::Open` has been submitted yet.
+    /// No `disk::Job::Open` or single-shot read has been submitted yet.
     Unopened,
+    /// A single-shot `ReadWindow` or `ReadPackedWindow` is in flight; the worker
+    /// opens, validates, reads, and closes the file in one job.
+    SingleShot,
     /// `disk::Job::Open` is in flight; pipelined reads may already be submitted.
     Opening,
-    /// `disk::Job::Open` succeeded and the record file stays open on the disk thread.
+    /// `disk::Job::Open` succeeded and the record file stays open on its read lane.
     Opened,
     /// `disk::Job::Close` is in flight; no new followers or reads may attach.
     Closing,
-    /// Closed cleanly, or `Open` failed before creating a disk-thread reader entry.
+    /// Closed cleanly, or `Open` / single-shot failed.
     Closed,
 }
 
@@ -105,14 +108,17 @@ enum SharedFileState {
 /// path and expected header match exactly.
 struct SharedSegment {
     disk: Option<JobId>,
+    read_lane: Option<usize>,
     key: SegmentKey,
     state: SharedFileState,
-    /// Submitted disk jobs (`Open`, `ReadPages`, `ReadRow`, `ReadPacked`, `Close`) awaiting replies.
+    /// Submitted disk jobs (`Open`, `ReadPages`, `ReadRow`, `ReadPacked`, `ReadWindow`,
+    /// `ReadPackedWindow`, `Close`) awaiting replies.
     disk_outstanding: usize,
     next_disk_window: u32,
+    pending_single_shot: Option<SharedWindowId>,
     pending_page_reads: HashMap<u32, SharedWindowId>,
     pending_packed_reads: HashMap<u32, SharedWindowId>,
-    /// `disk::Job::ReadRow` carries no window id; replies arrive in FIFO order on `disk`.
+    /// `disk::Job::ReadRow` carries no window id; replies arrive in FIFO order on `read_lane`.
     pending_row_reads: VecDeque<SharedWindowId>,
     open_error: Option<Error>,
     users: HashSet<JobId>,
@@ -422,10 +428,12 @@ impl DeviceCoalescer {
             seg_id,
             SharedSegment {
                 disk: None,
+                read_lane: None,
                 key: key.clone(),
                 state: SharedFileState::Unopened,
                 disk_outstanding: 0,
                 next_disk_window: 0,
+                pending_single_shot: None,
                 pending_page_reads: HashMap::new(),
                 pending_packed_reads: HashMap::new(),
                 pending_row_reads: VecDeque::new(),
@@ -499,7 +507,11 @@ impl DeviceCoalescer {
             .map(|seg| seg.users.iter().copied().collect())
             .unwrap_or_default();
         for user in users {
-            if let Some(record) = self.device_inbound.get_mut(&user) {
+            if let Some(record) = self.device_inbound.get_mut(&user)
+                && record.plans.iter().enumerate().any(|(idx, plan)| {
+                    !record.started[idx] && record.segments[plan.segment].shared == Some(seg_id)
+                })
+            {
                 record.fail(error.clone());
             }
         }
@@ -557,6 +569,30 @@ impl DeviceCoalescer {
                 Operation::ReadPages => seg.pending_page_reads.remove(&reply.window),
                 Operation::ReadPacked => seg.pending_packed_reads.remove(&reply.window),
                 Operation::ReadRow => seg.pending_row_reads.pop_front(),
+                Operation::ReadWindow | Operation::ReadPackedWindow => {
+                    seg.disk = None;
+                    seg.read_lane = None;
+                    if let Err(error) = &reply.result {
+                        seg.state = SharedFileState::Closed;
+                        let err = error.clone().with_record_read();
+                        let err = seg.open_error.get_or_insert(err).clone();
+                        let win_id = seg.pending_single_shot.take();
+                        if let Some(win_id) = win_id {
+                            if let Some(win) = self.shared_windows.get_mut(&win_id) {
+                                win.disk_referenced = win.disk_referenced.saturating_sub(1);
+                            }
+                            self.fail_window(win_id, err.clone());
+                        }
+                        self.fail_segment_users(seg_id, &err);
+                        return;
+                    }
+                    // The worker already closed the file after reading the window.
+                    // Returning the segment to `Unopened` keeps it settled for
+                    // sweeping while allowing any sibling user that lacked window
+                    // credit to reopen cleanly if the shared window is swept first.
+                    seg.state = SharedFileState::Unopened;
+                    seg.pending_single_shot.take()
+                }
                 Operation::Close => {
                     seg.state = SharedFileState::Closed;
                     return;
@@ -572,7 +608,10 @@ impl DeviceCoalescer {
                 return;
             };
             win.disk_referenced = win.disk_referenced.saturating_sub(1);
-            if reply.operation == Operation::ReadPacked {
+            if matches!(
+                reply.operation,
+                Operation::ReadPacked | Operation::ReadPackedWindow
+            ) {
                 win.packed_buf = reply.payload;
             }
             match reply.result {
@@ -637,7 +676,9 @@ impl DeviceCoalescer {
                     seg.open_error.is_none()
                         && matches!(
                             seg.state,
-                            SharedFileState::Opening | SharedFileState::Opened
+                            SharedFileState::SingleShot
+                                | SharedFileState::Opening
+                                | SharedFileState::Opened
                         )
                 })
             }
@@ -919,6 +960,27 @@ impl DeviceCoalescer {
         }
     }
 
+    fn can_single_shot(&self, seg_id: SharedSegmentId, key: &WindowKey) -> bool {
+        let Some(seg) = self.shared_segments.get(&seg_id) else {
+            return false;
+        };
+        // Use a single-shot open+read+close job when every attached user of
+        // `seg_id` only needs this exact window. Late followers requesting the
+        // identical `WindowKey` still coalesce onto the in-flight `SharedWindow`.
+        seg.users.iter().all(|user_id| {
+            self.device_inbound.get(user_id).is_none_or(|record| {
+                record.error.is_some()
+                    || record.plans.iter().enumerate().all(|(idx, plan)| {
+                        record.segments[plan.segment].shared != Some(seg_id)
+                            || record.started[idx]
+                            || (plan.first == key.first
+                                && plan.count == key.count
+                                && plan.row == key.row)
+                    })
+            })
+        })
+    }
+
     fn open_and_allocate_window(
         &mut self,
         id: JobId,
@@ -938,8 +1000,125 @@ impl DeviceCoalescer {
             seg_state,
             SharedFileState::Unopened | SharedFileState::Opening | SharedFileState::Opened
         ));
+        let packed = key.segment.expected.header().packed.is_some();
+        if seg_state == SharedFileState::Unopened && self.can_single_shot(seg_id, &key) {
+            if !resources.read_space() {
+                return false;
+            }
+            let mut buffers = if packed {
+                Buffers {
+                    pages: Vec::new(),
+                    row: None,
+                    slots: None,
+                }
+            } else {
+                let Some(buffers) = allocate_raw(resources, key.segment.expected.header(), plan)
+                else {
+                    return false;
+                };
+                buffers
+            };
+            let disk = resources.disk_id();
+            let job = if packed {
+                let (offset, length) = match packed_window_range(
+                    key.segment.expected.header(),
+                    key.first,
+                    key.count,
+                    key.row,
+                ) {
+                    Ok(range) => range,
+                    Err(error) => {
+                        resources.release(&mut buffers);
+                        self.device_inbound.get_mut(&id).unwrap().fail(error);
+                        return false;
+                    }
+                };
+                disk::Job::ReadPackedWindow {
+                    id: disk,
+                    window: 0,
+                    path: key.segment.path.as_ref().to_path_buf(),
+                    expected: Box::new(key.segment.expected.header().clone()),
+                    offset,
+                    length,
+                }
+            } else {
+                disk::Job::ReadWindow {
+                    id: disk,
+                    window: 0,
+                    path: key.segment.path.as_ref().to_path_buf(),
+                    expected: Box::new(key.segment.expected.header().clone()),
+                    first: plan.first,
+                    pages: buffers.pages.clone(),
+                    row: buffers.row.clone(),
+                    expand_replicas: false,
+                }
+            };
+            match resources.submit_read(job) {
+                Ok(lane) => {
+                    owners.insert(disk, Owner::SharedSegment(seg_id));
+                    let win_id = self.next_shared_window_id();
+                    let seg = self.shared_segments.get_mut(&seg_id).unwrap();
+                    seg.disk = Some(disk);
+                    seg.read_lane = Some(lane);
+                    seg.state = SharedFileState::SingleShot;
+                    seg.disk_outstanding += 1;
+                    seg.pending_single_shot = Some(win_id);
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        resources.disk_opens += 1;
+                        resources.disk_window_reads += 1;
+                    }
+                    if let Some(demand_map) = demand
+                        && let Some(count) = demand_map.get_mut(&key)
+                    {
+                        *count = count.saturating_sub(1);
+                    }
+                    self.window_index.insert(key.clone(), win_id);
+                    self.shared_windows.insert(
+                        win_id,
+                        SharedWindow {
+                            segment: seg_id,
+                            key,
+                            buffers,
+                            packed_buf: None,
+                            phase: SharedWindowPhase::Reading,
+                            error: None,
+                            pages_submitted: true,
+                            row_submitted: true,
+                            #[cfg(any(test, feature = "test-support"))]
+                            disk_read_counted: true,
+                            disk_referenced: 1,
+                            upload_referenced: 0,
+                            read_bytes: 0,
+                            followers: vec![WindowFollower {
+                                record: id,
+                                plan_index,
+                            }],
+                        },
+                    );
+                    let record = self.device_inbound.get_mut(&id).unwrap();
+                    record.started[plan_index] = true;
+                    record.active.push(DeviceActiveWindow {
+                        plan_index,
+                        shared: win_id,
+                        copier_wait_started: false,
+                        upload_submitted: false,
+                        upload_done: false,
+                    });
+                    return true;
+                }
+                Err(error) => {
+                    resources.release(&mut buffers);
+                    let seg = self.shared_segments.get_mut(&seg_id).unwrap();
+                    seg.state = SharedFileState::Closed;
+                    let err = seg.open_error.get_or_insert(error).clone();
+                    self.fail_segment_users(seg_id, &err);
+                    return false;
+                }
+            }
+        }
         if seg_state == SharedFileState::Unopened {
-            if !resources.disk_space() {
+            if !resources.read_space() {
                 return false;
             }
             let disk = resources.disk_id();
@@ -948,11 +1127,12 @@ impl DeviceCoalescer {
                 path: key.segment.path.as_ref().to_path_buf(),
                 expected: key.segment.expected.header().clone(),
             };
-            match resources.submit_disk(job) {
-                Ok(()) => {
+            match resources.submit_read(job) {
+                Ok(lane) => {
                     owners.insert(disk, Owner::SharedSegment(seg_id));
                     let seg = self.shared_segments.get_mut(&seg_id).unwrap();
                     seg.disk = Some(disk);
+                    seg.read_lane = Some(lane);
                     seg.state = SharedFileState::Opening;
                     seg.disk_outstanding += 1;
                     #[cfg(any(test, feature = "test-support"))]
@@ -969,7 +1149,6 @@ impl DeviceCoalescer {
                 }
             }
         }
-        let packed = key.segment.expected.header().packed.is_some();
         let buffers = if packed {
             Buffers {
                 pages: Vec::new(),
@@ -1035,31 +1214,26 @@ impl DeviceCoalescer {
         win_id: SharedWindowId,
         seg_id: SharedSegmentId,
         disk: JobId,
+        lane: usize,
         resources: &mut Resources,
     ) {
-        if !resources.disk_space() {
+        if !resources.read_lane_space(lane) {
             return;
         }
         let (offset, length) = {
             let win = &self.shared_windows[&win_id];
-            let expected = win.key.segment.expected.header();
-            let layout = expected.packed.as_ref().unwrap();
-            let start_rel = if win.key.count == 0 && win.key.row {
-                layout.page_offset(layout.page_count())
-            } else {
-                layout.page_offset(win.key.first as usize)
-            };
-            let end_rel = if win.key.row {
-                layout.physical_bytes()
-            } else {
-                layout.page_offset(win.key.first as usize + win.key.count)
-            };
-            let offset = expected.page_segment + start_rel;
-            let Ok(length) = usize::try_from(end_rel - start_rel) else {
-                self.fail_window(win_id, invalid("packed window length overflow"));
-                return;
-            };
-            (offset, length)
+            match packed_window_range(
+                win.key.segment.expected.header(),
+                win.key.first,
+                win.key.count,
+                win.key.row,
+            ) {
+                Ok(range) => range,
+                Err(error) => {
+                    self.fail_window(win_id, error);
+                    return;
+                }
+            }
         };
         let token = self.next_disk_token(seg_id);
         let job = disk::Job::ReadPacked {
@@ -1068,7 +1242,7 @@ impl DeviceCoalescer {
             offset,
             length,
         };
-        match resources.submit_disk(job) {
+        match resources.submit_read_on(lane, job) {
             Ok(()) => {
                 let seg = self.shared_segments.get_mut(&seg_id).unwrap();
                 seg.pending_packed_reads.insert(token, win_id);
@@ -1092,6 +1266,7 @@ impl DeviceCoalescer {
         win_id: SharedWindowId,
         seg_id: SharedSegmentId,
         disk: JobId,
+        lane: usize,
         resources: &mut Resources,
     ) {
         let (pages_needed, row_needed, first, page_buffers, row_buffers) = {
@@ -1105,7 +1280,7 @@ impl DeviceCoalescer {
             )
         };
         if pages_needed {
-            if !resources.disk_space() {
+            if !resources.read_lane_space(lane) {
                 return;
             }
             let token = self.next_disk_token(seg_id);
@@ -1116,7 +1291,7 @@ impl DeviceCoalescer {
                 buffers: page_buffers.unwrap(),
                 expand_replicas: false,
             };
-            match resources.submit_disk(job) {
+            match resources.submit_read_on(lane, job) {
                 Ok(()) => {
                     let seg = self.shared_segments.get_mut(&seg_id).unwrap();
                     seg.pending_page_reads.insert(token, win_id);
@@ -1137,7 +1312,7 @@ impl DeviceCoalescer {
             }
         }
         if row_needed {
-            if !resources.disk_space() {
+            if !resources.read_lane_space(lane) {
                 return;
             }
             let job = disk::Job::ReadRow {
@@ -1145,7 +1320,7 @@ impl DeviceCoalescer {
                 buffers: row_buffers.unwrap(),
                 expand_replicas: false,
             };
-            match resources.submit_disk(job) {
+            match resources.submit_read_on(lane, job) {
                 Ok(()) => {
                     let seg = self.shared_segments.get_mut(&seg_id).unwrap();
                     seg.pending_row_reads.push_back(win_id);
@@ -1188,21 +1363,21 @@ impl DeviceCoalescer {
             if !needs_submit {
                 continue;
             }
-            let Some(disk) = self
+            let Some((disk, lane)) = self
                 .shared_segments
                 .get(&seg_id)
                 .filter(|seg| {
                     seg.open_error.is_none()
                         && matches!(seg.state, SharedFileState::Opening | SharedFileState::Opened)
                 })
-                .and_then(|seg| seg.disk)
+                .and_then(|seg| Some((seg.disk?, seg.read_lane?)))
             else {
                 continue;
             };
             if packed {
-                self.submit_packed_read(win_id, seg_id, disk, resources);
+                self.submit_packed_read(win_id, seg_id, disk, lane, resources);
             } else {
-                self.submit_raw_reads(win_id, seg_id, disk, resources);
+                self.submit_raw_reads(win_id, seg_id, disk, lane, resources);
             }
         }
     }
@@ -1350,14 +1525,16 @@ impl DeviceCoalescer {
         let mut seg_ids: Vec<SharedSegmentId> = self.shared_segments.keys().copied().collect();
         seg_ids.sort_unstable();
         for seg_id in seg_ids {
-            let should_close = self
+            let close_target = self
                 .shared_segments
                 .get(&seg_id)
-                .is_some_and(|seg| seg.state == SharedFileState::Opened)
-                && !self.segment_needs_disk_reads(seg_id);
-            if should_close && resources.disk_space() {
-                let disk = self.shared_segments[&seg_id].disk.unwrap();
-                match resources.submit_disk(disk::Job::Close { id: disk }) {
+                .filter(|seg| seg.state == SharedFileState::Opened)
+                .and_then(|seg| Some((seg.disk?, seg.read_lane?)));
+            if let Some((disk, lane)) = close_target
+                && !self.segment_needs_disk_reads(seg_id)
+                && resources.read_lane_space(lane)
+            {
+                match resources.submit_read_on(lane, disk::Job::Close { id: disk }) {
                     Ok(()) => {
                         let seg = self.shared_segments.get_mut(&seg_id).unwrap();
                         seg.state = SharedFileState::Closing;

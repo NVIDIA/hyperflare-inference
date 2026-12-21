@@ -253,20 +253,29 @@ fn local_session_uses_run_loading_options_and_ignores_public_listener_defaults()
             "--offline",
             "--max-concurrency",
             "3",
+            "--kv-cache-limit",
+            "auto",
         ])
         .unwrap();
     let (mut cli, client) = cli::Cli::from_arg_matches(&matches).unwrap().into_session();
     client.unwrap().validate().unwrap();
     let config = Configuration::parse(
-        "[server]\nhost='0.0.0.0'\nport=8090\napi_key='persistent'\n[defaults]\nmax_concurrency=4\n[paths]\ncore_cache='~/models'"
+        "[server]\nhost='0.0.0.0'\nport=8090\napi_key='persistent'\nscheduler_policy='throughput'\n[memory]\nkv_cache_limit='concurrency'\n[defaults]\nmax_concurrency=4\n[paths]\ncore_cache='~/models'"
     ).unwrap();
     config.apply(&mut cli, &matches, Path::new("home")).unwrap();
     let cli::Command::Run(mut run) = cli.command else {
         panic!()
     };
-    config.apply_model(&mut run.serving, &[]).unwrap();
+    config
+        .apply_model(&mut run.serving, Some(&mut run.served_model_name), &[])
+        .unwrap();
     assert_eq!(run.bind_address(), "127.0.0.1:0".parse().unwrap());
     assert!(run.no_advertise);
+    assert_eq!(run.scheduler_policy, "throughput");
+    assert_eq!(
+        run.kv_cache_limit,
+        flare_helios::runtime_core::KvCacheLimit::Auto
+    );
     assert_eq!(run.served_model_name.as_deref(), Some(MODEL));
     assert_eq!(run.core.as_deref(), Some(Path::new("org/core@gb10")));
     assert_eq!(run.gpus, [1, 2]);

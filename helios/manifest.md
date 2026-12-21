@@ -23,17 +23,30 @@ exactly one producer and cannot also receive request uploads or overlap mutable
 request or cache state. Tuning graphs are self-contained and have no request
 geometry, frame bindings, or completion records.
 
-The executor runs each referenced producer once after all ranks and transports
-are ready, before dependent execution, with all ranks agreeing on producer order
-and binding schema. Each producer has a separate contiguous `int32[1]` status
-buffer initialized by the executor to `-1`; the graph writes `0` after
-publishing its outputs, and any nonzero terminal status fails startup. CUDA
-failures and deadlines retain the standard coordinated drain rules.
+Each referenced producer runs once before dependent execution, with all ranks
+agreeing on producer order, completion state, and binding schema. On
+single-host, non-RoCE deployments without `Execution.async_transfers`, Helios
+may execute the longest unanimously eligible declaration-order prefix of
+referenced producers before serving-graph instantiation and cache planning
+(requiring fixed `Device` or `MappedHost` output and status buffers and no peer
+access, `EventWait`, or pre-cache unready storage references). Those early
+producers run without retaining permanent `CUgraphExec` handles, unload any
+stateless `CUmodule`s referenced exclusively by completed early producers
+(deferred until final catalog selection during progressive single-GPU batch
+fitting), emit `completed: true` with `handle == 0` in the execution manifest
+while keeping `tuned_bindings` and output/status protection intact, and retain
+host-only replay metadata for level-2 VMM cold wake. All remaining referenced
+producers run after ranks and transports are ready. Each producer has a
+separate contiguous `int32[1]` status buffer initialized by the executor to
+`-1`; the graph writes `0` after publishing its outputs, and any nonzero
+terminal status fails startup. CUDA failures and deadlines retain the standard
+coordinated drain rules.
 
 Tuning graphs implement measurement and selection while native execution treats
 their outputs as opaque values that remain fixed during serving. Core graph
-selection retains referenced producers and their executable resources and prunes
-unused producers. Tuning storage remains owned through execution drain.
+selection retains referenced producers and their required executable resources
+and prunes unused producers. Tuning storage remains owned through execution
+drain.
 
 ## Persistent worker graphs
 
@@ -85,10 +98,18 @@ reports the graph and partition geometry.
 
 Cooperative capacity is `blocks_per_sm * available_sms`, limited further to
 `active_clusters * regular_cluster_size` for clustered cooperative nodes on a
-count-based compute partition. `FIXED` rejects oversized grids rather than
-changing them. `CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the
-largest axis; on the count-based clustered path its reduced extent must fit a
-positive multiple of the preferred (if effective) or regular cluster dimension.
+count-based compute partition. Helios resolves cooperative residency proactively
+when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` on both partitioned and
+unpartitioned loads. `FIXED` rejects oversized grids or
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` rather than changing them.
+`CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the largest axis; when a
+regular (or compile-time required) cluster dimension applies, Helios validates
+recorded grid divisibility before clamping and rounds the reduced extent down to
+a positive multiple of the effective preferred or regular cluster dimension
+across count-based, structured-split, and unpartitioned loads. If no valid
+reduced grid fits—or if CUDA still returns
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` when estimated capacity does not
+shrink the grid—loading fails closed with a diagnostic.
 These checks finish before any persistent worker starts. Serving and copy
 streams open on the compute green context via
 `cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and
@@ -307,7 +328,7 @@ must remain in the resource owner.
 
 Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 `scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, `vision`,
-`diffusion_encode`, `diffusion_denoise`, and `diffusion_decode`:
+`audio_encode`, `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode`:
 
 - `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
   available batch capacities directly from the manifest in `1..=request_slots`
@@ -332,6 +353,8 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.
+- `audio_encode` uses `batch_capacity = 1` and `token_capacity = 1`, encoding
+  one reference-audio input into a prepared speaker-embedding feature slot.
 - `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode` use
   `batch_capacity` in `1..=request_slots` (at most 64), `speculation_enabled`
   disabled or absent, and positive `token_capacity` (prompt token capacity for
@@ -365,6 +388,17 @@ during `poll()` before releasing the frame slot. If NVENC returns an unconfirmed
 drain (`!error.is_drained()`), the executor is poisoned and `close()` reports
 `Shutdown { drained: false, .. }` while retaining `NvencLibrary` and CUDA
 resources until process exit.
+
+When a non-diffusion graph declares a standalone `AUDIO_PCM_F32` output in
+`ModelContract` (without a co-declared `VIDEO_NV12_U8` output) and lists that
+buffer in its execution `output_bindings`, `ExecutionManifest::bind_audio_outputs`
+records its `graph_index` in `ExecutionManifest.audio_output_graphs`. Callers
+constructing an executor from a `ModelContract` invoke `bind_audio_outputs`
+before execution so transport completion decoding accepts non-negative
+`output_samples` in completion record field 7 for active lanes (`status` `1` or
+`2`) on those graphs (`ExecutionManifest::allows_audio_output_samples`) while
+continuing to reject nonzero field 7 on all other graphs and on inactive or
+error lanes.
 
 On a multi-rank deployment (`world_size > 1`), a binding with
 `rank_zero_only = false` is copied on every rank, and rank zero verifies the
@@ -442,7 +476,11 @@ Each completion lane begins with eight signed 64-bit fields: (0) positive
 request generation (`<= INT64_MAX`), (1) submission sequence, (2) consumed-token
 count, (3) generated-token count, (4) sampled token ID or `-1`, (5) status (`0`
 inactive, `1` running, `2` finished, `3` error), (6) error code (`0` on
-success), and (7) reserved (`0`). Indices `8` through `15 + T` carry:
+success), and (7) `output_samples` for active lanes (`status` `1` or `2`) on
+non-diffusion graphs declaring a standalone `AUDIO_PCM_F32` output without
+`VIDEO_NV12_U8` (recorded in `ExecutionManifest.audio_output_graphs`, in
+`0..=max_samples_per_step`), or `0` on all other graphs and inactive/error
+lanes. Indices `8` through `15 + T` carry:
 
 | Index | Meaning |
 |---|---|
@@ -479,29 +517,40 @@ influence future scheduling only, never sampling or acceptance.
 
 Lane index equals physical request slot; captured finalizers scatter packed rows
 and mark unused lanes inactive. Active lanes carry the submitted sequence and
-request generation; finished requests suppress further mutation. Maintenance and
-vision require an active completion for every submitted live lane.
+request generation; finished requests suppress further mutation. Maintenance,
+`vision`, and `audio_encode` require an active completion for every submitted
+live lane.
 
 The executor allocates two pinned input frames and two pinned completion frames
 over a model stream and a copy stream synchronized by production and completion
 events. A frame stays occupied until its transfer finishes and its completion is
 consumed. `decode`, complete `speculative`, `diffusion_denoise` (when it
-declares no `output_bindings`), and non-terminal `prefill` (when no
-active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
-or prompt/prefill-limit boundary exists) can occupy both frames.
+declares no `output_bindings`), and non-terminal `prefill` can occupy both
+frames. Non-terminal `prefill` requires an empty window and blocks following
+work until completion while a decoder, resuming request, or terminal cleanup
+has a positive age price. This lets the scheduler compare prompt progress with
+observed decode service after every chunk. Checkpoint capture, prompt logprobs,
+and prompt or prefill-limit boundaries also require completion feedback.
 `terminal_prefill` and sampling `prefill` tail chunks block following steps
 until completion (`blocks_following = true`) but may chain behind an in-flight
 non-feedback `prefill` frame on single-rank `GraphExecutor`, same-process
 `ThreadedExecutor`, and multi-process `TensorParallelExecutor` when no
-age-priced stream, grammar, prompt-logprobs, already-armed checkpoint capture,
-completion-input, probe, or stale-cost barrier is active. `scored_prefill`, `mixed`, `resume`, `vision`,
-`diffusion_encode`, `diffusion_decode`, any graph with non-empty
-`output_bindings`, and state operations drain the window before replay. Among stop constraints, synchronous host-uploaded device grammar enforcement
+age-priced stream, synchronous grammar constraint, prompt-logprobs barrier,
+already-armed checkpoint capture, completion input, or probe is active. A stale
+prefill cost alone does not force a drain. The state-lifecycle graphs `init`,
+`restore`, `resume`, and `snapshot` also block following steps until completion
+and may chain on the same executors behind one non-blocking `decode`,
+`speculative`, or `prefill` frame on disjoint request slots. Chaining requires
+a fresh state step cost, no completion inputs, no probe, and no synchronous
+grammar constraint on the state step's lanes. `scored_prefill`, `mixed`, `vision`,
+`audio_encode`, `diffusion_encode`, `diffusion_decode`, any graph with non-empty
+`output_bindings`, and state-lifecycle graphs that cannot chain drain the
+window before replay. Synchronous host-uploaded device grammar enforcement
 requires an empty window, whereas asynchronous mid-graph grammar delivery
 (`Execution.grammar_delivery`) and host string or token-sequence stops keep
-two-frame pipelining active on participating graphs. Scheduler dependencies also serialize host-fed
-pending tokens, committed cursors, history inputs, unknown or stale costs,
-probes, and phase transitions.
+two-frame pipelining active on participating graphs. Scheduler dependencies
+also serialize host-fed pending tokens, committed cursors, history inputs,
+timing probes requiring isolated measurement, and phase transitions.
 
 `ExecutionGraph.estimated_duration_ns` uses `0` for indeterminate duration
 (Ignition leaves it `0`; Helios learns and refreshes costs as specified in
@@ -515,6 +564,42 @@ time). Heliopause's `ExecutionCompletion` exposes `gpu_ns`, `wall_ns`, and
 `queued`. Submission sequences define the completion fence; resource retirement
 and shutdown wait for confirmed drain, retaining owners until process exit if
 drain is unconfirmed.
+
+## KV page migration
+
+Three `ExecutionManifest` fields describe a rank's prefix-cache storage and
+copy-engine coordination for two-tier KV page migration. The native runtime
+fills them when it builds the rank manifests; none is part of the core wire
+format:
+
+- `cache` holds the rank's `CacheGeometry`: page capacity and the base address
+  and per-page unit size of each KV plane. A page pair `(source, destination)`
+  addresses the same page offset in every plane.
+- `shared_host_kv` is present when replicated KV planes share one physical
+  host-VMM allocation across local ranks. Local rank zero maps the shared
+  ranges read-write; every peer maps them read-only and sets
+  `is_writer_rank = false`. `shared_byte_ranges` lists, per plane in `cache`
+  order, the sorted, non-overlapping byte ranges backed by shared handles. A peer
+  rank skips every copy byte whose destination falls in one of its shared
+  ranges, splitting a page copy that straddles a range boundary, because local
+  rank zero writes identical bytes into the same physical memory.
+- `copy_gate` is the `CopyEngineGate` shared by a host's ranks, present when
+  graphs contain peer copy nodes or several local ranks without all-NVLink
+  connectivity launch peer-access graphs. Peer-copy graphs, host offload, and KV
+  migration copies take leases from it so their copy-engine traffic is
+  ordered. When it is absent, a rank uses the gate of its offload binding;
+  without either, migration copies run ungated.
+
+`GraphExecutor::start_kv_migration` accepts a batch only when the fence it
+names has completed on the rank, every plane's byte extent fits in the address
+space, every index is in range, no pair copies a page onto itself, and no
+destination repeats. It splits the batch into copies of at most 8 MiB and
+`BATCH_ENTRIES` descriptors, submits them to a
+`KvMigrationWorker` thread on the rank's lowest-priority stream, and allows one
+batch in flight per rank. Each copy takes a `CopyEngineGate` lease at the
+batch's priority when a gate exists. A copy that fails without confirming drain
+of the copy stream poisons the gate before releasing its lease, and the rank
+stops submitting graphs while its submitted frames still drain.
 
 ## Native runtime core
 
@@ -559,8 +644,9 @@ serve unchanged without advisory warming.
 
 Schemas live in `proto/runtime_core.proto` and `proto/core.proto`; `prost-build`
 generates Rust bindings when building with `runtime-core` (requiring `protoc`).
-Regenerate checked-in Python bindings (`ignition/preparation/runtime_core_pb2.py`)
-with:
+Regenerate `ignition/preparation/runtime_core_pb2.py` with `protoc` v36.2 so
+its Python runtime check matches the `protobuf` minimum of 7.36.2 in
+`pyproject.toml`:
 
 ```sh
 protoc --proto_path=helios/proto --python_out=ignition/preparation helios/proto/runtime_core.proto

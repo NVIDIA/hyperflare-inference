@@ -10,6 +10,10 @@ mod cache;
 #[cfg(unix)]
 mod prepared;
 mod reader;
+#[cfg(target_os = "linux")]
+mod shared_resident;
+#[cfg(target_os = "linux")]
+pub(crate) use shared_resident::SharedResident;
 use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
@@ -19,7 +23,9 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-pub(crate) use reader::{LoaderBudget, MAX_LOAD_READERS, Plane, PlaneSegment, Planes};
+pub(crate) use reader::{
+    preferred_load_error, LoaderBudget, MAX_LOAD_READERS, Plane, PlaneSegment, Planes,
+};
 pub use reader::default_gather_threads;
 #[cfg(feature = "server")]
 use std::fmt::Write;
@@ -316,19 +322,57 @@ flare_engram_gather_nanoseconds_total {total_gather_ns}"
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Storage {
+    /// Serve embedding tables from disk, greedily retaining complete logical tables in host RAM
+    /// in ascending `(layer, event)` order while they fit inside the embedding cache budget and
+    /// using any remaining budget for the disk row cache.
     #[default]
     Disk,
     Ram,
-    /// Greedily retain complete embedding tables in host RAM in ascending layer order while they
-    /// fit inside the embedding cache budget, and serve remaining tables from disk using the
-    /// leftover cache budget.
-    Hybrid,
 }
 
-impl Storage {
-    pub(crate) const fn uses_disk_cache(self) -> bool {
-        matches!(self, Self::Disk | Self::Hybrid)
+/// Format a byte threshold rounded up to display precision so copying the printed size into
+/// `--embedding-table-cache-size` is accepted by `parse_size` and guaranteed to meet or exceed
+/// `bytes`.
+pub fn format_promotion_threshold(bytes: u64) -> String {
+    const KIB: u128 = 1 << 10;
+    const MIB: u128 = 1 << 20;
+    const GIB: u128 = 1 << 30;
+    let value = bytes as u128;
+    if value >= GIB {
+        let hundredths = (value * 100).div_ceil(GIB);
+        format!("{}.{:02} GiB", hundredths / 100, hundredths % 100)
+    } else if value >= MIB {
+        let tenths = (value * 10).div_ceil(MIB);
+        if tenths >= 10_240 {
+            "1.00 GiB".to_string()
+        } else {
+            format!("{}.{} MiB", tenths / 10, tenths % 10)
+        }
+    } else if value >= KIB {
+        let kib = value.div_ceil(KIB);
+        if kib >= 1024 {
+            "1.0 MiB".to_string()
+        } else {
+            format!("{kib} KiB")
+        }
+    } else {
+        bytes.to_string()
     }
+}
+
+/// Summary of whole-table RAM promotion across local auxiliary embedding rank groups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngramPromotionSummary {
+    /// Number of auxiliary embedding tables kept fully in RAM across local rank groups.
+    pub resident_tables: usize,
+    /// Total auxiliary embedding tables across local rank groups (`0` when the core has none).
+    pub total_tables: usize,
+    /// Next `--embedding-table-cache-size` budget threshold that promotes strictly more tables
+    /// into RAM under the current scale-residency setting, or `None` when all tables are resident.
+    pub next_promotion_bytes: Option<u64>,
+    /// Minimum `--embedding-table-cache-size` budget needed to promote every local embedding table
+    /// into RAM under the current scale-residency setting (`0` when the core has none).
+    pub all_tables_ram_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,13 +381,61 @@ pub(crate) struct TableStoragePlan {
     pub(crate) cache_bytes: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GroupsStoragePlan {
     pub(crate) group_plans: Vec<Vec<TableStoragePlan>>,
-    pub(crate) resident_tables: usize,
-    pub(crate) total_tables: usize,
+    pub(crate) promotion: EngramPromotionSummary,
     pub(crate) resident_bytes: u64,
     pub(crate) cache_bytes: u64,
+}
+
+fn logical_table_promo_bytes(
+    groups: &[(Index, Vec<usize>)],
+    slots: &[(usize, usize)],
+    resident_scales: bool,
+) -> Result<u64> {
+    let mut slot_promo = 0u64;
+    for &(group_idx, table_idx) in slots {
+        let table = &groups[group_idx].0.tables[table_idx];
+        let weight_bytes = table.planes.weights.resident_bytes()? as u64;
+        let scale_bytes = match &table.planes.scales {
+            Some(plane) if !resident_scales => plane.resident_bytes()? as u64,
+            _ => 0,
+        };
+        let table_promo = weight_bytes
+            .checked_add(scale_bytes)
+            .ok_or("resident embedding tables exceed the memory budget")?;
+        slot_promo = slot_promo
+            .checked_add(table_promo)
+            .ok_or("resident embedding tables exceed the memory budget")?;
+    }
+    Ok(slot_promo)
+}
+
+/// Return the smallest atomic logical-table `(layer, event)` promotion cost across `groups`
+/// under `resident_scales` (matching [`plan_groups_storage`]).
+pub(crate) fn smallest_logical_table_promo_bytes(
+    groups: &[(Index, Vec<usize>)],
+    resident_scales: bool,
+) -> Result<u64> {
+    let mut logical_tables: std::collections::BTreeMap<(u32, &str), Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (group_idx, (index, _)) in groups.iter().enumerate() {
+        for (table_idx, table) in index.tables.iter().enumerate() {
+            logical_tables
+                .entry((table.layer, table.event.as_str()))
+                .or_default()
+                .push((group_idx, table_idx));
+        }
+    }
+    let mut smallest: Option<u64> = None;
+    for slots in logical_tables.values() {
+        let promo = logical_table_promo_bytes(groups, slots, resident_scales)?;
+        if promo > 0 {
+            smallest = Some(smallest.map_or(promo, |cur| cur.min(promo)));
+        }
+    }
+    Ok(smallest.unwrap_or(0))
 }
 
 pub(crate) fn plan_groups_storage(
@@ -352,6 +444,7 @@ pub(crate) fn plan_groups_storage(
     storage: Storage,
     cache_bytes: u64,
     resident_scales: bool,
+    max_disk_row_cache_bytes: Option<u64>,
 ) -> Result<GroupsStoragePlan> {
     if groups.len() != group_tokens.len() {
         return Err("embedding group token capacity count mismatch".into());
@@ -386,8 +479,12 @@ pub(crate) fn plan_groups_storage(
             .collect::<Result<Vec<_>>>()?;
         return Ok(GroupsStoragePlan {
             group_plans,
-            resident_tables: total_tables,
-            total_tables,
+            promotion: EngramPromotionSummary {
+                resident_tables: total_tables,
+                total_tables,
+                next_promotion_bytes: None,
+                all_tables_ram_bytes: resident_bytes,
+            },
             resident_bytes,
             cache_bytes: 0,
         });
@@ -406,89 +503,81 @@ pub(crate) fn plan_groups_storage(
         })
         .collect();
 
-    if storage == Storage::Disk {
-        let group_budget = if groups.is_empty() {
-            0
-        } else {
-            cache_bytes / groups.len() as u64
-        };
-        let mut resident_bytes = 0u64;
-        let mut total_cache_bytes = 0u64;
-        for ((index, _), plans) in groups.iter().zip(&mut group_plans) {
-            let disk_total: u128 = index
-                .tables
-                .iter()
-                .map(|table| table.planes.total_nbytes())
-                .sum::<u128>()
-                .max(1);
-            for (table, plan) in index.tables.iter().zip(plans.iter_mut()) {
-                if resident_scales
-                    && let Some(scale_plane) = &table.planes.scales
-                {
-                    resident_bytes = resident_bytes
-                        .checked_add(scale_plane.resident_bytes()? as u64)
-                        .ok_or("resident embedding tables exceed the memory budget")?;
-                }
-                let share = usize::try_from(
-                    group_budget as u128 * table.planes.total_nbytes() / disk_total,
-                )
-                .map_err(|_| "embedding row cache exceeds host address range")?;
-                plan.cache_bytes = share;
-                total_cache_bytes = total_cache_bytes
-                    .checked_add(share as u64)
-                    .ok_or("embedding row cache exceeds the memory budget")?;
-            }
+    // Storage::Disk: greedily promote complete logical tables atomically across all local
+    // groups in ascending `(layer, event)` order while they fit inside `cache_bytes`, so
+    // partitioned TP ranks stay symmetric and no surplus is stranded across unequal shards.
+    let mut logical_tables: std::collections::BTreeMap<(u32, &str), Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (group_idx, (index, _)) in groups.iter().enumerate() {
+        for (table_idx, table) in index.tables.iter().enumerate() {
+            logical_tables
+                .entry((table.layer, table.event.as_str()))
+                .or_default()
+                .push((group_idx, table_idx));
         }
-        return Ok(GroupsStoragePlan {
-            group_plans,
-            resident_tables: 0,
-            total_tables,
-            resident_bytes,
-            cache_bytes: total_cache_bytes,
-        });
+    }
+    let mut logical_entries: Vec<(Vec<(usize, usize)>, u64)> =
+        Vec::with_capacity(logical_tables.len());
+    let mut all_tables_ram_bytes = 0u64;
+    for slots in logical_tables.into_values() {
+        let slot_promo = logical_table_promo_bytes(groups, &slots, resident_scales)?;
+        all_tables_ram_bytes = all_tables_ram_bytes
+            .checked_add(slot_promo)
+            .ok_or("resident embedding tables exceed the memory budget")?;
+        logical_entries.push((slots, slot_promo));
     }
 
-    // Storage::Hybrid: greedily promote complete logical tables atomically across all local
-    // groups in ascending `(layer, event)` order so partitioned TP ranks stay symmetric and
-    // no surplus is stranded across unequal shards.
     let mut remaining = cache_bytes;
     let mut resident_tables = 0usize;
-    if remaining > 0 {
-        let mut logical_tables: std::collections::BTreeMap<(u32, &str), Vec<(usize, usize)>> =
-            std::collections::BTreeMap::new();
-        for (group_idx, (index, _)) in groups.iter().enumerate() {
-            for (table_idx, table) in index.tables.iter().enumerate() {
-                logical_tables
-                    .entry((table.layer, table.event.as_str()))
-                    .or_default()
-                    .push((group_idx, table_idx));
-            }
-        }
-        for slots in logical_tables.values() {
-            let mut slot_promo = 0u64;
+    let mut promoted_logical = 0usize;
+    let mut promoted_promo_bytes = 0u64;
+    let mut unpromoted_promos = Vec::new();
+    for (slots, slot_promo) in &logical_entries {
+        if *slot_promo > 0 && remaining >= *slot_promo {
             for &(group_idx, table_idx) in slots {
-                let table = &groups[group_idx].0.tables[table_idx];
-                let weight_bytes = table.planes.weights.resident_bytes()? as u64;
-                let scale_bytes = match &table.planes.scales {
-                    Some(plane) if !resident_scales => plane.resident_bytes()? as u64,
-                    _ => 0,
-                };
-                let table_promo = weight_bytes
-                    .checked_add(scale_bytes)
-                    .ok_or("resident embedding tables exceed the memory budget")?;
-                slot_promo = slot_promo
-                    .checked_add(table_promo)
-                    .ok_or("resident embedding tables exceed the memory budget")?;
+                group_plans[group_idx][table_idx].resident = true;
+                resident_tables += 1;
             }
-            if slot_promo > 0 && remaining >= slot_promo {
-                for &(group_idx, table_idx) in slots {
-                    group_plans[group_idx][table_idx].resident = true;
-                    resident_tables += 1;
-                }
-                remaining -= slot_promo;
-            }
+            promoted_logical += 1;
+            promoted_promo_bytes = promoted_promo_bytes
+                .checked_add(*slot_promo)
+                .ok_or("resident embedding tables exceed the memory budget")?;
+            remaining -= *slot_promo;
+        } else if *slot_promo > 0 {
+            unpromoted_promos.push(*slot_promo);
         }
     }
+    if let Some(cap) = max_disk_row_cache_bytes {
+        remaining = remaining.min(cap);
+    }
+
+    let next_promotion_bytes = if unpromoted_promos.is_empty() {
+        None
+    } else {
+        unpromoted_promos.sort_unstable();
+        unpromoted_promos.dedup();
+        let mut found = None;
+        for extra in unpromoted_promos {
+            let Some(candidate) = promoted_promo_bytes.checked_add(extra) else {
+                continue;
+            };
+            let mut sim_remaining = candidate;
+            let mut sim_logical = 0usize;
+            let mut sim_shards = 0usize;
+            for (slots, slot_promo) in &logical_entries {
+                if *slot_promo > 0 && sim_remaining >= *slot_promo {
+                    sim_logical += 1;
+                    sim_shards += slots.len();
+                    sim_remaining -= *slot_promo;
+                }
+            }
+            if sim_logical > promoted_logical && sim_shards > resident_tables {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found
+    };
 
     // Distribute leftover budget proportionally across unpromoted disk tables. When at least one
     // table was promoted, drop any unpromoted table whose proportional leftover falls below
@@ -579,8 +668,12 @@ pub(crate) fn plan_groups_storage(
 
     Ok(GroupsStoragePlan {
         group_plans,
-        resident_tables,
-        total_tables,
+        promotion: EngramPromotionSummary {
+            resident_tables,
+            total_tables,
+            next_promotion_bytes,
+            all_tables_ram_bytes,
+        },
         resident_bytes,
         cache_bytes: total_cache_bytes,
     })
@@ -600,8 +693,14 @@ pub(crate) fn plan_table_storage(
         },
         vec![0usize],
     )];
-    let mut planned =
-        plan_groups_storage(&groups, &[max_tokens], storage, cache_bytes, resident_scales)?;
+    let mut planned = plan_groups_storage(
+        &groups,
+        &[max_tokens],
+        storage,
+        cache_bytes,
+        resident_scales,
+        None,
+    )?;
     Ok(planned.group_plans.pop().unwrap_or_default())
 }
 
@@ -818,13 +917,22 @@ enum Requests {
     },
 }
 impl Requests {
+    /// Borrow the GPU-published mailbox sequence flag and target sequence when backed by device memory.
+    fn device_flag(&self) -> Option<(&AtomicU64, u64)> {
+        match self {
+            Self::Host(_) => None,
+            // SAFETY: `flag` is the 8-byte-aligned mapped host mailbox sequence word retained by
+            // `Transfers` until workers drain on close (or a live `AtomicU64` in tests).
+            Self::Device { flag, sequence, .. } => {
+                Some((unsafe { &*(*flag as *const AtomicU64) }, *sequence))
+            }
+        }
+    }
     /// Whether `read` would return without waiting for the graph to publish its ids.
     fn ready(&self) -> bool {
-        match self {
-            Self::Host(_) => true,
-            Self::Device { flag, sequence, .. } => {
-                unsafe { &*(*flag as *const AtomicU64) }.load(Ordering::Acquire) == *sequence
-            }
+        match self.device_flag() {
+            None => true,
+            Some((flag, sequence)) => flag.load(Ordering::Acquire) == sequence,
         }
     }
     fn rows(&self) -> usize {
@@ -887,6 +995,18 @@ impl Requests {
     }
 }
 
+/// Bounded hardware-wait timer (microseconds) for single-lane mailbox and mapped-host waits.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const ENGRAM_MWAITX_LIMIT_US: u64 = 100;
+/// Short spin rounds before entering hardware `MWAITX`/`UMWAIT` so imminent mailbox publishes
+/// return without arming a monitor while still avoiding 4096-round spin heat.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const ENGRAM_HW_WAIT_SPIN_ROUNDS: u32 = 64;
+/// Bounded hardware-wait timer (microseconds) for coalesced multi-lane mailbox waits so sibling
+/// lanes and cancellation are observed promptly even if the earliest lane arrives slightly later.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const MULTI_LANE_MWAITX_LIMIT_US: u64 = 5;
+
 /// Coalesce spin window (microseconds) for multi-lane disk Engram batching.
 /// Sibling TP GPUs publish their mailbox flags within ~0.5 us of each other; 5 us captures
 /// all sibling ranks cleanly while bounding partial-arrival overhead.
@@ -931,7 +1051,7 @@ fn published_park_ticks() -> u64 {
 #[derive(Default)]
 struct PublishedProbe {
     steps: AtomicU64,
-    /// Steps that took the `WFET` branch.
+    /// Steps that took a hardware-wait park branch (`WFET` on aarch64, `MWAITX`/`UMWAIT` on x86_64).
     parks: AtomicU64,
 }
 
@@ -978,14 +1098,44 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
     thread::yield_now();
 }
 
+/// Shared Linux x86_64 hardware-wait fast path for `wait_published_u64` and `wait_published_u32`.
+/// On bare-metal CPUs with AMD `MONITORX`/`MWAITX` or Intel `WAITPKG` (`UMONITOR`/`UMWAIT`),
+/// spins briefly and then parks coherently on the mailbox word; returns `false` when hardware
+/// wait is unavailable so callers fall back to `published_wait_step`.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[inline]
+fn try_wait_published_x86(spins: &mut u32, park: impl FnOnce()) -> bool {
+    if !crate::execution::host_wait::has_hw_wait() {
+        return false;
+    }
+    if *spins < ENGRAM_HW_WAIT_SPIN_ROUNDS {
+        std::hint::spin_loop();
+        *spins += 1;
+        return true;
+    }
+    #[cfg(test)]
+    probe_published(|probe| {
+        probe.steps.fetch_add(1, Ordering::Relaxed);
+        probe.parks.fetch_add(1, Ordering::Relaxed)
+    });
+    park();
+    true
+}
+
 /// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
-/// Past the spin phase, where `published_park_ticks` allows it, it parks in `WFET` with the
-/// exclusive monitor armed on `word`; the park returns at once if the whole word already differs
-/// from `seen`, and otherwise when a store may have changed it or the deadline
-/// (`PUBLISHED_WAIT_LIMIT_US`) passes. Elsewhere it yields. It never decides readiness: the
+/// Past the spin phase, where hardware parking is available (`WFET` on Linux aarch64 or
+/// `MWAITX`/`UMWAIT` on Linux x86_64), it parks with the monitor armed on `word`; the park returns
+/// at once if the whole word already differs from `seen`, and otherwise when a store may have
+/// changed it or the bounded timeout passes. Elsewhere it yields. It never decides readiness: the
 /// caller reloads the word with Acquire and rechecks cancellation after every step.
 #[inline]
 fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if try_wait_published_x86(spins, || {
+        let _ = crate::execution::host_wait::wait_u64_change(word, seen, ENGRAM_MWAITX_LIMIT_US);
+    }) {
+        return;
+    }
     published_wait_step(spins, |deadline| {
         // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
         // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The
@@ -1003,6 +1153,12 @@ fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
 /// `wait_published_u64` for a 32-bit word.
 #[inline]
 fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if try_wait_published_x86(spins, || {
+        let _ = crate::execution::host_wait::wait_u32_change(word, seen, ENGRAM_MWAITX_LIMIT_US);
+    }) {
+        return;
+    }
     published_wait_step(spins, |deadline| {
         // SAFETY: as in `wait_published_u64`, for a live, naturally aligned AtomicU32.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -2375,6 +2531,31 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 }
             }
             Some(Err(())) => {
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                if crate::execution::host_wait::has_hw_wait() {
+                    if multi_lane_spins < ENGRAM_HW_WAIT_SPIN_ROUNDS {
+                        std::hint::spin_loop();
+                        multi_lane_spins += 1;
+                        continue;
+                    }
+                    if let Some((flag, _)) = held
+                        .iter()
+                        .min_by_key(|job| (job.sequence, job.lane))
+                        .and_then(|job| job.requests.device_flag())
+                    {
+                        let seen = flag.load(Ordering::Acquire);
+                        if !stop.load(Ordering::Acquire)
+                            && !held.iter().any(|job| job.requests.is_ready(stop))
+                        {
+                            let _ = crate::execution::host_wait::wait_u64_change(
+                                flag,
+                                seen,
+                                MULTI_LANE_MWAITX_LIMIT_US,
+                            );
+                        }
+                        continue;
+                    }
+                }
                 wait_backoff(&mut multi_lane_spins);
             }
         }
@@ -2387,6 +2568,7 @@ pub(crate) struct Shared {
     ranks: usize,
     max_tokens: usize,
     stats: Arc<Stats>,
+    storage_scope: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2530,6 +2712,7 @@ impl Shared {
             ranks,
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
+            storage_scope: String::new(),
         })
     }
 
@@ -2551,6 +2734,7 @@ impl Shared {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&SharedResident>,
     ) -> Result<PreparedReaders> {
         let table_storage =
             plan_table_storage(&index.tables, max_tokens, storage, cache_bytes, resident_scales)?;
@@ -2569,6 +2753,8 @@ impl Shared {
             progress_phase,
             progress_bytes,
             cancel,
+            #[cfg(target_os = "linux")]
+            sharing,
         )
     }
 
@@ -2588,6 +2774,7 @@ impl Shared {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&SharedResident>,
     ) -> Result<PreparedReaders> {
         if table_storage.len() != index.tables.len() {
             return Err("embedding table plan count mismatch".into());
@@ -2595,6 +2782,10 @@ impl Shared {
         let index = Arc::new(index);
         let stats = Arc::new(Stats::default());
         let table_readers = (load_readers / index.tables.len().max(1)).max(1);
+        // Compute every per-table fallible budget and row-cache plan before
+        // starting any loader thread, so no failure can occur after sibling
+        // tables are already loading and the scope must join them before
+        // propagating.
         let mut table_plans = Vec::with_capacity(index.tables.len());
         let mut deferred_caches = Vec::with_capacity(index.tables.len());
         for (table, storage_plan) in index.tables.iter().zip(table_storage) {
@@ -2619,40 +2810,89 @@ impl Shared {
             deferred_caches.push(deferred);
         }
         let readers = if index.tables.len() > 1 {
-            let tasks = index
-                .tables
-                .iter()
-                .zip(&table_plans)
-                .enumerate()
-                .map(|(table_idx, (table, &(table_ram, row_cache, rows)))| {
+            // Not `run_scoped_indexed`: this scope signals the sibling tables
+            // the moment one fails or panics, from inside the worker rather
+            // than when the coordinator joins handles in creation order, and
+            // keeps the originating error over a propagated cancellation.
+            std::thread::scope(|scope| -> Result<Vec<_>> {
+                let mut handles = Vec::with_capacity(index.tables.len());
+                for (table_idx, (table, &(table_ram, row_cache, rows))) in
+                    index.tables.iter().zip(&table_plans).enumerate()
+                {
                     let stats = stats.clone();
-                    let work: Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_> =
-                        Box::new(move || {
-                            reader::Reader::from_files_with_progress_cancel(
-                                files,
-                                &table.planes,
-                                table_ram,
-                                row_cache,
-                                rows,
-                                stats,
-                                workers,
-                                resident_scales && !table_ram,
-                                thp,
-                                table_readers,
-                                budget,
-                                progress_phase,
-                                progress_bytes,
-                                cancel,
-                            )
-                            .map(|reader| reader.with_gather_threads(gather_threads))
-                        });
-                    (table_idx, work)
-                })
-                .collect();
-            run_scoped_indexed("flare-engram-table", "Engram table loader", cancel, tasks)?
-                .into_iter()
-                .map(|(_, reader)| reader)
-                .collect()
+                    handles.push(
+                        std::thread::Builder::new()
+                            .name(format!("flare-engram-table-{table_idx}"))
+                            .spawn_scoped(scope, move || {
+                                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    || {
+                                        reader::Reader::from_files_with_progress_cancel(
+                                            files,
+                                            &table.planes,
+                                            table_ram,
+                                            row_cache,
+                                            rows,
+                                            stats,
+                                            workers,
+                                            resident_scales && !table_ram,
+                                            thp,
+                                            table_readers,
+                                            budget,
+                                            progress_phase,
+                                            progress_bytes,
+                                            cancel,
+                                            #[cfg(target_os = "linux")]
+                                            sharing,
+                                        )
+                                        .map(|reader| reader.with_gather_threads(gather_threads))
+                                    },
+                                ))
+                                .unwrap_or_else(|_| Err("Engram table loader panicked".into()));
+                                if result.is_err() {
+                                    if let Some(flag) = cancel {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                }
+                                result
+                            })
+                            .map_err(|e| {
+                                // A spawn failure must cancel the table
+                                // loaders already started before the scope
+                                // joins them.
+                                if let Some(flag) = cancel {
+                                    flag.store(true, Ordering::Release);
+                                }
+                                format!("start Engram table loader: {e}")
+                            })?,
+                    );
+                }
+                let mut readers = Vec::with_capacity(handles.len());
+                let mut first_err: Option<Error> = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(reader)) => readers.push(reader),
+                        Ok(Err(err)) => {
+                            if let Some(c) = cancel {
+                                c.store(true, Ordering::Release);
+                            }
+                            reader::preferred_load_error(&mut first_err, err);
+                        }
+                        Err(_) => {
+                            if let Some(c) = cancel {
+                                c.store(true, Ordering::Release);
+                            }
+                            reader::preferred_load_error(
+                                &mut first_err,
+                                "Engram table loader panicked".into(),
+                            );
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(readers)
+            })?
         } else {
             index
                 .tables
@@ -2674,6 +2914,8 @@ impl Shared {
                         progress_phase,
                         progress_bytes,
                         cancel,
+                        #[cfg(target_os = "linux")]
+                        sharing,
                     )
                     .map(|reader| reader.with_gather_threads(gather_threads))
                 })
@@ -2744,6 +2986,8 @@ impl Shared {
             progress,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )?;
         Self::attach_readers(prepared, ranks, max_tokens, context, device, None, prefetch)
     }
@@ -2763,6 +3007,7 @@ impl Shared {
         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
             return Err("invalid embedding delivery geometry".into());
         }
+        let storage_scope = storage_scope_for_readers(&index.tables, &readers, prefetch);
         let stream = Stream::open(context, device)?;
         let mut layers = Vec::new();
         let mut next_pin_cpu = pin_cpu_base;
@@ -2901,6 +3146,7 @@ impl Shared {
             ranks,
             max_tokens,
             stats,
+            storage_scope,
         }))
     }
 
@@ -3017,11 +3263,66 @@ impl Shared {
     }
 }
 
+/// Quantize total materialized row-cache bytes into power-of-two tiers so small
+/// free-memory fluctuations under automatic tiering do not invalidate persisted
+/// scheduler cost priors across restarts, while ceiling bucketing keeps default
+/// power-of-two caps minus workspace inside their own tier.
+fn quantize_cache_scope_bytes(bytes: u64) -> u64 {
+    const MIN_BUCKET_BYTES: u64 = 64 * 1024 * 1024;
+    if bytes == 0 {
+        0
+    } else {
+        bytes
+            .max(MIN_BUCKET_BYTES)
+            .checked_next_power_of_two()
+            .unwrap_or(1u64 << 63)
+    }
+}
+
+/// Canonical scope string derived from materialized readers after deferred row
+/// caches are allocated, reflecting effective residency, quantized cache tier,
+/// disk-backed resident scale planes, active prefetch, and disk worker count.
+fn storage_scope_for_readers(tables: &[Table], readers: &[reader::Reader], prefetch: bool) -> String {
+    let resident_tables = readers
+        .iter()
+        .filter(|reader| reader.ram_planes().is_some())
+        .count();
+    let total_cache_bytes: u64 = readers.iter().map(reader::Reader::row_cache_bytes).sum();
+    let disk_resident_scales = readers
+        .iter()
+        .any(reader::Reader::has_resident_disk_scales);
+    let prefetch_active = prefetch
+        && tables.iter().zip(readers).any(|(table, reader)| {
+            reader.has_row_cache() && table.prefetch.as_ref().is_some_and(|&(_, cap)| cap > 0)
+        });
+    let disk_workers = readers
+        .iter()
+        .map(reader::Reader::disk_workers)
+        .max()
+        .unwrap_or(0);
+    format!(
+        "resident={resident_tables}/{},cache={},scales={},prefetch={},workers={disk_workers}",
+        readers.len(),
+        quantize_cache_scope_bytes(total_cache_bytes),
+        usize::from(disk_resident_scales),
+        usize::from(prefetch_active),
+    )
+}
+
 #[derive(Clone)]
 pub struct Binding {
     pub(crate) shared: Arc<Shared>,
     pub(crate) rank: usize,
     pub(crate) events: Vec<usize>,
+}
+impl Binding {
+    #[cfg_attr(
+        not(all(feature = "runtime-core", feature = "server", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(crate) fn storage_scope(&self) -> &str {
+        &self.shared.storage_scope
+    }
 }
 impl std::fmt::Debug for Binding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3501,15 +3802,18 @@ mod tests {
 
     #[test]
     fn published_word_waits_park_and_observe_stores_cancellation_and_retirement() {
-        // Where the readers park, the step that ran on the unchanged word must have parked in WFET.
+        // Where the readers park, the step that ran on the unchanged word must have taken a
+        // hardware-wait park (`WFET` on Linux aarch64, `MWAITX`/`UMWAIT` on Linux x86_64).
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         let parks_expected = published_park_ticks() != 0;
-        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let parks_expected = crate::execution::host_wait::has_hw_wait();
+        #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
         let parks_expected = false;
         let check_parks = |probe: &PublishedProbe| {
             assert!(
                 !parks_expected || probe.parks.load(Ordering::Relaxed) > 0,
-                "no WFET park"
+                "expected hardware-wait park"
             );
         };
 
@@ -5455,6 +5759,8 @@ mod tests {
                         None,
                         None,
                         None,
+                        #[cfg(target_os = "linux")]
+                        None,
                     )
                     .unwrap()
                 }));
@@ -5935,7 +6241,9 @@ mod tests {
 
     #[test]
     fn deferred_row_cache_loads_scales_before_materialization_and_serves_cached_gathers() {
-        let rows = 64usize;
+        // Each table's weight plane (512 KiB) exceeds the 256 KiB cache budget so neither table
+        // promotes to RAM and both remain disk-backed with deferred row caches.
+        let rows = 8192usize;
         let w_row = 64usize;
         let s_row = 16usize;
         let row_bytes = w_row + s_row;
@@ -5995,6 +6303,8 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap();
         let expected_capacity = immediate.stats.capacity_rows.load(Ordering::Relaxed);
@@ -6017,6 +6327,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            #[cfg(target_os = "linux")]
             None,
         )
         .unwrap();
@@ -6137,7 +6449,7 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_storage_promotes_earliest_layers_to_ram_and_caches_remaining_disk_tables() {
+    fn disk_storage_promotes_earliest_layers_to_ram_and_caches_remaining_disk_tables() {
         let small_rows = 64usize;
         let large_rows = 4096usize;
         let w_row = 64usize;
@@ -6148,7 +6460,7 @@ mod tests {
         let large_w = large_rows * w_row;
         let large_s = large_rows * s_row;
         let path = std::env::temp_dir().join(format!(
-            "helios-engram-hybrid-storage-{}.bin",
+            "helios-engram-disk-promotion-{}.bin",
             std::process::id()
         ));
         let _cleanup = TempFile(path.clone());
@@ -6205,7 +6517,7 @@ mod tests {
         let small_res = planes_small.weights.resident_bytes().unwrap() as u64;
         // Budget fits layer 1 weights plus 128 KiB leftover row cache (smaller than layer 14's 256 KiB).
         let budget = small_res + 128 * 1024;
-        let plans = plan_table_storage(&index.tables, 8, Storage::Hybrid, budget, true).unwrap();
+        let plans = plan_table_storage(&index.tables, 8, Storage::Disk, budget, true).unwrap();
         assert!(!plans[0].resident, "later layer 14 should remain on disk");
         assert!(plans[1].resident, "earlier layer 1 should promote to RAM");
         assert_eq!(plans[0].cache_bytes, 128 * 1024);
@@ -6216,7 +6528,7 @@ mod tests {
         // failing startup inside `CachedReader::new` / `materialize_deferred_caches`.
         let tiny_leftover = small_res + 1024;
         let clamped_plans =
-            plan_table_storage(&index.tables, 8, Storage::Hybrid, tiny_leftover, true).unwrap();
+            plan_table_storage(&index.tables, 8, Storage::Disk, tiny_leftover, true).unwrap();
         assert!(clamped_plans[1].resident);
         assert!(!clamped_plans[0].resident);
         assert_eq!(clamped_plans[0].cache_bytes, 0);
@@ -6224,7 +6536,7 @@ mod tests {
             index.clone(),
             std::slice::from_ref(&file),
             8,
-            Storage::Hybrid,
+            Storage::Disk,
             tiny_leftover,
             true,
             1,
@@ -6235,6 +6547,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            #[cfg(target_os = "linux")]
             None,
         )
         .unwrap();
@@ -6249,7 +6563,7 @@ mod tests {
             index.clone(),
             std::slice::from_ref(&file),
             8,
-            Storage::Hybrid,
+            Storage::Disk,
             1024,
             false,
             1,
@@ -6261,6 +6575,8 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         );
         assert!(tiny_unpromoted.is_err());
 
@@ -6268,7 +6584,7 @@ mod tests {
             index,
             std::slice::from_ref(&file),
             8,
-            Storage::Hybrid,
+            Storage::Disk,
             budget,
             true,
             1,
@@ -6279,6 +6595,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            #[cfg(target_os = "linux")]
             None,
         )
         .unwrap();
@@ -6336,5 +6654,467 @@ mod tests {
         assert_eq!(out_disk, expected);
         assert_eq!(prepared.stats.gathers_disk.load(Ordering::Relaxed), 1);
         assert_eq!(prepared.stats.gathers_cache.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn plan_groups_storage_reports_exact_promotion_thresholds() {
+        let make_table = |layer: u32, w_bytes: usize, s_bytes: usize| Table {
+            layer,
+            planes: Planes::two(Plane::single(0, 0, w_bytes, 64), Plane::single(0, 0, s_bytes, 8)),
+            partition: None,
+            heads: 1,
+            per_rank: false,
+            weights: format!("w{layer}"),
+            scales: Some(format!("s{layer}")),
+            hashes: format!("h{layer}"),
+            event: format!("e{layer}"),
+            request: None,
+            prefetch: None,
+        };
+        let group = (
+            Index {
+                tables: vec![
+                    make_table(1, 100 << 20, 5 << 20),
+                    make_table(15, 200 << 20, 10 << 20),
+                ],
+            },
+            vec![0usize],
+        );
+
+        // 0/2 promoted with resident_scales=true (including zero budget).
+        for budget in [0u64, 50 << 20] {
+            let plan = plan_groups_storage(
+                std::slice::from_ref(&group),
+                &[64],
+                Storage::Disk,
+                budget,
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                (plan.promotion.resident_tables, plan.promotion.total_tables),
+                (0, 2)
+            );
+            assert_eq!(plan.promotion.next_promotion_bytes, Some(100 << 20));
+            assert_eq!(plan.promotion.all_tables_ram_bytes, 300 << 20);
+        }
+
+        // 0/2 promoted with resident_scales=false: weights + scales both count toward promotion.
+        let plan_no_rs = plan_groups_storage(
+            std::slice::from_ref(&group),
+            &[64],
+            Storage::Disk,
+            100 << 20,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                plan_no_rs.promotion.resident_tables,
+                plan_no_rs.promotion.total_tables
+            ),
+            (0, 2)
+        );
+        assert_eq!(plan_no_rs.promotion.next_promotion_bytes, Some(105 << 20));
+        assert_eq!(plan_no_rs.promotion.all_tables_ram_bytes, 315 << 20);
+
+        // 1/2 promoted -> next promotion brings all 2/2 into RAM.
+        let plan_one = plan_groups_storage(
+            std::slice::from_ref(&group),
+            &[64],
+            Storage::Disk,
+            150 << 20,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                plan_one.promotion.resident_tables,
+                plan_one.promotion.total_tables
+            ),
+            (1, 2)
+        );
+        assert_eq!(plan_one.promotion.next_promotion_bytes, Some(300 << 20));
+        assert_eq!(plan_one.promotion.all_tables_ram_bytes, 300 << 20);
+
+        // 2/2 promoted -> next_promotion_bytes is None.
+        let plan_all = plan_groups_storage(
+            std::slice::from_ref(&group),
+            &[64],
+            Storage::Disk,
+            300 << 20,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                plan_all.promotion.resident_tables,
+                plan_all.promotion.total_tables
+            ),
+            (2, 2)
+        );
+        assert_eq!(plan_all.promotion.next_promotion_bytes, None);
+        assert_eq!(plan_all.promotion.all_tables_ram_bytes, 300 << 20);
+
+        // Storage::Ram has all tables resident and no next promotion threshold.
+        let plan_ram = plan_groups_storage(
+            std::slice::from_ref(&group),
+            &[64],
+            Storage::Ram,
+            0,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                plan_ram.promotion.resident_tables,
+                plan_ram.promotion.total_tables
+            ),
+            (2, 2)
+        );
+        assert_eq!(plan_ram.promotion.next_promotion_bytes, None);
+        assert_eq!(plan_ram.promotion.all_tables_ram_bytes, 315 << 20);
+
+        // Multi-group local TP atomicity: promoting L1 requires both ranks' L1 shards (200 MiB);
+        // promoting L15 as well requires all 4 shards (600 MiB).
+        let groups = vec![group.clone(), group];
+        let tp_zero =
+            plan_groups_storage(&groups, &[64, 64], Storage::Disk, 150 << 20, true, None).unwrap();
+        assert_eq!(
+            (
+                tp_zero.promotion.resident_tables,
+                tp_zero.promotion.total_tables
+            ),
+            (0, 4)
+        );
+        assert_eq!(tp_zero.promotion.next_promotion_bytes, Some(200 << 20));
+        assert_eq!(tp_zero.promotion.all_tables_ram_bytes, 600 << 20);
+
+        let tp_one =
+            plan_groups_storage(&groups, &[64, 64], Storage::Disk, 250 << 20, true, None).unwrap();
+        assert_eq!(
+            (
+                tp_one.promotion.resident_tables,
+                tp_one.promotion.total_tables
+            ),
+            (2, 4)
+        );
+        assert_eq!(tp_one.promotion.next_promotion_bytes, Some(600 << 20));
+        assert_eq!(tp_one.promotion.all_tables_ram_bytes, 600 << 20);
+
+        let tp_all =
+            plan_groups_storage(&groups, &[64, 64], Storage::Disk, 600 << 20, true, None).unwrap();
+        assert_eq!(
+            (
+                tp_all.promotion.resident_tables,
+                tp_all.promotion.total_tables
+            ),
+            (4, 4)
+        );
+        assert_eq!(tp_all.promotion.next_promotion_bytes, None);
+        assert_eq!(tp_all.promotion.all_tables_ram_bytes, 600 << 20);
+
+        // Decreasing table sizes [300, 200, 100] at 150 MiB promote L3 (100 MiB). A naive
+        // `100 + 200 = 300 MiB` threshold would only promote L1 (still 1/3); the reported threshold
+        // must actually increase promoted table count when fed back into `plan_groups_storage`.
+        let dec_group = (
+            Index {
+                tables: vec![
+                    make_table(1, 300 << 20, 1 << 20),
+                    make_table(2, 200 << 20, 1 << 20),
+                    make_table(3, 100 << 20, 1 << 20),
+                ],
+            },
+            vec![0usize],
+        );
+        let dec = plan_groups_storage(
+            std::slice::from_ref(&dec_group),
+            &[64],
+            Storage::Disk,
+            150 << 20,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (dec.promotion.resident_tables, dec.promotion.total_tables),
+            (1, 3)
+        );
+        let next = dec.promotion.next_promotion_bytes.unwrap();
+        assert_eq!(next, 400 << 20);
+        let dec_next = plan_groups_storage(
+            std::slice::from_ref(&dec_group),
+            &[64],
+            Storage::Disk,
+            next,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(dec_next.promotion.resident_tables > dec.promotion.resident_tables);
+
+        // Threshold formatter rounds up to display precision across unit boundaries and every
+        // formatted value round-trips through `parse_size` with parsed bytes >= exact input.
+        assert_eq!(format_promotion_threshold(0), "0");
+        assert_eq!(format_promotion_threshold(512), "512");
+        assert_eq!(format_promotion_threshold(1024), "1 KiB");
+        assert_eq!(format_promotion_threshold(1025), "2 KiB");
+        assert_eq!(format_promotion_threshold((1 << 20) - 1), "1.0 MiB");
+        assert_eq!(format_promotion_threshold(100 << 20), "100.0 MiB");
+        assert_eq!(format_promotion_threshold((100 << 20) + 1), "100.1 MiB");
+        assert_eq!(format_promotion_threshold((1 << 30) - 1), "1.00 GiB");
+        assert_eq!(format_promotion_threshold(22 << 30), "22.00 GiB");
+        assert_eq!(format_promotion_threshold((22 << 30) + 1), "22.01 GiB");
+        for sample in [
+            0u64,
+            1,
+            512,
+            1023,
+            1024,
+            1025,
+            (1 << 20) - 1,
+            1 << 20,
+            100 << 20,
+            (100 << 20) + 1,
+            (1 << 30) - 1,
+            1 << 30,
+            22 << 30,
+            (22 << 30) + 1,
+            (22 << 30) + (920 << 20),
+            (22 << 30) + (1 << 28) + 1,
+        ] {
+            let formatted = format_promotion_threshold(sample);
+            let parsed = crate::offload::parse_size(&formatted)
+                .unwrap_or_else(|e| panic!("parse_size rejected {formatted:?} for {sample}: {e}"));
+            assert!(
+                parsed >= sample,
+                "formatted {formatted:?} parsed as {parsed} < {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_scope_quantizes_cache_bytes_to_power_of_two_tiers() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(quantize_cache_scope_bytes(0), 0);
+        assert_eq!(quantize_cache_scope_bytes(1), 64 * MIB);
+        assert_eq!(quantize_cache_scope_bytes(64 * 1024), 64 * MIB);
+        assert_eq!(quantize_cache_scope_bytes(64 * MIB), 64 * MIB);
+        assert_eq!(quantize_cache_scope_bytes(64 * MIB + 1), 128 * MIB);
+        // Free-memory drift of a few MiB stays inside the same 1 GiB tier.
+        assert_eq!(quantize_cache_scope_bytes(700 * MIB), GIB);
+        assert_eq!(quantize_cache_scope_bytes(705 * MIB), GIB);
+        // Default 1 GiB and 4 GiB caps minus workspace stay in their own tiers.
+        assert_eq!(quantize_cache_scope_bytes(GIB - 4 * MIB), GIB);
+        assert_eq!(quantize_cache_scope_bytes(4 * GIB - 16 * MIB), 4 * GIB);
+        assert_eq!(quantize_cache_scope_bytes(u64::MAX), 1u64 << 63);
+    }
+
+    #[test]
+    fn storage_scope_reflects_materialized_readers_prefetch_workers_and_scales() {
+        let rows = 64usize;
+        let w_row = 64usize;
+        let s_row = 16usize;
+        let w_bytes = rows * w_row;
+        let s_bytes = rows * s_row;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-storage-scope-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        std::fs::write(&path, vec![0x3cu8; w_bytes + s_bytes]).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let with_scales = Planes::two(
+            Plane::single(0, 0, w_bytes, w_row),
+            Plane::single(0, w_bytes as u64, s_bytes, s_row),
+        );
+        let without_scales = Planes::single(Plane::single(0, 0, w_bytes, w_row));
+        let make_table = |planes: Planes, has_scales: bool, prefetch: Option<(&str, usize)>| Table {
+            layer: 0,
+            planes,
+            partition: None,
+            heads: 1,
+            per_rank: false,
+            weights: "w".into(),
+            scales: has_scales.then(|| "s".into()),
+            hashes: "h".into(),
+            event: "e".into(),
+            request: None,
+            prefetch: prefetch.map(|(name, cap)| (name.into(), cap)),
+        };
+
+        // All-RAM (whether loaded as RAM or promoted from hybrid with resident_scales=true)
+        // and different worker/prefetch flags collapse to the same scope descriptor.
+        let table_scales = make_table(with_scales.clone(), true, Some(("p", 8)));
+        let ram_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &with_scales,
+            true,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        let promoted = Shared::load_readers_with_plans(
+            Index {
+                tables: vec![table_scales.clone()],
+            },
+            std::slice::from_ref(&file),
+            8,
+            &[TableStoragePlan {
+                resident: true,
+                cache_bytes: 0,
+            }],
+            false,
+            4,
+            1,
+            true,
+            ThpAdvice::Default,
+            1,
+            None,
+            None,
+            None,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .unwrap();
+        let expected_ram = "resident=1/1,cache=0,scales=0,prefetch=0,workers=0";
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_scales),
+                std::slice::from_ref(&ram_reader),
+                false,
+            ),
+            expected_ram,
+        );
+        assert_eq!(
+            storage_scope_for_readers(&promoted.index.tables, &promoted.readers, true),
+            expected_ram,
+        );
+
+        // Disk-backed readers expose worker count and effective resident disk scales
+        // (false when the table has no scale plane), and keep prefetch=0 without a row cache.
+        let disk_w1 = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &with_scales,
+            false,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        let disk_w4_scales = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &with_scales,
+            false,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            4,
+            true,
+        )
+        .unwrap();
+        let disk_no_scale_plane = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &without_scales,
+            false,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            2,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_scales),
+                std::slice::from_ref(&disk_w1),
+                true,
+            ),
+            "resident=0/1,cache=0,scales=0,prefetch=0,workers=1",
+        );
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_scales),
+                std::slice::from_ref(&disk_w4_scales),
+                true,
+            ),
+            "resident=0/1,cache=0,scales=1,prefetch=0,workers=4",
+        );
+        let table_no_scales = make_table(without_scales, false, None);
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_no_scales),
+                std::slice::from_ref(&disk_no_scale_plane),
+                false,
+            ),
+            "resident=0/1,cache=0,scales=0,prefetch=0,workers=2",
+        );
+
+        // Deferred row cache materialization reflects quantized cache tier and active prefetch
+        // only when both prefetch=true and a nonzero prefetch mailbox cap exist.
+        let deferred = Shared::load_readers_with_plans(
+            Index {
+                tables: vec![table_scales],
+            },
+            std::slice::from_ref(&file),
+            8,
+            &[TableStoragePlan {
+                resident: false,
+                cache_bytes: 64 * 1024,
+            }],
+            true,
+            2,
+            1,
+            false,
+            ThpAdvice::Default,
+            1,
+            None,
+            None,
+            None,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .unwrap()
+        .materialize_deferred_caches()
+        .unwrap();
+        assert_eq!(
+            storage_scope_for_readers(&deferred.index.tables, &deferred.readers, true),
+            "resident=0/1,cache=67108864,scales=0,prefetch=1,workers=2",
+        );
+        assert_eq!(
+            storage_scope_for_readers(&deferred.index.tables, &deferred.readers, false),
+            "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2",
+        );
+        let table_no_mailbox = make_table(with_scales.clone(), true, None);
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_no_mailbox),
+                &deferred.readers,
+                true,
+            ),
+            "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2",
+        );
+        let table_zero_cap = make_table(with_scales, true, Some(("p", 0)));
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_zero_cap),
+                &deferred.readers,
+                true,
+            ),
+            "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2",
+        );
     }
 }

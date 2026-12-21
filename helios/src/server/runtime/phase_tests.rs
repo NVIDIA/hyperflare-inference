@@ -237,6 +237,8 @@ impl Fixture {
             logprob_token_ids: vec![],
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            defer_uneconomical_anchor: false,
+            cache_write_policy: Default::default(),
             ignore_eos: false,
             cache_salt: None,
             grammar: None,
@@ -256,12 +258,15 @@ impl Fixture {
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let outcome = RequestOutcome::new(self.metrics.clone(), false);
+        let prompt = Self::prompt_for(tokens, limit, data);
+        let derived_cache_salt = prompt.derive_cache_salt();
         (
             Incoming {
                 _capacity: None,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
-                prompt: Self::prompt_for(tokens, limit, data),
+                prompt,
+                derived_cache_salt,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -271,6 +276,7 @@ impl Fixture {
                 metrics: self.metrics.clone(),
                 observation: Some(false),
                 timings: Default::default(),
+                record: Default::default(),
                 host_lookup: true,
                 readmitted: false,
                 prompt_score_end: 0,
@@ -803,6 +809,14 @@ fn reasoning_budget_cuts_or_plainly_continues_with_exact_history_and_usage() {
             assert_eq!(tokens.iter().filter(|&&token| token == 4).count(), 1);
             assert_eq!(finished, vec![(1, 3 + after, "length")]);
             assert_eq!(worker.metrics.completed.load(Ordering::Relaxed), 1);
+            let text = worker.metrics.render();
+            for expected in [
+                "\nflare_request_queue_seconds_count 1\n",
+                "\nflare_request_prefill_seconds_count 1\n",
+                "\nflare_request_prompt_tokens_sum 1\n",
+            ] {
+                assert!(text.contains(expected), "missing {expected}");
+            }
             assert_eq!(worker.metrics.admitted.load(Ordering::Relaxed), 1);
             assert_eq!(
                 worker.metrics.snapshot(false).generated_tokens,
@@ -836,6 +850,35 @@ fn reasoning_budget_cuts_when_ignored_eos_is_the_last_pass_token() {
         budget_events(&mut generation),
         (vec![1, 1, 5, 4, 2, 2], vec![(1, 6, "length")], vec![])
     );
+}
+
+#[test]
+fn a_forced_reasoning_close_without_a_later_step_records_no_decode() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0], 1);
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 1));
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let mut sequence = 0;
+    // One prefill step commits the only generated token; the budget then forces
+    // the reasoning close, which counts a second token without running a step.
+    budget_pass(&mut worker, &mut sequence, &[1]);
+    assert_eq!(
+        budget_events(&mut generation),
+        (vec![1, 4], vec![(1, 2, "length")], vec![])
+    );
+    assert_eq!(fixture.metrics.snapshot(false).reasoning_budget_cuts, 1);
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_request_decode_seconds_count 0\n",
+        "\nflare_time_per_output_token_seconds_count 0\n",
+        "\nflare_inter_token_latency_seconds_count 0\n",
+        "\nflare_request_generated_tokens_sum 2\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
 }
 
 #[test]
@@ -898,6 +941,21 @@ fn reasoning_budget_cuts_after_a_multi_token_speculative_completion() {
         budget_events(&mut generation),
         (vec![2], vec![(13, 6, "length")], vec![])
     );
+    // Committing steps: the prefill token, the three-token speculative round, and
+    // the token after readmission; the forced close is no model step. The reasoning
+    // park is not a preemption, and the output limit spans budget and remainder.
+    let text = worker.metrics.render();
+    for expected in [
+        "\nflare_inter_token_latency_seconds_count 2\n",
+        "\nflare_time_to_first_token_seconds_count 1\n",
+        "\nflare_request_inference_seconds_count 1\n",
+        "\nflare_request_generated_tokens_sum 6\n",
+        "\nflare_request_max_tokens_sum 6\n",
+        "\nflare_request_prefill_computed_tokens_sum 13\n",
+        "\nflare_request_preemptions_bucket{le=\"0\"} 1\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
 }
 
 #[test]
@@ -936,6 +994,8 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         ReasoningCut {
             close: vec![end_tok, model_tok, text_tok],
@@ -1154,6 +1214,8 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut body = json!({"messages":[{"role":"user","content":"a"}],
             "max_tokens":8,"thinking_token_budget":budget,"add_generation_prompt":true,
@@ -1342,6 +1404,9 @@ fn reasoning_budget_does_not_readmit_eos_or_user_stops() {
         );
         assert!(worker.parked.is_empty());
         assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, 0);
+        // EOS, a text stop, and a token stop each complete normally.
+        let text = worker.metrics.render();
+        assert!(text.contains("\nflare_requests_completed_total 1\n"));
     }
 }
 
@@ -1908,6 +1973,44 @@ fn ignored_eos_at_the_output_limit_finishes_for_length() {
         vec![(2, "length", crate::output::Termination::OutputLimit)]
     );
     assert_finish_counts(&worker.metrics.render(), &[("length", 1)]);
+    // The prefill step computes one prompt token and commits one generated token,
+    // the decode step commits one; initialization and snapshots are no text steps.
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_model_step_tokens_count 2\n",
+        "\nflare_model_step_tokens_sum 3\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+}
+
+#[test]
+fn prefill_computed_tokens_exclude_the_prefix_reused_at_admission() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut sequence = 0;
+    let mut reused = vec![];
+    for token in [1, 2] {
+        let (incoming, mut generation) = fixture.incoming(vec![0; 13], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active.iter().flatten().next().unwrap().request;
+        reused.push(worker.scheduler.request(handle).unwrap().reused_prompt_tokens());
+        budget_pass(&mut worker, &mut sequence, &[token]);
+        assert_eq!(budget_events(&mut generation).1, vec![(13, 1, "length")]);
+    }
+    // The second request restores the first one's terminal checkpoint.
+    assert_eq!(reused, [0, 13]);
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_request_prompt_tokens_sum 26\n",
+        "\nflare_request_prefill_computed_tokens_bucket{le=\"1\"} 1\n",
+        "\nflare_request_prefill_computed_tokens_sum 13\n",
+        "\nflare_request_prefill_computed_tokens_count 2\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
 }
 
 #[test]
@@ -2837,6 +2940,7 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
             prompt,
             message_boundaries: vec![],
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
@@ -4026,8 +4130,10 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
     incoming.blocked = Some(AdmissionBlock::Capacity((
         worker.scheduler.completed(),
         stats.free_pages,
+        worker.scheduler.free_writable_page_count(),
         stats.free_snapshots,
         stats.free_slots,
+        worker.scheduler.free_audio_slot_count(),
     )));
     worker.enqueue(vec![incoming]);
     assert!(fake_store(&mut worker).begun.is_empty());
@@ -4243,8 +4349,10 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
     let resources = (
         worker.scheduler.completed(),
         stats.free_pages,
+        worker.scheduler.free_writable_page_count(),
         stats.free_snapshots,
         stats.free_slots,
+        worker.scheduler.free_audio_slot_count(),
     );
     for incoming in &worker.pending {
         assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));
@@ -4513,6 +4621,96 @@ fn an_idle_worker_holds_a_pending_pool_lookup_until_answer_or_deadline() {
 }
 
 #[test]
+fn requeued_request_reports_queue_time_through_its_readmission() {
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    worker.attach_store(Some(Box::new(store)));
+    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
+    worker.enqueue(vec![incoming]);
+    let hit = host_hit(worker.pending[0].pool_plan.as_ref().unwrap().history(), 70);
+    worker.pending[0].pool_lookup_started = Some(Instant::now() - Duration::from_secs(1));
+    let _ = worker.admit().unwrap();
+
+    // The discarded Init step stamps the first scheduled instant for a request
+    // that generates no token; the late host answer then requeues it.
+    advance(&mut worker, GraphKind::Init, 1, None);
+    let discarded = worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .record
+        .times
+        .first_scheduled_ns
+        .expect("a scheduled step stamps the first scheduled instant");
+    complete_pool_answer(&mut worker, 0, hit.key);
+    fake_store(&mut worker).hit = Some(hit);
+    let (step, progress) = worker.plan().unwrap();
+    assert!(step.is_none() && progress);
+    assert_eq!(
+        worker.parked.front().unwrap().0.record.times.first_scheduled_ns,
+        None,
+        "requeueing clears the discarded step's scheduled instant"
+    );
+
+    // Readmission waits for the host restore; the Restore step that consumes it
+    // stamps a new first scheduled instant, so the wait is queue time.
+    let _ = worker.admit().unwrap();
+    let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: ticket.key,
+            result: Ok(1 << 20),
+        });
+    worker.service_store().unwrap();
+    std::thread::sleep(Duration::from_millis(1));
+    advance(&mut worker, GraphKind::Restore, 2, None);
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let restamped = worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .record
+        .times
+        .first_scheduled_ns
+        .unwrap();
+    assert!(restamped >= discarded + 1_000_000);
+
+    advance(&mut worker, GraphKind::Resume, 3, Some(1));
+    advance(&mut worker, GraphKind::Decode, 4, Some(2));
+    let step = planned(&mut worker, GraphKind::Decode, 5);
+    let mut frame = completion(&worker, &step, 5, Some(fixture.config.eos_token_ids[0]));
+    frame.records[handle.slot as usize].status = 2;
+    worker.complete(GraphKind::Decode, frame).unwrap();
+    worker.publish().unwrap();
+    assert!(worker.scheduler.request(handle).is_err());
+
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_request_queue_seconds_count 1\n",
+        "\nflare_request_prefill_seconds_count 1\n",
+        "\nflare_request_inference_seconds_count 1\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+    let queue: f64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("flare_request_queue_seconds_sum "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        queue >= 0.001,
+        "queue time {queue}s must cover the wait after the discarded step"
+    );
+}
+
+#[test]
 fn a_pending_pool_lookup_does_not_hold_other_requests() {
     let fixture = Fixture::new();
     let (_sender, receiver) = mpsc::channel();
@@ -4677,6 +4875,40 @@ fn unread_response_keeps_its_budget_through_a_reasoning_continuation() {
 }
 
 #[test]
+fn full_runtime_queue_limits_count_admission_rejections() {
+    let fixture = Fixture::new();
+    let (runtime, _receiver) = group_runtime(&fixture, 3);
+    let prompt = || {
+        Fixture::prompt_for(
+            vec![1, 2],
+            4,
+            PromptData {
+                positions: vec![[0; 3], [1; 3]],
+                vision_token_indices: vec![-1; 2],
+                ..Default::default()
+            },
+        )
+    };
+    // The worker channel holds two groups; the third is refused at the channel and
+    // releases its capacity, after which two choices exceed the one free permit.
+    let held = (0..2)
+        .map(|_| runtime.generate(prompt()).unwrap())
+        .collect::<Vec<_>>();
+    assert!(runtime.generate(prompt()).is_err());
+    assert_eq!(runtime.capacity.available_permits(), 1);
+    assert!(runtime.generate_many(vec![prompt(), prompt()]).is_err());
+    let text = fixture.metrics.render();
+    for line in [
+        "flare_admission_rejections_total{reason=\"http_slots\"} 0",
+        "flare_admission_rejections_total{reason=\"generation_capacity\"} 1",
+        "flare_admission_rejections_total{reason=\"request_queue\"} 1",
+    ] {
+        assert!(text.lines().any(|value| value == line), "{line}");
+    }
+    drop(held);
+}
+
+#[test]
 fn grouped_submission_validates_all_children_before_enqueue_and_releases_capacity() {
     let fixture = Fixture::new();
     let (runtime, receiver) = group_runtime(&fixture, 4);
@@ -4792,6 +5024,12 @@ fn exercise_text_preemption(
     assert!(worker.metrics.render().contains("\nflare_swapped_requests 1\n"));
     let (incoming, parked) = worker.parked.front_mut().unwrap();
     assert!(parked.carried.generated_tokens > 0);
+    assert_eq!(incoming.record.preemptions, 1);
+    worker.update_metrics();
+    let text = worker.metrics.render();
+    assert!(text.contains("\nflare_parked_requests 1\n"));
+    assert!(text.contains("\nflare_pending_requests 0\n"));
+    let (incoming, parked) = worker.parked.front_mut().unwrap();
     assert_eq!(
         incoming
             .prompt
@@ -4844,6 +5082,7 @@ fn exercise_text_preemption(
                 max_new_tokens: 1,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
                 message_boundaries: vec![],
                 conditioning: vec![],
                 grammar_constrained: false,
@@ -4930,6 +5169,16 @@ fn exercise_text_preemption(
             assert_eq!(emitted[index], expected);
             assert_eq!(finished, vec![(60, budget + cut.after, "length")]);
             assert!(worker.parked.is_empty());
+            // The count taken at the park reaches the completed request's histogram.
+            let text = worker.metrics.render();
+            for expected in [
+                "\nflare_request_preemptions_bucket{le=\"0\"} 0\n",
+                "\nflare_request_preemptions_bucket{le=\"1\"} 1\n",
+                "\nflare_request_preemptions_count 1\n",
+                format!("\nflare_request_max_tokens_sum {}\n", budget + cut.after).as_str(),
+            ] {
+                assert!(text.contains(expected), "missing {expected}");
+            }
             return;
         }
     }
@@ -5142,7 +5391,7 @@ fn http_state_for_manifest(
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -5151,6 +5400,7 @@ fn http_state_for_manifest(
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -5158,6 +5408,8 @@ fn http_state_for_manifest(
         ids: Default::default(),
         api_key,
         videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -5424,6 +5676,12 @@ async fn first_response_http_stream_excludes_pretext_failures_and_unpolled_bodie
         let snapshot = state.first_response.snapshot();
         assert_eq!(snapshot.samples, u64::from(emit_text && poll_body));
         assert_eq!(snapshot.median_seconds.is_some(), emit_text && poll_body);
+        // A failed response records no end-to-end observation in any case.
+        assert!(state
+            .runtime
+            .metrics()
+            .render()
+            .contains("\nflare_request_e2e_seconds_count 0\n"));
     }
 }
 
@@ -5452,6 +5710,11 @@ async fn first_response_http_nonstream_records_only_when_completed_body_is_offer
             drop(response);
         }
         assert_eq!(state.first_response.snapshot().samples, u64::from(poll_body));
+        assert!(state
+            .runtime
+            .metrics()
+            .render()
+            .contains("\nflare_request_e2e_seconds_count 1\n"));
     }
 }
 
@@ -5518,6 +5781,8 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
                 kind: ToolParserKind::QwenCoder, wrapping_newlines: 0, tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let samples = ["</think>", "<tool_call>", "<function=lookup>",
                 "<parameter=n>", "c", "</parameter>", "</function>", "</tool_call>",
@@ -5591,6 +5856,16 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
             assert!(worker.plan().unwrap().0.is_none(), "request must not keep decoding");
             let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), reader).await.unwrap().unwrap();
             let text = std::str::from_utf8(&bytes).unwrap();
+            // A tool-limit cancellation completes delivery but is not a successful
+            // generation, so it records no end-to-end observation.
+            assert!(
+                state
+                    .runtime
+                    .metrics()
+                    .render()
+                    .contains("\nflare_request_e2e_seconds_count 0\n"),
+                "{path} {stream}"
+            );
             assert!(!text.contains(r#""d""#) && !text.contains(r#"\"d\""#), "{text}");
             let frames: Vec<Value> = if stream {
                 text.lines().filter_map(|line| line.strip_prefix("data: "))
@@ -5690,11 +5965,13 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
             &["{", "}", "\"", ":", "1"],
         );
         fixture.config.contract.frontend.tools = Some(ToolParser {
-            kind: ToolParserKind::QwenCoder,
+            kind: ToolParserKind::GemmaCall,
             wrapping_newlines: 0,
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         for graph in &mut fixture.config.contract.graphs {
             graph.inputs.retain(|binding| {
@@ -6539,6 +6816,47 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
 }
 
 #[tokio::test]
+async fn full_http_admission_counts_a_queue_limit_rejection() {
+    use std::io::{Read, Write};
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let held = state
+        .ingress_slots
+        .clone()
+        .acquire_many_owned(state.ingress_capacity as u32)
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::super::router(state.clone(), &[], 65536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let status = tokio::task::spawn_blocking(move || {
+        let body = r#"{"prompt":"a","max_tokens":1}"#;
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response.split(' ').nth(1).unwrap().parse::<u16>().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 429);
+    assert!(state
+        .runtime
+        .metrics()
+        .render()
+        .lines()
+        .any(|line| line == "flare_admission_rejections_total{reason=\"http_slots\"} 1"));
+    server.abort();
+    drop(held);
+}
+
+#[tokio::test]
 async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     use std::io::{Read, Write};
     let (sender, _receiver) = mpsc::sync_channel(4);
@@ -6624,13 +6942,24 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
             (10, 3)
         );
     }
-    state.first_response.observe(std::time::Instant::now()).output();
+    state
+        .first_response
+        .observe(std::time::Instant::now(), state.runtime.metrics_handle())
+        .output();
     let (_, _, body) = get("/metrics?format=json", None).await.unwrap();
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["first_response"]["samples"], 1);
     assert!(value["first_response"]["median_seconds"].is_number());
     let (_, _, body) = get("/metrics", None).await.unwrap();
     assert!(body.contains("\nflare_first_response_median_seconds "));
+    assert!(
+        body.contains("\nflare_time_to_first_response_seconds_count 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\nflare_request_e2e_seconds_bucket{le=\"+Inf\"} 0\n"),
+        "{body}"
+    );
     assert_eq!(get("/metrics?format=yaml", None).await.unwrap().0, 400);
     assert_eq!(get("/health", None).await.unwrap().0, 200);
     assert_eq!(get("/v1/models", None).await.unwrap().0, 401);
@@ -6719,6 +7048,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     prompt_logprobs: false,
                     growable_output: true,
                     preserve_message_anchor: false,
+                    cache_write_policy: Default::default(),
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -7471,6 +7801,7 @@ fn unpinned_checkpoint(
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -7633,6 +7964,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -7807,6 +8139,7 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             prompt_logprobs: false,
             growable_output: true,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -7960,6 +8293,81 @@ fn offload_gate_urgency_promotes_on_queue_slabs_and_pool_exports_only() {
         *exec.transitions.borrow(),
         vec![true, false, true, false, true, false]
     );
+}
+
+#[test]
+fn offload_gate_urgency_releases_after_background_demotion_without_host_store() {
+    use std::cell::RefCell;
+
+    struct UrgencyProbeExecutor {
+        manifest: ExecutionManifest,
+        transitions: RefCell<Vec<bool>>,
+    }
+
+    impl RuntimeExecutor for UrgencyProbeExecutor {
+        fn manifest(&self) -> &ExecutionManifest { &self.manifest }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool { false }
+        fn next_fence(&self) -> Result<Fence> { Ok(Fence(1)) }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> { Ok(None) }
+        fn park(&self) -> bool { false }
+        fn outstanding(&self) -> usize { 0 }
+        fn has_copy_gate(&self) -> bool { true }
+        fn set_offload_background_urgent(&self, urgent: bool) {
+            self.transitions.borrow_mut().push(urgent);
+        }
+        fn close(&mut self) -> Shutdown { Shutdown { drained: true, error: None } }
+    }
+
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    assert!(worker.store.is_none());
+    worker.scheduler.set_device_pages(4);
+    let exec = UrgencyProbeExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        transitions: RefCell::new(Vec::new()),
+    };
+    let cp = unpinned_checkpoint(&mut worker, 3, 64);
+
+    // Idle gate stays non-urgent.
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+
+    // A background demotion pins `cp` while an admission waits on it: urgency rises.
+    let batch = worker
+        .scheduler
+        .begin_device_demotion_batch_excluding(1, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.plans[0].checkpoint, cp);
+    worker.kv_migration = Some(InFlightKvMigration::Demotion {
+        batch,
+        priority: crate::offload::OffloadPriority::Background,
+    });
+    let (mut waiting, _generation) = fixture.incoming(vec![5; 64], 1);
+    waiting.blocked = Some(AdmissionBlock::KvMigration);
+    worker.pending.push_back(waiting);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+
+    // Once the demotion commits and nothing else is in flight, urgency must fall again.
+    let Some(InFlightKvMigration::Demotion { batch, .. }) = worker.kv_migration.take() else {
+        unreachable!();
+    };
+    assert_eq!(worker.scheduler.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+    worker.clear_kv_migration_blocks();
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true, false]);
 }
 
 #[test]
@@ -8515,6 +8923,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let running = worker
         .active
@@ -9851,6 +10260,224 @@ fn async_grammar_admits_selene_inbound_prefix_hit_and_preserves_grammar_across_r
 }
 
 #[test]
+fn prefix_invariant_reasoning_template_clears_preserve_message_anchor_and_passes_admission() {
+    use crate::model::contract::{ReasoningParser, ReasoningParserKind};
+    use crate::output::tagged::OutputStart;
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    let invariant_tpl = concat!(
+        "{%- for m in messages -%}",
+        "{{- '<|s|>' + m.role + '\n' -}}",
+        "{%- if m.role == 'assistant' -%}",
+        "{{- '<think>' + (m.reasoning_content | default('')) + '</think>' + m.content -}}",
+        "{%- else -%}{{- m.content -}}{%- endif -%}",
+        "{{- '<|e|>\n' -}}{%- mark -%}{%- endfor -%}",
+        "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n<think>' -}}{%- endif -%}",
+    );
+    let mut fixture = Fixture::with_template(
+        invariant_tpl.as_bytes(),
+        &["<eos>", "<|s|>", "<|e|>", "<think>", "</think>"],
+        &[],
+    );
+    fixture.config.contract.frontend.assistant_marker = "<|s|>assistant".into();
+    fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::ThinkTags,
+        open: "<think>".into(),
+        close: "</think>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    for graph in &mut fixture.config.contract.graphs {
+        graph.inputs.retain(|b| !b.buffer.contains("image") && !b.buffer.contains("vision"));
+    }
+
+    let decoded = decode(
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [
+                {"role": "system", "content": "a"},
+                {"role": "user", "content": "b"}
+            ],
+            "add_generation_prompt": true,
+            "max_tokens": 4
+        }),
+        false,
+    )
+    .unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let prepared = crate::server::request::prepare_inference(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &decoded.request,
+        0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.output.as_ref().unwrap().content.start,
+        OutputStart::Reasoning
+    );
+    assert!(
+        !prepared.prompt.preserve_message_anchor,
+        "prefix-invariant reasoning generation prompt must not force interior anchor split"
+    );
+    assert!(
+        prepared
+            .prompt
+            .message_boundaries
+            .iter()
+            .all(|&b| b > 0 && b < prepared.prompt.tokens.len()),
+        "message boundaries must remain strictly within prompt token range"
+    );
+    crate::model::admission::validate_prompt(&fixture.config, &prepared.prompt)
+        .expect("prepared prompt must pass model contract admission validation");
+}
+
+#[test]
+fn chat_prefix_cache_promotes_lru_and_enforces_budgets() {
+    let fixture = Fixture::new();
+    let make_prefix = |s: &str| {
+        let msgs = [serde_json::json!({"role": "user", "content": s})];
+        Arc::new(
+            fixture
+                .frontend
+                .render_chat_with_prefix(&msgs, &serde_json::Map::new(), None)
+                .unwrap()
+                .1
+                .unwrap(),
+        )
+    };
+    let mut cache = crate::server::http::ChatPrefixCache::default();
+    for i in 0..16u64 {
+        cache.store(i, 100 + i, make_prefix("hello"));
+    }
+    // Lookup promotes entry 0 to MRU; entry 1 becomes LRU.
+    assert!(cache.lookup(0, 9999).is_some());
+    cache.store(999, 1999, make_prefix("world"));
+    assert!(cache.lookup(0, 9999).is_some(), "MRU entry 0 must survive capacity eviction");
+    assert!(cache.lookup(1, 101).is_none(), "LRU entry 1 must be evicted");
+    // Head-key fallback matches when full_key differs.
+    assert!(cache.lookup(7777, 1999).is_some());
+}
+
+#[test]
+fn trailing_message_mutated_pops_only_final_message_boundary_when_generation_prompt_follows() {
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    let tpl = concat!(
+        "{%- for m in messages -%}",
+        "{{- '<|s|>' + m.role + '\n' + m.content + '<|e|>\n' -}}{%- mark -%}",
+        "{%- endfor -%}",
+        "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n' -}}{%- endif -%}",
+    );
+    let mut fixture = Fixture::with_template(tpl.as_bytes(), &["<eos>", "<|s|>", "<|e|>"], &[]);
+    for graph in &mut fixture.config.contract.graphs {
+        graph
+            .inputs
+            .retain(|b| !b.buffer.contains("image") && !b.buffer.contains("vision"));
+    }
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    let turn0_msgs = json!([
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "U0"},
+        {"role": "user", "content": "E0"}
+    ]);
+    let turn1_msgs = json!([
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "U0"},
+        {"role": "assistant", "content": "A0"},
+        {"role": "user", "content": "U1"},
+        {"role": "user", "content": "E1"}
+    ]);
+
+    for add_gen in [false, true] {
+        let d0 = decode(
+            Protocol::Chat,
+            json!({"model": "m", "messages": turn0_msgs, "add_generation_prompt": add_gen, "max_tokens": 2}),
+            false,
+        )
+        .unwrap();
+        let d1 = decode(
+            Protocol::Chat,
+            json!({"model": "m", "messages": turn1_msgs, "add_generation_prompt": add_gen, "max_tokens": 2}),
+            false,
+        )
+        .unwrap();
+        let p0 = crate::server::request::prepare_validated_inference_with_prefix(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &d0.request,
+            0,
+            false,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let p1_plain = crate::server::request::prepare_validated_inference_with_prefix(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &d1.request,
+            0,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let p1_mut = crate::server::request::prepare_validated_inference_with_prefix(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &d1.request,
+            0,
+            false,
+            None,
+            p0.prefix.as_ref(),
+            true,
+        )
+        .unwrap();
+        assert!(p1_mut.prompt.preserve_message_anchor);
+        assert!(p1_mut.prompt.defer_uneconomical_anchor);
+        if add_gen {
+            assert_eq!(
+                p1_mut.prompt.message_boundaries.len(),
+                p1_plain.prompt.message_boundaries.len() - 1,
+                "with add_generation_prompt=true, ephemeral trailing boundary must be popped"
+            );
+        } else {
+            assert_eq!(
+                p1_mut.prompt.message_boundaries, p1_plain.prompt.message_boundaries,
+                "with add_generation_prompt=false, durable penultimate boundary must remain"
+            );
+        }
+    }
+}
+
+#[test]
 fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmission() {
     use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind};
     use crate::output::tagged::OutputStart;
@@ -10003,6 +10630,8 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     atem_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
         kind: ReasoningParserKind::RecipientHeaders,
@@ -10088,6 +10717,8 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         tml_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ContentHeaders,
@@ -10380,7 +11011,7 @@ async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envel
         ),
         (
             "/v1/responses",
-            json!({"input": "a", "store": true}),
+            json!({"input": "a", "background": true}),
         ),
         (
             "/v1/messages",
@@ -11274,6 +11905,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
         positions: (0..n).map(|p| [p as i64; 3]).collect(),
         vision_token_indices: vec![-1; n],
         spans: vec![],
+            ..PromptData::default()
     };
 
     // 1. KV preemption after decoding in-vocab feature_token (both with and without checkpoint
@@ -11336,6 +11968,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
                     max_new_tokens: 1,
                     growable_output: false,
                     preserve_message_anchor: false,
+                    cache_write_policy: Default::default(),
                     message_boundaries: vec![],
                     conditioning: vec![],
                     grammar_constrained: false,
@@ -11470,6 +12103,7 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
             positions: vec![[0; 3], [1; 3]],
             vision_token_indices: vec![-1, -1],
             spans: vec![],
+            ..PromptData::default()
         };
         let (mut bad, mut bad_generation) = fixture.incoming_for(vec![1, 2], 4, good_data.clone());
         match kind {
@@ -11533,6 +12167,8 @@ fn chatml_tool_fixture() -> Fixture {
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     fixture
 }
@@ -11851,6 +12487,8 @@ async fn tokenize_matches_prepared_chat_prompt() {
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state_for(fixture, sender, None, &[]);
@@ -11920,6 +12558,8 @@ async fn tokenize_continuation_and_strict_tool_validation() {
     fixture.config.contract.frontend.tools = Some(ToolParser {
         kind: ToolParserKind::QwenCoder, wrapping_newlines: 0,
         tag_separator: String::new(), open: String::new(), close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state_for(fixture, sender, None, &[]);
@@ -15056,7 +15696,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -15065,6 +15705,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -15072,6 +15713,8 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         ids: Default::default(),
         api_key: Some("secret-admin-key".into()),
         videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -15398,7 +16041,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -15407,6 +16050,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -15414,6 +16058,8 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -15663,345 +16309,6 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
 }
 
 #[test]
-fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
-    let fixture = Fixture::new();
-    let (_sender, receiver) = mpsc::channel();
-    let mut worker = fixture.worker(receiver);
-    // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
-    worker.scheduler.set_device_pages(4);
-
-    // Publish an idle checkpoint A (64 tokens = 1 page) occupying device page 0.
-    let spec_a = RequestSpec {
-        prompt: vec![1; 64],
-        message_boundaries: vec![],
-        conditioning: vec![],
-        max_new_tokens: 1,
-        grammar_constrained: false,
-        prompt_logprobs: false,
-        growable_output: false,
-        preserve_message_anchor: false,
-    };
-    let h_a = worker.scheduler.admit(spec_a).unwrap();
-    let init = worker.scheduler.plan().unwrap();
-    worker.scheduler.commit(&init, Fence(1)).unwrap();
-    worker
-        .scheduler
-        .complete(Fence(1), &completion(&worker, &init, 1, None).records, Default::default())
-        .unwrap();
-    let prefill = worker.scheduler.plan().unwrap();
-    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
-    for out in worker
-        .scheduler
-        .complete(
-            Fence(2),
-            &completion(&worker, &prefill, 2, Some(2)).records,
-            Default::default(),
-        )
-        .unwrap()
-    {
-        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
-    }
-    let snap = worker.scheduler.plan().unwrap();
-    worker.scheduler.commit(&snap, Fence(3)).unwrap();
-    worker
-        .scheduler
-        .complete(Fence(3), &completion(&worker, &snap, 3, None).records, Default::default())
-        .unwrap();
-    let cp_a = worker.scheduler.finish(h_a).unwrap().unwrap();
-    assert_eq!(worker.scheduler.free_device_page_count(), 3);
-
-    // Demote A into host VMM so A is resident in host pages [4..16).
-    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
-    assert_eq!(demote.checkpoint, cp_a);
-    worker.scheduler.commit_device_demotion(demote).unwrap();
-    assert_eq!(worker.scheduler.free_device_page_count(), 4);
-
-    // 1. Failed admission (prompt + max_new_tokens > max_sequence_tokens) must NOT migrate anything.
-    let migrated = std::cell::RefCell::new(Vec::new());
-    let invalid_spec = RequestSpec {
-        prompt: vec![1; 128],
-        message_boundaries: vec![],
-        conditioning: vec![],
-        max_new_tokens: 16,
-        grammar_constrained: false,
-        prompt_logprobs: false,
-        growable_output: false,
-        preserve_message_anchor: false,
-    };
-    let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
-        migrated.borrow_mut().extend_from_slice(pairs);
-        Ok(())
-    };
-    assert!(
-        admit_with_checkpoint_accounting(
-            &mut worker.scheduler,
-            invalid_spec,
-            &Default::default(),
-            None,
-            None,
-            Some(&mut migrate),
-        )
-        .is_err()
-    );
-    assert!(
-        migrated.borrow().is_empty(),
-        "failed admission must not mutate VRAM"
-    );
-
-    // 2. Short reply (max_new_tokens == 1 < MIN_PROMOTE_DECODE_TOKENS) skips host->device promotion.
-    let short_hit_spec = RequestSpec {
-        prompt: vec![1; 65],
-        message_boundaries: vec![],
-        conditioning: vec![],
-        max_new_tokens: 1,
-        grammar_constrained: false,
-        prompt_logprobs: false,
-        growable_output: false,
-        preserve_message_anchor: false,
-    };
-    let h_short = admit_with_checkpoint_accounting(
-        &mut worker.scheduler,
-        short_hit_spec,
-        &Default::default(),
-        None,
-        None,
-        Some(&mut migrate),
-    )
-    .unwrap();
-    assert!(
-        migrated.borrow().is_empty(),
-        "short 1-token reply must not promote host pages"
-    );
-    assert_eq!(worker.scheduler.request(h_short).unwrap().reused_prompt_tokens(), 64);
-
-    // 3. While `h_short` is active (even with zero submitted GPU frames!), admitting another
-    // decode-bound prefix hit skips migration so active requests never stall.
-    let concurrent_spec = RequestSpec {
-        prompt: vec![1; 65],
-        message_boundaries: vec![],
-        conditioning: vec![],
-        max_new_tokens: 16,
-        grammar_constrained: false,
-        prompt_logprobs: false,
-        growable_output: false,
-        preserve_message_anchor: false,
-    };
-    let h_concurrent = admit_with_checkpoint_accounting(
-        &mut worker.scheduler,
-        concurrent_spec.clone(),
-        &Default::default(),
-        None,
-        None,
-        Some(&mut migrate),
-    )
-    .unwrap();
-    assert!(
-        migrated.borrow().is_empty(),
-        "concurrent active request must prevent blocking migration"
-    );
-    worker.scheduler.cancel(h_concurrent).unwrap();
-    worker.scheduler.cancel(h_short).unwrap();
-
-    // 4. Once idle, a decode-bound prefix hit promotes cp_a into VRAM AND refreshes the plan so
-    // the admitted request directly references the promoted device pages.
-    let h_promoted = admit_with_checkpoint_accounting(
-        &mut worker.scheduler,
-        concurrent_spec,
-        &Default::default(),
-        None,
-        None,
-        Some(&mut migrate),
-    )
-    .unwrap();
-    assert_eq!(
-        migrated.borrow().len(),
-        1,
-        "idle decode hit must promote host page"
-    );
-    let req = worker.scheduler.request(h_promoted).unwrap();
-    assert_eq!(req.reused_prompt_tokens(), 64);
-    assert!(
-        req.pages().all(|p| p.0 < 4),
-        "refreshed plan must bind newly promoted device VRAM pages"
-    );
-    worker.scheduler.cancel(h_promoted).unwrap();
-}
-
-#[test]
-fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix() {
-    let mut fixture = Fixture::new();
-    fixture.config.limits.max_sequence_tokens = 256;
-    let (_sender, receiver) = mpsc::channel();
-    let mut worker = fixture.worker(receiver);
-    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
-    // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
-    worker.scheduler.set_device_pages(4);
-
-    // Publish session A (64 tokens = 1 page) and demote it to host VMM.
-    let h_a = worker
-        .scheduler
-        .admit(RequestSpec {
-            prompt: vec![1; 64],
-            message_boundaries: vec![],
-            conditioning: vec![],
-            max_new_tokens: 1,
-            grammar_constrained: false,
-            prompt_logprobs: false,
-            growable_output: false,
-            preserve_message_anchor: false,
-        })
-        .unwrap();
-    let init = worker.scheduler.plan().unwrap();
-    worker.scheduler.commit(&init, Fence(1)).unwrap();
-    worker
-        .scheduler
-        .complete(Fence(1), &completion(&worker, &init, 1, None).records, Default::default())
-        .unwrap();
-    let prefill = worker.scheduler.plan().unwrap();
-    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
-    for out in worker
-        .scheduler
-        .complete(
-            Fence(2),
-            &completion(&worker, &prefill, 2, Some(2)).records,
-            Default::default(),
-        )
-        .unwrap()
-    {
-        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
-    }
-    let snap = worker.scheduler.plan().unwrap();
-    worker.scheduler.commit(&snap, Fence(3)).unwrap();
-    worker
-        .scheduler
-        .complete(Fence(3), &completion(&worker, &snap, 3, None).records, Default::default())
-        .unwrap();
-    let _cp_a = worker.scheduler.finish(h_a).unwrap().unwrap();
-    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
-    worker.scheduler.commit_device_demotion(demote).unwrap();
-
-    // Publish unrelated session B (128 tokens = 2 pages) into device VRAM [0..2), leaving 2 free.
-    let h_b = worker
-        .scheduler
-        .admit(RequestSpec {
-            prompt: vec![2; 128],
-            message_boundaries: vec![],
-            conditioning: vec![],
-            max_new_tokens: 1,
-            grammar_constrained: false,
-            prompt_logprobs: false,
-            growable_output: false,
-            preserve_message_anchor: false,
-        })
-        .unwrap();
-    let init_b = worker.scheduler.plan().unwrap();
-    worker.scheduler.commit(&init_b, Fence(4)).unwrap();
-    worker
-        .scheduler
-        .complete(Fence(4), &completion(&worker, &init_b, 4, None).records, Default::default())
-        .unwrap();
-    let prefill_b = worker.scheduler.plan().unwrap();
-    worker.scheduler.commit(&prefill_b, Fence(5)).unwrap();
-    let mut fence = 5u64;
-    let mut emitted = worker
-        .scheduler
-        .complete(
-            Fence(fence),
-            &completion(&worker, &prefill_b, fence, None).records,
-            Default::default(),
-        )
-        .unwrap();
-    for out in emitted.drain(..) {
-        worker.scheduler.published_output(out.request, Fence(fence)).unwrap();
-    }
-    let prefill_b2 = worker.scheduler.plan().unwrap();
-    fence += 1;
-    worker.scheduler.commit(&prefill_b2, Fence(fence)).unwrap();
-    for out in worker
-        .scheduler
-        .complete(
-            Fence(fence),
-            &completion(&worker, &prefill_b2, fence, Some(2)).records,
-            Default::default(),
-        )
-        .unwrap()
-    {
-        worker.scheduler.published_output(out.request, Fence(fence)).unwrap();
-    }
-    let snap_b = worker.scheduler.plan().unwrap();
-    fence += 1;
-    worker.scheduler.commit(&snap_b, Fence(fence)).unwrap();
-    worker
-        .scheduler
-        .complete(Fence(fence), &completion(&worker, &snap_b, fence, None).records, Default::default())
-        .unwrap();
-    let _cp_b = worker.scheduler.finish(h_b).unwrap().unwrap();
-    assert_eq!(worker.scheduler.free_device_page_count(), 2);
-
-    // Incoming request matches A at 64 tokens in host VMM AND hits Selene at 128 tokens
-    // (+1 inbound page + 1 tail page + 1 promoted host page = 3 device pages needed).
-    // Because only 2 device pages are free, tiering must demote 1 page from B and promote A's page.
-    let tokens = vec![1; 128];
-    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-    history.append(&tokens, &[]).unwrap();
-    let mut hit = host_hit(&history, 128);
-    hit.pages = 1;
-    let mut store = FakeStore::new(Some(hit));
-    let mut migrated = Vec::new();
-    let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
-        migrated.extend_from_slice(pairs);
-        Ok(())
-    };
-    let spec = RequestSpec {
-        prompt: tokens,
-        message_boundaries: vec![],
-        conditioning: vec![],
-        max_new_tokens: 16,
-        grammar_constrained: false,
-        prompt_logprobs: false,
-        growable_output: false,
-        preserve_message_anchor: false,
-    };
-    let mut restore_wait = RestoreWait::default();
-    let mut row_latency = RowRestoreLatency::default();
-    let result = admit_with_host_store(
-        &mut worker.scheduler,
-        &mut store,
-        HostAdmissionProbe {
-            spec,
-            prefill_spans: &[],
-            conditioned_images: &[],
-            core_parameters: &Default::default(),
-            cache_salt: None,
-            pool_lookup: None,
-            queued_plan: None,
-            plan_refreshed: false,
-            accounting: None,
-        },
-        1.0,
-        &mut row_latency,
-        &fixture.metrics,
-        &mut restore_wait,
-        Some(&mut migrate),
-    )
-    .unwrap();
-    let HostAdmission::Admitted(handle, Some(crate::offload::LookupOutcome::Admitted)) = result
-    else {
-        panic!("expected Selene inbound admission");
-    };
-    // 1 setup demotion (session A) + 1 admission-time demotion (session B) = 2 total.
-    assert_eq!(worker.scheduler.stats().device_pages_demoted, 2);
-    assert_eq!(worker.scheduler.stats().device_pages_promoted, 1);
-    // Inbound restore ticket pages must land in device VRAM [0..4).
-    assert_eq!(store.fetched.len(), 1);
-    assert!(
-        store.fetched[0].1.pages.iter().all(|p| p.0 < 4),
-        "Selene inbound pages should allocate in device VRAM after demotion"
-    );
-    worker.scheduler.cancel(handle).unwrap();
-}
-
-#[test]
 fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags_leaked_work() {
     struct UndrainedMock(bool);
 
@@ -16201,7 +16508,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model: model.clone(),
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -16215,6 +16522,8 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16230,6 +16539,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     let idle_state = state.clone();
@@ -16516,7 +16826,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model: model.clone(),
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -16530,6 +16840,8 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16545,6 +16857,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -16697,7 +17010,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -16711,6 +17024,8 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16726,6 +17041,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         shutdown_tx,
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     tokio::time::timeout(
@@ -16999,7 +17315,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -17013,6 +17329,8 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -17028,6 +17346,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -17608,7 +17927,7 @@ impl ControlledWakeHarness {
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
                 model: model.clone(),
-                grammar: Arc::new(grammar),
+                grammar: Some(Arc::new(grammar)),
             },
             capabilities,
             frontend: Arc::new(fixture.frontend),
@@ -17622,6 +17941,8 @@ impl ControlledWakeHarness {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -17637,6 +17958,7 @@ impl ControlledWakeHarness {
             shutdown_tx: shutdown_tx.clone(),
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
 
         let router = super::super::router(state.clone(), &[], 65536);
@@ -18822,6 +19144,8 @@ async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let tok = |text: &str| fixture.frontend.tokenizer().token_to_id(text).unwrap();
         let c0_samples = [
@@ -19448,13 +19772,13 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let h1 = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
         spec_publish,
         &Default::default(),
         Some("salt-a"),
-        None,
         None,
     )
     .unwrap();
@@ -19503,6 +19827,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let plan_same = worker
         .scheduler
@@ -19554,4 +19879,951 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
     assert!(lookup_hit(&mut store_worker, Some("tenant-a")));
     assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
     assert!(!lookup_hit(&mut store_worker, None));
+}
+
+#[test]
+fn async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_load() {
+    use crate::execution::kv_migration::{KvMigrationOutcome, KvMigrationStart};
+    use crate::offload::OffloadPriority;
+
+    struct AsyncKvExecutor {
+        manifest: ExecutionManifest,
+        outstanding_frames: usize,
+        started: Vec<(Vec<(crate::cache::PageId, crate::cache::PageId)>, OffloadPriority, Fence)>,
+        pending: bool,
+        ready: bool,
+    }
+
+    impl RuntimeExecutor for AsyncKvExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(100))
+        }
+        fn submit_step(
+            &mut self,
+            _graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(Some(Fence(100)))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.outstanding_frames
+        }
+        fn has_copy_gate(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn supports_kv_page_migration(&self) -> bool {
+            true
+        }
+        fn start_kv_migration(
+            &mut self,
+            pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+            priority: OffloadPriority,
+            required_fence: Fence,
+        ) -> Result<KvMigrationStart> {
+            assert!(!self.pending, "overlapping migration submitted");
+            self.started.push((pairs.to_vec(), priority, required_fence));
+            self.pending = true;
+            self.ready = false;
+            Ok(KvMigrationStart::Pending)
+        }
+        fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+            if self.pending && self.ready {
+                self.pending = false;
+                return Ok(Some(KvMigrationOutcome::ok()));
+            }
+            Ok(None)
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown { drained: true, error: None }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 512;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
+    worker.scheduler.set_device_pages(4);
+
+    // Publish cold session A (64 tokens = 1 page) and demote it to host VMM.
+    let mut fence = 1u64;
+    let mut publish_req = |worker: &mut Worker<'_>, tok: u32, len: usize| -> crate::cache::CheckpointId {
+        let h = worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: vec![tok; len],
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
+            })
+            .unwrap();
+        let init = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&init, Fence(fence)).unwrap();
+        worker
+            .scheduler
+            .complete(Fence(fence), &completion(worker, &init, fence, None).records, Default::default())
+            .unwrap();
+        fence += 1;
+        let prefill = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&prefill, Fence(fence)).unwrap();
+        for out in worker
+            .scheduler
+            .complete(
+                Fence(fence),
+                &completion(worker, &prefill, fence, Some(2)).records,
+                Default::default(),
+            )
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, Fence(fence)).unwrap();
+        }
+        fence += 1;
+        let snap = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&snap, Fence(fence)).unwrap();
+        worker
+            .scheduler
+            .complete(Fence(fence), &completion(worker, &snap, fence, None).records, Default::default())
+            .unwrap();
+        fence += 1;
+        worker.scheduler.finish(h).unwrap().unwrap()
+    };
+
+    let cp_a = publish_req(&mut worker, 1, 64);
+    let demote_a = worker.scheduler.begin_device_demotion(1).unwrap().unwrap();
+    assert_eq!(demote_a.checkpoint, cp_a);
+    worker.scheduler.commit_device_demotion(demote_a).unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 4);
+
+    // Publish 3 cold single-page sessions in VRAM (`free_device == 1`) and admit an active
+    // decoding request C taking the last device page (`free_device == 0` -> below 10% watermark)
+    // with 2 GPU frames simulated in flight (`outstanding_frames == 2`).
+    let cp_b1 = publish_req(&mut worker, 7, 64);
+    let cp_b2 = publish_req(&mut worker, 8, 64);
+    let cp_b3 = publish_req(&mut worker, 11, 64);
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+    let active_c = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![9; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+
+    let mut exec = AsyncKvExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        outstanding_frames: 2,
+        started: Vec::new(),
+        pending: false,
+        ready: false,
+    };
+
+    // 0. Below the watermark with free host pages but every device checkpoint pinned, an
+    //    attempt finds no batch. While frames are in flight and the worker makes no progress,
+    //    later attempts skip the prefix-tree scan even once the pins drop; the next progressing
+    //    loop iteration clears the exhaustion and demotion starts.
+    for cp in [cp_b1, cp_b2, cp_b3] {
+        worker.scheduler.pin_checkpoint(cp).unwrap();
+    }
+    assert!(!worker.maybe_start_proactive_demotion(&mut exec).unwrap());
+    for cp in [cp_b1, cp_b2, cp_b3] {
+        worker.scheduler.unpin_checkpoint(cp).unwrap();
+    }
+    assert!(
+        !worker.maybe_start_proactive_demotion(&mut exec).unwrap() && exec.started.is_empty(),
+        "proactive demotion rescanned the prefix tree without worker progress"
+    );
+    worker.proactive_demotion_exhausted = false;
+
+    // 1. Proactive background demotion runs at OffloadPriority::Background EVEN WHILE active_c
+    //    is decoding and 2 frames are outstanding (`outstanding() == 2`).
+    assert!(worker.maybe_start_proactive_demotion(&mut exec).unwrap());
+    assert_eq!(exec.started.len(), 1);
+    assert_eq!(exec.started[0].1, OffloadPriority::Background);
+    assert!(exec.started[0].0.iter().all(|&(src, dst)| src.0 < 4 && dst.0 >= 4));
+    assert!(worker.kv_migration.is_some());
+    assert!(!worker.poll_kv_migration(&mut exec).unwrap());
+
+    // Complete background demotion event -> frees 1 device VRAM page with zero decode drain.
+    exec.ready = true;
+    assert!(worker.poll_kv_migration(&mut exec).unwrap());
+    assert!(worker.kv_migration.is_none());
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+
+    // 2. Returning multi-turn hit on session A needs 2 device pages (1 promoted + 1 tail).
+    //    First admit_waiting starts non-blocking Urgent demotion (freeing page 2) while
+    //    active_c + 2 frames remain in flight.
+    let (incoming_a, _gen_a) = fixture.incoming(vec![1; 65], 16);
+    worker.pending.push_back(incoming_a);
+
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::KvMigration)));
+    let urgent_demote = exec.started.last().unwrap();
+    assert_eq!(urgent_demote.1, OffloadPriority::Urgent);
+    assert!(urgent_demote.0.iter().all(|&(src, dst)| src.0 < 4 && dst.0 >= 4));
+
+    exec.ready = true;
+    assert!(worker.poll_kv_migration(&mut exec).unwrap());
+    assert_eq!(worker.scheduler.free_device_page_count(), 2);
+
+    // 3. Second admit_waiting starts non-blocking Urgent promotion of cp_a from host -> device.
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::KvMigration)));
+    let urgent_promote = exec.started.last().unwrap();
+    assert_eq!(urgent_promote.1, OffloadPriority::Urgent);
+    assert!(urgent_promote.0.iter().all(|&(src, dst)| src.0 >= 4 && dst.0 < 4));
+
+    // Completing the async promotion unblocks incoming_a and admits it on promoted VRAM pages.
+    exec.ready = true;
+    assert!(worker.poll_kv_migration(&mut exec).unwrap());
+    assert!(worker.pending[0].blocked.is_none());
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.scheduler.active_request_count(), 2);
+    let promoted_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|a| a.request)
+        .find(|&h| h != active_c)
+        .expect("returning session A must be admitted");
+    let promoted_req = worker.scheduler.request(promoted_handle).unwrap();
+    assert_eq!(promoted_req.reused_prompt_tokens(), 64);
+    assert!(
+        promoted_req.pages().all(|p| p.0 < 4),
+        "returning session A must bind promoted VRAM pages under continuous active load"
+    );
+    worker.scheduler.cancel(promoted_handle).unwrap();
+    worker.scheduler.cancel(active_c).unwrap();
+}
+
+
+#[test]
+fn prefix_promotion_keeps_full_generation_writable_under_shared_host_kv() {
+    use crate::execution::kv_migration::{KvMigrationOutcome, KvMigrationStart};
+    use crate::offload::OffloadPriority;
+
+    struct RecordingMigrationExecutor {
+        manifest: ExecutionManifest,
+        started: Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
+    }
+    impl RuntimeExecutor for RecordingMigrationExecutor {
+        fn manifest(&self) -> &ExecutionManifest { &self.manifest }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool { true }
+        fn next_fence(&self) -> Result<Fence> { Ok(Fence(100)) }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(Some(Fence(100)))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> { Ok(None) }
+        fn park(&self) -> bool { false }
+        fn outstanding(&self) -> usize { 0 }
+        fn has_copy_gate(&self) -> bool { true }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn supports_kv_page_migration(&self) -> bool { true }
+        fn start_kv_migration(
+            &mut self,
+            pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+            _: OffloadPriority,
+            _: Fence,
+        ) -> Result<KvMigrationStart> {
+            self.started.push(pairs.to_vec());
+            Ok(KvMigrationStart::Pending)
+        }
+        fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> { Ok(None) }
+        fn close(&mut self) -> Shutdown { Shutdown { drained: true, error: None } }
+    }
+
+    // 16 pages with device pages [0..4). A one-page prefix sits in the host tier, and a
+    // returning growable request (65 prompt tokens, 192 new tokens) needs every device page
+    // for its full generation (257 tokens span 5 pages, one of them the cached prefix).
+    let promotions = |shared_host_kv: bool| {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_sequence_tokens = 512;
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        worker.scheduler.set_device_pages(4);
+        worker.scheduler.set_shared_host_kv(shared_host_kv);
+        let h = worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: vec![1; 64],
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
+            })
+            .unwrap();
+        let init = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&init, Fence(1)).unwrap();
+        worker
+            .scheduler
+            .complete(Fence(1), &completion(&worker, &init, 1, None).records, Default::default())
+            .unwrap();
+        let prefill = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&prefill, Fence(2)).unwrap();
+        for out in worker
+            .scheduler
+            .complete(Fence(2), &completion(&worker, &prefill, 2, Some(2)).records, Default::default())
+            .unwrap()
+        {
+            worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+        }
+        let snap = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&snap, Fence(3)).unwrap();
+        worker
+            .scheduler
+            .complete(Fence(3), &completion(&worker, &snap, 3, None).records, Default::default())
+            .unwrap();
+        worker.scheduler.finish(h).unwrap().unwrap();
+        let demote = worker.scheduler.begin_device_demotion(1).unwrap().unwrap();
+        worker.scheduler.commit_device_demotion(demote).unwrap();
+        assert_eq!(worker.scheduler.free_device_page_count(), 4);
+
+        let mut exec = RecordingMigrationExecutor {
+            manifest: crate::model::testing::manifest(&fixture.config),
+            started: Vec::new(),
+        };
+        let (incoming, _generation) = fixture.incoming(vec![1; 65], 192);
+        worker.pending.push_back(incoming);
+        worker.admit_waiting(Some(&mut exec)).unwrap();
+        let started = exec.started.len();
+        if started == 0 {
+            // Without promotion the request is admitted against the host-resident prefix.
+            assert!(worker.pending.is_empty());
+            let request = worker.active.iter().flatten().next().unwrap().request;
+            let live = worker.scheduler.request(request).unwrap();
+            assert_eq!(live.reused_prompt_tokens(), 64);
+            assert!(live.pages().take(1).all(|p| p.0 >= 4));
+        } else {
+            assert!(exec.started[0].iter().all(|&(src, dst)| src.0 >= 4 && dst.0 < 4));
+        }
+        started
+    };
+
+    // Host pages are writable, so promotion only has to leave the initial reservation free.
+    assert_eq!(promotions(false), 1);
+    // Writable pages are restricted to device VRAM: promoting the prefix would leave fewer
+    // writable pages than the requested generation needs, so the prefix stays in host memory.
+    assert_eq!(promotions(true), 0);
+}
+
+#[test]
+fn worker_poll_kv_migration_transport_err_cleans_up_in_flight_state_and_pins() {
+    use crate::execution::kv_migration::{KvMigrationOutcome, KvMigrationStart};
+    use crate::offload::OffloadPriority;
+    struct FailingMigrationExecutor {
+        manifest: ExecutionManifest,
+    }
+    impl RuntimeExecutor for FailingMigrationExecutor {
+        fn manifest(&self) -> &ExecutionManifest { &self.manifest }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool { true }
+        fn next_fence(&self) -> Result<Fence> { Ok(Fence(100)) }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> { Ok(None) }
+        fn park(&self) -> bool { false }
+        fn outstanding(&self) -> usize { 0 }
+        fn has_copy_gate(&self) -> bool { false }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn supports_kv_page_migration(&self) -> bool { true }
+        fn start_kv_migration(
+            &mut self,
+            _: &[(crate::cache::PageId, crate::cache::PageId)],
+            _: OffloadPriority,
+            _: Fence,
+        ) -> Result<KvMigrationStart> {
+            Ok(KvMigrationStart::Pending)
+        }
+        fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+            Err(crate::Error::execution(
+                crate::ExecutionError::Worker,
+                "injected migration transport deadline error",
+            ))
+        }
+        fn close(&mut self) -> Shutdown { Shutdown { drained: true, error: None } }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 512;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(4);
+    let mut exec = FailingMigrationExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+    };
+
+    // Publish 1 idle checkpoint on device page 0.
+    let h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![11; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let init = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init, Fence(1)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(1), &completion(&worker, &init, 1, None).records, Default::default())
+        .unwrap();
+    let pf = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&pf, Fence(2)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(Fence(2), &completion(&worker, &pf, 2, Some(7)).records, Default::default())
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&snap, Fence(3)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(3), &completion(&worker, &snap, 3, None).records, Default::default())
+        .unwrap();
+    let cp = worker.scheduler.finish(h).unwrap().unwrap();
+
+    // Start an async demotion batch (pinning `cp` and reserving a host destination).
+    let batch = worker
+        .scheduler
+        .begin_device_demotion_batch_excluding(1, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(worker.scheduler.cache().checkpoint(cp).unwrap().pin_count(), 1);
+    worker.kv_migration = Some(InFlightKvMigration::Demotion {
+        batch,
+        priority: OffloadPriority::Urgent,
+    });
+    let (mut blocked_inc, _g2) = fixture.incoming(vec![22; 64], 1);
+    blocked_inc.blocked = Some(AdmissionBlock::KvMigration);
+    worker.pending.push_back(blocked_inc);
+
+    // Transport error during poll_kv_migration must clean up `kv_migration`, clear
+    // `AdmissionBlock::KvMigration`, and unpin `cp` (without returning unconfirmed dst).
+    assert!(worker.poll_kv_migration(&mut exec).is_err());
+    assert!(worker.kv_migration.is_none());
+    assert!(worker.pending[0].blocked.is_none());
+    assert_eq!(worker.scheduler.cache().checkpoint(cp).unwrap().pin_count(), 0);
+}
+
+#[test]
+fn concurrent_sibling_prefix_hit_defers_during_shared_ancestor_promotion() {
+    use crate::execution::kv_migration::{KvMigrationOutcome, KvMigrationStart};
+    use crate::offload::OffloadPriority;
+    struct ManualMigrationExecutor {
+        manifest: ExecutionManifest,
+        pending: bool,
+        ready: bool,
+    }
+    impl RuntimeExecutor for ManualMigrationExecutor {
+        fn manifest(&self) -> &ExecutionManifest { &self.manifest }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool { true }
+        fn next_fence(&self) -> Result<Fence> { Ok(Fence(100)) }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> { Ok(None) }
+        fn park(&self) -> bool { false }
+        fn outstanding(&self) -> usize { 0 }
+        fn has_copy_gate(&self) -> bool { false }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn supports_kv_page_migration(&self) -> bool { true }
+        fn start_kv_migration(
+            &mut self,
+            _: &[(crate::cache::PageId, crate::cache::PageId)],
+            _: OffloadPriority,
+            _: Fence,
+        ) -> Result<KvMigrationStart> {
+            self.pending = true;
+            self.ready = false;
+            Ok(KvMigrationStart::Pending)
+        }
+        fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+            if self.pending && self.ready {
+                self.pending = false;
+                Ok(Some(KvMigrationOutcome::ok()))
+            } else {
+                Ok(None)
+            }
+        }
+        fn close(&mut self) -> Shutdown { Shutdown { drained: true, error: None } }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 512;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    worker.scheduler.set_device_pages(4);
+    let mut exec = ManualMigrationExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        pending: false,
+        ready: false,
+    };
+
+    // Build shared root prefix checkpoint C_root (64 tokens, 1 page) and two sibling leaves:
+    // C_a ([1; 64] + [2; 64]) and C_b ([1; 64] + [3; 64]).
+    let mut next_fence = 1u64;
+    let mut publish_prompt = |worker: &mut Worker<'_>, tokens: Vec<u32>| -> crate::cache::CheckpointId {
+        let total = tokens.len() as u64;
+        let h = worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: tokens,
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
+            })
+            .unwrap();
+        while let Some(plan) = worker.scheduler.plan() {
+            let f = Fence(next_fence);
+            next_fence += 1;
+            worker.scheduler.commit(&plan, f).unwrap();
+            match plan.kind {
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                    let recs = completion(worker, &plan, f.0, None).records;
+                    worker.scheduler.complete(f, &recs, Default::default()).unwrap();
+                }
+                GraphKind::Prefill => {
+                    let lane = &plan.lanes[0];
+                    let end = lane.start_position + lane.tokens as u64;
+                    let tok = (end == total).then_some(9);
+                    let recs = completion(worker, &plan, f.0, tok).records;
+                    for out in worker.scheduler.complete(f, &recs, Default::default()).unwrap() {
+                        worker.scheduler.published_output(out.request, f).unwrap();
+                    }
+                }
+                other => panic!("unexpected graph kind {other:?}"),
+            }
+        }
+        worker.scheduler.finish(h).unwrap().unwrap()
+    };
+
+    let cp_root = publish_prompt(&mut worker, vec![1; 64]);
+    let mut p_a = vec![1; 64];
+    p_a.extend(vec![2; 64]);
+    let cp_a = publish_prompt(&mut worker, p_a.clone());
+    let mut p_b = vec![1; 64];
+    p_b.extend(vec![3; 64]);
+    let cp_b = publish_prompt(&mut worker, p_b.clone());
+    assert!(worker.scheduler.checkpoint_has_ancestor(cp_a, cp_root));
+    assert!(worker.scheduler.checkpoint_has_ancestor(cp_b, cp_root));
+
+    // Demote all 3 idle checkpoints (leaves first, then shared ancestor C_root) onto host tier
+    // so both siblings share a host-resident ancestor C_root.
+    let demote_batch = worker
+        .scheduler
+        .begin_device_demotion_batch_excluding(3, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        worker
+            .scheduler
+            .commit_device_demotion_batch_lenient(demote_batch)
+            .unwrap(),
+        3
+    );
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(cp_root)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .all(|p| p.0 >= 4),
+        "C_root must reside on host tier before concurrent sibling promotion"
+    );
+
+    // Enqueue request hitting sibling A (starts async promotion of C_root) AND concurrent
+    // request hitting sibling B (same ancestor C_root, different leaf cp_b != cp_a).
+    let mut turn_a = p_a;
+    turn_a.push(99);
+    let mut turn_b = p_b;
+    turn_b.push(98);
+    let (inc_a, _ga) = fixture.incoming(turn_a, 16);
+    let (inc_b, _gb) = fixture.incoming(turn_b, 16);
+    worker.pending.push_back(inc_a);
+    worker.pending.push_back(inc_b);
+
+    // admit_waiting starts one promotion batch covering C_root and C_a for sibling A and MUST
+    // ALSO defer sibling B instead of admitting sibling B and pinning C_root (which would make
+    // the lenient commit skip C_root).
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert_eq!(worker.pending.len(), 2);
+    assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::KvMigration)));
+    assert!(matches!(worker.pending[1].blocked, Some(AdmissionBlock::KvMigration)));
+    let Some(InFlightKvMigration::Promotion { batch, .. }) = &worker.kv_migration else {
+        panic!("expected an in-flight promotion batch");
+    };
+    let promoted: Vec<_> = batch.plans.iter().map(|plan| plan.checkpoint).collect();
+    assert_eq!(promoted, vec![cp_root, cp_a]);
+    assert!(worker.scheduler.cache().checkpoint(cp_root).unwrap().pin_count() > 0);
+
+    // Completing the batch moves C_root and C_a back onto device VRAM without a skipped plan.
+    exec.ready = true;
+    assert!(worker.poll_kv_migration(&mut exec).unwrap());
+    assert_eq!(worker.scheduler.stats().device_pages_promoted, 2);
+    for cp in [cp_root, cp_a] {
+        assert!(
+            worker
+                .scheduler
+                .cache()
+                .checkpoint(cp)
+                .unwrap()
+                .tail_pages()
+                .iter()
+                .all(|p| p.0 < 4),
+            "promoted chain must commit to device VRAM without sibling pin abort"
+        );
+    }
+}
+
+#[test]
+fn async_kv_migration_budgets_host_store_inbound_pages_before_restore_admission() {
+    use crate::execution::kv_migration::{KvMigrationOutcome, KvMigrationStart};
+    use crate::offload::OffloadPriority;
+    struct ManualMigrationExecutor {
+        manifest: ExecutionManifest,
+        pending: bool,
+        ready: bool,
+    }
+    impl RuntimeExecutor for ManualMigrationExecutor {
+        fn manifest(&self) -> &ExecutionManifest { &self.manifest }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool { true }
+        fn next_fence(&self) -> Result<Fence> { Ok(Fence(100)) }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> { Ok(None) }
+        fn park(&self) -> bool { false }
+        fn outstanding(&self) -> usize { 0 }
+        fn has_copy_gate(&self) -> bool { false }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn supports_kv_page_migration(&self) -> bool { true }
+        fn start_kv_migration(
+            &mut self,
+            _: &[(crate::cache::PageId, crate::cache::PageId)],
+            priority: OffloadPriority,
+            _: Fence,
+        ) -> Result<KvMigrationStart> {
+            assert!(!self.pending, "overlapping migration submitted");
+            assert_eq!(priority, OffloadPriority::Urgent);
+            self.pending = true;
+            self.ready = false;
+            Ok(KvMigrationStart::Pending)
+        }
+        fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+            if self.pending && self.ready {
+                self.pending = false;
+                Ok(Some(KvMigrationOutcome::ok()))
+            } else {
+                Ok(None)
+            }
+        }
+        fn close(&mut self) -> Shutdown { Shutdown { drained: true, error: None } }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
+    worker.scheduler.set_device_pages(4);
+    let mut exec = ManualMigrationExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        pending: false,
+        ready: false,
+    };
+
+    let mut next_fence = 1u64;
+    let mut publish_prompt = |worker: &mut Worker<'_>, tokens: Vec<u32>| -> crate::cache::CheckpointId {
+        let total = tokens.len() as u64;
+        let h = worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: tokens,
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
+            })
+            .unwrap();
+        while let Some(plan) = worker.scheduler.plan() {
+            let f = Fence(next_fence);
+            next_fence += 1;
+            worker.scheduler.commit(&plan, f).unwrap();
+            match plan.kind {
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                    let recs = completion(worker, &plan, f.0, None).records;
+                    worker.scheduler.complete(f, &recs, Default::default()).unwrap();
+                }
+                GraphKind::Prefill => {
+                    let lane = &plan.lanes[0];
+                    let end = lane.start_position + lane.tokens as u64;
+                    let tok = (end == total).then_some(9);
+                    let recs = completion(worker, &plan, f.0, tok).records;
+                    for out in worker.scheduler.complete(f, &recs, Default::default()).unwrap() {
+                        worker.scheduler.published_output(out.request, f).unwrap();
+                    }
+                }
+                other => panic!("unexpected graph kind {other:?}"),
+            }
+        }
+        worker.scheduler.finish(h).unwrap().unwrap()
+    };
+
+    // Session A (64 tokens, 1 page) lives in host VMM; unrelated session B (128 tokens,
+    // 2 pages) occupies device VRAM, leaving 2 free device pages.
+    let cp_a = publish_prompt(&mut worker, vec![1; 64]);
+    let demote_a = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
+    assert_eq!(demote_a.checkpoint, cp_a);
+    worker.scheduler.commit_device_demotion(demote_a).unwrap();
+    let cp_b = publish_prompt(&mut worker, vec![2; 128]);
+    assert_eq!(worker.scheduler.free_device_page_count(), 2);
+
+    // The incoming request hits A at 64 tokens in host VMM and the host store at 128 tokens
+    // with one KV page, so admission needs 1 inbound + 1 tail + 1 promoted = 3 device pages.
+    let tokens = vec![1; 128];
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&tokens, &[]).unwrap();
+    let mut hit = host_hit(&history, 128);
+    hit.pages = 1;
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+    let (incoming, _generation) = fixture.incoming(tokens, 16);
+    worker.pending.push_back(incoming);
+
+    // The planner first demotes one of B's device pages, covering the inbound page.
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::KvMigration)));
+    let Some(InFlightKvMigration::Demotion { batch, .. }) = &worker.kv_migration else {
+        panic!("expected an in-flight demotion");
+    };
+    assert_eq!(batch.plans.len(), 1);
+    assert_eq!(batch.plans[0].checkpoint, cp_b);
+    assert_eq!(batch.pairs.len(), 1);
+    assert!(batch.pairs.iter().all(|&(src, dst)| src.0 < 4 && dst.0 >= 4));
+    exec.ready = true;
+    assert!(worker.poll_kv_migration(&mut exec).unwrap());
+    assert!(worker.pending[0].blocked.is_none());
+    assert_eq!(worker.scheduler.free_device_page_count(), 3);
+
+    // With inbound and tail pages reserved, the remaining device page promotes A.
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::KvMigration)));
+    let Some(InFlightKvMigration::Promotion { batch, .. }) = &worker.kv_migration else {
+        panic!("expected an in-flight promotion");
+    };
+    let promoted: Vec<_> = batch.plans.iter().map(|plan| plan.checkpoint).collect();
+    assert_eq!(promoted, vec![cp_a]);
+    assert!(batch.pairs.iter().all(|&(src, dst)| src.0 >= 4 && dst.0 < 4));
+    exec.ready = true;
+    assert!(worker.poll_kv_migration(&mut exec).unwrap());
+    assert_eq!(worker.scheduler.free_device_page_count(), 2);
+
+    // The request now admits with the host-store restore, and every page it writes
+    // (ticket and reservation) lies in device VRAM.
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(worker.pending.is_empty());
+    assert!(worker.kv_migration.is_none());
+    assert_eq!(worker.scheduler.stats().device_pages_demoted, 2);
+    assert_eq!(worker.scheduler.stats().device_pages_promoted, 1);
+    let active = worker.active.iter().flatten().next().expect("request must be admitted");
+    assert_eq!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::Admitted)
+    );
+    // Reuse covers the promoted 64-token checkpoint plus the 64 restored tokens.
+    let live = worker.scheduler.request(active.request).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 128);
+    assert!(live.pages().all(|p| p.0 < 4));
+    let store = fake_store(&mut worker);
+    assert_eq!(store.fetched.len(), 1);
+    assert!(
+        store.fetched[0].1.pages.iter().all(|p| p.0 < 4),
+        "host-store inbound pages must land in device VRAM"
+    );
+}
+
+#[test]
+fn cache_write_policy_controls_fanout_gpu_and_host_store_offload() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    // 1. NoStore requests arriving in the same batch are not elected as fan-out leaders
+    //    and store nothing in GPU or MemoryStore.
+    let fixture = Fixture::new();
+    let (tx, rx) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, rx);
+    worker.attach_store(Some(Box::new(two_prompt_store(fixture.config.identity))));
+    let (mut ns1, _g1) = fixture.incoming(vec![11u32; 64], 2);
+    let (mut ns2, _g2) = fixture.incoming(vec![11u32; 64], 2);
+    ns1.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    ns2.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    worker.enqueue(vec![ns1, ns2]);
+    assert!(
+        worker
+            .pending
+            .iter()
+            .all(|req| req.fanout_leader.is_none() && req.blocked.is_none()),
+        "NoStore requests must not form a fan-out leader/follower group"
+    );
+    let _ = tx;
+
+    // 2. Populate MemoryStore with an unrestricted request, then verify a fresh worker
+    //    (cold GPU VRAM) receiving a NoStore request skips host-store inbound restore
+    //    without creating a GPU checkpoint.
+    let store_fixture = Fixture::new();
+    let (store_tx, store_rx) = mpsc::channel();
+    let mut store_worker = prompt_capture_worker(&store_fixture, store_rx);
+    store_worker.attach_store(Some(Box::new(two_prompt_store(
+        store_fixture.config.identity,
+    ))));
+    let (default_in, _default_gen) = store_fixture.incoming(vec![19u32; 64], 2);
+    let (default_follow, _default_follow_gen) = store_fixture.incoming(vec![19u32; 64], 2);
+    store_worker.enqueue(vec![default_in, default_follow]);
+    assert!(store_worker.pending[0].fanout_leader.is_some());
+    assert!(store_worker.pending[1].is_group_follower());
+    let _ = store_tx;
+
+    assert_eq!(store_worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut store_worker, GraphKind::Init, 1, None);
+    advance(&mut store_worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut store_worker, GraphKind::Snapshot, 3, None);
+    assert!(store_worker.service_store().unwrap());
+    assert!(store_worker.service_store().unwrap());
+
+    let mut history = crate::cache::PrefixHistory::new(store_fixture.config.identity);
+    history.append(&[19u32; 64], &[]).unwrap();
+    assert!(
+        store_worker
+            .store
+            .as_mut()
+            .unwrap()
+            .lookup(&history, 0, 65)
+            .is_some_and(|hit| Some(hit.key) == history.key_at(64)),
+        "Unrestricted request must populate MemoryStore"
+    );
+
+    let store = store_worker.store.take();
+    let (_cold_tx, cold_rx) = mpsc::channel();
+    let mut cold_worker = prompt_capture_worker(&store_fixture, cold_rx);
+    cold_worker.attach_store(store);
+    let (mut ns_cold, _ns_gen) = store_fixture.incoming(vec![19u32; 64], 2);
+    ns_cold.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    cold_worker.enqueue(vec![ns_cold]);
+    assert_eq!(cold_worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(
+        !cold_worker.scheduler.has_inbound_waiting(),
+        "NoStore must not start a host-store inbound restore"
+    );
+    assert_eq!(cold_worker.scheduler.stats().cached_checkpoints, 0);
+
+    // 3. Mixed batch [Default leader, NoStore follower]: the NoStore follower joins behind
+    //    the identical unrestricted leader, unblocks once the leader captures its prompt-end
+    //    GPU checkpoint, and reuses that GPU checkpoint without hitting inbound-restore errors.
+    let mixed_fixture = Fixture::new();
+    let (_mixed_tx, mixed_rx) = mpsc::channel();
+    let mut mixed_worker = prompt_capture_worker(&mixed_fixture, mixed_rx);
+    let (leader_in, _leader_gen) = mixed_fixture.incoming(vec![23u32; 64], 2);
+    let (mut follower_ns, _follower_gen) = mixed_fixture.incoming(vec![23u32; 64], 2);
+    follower_ns.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    mixed_worker.enqueue(vec![leader_in, follower_ns]);
+    assert!(mixed_worker.pending[0].fanout_leader.is_some());
+    assert!(mixed_worker.pending[1].is_group_follower());
+
+    assert_eq!(mixed_worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(mixed_worker.pending.len(), 1);
+    advance(&mut mixed_worker, GraphKind::Init, 1, None);
+    advance(&mut mixed_worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut mixed_worker, GraphKind::Snapshot, 3, None);
+    // Leader's prompt-end GPU checkpoint is ready; follower unblocks and reads it from VRAM.
+    assert_eq!(mixed_worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(mixed_worker.pending.is_empty());
+    assert_eq!(mixed_worker.scheduler.stats().cached_checkpoints, 1);
+    assert!(
+        mixed_worker.active.iter().flatten().any(|active| {
+            let req = mixed_worker.scheduler.request(active.request).unwrap();
+            !req.cache_write_policy.allows_gpu_checkpoints()
+                && req.prefix().is_some()
+                && req.consumed_tokens == 64
+        }),
+        "NoStore fan-out follower must admit and read the unrestricted leader's GPU checkpoint"
+    );
 }

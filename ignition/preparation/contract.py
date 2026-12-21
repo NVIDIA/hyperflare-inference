@@ -105,7 +105,9 @@ def text_inputs(kind):
                    b("vision_left", p.IMAGE_LEFT_CONTEXT, p.PACKED_TOKEN),
                    b("vision_right", p.IMAGE_RIGHT_CONTEXT, p.PACKED_TOKEN),
                    b("lookahead_token_ids", p.PROMPT_LOOKAHEAD_TOKEN, p.PACKED_TOKEN),
-                   b("lookahead_query_lengths", p.PROMPT_LOOKAHEAD_LENGTH)]
+                   b("lookahead_query_lengths", p.PROMPT_LOOKAHEAD_LENGTH),
+                   b("language_indices", p.LANGUAGE_INDEX, padding=-1),
+                   b("audio_feature_slots", p.AUDIO_FEATURE_SLOT, padding=-1)]
     if kind == "scored_prefill":
         values += [b("prompt_target_tokens", p.PROMPT_TARGET_TOKEN, p.PACKED_TOKEN, padding=-1)]
     if kind == "mixed":
@@ -309,10 +311,10 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
         values = [selected[field] for field in signature.inputs if field in selected]
         states = (
             []
-            if kind == "vision" or continuation is None
+            if kind in ("vision", "audio_encode") or continuation is None
             else [dict(view=continuation, access=p.READ_WRITE)]
         )
-        if pending is not None and kind not in ("snapshot", "vision", *_DIFFUSION_KINDS):
+        if pending is not None and kind not in ("snapshot", "vision", "audio_encode", *_DIFFUSION_KINDS):
             states.append(dict(view=pending, access=p.WRITE if kind in ("init", "restore") else p.READ_WRITE))
         if outputs is not None and name in outputs:
             graph_outputs = list(outputs[name])
@@ -330,28 +332,72 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
             embedding_tables=list(embedding_tables) if kind in (
                 "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
-            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", *_DIFFUSION_KINDS) else None))
+            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", "audio_encode", *_DIFFUSION_KINDS) else None))
     return result
 
 
+def _tool_parser_kind(tools):
+    if tools is None:
+        return None
+    if isinstance(tools, str):
+        try:
+            value = p.ToolParserKind.Value(tools)
+        except ValueError as error:
+            raise ValueError(f"unsupported ToolParserKind {tools!r}") from error
+    elif _is_int(tools):
+        value = int(tools)
+    else:
+        raise ValueError(f"unsupported ToolParserKind {tools!r}")
+    if value == 0 or value not in p.ToolParserKind.values():
+        raise ValueError(f"unsupported ToolParserKind {tools!r}")
+    return value
+
+
 def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, wrapping_newlines=0,
-             tag_separator="", tool_open="", tool_close="", reasoning_open="<think>",
-             reasoning_close="</think>", terminal_markers=(), image_preparation=None,
-             image_layout=None, position_dimensions=0, rejected_tokens=(), image_tokens=None):
-    if bool(tool_open) != bool(tool_close):
-        raise ValueError("tool_open and tool_close must either both be nonempty or both be empty")
-    if tool_open and tool_open == tool_close:
-        raise ValueError("tool_open and tool_close must be distinct")
-    tool_spec = dict(kind=tools, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
-    if tool_open:
-        tool_spec["open"] = tool_open
-        tool_spec["close"] = tool_close
+             tag_separator="", tool_open="", tool_close="", args_marker="", call_id_marker="",
+             reasoning_open="<think>", reasoning_close="</think>", terminal_markers=(),
+             image_preparation=None, image_layout=None, position_dimensions=0, rejected_tokens=(),
+             image_tokens=None, speech=None):
+    tools_kind = _tool_parser_kind(tools)
+    if not reasoning_open or not reasoning_close or reasoning_open == reasoning_close:
+        raise ValueError("reasoning_open and reasoning_close must be nonempty and distinct")
+    if tools_kind == p.DELIMITED_ARGS_JSON:
+        if not tool_open or not args_marker or tool_close:
+            raise ValueError("DELIMITED_ARGS_JSON requires nonempty tool_open and args_marker and empty tool_close")
+        markers = [tool_open, args_marker] + ([call_id_marker] if call_id_marker else [])
+        if len(set(markers)) != len(markers):
+            raise ValueError("tool_open, args_marker, and call_id_marker must be distinct")
+        if any(marker in (reasoning_open, reasoning_close) for marker in markers):
+            raise ValueError("reasoning delimiters must be distinct from delimited-args tool markers")
+    elif tools_kind == p.TAGGED_JSON:
+        if args_marker or call_id_marker:
+            raise ValueError("args_marker and call_id_marker are only valid for DELIMITED_ARGS_JSON")
+        if not tool_open or not tool_close or tool_open == tool_close:
+            raise ValueError("TAGGED_JSON requires nonempty distinct tool_open and tool_close")
+    else:
+        if tool_open or tool_close or args_marker or call_id_marker:
+            raise ValueError("custom tool delimiters require TAGGED_JSON or DELIMITED_ARGS_JSON")
+    if tools_kind is None:
+        if tag_separator:
+            raise ValueError("tag_separator requires a tool parser")
+        tool_spec = None
+    else:
+        tool_spec = dict(kind=tools_kind, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
+        if tool_open:
+            tool_spec["open"] = tool_open
+        if tool_close:
+            tool_spec["close"] = tool_close
+        if args_marker:
+            tool_spec["args_marker"] = args_marker
+        if call_id_marker:
+            tool_spec["call_id_marker"] = call_id_marker
     return dict(tools=tool_spec,
         reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),
         image_preparation=image_preparation, image_layout=image_layout, position_dimensions=position_dimensions,
         rejected_tokens=list(rejected_tokens), assistant_marker=assistant_marker,
-        message_end_markers=list(message_end_markers), prefix_boundary=prefix_boundary, image_tokens=image_tokens)
+        message_end_markers=list(message_end_markers), prefix_boundary=prefix_boundary, image_tokens=image_tokens,
+        **({"speech": speech} if speech is not None else {}))
 
 
 def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_start="", required_end="", required_marker=""):
@@ -396,7 +442,34 @@ def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
     )
 
 
-def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, page_tokens=0, page_tables=(), graphs,
+def speech_frontend(*, languages=(), default_language="", supports_instructions=False,
+                    default_max_tokens_per_input_token=0, default_max_tokens_offset=0):
+    """Declare speech conditioning and an optional output limit based on spoken input length."""
+    for label, value in (("default_max_tokens_per_input_token", default_max_tokens_per_input_token),
+                         ("default_max_tokens_offset", default_max_tokens_offset)):
+        if not _is_int(value) or not 0 <= int(value) < 1 << 32:
+            raise ValueError(f"{label} must be a uint32")
+    return dict(
+        languages=list(languages),
+        default_language=default_language,
+        supports_instructions=bool(supports_instructions),
+        default_max_tokens_per_input_token=int(default_max_tokens_per_input_token),
+        default_max_tokens_offset=int(default_max_tokens_offset),
+    )
+
+
+def audio_input_capacity(*, sample_rate, channels=1, max_samples, feature_slots=0, supports_ref_text=False):
+    """Reference audio input capacity for zero-shot voice cloning."""
+    return dict(
+        feature_slots=int(feature_slots),
+        sample_rate=int(sample_rate),
+        channels=int(channels),
+        max_samples=int(max_samples),
+        supports_ref_text=bool(supports_ref_text),
+    )
+
+
+def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_input=None, page_tokens=0, page_tables=(), graphs,
                    frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
     """Build a version-3 `ModelContract` dict.
 
@@ -429,6 +502,8 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, page_tok
         result["core_parameters"] = list(core_parameters)
     if iteration_bounds is not None:
         result["iteration_bounds"] = iteration_bounds
+    if audio_input is not None:
+        result["audio_input"] = audio_input
     return result
 
 
@@ -564,9 +639,25 @@ def vision_inputs(fields):
                          p.SCALAR, tensor=name) for name in fields}
 
 
-def history_region(buffers, name, tensor, kind, *, tokens_per_record=1, window_tokens=0):
-    """Register a physical history plane with one leading row per cache unit."""
+def audio_encode_inputs(fields):
+    return {name: binding(name, p.REQUEST_SLOT if name == "audio_slot" else
+                         p.REQUEST_GENERATION if name == "audio_generation" else
+                         p.AUDIO_FEATURE_SLOT if name == "audio_feature_slot" else
+                         p.AUDIO_LENGTH if name == "audio_length" else p.AUDIO_TENSOR,
+                         p.SCALAR, tensor=name) for name in fields}
+
+
+def history_region(buffers, name, tensor, kind, *, tokens_per_record=1, window_tokens=0,
+                   replicated=False):
+    """Register a physical history plane with one leading row per cache unit.
+
+    `replicated=True` declares that the plane holds identical bytes on every local
+    tensor-parallel rank, which lets Helios share one host-VMM allocation across ranks.
+    """
+    if type(replicated) is not bool:
+        raise ValueError("history region replicated must be a bool")
     buffers[name] = tensor
     stride = tensor.stride(0) * tensor.element_size()
     return dict(kind=kind, storage=state_view(name, stride),
-                tokens_per_record=tokens_per_record, window_tokens=window_tokens)
+                tokens_per_record=tokens_per_record, window_tokens=window_tokens,
+                replicated=replicated)

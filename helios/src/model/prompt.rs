@@ -57,6 +57,13 @@ pub fn prepare_image_inputs(
             &images,
             config.contract.frontend.image_tokens.as_ref(),
         )?,
+        Some(ImageLayoutKind::RowBroken) => crate::frontend::images::layouts::row_broken::prepare_input(
+            frontend,
+            processor,
+            rendered,
+            &images,
+            config.contract.frontend.image_tokens.as_ref(),
+        )?,
         Some(ImageLayoutKind::Glm) => crate::frontend::images::layouts::glm::prepare_input(
             frontend, processor, rendered, &images,
         )?,
@@ -226,6 +233,27 @@ pub fn declared_control_tokens(
     Ok(tokens)
 }
 
+/// Whether the last reasoning close (a token position) follows the end of the last turn boundary
+/// sequence in `tokens` and the last reasoning open.
+fn closed_after_turn_boundary(
+    tokens: &[u32],
+    boundaries: &[Vec<u32>],
+    opened: Option<usize>,
+    closed: Option<usize>,
+) -> bool {
+    let boundary = boundaries
+        .iter()
+        .filter_map(|ids| {
+            tokens
+                .windows(ids.len())
+                .rposition(|window| window == ids.as_slice())
+                .map(|at| at + ids.len())
+        })
+        .max()
+        .unwrap_or(0);
+    closed.is_some_and(|close| close >= boundary && opened.is_none_or(|open| close > open))
+}
+
 /// `delimiters` comes from `reasoning_delimiter_tokens` for this frontend and contract.
 pub fn prepare_output(
     config: &ModelConfig,
@@ -236,6 +264,24 @@ pub fn prepare_output(
     structured: bool,
     delimiters: &[(u32, String)],
 ) -> Result<crate::output::OutputConfig> {
+    prepare_output_state(
+        config, frontend, rendered, messages, options, structured, delimiters,
+    )
+    .map(|(output, _)| output)
+}
+
+/// [`prepare_output`], plus whether the open assistant turn of the prompt already closed
+/// reasoning (a thinking-off template, or a continued message past its reasoning). The flag
+/// uses the same provenance as the output start: template-written text, or control tokens.
+pub fn prepare_output_state(
+    config: &ModelConfig,
+    frontend: &Frontend,
+    rendered: &RenderedPrompt,
+    messages: &[Value],
+    options: &Map<String, Value>,
+    structured: bool,
+    delimiters: &[(u32, String)],
+) -> Result<(crate::output::OutputConfig, bool)> {
     let syntax = &config.contract.frontend;
     let effective = |name: &str| {
         options
@@ -286,6 +332,11 @@ pub fn prepare_output(
             })
         })
     });
+    let mut closed = !reasoning
+        && syntax
+            .reasoning
+            .as_ref()
+            .is_some_and(|r| resumed.is_some_and(|from| find_last(&r.close, from).is_some()));
     if let Some(r) = syntax
         .reasoning
         .as_ref()
@@ -303,9 +354,21 @@ pub fn prepare_output(
                 .rposition(|tokens| tokens == ids))
         };
         let opened = last_marker(&r.open)?;
-        let closed = last_marker(&r.close)?;
+        let closed_at = last_marker(&r.close)?;
+        // Token segments leave the rendered text without ordinary spans, so the turn boundary
+        // comes from control-token sequences, like the delimiters themselves.
+        let mut boundaries = Vec::new();
+        for marker in std::iter::once(&syntax.assistant_marker).chain(&syntax.message_end_markers) {
+            if let Ok(ids) = frontend.encode(marker, false)
+                && !ids.is_empty()
+            {
+                boundaries.push(ids);
+            }
+        }
+        closed = open_assistant
+            && closed_after_turn_boundary(&rendered.token_ids, &boundaries, opened, closed_at);
         reasoning =
-            open_assistant && opened.is_some_and(|open| closed.is_none_or(|close| open > close));
+            open_assistant && opened.is_some_and(|open| closed_at.is_none_or(|close| open > close));
     }
     let tools = options
         .get("tools")
@@ -319,7 +382,7 @@ pub fn prepare_output(
     let markers = syntax
         .tools
         .as_ref()
-        .map_or(&[] as &[&str], |tool| crate::output::OutputPipeline::envelope_markers(tool.kind));
+        .map_or_else(Vec::new, crate::output::OutputPipeline::envelope_markers);
     let mut control_tokens = markers
         .iter()
         .map(|&marker| {
@@ -346,10 +409,38 @@ pub fn prepare_output(
         reasoning = prefix.is_some_and(|from| starts(from, " to=self<|message|>"));
     }
     let content_headers = syntax.tools.as_ref().is_some_and(|t| t.kind == super::contract::ToolParserKind::TmlJson);
+    let delimited_args = syntax.tools.as_ref().is_some_and(|t| t.kind == super::contract::ToolParserKind::DelimitedArgsJson);
     let start = if content_headers {
         // The last framing token generated as a control token decides whether the
         // prompt ends between frames, inside a header, or inside a frame body.
         crate::output::tml::prompt_start(&rendered.token_ids, &control_tokens)
+    } else if delimited_args {
+        if open_assistant && let Some(r) = syntax.reasoning.as_ref() {
+            let mut boundaries = Vec::new();
+            for marker in [&syntax.assistant_marker]
+                .into_iter()
+                .chain(syntax.message_end_markers.iter())
+            {
+                if let Ok(ids) = frontend.encode(marker, false)
+                    && !ids.is_empty()
+                    && !boundaries.contains(&ids)
+                {
+                    boundaries.push(ids);
+                }
+            }
+            let (start, prompt_closed) = crate::output::delimited_args::prompt_reasoning(
+                &rendered.token_ids,
+                &control_tokens,
+                &boundaries,
+                &r.open,
+                &r.close,
+            );
+            closed = prompt_closed;
+            start
+        } else {
+            closed = false;
+            crate::output::tagged::OutputStart::Content
+        }
     } else if recipient && !open_assistant {
         crate::output::tagged::OutputStart::RecipientFrame
     } else if recipient && prefix.is_some_and(|from| find_last("<|message|>", from).is_none()) {
@@ -378,7 +469,7 @@ pub fn prepare_output(
     } else {
         crate::output::tagged::OutputStart::Content
     };
-    Ok(crate::output::OutputConfig {
+    let output = crate::output::OutputConfig {
         syntax: syntax.clone(),
         control_tokens,
         content: crate::output::tagged::OutputConfig {
@@ -386,13 +477,49 @@ pub fn prepare_output(
             start,
             tools,
         },
-    })
+    };
+    Ok((
+        output,
+        closed && start == crate::output::tagged::OutputStart::Content,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reasoning_closes_only_after_the_last_turn_boundary_and_open() {
+        let boundaries = vec![vec![7, 8], vec![9]];
+        // [open, close] inside the current turn after boundary [7, 8].
+        assert!(closed_after_turn_boundary(
+            &[1, 7, 8, 4, 5],
+            &boundaries,
+            Some(3),
+            Some(4)
+        ));
+        // A close from an earlier turn, before boundary 9, does not count.
+        assert!(!closed_after_turn_boundary(
+            &[1, 5, 9, 2],
+            &boundaries,
+            None,
+            Some(1)
+        ));
+        // Reasoning reopened after the close stays open.
+        assert!(!closed_after_turn_boundary(
+            &[7, 8, 5, 4],
+            &boundaries,
+            Some(3),
+            Some(2)
+        ));
+        assert!(!closed_after_turn_boundary(
+            &[7, 8, 2],
+            &boundaries,
+            None,
+            None
+        ));
+    }
 
     fn image_frontend() -> Frontend {
         use crate::frontend::{Asset, FrontendAssets};
@@ -412,6 +539,7 @@ mod tests {
             "<im_start>", "<im_end>", "<image>", "<img>", "</img>",
             "<|image|>", "<|image>", "<image|>",
             "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+            "[IMG]", "[IMG_BREAK]", "[IMG_END]",
         ].map(|text| tokenizers::AddedToken::from(text, true))).unwrap();
         let asset = |name: &str, bytes: &[u8]| {
             let path = root.join(name); std::fs::write(&path, bytes).unwrap();
@@ -428,7 +556,7 @@ mod tests {
     #[test]
     fn every_image_layout_describes_history_larger_than_the_feature_window() {
         use crate::frontend::images::{DeepseekRowMajorImageSettings, ImageSettings,
-            MimoImageSettings, QwenImageSettings};
+            MaxSidePatchMergeImageSettings, MimoImageSettings, QwenImageSettings};
         use crate::model::contract::{ImageSpan, ImageTokenLayout};
         let frontend = image_frontend();
         let token = |text: &str| frontend.encode(text, false).unwrap()[0];
@@ -448,6 +576,13 @@ mod tests {
             (ImageLayoutKind::Step, ImageSettings::Step {}, "<im_patch>", 16),
             (ImageLayoutKind::Radio, ImageSettings::Radio {}, "<image>", 4),
             (ImageLayoutKind::ClassToken, ImageSettings::PaddedGrid {}, "<image>", 4),
+            (ImageLayoutKind::RowBroken, ImageSettings::MaxSidePatchMerge(MaxSidePatchMergeImageSettings {
+                patch_size: 14, spatial_merge_size: 2, max_image_size: 1540,
+                image_mean: [0.48145466, 0.4578275, 0.40821073],
+                image_std: [0.26862954, 0.26130258, 0.27577711],
+                image_token: "[IMG]".into(), image_break_token: "[IMG_BREAK]".into(),
+                image_end_token: "[IMG_END]".into(),
+            }), "[IMG]", 4),
         ];
         for (layout, settings, placeholder, merge) in profiles {
             let initial = ImageProcessor::load(settings.clone(), Default::default()).unwrap();

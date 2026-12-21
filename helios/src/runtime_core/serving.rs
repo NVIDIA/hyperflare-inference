@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use super::{NativeResources, format::invalid, protobuf::size};
+use std::collections::HashSet;
+
+use super::{
+    NativeResources, driver::Handle, format::invalid, protobuf::{size, wire},
+};
 use crate::{
     Result,
     execution::{
@@ -12,6 +16,45 @@ use crate::{
         PersistentWorkerDescriptor, TunedBinding, TuningGraphDescriptor,
     },
 };
+
+fn build_tuning_graph_descriptors(
+    tuning_graphs: &[wire::TuningGraph],
+    names: &[String],
+    executables: &[Handle],
+    completed_early: &HashSet<String>,
+) -> Result<Vec<TuningGraphDescriptor>> {
+    tuning_graphs
+        .iter()
+        .map(|graph| {
+            if completed_early.contains(&graph.name) {
+                if names.contains(&graph.name) {
+                    return Err(invalid(
+                        "completed early tuning graph must not remain in loaded executables",
+                    ));
+                }
+                return Ok(TuningGraphDescriptor {
+                    name: graph.name.clone(),
+                    handle: 0,
+                    outputs: graph.outputs.clone(),
+                    status_buffer: graph.status_buffer.clone(),
+                    completed: true,
+                });
+            }
+            let handle = names
+                .iter()
+                .position(|name| *name == graph.name)
+                .and_then(|index| executables.get(index).copied())
+                .ok_or_else(|| invalid("tuning metadata references an unknown graph"))?;
+            Ok(TuningGraphDescriptor {
+                name: graph.name.clone(),
+                handle: handle as usize,
+                outputs: graph.outputs.clone(),
+                status_buffer: graph.status_buffer.clone(),
+                completed: false,
+            })
+        })
+        .collect()
+}
 
 impl NativeResources {
     pub fn execution_manifest(&self) -> Result<ExecutionManifest> {
@@ -58,9 +101,14 @@ impl NativeResources {
                     .ok_or_else(|| invalid("execution references an unknown graph"))?;
                 peer_copy_graphs.push(self.graph_uses_copy_gate(index));
                 Ok(GraphDescriptor {
-                    tuned_bindings: g.tuned_bindings.iter().map(|binding| TunedBinding {
-                        buffer: binding.buffer.clone(), tuning_graph: binding.tuning_graph.clone(),
-                    }).collect(),
+                    tuned_bindings: g
+                        .tuned_bindings
+                        .iter()
+                        .map(|binding| TunedBinding {
+                            buffer: binding.buffer.clone(),
+                            tuning_graph: binding.tuning_graph.clone(),
+                        })
+                        .collect(),
                     confidence_width: g.confidence_width as usize,
                     draft_tokens: if g.kind == "speculative" {
                         g.draft_tokens.ok_or_else(|| {
@@ -101,14 +149,12 @@ impl NativeResources {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let tuning_graphs = execution.tuning_graphs.iter().map(|graph| {
-            let index = self.names.iter().position(|name| *name == graph.name)
-                .ok_or_else(|| invalid("tuning metadata references an unknown graph"))?;
-            Ok(TuningGraphDescriptor {
-                name: graph.name.clone(), handle: self.executables[index] as usize,
-                outputs: graph.outputs.clone(), status_buffer: graph.status_buffer.clone(),
-            })
-        }).collect::<Result<Vec<_>>>()?;
+        let tuning_graphs = build_tuning_graph_descriptors(
+            &execution.tuning_graphs,
+            &self.names,
+            &self.executables,
+            &self.completed_early_tuning_graphs,
+        )?;
         if execution.persistent_workers.len() > 1 {
             return Err(invalid(
                 "at most one persistent worker is supported per rank",
@@ -226,6 +272,11 @@ impl NativeResources {
             engram: None,
             grammar_delivery: self.grammar_delivery.clone(),
             cache: self.cache.clone(),
+            shared_host_kv: self
+                .shared_cache_plan
+                .as_ref()
+                .and_then(|plan| plan.shared_host_kv.clone()),
+            copy_gate: None,
             offload: None,
             abi_version: execution.abi_version,
             completion_token_capacity: crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity),
@@ -241,8 +292,63 @@ impl NativeResources {
                 .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
             video_outputs: Vec::new(),
+            audio_output_graphs: Vec::new(),
         };
         manifest.validate()?;
         Ok(manifest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_filtering_omits_completed_early_tuning_graphs_and_keeps_deferred_ones() {
+        let tuning = vec![
+            wire::TuningGraph {
+                name: "w4a8_repack".into(),
+                outputs: vec!["repack_ready".into()],
+                status_buffer: "repack_status".into(),
+            },
+            wire::TuningGraph {
+                name: "peer_tuner".into(),
+                outputs: vec!["peer_choice".into()],
+                status_buffer: "peer_status".into(),
+            },
+        ];
+        // `w4a8_repack` has already completed and been torn down (not in `names` / `executables`),
+        // while `peer_tuner` remains loaded for normal post-transport startup execution.
+        let names = vec!["decode1".into(), "peer_tuner".into()];
+        let executables = vec![0x1000usize as Handle, 0x2000usize as Handle];
+        let completed: HashSet<String> = ["w4a8_repack".into()].into();
+
+        let descriptors =
+            build_tuning_graph_descriptors(&tuning, &names, &executables, &completed).unwrap();
+        assert_eq!(descriptors.len(), 2);
+        assert_eq!(descriptors[0].name, "w4a8_repack");
+        assert_eq!(descriptors[0].handle, 0);
+        assert!(descriptors[0].completed);
+        assert_eq!(descriptors[1].name, "peer_tuner");
+        assert_eq!(descriptors[1].handle, 0x2000);
+        assert!(!descriptors[1].completed);
+
+        // If `w4a8_repack` was NOT marked completed, referencing its torn-down name fails closed.
+        assert!(
+            build_tuning_graph_descriptors(&tuning, &names, &executables, &HashSet::new()).is_err()
+        );
+
+        // A completed early tuning graph colliding with a still-loaded executable fails closed.
+        let colliding_names = vec!["w4a8_repack".into(), "peer_tuner".into()];
+        assert!(
+            build_tuning_graph_descriptors(&tuning, &colliding_names, &executables, &completed)
+                .is_err()
+        );
+
+        // Out-of-bounds executables slice fails closed instead of panicking.
+        let truncated_execs = vec![0x1000usize as Handle];
+        assert!(
+            build_tuning_graph_descriptors(&tuning, &names, &truncated_execs, &completed).is_err()
+        );
     }
 }

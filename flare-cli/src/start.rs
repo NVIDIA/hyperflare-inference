@@ -276,7 +276,7 @@ impl Client {
         let base = format!("http://{address}");
         let (model, key) = Model::discover(&base, Credential::Saved(key)).map_err(|error| {
             if matches!(error.downcast_ref::<ureq::Error>(), Some(ureq::Error::StatusCode(401 | 403))) {
-                format!("Flare at {base} rejected authentication. Check --api-key-file or server.api_key.")
+                format!("Flare at {base} rejected authentication. Check --api-key-file, server.api_key_file or server.api_key.")
             } else {
                 format!("Cannot use the Flare server at {base} ({error}). Check --port or pass --model CORE to start a private server.")
             }

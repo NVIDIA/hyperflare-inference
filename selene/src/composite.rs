@@ -3107,12 +3107,6 @@ impl crate::store::TierStore for CompositeStore {
     fn set_spill(&mut self, enabled: bool) {
         self.disk.set_spill(enabled);
     }
-    fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
-        self.disk.set_pool_spill_policy(policy);
-    }
-    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
-        self.disk.spill_eligible_pool(key)
-    }
     fn take_retiring(&mut self) -> Vec<Retiring> {
         self.disk.take_retiring()
     }
@@ -4122,6 +4116,7 @@ mod tests {
         assert!(store.can_fetch(&large_hit));
         poll_until(&mut store, &mut events, |s| s.inbound_in_flight() == 0);
         store.close().unwrap();
+        drop(store);
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -9048,79 +9043,6 @@ mod tests {
     }
 
     #[test]
-    fn composite_pool_spill_gate_keeps_nvme_profitable_pool_unprofitable_record_on_nvme() {
-        let Some(directory) = test_directory("composite", "nvme-to-pool-profitability") else {
-            return;
-        };
-        let h1 = history(128);
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        h2.append(&vec![888u32; 128], &[]).unwrap();
-        let mut ids = Ids::new();
-        let mut cp1 = checkpoint(&mut ids, &h1, 64, None, pages(0..1), 1, StateSlotId(1));
-        let mut cp2 = checkpoint(&mut ids, &h2, 64, None, pages(1..2), 1, StateSlotId(2));
-        // 1 page (16 KiB) + row (48 KiB) = 64 KiB:
-        // - local NVMe @ 3 GB/s + DRAM @ 20 GB/s: ~25.1 us -> profitable at 100 us saved (half = 50 us)
-        // - remote pool @ 0.4 GB/s: ~163.8 us -> unprofitable at 100 us saved!
-        cp1.prefill_saved_ns = 100_000;
-        cp2.prefill_saved_ns = 100_000;
-
-        let limit = Header::new(
-            &geometry(),
-            IDENTITY,
-            FINGERPRINT,
-            cp1.key,
-            None,
-            cp1.bucket,
-            1,
-            std::time::SystemTime::now(),
-        )
-        .unwrap()
-        .length_with_row();
-        let mut store = composite(&directory, 32, 8, limit);
-        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
-        store.memory = MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
-        store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
-        store.set_spill(true);
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 400_000_000.0,
-        }));
-
-        let mut events = Vec::new();
-        assert_eq!(store.store(&cp1).unwrap(), StoreOutcome::Queued);
-        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp1.key));
-        store.spill(cp1.key);
-        poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
-        assert_eq!(store.stats().disk_records, 1);
-        assert!(!store.spill_eligible_pool(cp1.key));
-
-        // Maintenance / polling must leave `cp1` on local NVMe without retiring it to the pool.
-        store.poll(&mut events).unwrap();
-        assert!(store.take_retiring().is_empty());
-        assert!(store.disk.index().contains(&cp1.key));
-
-        // Storing a second NVMe-profitable record triggers NVMe space pressure, which evicts `cp1`
-        // locally instead of handing it over to the slower remote pool.
-        assert_eq!(store.store(&cp2).unwrap(), StoreOutcome::Queued);
-        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp2.key));
-        store.spill(cp2.key);
-        poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
-        assert!(store.take_retiring().is_empty());
-        assert!(!store.disk.index().contains(&cp1.key));
-        assert!(store.disk.index().node(&cp2.key).unwrap().ready);
-        let stats = store.stats();
-        assert_eq!(stats.spill_skipped_unprofitable, [0, 1]);
-        assert_eq!(
-            stats.spill_skipped_unprofitable_bytes,
-            [0, PAGE_RECORD + ROW_RECORD]
-        );
-
-        store.close().unwrap();
-        drop(store);
-        fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
     fn evicting_dram_only_shadow_preserves_durable_rowless_nvme_parent() {
         let Some(directory) = test_directory("composite", "dram-only-shadow-preserves-parent")
         else {
@@ -9283,55 +9205,6 @@ mod tests {
 
         store.close().unwrap();
         drop(store);
-        fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn republishing_recovered_disk_record_backfills_prefill_saved_ns_for_pool_gating() {
-        use crate::store::TierStore;
-
-        let Some(directory) = test_directory("composite", "recovered-backfill-pool-gate") else {
-            return;
-        };
-        let full = history(128);
-        let mut ids = Ids::new();
-        let mut events = Vec::new();
-        let mut r = checkpoint(&mut ids, &full, 64, None, pages(0..1), 1, StateSlotId(1));
-        r.prefill_saved_ns = 50_000_000;
-
-        {
-            let mut store = composite(&directory, 32, 8, 1 << 30);
-            let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
-            store.memory =
-                MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
-            assert_eq!(store.store(&r).unwrap(), StoreOutcome::Queued);
-            poll_until(&mut store, &mut events, |s| s.parked.contains_key(&r.key));
-            store.spill(r.key);
-            poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
-            assert!(store.disk.index().node(&r.key).unwrap().ready);
-            store.close().unwrap();
-        }
-
-        // Reopen from disk: recovered record starts with `prefill_saved_ns == 0`.
-        let mut recovered = composite(&directory, 32, 8, 1 << 30);
-        assert!(recovered.disk.index().node(&r.key).unwrap().ready);
-        assert_eq!(recovered.disk.index().prefill_saved_ns(&r.key), 0);
-        recovered.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        assert!(recovered.spill_eligible_pool(r.key));
-
-        // Republishing with an unprofitable prefill price returns `Present` AND backfills
-        // `prefill_saved_ns` so pool spill gating now rejects it.
-        let mut reoffer = r.clone();
-        reoffer.prefill_saved_ns = 10_000;
-        assert_eq!(recovered.store(&reoffer).unwrap(), StoreOutcome::Present);
-        assert_eq!(recovered.disk.index().prefill_saved_ns(&r.key), 10_000);
-        assert!(!recovered.spill_eligible_pool(r.key));
-
-        recovered.close().unwrap();
-        drop(recovered);
         fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -11158,9 +11031,9 @@ mod tests {
             Arc::new(std::sync::Mutex::new(SplitTimingCopier {
                 layout,
                 inner: disk_base_copier,
-                wall_elapsed: Duration::from_millis(180),
+                wall_elapsed: Duration::from_millis(800),
                 active_elapsed: Duration::from_micros(10),
-                delay_inbound: Duration::from_millis(180),
+                delay_inbound: Duration::from_millis(800),
                 delayed: std::collections::VecDeque::new(),
             }));
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
@@ -11281,19 +11154,22 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         while store.disk.stats().fetched < 1 {
             assert!(Instant::now() < deadline, "timed out waiting for contended disk fetch");
+            let before_progress = store.disk.stats().progress;
             let mut disk_events = Vec::new();
             store.disk.poll(&mut disk_events).unwrap();
-            std::thread::sleep(Duration::from_millis(1));
+            if store.disk.stats().progress == before_progress && store.disk.stats().fetched < 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         let contended_disk_hit = store.disk.lookup(&h2, 0, u64::MAX).unwrap();
         let disk_wall_seconds =
             contended_disk_hit.bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
         assert!(
-            !crate::worth_restore(disk_wall_seconds, 0.100),
+            !crate::worth_restore(disk_wall_seconds, 0.500),
             "DiskStore::stats().inbound_rate lost wall-clock wait: wall_seconds={disk_wall_seconds}s"
         );
         assert!(
-            crate::worth_restore(contended_disk_hit.estimated_seconds, 0.100),
+            crate::worth_restore(contended_disk_hit.estimated_seconds, 0.500),
             "DiskStore::hit should price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
             contended_disk_hit.estimated_seconds,
             store.disk.stats().active_inbound_rate,
@@ -11317,11 +11193,11 @@ mod tests {
         );
         // Choose a prefill saving that wall-clock contended inbound_rate still rejects
         // while allowing uncontended active_inbound_rate on slower direct-I/O volumes.
-        cp3.prefill_saved_ns = 500_000_000;
+        cp3.prefill_saved_ns = 1_500_000_000;
         let cp3_raw_bytes = over_pages as u64 * PAGE_RECORD + ROW_RECORD;
         let cp3_wall_estimate = cp3_raw_bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
         assert!(
-            !crate::worth_restore(cp3_wall_estimate, 0.500),
+            !crate::worth_restore(cp3_wall_estimate, 1.500),
             "cp3 must remain unprofitable under contended wall-clock inbound_rate: estimated={cp3_wall_estimate}s (inbound_rate={})",
             store.disk.stats().inbound_rate
         );

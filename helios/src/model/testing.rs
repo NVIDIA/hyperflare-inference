@@ -243,8 +243,10 @@ pub fn metadata() -> PreparedContract {
             message_end_markers: vec![],
             prefix_boundary: None,
             image_tokens: None,
+            speech: None,
         },
         core_parameters: vec![],
+        audio_input: Default::default(),
     }
 }
 
@@ -436,12 +438,14 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         graphs,
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![], video_outputs: Vec::new(),
+        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
         cache: None,
         collectives: None,
         async_transfers: None,
         engram: None,
         grammar_delivery: None,
+        shared_host_kv: None,
+        copy_gate: None,
         offload: None,
     }
 }

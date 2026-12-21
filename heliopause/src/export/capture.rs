@@ -18,7 +18,8 @@ use helios_core::runtime_core::{
     CU_STREAM_MEM_OP_WAIT_VALUE_32, CU_STREAM_MEM_OP_WAIT_VALUE_64,
     CU_STREAM_MEM_OP_WRITE_VALUE_32, CU_STREAM_MEM_OP_WRITE_VALUE_64, ValidatedBatchMemOp,
     driver::{BatchMemOpNodeParams, BatchMemOpParam},
-    validate_batch_mem_op_alignment, validate_batch_mem_op_entry, validate_batch_mem_op_header,
+    is_valid_edge_annotation, validate_batch_mem_op_alignment, validate_batch_mem_op_entry,
+    validate_batch_mem_op_header,
 };
 use libloading::Library;
 use prost::Message;
@@ -1138,6 +1139,24 @@ fn encode_kernel(
     })
 }
 
+/// Reject an edge annotation that the replay side would refuse.
+///
+/// The accepted byte patterns come from `is_valid_edge_annotation`, the same
+/// predicate `Dependencies::add` applies while loading a core, so export and
+/// load cannot disagree about what a valid annotation is. The driver silently
+/// accepts a malformed annotation when the dependencies are added in a mixed
+/// batch, so the capture checks it here, where the graph name is still known.
+fn check_edge_annotation(graph: &str, edge: &wire::Edge) -> ExportResult<()> {
+    let annotation: Option<[u8; 8]> = edge.data.as_slice().try_into().ok();
+    if !annotation.is_some_and(|data| is_valid_edge_annotation(&data)) {
+        return Err(invalid(format!(
+            "graph {graph}: edge {} -> {} has annotation {:?}",
+            edge.source, edge.destination, edge.data
+        )));
+    }
+    Ok(())
+}
+
 fn capture_graph(
     cuda: &Cuda,
     name: &str,
@@ -1247,6 +1266,9 @@ fn capture_graph(
             "graph {name}: cooperative_grid_policy handle {:#x} matched no cooperative kernel node",
             unmatched[0]
         )));
+    }
+    for edge in &recorded.edges {
+        check_edge_annotation(name, edge)?;
     }
     Ok((nodes, recorded.edges.clone(), recorded.flags))
 }
@@ -1682,6 +1704,79 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
     Ok(merge_ranges(intervals))
 }
 
+fn allocation_boundaries(
+    declared: &[Allocation],
+    prepared: &[Allocation],
+    external: &[(u64, u64)],
+) -> Vec<u64> {
+    let mut boundaries: Vec<u64> = declared
+        .iter()
+        .chain(prepared.iter())
+        .flat_map(|a| [a.address, a.address.saturating_add(a.nbytes)])
+        .chain(
+            external
+                .iter()
+                .flat_map(|&(address, nbytes)| [address, address.saturating_add(nbytes)]),
+        )
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+}
+
+/// Split merged `[start, end)` ranges at explicit allocation boundaries so a single
+/// `cuMemsetD8_v2` never spans two adjacent CUDA allocations (for example, consecutive
+/// `cuMemHostRegister_v2` mapped-host regions or adjacent external device allocations,
+/// where CUDA rejects cross-allocation memsets with `CUDA_ERROR_INVALID_VALUE`).
+fn split_ranges_at_boundaries(ranges: &[(u64, u64)], boundaries: &[u64]) -> Vec<(u64, u64)> {
+    if boundaries.is_empty() {
+        return ranges.to_vec();
+    }
+    let mut split = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        let mut cursor = start;
+        let idx = boundaries.partition_point(|&b| b <= cursor);
+        for &boundary in &boundaries[idx..] {
+            if boundary >= end {
+                break;
+            }
+            split.push((cursor, boundary));
+            cursor = boundary;
+        }
+        if cursor < end {
+            split.push((cursor, end));
+        }
+    }
+    split
+}
+
+/// Clear disposable `clear_ranges` via `cuMemsetD8_v2` after merging contiguous spans and
+/// splitting them at every allocation boundary so no single memset crosses adjacent CUDA
+/// allocations. Returns the total cleared byte count.
+fn clear_disposable_ranges(
+    cuda: &Cuda,
+    declared: &[Allocation],
+    prepared: &[Allocation],
+    external: &[(u64, u64)],
+    clear_ranges: &[(u64, u64)],
+) -> ExportResult<u64> {
+    let zero = storage_ranges(clear_ranges)?;
+    let boundaries = allocation_boundaries(declared, prepared, external);
+    let memset_ranges = split_ranges_at_boundaries(&zero, &boundaries);
+    for &(start, end) in &memset_ranges {
+        cu!(
+            cuda,
+            "cuMemsetD8_v2",
+            (u64, u8, usize),
+            start,
+            0,
+            (end - start) as usize
+        )?;
+    }
+    cuda.synchronize()?;
+    Ok(zero.iter().map(|&(start, end)| end - start).sum())
+}
+
 fn strided_initializer_destination_ranges(
     strided_initializers: &[super::StridedInitializerInput],
 ) -> ExportResult<Vec<(u64, u64)>> {
@@ -1812,6 +1907,88 @@ fn prepare_allocations(
         without_zero_ranges(allocation, &zero);
     }
     Ok((allocations, external))
+}
+
+fn device_reservation_range(
+    address: u64,
+    nbytes: u64,
+    reservation_granule: u64,
+) -> ExportResult<(u64, u64)> {
+    let granule = reservation_granule.max(1 << 30);
+    if !granule.is_power_of_two() {
+        return Err(invalid(
+            "device reservation granularity must be a power of two",
+        ));
+    }
+    let end = address
+        .checked_add(nbytes)
+        .ok_or_else(|| invalid("retained allocation address overflow"))?;
+    let start = address & !(granule - 1);
+    let res_end = end
+        .checked_add(granule - 1)
+        .map(|v| v & !(granule - 1))
+        .ok_or_else(|| invalid("retained device reservation overflow"))?;
+    Ok((start, res_end))
+}
+
+fn check_retained_allocation_bounds(
+    allocation: &Allocation,
+    device_address_floor: u64,
+    world_size: usize,
+    device_window: Option<(u64, u64)>,
+    reservation_granule: u64,
+    adapter_va_bits: Option<u32>,
+) -> ExportResult<()> {
+    if !allocation.preserve_address {
+        return Ok(());
+    }
+    if allocation.memory == "device" && allocation.address < device_address_floor {
+        return Err(invalid(format!(
+            "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x}",
+            allocation.name, allocation.address, device_address_floor
+        )));
+    }
+    let portable_bits = crate::allocator::window_fits_portable_va(
+        &allocation.memory,
+        world_size,
+        device_window,
+    )
+    .then_some(crate::allocator::WDDM_PORTABLE_ADDRESS_BITS);
+    let max_bits = adapter_va_bits.into_iter().chain(portable_bits).min();
+    let Some(bits) = max_bits else {
+        return Ok(());
+    };
+    if bits >= 64 {
+        return Ok(());
+    }
+    let limit = 1u64 << bits;
+    if allocation.memory == "device" {
+        let (res_start, res_end) =
+            device_reservation_range(allocation.address, allocation.nbytes, reservation_granule)?;
+        if res_end > limit {
+            return Err(invalid(format!(
+                "retained device allocation {:?} at {:#x}+{:#x} (reservation {res_start:#x}+{:#x}) \
+                 exceeds the {bits}-bit virtual address limit (ends at {limit:#x})",
+                allocation.name,
+                allocation.address,
+                allocation.nbytes,
+                res_end - res_start
+            )));
+        }
+    } else {
+        let end = allocation
+            .address
+            .checked_add(allocation.nbytes)
+            .ok_or_else(|| invalid("retained allocation address overflow"))?;
+        if end > limit {
+            return Err(invalid(format!(
+                "retained {} allocation {:?} at {:#x}+{:#x} exceeds the {bits}-bit \
+                 virtual address limit (ends at {limit:#x})",
+                allocation.memory, allocation.name, allocation.address, allocation.nbytes
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_allocations(allocations: &[Allocation]) -> ExportResult<()> {
@@ -3753,22 +3930,14 @@ pub(crate) fn capture_rank(
                 .any(|&(start, end)| start <= address && address < end)
         })
         .collect();
-    let zero = storage_ranges(&clear_ranges)?;
-    for &(start, end) in &zero {
-        cu!(
-            &cuda,
-            "cuMemsetD8_v2",
-            (u64, u8, usize),
-            start,
-            0,
-            (end - start) as usize
-        )?;
-    }
-    cuda.synchronize()?;
-    clear_phase.finish(format!(
-        "{} bytes",
-        zero.iter().map(|&(start, end)| end - start).sum::<u64>()
-    ));
+    let cleared_bytes = clear_disposable_ranges(
+        &cuda,
+        &request.allocations,
+        &allocations,
+        &external,
+        &clear_ranges,
+    )?;
+    clear_phase.finish(format!("{cleared_bytes} bytes"));
 
     let inspect_phase = progress.phase(
         "Inspect CUDA graph functions",
@@ -4287,20 +4456,20 @@ pub(crate) fn capture_rank(
             .map(|root| super::blob::BlobStore::new(root, budget))
             .transpose()?
     };
+    let adapter_va_bits = crate::runtime_core::address_space::virtual_address_bits(device);
     let (_, committed_downloads) = with_allocation_commits(
         request.context,
         store.as_ref(),
         |commits| {
             while let Some(allocation) = reach.take()? {
-                if allocation.memory == "device"
-                    && allocation.preserve_address
-                    && allocation.address < request.device_address_floor
-                {
-                    return Err(invalid(format!(
-                        "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x}",
-                        allocation.name, allocation.address, request.device_address_floor
-                    )));
-                }
+                check_retained_allocation_bounds(
+                    &allocation,
+                    request.device_address_floor,
+                    request.world_size,
+                    request.device_window,
+                    request.granularity,
+                    adapter_va_bits,
+                )?;
                 let file = format!("storage-{}.bin", output.allocations.len());
                 let (source, spans) = write_allocation(
                     &mut downloader,
@@ -4409,21 +4578,16 @@ pub(crate) fn capture_rank(
         DeviceIdentity::None => None,
     };
     drop(store);
-    let granule = request.granularity.max(1 << 30);
     let reservations = if request.reservations.is_empty() {
-        merge_ranges(
-            output
-                .allocations
-                .iter()
-                .filter(|a| a.memory == "device")
-                .map(|a| {
-                    (
-                        a.address & !(granule - 1),
-                        (a.address + a.nbytes).div_ceil(granule) * granule,
-                    )
-                })
-                .collect(),
-        )
+        let mut ranges = Vec::new();
+        for a in output.allocations.iter().filter(|a| a.memory == "device") {
+            ranges.push(device_reservation_range(
+                a.address,
+                a.nbytes,
+                request.granularity,
+            )?);
+        }
+        merge_ranges(ranges)
     } else {
         request
             .reservations
@@ -5659,7 +5823,7 @@ mod tests {
             edges: vec![wire::Edge {
                 source: 0,
                 destination: 1,
-                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                data: vec![1, 0, 1, 0, 0, 0, 0, 0],
             }],
         };
         let kernels = vec![Kernel {
@@ -5707,6 +5871,8 @@ mod tests {
         .unwrap();
         assert_eq!(flags, 9);
         assert_eq!(edges, graph.edges);
+        // The programmatic annotation reaches the core unchanged.
+        assert_eq!(edges[0].data, [1, 0, 1, 0, 0, 0, 0, 0]);
         let Some(wire::node::Operation::Kernel(kernel)) = &nodes[0].operation else {
             panic!()
         };
@@ -5762,6 +5928,57 @@ mod tests {
             panic!()
         };
         assert_eq!(event.event, "ready");
+    }
+
+    #[test]
+    fn malformed_edge_annotations_are_rejected_at_capture() {
+        let annotations = [
+            vec![0, 0, 0],
+            vec![3, 0, 0, 0, 0, 0, 0, 0],
+            vec![0, 1, 0, 0, 0, 0, 0, 0],
+            vec![0, 0, 2, 0, 0, 0, 0, 0],
+            vec![0, 0, 0, 1, 0, 0, 0, 0],
+        ];
+        for annotation in annotations {
+            let (mut graph, kernels, layouts) = recorded_kernel_graph();
+            graph.edges[0].data = annotation.clone();
+            let error = capture_graph(
+                &metadata_cuda(),
+                "serving",
+                &graph,
+                &[allocation("buffer", 0x1000, 0x100)],
+                &kernels,
+                &layouts,
+                &HashMap::from([(0x1234, 0)]),
+                &BTreeMap::from([("ready".into(), 0x5555)]),
+                &HashMap::new(),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("annotation"),
+                "{annotation:?} reported {error}"
+            );
+        }
+        // Every allowed source port stays valid: none, programmatic, and
+        // launch-order. Only the programmatic port carries the programmatic
+        // dependency type; a launch-order edge keeps type zero.
+        for annotation in [[0; 8], [1, 0, 1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0, 0, 0]] {
+            let (mut graph, kernels, layouts) = recorded_kernel_graph();
+            graph.edges[0].data = annotation.to_vec();
+            let (_, edges, _) = capture_graph(
+                &metadata_cuda(),
+                "serving",
+                &graph,
+                &[allocation("buffer", 0x1000, 0x100)],
+                &kernels,
+                &layouts,
+                &HashMap::from([(0x1234, 0)]),
+                &BTreeMap::from([("ready".into(), 0x5555)]),
+                &HashMap::new(),
+            )
+            .unwrap();
+            assert_eq!(edges[0].data, annotation);
+        }
     }
 
     #[test]
@@ -7607,5 +7824,571 @@ mod tests {
         assert!(validate_graph_grammar_event_wait("speculative1x8", &other_wait, &execution).is_err());
         assert!(validate_graph_grammar_event_wait("mixed1x1p64", &wait_nodes, &execution).is_err());
         assert!(validate_graph_grammar_event_wait("init4", &wait_nodes, &execution).is_err());
+    }
+
+    #[test]
+    fn split_ranges_at_boundaries_separates_adjacent_allocations() {
+        let merged = storage_ranges(&[
+            (0x5000_0000_0000, 0x1000),
+            (0x5000_0000_1000, 0x2000),
+            (0x5000_0000_4000, 0x1000),
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+        let boundaries = vec![
+            0x5000_0000_0000,
+            0x5000_0000_1000,
+            0x5000_0000_3000,
+            0x5000_0000_4000,
+            0x5000_0000_5000,
+        ];
+        let split = split_ranges_at_boundaries(&merged, &boundaries);
+        assert_eq!(
+            split,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_1000),
+                (0x5000_0000_1000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+    }
+
+    #[test]
+    fn allocation_boundaries_includes_external_allocations_inside_merged_granule() {
+        // Two adjacent external CUDA allocations grouped into a single granule-sized Allocation
+        // must still contribute their individual [address, address + nbytes) boundaries so a
+        // merged disposable zero range never spans across the external boundary.
+        let allocations = vec![Allocation {
+            name: "external-0".into(),
+            address: 0x6000_0000_0000,
+            nbytes: 0x0020_0000,
+            alignment: 0x0020_0000,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        }];
+        let external = vec![
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ];
+        let boundaries = allocation_boundaries(&[], &allocations, &external);
+        assert_eq!(
+            boundaries,
+            vec![0x6000_0000_0000, 0x6000_0008_0000, 0x6000_0020_0000]
+        );
+        let merged = storage_ranges(&[
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![(0x6000_0000_0000, 0x6000_0020_0000)]);
+        assert_eq!(
+            split_ranges_at_boundaries(&merged, &boundaries),
+            vec![
+                (0x6000_0000_0000, 0x6000_0008_0000),
+                (0x6000_0008_0000, 0x6000_0020_0000),
+            ]
+        );
+    }
+
+    #[test]
+    fn allocation_boundaries_preserves_trimmed_and_dropped_declared_allocations() {
+        // prepare_allocations() passes device allocations through live_pieces(&a, &inactive),
+        // which can trim adjacent inactive tails/heads (dropping the original boundary between two
+        // neighboring CUDA allocations) and omit inactive regions from `prepared`. Including
+        // request.allocations in allocation_boundaries() preserves the separating boundary so
+        // cuMemsetD8_v2 never spans across adjacent CUDA allocations.
+        let declared = vec![
+            Allocation {
+                name: "device-0".into(),
+                address: 0x7000_0000_0000,
+                nbytes: 0x0040_0000,
+                alignment: 0x0020_0000,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+            Allocation {
+                name: "device-1".into(),
+                address: 0x7000_0040_0000,
+                nbytes: 0x0040_0000,
+                alignment: 0x0020_0000,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+        ];
+        // Inactive tail of device-0 meets inactive head of device-1 at 0x7000_0040_0000.
+        let inactive = vec![(0x7000_0020_0000, 0x7000_0060_0000)];
+        let prepared: Vec<Allocation> = declared
+            .iter()
+            .flat_map(|a| live_pieces(a, &inactive))
+            .collect();
+        // Prepared allocations only retain the live prefix of device-0 and live suffix of device-1,
+        // so the separating boundary 0x7000_0040_0000 is absent from `prepared` alone.
+        let prepared_only = allocation_boundaries(&[], &prepared, &[]);
+        assert!(!prepared_only.contains(&0x7000_0040_0000));
+
+        let merged = storage_ranges(&[
+            (0x7000_0020_0000, 0x0020_0000),
+            (0x7000_0040_0000, 0x0020_0000),
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![(0x7000_0020_0000, 0x7000_0060_0000)]);
+
+        let boundaries = allocation_boundaries(&declared, &prepared, &[]);
+        assert!(boundaries.contains(&0x7000_0040_0000));
+        assert_eq!(
+            split_ranges_at_boundaries(&merged, &boundaries),
+            vec![
+                (0x7000_0020_0000, 0x7000_0040_0000),
+                (0x7000_0040_0000, 0x7000_0060_0000),
+            ]
+        );
+
+        // Even when both adjacent allocations are completely absent from `prepared`, declared
+        // boundaries still split a merged full-span zero range at 0x7000_0040_0000.
+        let full_merged = storage_ranges(&[
+            (0x7000_0000_0000, 0x0040_0000),
+            (0x7000_0040_0000, 0x0040_0000),
+        ])
+        .unwrap();
+        let declared_only = allocation_boundaries(&declared, &[], &[]);
+        assert_eq!(
+            split_ranges_at_boundaries(&full_merged, &declared_only),
+            vec![
+                (0x7000_0000_0000, 0x7000_0040_0000),
+                (0x7000_0040_0000, 0x7000_0080_0000),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly assigned CUDA device"]
+    fn disposable_memset_clears_adjacent_cuda_allocations_without_crossing_boundaries()
+    -> ExportResult<()> {
+        let cuda = Cuda::new()?;
+        cu!(&cuda, "cuInit", (u32), 0)?;
+        let previous = cuda.current()?;
+        let mut context = std::ptr::null_mut();
+        cu!(
+            &cuda,
+            "cuCtxCreate_v2",
+            (*mut Handle, u32, c_int),
+            &mut context,
+            0,
+            0
+        )?;
+        let dev_size = 2 << 20;
+        let mut dev_addresses = Vec::new();
+        let page = 4096usize;
+        let host_layout = std::alloc::Layout::from_size_align(2 * page, page)
+            .map_err(|e| invalid(format!("host layout failed: {e}")))?;
+        let host_ptr = unsafe { std::alloc::alloc(host_layout) };
+        let mut host_registered = [false; 2];
+
+        let result = (|| -> ExportResult<()> {
+            if host_ptr.is_null() {
+                return Err(invalid("failed to allocate page-aligned host buffer"));
+            }
+
+            // 1. Adjacent `cuMemAlloc_v2` allocations: verify clearing through
+            //    `clear_disposable_ranges` succeeds both when only `declared` carries the
+            //    separating boundary (trimmed/dropped prepared allocations) and when `external`
+            //    carries it inside a single merged granule allocation.
+            for _ in 0..32 {
+                let mut address = 0u64;
+                cu!(&cuda, "cuMemAlloc_v2", (*mut u64, usize), &mut address, dev_size)?;
+                dev_addresses.push(address);
+            }
+            dev_addresses.sort_unstable();
+            let pair = dev_addresses
+                .windows(2)
+                .find(|pair| pair[0] + dev_size as u64 == pair[1])
+                .ok_or_else(|| {
+                    invalid("CUDA allocator did not provide adjacent device allocations")
+                })?;
+            let (addr0, addr1) = (pair[0], pair[1]);
+            let clear = [(addr0, dev_size as u64), (addr1, dev_size as u64)];
+            assert_eq!(
+                storage_ranges(&clear)?,
+                vec![(addr0, addr1 + dev_size as u64)]
+            );
+
+            // (a) Declared-only boundaries (simulating inactive tails trimmed from `prepared`).
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr0, 0x37, dev_size)?;
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr1, 0xa5, dev_size)?;
+            cuda.synchronize()?;
+            let declared = vec![
+                allocation("device-0", addr0, dev_size as u64),
+                allocation("device-1", addr1, dev_size as u64),
+            ];
+            let cleared = clear_disposable_ranges(&cuda, &declared, &[], &[], &clear)?;
+            assert_eq!(cleared, (2 * dev_size) as u64);
+            let mut verify = vec![0xffu8; dev_size];
+            for addr in [addr0, addr1] {
+                verify.fill(0xff);
+                cu!(
+                    &cuda,
+                    "cuMemcpyDtoH_v2",
+                    (*mut u8, u64, usize),
+                    verify.as_mut_ptr(),
+                    addr,
+                    dev_size
+                )?;
+                assert!(
+                    verify.iter().all(|&b| b == 0),
+                    "adjacent device allocation {addr:#x} was not fully cleared"
+                );
+            }
+
+            // (b) Merged external granule: `prepared` holds one merged granule allocation while
+            //     `external` preserves the individual separating boundary.
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr0, 0x5a, dev_size)?;
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr1, 0x9c, dev_size)?;
+            cuda.synchronize()?;
+            let prepared = external_allocations_isolating(clear.to_vec(), dev_size as u64, &[])?;
+            assert_eq!(prepared.len(), 1);
+            let cleared = clear_disposable_ranges(&cuda, &[], &prepared, &clear, &clear)?;
+            assert_eq!(cleared, (2 * dev_size) as u64);
+            for addr in [addr0, addr1] {
+                verify.fill(0xff);
+                cu!(
+                    &cuda,
+                    "cuMemcpyDtoH_v2",
+                    (*mut u8, u64, usize),
+                    verify.as_mut_ptr(),
+                    addr,
+                    dev_size
+                )?;
+                assert!(
+                    verify.iter().all(|&b| b == 0),
+                    "merged external allocation {addr:#x} was not fully cleared"
+                );
+            }
+
+            // 2. Consecutive `cuMemHostRegister_v2` mapped-host allocations: two distinct
+            //    registrations on adjacent pages produce VA-adjacent device pointers under UVA
+            //    where an unsplit `cuMemsetD8_v2` rejects with `CUDA_ERROR_INVALID_VALUE`.
+            unsafe {
+                std::ptr::write_bytes(host_ptr, 0x37, page);
+                std::ptr::write_bytes(host_ptr.add(page), 0xa5, page);
+            }
+            const CU_MEMHOSTREGISTER_PORTABLE: u32 = 0x1;
+            const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 0x2;
+            let flags = CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP;
+            let mut host_dev = [0u64; 2];
+            for (index, slot) in host_dev.iter_mut().enumerate() {
+                let ptr = unsafe { host_ptr.add(index * page) } as Handle;
+                cu!(
+                    &cuda,
+                    "cuMemHostRegister_v2",
+                    (Handle, usize, u32),
+                    ptr,
+                    page,
+                    flags
+                )?;
+                host_registered[index] = true;
+                cu!(
+                    &cuda,
+                    "cuMemHostGetDevicePointer_v2",
+                    (*mut u64, Handle, u32),
+                    slot,
+                    ptr,
+                    0
+                )?;
+            }
+            let host_alloc = |name: &str, address: u64| Allocation {
+                name: name.into(),
+                address,
+                nbytes: page as u64,
+                alignment: page as u64,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "mapped_host".into(),
+                snapshot_spans: None,
+                sizing: None,
+            };
+            let host_declared = vec![
+                host_alloc("host-0", host_dev[0]),
+                host_alloc("host-1", host_dev[1]),
+            ];
+            let host_clear = [(host_dev[0], page as u64), (host_dev[1], page as u64)];
+            let cleared = clear_disposable_ranges(
+                &cuda,
+                &host_declared,
+                &host_declared,
+                &[],
+                &host_clear,
+            )?;
+            assert_eq!(cleared, (2 * page) as u64);
+            let host_bytes = unsafe { std::slice::from_raw_parts(host_ptr, 2 * page) };
+            assert!(
+                host_bytes.iter().all(|&b| b == 0),
+                "adjacent mapped-host allocations were not fully cleared"
+            );
+            Ok(())
+        })();
+
+        let _ = cuda.synchronize();
+        for (index, registered) in host_registered.into_iter().enumerate() {
+            if registered {
+                let ptr = unsafe { host_ptr.add(index * page) } as Handle;
+                let _ = cu!(&cuda, "cuMemHostUnregister", (Handle), ptr);
+            }
+        }
+        if !host_ptr.is_null() {
+            unsafe { std::alloc::dealloc(host_ptr, host_layout) };
+        }
+        for address in dev_addresses {
+            let _ = cu!(&cuda, "cuMemFree_v2", (u64), address);
+        }
+        cu!(&cuda, "cuCtxDestroy_v2", (Handle), context)?;
+        cu!(&cuda, "cuCtxSetCurrent", (Handle), previous as Handle)?;
+        result
+    }
+
+    #[test]
+    fn retained_allocation_bounds_enforce_va_ceiling_relocatability_and_floor() {
+        let make = |name: &str, memory: &str, address: u64, nbytes: u64, preserve_address: bool| {
+            Allocation {
+                name: name.into(),
+                address,
+                nbytes,
+                alignment: 2 << 20,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address,
+                memory: memory.into(),
+                snapshot_spans: None,
+                sizing: None,
+            }
+        };
+        let limit = 1u64 << 44;
+        let granule = 2 << 20;
+
+        // Relocatable device allocations bypass both the floor and VA ceiling.
+        assert!(check_retained_allocation_bounds(
+            &make("reloc-high", "device", 0x7f00_0000_0000, 64 << 20, false),
+            0x40_0000_0000,
+            1,
+            None,
+            granule,
+            Some(40),
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("reloc-low", "device", 0x1_0000_0000, 2 << 20, false),
+            0x40_0000_0000,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+
+        // Fixed allocations fit right up to the 44-bit boundary (including 1 GiB rounding).
+        assert!(check_retained_allocation_bounds(
+            &make("device-0", "device", 0x800_0000_0000, 1 << 30, true),
+            0,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("device-top", "device", limit - (1 << 30), 1 << 30, true),
+            0,
+            8,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("host-top", "mapped_host", limit - (2 << 20), 2 << 20, true),
+            0,
+            4,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+
+        // Discovered external allocations above 44 bits fail for portable rank groups (world <= 8),
+        // whether the default window is implicit (`None`) or passed explicitly as the pre-shift
+        // group window (`(8 TiB, 1 TiB)` on Linux).
+        for world in [1, 4, 8] {
+            for window in [None, Some((0x800_0000_0000, 1u64 << 40))] {
+                let err = check_retained_allocation_bounds(
+                    &make("external-1", "device", 0xf34e_a9c0_0000, 104 << 20, true),
+                    0,
+                    world,
+                    window,
+                    granule,
+                    None,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("44-bit virtual address limit"), "{err}");
+                assert!(err.contains("0xf34e80000000+0x40000000"), "{err}");
+            }
+        }
+
+        // Linux-only rank groups (world > 8) and explicit Linux device windows above 16 TiB
+        // allow device, peer, external, and mapped_host allocations above 44 bits when no
+        // adapter width cap applies.
+        assert!(check_retained_allocation_bounds(
+            &make("external-tp16", "device", 0x7941_2a80_0000, 2 << 20, true),
+            0,
+            16,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("device-tp16", "device", 0x1000_0000_0000, 1 << 30, true),
+            0,
+            16,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        let high_window = Some((limit, 1u64 << 40));
+        assert!(check_retained_allocation_bounds(
+            &make("external-high-win", "device", 0x7f00_0000_0000, 64 << 10, true),
+            0,
+            1,
+            high_window,
+            granule,
+            None,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("device-high-win", "device", limit, 1 << 30, true),
+            0,
+            1,
+            high_window,
+            granule,
+            None,
+        )
+        .is_ok());
+
+        // Explicit low device window still enforces the 44-bit portable ceiling.
+        let low_window = Some((0x40_0000_0000, 1u64 << 36));
+        assert!(check_retained_allocation_bounds(
+            &make("external-low-win", "device", 0x7f00_0000_0000, 64 << 10, true),
+            0,
+            1,
+            low_window,
+            granule,
+            None,
+        )
+        .is_err());
+
+        // Declared device allocation straddling the 44-bit boundary fails for world <= 8.
+        let err = check_retained_allocation_bounds(
+            &make("device-over", "device", limit - (2 << 20), 4 << 20, true),
+            0,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("44-bit virtual address limit"), "{err}");
+
+        // Declared mapped_host above 44 bits fails for world <= 4, but allows Linux world > 4
+        // 32 TiB host windows.
+        assert!(check_retained_allocation_bounds(
+            &make("host-over", "mapped_host", 0x2000_0000_0000, 2 << 20, true),
+            0,
+            4,
+            None,
+            granule,
+            None,
+        )
+        .is_err());
+        assert!(check_retained_allocation_bounds(
+            &make("host-tp8", "mapped_host", 0x2000_0000_0000, 2 << 20, true),
+            0,
+            8,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+
+        // A queried WDDM adapter width enforces its tighter bound even for world > 8 or high windows.
+        let err = check_retained_allocation_bounds(
+            &make("wddm-40bit", "device", 1u64 << 40, 2 << 20, true),
+            0,
+            16,
+            high_window,
+            granule,
+            Some(40),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("40-bit virtual address limit"), "{err}");
+        assert!(check_retained_allocation_bounds(
+            &make("wddm-40bit-ok", "device", (1u64 << 40) - (1 << 30), 1 << 30, true),
+            0,
+            1,
+            low_window,
+            granule,
+            Some(40),
+        )
+        .is_ok());
+
+        // Floor check remains enforced on fixed device allocations, allowing address == floor.
+        assert!(check_retained_allocation_bounds(
+            &make("external-at-floor", "device", 0x40_0000_0000, 2 << 20, true),
+            0x40_0000_0000,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        let err = check_retained_allocation_bounds(
+            &make("external-low", "device", 0x1_0000_0000, 2 << 20, true),
+            0x40_0000_0000,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("restorable address floor"), "{err}");
+
+        // Reservation rounding helper checks power-of-two granule and overflow.
+        assert_eq!(
+            device_reservation_range(0xf34e_a9c0_0000, 104 << 20, 2 << 20).unwrap(),
+            (0xf34e_8000_0000, 0xf34e_c000_0000)
+        );
+        assert!(device_reservation_range(0x800_0000_0000, 2 << 20, (1 << 30) + 1).is_err());
+        assert!(device_reservation_range(u64::MAX - 16, 32, 2 << 20).is_err());
     }
 }

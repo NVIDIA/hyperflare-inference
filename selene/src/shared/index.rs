@@ -490,6 +490,40 @@ impl<L> Index<L> {
         }
     }
 
+    /// Advance the LRU access clock for `key` and all of its indexed ancestors.
+    /// Refresh access order on `key` and all its ancestors in one walk, optionally
+    /// updating `last_used` (when `max_age` is enabled) and invoking `visit` on each
+    /// node's location payload.
+    pub fn visit_ancestors_at(
+        &mut self,
+        key: &PrefixKey,
+        tick: u64,
+        mut visit: impl FnMut(&mut L),
+    ) {
+        self.clock = self.clock.max(tick);
+        let now = (!self.max_age.is_zero()).then(SystemTime::now);
+        let mut cursor = Some(*key);
+        while let Some(current) = cursor {
+            let Some(node) = self.nodes.get_mut(&current) else {
+                break;
+            };
+            if node.accessed != tick {
+                self.order.remove(&(node.accessed, current));
+                node.accessed = tick;
+                self.order.insert((tick, current));
+            }
+            if let Some(now) = now {
+                node.last_used = now;
+            }
+            visit(&mut node.location);
+            cursor = node.parent;
+        }
+    }
+
+    pub fn access_ancestors_at(&mut self, key: &PrefixKey, tick: u64) {
+        self.visit_ancestors_at(key, tick, |_| {});
+    }
+
     /// Remove exactly one unpinned leaf, preserving its ancestry anchors.
     pub fn remove_node(&mut self, key: &PrefixKey) -> Result<Node<L>> {
         let node = self
@@ -673,6 +707,9 @@ impl<L> Index<L> {
         before: u64,
         usable: impl Fn(&Node<L>, bool) -> bool,
     ) -> Option<Match> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         let block = HASH_BLOCK_TOKENS as u64;
         let total = history.token_count().min(before.saturating_sub(1));
         let root = history.key_at(0)?;
@@ -840,11 +877,10 @@ impl<L> Index<L> {
             .find(|node| {
                 node.ready
                     && node.pins == 0
+                    && (node.children() == 0 || (need_row && node.row))
                     && evictable(node)
                     && (node.children() == 0
-                        || (need_row
-                            && node.row
-                            && self.has_row_below(&node.key, |n| n.ready && n.row)))
+                        || self.has_row_below(&node.key, |n| n.ready && n.row))
             })
             .map(|node| node.key)
     }
@@ -1615,5 +1651,31 @@ mod tests {
         assert_eq!(rest.len(), 4);
         assert!(flat.is_empty());
         assert!(!flat.buckets.contains_key(&bucket));
+    }
+
+    #[test]
+    fn empty_index_lookup_below_with_skips_aligned_boundaries() {
+        struct PanicOnAlignedBoundaries;
+
+        impl History for PanicOnAlignedBoundaries {
+            fn token_count(&self) -> u64 {
+                512
+            }
+
+            fn key_at(&self, _consumed_tokens: u64) -> Option<PrefixKey> {
+                panic!("empty index lookup must not query key_at")
+            }
+
+            fn aligned_boundaries(&self) -> &[PrefixKey] {
+                panic!("empty index lookup must not probe aligned_boundaries")
+            }
+        }
+
+        let mut index: Index<()> = Index::new(64);
+        assert!(
+            index
+                .lookup_below_with(&PanicOnAlignedBoundaries, 0, 512, |_, _| true)
+                .is_none()
+        );
     }
 }

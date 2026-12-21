@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::{marker::PhantomData, rc::Rc, time::Instant};
+use std::{marker::PhantomData, rc::Rc, time::{Duration, Instant}};
+
+/// Per-graph completion timeout for one-shot startup tuning graphs (shared by
+/// early pre-cache startup tuning in `runtime_core` and deferred post-transport
+/// tuning here).
+pub(crate) const STARTUP_TUNING_TIMEOUT: Duration = Duration::from_secs(120);
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
@@ -36,6 +41,419 @@ struct CompletionWake {
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use super::host_wait;
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) mod host_wait {
+    use std::{
+        sync::{
+            OnceLock,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    /// CPUID leaf 1 ECX bit 31: hypervisor present.
+    const HYPERVISOR_PRESENT_ECX_BIT: u32 = 1 << 31;
+    const WAITPKG_ECX_BIT: u32 = 1 << 5;
+    /// AMD CPUID extended leaf `0x80000001` ECX bit 29: `MONITORX`/`MWAITX` support.
+    const MWAITX_EXT_ECX_BIT: u32 = 1 << 29;
+    /// C0.1 state for UMWAIT: shallow power-saving state with sub-microsecond store wakeup.
+    const UMWAIT_C01: u32 = 1;
+    /// C0 hint for AMD MWAITX (`EAX[7:4] = 0xF`): disables deeper C-states for sub-microsecond
+    /// wakeup on a coherent cacheline write while eliminating memory-bus/IF spin traffic.
+    const MWAITX_HINT_C0: u32 = 0xf0;
+    /// AMD MWAITX ECX extension bit 1: enable bounded timer using `EBX` TSC cycles (bit 0 MUST
+    /// remain 0 in ring 3 to avoid `#GP`).
+    const MWAITX_TIMER_ENABLE: u32 = 1 << 1;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum WaitMode {
+        Waitpkg,
+        Mwaitx,
+        Pause,
+    }
+
+    #[inline]
+    fn cpuid(leaf: u32) -> core::arch::x86_64::CpuidResult {
+        // SAFETY: CPUID is always available on x86_64; callers verify leaf bounds for leaves > 0.
+        #[allow(unused_unsafe)]
+        unsafe {
+            core::arch::x86_64::__cpuid(leaf)
+        }
+    }
+
+    #[inline]
+    fn cpuid_count(leaf: u32, sub_leaf: u32) -> core::arch::x86_64::CpuidResult {
+        // SAFETY: CPUID is always available on x86_64; callers verify leaf bounds before querying.
+        #[allow(unused_unsafe)]
+        unsafe {
+            core::arch::x86_64::__cpuid_count(leaf, sub_leaf)
+        }
+    }
+
+    /// Returns `true` when running inside a hypervisor guest (`CPUID.1:ECX[31]`).
+    /// Virtualized CPUs can trap `UMONITOR`/`UMWAIT` or `MONITORX`/`MWAITX` with `#UD`/`#GP`
+    /// or trigger costly `#VMEXIT` storms, so guests fall back safely to `WaitMode::Pause`.
+    fn hypervisor_present() -> bool {
+        static PRESENT: OnceLock<bool> = OnceLock::new();
+        *PRESENT.get_or_init(|| {
+            if cpuid(0).eax < 1 {
+                return false;
+            }
+            (cpuid(1).ecx & HYPERVISOR_PRESENT_ECX_BIT) != 0
+        })
+    }
+
+    pub(super) fn waitpkg_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            if hypervisor_present() || cpuid(0).eax < 7 {
+                return false;
+            }
+            (cpuid_count(7, 0).ecx & WAITPKG_ECX_BIT) != 0
+        })
+    }
+
+    pub(super) fn is_amd_or_hygon_vendor(vendor: &[u8; 12]) -> bool {
+        vendor == b"AuthenticAMD" || vendor == b"HygonGenuine"
+    }
+
+    fn cpuid_vendor() -> [u8; 12] {
+        let leaf0 = cpuid(0);
+        let mut vendor = [0u8; 12];
+        vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+        vendor
+    }
+
+    pub(super) fn mwaitx_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            if hypervisor_present() || !is_amd_or_hygon_vendor(&cpuid_vendor()) {
+                return false;
+            }
+            if cpuid(0x8000_0000).eax < 0x8000_0001 {
+                return false;
+            }
+            (cpuid(0x8000_0001).ecx & MWAITX_EXT_ECX_BIT) != 0
+        })
+    }
+
+    pub(super) fn select_wait_mode(
+        hypervisor: bool,
+        has_waitpkg: bool,
+        has_mwaitx: bool,
+    ) -> WaitMode {
+        if hypervisor {
+            WaitMode::Pause
+        } else if has_waitpkg {
+            WaitMode::Waitpkg
+        } else if has_mwaitx {
+            WaitMode::Mwaitx
+        } else {
+            WaitMode::Pause
+        }
+    }
+
+    fn active_mode() -> WaitMode {
+        static MODE: OnceLock<WaitMode> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            select_wait_mode(hypervisor_present(), waitpkg_available(), mwaitx_available())
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn mode_label() -> &'static str {
+        match active_mode() {
+            WaitMode::Waitpkg => "UMONITOR/UMWAIT",
+            WaitMode::Mwaitx => "MWAITX",
+            WaitMode::Pause => "PAUSE spin",
+        }
+    }
+
+    const MIN_TSC_TICKS_PER_US: u64 = 100;
+    const MAX_TSC_TICKS_PER_US: u64 = 10_000;
+    const MAX_SAMPLE_OVERHEAD_NS: u64 = 50_000;
+    const MAX_SAMPLE_ELAPSED_NS: u64 = 2_000_000;
+
+    #[inline]
+    fn rdtsc_serialized() -> u64 {
+        // SAFETY: LFENCE and RDTSC are baseline x86_64 instructions.
+        unsafe {
+            core::arch::x86_64::_mm_lfence();
+            let tsc = core::arch::x86_64::_rdtsc();
+            core::arch::x86_64::_mm_lfence();
+            tsc
+        }
+    }
+
+    fn cpuid_tsc_ticks_per_us() -> Option<u64> {
+        let max_leaf = cpuid(0).eax;
+        if max_leaf >= 0x15 {
+            let leaf15 = cpuid(0x15);
+            if leaf15.eax != 0 && leaf15.ebx != 0 && leaf15.ecx != 0 {
+                let hz = (leaf15.ecx as u128 * leaf15.ebx as u128) / leaf15.eax as u128;
+                let ticks_per_us = (hz / 1_000_000) as u64;
+                if (MIN_TSC_TICKS_PER_US..=MAX_TSC_TICKS_PER_US).contains(&ticks_per_us) {
+                    return Some(ticks_per_us);
+                }
+            }
+        }
+        None
+    }
+
+    /// Compute calibrated TSC ticks/us from `(delta_tsc, elapsed_ns, bracket_overhead_ns)` samples,
+    /// keeping clean (non-preempted, low-overhead) samples and clamping the median to a sane range.
+    pub(super) fn calibrate_tsc_samples(samples: &[(u64, u64, u64)]) -> u64 {
+        let rate = |&(delta, elapsed_ns, _): &(u64, u64, u64)| -> u64 {
+            ((delta as u128 * 1_000) / elapsed_ns.max(1) as u128) as u64
+        };
+        let mut clean: Vec<u64> = samples
+            .iter()
+            .filter(|&&(delta, elapsed_ns, overhead_ns)| {
+                delta > 0
+                    && elapsed_ns > 0
+                    && elapsed_ns <= MAX_SAMPLE_ELAPSED_NS
+                    && overhead_ns <= MAX_SAMPLE_OVERHEAD_NS
+            })
+            .map(rate)
+            .collect();
+        if clean.is_empty() {
+            clean = samples
+                .iter()
+                .filter(|&&(delta, elapsed_ns, _)| delta > 0 && elapsed_ns > 0)
+                .map(rate)
+                .collect();
+        }
+        if clean.is_empty() {
+            return 2_000;
+        }
+        clean.sort_unstable();
+        clean[clean.len() / 2].clamp(MIN_TSC_TICKS_PER_US, MAX_TSC_TICKS_PER_US)
+    }
+
+    pub(super) fn tsc_ticks_per_us() -> u64 {
+        static TICKS_PER_US: OnceLock<u64> = OnceLock::new();
+        *TICKS_PER_US.get_or_init(|| {
+            if let Some(cpuid_rate) = cpuid_tsc_ticks_per_us() {
+                return cpuid_rate;
+            }
+            let target = Duration::from_micros(200);
+            let mut samples = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let start_tsc = rdtsc_serialized();
+                let t1 = Instant::now();
+                while t1.elapsed() < target {
+                    core::hint::spin_loop();
+                }
+                let t2 = Instant::now();
+                let end_tsc = rdtsc_serialized();
+                let t3 = Instant::now();
+                let overhead_ns = (t1.duration_since(t0) + t3.duration_since(t2))
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                let elapsed_ns = ((t2.duration_since(t0).as_nanos()
+                    + t3.duration_since(t1).as_nanos())
+                    / 2)
+                .clamp(1, u64::MAX as u128) as u64;
+                let delta = end_tsc.saturating_sub(start_tsc);
+                samples.push((delta, elapsed_ns, overhead_ns));
+            }
+            calibrate_tsc_samples(&samples)
+        })
+    }
+
+    fn mwaitx_cycles(limit_us: u64) -> u32 {
+        tsc_ticks_per_us()
+            .saturating_mul(limit_us)
+            .clamp(1, u32::MAX as u64) as u32
+    }
+
+    macro_rules! define_umwait {
+        ($name:ident, $ty:ty, $mov:literal, $cmp:literal) => {
+            /// Arm UMONITOR on `word`, re-check its value against `old`, and execute UMWAIT
+            /// in C0.1 until a store touches the cache line or TSC reaches `deadline`.
+            ///
+            /// # Safety
+            /// `word` must point to a live, naturally aligned value and WAITPKG must be available.
+            unsafe fn $name(word: *const $ty, old: $ty, deadline: u64) {
+                let lo = deadline as u32;
+                let hi = (deadline >> 32) as u32;
+                unsafe {
+                    std::arch::asm!(
+                        ".byte 0xf3, 0x0f, 0xae, 0xf0", // umonitor rax
+                        $mov,
+                        $cmp,
+                        "jne 2f",
+                        "mov eax, {lo:e}",
+                        ".byte 0xf2, 0x0f, 0xae, 0xf1", // umwait ecx
+                        "2:",
+                        inout("rax") word => _,
+                        in("ecx") UMWAIT_C01,
+                        in("edx") hi,
+                        lo = in(reg) lo,
+                        old = in(reg) old,
+                        tmp = out(reg) _,
+                        options(nostack),
+                    );
+                }
+            }
+        };
+    }
+
+    macro_rules! define_mwaitx {
+        ($name:ident, $ty:ty, $mov:literal, $cmp:literal) => {
+            /// Arm AMD MONITORX on `word`, re-check its value against `old`, and execute ring-3
+            /// MWAITX in C0 with its hardware timer (`ebx` cycles, `ecx = 2`) until a store
+            /// invalidates the cache line or the timer expires.
+            ///
+            /// # Safety
+            /// `word` must point to a live, naturally aligned value and `mwaitx_available()` must
+            /// be true.
+            pub(super) unsafe fn $name(word: *const $ty, old: $ty, cycles: u32) {
+                let cycles = cycles.max(1);
+                // SAFETY: `rustc` reserves `rbx` for LLVM (forbidding `out("rbx")`) and never
+                // allocates `reg` operands to `rbx`, mirroring `core::arch::x86_64::__cpuid`.
+                unsafe {
+                    std::arch::asm!(
+                        "xor ecx, ecx",
+                        "xor edx, edx",
+                        ".byte 0x0f, 0x01, 0xfa", // monitorx (rax=addr, ecx=0, edx=0)
+                        $mov,
+                        $cmp,
+                        "jne 2f",
+                        "mov {saved}, rbx",
+                        "mov ebx, {cycles:e}",
+                        "mov eax, {hint}",
+                        "mov ecx, {ext}",
+                        ".byte 0x0f, 0x01, 0xfb", // mwaitx (eax=hint, ebx=cycles, ecx=timer)
+                        "mov rbx, {saved}",
+                        "2:",
+                        inout("rax") word => _,
+                        out("rcx") _,
+                        out("rdx") _,
+                        old = in(reg) old,
+                        cycles = in(reg) cycles,
+                        hint = const MWAITX_HINT_C0,
+                        ext = const MWAITX_TIMER_ENABLE,
+                        tmp = out(reg) _,
+                        saved = out(reg) _,
+                        options(nostack),
+                    );
+                }
+            }
+        };
+    }
+
+    define_umwait!(umwait_u32, u32, "mov {tmp:e}, dword ptr [rax]", "cmp {tmp:e}, {old:e}");
+    define_umwait!(umwait_u64, u64, "mov {tmp}, qword ptr [rax]", "cmp {tmp}, {old}");
+    define_mwaitx!(mwaitx_u32, u32, "mov {tmp:e}, dword ptr [rax]", "cmp {tmp:e}, {old:e}");
+    define_mwaitx!(mwaitx_u64, u64, "mov {tmp}, qword ptr [rax]", "cmp {tmp}, {old}");
+
+    fn wait_change<T: Copy + Eq>(
+        load: impl Fn() -> T,
+        old: T,
+        limit_us: u64,
+        umwait: impl FnOnce(u64),
+        mwaitx: impl FnOnce(u32),
+    ) -> bool {
+        if load() != old {
+            return true;
+        }
+        match active_mode() {
+            WaitMode::Waitpkg => {
+                // Read/calibrate TSC rate before sampling RDTSC so the first cold call on CPUs
+                // lacking CPUID leaf 0x15 does not expire immediately against a stale TSC.
+                let delta = tsc_ticks_per_us().saturating_mul(limit_us);
+                // SAFETY: RDTSC is always available on x86_64; WAITPKG checked via active_mode.
+                let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(delta);
+                umwait(deadline);
+                load() != old
+            }
+            WaitMode::Mwaitx => {
+                mwaitx(mwaitx_cycles(limit_us));
+                load() != old
+            }
+            WaitMode::Pause => {
+                // Every production caller gates on `has_hw_wait()`, so `Pause` is never entered
+                // on production wait paths. Yield cooperatively rather than busy-spinning so even
+                // an un-gated or test call on a hypervisor/legacy CPU cannot starve other threads.
+                std::thread::yield_now();
+                load() != old
+            }
+        }
+    }
+
+    /// Whether `mode` uses hardware user-space cache-line monitoring (`MWAITX` or `WAITPKG`).
+    pub(super) fn mode_has_hw_wait(mode: WaitMode) -> bool {
+        matches!(mode, WaitMode::Waitpkg | WaitMode::Mwaitx)
+    }
+
+    /// Whether hardware user-space cache-line monitoring (`MWAITX` or `WAITPKG`) is active.
+    /// Returns `false` on hypervisor guests (`CPUID.1:ECX[31] == 1`) and CPUs lacking those
+    /// extensions so callers remain on cooperative spin/yield backoff.
+    pub(crate) fn has_hw_wait() -> bool {
+        mode_has_hw_wait(active_mode())
+    }
+
+    /// Wait up to `limit_us` microseconds for `word` to differ from `old`.
+    /// Uses `UMONITOR`/`UMWAIT` (Intel WAITPKG) or `MONITORX`/`MWAITX` (AMD) when
+    /// `has_hw_wait()` is true; otherwise yields cooperatively once.
+    /// Returns `true` if `word` changed, `false` on timeout.
+    pub(crate) fn wait_u32_change(word: &AtomicU32, old: u32, limit_us: u64) -> bool {
+        wait_change(
+            || word.load(Ordering::Acquire),
+            old,
+            limit_us,
+            |deadline| unsafe { umwait_u32(word.as_ptr() as *const u32, old, deadline) },
+            |cycles| unsafe { mwaitx_u32(word.as_ptr() as *const u32, old, cycles) },
+        )
+    }
+
+    /// Wait up to `limit_us` microseconds for `word` to differ from `old`.
+    /// Returns `true` if `word` changed, `false` on timeout.
+    pub(crate) fn wait_u64_change(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        wait_change(
+            || word.load(Ordering::Acquire),
+            old,
+            limit_us,
+            |deadline| unsafe { umwait_u64(word.as_ptr() as *const u64, old, deadline) },
+            |cycles| unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, cycles) },
+        )
+    }
+
+    /// Direct AMD `MONITORX`/`MWAITX` wait on an `AtomicU64` with a bounded timer (`limit_us`).
+    /// Returns `true` if `word` changed.
+    #[cfg(test)]
+    pub(super) fn wait_u64_mwaitx(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        if word.load(Ordering::Acquire) != old {
+            return true;
+        }
+        if !mwaitx_available() {
+            return false;
+        }
+        // SAFETY: `word` is a live, 8-byte aligned AtomicU64 and `mwaitx_available()` was checked.
+        unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, mwaitx_cycles(limit_us)) };
+        word.load(Ordering::Acquire) != old
+    }
+
+    /// Direct AMD `MONITORX`/`MWAITX` wait on an `AtomicU32` with a bounded timer (`limit_us`).
+    /// Returns `true` if `word` changed.
+    #[cfg(test)]
+    pub(super) fn wait_u32_mwaitx(word: &AtomicU32, old: u32, limit_us: u64) -> bool {
+        if word.load(Ordering::Acquire) != old {
+            return true;
+        }
+        if !mwaitx_available() {
+            return false;
+        }
+        // SAFETY: `word` is a live, 4-byte aligned AtomicU32 and `mwaitx_available()` was checked.
+        unsafe { mwaitx_u32(word.as_ptr() as *const u32, old, mwaitx_cycles(limit_us)) };
+        word.load(Ordering::Acquire) != old
+    }
+}
 
 /// Longest intentional wait per park in WFET on FEAT_WFxT cores (DGX Spark / GB10).
 /// Anything that cannot touch the wake word (a peer's socket message, a new request, a deadline
@@ -233,6 +651,24 @@ impl CompletionRecord {
             }
         }
         Ok(())
+    }
+
+    /// Validate word 7 (`reserved`) as the per-step emitted audio sample count
+    /// for a graph declaring `OutputKind::AudioPcmF32` with buffer capacity `max_samples`.
+    pub fn validate_audio_output_samples(&self, max_samples: usize) -> Result<usize> {
+        let count = usize::try_from(self.reserved).map_err(|_| {
+            Error::execution(
+                ExecutionError::Completion,
+                "negative audio output_samples",
+            )
+        })?;
+        if count > max_samples {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "audio output_samples exceeds declared AUDIO_PCM_F32 capacity",
+            ));
+        }
+        Ok(count)
     }
 
     pub fn fields(&self) -> Vec<i64> {
@@ -759,6 +1195,7 @@ pub struct GraphExecutor {
     graph_duration_ns: Vec<u64>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     last_completion_at: Option<Instant>,
+    kv_migration: Option<super::kv_migration::KvMigrationWorker>,
     poison: Option<Error>,
     nvenc_undrained: bool,
     shutdown: Option<Shutdown>,
@@ -1037,6 +1474,7 @@ impl GraphExecutor {
             completed: Fence(0),
             graph_duration_ns,
             last_completion_at: None,
+            kv_migration: None,
             poison: None,
             nvenc_undrained: false,
             shutdown: None,
@@ -1065,7 +1503,7 @@ impl GraphExecutor {
             unsafe { resources.model.download(&readback, status.address, 4)?; }
             resources.model.record(&completed)?;
             while !completed.completed()? {
-                if started.elapsed() > std::time::Duration::from_secs(120) {
+                if started.elapsed() > STARTUP_TUNING_TIMEOUT {
                     if let Some(collectives) = &self.manifest.collectives {
                         collectives.health()?;
                     }
@@ -1088,7 +1526,7 @@ impl GraphExecutor {
             let drained = resources.model.record(&completed).and_then(|()| {
                 loop {
                     if completed.completed()? { return Ok(()); }
-                    if started.elapsed() > std::time::Duration::from_secs(120) {
+                    if started.elapsed() > STARTUP_TUNING_TIMEOUT {
                         return Err("startup CUDA drain deadline expired".into());
                     }
                     std::thread::sleep(std::time::Duration::from_micros(50));
@@ -1130,27 +1568,42 @@ impl GraphExecutor {
         &self.manifest
     }
 
-    /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared
-    /// `KV_PAGES` plane on this rank's copy stream and waits for stream completion.
+    /// Submit an asynchronous KV page migration batch on this rank's dedicated low-priority
+    /// copy stream in bounded 8 MiB `CopyEngineGate` quanta without draining `resources.model`.
     ///
-    /// Callers must ensure no graph submission is in flight (`outstanding() == 0`) and that
-    /// source and destination pages are disjoint and unreferenced while the copy runs.
+    /// Source checkpoints must already be quiescent (`required_fence <= self.completed`),
+    /// pinned, and disjoint from all destination pages. On peer ranks sharing replicated
+    /// physical host-VMM backing, D2H writes targeting shared host ranges are elided.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    pub(crate) fn migrate_kv_pages(
+    pub(crate) fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
+        priority: crate::offload::OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<super::kv_migration::KvMigrationStart> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
-        if pairs.is_empty() {
-            return Ok(());
+        if self.resources.is_none() {
+            return Err(Error::execution(
+                ExecutionError::Closed,
+                "executor is closed",
+            ));
         }
-        if self.outstanding() != 0 {
+        if self.migration_in_flight() {
             return Err(Error::execution(
                 ExecutionError::State,
-                "cannot migrate KV pages while graph execution is in flight",
+                "KV page migration is already in flight on this rank",
             ));
+        }
+        if required_fence > self.completed {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "KV page migration source checkpoint fence has not completed",
+            ));
+        }
+        if pairs.is_empty() {
+            return Ok(super::kv_migration::KvMigrationStart::Completed);
         }
         let cache = self.manifest.cache.as_ref().ok_or_else(|| {
             Error::execution(
@@ -1158,73 +1611,78 @@ impl GraphExecutor {
                 "KV page migration requires cache geometry",
             )
         })?;
-        for &(src, dst) in pairs {
-            if u64::from(src.0) >= cache.page_capacity || u64::from(dst.0) >= cache.page_capacity {
-                return Err(Error::execution(
-                    ExecutionError::State,
-                    "KV page migration index out of range",
-                ));
-            }
+        let quanta = super::kv_migration::expand_kv_migration_quanta(
+            cache,
+            self.manifest.shared_host_kv.as_ref(),
+            pairs,
+            super::kv_migration::KV_MIGRATION_QUANTUM_BYTES,
+        )?;
+        if quanta.is_empty() {
+            return Ok(super::kv_migration::KvMigrationStart::Completed);
         }
-        let resources = self.resources.as_ref().ok_or_else(|| {
-            Error::execution(ExecutionError::Closed, "executor is closed")
-        })?;
-        let mut dsts = Vec::with_capacity(crate::cuda::BATCH_ENTRIES.min(pairs.len() * cache.planes.len()));
-        let mut srcs = Vec::with_capacity(dsts.capacity());
-        let mut sizes = Vec::with_capacity(dsts.capacity());
-        let mut batch_bytes = 0usize;
-        let flush = |dsts: &mut Vec<u64>,
-                     srcs: &mut Vec<u64>,
-                     sizes: &mut Vec<usize>,
-                     batch_bytes: &mut usize|
-         -> Result<()> {
-            if sizes.is_empty() {
-                return Ok(());
-            }
-            // SAFETY: Source and destination addresses stay within validated VMM KV_PAGES
-            // extents, no graph is in flight, and we synchronize before returning.
-            let res = unsafe { resources.copy.copy_batch(dsts, srcs, sizes) };
-            dsts.clear();
-            srcs.clear();
-            sizes.clear();
-            *batch_bytes = 0;
-            res
+        if self.kv_migration.is_none() {
+            let copy_gate = self.manifest.copy_gate.clone().or_else(|| {
+                self.manifest
+                    .offload
+                    .as_ref()
+                    .and_then(|offload| offload.copy_gate())
+            });
+            self.kv_migration = Some(super::kv_migration::KvMigrationWorker::spawn(
+                self.manifest.context,
+                self.manifest.device,
+                copy_gate,
+            )?);
+        }
+        self.kv_migration.as_mut().unwrap().start(quanta, priority)
+    }
+
+    /// Non-blockingly poll completion of an in-flight asynchronous KV page migration on this rank.
+    ///
+    /// A copy failure whose stream did not drain is returned without poisoning, so the caller can
+    /// first poll the frames it already submitted to completion. The caller must then stop
+    /// submitting on this executor, through [`Self::poison`] or by abandoning it.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<super::kv_migration::KvMigrationOutcome>> {
+        let Some(worker) = self.kv_migration.as_mut() else {
+            return Ok(None);
         };
-        let copy_result = (|| -> Result<()> {
-            for plane in &cache.planes {
-                let unit = usize::try_from(plane.unit_bytes).map_err(|_| {
-                    Error::execution(ExecutionError::Manifest, "KV plane unit size exceeds usize")
-                })?;
-                if unit == 0 {
-                    continue;
+        worker.poll()
+    }
+
+    /// Fails every later submission and poll with `error`; shutdown must still drain.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn poison(&mut self, error: Error) {
+        self.poison.get_or_insert(error);
+    }
+
+    /// True when an asynchronous KV page migration is currently executing on this rank.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migration_in_flight(&self) -> bool {
+        self.kv_migration
+            .as_ref()
+            .is_some_and(super::kv_migration::KvMigrationWorker::in_flight)
+    }
+
+    /// Synchronous helper executing KV page migration on this rank's gated copy worker and
+    /// waiting for completion. Safe even while graph execution frames are in flight on `model`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        match self.start_kv_migration(pairs, crate::offload::OffloadPriority::Urgent, Fence(0))? {
+            super::kv_migration::KvMigrationStart::Completed => Ok(()),
+            super::kv_migration::KvMigrationStart::Pending => {
+                let outcome = self.kv_migration.as_mut().unwrap().wait()?;
+                if let Err(error) = outcome.result {
+                    self.poison.get_or_insert_with(|| error.clone());
+                    return Err(error);
                 }
-                for &(src, dst) in pairs {
-                    let mut offset = 0usize;
-                    while offset < unit {
-                        let len = (unit - offset).min(crate::cuda::BATCH_BYTES);
-                        if !sizes.is_empty()
-                            && (sizes.len() >= crate::cuda::BATCH_ENTRIES
-                                || batch_bytes + len > crate::cuda::BATCH_BYTES)
-                        {
-                            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
-                        }
-                        dsts.push(plane.address + u64::from(dst.0) * plane.unit_bytes + offset as u64);
-                        srcs.push(plane.address + u64::from(src.0) * plane.unit_bytes + offset as u64);
-                        sizes.push(len);
-                        batch_bytes += len;
-                        offset += len;
-                    }
-                }
+                Ok(())
             }
-            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
-            resources.copy.synchronize()
-        })();
-        if let Err(error) = copy_result {
-            let _ = resources.copy.synchronize();
-            self.poison.get_or_insert_with(|| error.clone());
-            return Err(error);
         }
-        Ok(())
     }
 
     /// Lock-free telemetry snapshot from the manifest's persistent worker, when present.
@@ -1388,16 +1846,19 @@ impl GraphExecutor {
         let Some(resources) = &self.resources else {
             return false;
         };
-        super::threaded::protocol::trailing_barrier_predecessor(kind).is_some_and(|pred| {
+        super::threaded::protocol::pending_matches_predecessor(
+            kind,
             resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .all(|pending| {
-                    !pending.blocks_following
-                        && self.manifest.graphs[pending.graph_index].kind == pred
-                })
-        })
+                .map(|pending| {
+                    (
+                        pending.blocks_following,
+                        self.manifest.graphs[pending.graph_index].kind,
+                    )
+                }),
+        )
     }
 
     fn submission_step_constraints(
@@ -1492,6 +1953,9 @@ impl GraphExecutor {
 
     /// Retain allocations after a peer failure that may strand a GPU collective.
     pub(super) fn abandon(&mut self, error: Error) -> Shutdown {
+        if let Some(worker) = self.kv_migration.take() {
+            std::mem::forget(worker);
+        }
         if let Some(resources) = self.resources.take() {
             std::mem::forget(resources);
         }
@@ -1893,13 +2357,16 @@ impl GraphExecutor {
             }
         }
         self.completed = pending.fence;
+        let allow_audio_output_samples =
+            self.manifest.allows_audio_output_samples(pending.graph_index);
         // SAFETY: The transfer event covers this frame's records. Its slot cannot
         // be submitted again until poll returns the decoded completion.
-        let records = match decode_records(
+        let records = match decode_records_with_options(
             unsafe { frame.output.bytes() },
             pending.fence,
             self.manifest.request_capacity(),
             self.manifest.completion_fields(),
+            allow_audio_output_samples,
         ) {
             Ok(records) => records,
             Err(error) => {
@@ -2066,10 +2533,10 @@ impl GraphExecutor {
 
     /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
-        if self.outstanding() != 0 {
+        if self.outstanding() != 0 || self.migration_in_flight() {
             return Err(Error::execution(
                 ExecutionError::State,
-                "cannot synchronize streams while execution frames are outstanding",
+                "cannot synchronize streams while execution frames or KV migrations are outstanding",
             ));
         }
         let resources = self
@@ -2204,6 +2671,11 @@ impl GraphExecutor {
             .as_ref()
             .map_or(Ok(()), |g| g.drain())
             .map_err(Error::drain);
+        let migration = self
+            .kv_migration
+            .as_mut()
+            .map_or(Ok(()), super::kv_migration::KvMigrationWorker::close)
+            .map_err(Error::drain);
         let worker = self
             .manifest
             .persistent_workers
@@ -2216,7 +2688,7 @@ impl GraphExecutor {
             copy,
             engram,
             grammar,
-            worker,
+            worker.and(migration),
             self.nvenc_undrained,
             &mut self.poison,
             resources,
@@ -2546,11 +3018,22 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
     })
 }
 
+#[cfg(test)]
 pub(super) fn decode_records(
     bytes: &[u8],
     fence: Fence,
     capacity: usize,
     fields: usize,
+) -> Result<CompletionRecords> {
+    decode_records_with_options(bytes, fence, capacity, fields, false)
+}
+
+pub(super) fn decode_records_with_options(
+    bytes: &[u8],
+    fence: Fence,
+    capacity: usize,
+    fields: usize,
+    allow_audio_output_samples: bool,
 ) -> Result<CompletionRecords> {
     if !(1..=REQUEST_LANES).contains(&capacity)
         || fields <= COMPLETION_METADATA_FIELDS
@@ -2596,8 +3079,13 @@ pub(super) fn decode_records(
             ));
         }
         record.validate_vector()?;
+        let invalid_reserved = if allow_audio_output_samples && matches!(record.status, 1 | 2) {
+            record.reserved < 0
+        } else {
+            record.reserved != 0
+        };
         if !(0..=3).contains(&record.status)
-            || record.reserved != 0
+            || invalid_reserved
             || (record.status != 0
                 && (record.generation <= 0
                     || record.submission_sequence != fence.0 as i64
@@ -3074,6 +3562,180 @@ mod confidence_tests {
         );
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn host_wait_observes_immediate_cross_thread_and_bounded_timeout_transitions() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        };
+        use std::time::Duration;
+
+        let word32 = Arc::new(AtomicU32::new(7));
+        assert!(host_wait::wait_u32_change(&word32, 6, 50));
+        let started = Instant::now();
+        assert!(!host_wait::wait_u32_change(&word32, 7, 25));
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        let word64 = Arc::new(AtomicU64::new(1));
+        assert!(host_wait::wait_u64_change(&word64, 0, 50));
+        assert!(!host_wait::wait_u64_change(&word64, 1, 10));
+        let producer = word64.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(200));
+            producer.store(2, Ordering::Release);
+        });
+        let wait_start = Instant::now();
+        while !host_wait::wait_u64_change(&word64, 1, 50) {
+            assert!(wait_start.elapsed() < Duration::from_secs(1), "u64 wake timed out");
+        }
+        assert_eq!(word64.load(Ordering::Acquire), 2);
+        writer.join().unwrap();
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn host_wait_mode_selection_prefers_waitpkg_then_mwaitx_then_pause() {
+        use host_wait::{WaitMode, mode_has_hw_wait, select_wait_mode};
+        assert_eq!(select_wait_mode(false, true, true), WaitMode::Waitpkg);
+        assert_eq!(select_wait_mode(false, false, true), WaitMode::Mwaitx);
+        assert_eq!(select_wait_mode(false, false, false), WaitMode::Pause);
+        // Under a hypervisor guest (CPUID.1:ECX[31] == 1), always fall back to Pause.
+        assert_eq!(select_wait_mode(true, true, true), WaitMode::Pause);
+        assert_eq!(select_wait_mode(true, true, false), WaitMode::Pause);
+        assert_eq!(select_wait_mode(true, false, true), WaitMode::Pause);
+        // Only hardware WAITPKG / MWAITX activate hardware waits; Pause stays on spin/yield backoff.
+        assert!(mode_has_hw_wait(WaitMode::Waitpkg));
+        assert!(mode_has_hw_wait(WaitMode::Mwaitx));
+        assert!(!mode_has_hw_wait(WaitMode::Pause));
+        assert!(!mode_has_hw_wait(select_wait_mode(true, true, true)));
+        assert!(!mode_has_hw_wait(select_wait_mode(false, false, false)));
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn mwaitx_vendor_check_and_tsc_calibration_reject_outliers_and_clamp() {
+        assert!(host_wait::is_amd_or_hygon_vendor(b"AuthenticAMD"));
+        assert!(host_wait::is_amd_or_hygon_vendor(b"HygonGenuine"));
+        assert!(!host_wait::is_amd_or_hygon_vendor(b"GenuineIntel"));
+        assert!(!host_wait::is_amd_or_hygon_vendor(b"CentaurHauls"));
+
+        let samples = [
+            (700_000, 200_000, 200),
+            (720_000, 200_000, 300),
+            (710_000, 200_000, 250),
+            (50_000, 5_000_000, 200),
+            (9_000_000, 200_000, 100_000),
+        ];
+        assert_eq!(host_wait::calibrate_tsc_samples(&samples), 3550);
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(1, 200_000, 100)]), 100);
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(50_000_000, 200_000, 100)]), 10_000);
+        // Degenerate empty or zero-delta/zero-elapsed fallback samples keep the 2,000 default,
+        // while valid high-overhead samples still calibrate when no clean sample survives.
+        assert_eq!(host_wait::calibrate_tsc_samples(&[]), 2_000);
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(0, 200_000, 100)]), 2_000);
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(700_000, 0, 100)]), 2_000);
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(700_000, 200_000, 100_000)]), 3500);
+        let live = host_wait::tsc_ticks_per_us();
+        assert!((100..=10_000).contains(&live), "unexpected live tsc_ticks_per_us={live}");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn mwaitx_hardware_immediate_wake_and_bounded_timer_timeout() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        };
+        use std::time::Duration;
+
+        if !host_wait::mwaitx_available() {
+            return;
+        }
+        if !host_wait::waitpkg_available() {
+            assert_eq!(host_wait::mode_label(), "MWAITX");
+        }
+
+        #[repr(align(64))]
+        struct AlignedU64(AtomicU64);
+        #[repr(align(64))]
+        struct AlignedU32(AtomicU32);
+
+        // Per AMD APM Vol. 3, MWAITX may architecturally exit early on any interrupt,
+        // rescheduling IPI, cache eviction, or hypervisor exit; assert no spurious change
+        // report and a bounded timeout without asserting a racy minimum park duration.
+        let idle64 = Box::new(AlignedU64(AtomicU64::new(42)));
+        for _ in 0..4 {
+            let start = Instant::now();
+            assert!(!host_wait::wait_u64_mwaitx(&idle64.0, 42, 400));
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "MWAITX u64 timer exceeded bound: {elapsed:?}"
+            );
+        }
+        assert_eq!(idle64.0.load(Ordering::Acquire), 42);
+
+        let idle32 = Box::new(AlignedU32(AtomicU32::new(99)));
+        let start32 = Instant::now();
+        assert!(!host_wait::wait_u32_mwaitx(&idle32.0, 99, 400));
+        unsafe { host_wait::mwaitx_u32(idle32.0.as_ptr() as *const u32, 99, 2_000_000) };
+        let elapsed_u32 = start32.elapsed();
+        assert!(elapsed_u32 < Duration::from_millis(50), "MWAITX u32 timer exceeded bound: {elapsed_u32:?}");
+        assert_eq!(idle32.0.load(Ordering::Acquire), 99);
+
+        let word64 = Arc::new(AlignedU64(AtomicU64::new(0)));
+        let mut min_latency = Duration::MAX;
+        for trial in 1u64..=8 {
+            let prev = trial - 1;
+            let barrier = Arc::new(Barrier::new(2));
+            let w = word64.clone();
+            let b = barrier.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                b.wait();
+                std::thread::sleep(Duration::from_micros(300));
+                let written_at = Instant::now();
+                w.0.store(trial, Ordering::Release);
+                tx.send(written_at).unwrap();
+            });
+            barrier.wait();
+            let mut changed = false;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !changed {
+                changed = host_wait::wait_u64_mwaitx(&word64.0, prev, 20_000);
+                assert!(Instant::now() < deadline, "MWAITX u64 wake timed out on trial {trial}");
+            }
+            let woke_at = Instant::now();
+            let written_at = rx.recv().unwrap();
+            writer.join().unwrap();
+            assert_eq!(word64.0.load(Ordering::Acquire), trial);
+            let latency = woke_at.saturating_duration_since(written_at);
+            min_latency = min_latency.min(latency);
+            assert!(
+                latency < Duration::from_millis(50),
+                "MWAITX u64 wake latency too slow on trial {trial}: {latency:?}"
+            );
+        }
+        assert!(
+            min_latency < Duration::from_millis(5),
+            "MWAITX u64 never woke promptly on store across 8 trials: min={min_latency:?}"
+        );
+
+        let word32 = Arc::new(AlignedU32(AtomicU32::new(10)));
+        let w32 = word32.clone();
+        let writer32 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(300));
+            w32.0.store(11, Ordering::Release);
+        });
+        let start = Instant::now();
+        while !host_wait::wait_u32_change(&word32.0, 10, 20_000) {
+            assert!(start.elapsed() < Duration::from_secs(1), "MWAITX u32 wake timed out");
+        }
+        assert_eq!(word32.0.load(Ordering::Acquire), 11);
+        writer32.join().unwrap();
+    }
+
     #[test]
     fn poll_collective_health_fails_fast_while_running_without_reading_post_frame_health() {
         use std::sync::{
@@ -3400,11 +4062,11 @@ mod confidence_tests {
                     rank_zero_only: true,
                 }],
             }],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
         };
@@ -3868,9 +4530,12 @@ mod confidence_tests {
                 frames: FRAMES as u32,
                 fps: FPS,
             }],
+            audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
+            shared_host_kv: None,
+            copy_gate: None,
             offload: None,
             collectives: None,
             async_transfers: None,

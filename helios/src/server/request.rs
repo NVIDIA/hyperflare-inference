@@ -341,10 +341,10 @@ fn prepare_inference_inner(
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
-    let mut output = if raw.is_some() {
+    let output = if raw.is_some() {
         None
     } else {
-        Some(crate::model::prepare_output(
+        Some(crate::model::prepare_output_state(
             config,
             frontend,
             &rendered,
@@ -354,6 +354,8 @@ fn prepare_inference_inner(
             compiler.delimiters(),
         )?)
     };
+    let prompt_closed_reasoning = output.as_ref().is_some_and(|(_, closed)| *closed);
+    let mut output = output.map(|(output, _)| output);
     let tool_syntax = config
         .contract
         .frontend
@@ -378,8 +380,28 @@ fn prepare_inference_inner(
                     })
             })
         });
+    let require_call = matches!(request.tool_choice, ToolChoice::Required | ToolChoice::Named(_));
+    let continuation = requests_continuation(
+        options
+            .get("continue_final_message")
+            .or_else(|| frontend.template_default("continue_final_message")),
+    );
+    // A call requirement constrains the wire format, not the argument schema. Keep
+    // completion-time validation alone when the request cannot use a tool grammar.
+    let constrain_choice = require_call
+        && raw.is_none()
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !continuation
+        && tool_syntax.as_ref().is_some_and(|syntax| {
+            crate::grammar::strict::compiles_forced_tool_choice(
+                syntax.0,
+                matches!(opts.constraint, Some(Constraint::Lark(_))),
+                output.as_ref().map(|out| out.content.start),
+            )
+        });
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
-        if has_active_strict_tool || has_compilable_custom_grammar {
+        if has_active_strict_tool || has_compilable_custom_grammar || constrain_choice {
             request
                 .tools
                 .iter()
@@ -426,10 +448,7 @@ fn prepare_inference_inner(
             syntax: tool_syntax,
             dsml_token,
             allow_undeclared: request.tool_choice == ToolChoice::Auto,
-            require_call: matches!(
-                request.tool_choice,
-                ToolChoice::Required | ToolChoice::Named(_)
-            ),
+            require_call,
             single_call: !request.parallel_tool_calls,
         };
         Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)
@@ -492,13 +511,7 @@ fn prepare_inference_inner(
     if grammar.is_some() && !stop_sequences.is_empty() {
         return Err("structured output cannot be combined with custom token stops".into());
     }
-    if grammar.is_some()
-        && requests_continuation(
-            options
-                .get("continue_final_message")
-                .or_else(|| frontend.template_default("continue_final_message")),
-        )
-    {
+    if grammar.is_some() && continuation {
         return Err("structured output cannot continue an existing assistant message".into());
     }
     // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
@@ -522,15 +535,23 @@ fn prepare_inference_inner(
     let reasoning_cut = if let Some(budget) = opts.thinking_budget {
         let unsupported = "thinking_token_budget is not supported by this model's reasoning format";
         let output = output.as_ref().ok_or(unsupported)?;
-        let close = if output.content.start == crate::output::tagged::OutputStart::Content {
+        // A prompt that ends outside reasoning lets the model open reasoning itself (Mistral 5
+        // emits `[THINK]` as its first generated token), so the cut applies unless the prompt
+        // already closed reasoning in the open assistant turn. The runtime forces the close only
+        // when reasoning is open at the cap; otherwise the request resumes unchanged.
+        let skip = output.content.start == crate::output::tagged::OutputStart::Content
+            && (config.contract.frontend.reasoning.is_none() || prompt_closed_reasoning);
+        let close = if skip {
             None
         } else {
-            let close = thinking_budget_close(frontend, config, output.content.start)?;
-            if close.is_none() && matches!(budget, super::inference::ThinkingBudget::Required(_)) {
-                return Err(unsupported.into());
-            }
-            close
+            thinking_budget_close(frontend, config, output.content.start)?
         };
+        if !skip
+            && close.is_none()
+            && matches!(budget, super::inference::ThinkingBudget::Required(_))
+        {
+            return Err(unsupported.into());
+        }
         if let Some(close) = close {
             (budget.tokens() < u64::from(max_new_tokens)).then(|| {
                 let budget = budget.tokens() as u32;
@@ -585,9 +606,42 @@ fn prepare_inference_inner(
     } else {
         None
     };
-    let preserve_message_anchor = output
+    let first_is_system = normalized
+        .first()
+        .is_some_and(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")));
+    let min_prev_boundaries = if first_is_system { 3 } else { 2 };
+    let trailing_message_mutated = raw.is_none()
+        && previous_prefix
+            .zip(prefix.as_ref())
+            .is_some_and(|(prev, next)| prev.trailing_message_mutated(next, min_prev_boundaries));
+    let starts_reasoning = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
+    let preserve_message_anchor = if trailing_message_mutated {
+        let last_message_end = prefix
+            .as_ref()
+            .and_then(crate::frontend::RenderedPrefix::last_message_token_end)
+            .map(|original| {
+                original
+                    + token_expansions
+                        .iter()
+                        .take_while(|&&(index, _)| index < original)
+                        .map(|&(_, count)| count)
+                        .sum::<usize>()
+            });
+        if message_boundaries.len() >= 2
+            && let Some(end) = last_message_end
+            && end < tokens.len()
+            && message_boundaries.last() == Some(&end)
+        {
+            message_boundaries.pop();
+        }
+        true
+    } else if !starts_reasoning || count_only {
+        false
+    } else {
+        !(raw.is_none() && frontend.generation_prompt_is_prefix_invariant(&options))
+    };
     let sampling_clamps = if no_output {
         SamplingClamps::default()
     } else {
@@ -610,6 +664,7 @@ fn prepare_inference_inner(
             tml_guard,
             ignore_eos,
             cache_salt: opts.cache_salt.clone(),
+            cache_write_policy: opts.cache_write_policy,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
                 .logprobs
@@ -617,6 +672,7 @@ fn prepare_inference_inner(
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
             preserve_message_anchor,
+            defer_uneconomical_anchor: trailing_message_mutated,
         },
         output,
         rendered_prompt: rendered.text,
@@ -655,26 +711,34 @@ pub(super) fn template_inputs<'a>(
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
     frontend.normalize_inline_system_messages(&mut normalized)?;
-    if raw.is_none() {
-        let schema = match &opts.constraint {
-            Some(Constraint::Json(schema)) => Some(schema.clone()),
-            Some(Constraint::JsonObject) if shared_lowering => {
-                Some(serde_json::json!({"type":"object"}))
-            }
-            _ => None,
-        };
-        if let Some(schema) = schema {
-            super::inference::append_system_instruction(
-                &mut normalized,
-                &format!(
-                    "Return the final answer as a JSON value matching this schema. Do not wrap it in Markdown fences or add text outside the JSON value. Tool calls may precede the final answer.\nJSON schema:\n{schema}"
-                ),
-            )?;
-        }
-    }
     let mut options = opts.template.clone();
-    if !shared_lowering && matches!(opts.constraint, Some(Constraint::JsonObject)) {
-        options.insert("response_format".into(), "json_object".into());
+    let mut system_schema = None;
+    match &opts.constraint {
+        Some(Constraint::Json(schema)) => {
+            if frontend.renders_json_schema() {
+                options.insert("json_schema".into(), schema.clone());
+            } else {
+                system_schema = Some(schema.clone());
+            }
+        }
+        Some(Constraint::JsonObject) => {
+            if frontend.renders_json_object_format() || !shared_lowering {
+                options.insert("response_format".into(), "json_object".into());
+            } else {
+                system_schema = Some(serde_json::json!({"type":"object"}));
+            }
+        }
+        _ => {}
+    }
+    if raw.is_none()
+        && let Some(schema) = system_schema
+    {
+        super::inference::append_system_instruction(
+            &mut normalized,
+            &format!(
+                "Return the final answer as a JSON value matching this schema. Do not wrap it in Markdown fences or add text outside the JSON value. Tool calls may precede the final answer.\nJSON schema:\n{schema}"
+            ),
+        )?;
     }
     let tool_choice = match request.tool_choice {
         ToolChoice::Auto => None,
@@ -1382,6 +1446,191 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rfc2397_image_data_url_parsing_and_limits() {
+        use crate::frontend::images::{ImageEncoding, ImageLimits, ImageSettings};
+
+        // Case-insensitive scheme, MIME types, optional MIME parameters, image/jpg alias,
+        // and whitespace-wrapped base64 payloads.
+        assert_eq!(
+            parse_image_data_url("DATA:IMAGE/PNG;BASE64,AA=="),
+            Some(("AA==", ImageEncoding::Png))
+        );
+        assert_eq!(
+            parse_image_data_url("DATA:IMAGE/JPEG;CHARSET=UTF-8;BASE64,AA=="),
+            Some(("AA==", ImageEncoding::Jpeg))
+        );
+        assert_eq!(
+            parse_image_data_url("data:image/jpg;charset=utf-8;name=scan.jpg;base64,AA=="),
+            Some(("AA==", ImageEncoding::Jpeg))
+        );
+        assert_eq!(
+            parse_image_data_url("Data:Image/WebP;Base64,AA=="),
+            Some(("AA==", ImageEncoding::Webp))
+        );
+        assert_eq!(
+            parse_image_data_url("data:image/gif;charset=binary;base64,AA=="),
+            Some(("AA==", ImageEncoding::Gif))
+        );
+
+        // Reject missing ;base64, trailing or post-base64 segments, malformed parameters,
+        // unsupported MIME types, non-data URLs, and non-ASCII headers without panicking.
+        for bad in [
+            "data: image/png;base64,AA==",
+            "data:image/png,AA==",
+            "data:image/png;base64;charset=utf-8,AA==",
+            "data:image/png;base64;base64,AA==",
+            "data:image/png;base64;,AA==",
+            "data:image/png;;base64,AA==",
+            "data:image/png;=utf-8;base64,AA==",
+            "data:image/png;charset=;base64,AA==",
+            "data:image/png;bogus;base64,AA==",
+            "data:image/png;bad key=val;base64,AA==",
+            "data:image/svg+xml;base64,AA==",
+            "https://example.com/image.png",
+            "data:image/png;base64",
+            "ééééé,AA==",
+        ] {
+            assert_eq!(parse_image_data_url(bad), None, "expected None for {bad:?}");
+        }
+
+        // End-to-end describe_images with uppercase header, MIME parameter, and line-wrapped base64.
+        let base_png = png_data_url(32, 32);
+        let raw_b64 = base_png.strip_prefix("data:image/png;base64,").unwrap();
+        let wrapped_b64 = raw_b64
+            .as_bytes()
+            .chunks(16)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n  ");
+        let wrapped_url = format!("DATA:IMAGE/PNG;CHARSET=UTF-8;BASE64,{wrapped_b64}\r\n");
+        let processor =
+            ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let images = describe_images(&[wrapped_url.clone()], Some(&processor), None).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].description.width, images[0].description.height), (32, 32));
+
+        // image/jpg alias routes to the JPEG decoder rather than failing data-URL admission.
+        let jpg_err = describe_images(
+            &["DATA:IMAGE/JPG;CHARSET=UTF-8;BASE64,AA==\n".into()],
+            Some(&processor),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !jpg_err.contains("requires a base64"),
+            "image/jpg should pass data-URL admission and reach JPEG decode, got: {jpg_err}"
+        );
+
+        // Heavily whitespace-padded small payload decodes without eagerly allocating max_b64_bytes.
+        let padded_url = format!(
+            "DATA:IMAGE/PNG;BASE64,{}{}{}",
+            " \r\n\t".repeat(16_384),
+            raw_b64,
+            "\r\n ".repeat(16_384)
+        );
+        let padded_images = describe_images(&[padded_url], Some(&processor), None).unwrap();
+        assert_eq!(padded_images.len(), 1);
+        assert_eq!(
+            (padded_images[0].description.width, padded_images[0].description.height),
+            (32, 32)
+        );
+
+        // Encoded-byte limit (`max_encoded_bytes = 16`, `max_b64_bytes = 24`) accepts exact-limit
+        // payloads with trailing (`ws_pos == max_b64_bytes`) or internal (`ws_pos < max_b64_bytes`)
+        // whitespace through base64/size validation, and rejects compact, wrapped, and exact
+        // `max_b64_bytes + 1` payloads.
+        let tiny_limit = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits {
+                max_encoded_bytes: 16,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let exact_limit_trailing_ws = format!("data:image/png;base64,{}==", "A".repeat(22)) + "\r\n";
+        let exact_limit_internal_ws =
+            format!("data:image/png;base64,{}\r\n{}==\n", "A".repeat(12), "A".repeat(10));
+        for at_limit in [exact_limit_trailing_ws, exact_limit_internal_ws] {
+            let err = describe_images(&[at_limit], Some(&tiny_limit), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err.contains("encoded image exceeds the configured byte limit")
+                    && !err.contains("invalid image base64"),
+                "exact-limit payload should pass byte-limit and base64 checks and reach PNG decode, got: {err}"
+            );
+        }
+        let huge_compact = format!("data:image/png;base64,{}", "A".repeat(65_536));
+        let compact_prefix_then_ws = format!("data:image/png;base64,{} \n", "A".repeat(25));
+        let over_limit_after_ws_at_cap = format!("data:image/png;base64,{}\nA", "A".repeat(24));
+        let over_limit_internal_ws =
+            format!("data:image/png;base64,{}\n{}", "A".repeat(12), "A".repeat(13));
+        for oversized in [
+            base_png,
+            wrapped_url,
+            huge_compact,
+            compact_prefix_then_ws,
+            over_limit_after_ws_at_cap,
+            over_limit_internal_ws,
+        ] {
+            let err = describe_images(&[oversized], Some(&tiny_limit), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("encoded image exceeds the configured byte limit"),
+                "expected byte-limit error, got: {err}"
+            );
+        }
+    }
+}
+
+/// Parses an RFC 2397 base64 image data URL (`data:<mime>[;<name>=<value>]*;base64,<payload>`)
+/// case-insensitively and maps supported MIME types (including the `image/jpg` alias).
+fn parse_image_data_url(url: &str) -> Option<(&str, crate::frontend::images::ImageEncoding)> {
+    use crate::frontend::images::ImageEncoding;
+    let (header, data) = url.split_once(',')?;
+    let scheme = header.get(..5)?;
+    if !scheme.eq_ignore_ascii_case("data:") {
+        return None;
+    }
+    let meta = &header[5..];
+    let mut parts = meta.split(';');
+    let mime = parts.next()?.trim_end();
+    let mut is_base64 = false;
+    for part in parts {
+        if is_base64 {
+            return None;
+        }
+        let token = part.trim();
+        if token.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+            continue;
+        }
+        let (name, value) = token.split_once('=')?;
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) || value.is_empty() {
+            return None;
+        }
+    }
+    if !is_base64 {
+        return None;
+    }
+    let encoding = if mime.eq_ignore_ascii_case("image/png") {
+        ImageEncoding::Png
+    } else if mime.eq_ignore_ascii_case("image/jpeg") || mime.eq_ignore_ascii_case("image/jpg") {
+        ImageEncoding::Jpeg
+    } else if mime.eq_ignore_ascii_case("image/webp") {
+        ImageEncoding::Webp
+    } else if mime.eq_ignore_ascii_case("image/gif") {
+        ImageEncoding::Gif
+    } else {
+        return None;
+    };
+    Some((data, encoding))
 }
 
 fn describe_images(
@@ -1389,7 +1638,7 @@ fn describe_images(
     processor: Option<&ImageProcessor>,
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<Vec<crate::frontend::images::ImageInput>> {
-    use crate::frontend::images::{ImageDescription, ImageEncoding, ImageInput};
+    use crate::frontend::images::{ImageDescription, ImageInput};
     use std::sync::Arc;
 
     // Every image is described and costed before the budget verdict, so a rejection reports
@@ -1408,29 +1657,50 @@ fn describe_images(
         processor
             .check_batch(index + 1, 0)
             .map_err(|error| error.admission_context(AdmissionError::Image))?;
-        let (data, encoding) =
-            if let Some(data) = url.strip_prefix("data:image/png;base64,") {
-                (data, ImageEncoding::Png)
-            } else if let Some(data) = url.strip_prefix("data:image/jpeg;base64,") {
-                (data, ImageEncoding::Jpeg)
-            } else if let Some(data) = url.strip_prefix("data:image/webp;base64,") {
-                (data, ImageEncoding::Webp)
-            } else if let Some(data) = url.strip_prefix("data:image/gif;base64,") {
-                (data, ImageEncoding::Gif)
-            } else {
-                return Err(Error::admission(
-                    AdmissionError::Image,
-                    "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
-                ));
-            };
-        if data.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
-            return Err(Error::admission(
+        let (data, encoding) = parse_image_data_url(url).ok_or_else(|| {
+            Error::admission(
                 AdmissionError::Image,
-                "encoded image exceeds the configured byte limit",
-            ));
-        }
+                "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
+            )
+        })?;
+        let max_b64_bytes = processor.max_encoded_bytes().div_ceil(3).saturating_mul(4);
+        let data_bytes = data.as_bytes();
+        let prefix_len = data_bytes.len().min(max_b64_bytes.saturating_add(1));
+        let stripped;
+        let payload = match data_bytes[..prefix_len]
+            .iter()
+            .position(u8::is_ascii_whitespace)
+        {
+            None => {
+                if data_bytes.len() > max_b64_bytes {
+                    return Err(Error::admission(
+                        AdmissionError::Image,
+                        "encoded image exceeds the configured byte limit",
+                    ));
+                }
+                data_bytes
+            }
+            Some(ws_pos) => {
+                let mut buf = Vec::with_capacity(ws_pos);
+                buf.extend_from_slice(&data_bytes[..ws_pos]);
+                for &byte in &data_bytes[ws_pos + 1..] {
+                    if byte.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if buf.len() >= max_b64_bytes {
+                        return Err(Error::admission(
+                            AdmissionError::Image,
+                            "encoded image exceeds the configured byte limit",
+                        ));
+                    }
+                    buf.push(byte);
+                }
+                stripped = buf;
+                stripped.as_slice()
+            }
+        };
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data)
+            .decode(payload)
             .map_err(|error| {
                 Error::Admission(AdmissionError::Image(Failure::caused_by(
                     format!("invalid image base64: {error}"),

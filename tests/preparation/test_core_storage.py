@@ -6,6 +6,7 @@
 allocations above the addresses a serving context occupies."""
 
 import ctypes
+import mmap
 import os
 import struct
 
@@ -114,7 +115,8 @@ def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expecte
     assert (chosen[0][1], chosen[0][3], chosen[0][4], chosen[0][5]) == (
         storage.HOST_BASE, 0, not host_vmm, host_vmm,
     )
-    assert storage._host_cursor == storage.HOST_BASE + region.extent
+    expected_guard = 0 if host_vmm else mmap.PAGESIZE
+    assert storage._host_cursor == storage.HOST_BASE + region.extent + expected_guard
 
     if host_vmm:
         # HostVmmRegion rounding up to host-NUMA granularity past HOST_RESERVATION_BYTES closes and fails.
@@ -134,6 +136,83 @@ def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expecte
         storage._host_error = "no reservable CUDA VMM address range (status 2)"
         with pytest.raises(RuntimeError, match="status 2"):
             storage.host_allocate("deferred_fail", (64,), torch.int64)
+
+
+def test_host_allocate_separates_non_vmm_regions_with_guard_page(monkeypatch):
+    from ignition.preparation import core_storage
+
+    class FakeRegion:
+        def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False, reserved=False, rounded=None):
+            self.address = address
+            self.extent = extent if rounded is None else rounded
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(core_storage, "HostRegion", FakeRegion)
+    monkeypatch.setattr(
+        core_storage,
+        "HostVmmRegion",
+        lambda *a, **k: FakeRegion(*a, rounded=2 << 20, **k),
+    )
+
+    # Non-VMM mode (distinct cuMemHostRegister_v2 allocations) leaves one unmapped guard page
+    # between consecutive regions while preserving page alignment and exact-end reservation bounds.
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.cuda = None
+    storage.device = 0
+    storage.integrated = False
+    storage._host_vmm = False
+    storage._host_reserved = False
+    storage._host_error = None
+    storage.HOST_BASE = 0x0c00_0000_0000
+    storage.HOST_RESERVATION_BYTES = 1 << 30
+    storage._host_cursor = storage.HOST_BASE
+    storage.host_regions = []
+
+    r1 = storage.host_allocate("request_histogram", (mmap.PAGESIZE // 4,), torch.int32)
+    r2 = storage.host_allocate("grammar_proposal_mailbox", (64,), torch.int64)
+    assert r1.address == storage.HOST_BASE
+    assert r1.extent == mmap.PAGESIZE
+    assert r2.address == r1.address + r1.extent + mmap.PAGESIZE
+    assert r2.address % mmap.PAGESIZE == 0
+    assert r1.address + r1.extent < r2.address
+    assert storage._host_cursor == r2.address + r2.extent + mmap.PAGESIZE
+
+    # An allocation that ends exactly at the reservation limit succeeds, and any subsequent
+    # allocation rejects with MemoryError without mutating host_regions or _host_cursor.
+    end = storage.HOST_BASE + storage.HOST_RESERVATION_BYTES
+    storage._host_cursor = end - mmap.PAGESIZE
+    r3 = storage.host_allocate("exact_end", (mmap.PAGESIZE // 4,), torch.int32)
+    assert r3.address == end - mmap.PAGESIZE
+    assert r3.address + r3.extent == end
+    cursor_after_end = storage._host_cursor
+    assert cursor_after_end == end + mmap.PAGESIZE
+    with pytest.raises(MemoryError, match="host-address range exhausted"):
+        storage.host_allocate("past_end", (64,), torch.int64)
+    assert len(storage.host_regions) == 3
+    assert storage._host_cursor == cursor_after_end
+
+    # VMM mode shares a single virtual reservation and continues packing contiguously at
+    # host-NUMA VMM granularity alignment.
+    vmm_storage = CoreStorage.__new__(CoreStorage)
+    vmm_storage.cuda = None
+    vmm_storage.device = 0
+    vmm_storage.integrated = False
+    vmm_storage._host_vmm = True
+    vmm_storage._host_reserved = True
+    vmm_storage._host_error = None
+    vmm_storage.HOST_BASE = 0x0c00_0000_0000
+    vmm_storage.HOST_RESERVATION_BYTES = 1 << 30
+    vmm_storage._host_cursor = vmm_storage.HOST_BASE
+    vmm_storage.host_regions = []
+
+    v1 = vmm_storage.host_allocate("first", (64,), torch.int64)
+    v2 = vmm_storage.host_allocate("second", (64,), torch.int64)
+    assert v1.address == vmm_storage.HOST_BASE
+    assert v2.address == v1.address + v1.extent
+    assert vmm_storage._host_cursor == v2.address + v2.extent
 
 
 def test_host_vmm_region_requires_host_numa_vmm():
@@ -594,3 +673,367 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
     prepared_no_storage = plan._materialize(None, SimpleNamespace(ordinal=0))
     assert prepared_no_storage.runtime is runtime
     assert events == [("prepare_resources", (torch.bfloat16,), True)]
+
+
+@pytest.mark.parametrize(
+    "rank,world,explicit_window,expected_window",
+    [
+        (7, 8, None, (CoreStorage.DEVICE_BASE, CoreStorage.RESERVATION_BYTES)),
+        (3, 4, None, (CoreStorage.DEVICE_BASE, CoreStorage.RESERVATION_BYTES)),
+        (1, 2, (1 << 44, 1 << 40), (1 << 44, 1 << 40)),
+    ],
+)
+def test_export_model_forwards_unshifted_device_window_for_nonzero_ranks(
+    monkeypatch,
+    tmp_path,
+    rank,
+    world,
+    explicit_window,
+    expected_window,
+):
+    from types import SimpleNamespace
+    import flare_heliopause
+    from ignition.preparation import core_storage, host_memory, runtime_core, tensor_metadata
+
+    class StopAfterWindow(RuntimeError):
+        pass
+
+    class FakeCuda:
+        def __init__(self):
+            raise StopAfterWindow
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(is_integrated=False, major=12, minor=0, total_memory=32 << 30),
+    )
+    monkeypatch.setattr(core_storage, "_Cuda", FakeCuda)
+
+    class _StubStorage(CoreStorage):
+        error = None
+        mappings = {}
+
+    storage = _StubStorage.__new__(_StubStorage)
+    with pytest.raises(StopAfterWindow):
+        CoreStorage.__init__(storage, rank=rank, world=world, device=0, device_window=explicit_window)
+
+    base, extent = expected_window
+    assert storage.device_window == expected_window
+    assert storage.DEVICE_BASE == base + rank * extent
+    assert storage.RESERVATION_BYTES == extent
+
+    # Populate the remaining attributes needed by export_model without initializing CUDA.
+    storage.granularity = 2 << 20
+    storage.graph_pool = SimpleNamespace(id=(1, 1))
+    storage._preparation_pools = set()
+    storage._weight_arenas = []
+    storage._persistent_arenas = []
+    storage._persistent_arena = None
+    storage.persistent_regions = []
+    storage.dynamic_regions = []
+    storage.transports = []
+    storage.peer_storage = None
+    storage.host_regions = []
+    storage.numeric_storage = SimpleNamespace(ranges=lambda: [])
+
+    captured = {}
+
+    def fake_capture(self, request, owners, native):
+        captured["request"] = request
+        self.external = ()
+        self.module_globals = ()
+        self.export_counts = {"kernels": 0, "modules": 0, "cubin_bytes": 0}
+
+    monkeypatch.setattr(host_memory, "release_unused", lambda **_kw: None)
+    monkeypatch.setattr(flare_heliopause, "current_context", lambda: (0x1234, 0))
+    monkeypatch.setattr(flare_heliopause, "export_synchronize", lambda *_a: None)
+    monkeypatch.setattr(
+        flare_heliopause,
+        "memory_inventory",
+        lambda: dict(device=0, total_bytes=1 << 20, free_bytes=1 << 19, mappings=[]),
+    )
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *, include_traces=False: [])
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 0)
+    monkeypatch.setattr(tensor_metadata, "live_metadata", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(runtime_core.RuntimeCore, "_capture", fake_capture)
+
+    def make_prepared():
+        return SimpleNamespace(
+            _consumed=False,
+            device=0,
+            export_zero_ranges=(),
+            buffers={},
+            resources=(),
+            server_config={},
+            graphs={"decode": SimpleNamespace(raw_cuda_graph_exec=lambda: 1, raw_cuda_graph=lambda: 2)},
+            export_events={},
+            export_manifest=lambda: {},
+            core_data=None,
+            async_transfers=(),
+            strided_initializers=(),
+        )
+
+    images = SimpleNamespace(allocations={}, native=None)
+
+    runtime_core.export_model(make_prepared(), images, storage, tmp_path / f"rank{rank}", options={})
+    assert captured["request"]["rank"] == rank
+    assert captured["request"]["world_size"] == world
+    assert captured["request"]["device_window"] == expected_window
+    assert captured["request"]["device_window"][0] != storage.DEVICE_BASE
+
+    # CoreStorage.__new__ stubs that skip __init__ omit device_window rather than guessing.
+    del storage.device_window
+    runtime_core.export_model(make_prepared(), images, storage, tmp_path / f"rank{rank}-stub", options={})
+    assert captured["request"]["device_window"] is None
+
+
+@pytest.fixture
+def hibernation(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation.core_storage import DeviceRegion
+
+    device_mem = {
+        0x10000: bytes([0xA1]) * 4096,
+        0x11000: bytes([0xB2]) * 4096,
+        0x12000: bytes([0xC3]) * 4096,
+        0x13000: bytes([0xD4]) * 8192,
+    }
+    failures = {}
+
+    class FakeCuda:
+        def call(self, fn, *args):
+            if fn in failures and (failures[fn] is None or failures[fn] == args[0].value):
+                raise RuntimeError(f"injected {fn} failure")
+            if fn == "cuMemcpyDtoH_v2":
+                dst_ptr = args[0].value
+                src_addr = args[1].value
+                size = args[2].value
+                ctypes.memmove(dst_ptr, device_mem[src_addr], size)
+            elif fn == "cuMemUnmap":
+                del device_mem[args[0].value]
+            elif fn == "cuMemMap":
+                addr, size = args[0].value, args[1].value
+                assert addr not in device_mem
+                device_mem[addr] = bytes(size)
+            elif fn == "cuMemcpyHtoD_v2":
+                dst_addr = args[0].value
+                assert dst_addr in device_mem
+                src_ptr = args[1].value
+                size = args[2].value
+                device_mem[dst_addr] = ctypes.string_at(src_ptr, size)
+
+    class FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, ptr, nbytes):
+            obj = torch.Tensor._make_subclass(cls, torch.empty(1, dtype=torch.uint8))
+            obj._fake_ptr = ptr
+            obj._fake_nbytes = nbytes
+            return obj
+
+        @property
+        def is_cuda(self):
+            return True
+
+        def data_ptr(self):
+            return self._fake_ptr
+
+        def numel(self):
+            return self._fake_nbytes
+
+        def element_size(self):
+            return 1
+
+        def is_contiguous(self, memory_format=torch.contiguous_format):
+            return True
+
+    syncs = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: syncs.append(device))
+
+    region = DeviceRegion.__new__(DeviceRegion)
+    region.cuda = FakeCuda()
+    region.device = 0
+    region.address = 0x10000
+    region.nbytes = 4096 + 4096 + 4096 + 8192
+    region.gpudirect = False
+    region.closed = False
+    region.mappings = [(addr, len(data)) for addr, data in device_mem.items()]
+    region._hibernated_mappings = set()
+
+    class _StubStorage(CoreStorage):
+        error = None
+
+    storage = _StubStorage.__new__(_StubStorage)
+    storage.device = 0
+    storage.cuda = region.cuda
+    storage.persistent_regions = [region]
+    storage._persistent_arenas = []
+    storage._hibernated_persistent = []
+    storage._hibernation_poisoned = False
+    return SimpleNamespace(storage=storage, region=region, tensor=FakeCudaTensor, memory=device_mem,
+                           failures=failures, syncs=syncs)
+
+
+def _assert_export_blocked(storage, tmp_path):
+    from types import SimpleNamespace
+    from ignition.preparation import runtime_core
+
+    with pytest.raises(RuntimeError, match="hibernated"):
+        runtime_core.export_model(SimpleNamespace(_consumed=False), None, storage, tmp_path, options={})
+
+
+def test_core_storage_hibernate_restore_discard_and_export_guard(hibernation, tmp_path):
+    storage, region, device_mem = hibernation.storage, hibernation.region, hibernation.memory
+    t0 = hibernation.tensor(0x10000, 4096)
+    t1 = hibernation.tensor(0x11000, 4096)
+    t_partial = hibernation.tensor(0x13000, 4096)
+
+    freed = storage.hibernate_persistent_tensors([t0, t1, t_partial])
+    assert freed == 8192
+    assert storage.has_hibernated_persistent is True
+    assert region._hibernated_mappings == {(0x10000, 4096), (0x11000, 4096)}
+    assert 0x10000 not in device_mem and 0x11000 not in device_mem
+    assert 0x12000 in device_mem and 0x13000 in device_mem
+    # Second call while already hibernated is a no-op.
+    assert storage.hibernate_persistent_tensors([t0, t1]) == 0
+
+    _assert_export_blocked(storage, tmp_path)
+
+    restored = storage.restore_hibernated_persistent()
+    assert restored == 8192
+    assert storage.has_hibernated_persistent is False
+    assert region._hibernated_mappings == set()
+    assert device_mem[0x10000] == bytes([0xA1]) * 4096
+    assert device_mem[0x11000] == bytes([0xB2]) * 4096
+    assert hibernation.syncs == [0, 0]
+    assert not storage.has_unmapped_persistent
+
+    assert storage.hibernate_persistent_tensors([t0]) == 4096
+    assert storage.discard_hibernated_persistent() == 4096
+    assert storage.discard_hibernated_persistent() == 0
+    assert not storage.has_hibernated_persistent
+    assert storage.has_unmapped_persistent
+    with pytest.raises(RuntimeError, match="discarded"):
+        storage.restore_hibernated_persistent()
+    _assert_export_blocked(storage, tmp_path)
+    region.close()
+    assert not device_mem
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_hibernation_rolls_back_prior_mappings(hibernation, rollback_fails):
+    storage = hibernation.storage
+    hibernation.failures["cuMemUnmap"] = 0x11000
+    if rollback_fails:
+        hibernation.failures["cuMemcpyHtoD_v2"] = 0x10000
+    with pytest.raises(RuntimeError, match="injected cuMemUnmap") as exc_info:
+        storage.hibernate_persistent_tensors([hibernation.tensor(0x10000, 8192)])
+    hibernation.failures.clear()
+    if rollback_fails:
+        assert any("cuMemcpyHtoD_v2" in note for note in exc_info.value.__notes__)
+        assert storage.restore_hibernated_persistent() == 4096
+    assert not storage.has_unmapped_persistent
+    assert hibernation.memory[0x10000] == bytes([0xA1]) * 4096
+
+
+@pytest.mark.parametrize("failure", ["cuMemCreate", "cuMemMap", "cuMemRelease", "cuMemSetAccess", "cuMemcpyHtoD_v2"])
+def test_failed_restore_preserves_backup_for_retry(hibernation, tmp_path, failure):
+    storage = hibernation.storage
+    original = hibernation.memory.copy()
+    assert storage.hibernate_persistent_tensors([hibernation.tensor(0x10000, 8192)]) == 8192
+    hibernation.failures[failure] = None if failure in ("cuMemCreate", "cuMemRelease") else 0x10000
+    with pytest.raises(RuntimeError, match=failure):
+        storage.restore_hibernated_persistent()
+    pending = 8192 if failure in ("cuMemCreate", "cuMemRelease") else 4096
+    assert hibernation.syncs == ([0] if pending == 8192 else [0, 0])
+    assert storage.has_hibernated_persistent
+    assert (0x10000, 4096) in hibernation.region._hibernated_mappings
+    _assert_export_blocked(storage, tmp_path)
+    hibernation.failures.clear()
+    assert storage.restore_hibernated_persistent() == pending
+    assert hibernation.memory == original
+    assert not storage.has_unmapped_persistent
+
+
+def test_failed_restore_unmap_requires_close(hibernation, tmp_path):
+    storage = hibernation.storage
+    assert storage.hibernate_persistent_tensors([hibernation.tensor(0x10000, 4096)]) == 4096
+    hibernation.failures.update(cuMemcpyHtoD_v2=0x10000, cuMemUnmap=0x10000)
+    with pytest.raises(RuntimeError, match="cuMemcpyHtoD_v2") as exc_info:
+        storage.restore_hibernated_persistent()
+    assert any("cuMemUnmap" in note for note in exc_info.value.__notes__)
+    hibernation.failures.clear()
+    with pytest.raises(RuntimeError, match="rollback failed"):
+        storage.restore_hibernated_persistent()
+    assert storage.discard_hibernated_persistent() == 4096
+    assert not hibernation.region._hibernated_mappings
+    _assert_export_blocked(storage, tmp_path)
+    hibernation.region.close()
+    assert not hibernation.memory
+
+
+@pytest.mark.parametrize("capacity", [4096, 8192])
+def test_persistent_allocation_skips_hibernated_tail(hibernation, monkeypatch, capacity):
+    from types import SimpleNamespace
+    from ignition.preparation import persistent
+
+    storage, region = hibernation.storage, hibernation.region
+    region.mappings = [(region.address, 4096)]
+    region.nbytes = 4096
+    del hibernation.memory[0x11000]
+    storage.granularity = 4096
+    storage.gpudirect = False
+    storage._persistent_closed = False
+    storage._persistent_total_bytes = 8192
+    storage._device_cursor = 0x20000
+    arena = persistent.PersistentTensorArena(region, capacity, storage.granularity)
+    storage._persistent_arenas = [arena]
+    storage._persistent_arena = arena
+    arena.used = 512
+    assert storage.hibernate_persistent_tensors([hibernation.tensor(region.address, arena.used)]) == 4096
+
+    destinations = []
+
+    def view(address, *, shape, dtype, **kwargs):
+        destinations.append(address)
+        return torch.empty(shape, dtype=dtype)
+
+    monkeypatch.setattr(persistent, "tensor_from_pointer", view)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1))
+    storage._persistent_empty((4,), (1,), torch.uint8, 4, 256)
+    assert arena.padding == [(0x10200, 0x11000)]
+    assert destinations == [0x20000 if capacity == 4096 else 0x11000]
+    assert destinations[0] in hibernation.memory
+    assert storage.restore_hibernated_persistent() == 4096
+    assert hibernation.memory[region.address] == bytes([0xA1]) * 4096
+
+
+@pytest.mark.parametrize("gap", [4, 4096])
+def test_hibernation_preserves_unrecorded_gaps_and_trailing_residents(hibernation, gap):
+    from ignition.preparation.persistent import PersistentTensorArena
+
+    storage, region = hibernation.storage, hibernation.region
+    arena = PersistentTensorArena(region, region.nbytes, 4096)
+    storage._persistent_arenas = [arena]
+    arena.used = 12288 + gap
+    targets = [hibernation.tensor(0x10000, 4096), hibernation.tensor(0x11000 + gap, 8192 - gap)]
+    original = hibernation.memory.copy()
+    assert storage.hibernate_persistent_tensors(targets) == 8192
+    assert hibernation.memory[0x11000] == original[0x11000]
+    assert hibernation.memory[0x13000] == original[0x13000]
+    assert storage.restore_hibernated_persistent() == 8192
+    assert hibernation.memory == original
+
+
+def test_hibernation_bridges_only_recorded_padding_attached_to_targets(hibernation):
+    from ignition.preparation.persistent import PersistentTensorArena
+
+    storage, region = hibernation.storage, hibernation.region
+    arena = PersistentTensorArena(region, region.nbytes, 4096)
+    storage._persistent_arenas = [arena]
+    arena.used = region.nbytes
+    arena.padding = [(0x10004, 0x10100), (0x12000, 0x13000)]
+    targets = [hibernation.tensor(0x10000, 4), hibernation.tensor(0x10100, 3840)]
+    assert storage.hibernate_persistent_tensors(targets) == 4096
+    assert 0x10000 not in hibernation.memory
+    assert 0x12000 in hibernation.memory

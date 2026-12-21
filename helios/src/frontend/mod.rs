@@ -1085,6 +1085,12 @@ fn encode_with_budget(
     Ok((ids, offsets))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct JsonTemplateSupport {
+    json_schema: bool,
+    json_object: bool,
+}
+
 pub struct Frontend {
     prompt_encoder: PromptEncoder,
     image_placeholder_token_id: Option<u32>,
@@ -1108,6 +1114,10 @@ pub struct Frontend {
     effort_levels: std::sync::OnceLock<Vec<String>>,
     vocabulary_bytes: std::sync::OnceLock<Result<vocabulary::VocabularyBytes>>,
     inline_system_messages: std::sync::OnceLock<bool>,
+    json_template_support: std::sync::OnceLock<JsonTemplateSupport>,
+    generation_prompt_prefix_invariant: std::sync::OnceLock<bool>,
+    generation_prompt_prefix_invariant_overrides:
+        std::sync::Mutex<Vec<(Vec<(String, Json)>, bool)>>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
 }
@@ -1127,6 +1137,18 @@ impl EncodedSpans {
         self.index.iter().map(|&u| self.unique[u].0.len()).sum()
     }
 }
+
+const MAX_PREFIX_INVARIANT_OVERRIDE_CACHE: usize = 16;
+
+const NON_FORMATTING_TEMPLATE_KEYS: &[&str] = &[
+    "add_generation_prompt",
+    "continue_final_message",
+    "tools",
+    "tool_choice",
+    "documents",
+    "json_schema",
+    "response_format",
+];
 
 impl Frontend {
     pub fn prompt_encoder(&self) -> PromptEncoder {
@@ -1220,6 +1242,193 @@ impl Frontend {
     }
     pub fn template_default(&self, name: &str) -> Option<&Json> {
         self.defaults.get(name)
+    }
+
+    fn json_template_support(&self) -> JsonTemplateSupport {
+        if self.prompt_encoder != PromptEncoder::Jinja {
+            return JsonTemplateSupport {
+                json_schema: false,
+                json_object: false,
+            };
+        }
+        *self.json_template_support.get_or_init(|| {
+            let template = self.template.as_ref().unwrap();
+            let mut base_context = self.defaults.clone();
+            base_context.insert(
+                "messages".into(),
+                serde_json::json!([{"role":"user","content":"Hello"}]),
+            );
+            base_context.insert("add_generation_prompt".into(), false.into());
+            base_context.insert("continue_final_message".into(), false.into());
+
+            let marker = "FLARE_JSON_SCHEMA_PROBE";
+            let mut schema_context = base_context.clone();
+            schema_context.insert(
+                "json_schema".into(),
+                serde_json::json!({"type":"object","properties":{marker:{"type":"string"}}}),
+            );
+            let json_schema = template
+                .render(&schema_context, &[])
+                .is_ok_and(|rendered| rendered.text.contains(marker));
+
+            let mut obj_context = base_context.clone();
+            obj_context.insert("response_format".into(), "json_object".into());
+            let mut json_object = false;
+            // Bracket the probe with baseline renders so a second-boundary tick in templates
+            // calling `strftime_now` cannot produce a false positive or false negative.
+            for _ in 0..2 {
+                let before = template.render(&base_context, &[]).ok().map(|r| r.text);
+                let with_obj = template.render(&obj_context, &[]).ok().map(|r| r.text);
+                let after = template.render(&base_context, &[]).ok().map(|r| r.text);
+                if before.is_some() && before == after {
+                    json_object = with_obj.is_some() && with_obj != before;
+                    break;
+                }
+            }
+
+            JsonTemplateSupport {
+                json_schema,
+                json_object,
+            }
+        })
+    }
+
+    /// Whether a Jinja chat template natively renders a `json_schema` template variable.
+    pub fn renders_json_schema(&self) -> bool {
+        self.json_template_support().json_schema
+    }
+
+    /// Whether a Jinja chat template natively reacts to `response_format = "json_object"`.
+    pub fn renders_json_object_format(&self) -> bool {
+        self.json_template_support().json_object
+    }
+
+    /// Returns whether the prepared chat template's generation prompt remains an exact
+    /// token prefix of subsequent turns even when prior assistant reasoning is omitted or
+    /// stripped by the template.
+    pub(crate) fn generation_prompt_is_prefix_invariant(&self, options: &Map<String, Json>) -> bool {
+        if self.prompt_encoder == PromptEncoder::RawText {
+            return false;
+        }
+        let add_gen = options
+            .get("add_generation_prompt")
+            .or_else(|| self.defaults.get("add_generation_prompt"))
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let cont = options
+            .get("continue_final_message")
+            .or_else(|| self.defaults.get("continue_final_message"))
+            .is_some_and(|v| v == &Json::Bool(true) || v.as_str().is_some_and(|s| !s.is_empty()));
+        if !add_gen || cont {
+            return false;
+        }
+        let overrides_defaults = options.iter().any(|(key, value)| {
+            !NON_FORMATTING_TEMPLATE_KEYS.contains(&key.as_str())
+                && self.defaults.get(key) != Some(value)
+        });
+        if !overrides_defaults {
+            return *self
+                .generation_prompt_prefix_invariant
+                .get_or_init(|| self.probe_generation_prompt_prefix_invariant(None));
+        }
+        let mut overrides: Vec<(String, Json)> = options
+            .iter()
+            .filter(|(key, value)| {
+                !NON_FORMATTING_TEMPLATE_KEYS.contains(&key.as_str())
+                    && self.defaults.get(*key) != Some(*value)
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        overrides.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if let Ok(mut cache) = self.generation_prompt_prefix_invariant_overrides.lock()
+            && let Some(pos) = cache.iter().position(|(cached, _)| cached == &overrides)
+        {
+            let entry = cache.remove(pos);
+            let result = entry.1;
+            cache.push(entry);
+            return result;
+        }
+        let result = self.probe_generation_prompt_prefix_invariant(Some(options));
+        if let Ok(mut cache) = self.generation_prompt_prefix_invariant_overrides.lock() {
+            if let Some(pos) = cache.iter().position(|(cached, _)| cached == &overrides) {
+                cache.remove(pos);
+            } else if cache.len() >= MAX_PREFIX_INVARIANT_OVERRIDE_CACHE {
+                cache.remove(0);
+            }
+            cache.push((overrides, result));
+        }
+        result
+    }
+
+    fn probe_generation_prompt_prefix_invariant(
+        &self,
+        override_options: Option<&Map<String, Json>>,
+    ) -> bool {
+        let mut base_opts = Map::new();
+        if let Some(opts) = override_options {
+            for (key, value) in opts {
+                if !NON_FORMATTING_TEMPLATE_KEYS.contains(&key.as_str()) {
+                    base_opts.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        let mut no_gen_opts = base_opts.clone();
+        no_gen_opts.insert("add_generation_prompt".into(), Json::Bool(false));
+        no_gen_opts.insert("continue_final_message".into(), Json::Bool(false));
+
+        let mut with_gen_opts = base_opts;
+        with_gen_opts.insert("add_generation_prompt".into(), Json::Bool(true));
+        with_gen_opts.insert("continue_final_message".into(), Json::Bool(false));
+
+        let single_user = [serde_json::json!({"role": "user", "content": "Hello"})];
+        let Ok(without_gen) = self.render_chat(&single_user, &no_gen_opts) else {
+            return false;
+        };
+        let Ok(with_gen) = self.render_chat(&single_user, &with_gen_opts) else {
+            return false;
+        };
+        if with_gen.token_ids.len() <= without_gen.token_ids.len()
+            || !with_gen.token_ids.starts_with(&without_gen.token_ids)
+        {
+            return false;
+        }
+        let stripped = [
+            serde_json::json!({"role": "user", "content": "Hello"}),
+            serde_json::json!({"role": "assistant", "content": "Hi"}),
+            serde_json::json!({"role": "user", "content": "Next"}),
+        ];
+        let with_reasoning_stripped = [
+            serde_json::json!({"role": "user", "content": "Hello"}),
+            serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": "Plan",
+                "content": "Hi"
+            }),
+            serde_json::json!({"role": "user", "content": "Next"}),
+        ];
+        let kept_reasoning = [
+            serde_json::json!({"role": "user", "content": "Hello"}),
+            serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": "Plan",
+                "content": "Hi"
+            }),
+        ];
+        for (messages, opts) in [
+            (&stripped[..], &with_gen_opts),
+            (&with_reasoning_stripped[..], &with_gen_opts),
+            (&kept_reasoning[..], &no_gen_opts),
+        ] {
+            let Ok(rendered) = self.render_chat(messages, opts) else {
+                return false;
+            };
+            if rendered.token_ids.len() <= with_gen.token_ids.len()
+                || !rendered.token_ids.starts_with(&with_gen.token_ids)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn normalize_inline_system_messages(&self, messages: &mut [Json]) -> Result<()> {
@@ -1477,6 +1686,9 @@ impl Frontend {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
+            json_template_support: Default::default(),
+            generation_prompt_prefix_invariant: Default::default(),
+            generation_prompt_prefix_invariant_overrides: Default::default(),
             tokenizer,
             straddle_half,
             ordinary_tokenizer,
@@ -2783,6 +2995,9 @@ mod tests {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
+            json_template_support: Default::default(),
+            generation_prompt_prefix_invariant: Default::default(),
+            generation_prompt_prefix_invariant_overrides: Default::default(),
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         }
@@ -2863,6 +3078,170 @@ mod tests {
     }
 
     #[test]
+    fn generation_prompt_prefix_invariance_and_trailing_mutation_detection() {
+        let make_frontend = |source: &str| {
+            let mut tok = byte_level_bpe_tokenizer(&[]);
+            let _ = tok.add_special_tokens([
+                tokenizers::AddedToken::from("<|s|>", true),
+                tokenizers::AddedToken::from("<|e|>", true),
+                tokenizers::AddedToken::from("<think>", true),
+                tokenizers::AddedToken::from("</think>", true),
+            ]);
+            let ord = byte_level_bpe_tokenizer(&[]);
+            let mut defaults = Map::new();
+            defaults.insert("add_generation_prompt".into(), Json::Bool(true));
+            Frontend {
+                prompt_encoder: PromptEncoder::Jinja,
+                image_placeholder_token_id: None,
+                ordinary_tokenizer: ord,
+                controls: Default::default(),
+                spelled_image_placeholder: None,
+                template_encoding: TemplateEncoding::Text,
+                tokenizer: tok,
+                straddle_half: 4,
+                template: Some(jinja::CompiledTemplate::compile(source).unwrap()),
+                template_source: source.to_owned(),
+                bos_token_id: None,
+                vocabulary_bytes: Default::default(),
+                effort_levels: Default::default(),
+                inline_system_messages: Default::default(),
+                json_template_support: Default::default(),
+                generation_prompt_prefix_invariant: Default::default(),
+                generation_prompt_prefix_invariant_overrides: Default::default(),
+                defaults,
+                encode_threads: EncodeThreadBudget::new(1),
+            }
+        };
+
+        // Prefix-invariant template: always emits <think></think> even when reasoning is stripped.
+        let invariant_src = concat!(
+            "{%- for m in messages -%}",
+            "{{- '<|s|>' + m.role + '\n' -}}",
+            "{%- if m.role == 'assistant' -%}",
+            "{{- '<think>' + (m.reasoning_content | default('')) + '</think>' + m.content -}}",
+            "{%- else -%}{{- m.content -}}{%- endif -%}",
+            "{{- '<|e|>\n' -}}{%- mark -%}{%- endfor -%}",
+            "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n<think>' -}}{%- endif -%}",
+        );
+        let fe_inv = make_frontend(invariant_src);
+        assert!(fe_inv.generation_prompt_is_prefix_invariant(&Map::new()));
+
+        // Stripping template: omits <think> on historical assistant turns without reasoning.
+        let stripping_src = concat!(
+            "{%- for m in messages -%}",
+            "{{- '<|s|>' + m.role + '\n' -}}",
+            "{%- if m.role == 'assistant' and m.reasoning_content is defined and loop.last -%}",
+            "{{- '<think>' + m.reasoning_content + '</think>' + m.content -}}",
+            "{%- else -%}{{- m.content -}}{%- endif -%}",
+            "{{- '<|e|>\n' -}}{%- mark -%}{%- endfor -%}",
+            "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n<think>' -}}{%- endif -%}",
+        );
+        let fe_strip = make_frontend(stripping_src);
+        assert!(!fe_strip.generation_prompt_is_prefix_invariant(&Map::new()));
+
+        // Trailing-message mutation detection across RenderedPrefix turns.
+        let turn0_msgs = [
+            serde_json::json!({"role": "system", "content": "Sys"}),
+            serde_json::json!({"role": "user", "content": "User0"}),
+            serde_json::json!({"role": "user", "content": "Eph0"}),
+        ];
+        let turn1_mutated = [
+            serde_json::json!({"role": "system", "content": "Sys"}),
+            serde_json::json!({"role": "user", "content": "User0"}),
+            serde_json::json!({"role": "assistant", "content": "A0"}),
+            serde_json::json!({"role": "user", "content": "Tool1"}),
+            serde_json::json!({"role": "user", "content": "Eph1"}),
+        ];
+        let turn1_normal = [
+            serde_json::json!({"role": "system", "content": "Sys"}),
+            serde_json::json!({"role": "user", "content": "User0"}),
+            serde_json::json!({"role": "user", "content": "Eph0"}),
+            serde_json::json!({"role": "assistant", "content": "A0"}),
+            serde_json::json!({"role": "user", "content": "Tool1"}),
+        ];
+        let (_, p0, _) = fe_inv.render_chat_with_prefix(&turn0_msgs, &Map::new(), None).unwrap();
+        let p0 = p0.unwrap();
+        let (_, p1_mut, _) = fe_inv.render_chat_with_prefix(&turn1_mutated, &Map::new(), Some(&p0)).unwrap();
+        let (_, p1_norm, _) = fe_inv.render_chat_with_prefix(&turn1_normal, &Map::new(), Some(&p0)).unwrap();
+        assert!(p0.trailing_message_mutated(p1_mut.as_ref().unwrap(), 3));
+        assert!(!p0.trailing_message_mutated(p1_norm.as_ref().unwrap(), 3));
+
+        // Non-allowlisted thinking/history template kwargs (such as `clear_thinking` and
+        // `thinking_mode`) must bypass the cached default OnceLock and affect probing, while
+        // non-formatting keys (such as `tools`) reuse the cached default.
+        let kwarg_src = concat!(
+            "{%- for m in messages -%}",
+            "{{- '<|s|>' + m.role + '\n' -}}",
+            "{%- if m.role == 'assistant' -%}",
+            "{%- if clear_thinking and not loop.last -%}{{- m.content -}}",
+            "{%- else -%}{{- '<think>' + (m.reasoning_content | default('')) + '</think>' + m.content -}}{%- endif -%}",
+            "{%- else -%}{{- m.content -}}{%- endif -%}",
+            "{{- '<|e|>\n' -}}{%- mark -%}{%- endfor -%}",
+            "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n<think>' -}}{%- endif -%}",
+        );
+        let fe_kwarg = make_frontend(kwarg_src);
+        assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&Map::new()));
+        let mut clear_opts = Map::new();
+        clear_opts.insert("clear_thinking".into(), Json::Bool(true));
+        assert!(!fe_kwarg.generation_prompt_is_prefix_invariant(&clear_opts));
+        let mut tools_opts = Map::new();
+        tools_opts.insert("tools".into(), Json::Array(vec![]));
+        assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&tools_opts));
+
+        // Non-default overrides are memoized in a bounded cache regardless of key order and
+        // without retaining duplicate entries.
+        assert_eq!(
+            fe_kwarg
+                .generation_prompt_prefix_invariant_overrides
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut clear_opts_with_tools = Map::new();
+        clear_opts_with_tools.insert("tools".into(), Json::Array(vec![Json::String("x".into())]));
+        clear_opts_with_tools.insert("clear_thinking".into(), Json::Bool(true));
+        assert!(!fe_kwarg.generation_prompt_is_prefix_invariant(&clear_opts_with_tools));
+        assert_eq!(
+            fe_kwarg
+                .generation_prompt_prefix_invariant_overrides
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut reordered_a = Map::new();
+        reordered_a.insert("clear_thinking".into(), Json::Bool(false));
+        reordered_a.insert("reasoning_effort".into(), Json::String("high".into()));
+        assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&reordered_a));
+        let mut reordered_b = Map::new();
+        reordered_b.insert("reasoning_effort".into(), Json::String("high".into()));
+        reordered_b.insert("clear_thinking".into(), Json::Bool(false));
+        assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&reordered_b));
+        assert_eq!(
+            fe_kwarg
+                .generation_prompt_prefix_invariant_overrides
+                .lock()
+                .unwrap()
+                .len(),
+            2
+        );
+        for i in 0..(MAX_PREFIX_INVARIANT_OVERRIDE_CACHE + 4) {
+            let mut opts = Map::new();
+            opts.insert("reasoning_effort".into(), Json::String(format!("lvl-{i}")));
+            assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&opts));
+        }
+        assert_eq!(
+            fe_kwarg
+                .generation_prompt_prefix_invariant_overrides
+                .lock()
+                .unwrap()
+                .len(),
+            MAX_PREFIX_INVARIANT_OVERRIDE_CACHE
+        );
+    }
+
+    #[test]
     fn advisory_effort_uses_the_prepared_templates_vocabulary() {
         for (levels, expected) in [
             ("['low','medium','xhigh']", ["low", "medium", "xhigh"]),
@@ -2887,6 +3266,9 @@ mod tests {
                 vocabulary_bytes: Default::default(),
                 effort_levels: Default::default(),
                 inline_system_messages: Default::default(),
+                json_template_support: Default::default(),
+                generation_prompt_prefix_invariant: Default::default(),
+                generation_prompt_prefix_invariant_overrides: Default::default(),
                 defaults: Map::new(),
                 encode_threads: EncodeThreadBudget::new(1),
             };
@@ -2941,6 +3323,9 @@ mod tests {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
+            json_template_support: Default::default(),
+            generation_prompt_prefix_invariant: Default::default(),
+            generation_prompt_prefix_invariant_overrides: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
             controls: Default::default(),
             spelled_image_placeholder: None,

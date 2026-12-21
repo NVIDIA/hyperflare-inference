@@ -56,7 +56,10 @@ fn content(value: &Json, hints: &[Json]) -> Result<(Prompt, Vec<ImageSource>)> {
                 let url = part["image_url"]["url"]
                     .as_str()
                     .ok_or_else(|| invalid("image_url.url must be a string"))?;
-                if !url.starts_with("data:image/") {
+                if !url
+                    .get(..11)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
+                {
                     return Err(invalid("image input requires a data URL"));
                 }
                 prompt.push_special(IMAGE_SPECIAL_TOKEN);
@@ -761,5 +764,30 @@ impl Frontend {
             return Err(invalid("image placeholder must encode to one token"));
         }
         Ok(ids[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_accepts_case_insensitive_image_data_url_prefix() {
+        let blocks = serde_json::json!([
+            {"type": "image_url", "image_url": {"url": "DATA:IMAGE/JPEG;CHARSET=UTF-8;BASE64,AA=="}},
+            {"type": "text", "text": "describe"}
+        ]);
+        let (_, images) = content(&blocks, &[]).unwrap();
+        assert_eq!(images.len(), 1);
+
+        let bad = serde_json::json!([
+            {"type": "image_url", "image_url": {"url": "https://example.com/photo.png"}}
+        ]);
+        assert!(content(&bad, &[]).is_err());
+
+        let non_ascii = serde_json::json!([
+            {"type": "image_url", "image_url": {"url": "éééééééééééé"}}
+        ]);
+        assert!(content(&non_ascii, &[]).is_err());
     }
 }

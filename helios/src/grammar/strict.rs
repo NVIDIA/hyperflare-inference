@@ -9,12 +9,20 @@
 
 use super::{
     GrammarCompiler, MAX_GRAMMAR_BYTES, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, OutputEnvelope,
-    RequestGrammar, TextGrammar, validate_lark, validate_schema_nodes,
+    RequestGrammar, TextGrammar, schema, validate_lark, validate_schema_nodes,
 };
 use crate::{AdmissionError, Error, Result, model::contract::ToolParserKind};
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+
+const QWEN_FORBIDDEN_DELIMITERS: &[&str] = &[
+    "</parameter>",
+    "<parameter=",
+    "</function>",
+    "</tool_call>",
+];
+const GLM_FORBIDDEN_DELIMITERS: &[&str] = &["</arg_value>", "</tool_call>"];
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ToolConstraint<'a> {
@@ -34,7 +42,24 @@ pub(crate) fn compiles_custom_tool_grammar(kind: ToolParserKind, syntax: &str) -
         ToolParserKind::Dsml
         | ToolParserKind::QwenCoder
         | ToolParserKind::GlmArgumentTags => matches!(syntax, "lark" | "regex"),
-        ToolParserKind::TmlJson => syntax == "regex",
+        ToolParserKind::TmlJson | ToolParserKind::DelimitedArgsJson => syntax == "regex",
+        _ => false,
+    }
+}
+
+pub(crate) fn compiles_forced_tool_choice(
+    kind: ToolParserKind,
+    has_lark_answer: bool,
+    start: Option<crate::output::tagged::OutputStart>,
+) -> bool {
+    use crate::output::tagged::OutputStart;
+    match kind {
+        ToolParserKind::DelimitedArgsJson => true,
+        ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => !has_lark_answer,
+        ToolParserKind::TmlJson => matches!(
+            start,
+            Some(OutputStart::RecipientHeader | OutputStart::RecipientFrame | OutputStart::Reasoning)
+        ),
         _ => false,
     }
 }
@@ -59,7 +84,7 @@ pub(crate) enum AnswerConstraint<'a> {
     Lark(&'a str),
 }
 
-fn grammar_err(message: impl Into<String>) -> Error {
+pub(super) fn grammar_err(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Grammar, message.into())
 }
 
@@ -1651,6 +1676,8 @@ fn resolve_raw_ref<'a>(raw_root: &'a RawJson<'a>, target: &str) -> Option<&'a Ra
 }
 
 fn unanchored_regex(pat: &str) -> String {
+    let decimal = schema::decimal_pattern(pat);
+    let pat = decimal.as_deref().unwrap_or(pat);
     // The lexer matches complete strings. Extend each top-level alternative
     // separately; a bar inside a group, class or escape is not a branch here.
     let mut out = String::from("(?:");
@@ -2152,9 +2179,29 @@ fn split_top_property(root: &Value, prop_schema: &Value) -> SplitBranches {
 /// Build an isolated subgrammar matching a raw string parameter body AND consuming its
 /// closing wire delimiter via lazy `[suffix=...]` so `llguidance` needs zero token backtracking.
 #[derive(Clone, Copy)]
-enum ParameterClose<'a> {
+pub(super) enum ParameterClose<'a> {
     Text(&'a str),
     Dsml(u32, &'a str),
+}
+
+pub(super) fn forbidden_text_expr(
+    close_delimiter: ParameterClose<'_>,
+    forbidden_substrings: &[&str],
+) -> Option<String> {
+    let mut forbid_parts = forbidden_substrings
+        .iter()
+        .map(|s| serde_json::to_string(s).unwrap())
+        .collect::<Vec<_>>();
+    if matches!(
+        close_delimiter,
+        ParameterClose::Text(close) if close.ends_with("</parameter>")
+    ) {
+        forbid_parts.extend([
+            "/<\\s*\\/\\s*parameter\\s*>/".to_owned(),
+            "/<\\s*parameter\\s*=/".to_owned(),
+        ]);
+    }
+    (!forbid_parts.is_empty()).then(|| forbid_parts.join(" | "))
 }
 
 fn qwen_parameter_boundary(text: &str) -> bool {
@@ -2207,38 +2254,48 @@ fn build_raw_string_with_close_subgrammar(
     Ok(g)
 }
 
-fn build_custom_lark_subgrammar(sub_name: String, source: &str) -> GrammarWithLexer {
-    let mut g = GrammarWithLexer::from_lark(source.to_owned());
-    g.name = Some(sub_name);
-    g
-}
-
 fn build_custom_regex_with_close_subgrammar(
     sub_name: String,
     source: &str,
-    close_delimiter: &str,
+    close_delimiter: ParameterClose<'_>,
     forbidden_substrings: &[&str],
-) -> GrammarWithLexer {
-    let mut forbid_parts = forbidden_substrings
-        .iter()
-        .map(|s| serde_json::to_string(s).unwrap())
-        .collect::<Vec<_>>();
-    if close_delimiter.ends_with("</parameter>") {
-        forbid_parts.extend([
-            "/<\\s*\\/\\s*parameter\\s*>/".to_owned(),
-            "/<\\s*parameter\\s*=/".to_owned(),
-        ]);
-    }
-    let forbid_expr = forbid_parts.join(" | ");
+) -> Result<GrammarWithLexer> {
     let rx = llguidance::regex_to_lark(source, "");
-    let close_lit = serde_json::to_string(close_delimiter).unwrap();
-    let rules = format!(
-        "RAW_BODY: (/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/)) & /{rx}/\n\
-         start[suffix={close_lit}]: RAW_BODY\n"
-    );
+    let forbid_expr = forbidden_text_expr(close_delimiter, forbidden_substrings);
+    let body = match &forbid_expr {
+        Some(forbid_expr) => {
+            format!("(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/)) & /{rx}/")
+        }
+        None => format!("/{rx}/"),
+    };
+    let rules = match close_delimiter {
+        ParameterClose::Text(close) => {
+            let close_lit = serde_json::to_string(close).unwrap();
+            format!("RAW_BODY: {body}\nstart[suffix={close_lit}]: RAW_BODY\n")
+        }
+        ParameterClose::Dsml(id, tail) => {
+            let tail_lit = serde_json::to_string(tail).unwrap();
+            format!(
+                "RAW_BODY: ({body}) \"</\"\nstart: RAW_BODY <[{id}]> {tail_lit}\n"
+            )
+        }
+    };
     let mut g = GrammarWithLexer::from_lark(rules);
     g.name = Some(sub_name);
-    g
+    Ok(g)
+}
+
+fn build_custom_lark_with_close_subgrammar(
+    sub_name: String,
+    source: &str,
+    close_delimiter: ParameterClose<'_>,
+    forbidden_substrings: &[&str],
+) -> Result<GrammarWithLexer> {
+    let rewritten =
+        super::lark_close::rewrite_custom_lark_with_close(source, close_delimiter, forbidden_substrings)?;
+    let mut g = GrammarWithLexer::from_lark(rewritten);
+    g.name = Some(sub_name);
+    Ok(g)
 }
 
 fn lower_raw_string_with_close_expr(
@@ -2307,21 +2364,12 @@ fn lower_raw_string_with_close_expr(
     let pat = obj.get("pattern").and_then(Value::as_str);
 
     let mut clauses = Vec::new();
-    if let ParameterClose::Text(close) = close_delimiter {
-        let mut forbid_parts = forbidden_substrings
-            .iter()
-            .map(|s| serde_json::to_string(s).unwrap())
-            .collect::<Vec<_>>();
-        if close.ends_with("</parameter>") {
-            forbid_parts.extend([
-                "/<\\s*\\/\\s*parameter\\s*>/".to_owned(),
-                "/<\\s*parameter\\s*=/".to_owned(),
-            ]);
+    if matches!(close_delimiter, ParameterClose::Text(_)) {
+        if let Some(forbid_expr) = forbidden_text_expr(close_delimiter, forbidden_substrings) {
+            clauses.push(format!(
+                "(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/))"
+            ));
         }
-        let forbid_expr = forbid_parts.join(" | ");
-        clauses.push(format!(
-            "(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/))"
-        ));
     }
     if min_len.is_some() || max_len.is_some() {
         let lo = min_len.unwrap_or(0);
@@ -2365,9 +2413,7 @@ fn push_json_param_subgrammar(
     param_schema: &Value,
 ) -> String {
     let embedded = embed_subschema_with_defs(root_schema, param_schema);
-    let mut g = TopLevelGrammar::from_json_schema(embedded)
-        .grammars
-        .remove(0);
+    let mut g = schema::grammar(embedded).grammars.remove(0);
     g.name = Some(sub_name.clone());
     subgrammars.push(g);
     format!("@{sub_name}")
@@ -2529,7 +2575,7 @@ impl GrammarCompiler {
             let before = budget.0;
             budget.value(schema)?;
             let source_bytes = before - budget.0;
-            if kind == ToolParserKind::TmlJson {
+            if kind == ToolParserKind::TmlJson || kind == ToolParserKind::DelimitedArgsJson {
                 budget.charge(source_bytes)?;
             } else if let Some(props) = schema.get("properties").and_then(Value::as_object) {
                 for prop in props.values() {
@@ -2543,6 +2589,9 @@ impl GrammarCompiler {
         match kind {
             ToolParserKind::TmlJson => {
                 self.compile_strict_tml(answer_constraint, envelope, plan, &mut budget)
+            }
+            ToolParserKind::DelimitedArgsJson => {
+                self.compile_strict_delimited_args(answer_constraint, envelope, plan, &mut budget)
             }
             ToolParserKind::Dsml => {
                 self.compile_strict_dsml(answer_constraint, envelope, plan, sep == " ")
@@ -2568,6 +2617,7 @@ impl GrammarCompiler {
         &self,
         answer_constraint: Option<AnswerConstraint<'_>>,
         forbid_lark: bool,
+        emit_subgrammar: bool,
         subgrammars: &mut Vec<GrammarWithLexer>,
     ) -> Result<bool> {
         match answer_constraint {
@@ -2576,34 +2626,42 @@ impl GrammarCompiler {
                 "custom Lark response grammars cannot be combined with strict function tools on tag-delimited models",
             )),
             Some(AnswerConstraint::Lark(source)) => {
-                validate_lark(source)?;
-                let mut g = GrammarWithLexer::from_lark(source.to_owned());
-                g.name = Some("answer".into());
-                subgrammars.push(g);
+                if emit_subgrammar {
+                    validate_lark(source)?;
+                    let mut g = GrammarWithLexer::from_lark(source.to_owned());
+                    g.name = Some("answer".into());
+                    subgrammars.push(g);
+                } else {
+                    self.compile_lark(source)?;
+                }
                 Ok(true)
             }
             Some(AnswerConstraint::JsonObject) => {
-                let mut g =
-                    TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"}))
-                        .grammars
-                        .remove(0);
-                g.name = Some("answer".into());
-                subgrammars.push(g);
+                if emit_subgrammar {
+                    let mut g =
+                        TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"}))
+                            .grammars
+                            .remove(0);
+                    g.name = Some("answer".into());
+                    subgrammars.push(g);
+                }
                 Ok(true)
             }
             Some(AnswerConstraint::Json(schema)) => {
-                if schema.to_string().len() > MAX_GRAMMAR_BYTES {
-                    return Err(grammar_err(format!(
-                        "JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
-                    )));
+                if emit_subgrammar {
+                    if schema.to_string().len() > MAX_GRAMMAR_BYTES {
+                        return Err(grammar_err(format!(
+                            "JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
+                        )));
+                    }
+                    let mut nodes = 0;
+                    validate_schema_nodes(schema, "$", 0, &mut nodes)?;
+                    let mut g = schema::grammar(schema.clone()).grammars.remove(0);
+                    g.name = Some("answer".into());
+                    subgrammars.push(g);
+                } else {
+                    self.compile_json_schema(schema)?;
                 }
-                let mut nodes = 0;
-                validate_schema_nodes(schema, "$", 0, &mut nodes)?;
-                let mut g = TopLevelGrammar::from_json_schema(schema.clone())
-                    .grammars
-                    .remove(0);
-                g.name = Some("answer".into());
-                subgrammars.push(g);
                 Ok(true)
             }
         }
@@ -2626,7 +2684,7 @@ impl GrammarCompiler {
         let mut rules = self.region("thinking_body", "<|end_message|>");
         let mut subgrammars = Vec::new();
         let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, false, &mut subgrammars)?;
+            self.prepare_answer_subgrammar(answer_constraint, false, true, &mut subgrammars)?;
         if has_structured_answer {
             rules.push_str(&format!(
                 "thinking: {} thinking_body {restart}\nanswer: {} @answer {end}\n",
@@ -2696,9 +2754,7 @@ impl GrammarCompiler {
                 }),
             };
             budget.value(&wrapper)?;
-            let mut payload = TopLevelGrammar::from_json_schema(wrapper)
-                .grammars
-                .remove(0);
+            let mut payload = schema::grammar(wrapper).grammars.remove(0);
             payload.name = Some(format!("payload_{index}"));
             subgrammars.push(payload);
             rules.push_str(&format!(
@@ -2754,6 +2810,185 @@ impl GrammarCompiler {
         self.finish_composed(rules, subgrammars)
     }
 
+    fn compile_strict_delimited_args(
+        &self,
+        answer_constraint: Option<AnswerConstraint<'_>>,
+        envelope: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+        budget: &mut ExpansionBudget,
+    ) -> Result<RequestGrammar> {
+        use crate::output::tagged::OutputStart;
+        let delimited = envelope
+            .delimited_args
+            .as_ref()
+            .ok_or_else(|| grammar_err("missing delimited-args output envelope"))?;
+        let reasoning = delimited
+            .reasoning_open
+            .as_deref()
+            .zip(delimited.reasoning_close.as_deref());
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        let mut subgrammars = Vec::new();
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            false,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
+        if let Some((open, close)) = reasoning {
+            rules.push_str(&self.delimited_region(
+                "thinking_body",
+                close,
+                &[close, delimited.call_open.as_str()],
+            ));
+            rules.push_str(&format!(
+                "thinking: {} thinking_body\n",
+                self.marker(open)
+            ));
+        }
+        if !plan.require_call {
+            if has_structured_answer {
+                rules.push_str("answer: ws @answer ws\n");
+            } else {
+                let mut excluded = Vec::new();
+                for marker in [
+                    Some(delimited.call_open.as_str()),
+                    Some(delimited.args_marker.as_str()),
+                    delimited.call_id_marker.as_deref(),
+                    delimited.reasoning_open.as_deref(),
+                    delimited.reasoning_close.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(id) = self.token_id(marker) {
+                        excluded.push(id);
+                    }
+                }
+                let specials: Vec<String> = self
+                    .special_tokens
+                    .iter()
+                    .filter(|(id, _)| !excluded.contains(id) && !self.eos_ids.contains(id))
+                    .map(|(id, _)| id.to_string())
+                    .collect();
+                if specials.is_empty() {
+                    rules.push_str("answer: /(?s:.*)/\n");
+                } else {
+                    rules.push_str(&format!(
+                        "answer: (/(?s:.+)/ | <[{}]>)*\n",
+                        specials.join(",")
+                    ));
+                }
+            }
+        }
+        let call_open = self.marker(&delimited.call_open);
+        let args_tok = self.marker(&delimited.args_marker);
+        let call_id_part = if let Some(id_marker) = delimited.call_id_marker.as_deref() {
+            let call_id_tok = self.marker(id_marker);
+            rules.push_str(&format!("call_id: {call_id_tok} /[A-Za-z0-9_-]{{1,64}}/\n"));
+            "(call_id)? "
+        } else {
+            ""
+        };
+        let mut tool_rules = Vec::with_capacity(plan.tools.len());
+        let mut has_free_payload = false;
+        for (index, tool) in plan.tools.iter().enumerate() {
+            let schema = match tool.constraint {
+                ToolConstraint::Free => {
+                    if !has_free_payload {
+                        let free_schema = serde_json::json!({"type": "object"});
+                        budget.value(&free_schema)?;
+                        let mut payload = TopLevelGrammar::from_json_schema(free_schema)
+                            .grammars
+                            .remove(0);
+                        payload.name = Some("free_payload".into());
+                        subgrammars.push(payload);
+                        has_free_payload = true;
+                    }
+                    None
+                }
+                ToolConstraint::StrictSchema(schema) => Some(schema.clone()),
+                ToolConstraint::CustomGrammar {
+                    syntax: "regex",
+                    source,
+                } => Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "input": {
+                            "type": "string",
+                            "pattern": anchored_full_string_regex(source),
+                        }
+                    },
+                    "required": ["input"],
+                    "additionalProperties": false,
+                })),
+                ToolConstraint::CustomGrammar { .. } => Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "input": { "type": "string" }
+                    },
+                    "required": ["input"],
+                    "additionalProperties": false,
+                })),
+            };
+            let payload_ref = if let Some(schema) = schema {
+                budget.value(&schema)?;
+                let mut payload = schema::grammar(schema).grammars.remove(0);
+                payload.name = Some(format!("payload_{index}"));
+                subgrammars.push(payload);
+                format!("@payload_{index}")
+            } else {
+                "@free_payload".to_owned()
+            };
+            rules.push_str(&format!(
+                "tool_{index}: {call_open} {} {call_id_part}{args_tok} ws {payload_ref}\n",
+                serde_json::to_string(&tool.name).unwrap()
+            ));
+            tool_rules.push(format!("tool_{index}"));
+        }
+        if tool_rules.is_empty() {
+            return Err(grammar_err(
+                "strict tool grammar requires at least one active tool",
+            ));
+        }
+        rules.push_str(&format!("tool: {}\n", tool_rules.join(" | ")));
+        if plan.single_call {
+            rules.push_str("tools: ws tool ws\n");
+        } else {
+            rules.push_str("tools: ws tool (ws tool)* ws\n");
+        }
+        let ending = if plan.require_call {
+            "tools"
+        } else if has_structured_answer {
+            "(answer | tools)"
+        } else {
+            // Plain text may be empty or introduce a call. A structured answer is terminal.
+            "answer tools?"
+        };
+        match delimited.start {
+            OutputStart::Reasoning => {
+                if reasoning.is_none() {
+                    return Err(grammar_err(
+                        "reasoning output start requires reasoning syntax",
+                    ));
+                }
+                rules.push_str(&format!("start: thinking_body {ending}\n"));
+            }
+            OutputStart::Content => {
+                if reasoning.is_some() {
+                    rules.push_str(&format!("start: (ws thinking)? {ending}\n"));
+                } else {
+                    rules.push_str(&format!("start: {ending}\n"));
+                }
+            }
+            _ => {
+                return Err(grammar_err(
+                    "strict tool grammar cannot continue this delimited-args output state",
+                ));
+            }
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
     fn compile_strict_dsml(
         &self,
         answer_constraint: Option<AnswerConstraint<'_>>,
@@ -2772,7 +3007,7 @@ impl GrammarCompiler {
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
         let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+            self.prepare_answer_subgrammar(answer_constraint, true, true, &mut subgrammars)?;
         if !has_structured_answer && !plan.require_call {
             push_plain_answer_subgrammar(self, &mut subgrammars, &[dsml_str.as_str()], &[*dsml_id]);
         }
@@ -2872,12 +3107,22 @@ impl GrammarCompiler {
                 ToolConstraint::CustomGrammar { syntax, source } => {
                     constrained_names.push(tool.name.clone());
                     let c_sub = format!("dsml_c_{t_idx}");
+                    let close = ParameterClose::Dsml(*dsml_id, &param_tail);
+                    let forbidden = [dsml_str.as_str()];
                     let g = if syntax == "lark" {
-                        build_custom_lark_subgrammar(c_sub.clone(), source)
+                        build_custom_lark_with_close_subgrammar(
+                            c_sub.clone(),
+                            source,
+                            close,
+                            &forbidden,
+                        )?
                     } else {
-                        let mut g = GrammarWithLexer::from_regex(source);
-                        g.name = Some(c_sub.clone());
-                        g
+                        build_custom_regex_with_close_subgrammar(
+                            c_sub.clone(),
+                            source,
+                            close,
+                            &forbidden,
+                        )?
                     };
                     subgrammars.push(g);
                     let p_head = format!(
@@ -2886,7 +3131,7 @@ impl GrammarCompiler {
                             .unwrap()
                     );
                     let pname = format!("dsml_param_{t_idx}_0");
-                    rules.push_str(&format!("{pname}: {p_head} @{c_sub} {close_param_tok}\n"));
+                    rules.push_str(&format!("{pname}: {p_head} @{c_sub}\n"));
                     let iname = format!("dsml_invoke_{t_idx}");
                     rules.push_str(&format!("{iname}: {inv_open} ws {pname} ws {close_invoke}\n"));
                     invoke_alts.push(iname);
@@ -3100,8 +3345,12 @@ impl GrammarCompiler {
         let tc_to_tc = transition("QWEN_TC_TO_TC", &q_tc_pre, "<tool_call>");
         let tc_to_close = transition("QWEN_TC_TO_CLOSE", &q_tc_pre, "</tool_call>");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if !has_structured_answer && !plan.require_call {
             push_tagged_answer(
                 &mut subgrammars,
@@ -3159,7 +3408,7 @@ impl GrammarCompiler {
                                     s_sub.clone(),
                                     &sb,
                                     ParameterClose::Text(close_param_str),
-                                    &["</parameter>", "<parameter=", "</function>", "</tool_call>"],
+                                    QWEN_FORBIDDEN_DELIMITERS,
                                 )?;
                                 subgrammars.push(g);
                                 rules.push_str(&format!("{pname}: {open_lit} {wrap} @{s_sub}\n"));
@@ -3204,20 +3453,25 @@ impl GrammarCompiler {
                     let open_lit = serde_json::to_string("<parameter=input>").unwrap();
                     let pname = format!("qwen_param_{t_idx}_0");
                     let c_sub = format!("qwen_c_{t_idx}");
-                    if syntax == "lark" {
-                        subgrammars.push(build_custom_lark_subgrammar(c_sub.clone(), source));
-                        rules.push_str(&format!(
-                            "{pname}: {open_lit} {wrap} @{c_sub} {wrap} \"</parameter>\"\n"
-                        ));
-                    } else {
-                        subgrammars.push(build_custom_regex_with_close_subgrammar(
+                    let close = ParameterClose::Text(close_param_str);
+                    let forbidden = QWEN_FORBIDDEN_DELIMITERS;
+                    let g = if syntax == "lark" {
+                        build_custom_lark_with_close_subgrammar(
                             c_sub.clone(),
                             source,
-                            close_param_str,
-                            &["</parameter>", "<parameter=", "</function>", "</tool_call>"],
-                        ));
-                        rules.push_str(&format!("{pname}: {open_lit} {wrap} @{c_sub}\n"));
-                    }
+                            close,
+                            forbidden,
+                        )?
+                    } else {
+                        build_custom_regex_with_close_subgrammar(
+                            c_sub.clone(),
+                            source,
+                            close,
+                            forbidden,
+                        )?
+                    };
+                    subgrammars.push(g);
+                    rules.push_str(&format!("{pname}: {open_lit} {wrap} @{c_sub}\n"));
                     let fname = format!("qwen_fn_{t_idx}");
                     rules.push_str(&format!("{fname}: {fopen} ws {pname} ws \"</function>\"\n"));
                     func_alts.push(fname);
@@ -3396,8 +3650,12 @@ impl GrammarCompiler {
     ) -> Result<RequestGrammar> {
         let mut rules = String::from("GLM_WS1: /\\s+/\nws: GLM_WS1?\n");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if !has_structured_answer {
             push_tagged_answer(&mut subgrammars, r"<tool_call>");
         }
@@ -3437,7 +3695,7 @@ impl GrammarCompiler {
                                     s_sub.clone(),
                                     &sb,
                                     ParameterClose::Text("</arg_value>"),
-                                    &["</arg_value>", "</tool_call>"],
+                                    GLM_FORBIDDEN_DELIMITERS,
                                 )?;
                                 subgrammars.push(g);
                                 rules.push_str(&format!("{pname}: {open_lit} @{s_sub}\n"));
@@ -3482,18 +3740,25 @@ impl GrammarCompiler {
                         serde_json::to_string("<arg_key>input</arg_key><arg_value>").unwrap();
                     let pname = format!("glm_param_{t_idx}_0");
                     let c_sub = format!("glm_c_{t_idx}");
-                    if syntax == "lark" {
-                        subgrammars.push(build_custom_lark_subgrammar(c_sub.clone(), source));
-                        rules.push_str(&format!("{pname}: {open_lit} @{c_sub} \"</arg_value>\"\n"));
-                    } else {
-                        subgrammars.push(build_custom_regex_with_close_subgrammar(
+                    let close = ParameterClose::Text("</arg_value>");
+                    let forbidden = GLM_FORBIDDEN_DELIMITERS;
+                    let g = if syntax == "lark" {
+                        build_custom_lark_with_close_subgrammar(
                             c_sub.clone(),
                             source,
-                            "</arg_value>",
-                            &["</arg_value>", "</tool_call>"],
-                        ));
-                        rules.push_str(&format!("{pname}: {open_lit} @{c_sub}\n"));
-                    }
+                            close,
+                            forbidden,
+                        )?
+                    } else {
+                        build_custom_regex_with_close_subgrammar(
+                            c_sub.clone(),
+                            source,
+                            close,
+                            forbidden,
+                        )?
+                    };
+                    subgrammars.push(g);
+                    rules.push_str(&format!("{pname}: {open_lit} @{c_sub}\n"));
                     let cname = format!("glm_call_{t_idx}");
                     rules.push_str(&format!(
                         "{cname}: ws {nlit} ws {pname} ws {tc_close_rule}\n"
@@ -3688,7 +3953,9 @@ impl GrammarCompiler {
 mod tests {
     use super::*;
     use crate::{
-        grammar::tests::{byte_tokenizer, byte_tokenizer_with, byte_tokenizer_with_special},
+        grammar::tests::{
+            byte_tokenizer, byte_tokenizer_with, byte_tokenizer_with_special, decimal_schema,
+        },
         model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind},
         output::{
             Event, Input, OutputConfig, OutputPipeline, Termination,
@@ -3803,6 +4070,8 @@ mod tests {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -3922,6 +4191,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut glm_cfg = OutputConfig {
             syntax: glm_syntax,
@@ -4057,6 +4328,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ContentHeaders,
@@ -4169,6 +4442,7 @@ mod tests {
     fn unsupported_dialects_reject_strict_tools_explicitly() {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let env = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: None,
             tool: Some(("<tool>".into(), "</tool>".into())),
@@ -4784,6 +5058,78 @@ mod tests {
     }
 
     #[test]
+    fn decimal_answers_and_raw_arguments_enforce_pattern_and_length_together() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let schema = json!({
+            "type":"object", "additionalProperties":false, "required":["price"],
+            "properties":{"price":{"type":"string", "minLength":2, "maxLength":3,
+                "pattern":decimal_schema()["anyOf"][1]["pattern"]}}
+        });
+        let env = OutputPipeline::grammar_envelope(&qwen_special_config(&schema, 0, false)).unwrap();
+        let plan = qwen_special_plan(&schema, 0, false, true);
+        let grammar = compiler
+            .compile_with_strict_tools(Some(AnswerConstraint::Json(&schema)), Some(&env), &plan)
+            .unwrap();
+        for (value, valid) in [
+            (".5", true),
+            ("1.0", true),
+            ("+.", false),
+            ("a1", false),
+            ("1a", false),
+            ("1e5", false),
+            ("1", false),
+            ("1.00", false),
+            ("١٢", false),
+        ] {
+            for text in [
+                json!({"price":value}).to_string(),
+                format!("<tool_call><function=weather><parameter=price>{value}</parameter></function></tool_call>"),
+            ] {
+                let mut request = grammar.clone();
+                let accepted = text
+                    .bytes()
+                    .map(u32::from)
+                    .chain([256])
+                    .all(|token| request.advance(token).is_ok());
+                assert_eq!(accepted, valid, "{text}");
+            }
+        }
+
+        // Without minLength/maxLength, anchored decimal_places raw parameters
+        // still reject prefix/suffix junk and excess fractional digits.
+        let places_schema = json!({
+            "type":"object", "additionalProperties":false, "required":["price"],
+            "properties":{"price":{"type":"string",
+                "pattern":r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,2}0*$"}}
+        });
+        let places_env =
+            OutputPipeline::grammar_envelope(&qwen_special_config(&places_schema, 0, false)).unwrap();
+        let places_plan = qwen_special_plan(&places_schema, 0, false, true);
+        let places_grammar = compiler
+            .compile_with_strict_tools(None, Some(&places_env), &places_plan)
+            .unwrap();
+        for (value, valid) in [
+            ("1.23", true),
+            ("1.2300", true),
+            ("1e5", false),
+            ("a1.2", false),
+            ("1.2a", false),
+            ("1.234", false),
+        ] {
+            let text = format!(
+                "<tool_call><function=weather><parameter=price>{value}</parameter></function></tool_call>"
+            );
+            let mut request = places_grammar.clone();
+            let accepted = text
+                .bytes()
+                .map(u32::from)
+                .chain([256])
+                .all(|token| request.advance(token).is_ok());
+            assert_eq!(accepted, valid, "{text}");
+        }
+    }
+
+    #[test]
     fn strict_patterns_preserve_anchors_on_each_alternative() {
         let c = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let schema = json!({"type":"object","additionalProperties":false,"required":["v"],"properties":{"v":{"type":"string","pattern":"^a|b$"}}});
@@ -4814,6 +5160,7 @@ mod tests {
             single_call: true,
         };
         let env = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: None,
             tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -4927,6 +5274,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5051,6 +5400,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5122,6 +5473,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5179,6 +5532,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5249,6 +5604,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         OutputConfig {
             syntax,
@@ -5487,6 +5844,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5633,6 +5992,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5797,6 +6158,8 @@ mod tests {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut cfg = OutputConfig {
                 syntax: syn,
@@ -5886,6 +6249,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut cfg = OutputConfig {
             syntax: syn,
@@ -5968,6 +6333,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -6127,6 +6494,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -6209,6 +6578,8 @@ mod tests {
             Pattern,
             Enum,
             NumericRange,
+            Decimal,
+            NestedDecimal,
         }
 
         #[derive(Clone, Copy)]
@@ -6264,6 +6635,56 @@ mod tests {
                 valid: "weather<|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"value\":2}}<|end_message|>",
                 invalid: "weather<|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"value\":4}}<|end_message|>",
             },
+            Case {
+                name: "Qwen nested Decimal",
+                kind: ToolParserKind::QwenCoder,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &[],
+                constraint: Constraint::NestedDecimal,
+                valid: r#"<function=weather><parameter=value>{"price":"-.05"}</parameter></function>"#,
+                invalid: r#"<function=weather><parameter=value>{"price":"-."}</parameter></function>"#,
+            },
+            Case {
+                name: "GLM nested Decimal",
+                kind: ToolParserKind::GlmArgumentTags,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &[],
+                constraint: Constraint::NestedDecimal,
+                valid: r#"<tool_call>weather<arg_key>value</arg_key><arg_value>{"price":"0."}</arg_value></tool_call>"#,
+                invalid: r#"<tool_call>weather<arg_key>value</arg_key><arg_value>{"price":"."}</arg_value></tool_call>"#,
+            },
+            Case {
+                name: "DSML Decimal",
+                kind: ToolParserKind::Dsml,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &["｜DSML｜"],
+                constraint: Constraint::Decimal,
+                valid: r#"<｜DSML｜tool_calls><｜DSML｜invoke name="weather"><｜DSML｜parameter name="value" string="true">+.5</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
+                invalid: r#"<｜DSML｜tool_calls><｜DSML｜invoke name="weather"><｜DSML｜parameter name="value" string="true">+.</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
+            },
+            Case {
+                name: "TML Decimal",
+                kind: ToolParserKind::TmlJson,
+                separator: "",
+                start: OutputStart::RecipientHeader,
+                controls: &CONTROL_MARKERS,
+                constraint: Constraint::Decimal,
+                valid: r#"weather<|content_invoke_tool_json|>{"name":"weather","args":{"value":"-12."}}<|end_message|>"#,
+                invalid: r#"weather<|content_invoke_tool_json|>{"name":"weather","args":{"value":"1e5"}}<|end_message|>"#,
+            },
+            Case {
+                name: "Delimited JSON Decimal",
+                kind: ToolParserKind::DelimitedArgsJson,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &["[TOOL_CALLS]", "[ARGS]"],
+                constraint: Constraint::Decimal,
+                valid: r#"[TOOL_CALLS]weather[ARGS]{"value":"0."}"#,
+                invalid: r#"[TOOL_CALLS]weather[ARGS]{"value":"."}"#,
+            },
         ];
 
         for case in cases {
@@ -6274,6 +6695,12 @@ mod tests {
                 Constraint::NumericRange => {
                     json!({"type": "integer", "minimum": 1, "maximum": 3})
                 }
+                Constraint::Decimal => decimal_schema(),
+                // Function and argument tags cannot disambiguate raw strings from numbers.
+                Constraint::NestedDecimal => json!({
+                    "type": "object", "additionalProperties": false, "required": ["price"],
+                    "properties": {"price": decimal_schema()}
+                }),
             };
             let schema = json!({
                 "type": "object",
@@ -6295,8 +6722,18 @@ mod tests {
                 kind: case.kind,
                 wrapping_newlines: 0,
                 tag_separator: case.separator.into(),
-                open: String::new(),
+                open: if case.kind == ToolParserKind::DelimitedArgsJson {
+                    "[TOOL_CALLS]".into()
+                } else {
+                    String::new()
+                },
                 close: String::new(),
+                args_marker: if case.kind == ToolParserKind::DelimitedArgsJson {
+                    "[ARGS]".into()
+                } else {
+                    String::new()
+                },
+                call_id_marker: String::new(),
             });
             let config = OutputConfig {
                 syntax,
@@ -6393,6 +6830,8 @@ mod tests {
             tag_separator: " ".into(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let config = OutputConfig {
             syntax,
@@ -6565,6 +7004,7 @@ mod tests {
         let _validator =
             validate_strict_tool_schema(&compiler, "plan_local_code_search", &schema).unwrap();
         let envelope = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: None,
             tool: Some(("<｜DSML｜ calls>".into(), "</｜DSML｜ calls>".into())),
@@ -6705,6 +7145,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -6851,6 +7293,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: sep.into(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -6980,6 +7424,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -7079,6 +7525,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             syntax.reasoning = Some(ReasoningParser {
                 kind: ReasoningParserKind::ContentHeaders,
@@ -7155,6 +7603,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let out_cfg = OutputConfig {
                 syntax,
@@ -7253,6 +7703,8 @@ eof_line: \"*** End of File\" LF
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let qwen_cfg = OutputConfig {
             syntax: qwen_syntax,
@@ -7332,6 +7784,8 @@ eof_line: \"*** End of File\" LF
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let glm_cfg = OutputConfig {
             syntax: glm_syntax,
@@ -7442,5 +7896,1482 @@ eof_line: \"*** End of File\" LF
         assert!(rg.allows(u32::from(b'a')));
         assert!(!rg.allows(u32::from(b']')));
         assert!(!rg.allows(u32::from(b'|')));
+    }
+
+    #[test]
+    fn delimited_args_strict_tools_enforce_required_auto_single_and_schema() {
+        use crate::output::tagged::OutputStart;
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(
+                ["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"]
+                    .map(|t| tokenizers::AddedToken::from(t, true)),
+            )
+            .unwrap();
+        tokenizer
+            .add_tokens(["[THINK]", "[/THINK]"].map(|t| tokenizers::AddedToken::from(t, false)))
+            .unwrap();
+        let tok = |s: &str| tokenizer.token_to_id(s).unwrap();
+        let think_open = tok("[THINK]");
+        let think_close = tok("[/THINK]");
+        let tool_calls = tok("[TOOL_CALLS]");
+        let args = tok("[ARGS]");
+        let delimiters = vec![
+            (think_open, "[THINK]".to_owned()),
+            (think_close, "[/THINK]".to_owned()),
+        ];
+        let vocab = tokenizer.get_vocab_size(true);
+        let compiler = GrammarCompiler::new(&tokenizer, vocab, &[256], &delimiters).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+        });
+        let envelope = OutputEnvelope {
+            recipient: None,
+            delimited_args: Some(crate::grammar::DelimitedArgsEnvelope {
+                start: OutputStart::Content,
+                call_open: "[TOOL_CALLS]".into(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: Some("[CALL_ID]".into()),
+                reasoning_open: Some("[THINK]".into()),
+                reasoning_close: Some("[/THINK]".into()),
+                tools: vec!["weather".into()],
+            }),
+            reasoning_end: Some("[/THINK]".into()),
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+        let compile = |require_call: bool, single_call: bool| {
+            let plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "weather".into(),
+                    constraint: ToolConstraint::StrictSchema(&schema),
+                }],
+                syntax: Some((ToolParserKind::DelimitedArgsJson, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: !require_call,
+                require_call,
+                single_call,
+            };
+            compiler
+                .compile_presented_strict_tools(None, Some(&envelope), &plan, None)
+                .unwrap()
+        };
+        let accepts = |mut g: RequestGrammar, tokens: &[u32]| {
+            tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+        };
+
+        let mut valid_call = vec![tool_calls];
+        valid_call.extend(bytes("weather"));
+        valid_call.push(args);
+        valid_call.extend(bytes("{\"city\":\"Paris\"}"));
+
+        let mut invalid_call = vec![tool_calls];
+        invalid_call.extend(bytes("weather"));
+        invalid_call.push(args);
+        invalid_call.extend(bytes("{\"city\":123}"));
+
+        let mut two_calls = valid_call.clone();
+        two_calls.extend_from_slice(&valid_call);
+
+        // Required single call accepts one valid call, rejects plain text, invalid args, and parallel calls.
+        assert!(accepts(compile(true, true), &valid_call));
+        assert!(!accepts(compile(true, true), &bytes("plain answer")));
+        assert!(!accepts(compile(true, true), &invalid_call));
+        assert!(!accepts(compile(true, true), &two_calls));
+
+        // Parallel calls accepted when single_call=false.
+        assert!(accepts(compile(true, false), &two_calls));
+
+        // Auto permits prose before calls without relaxing the argument schema.
+        let mut auto_text = vec![think_open];
+        auto_text.extend(bytes("thinking"));
+        auto_text.push(think_close);
+        auto_text.extend(bytes("No tool needed."));
+        assert!(accepts(compile(false, false), &auto_text));
+        assert!(accepts(compile(false, false), &valid_call));
+        assert!(!accepts(compile(false, false), &invalid_call));
+        let mut prefaced = bytes("Checking now. ");
+        prefaced.extend_from_slice(&valid_call);
+        assert!(accepts(compile(false, true), &prefaced));
+        assert!(!accepts(compile(true, true), &prefaced));
+        prefaced.extend_from_slice(&valid_call);
+        assert!(!accepts(compile(false, true), &prefaced));
+    }
+
+    const EXEC_LARK: &str = r"start: /[\s\S]+/";
+    const CODEX_EXEC_LARK: &str = r#"start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/
+"#;
+
+    fn dsml_custom_setup(
+        dsml_id: u32,
+        sep: &'static str,
+        tool: &'static str,
+        syntax: &'static str,
+        source: &'static str,
+        single_call: bool,
+        allow_undeclared: bool,
+    ) -> (OutputConfig, OutputEnvelope, ToolGrammarPlan<'static>) {
+        let mut syntax_cfg = crate::model::testing::metadata().frontend;
+        syntax_cfg.reasoning = None;
+        syntax_cfg.tools = Some(ToolParser {
+            kind: ToolParserKind::Dsml,
+            wrapping_newlines: 0,
+            tag_separator: sep.into(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let out_cfg = OutputConfig {
+            syntax: syntax_cfg,
+            control_tokens: vec![(dsml_id, "｜DSML｜".into())],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":tool}})],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: tool.into(),
+                constraint: ToolConstraint::CustomGrammar { syntax, source },
+            }],
+            syntax: Some((ToolParserKind::Dsml, 0, sep.into())),
+            dsml_token: Some((dsml_id, "｜DSML｜".into())),
+            allow_undeclared,
+            require_call: false,
+            single_call,
+        };
+        (out_cfg, env, plan)
+    }
+
+    fn qwen_custom_setup(
+        wrapping: usize,
+        tool: &'static str,
+        syntax: &'static str,
+        source: &'static str,
+        allow_undeclared: bool,
+        require_call: bool,
+        single_call: bool,
+    ) -> (OutputConfig, OutputEnvelope, ToolGrammarPlan<'static>) {
+        let mut syntax_cfg = crate::model::testing::metadata().frontend;
+        syntax_cfg.reasoning = None;
+        syntax_cfg.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: wrapping as u32,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let out_cfg = OutputConfig {
+            syntax: syntax_cfg,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":tool}})],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: tool.into(),
+                constraint: ToolConstraint::CustomGrammar { syntax, source },
+            }],
+            syntax: Some((ToolParserKind::QwenCoder, wrapping, String::new())),
+            dsml_token: None,
+            allow_undeclared,
+            require_call,
+            single_call,
+        };
+        (out_cfg, env, plan)
+    }
+
+    fn glm_custom_setup(
+        tool: &'static str,
+        syntax: &'static str,
+        source: &'static str,
+        allow_undeclared: bool,
+        require_call: bool,
+        single_call: bool,
+    ) -> (OutputConfig, OutputEnvelope, ToolGrammarPlan<'static>) {
+        let mut syntax_cfg = crate::model::testing::metadata().frontend;
+        syntax_cfg.reasoning = None;
+        syntax_cfg.tools = Some(ToolParser {
+            kind: ToolParserKind::GlmArgumentTags,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let out_cfg = OutputConfig {
+            syntax: syntax_cfg,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":tool}})],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: tool.into(),
+                constraint: ToolConstraint::CustomGrammar { syntax, source },
+            }],
+            syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared,
+            require_call,
+            single_call,
+        };
+        (out_cfg, env, plan)
+    }
+
+    fn dsml_wire(sep: &str, tool: &str, body: &str) -> String {
+        let block = if sep.is_empty() { "tool_calls" } else { " calls" };
+        let invoke = if sep.is_empty() { "invoke" } else { " invoke" };
+        let param = if sep.is_empty() { "parameter" } else { " parameter" };
+        format!(
+            "<｜DSML｜{block}><｜DSML｜{invoke} name=\"{tool}\"><｜DSML｜{param} name=\"input\" string=\"true\">{body}</｜DSML｜{param}></｜DSML｜{invoke}></｜DSML｜{block}>"
+        )
+    }
+
+    fn dsml_close_block(sep: &str) -> String {
+        let block = if sep.is_empty() { "tool_calls" } else { " calls" };
+        format!("</｜DSML｜{block}>")
+    }
+
+    fn encode_dsml_text(text: &str, dsml_id: u32, extra: Option<(u32, &str)>) -> Vec<u32> {
+        let marker = "｜DSML｜";
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let dsml_at = rest.find(marker);
+            let extra_at = extra.and_then(|(_, spelling)| rest.find(spelling));
+            let next = match (dsml_at, extra_at) {
+                (Some(a), Some(b)) if b < a => Some((b, false)),
+                (Some(a), _) => Some((a, true)),
+                (None, Some(b)) => Some((b, false)),
+                (None, None) => None,
+            };
+            match next {
+                Some((at, is_dsml)) => {
+                    if at > 0 {
+                        ids.extend(rest[..at].bytes().map(u32::from));
+                    }
+                    if is_dsml {
+                        ids.push(dsml_id);
+                        rest = &rest[at + marker.len()..];
+                    } else {
+                        let (id, spelling) = extra.unwrap();
+                        ids.push(id);
+                        rest = &rest[at + spelling.len()..];
+                    }
+                }
+                None => {
+                    ids.extend(rest.bytes().map(u32::from));
+                    break;
+                }
+            }
+        }
+        ids
+    }
+
+    fn push_dsml_wire_into_pipeline(
+        pipeline: &mut OutputPipeline,
+        text: &str,
+        dsml_id: u32,
+        extra: Option<(u32, &str)>,
+    ) -> Vec<Event> {
+        let marker = "｜DSML｜";
+        let mut events = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let dsml_at = rest.find(marker);
+            let extra_at = extra.and_then(|(_, spelling)| rest.find(spelling));
+            let next = match (dsml_at, extra_at) {
+                (Some(a), Some(b)) if b < a => Some((b, false)),
+                (Some(a), _) => Some((a, true)),
+                (None, Some(b)) => Some((b, false)),
+                (None, None) => None,
+            };
+            match next {
+                Some((at, is_dsml)) => {
+                    if at > 0 {
+                        events.extend(pipeline.push(Input::Text(&rest[..at])).unwrap());
+                    }
+                    if is_dsml {
+                        events.extend(pipeline.push(Input::Token(dsml_id)).unwrap());
+                        events.extend(pipeline.push(Input::Text(marker)).unwrap());
+                        rest = &rest[at + marker.len()..];
+                    } else {
+                        let (id, spelling) = extra.unwrap();
+                        events.extend(pipeline.push(Input::Token(id)).unwrap());
+                        events.extend(pipeline.push(Input::Text(spelling)).unwrap());
+                        rest = &rest[at + spelling.len()..];
+                    }
+                }
+                None => {
+                    events.extend(pipeline.push(Input::Text(rest)).unwrap());
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    fn assert_dsml_close_eos(
+        compiler: &GrammarCompiler,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan<'_>,
+        sep: &str,
+        wire: &str,
+        dsml_id: u32,
+        extra: Option<(u32, &str)>,
+        context: &str,
+    ) {
+        let close_block = dsml_close_block(sep);
+        assert!(wire.ends_with(&close_block), "{context}: wire must end with close block");
+        let prefix = &wire[..wire.len() - close_block.len()];
+        let prefix_ids = encode_dsml_text(prefix, dsml_id, extra);
+        let close_ids = encode_dsml_text(&close_block, dsml_id, None);
+        let mut rg = compiler
+            .compile_with_strict_tools(None, Some(env), plan)
+            .unwrap();
+        for id in prefix_ids {
+            rg.advance(id).unwrap_or_else(|error| panic!("{context}: {error}"));
+        }
+        assert!(
+            !rg.allows(256),
+            "{context}: EOS must be forbidden before the tool-calls close block"
+        );
+        for id in close_ids {
+            rg.advance(id).unwrap_or_else(|error| panic!("{context}: {error}"));
+        }
+        assert!(
+            rg.allows(256),
+            "{context}: EOS must be allowed immediately after the tool-calls close block"
+        );
+        rg.advance(256).unwrap_or_else(|error| panic!("{context}: {error}"));
+        assert!(rg.is_stopped(), "{context}: EOS must stop the grammar");
+    }
+
+    fn accepts_dsml_wire(
+        compiler: &GrammarCompiler,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan<'_>,
+        wire: &str,
+        dsml_id: u32,
+        extra: Option<(u32, &str)>,
+    ) -> bool {
+        let Ok(mut rg) = compiler.compile_with_strict_tools(None, Some(env), plan) else {
+            return false;
+        };
+        for id in encode_dsml_text(wire, dsml_id, extra) {
+            if rg.advance(id).is_err() {
+                return false;
+            }
+        }
+        rg.advance(256).is_ok()
+    }
+
+    fn assert_dsml_pipeline_tool(
+        out_cfg: OutputConfig,
+        wire: &str,
+        dsml_id: u32,
+        extra: Option<(u32, &str)>,
+        tool: &str,
+        input: &str,
+        context: &str,
+    ) {
+        let mut pipeline = OutputPipeline::new(out_cfg);
+        let mut events = push_dsml_wire_into_pipeline(&mut pipeline, wire, dsml_id, extra);
+        events.extend(pipeline.finish(Termination::Eos).unwrap());
+        let names: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolBegin { name, index, .. } => {
+                    assert_eq!(*index, 0);
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec![tool], "{context}: tool begin events");
+        let arguments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolArguments { index, text } => {
+                    assert_eq!(*index, 0);
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let parsed: Value = serde_json::from_str(&arguments).unwrap();
+        assert_eq!(parsed["input"].as_str().unwrap(), input, "{context}: tool input");
+        assert!(
+            events.iter().any(|event| matches!(event, Event::ToolEnd { index: 0 })),
+            "{context}: tool end event"
+        );
+    }
+
+    fn qwen_wire(wrapping: usize, tool: &str, body: &str) -> String {
+        let nl = if wrapping > 0 { "\n" } else { "" };
+        format!(
+            "<tool_call><function={tool}><parameter=input>{nl}{body}{nl}</parameter></function></tool_call>"
+        )
+    }
+
+    fn glm_wire(tool: &str, body: &str) -> String {
+        format!(
+            "<tool_call>{tool}<arg_key>input</arg_key><arg_value>{body}</arg_value></tool_call>"
+        )
+    }
+
+    fn accepts_wire_bytes(
+        compiler: &GrammarCompiler,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan<'_>,
+        wire: &str,
+    ) -> bool {
+        let Ok(mut rg) = compiler.compile_with_strict_tools(None, Some(env), plan) else {
+            return false;
+        };
+        for b in wire.bytes() {
+            if rg.advance(u32::from(b)).is_err() {
+                return false;
+            }
+        }
+        rg.advance(256).is_ok()
+    }
+
+    fn assert_wire_eos_at_close(
+        compiler: &GrammarCompiler,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan<'_>,
+        wire: &str,
+        close: &str,
+        context: &str,
+    ) {
+        assert!(wire.ends_with(close), "{context}: wire must end with close delimiter");
+        let prefix = &wire[..wire.len() - close.len()];
+        let mut rg = compiler
+            .compile_with_strict_tools(None, Some(env), plan)
+            .unwrap();
+        for b in prefix.bytes() {
+            rg.advance(u32::from(b))
+                .unwrap_or_else(|error| panic!("{context}: {error}"));
+        }
+        assert!(!rg.allows(256), "{context}: EOS before close delimiter");
+        for b in close.bytes() {
+            rg.advance(u32::from(b))
+                .unwrap_or_else(|error| panic!("{context}: {error}"));
+        }
+        assert!(rg.allows(256), "{context}: EOS after close delimiter");
+        rg.advance(256).unwrap_or_else(|error| panic!("{context}: {error}"));
+        assert!(rg.is_stopped(), "{context}: EOS must stop the grammar");
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_consumes_dsml_wire_closing_delimiters() {
+        const PRAGMA_BODY: &str = "// @exec:timeout=10\nconsole.log('</div>');\n";
+        const PLAIN_BODY: &str = "echo HELLO\n<div>ok</div>";
+        for special in [false, true] {
+            let tok = if special {
+                byte_tokenizer_with_special(&["｜DSML｜"])
+            } else {
+                byte_tokenizer_with(&["｜DSML｜"])
+            };
+            let dsml_id = tok.token_to_id("｜DSML｜").unwrap();
+            let compiler =
+                GrammarCompiler::new(&tok, 320, &[256, 257], &[(dsml_id, "｜DSML｜".into())])
+                    .unwrap();
+            for sep in ["", " "] {
+                for single_call in [false, true] {
+                    let (out_cfg, env, plan) = dsml_custom_setup(
+                        dsml_id, sep, "exec", "lark", EXEC_LARK, single_call, true,
+                    );
+                    for body in ["echo HELLO", "echo </div> ok"] {
+                        let wire = dsml_wire(sep, "exec", body);
+                        let context = format!(
+                            "DSML special={special} sep={sep:?} single={single_call} lark body={body:?}"
+                        );
+                        assert_dsml_close_eos(
+                            &compiler, &env, &plan, sep, &wire, dsml_id, None, &context,
+                        );
+                        assert_dsml_pipeline_tool(
+                            out_cfg.clone(),
+                            &wire,
+                            dsml_id,
+                            None,
+                            "exec",
+                            body,
+                            &context,
+                        );
+                        let smuggled = dsml_wire(sep, "exec", "echo a｜DSML｜b");
+                        assert!(
+                            !accepts_dsml_wire(&compiler, &env, &plan, &smuggled, dsml_id, None),
+                            "{context}: DSML marker smuggling must be rejected"
+                        );
+                    }
+                    let (out_cfg, env, plan) = dsml_custom_setup(
+                        dsml_id,
+                        sep,
+                        "exec",
+                        "regex",
+                        r"[\s\S]+",
+                        single_call,
+                        true,
+                    );
+                    for body in ["echo HELLO", "echo </div> ok"] {
+                        let wire = dsml_wire(sep, "exec", body);
+                        let context = format!(
+                            "DSML special={special} sep={sep:?} single={single_call} regex body={body:?}"
+                        );
+                        assert_dsml_close_eos(
+                            &compiler, &env, &plan, sep, &wire, dsml_id, None, &context,
+                        );
+                        assert_dsml_pipeline_tool(
+                            out_cfg.clone(),
+                            &wire,
+                            dsml_id,
+                            None,
+                            "exec",
+                            body,
+                            &context,
+                        );
+                    }
+                    let smuggled = dsml_wire(sep, "exec", "echo a｜DSML｜b");
+                    assert!(
+                        !accepts_dsml_wire(&compiler, &env, &plan, &smuggled, dsml_id, None),
+                        "DSML regex marker smuggling must be rejected"
+                    );
+                    let (out_cfg, env, plan) = dsml_custom_setup(
+                        dsml_id,
+                        sep,
+                        "exec",
+                        "lark",
+                        CODEX_EXEC_LARK,
+                        single_call,
+                        true,
+                    );
+                    for body in [PRAGMA_BODY, PLAIN_BODY] {
+                        let wire = dsml_wire(sep, "exec", body);
+                        let context = format!(
+                            "DSML special={special} sep={sep:?} single={single_call} codex body={body:?}"
+                        );
+                        assert_dsml_close_eos(
+                            &compiler, &env, &plan, sep, &wire, dsml_id, None, &context,
+                        );
+                        assert_dsml_pipeline_tool(
+                            out_cfg.clone(),
+                            &wire,
+                            dsml_id,
+                            None,
+                            "exec",
+                            body,
+                            &context,
+                        );
+                    }
+                }
+            }
+        }
+
+        // A merged BPE token spanning the custom body and the close delimiter.
+        let tok = byte_tokenizer_with(&["｜DSML｜", "HELLO</"]);
+        let dsml_id = tok.token_to_id("｜DSML｜").unwrap();
+        let merged_id = tok.token_to_id("HELLO</").unwrap();
+        let compiler =
+            GrammarCompiler::new(&tok, 320, &[256, 257], &[(dsml_id, "｜DSML｜".into())]).unwrap();
+        for sep in ["", " "] {
+            let (out_cfg, env, plan) =
+                dsml_custom_setup(dsml_id, sep, "exec", "lark", EXEC_LARK, false, true);
+            let wire = dsml_wire(sep, "exec", "echo HELLO");
+            let context = format!("DSML merged-token sep={sep:?}");
+            assert_dsml_close_eos(
+                &compiler,
+                &env,
+                &plan,
+                sep,
+                &wire,
+                dsml_id,
+                Some((merged_id, "HELLO</")),
+                &context,
+            );
+            assert_dsml_pipeline_tool(
+                out_cfg,
+                &wire,
+                dsml_id,
+                Some((merged_id, "HELLO</")),
+                "exec",
+                "echo HELLO",
+                &context,
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_consumes_qwen_and_glm_closing_delimiters() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let bodies = ["echo HELLO", "echo </div> ok"];
+        for wrapping in [0usize, 1] {
+            for (syntax, source, form_bodies) in [
+                ("lark", EXEC_LARK, bodies.as_slice()),
+                ("lark", CODEX_EXEC_LARK, bodies.as_slice()),
+                ("regex", r"[\s\S]+", bodies.as_slice()),
+            ] {
+                let (_, env, plan) = qwen_custom_setup(
+                    wrapping, "exec", syntax, source, false, true, true,
+                );
+                for body in form_bodies {
+                    let wire = qwen_wire(wrapping, "exec", body);
+                    assert_wire_eos_at_close(
+                        &compiler,
+                        &env,
+                        &plan,
+                        &wire,
+                        "</tool_call>",
+                        &format!("qwen wrapping={wrapping} syntax={syntax} body={body:?}"),
+                    );
+                }
+                let smuggled = qwen_wire(wrapping, "exec", "a</parameter>b");
+                assert!(
+                    !accepts_wire_bytes(&compiler, &env, &plan, &smuggled),
+                    "qwen wrapping={wrapping} syntax={syntax} must reject parameter delimiter smuggling"
+                );
+                assert!(
+                    !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(wrapping, "exec", "a</function>b")),
+                    "qwen wrapping={wrapping} syntax={syntax} must reject function delimiter smuggling"
+                );
+                assert!(
+                    !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(wrapping, "exec", "a<parameter=x>b")),
+                    "qwen wrapping={wrapping} syntax={syntax} must reject parameter opener smuggling"
+                );
+            }
+        }
+        for (syntax, source) in [
+            ("lark", EXEC_LARK),
+            ("lark", CODEX_EXEC_LARK),
+            ("regex", r"[\s\S]+"),
+        ] {
+            let (_, env, plan) = glm_custom_setup("exec", syntax, source, false, true, true);
+            for body in bodies {
+                let wire = glm_wire("exec", body);
+                assert_wire_eos_at_close(
+                    &compiler,
+                    &env,
+                    &plan,
+                    &wire,
+                    "</tool_call>",
+                    &format!("glm syntax={syntax} body={body:?}"),
+                );
+            }
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("exec", "a</arg_value>b")),
+                "glm syntax={syntax} must reject arg_value delimiter smuggling"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("exec", "a</tool_call>b")),
+                "glm syntax={syntax} must reject tool_call delimiter smuggling"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_handles_edge_grammars_and_rejects_subgrammars() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let compiled = |source: &'static str| -> (OutputEnvelope, ToolGrammarPlan<'static>) {
+            let (_, env, plan) = qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+            (env, plan)
+        };
+
+        let (env, plan) = compiled(r"start: /[\s\S]*/");
+        for body in ["", "abc"] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &wire,
+                "</tool_call>",
+                &format!("nullable start body={body:?}"),
+            );
+        }
+
+        let (env, plan) = compiled("start: line+\nline: /[^\\n]*\\n/\n");
+        for (body, expected) in [("one\ntwo\n", true), ("no newline", false)] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_eq!(
+                accepts_wire_bytes(&compiler, &env, &plan, &wire),
+                expected,
+                "repeating line grammar body={body:?}"
+            );
+        }
+
+        let (env, plan) = compiled(r#"start: "a" | "a" start"#);
+        for (body, expected) in [("aaa", true), ("b", false)] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_eq!(
+                accepts_wire_bytes(&compiler, &env, &plan, &wire),
+                expected,
+                "right-recursive start body={body:?}"
+            );
+        }
+
+        let (env, plan) = compiled("%ignore /[ \\t]+/\nstart: \"a\" \"b\"\n");
+        for (body, expected) in [("ab", true), ("a b", true), ("a b  ", true), ("a b x", false)] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_eq!(
+                accepts_wire_bytes(&compiler, &env, &plan, &wire),
+                expected,
+                "ignore grammar body={body:?}"
+            );
+        }
+
+        let (env, plan) = compiled(r#"start: "a"*"#);
+        for (body, expected) in [("", true), ("a", true), ("aaa", true), ("b", false)] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_eq!(
+                accepts_wire_bytes(&compiler, &env, &plan, &wire),
+                expected,
+                "star quantifier body={body:?}"
+            );
+        }
+
+        let (env, plan) = compiled("start: SOURCE OPT?\nSOURCE: /[\\s\\S]+/\nOPT: \"foo\"\n");
+        for body in ["hello", "hellofoo", "line1\nline2"] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &wire,
+                "</tool_call>",
+                &format!("unbounded prefix before optional suffix body={body:?}"),
+            );
+        }
+
+        let (env, plan) = compiled("start: @plain_answer\n");
+        assert!(
+            compiler
+                .compile_with_strict_tools(None, Some(&env), &plan)
+                .is_err(),
+            "@subgrammar must be rejected through compile_with_strict_tools"
+        );
+        let Err(error) = compiler.compile_presented_strict_tools(None, Some(&env), &plan, None)
+        else {
+            panic!("@subgrammar must be rejected through compile_presented_strict_tools");
+        };
+        assert!(
+            error.to_string().contains("subgrammar"),
+            "unexpected @subgrammar rejection: {error}"
+        );
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_handles_terminal_dags_and_optional_chains() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let mut dag = String::from("start: T30\nT0: \"a\"\n");
+        for index in 1..=30 {
+            dag.push_str(&format!(
+                "T{index}: T{} | T{}\n",
+                index - 1,
+                index - 1
+            ));
+        }
+        let dag: &'static str = Box::leak(dag.into_boxed_str());
+        let (_, env, plan) = qwen_custom_setup(0, "exec", "lark", dag, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "terminal DAG grammar must compile"
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &env,
+            &plan,
+            &qwen_wire(0, "exec", "a"),
+            "</tool_call>",
+            "terminal DAG",
+        );
+
+        let (_, env, plan) = qwen_custom_setup(
+            0,
+            "exec",
+            "lark",
+            "start: \"a\"? \"b\"? \"c\"? \"d\"?",
+            false,
+            true,
+            true,
+        );
+        for body in [
+            "",
+            "a",
+            "b",
+            "c",
+            "d",
+            "ab",
+            "ac",
+            "ad",
+            "bc",
+            "bd",
+            "cd",
+            "abc",
+            "abd",
+            "acd",
+            "bcd",
+            "abcd",
+        ] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("optional chain body={body:?}"),
+            );
+        }
+
+        let (_, env, plan) = qwen_custom_setup(
+            0,
+            "exec",
+            "lark",
+            "start: \"x\" \"y\" \"a\"? \"b\"?",
+            false,
+            true,
+            true,
+        );
+        for body in ["xy", "xya", "xyb", "xyab"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("mandatory prefix body={body:?}"),
+            );
+        }
+        for body in ["x", "y", "ab", "xay"] {
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "exec", body)),
+                "invalid body {body:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_intersects_ignore_spans_with_delimiters() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let source = "%ignore /[ \\t\\r\\n]+/\n%ignore /#[^\\n]*/\nstart: \"echo\" WORD\nWORD: /[a-z]+/\n";
+
+        let tok = byte_tokenizer_with(&["｜DSML｜"]);
+        let dsml_id = tok.token_to_id("｜DSML｜").unwrap();
+        let dsml_compiler = GrammarCompiler::new(
+            &tok,
+            320,
+            &[256, 257],
+            &[(dsml_id, "｜DSML｜".into())],
+        )
+        .unwrap();
+        let (dsml_cfg, dsml_env, dsml_plan) =
+            dsml_custom_setup(dsml_id, "", "exec", "lark", source, false, true);
+        let wire = dsml_wire("", "exec", "echo foo # comment");
+        assert_dsml_close_eos(
+            &dsml_compiler,
+            &dsml_env,
+            &dsml_plan,
+            "",
+            &wire,
+            dsml_id,
+            None,
+            "DSML ignore comment",
+        );
+        assert_dsml_pipeline_tool(
+            dsml_cfg,
+            &wire,
+            dsml_id,
+            None,
+            "exec",
+            "echo foo # comment",
+            "DSML ignore comment",
+        );
+        let mid_comment_wire = dsml_wire("", "exec", "echo # comment\nfoo");
+        assert_dsml_close_eos(
+            &dsml_compiler,
+            &dsml_env,
+            &dsml_plan,
+            "",
+            &mid_comment_wire,
+            dsml_id,
+            None,
+            "DSML ignore mid-body comment",
+        );
+        for body in ["echo # ｜DSML｜\nfoo", "echo foo # ｜DSML｜"] {
+            let wire = dsml_wire("", "exec", body);
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &dsml_env,
+                    &dsml_plan,
+                    &wire,
+                    dsml_id,
+                    None
+                ),
+                "DSML ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, qwen_env, qwen_plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert_wire_eos_at_close(
+            &compiler,
+            &qwen_env,
+            &qwen_plan,
+            &qwen_wire(0, "exec", "echo foo # comment"),
+            "</tool_call>",
+            "Qwen ignore comment",
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &qwen_env,
+            &qwen_plan,
+            &qwen_wire(0, "exec", "echo # comment\nfoo"),
+            "</tool_call>",
+            "Qwen ignore mid-body comment",
+        );
+        for body in [
+            "echo # </parameter>\nfoo",
+            "echo # </function>\nfoo",
+            "echo foo # </function>",
+        ] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &qwen_env,
+                    &qwen_plan,
+                    &qwen_wire(0, "exec", body)
+                ),
+                "Qwen ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, glm_env, glm_plan) =
+            glm_custom_setup("exec", "lark", source, false, true, true);
+        assert_wire_eos_at_close(
+            &compiler,
+            &glm_env,
+            &glm_plan,
+            &glm_wire("exec", "echo foo # comment"),
+            "</tool_call>",
+            "GLM ignore comment",
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &glm_env,
+            &glm_plan,
+            &glm_wire("exec", "echo # comment\nfoo"),
+            "</tool_call>",
+            "GLM ignore mid-body comment",
+        );
+        for body in [
+            "echo # </arg_value>\nfoo",
+            "echo # </tool_call>\nfoo",
+            "echo foo # </tool_call>",
+        ] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &glm_env,
+                    &glm_plan,
+                    &glm_wire("exec", body)
+                ),
+                "GLM ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let single_char = "%ignore /[^XY]/\nstart: \"X\" \"Y\"\n";
+        let (_, qwen_env, qwen_plan) =
+            qwen_custom_setup(0, "exec", "lark", single_char, false, true, true);
+        for body in ["X<tag>Y", "X  Y"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &qwen_env,
+                &qwen_plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("Qwen single-char ignore accepted body={body:?}"),
+            );
+        }
+        for body in ["X</parameter>Y", "X</function>Y", "XY</tool_call>"] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &qwen_env,
+                    &qwen_plan,
+                    &qwen_wire(0, "exec", body)
+                ),
+                "Qwen single-char ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, dsml_env, dsml_plan) =
+            dsml_custom_setup(dsml_id, "", "exec", "lark", single_char, false, true);
+        for body in ["X<tag>Y", "X  Y"] {
+            let wire = dsml_wire("", "exec", body);
+            assert_dsml_close_eos(
+                &dsml_compiler,
+                &dsml_env,
+                &dsml_plan,
+                "",
+                &wire,
+                dsml_id,
+                None,
+                &format!("DSML single-char ignore accepted body={body:?}"),
+            );
+        }
+        for body in ["X｜DSML｜Y", "XY｜DSML｜"] {
+            let wire = dsml_wire("", "exec", body);
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &dsml_env,
+                    &dsml_plan,
+                    &wire,
+                    dsml_id,
+                    None
+                ),
+                "DSML single-char ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, glm_env, glm_plan) =
+            glm_custom_setup("exec", "lark", single_char, false, true, true);
+        for body in ["X<tag>Y", "X  Y"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &glm_env,
+                &glm_plan,
+                &glm_wire("exec", body),
+                "</tool_call>",
+                &format!("GLM single-char ignore accepted body={body:?}"),
+            );
+        }
+        for body in ["X</arg_value>Y", "XY</tool_call>"] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &glm_env,
+                    &glm_plan,
+                    &glm_wire("exec", body)
+                ),
+                "GLM single-char ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_blocks_two_half_ignore_smuggling() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let tok_plain = byte_tokenizer_with(&["｜DSML｜"]);
+        let dsml_plain_id = tok_plain.token_to_id("｜DSML｜").unwrap();
+        let dsml_plain_compiler = GrammarCompiler::new(
+            &tok_plain,
+            320,
+            &[256, 257],
+            &[(dsml_plain_id, "｜DSML｜".into())],
+        )
+        .unwrap();
+        let tok_special = byte_tokenizer_with_special(&["｜DSML｜"]);
+        let dsml_special_id = tok_special.token_to_id("｜DSML｜").unwrap();
+        let dsml_special_compiler = GrammarCompiler::new(
+            &tok_special,
+            320,
+            &[256, 257],
+            &[(dsml_special_id, "｜DSML｜".into())],
+        )
+        .unwrap();
+
+        let check_qwen = |source: &'static str, accepts: &[&str], rejects: &[&str]| {
+            for wrapping in [0usize, 1] {
+                let (_, env, plan) =
+                    qwen_custom_setup(wrapping, "exec", "lark", source, false, true, true);
+                for body in accepts {
+                    assert_wire_eos_at_close(
+                        &compiler,
+                        &env,
+                        &plan,
+                        &qwen_wire(wrapping, "exec", body),
+                        "</tool_call>",
+                        &format!(
+                            "Qwen wrapping={wrapping} source={source:?} accept body={body:?}"
+                        ),
+                    );
+                }
+                for body in rejects {
+                    assert!(
+                        !accepts_wire_bytes(
+                            &compiler,
+                            &env,
+                            &plan,
+                            &qwen_wire(wrapping, "exec", body)
+                        ),
+                        "Qwen wrapping={wrapping} source={source:?} must reject body={body:?}"
+                    );
+                }
+            }
+        };
+
+        let check_dsml = |source: &'static str, accepts: &[&str], rejects: &[&str]| {
+            for (special, dsml_id, dsml_compiler) in [
+                (false, dsml_plain_id, &dsml_plain_compiler),
+                (true, dsml_special_id, &dsml_special_compiler),
+            ] {
+                let (_, env, plan) =
+                    dsml_custom_setup(dsml_id, "", "exec", "lark", source, false, true);
+                for body in accepts {
+                    let wire = dsml_wire("", "exec", body);
+                    assert_dsml_close_eos(
+                        dsml_compiler,
+                        &env,
+                        &plan,
+                        "",
+                        &wire,
+                        dsml_id,
+                        None,
+                        &format!("DSML special={special} source={source:?} accept body={body:?}"),
+                    );
+                }
+                for body in rejects {
+                    let wire = dsml_wire("", "exec", body);
+                    assert!(
+                        !accepts_dsml_wire(
+                            dsml_compiler,
+                            &env,
+                            &plan,
+                            &wire,
+                            dsml_id,
+                            None
+                        ),
+                        "DSML special={special} source={source:?} must reject body={body:?}"
+                    );
+                }
+            }
+        };
+
+        let check_glm = |source: &'static str, accepts: &[&str], rejects: &[&str]| {
+            let (_, env, plan) =
+                glm_custom_setup("exec", "lark", source, false, true, true);
+            for body in accepts {
+                assert_wire_eos_at_close(
+                    &compiler,
+                    &env,
+                    &plan,
+                    &glm_wire("exec", body),
+                    "</tool_call>",
+                    &format!("GLM source={source:?} accept body={body:?}"),
+                );
+            }
+            for body in rejects {
+                assert!(
+                    !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("exec", body)),
+                    "GLM source={source:?} must reject body={body:?}"
+                );
+            }
+        };
+
+        let nullable_start = "%ignore /[^Z]/\nstart: \"Z\"?\n";
+        let nullable_accepts = ["", "   ", "</tag>", "Z", "  Z  ", "Z  "];
+        check_qwen(
+            nullable_start,
+            &nullable_accepts,
+            &["</parameter>", "</function>", "</tool_call>"],
+        );
+        check_dsml(nullable_start, &nullable_accepts, &["｜DSML｜"]);
+        check_glm(nullable_start, &nullable_accepts, &["</arg_value>", "</tool_call>"]);
+
+        let trailing_optional = "%ignore /[^XY]/\nstart: \"X\" \"Y\"?\n";
+        let trailing_accepts = ["X", "X  ", "  X  ", "X<tag>Y  ", "  X</tag>Y  "];
+        check_qwen(
+            trailing_optional,
+            &trailing_accepts,
+            &["X</parameter>", "X</function>", "X</tool_call>"],
+        );
+        check_dsml(trailing_optional, &trailing_accepts, &["X｜DSML｜"]);
+        check_glm(
+            trailing_optional,
+            &trailing_accepts,
+            &["X</arg_value>", "X</tool_call>"],
+        );
+
+        let nullable_frontier = "%ignore /[^XZ]/\nstart: \"X\" TAIL\nTAIL: /Z*/\n";
+        let frontier_accepts = ["X", "X  ", "X  ZZ  "];
+        check_qwen(
+            nullable_frontier,
+            &frontier_accepts,
+            &["X</parameter>", "X</function>", "X</tool_call>"],
+        );
+        check_dsml(nullable_frontier, &frontier_accepts, &["X｜DSML｜"]);
+        check_glm(
+            nullable_frontier,
+            &frontier_accepts,
+            &["X</arg_value>", "X</tool_call>"],
+        );
+
+        let nullable_helper = "%ignore /[^XY]/\nstart: \"X\" opt\nopt: \"Y\"?\n";
+        let helper_accepts = ["X", "X  Y  "];
+        check_qwen(nullable_helper, &helper_accepts, &["X</parameter>"]);
+        check_dsml(nullable_helper, &helper_accepts, &["X｜DSML｜"]);
+        check_glm(nullable_helper, &helper_accepts, &["X</arg_value>"]);
+
+        let recursive_nullable = "%ignore /[^XY]/\nstart: \"X\" start | \"Y\"?\n";
+        let recursive_accepts = ["", "X", "X  X  Y  "];
+        check_qwen(
+            recursive_nullable,
+            &recursive_accepts,
+            &["</parameter>", "X</parameter>", "X  X</parameter>"],
+        );
+        check_dsml(
+            recursive_nullable,
+            &recursive_accepts,
+            &["｜DSML｜", "X｜DSML｜", "X  X｜DSML｜"],
+        );
+        check_glm(
+            recursive_nullable,
+            &recursive_accepts,
+            &["</arg_value>", "X</arg_value>", "X  X</arg_value>"],
+        );
+
+        let mid_nullable = "%ignore /[^XYZ]/\nstart: \"X\" MID \"Y\"\nMID: /Z*/\n";
+        let mid_accepts = ["X  Y", "X  ZZ  Y"];
+        check_qwen(mid_nullable, &mid_accepts, &["X</parameter>Y"]);
+        check_dsml(mid_nullable, &mid_accepts, &["X｜DSML｜Y"]);
+        check_glm(mid_nullable, &mid_accepts, &["X</arg_value>Y"]);
+
+        let fused_trailing_opt = "%ignore /[ \\t]+/\nstart: BODY \"Y\"?\nBODY: /[^ \\tY]+/\n";
+        let fused_accepts = [
+            "hello",
+            "hello   ",
+            "   hello   ",
+            "helloY",
+            "hello   Y",
+            "   hello<tag>   Y   ",
+        ];
+        check_qwen(
+            fused_trailing_opt,
+            &fused_accepts,
+            &["hello</parameter>", "hello</function>   Y"],
+        );
+        check_dsml(
+            fused_trailing_opt,
+            &fused_accepts,
+            &["hello｜DSML｜", "hello｜DSML｜   Y"],
+        );
+        check_glm(
+            fused_trailing_opt,
+            &fused_accepts,
+            &["hello</arg_value>", "hello</tool_call>   Y"],
+        );
+
+        let nullable_fused = "%ignore /[ \\t]+/\nstart: \"X\" BODY\nBODY: /[^ \\t]*/\n";
+        let nullable_fused_accepts = ["X", "X   ", "Xhello", "X   hello   "];
+        check_qwen(
+            nullable_fused,
+            &nullable_fused_accepts,
+            &["X</parameter>", "X   </function>"],
+        );
+        check_dsml(
+            nullable_fused,
+            &nullable_fused_accepts,
+            &["X｜DSML｜", "X   ｜DSML｜"],
+        );
+        check_glm(
+            nullable_fused,
+            &nullable_fused_accepts,
+            &["X</arg_value>", "X   </tool_call>"],
+        );
+
+        let empty_only_term = "%ignore /[^X]/\nstart: \"X\" EMPTY\nEMPTY: \"\"\n";
+        let empty_only_accepts = ["X", "X  "];
+        check_qwen(empty_only_term, &empty_only_accepts, &["X</parameter>"]);
+        check_dsml(empty_only_term, &empty_only_accepts, &["X｜DSML｜"]);
+        check_glm(empty_only_term, &empty_only_accepts, &["X</arg_value>"]);
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_handles_imports_aliases_and_multiline_syntax() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        for (source, body) in [
+            ("%import common.WS -> LF\nstart: \"a\" LF?\n", "a "),
+            ("%import common.NEWLINE -> LF\nstart: \"a\" LF?\n", "a\n"),
+        ] {
+            let (_, env, plan) =
+                qwen_custom_setup(1, "exec", "lark", source, false, true, true);
+            assert!(
+                compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+                "{source} must compile"
+            );
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(1, "exec", body),
+                "</tool_call>",
+                &format!("import alias fused close source={source:?} body={body:?}"),
+            );
+        }
+
+        let source = "%import common.LF -> NL\nstart: \"a\" NL\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "%import common.LF alias must compile"
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &env,
+            &plan,
+            &qwen_wire(0, "exec", "a\n"),
+            "</tool_call>",
+            "common.LF alias NL",
+        );
+
+        let source = "%import common (LF, CR)\nstart: \"a\" (LF | CR)?\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "multi-name import must compile"
+        );
+        for body in ["a", "a\n", "a\r"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("multi-name import body={body:?}"),
+            );
+        }
+
+        let source = "start: (\"a\" -> x\n| \"b\")\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "multiline alias must compile"
+        );
+        for body in ["a", "b"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("multiline alias body={body:?}"),
+            );
+        }
+
+        let source = "start: \"x\"\n    ITEM{1,2}\nITEM: /y/\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        if let Err(error) = compiler.compile_presented_strict_tools(None, Some(&env), &plan, None) {
+            panic!("indented repetition continuation must compile: {error}");
+        }
+        for body in ["xy", "xyy"] {
+            let mut rg = compiler
+                .compile_presented_strict_tools(None, Some(&env), &plan, None)
+                .unwrap();
+            for b in qwen_wire(0, "exec", body).bytes() {
+                rg.advance(u32::from(b))
+                    .unwrap_or_else(|error| panic!("indented repetition body={body:?}: {error}"));
+            }
+            assert!(
+                rg.allows(256),
+                "indented repetition body={body:?} must allow EOS"
+            );
+        }
+        let mut rg = compiler
+            .compile_presented_strict_tools(None, Some(&env), &plan, None)
+            .unwrap();
+        let mut accepted = true;
+        for b in qwen_wire(0, "exec", "x").bytes() {
+            if rg.advance(u32::from(b)).is_err() {
+                accepted = false;
+                break;
+            }
+        }
+        assert!(
+            !(accepted && rg.allows(256)),
+            "repetition continuation requires at least one ITEM"
+        );
+
+        let source =
+            "start: \"a\"..\"z\" ~ 2 | X{1,3} | Y{2,} | Z? | W*\nX: /x/\nY: /y/\nZ: /z/\nW: /w/\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        if let Err(error) = compiler.compile_with_strict_tools(None, Some(&env), &plan) {
+            panic!("quantifiers and char ranges must compile: {error}");
+        }
+        for body in ["ab", "xx", "yyy", "z", "www", ""] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("quantifiers body={body:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_compiles_hyphenated_identifiers() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let source = "start: my-rule\nmy-rule: MY-TOK\nMY-TOK: /a+/\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "hyphenated identifiers must compile"
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &env,
+            &plan,
+            &qwen_wire(0, "exec", "aaa"),
+            "</tool_call>",
+            "hyphenated identifiers",
+        );
+        assert!(
+            !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "exec", "bbb")),
+            "hyphenated identifier grammar must reject non-matching input"
+        );
     }
 }

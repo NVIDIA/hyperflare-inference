@@ -797,6 +797,10 @@ pub(super) async fn generate(
         {
             Ok(permits) => Some(permits),
             Err(_) => {
+                state
+                    .runtime
+                    .metrics()
+                    .admission_rejected(super::metrics::AdmissionLimit::HttpSlots);
                 return with_request_id(
                     http::error(
                         Protocol::Chat,
@@ -1648,6 +1652,10 @@ pub(super) async fn edit(
         {
             Ok(permits) => Some(permits),
             Err(_) => {
+                state
+                    .runtime
+                    .metrics()
+                    .admission_rejected(super::metrics::AdmissionLimit::HttpSlots);
                 return with_request_id(
                     http::error(
                         Protocol::Chat,
@@ -2238,6 +2246,18 @@ mod tests {
         Arc<DiffusionRuntime>,
         Arc<Mutex<Vec<RecordedSubmission>>>,
     ) {
+        diffusion_http_app_with_ingress(core_params, 8).await
+    }
+
+    async fn diffusion_http_app_with_ingress(
+        core_params: Vec<CoreParameter>,
+        ingress_permits: usize,
+    ) -> (
+        SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<DiffusionRuntime>,
+        Arc<Mutex<Vec<RecordedSubmission>>>,
+    ) {
         let (manifest, config) = test_diffusion_manifest_and_config(core_params);
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let recorded_exec = recorded.clone();
@@ -2269,7 +2289,7 @@ mod tests {
             frontend,
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
-            ingress_slots: Arc::new(Semaphore::new(8)),
+            ingress_slots: Arc::new(Semaphore::new(ingress_permits)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
@@ -2277,6 +2297,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -2292,6 +2314,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2589,6 +2612,32 @@ mod tests {
         let info = reader.next_frame(&mut decoded).unwrap();
         assert_eq!(&decoded[..info.buffer_size()], pattern_rgb(16, 16, 99).as_slice());
 
+        serving.abort();
+        runtime.close();
+    }
+
+    #[tokio::test]
+    async fn batched_generation_extra_slot_rejection_counts_http_slots() {
+        let (addr, serving, runtime, _) = diffusion_http_app_with_ingress(Vec::new(), 2).await;
+        let (status, _, bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "cat",
+                "size": "16x16",
+                "n": 3,
+                "num_inference_steps": 1
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["message"], "native generation admission is full");
+        let text = runtime.metrics().render();
+        assert!(text.contains(
+            "\nflare_admission_rejections_total{reason=\"http_slots\"} 1\n"
+        ));
         serving.abort();
         runtime.close();
     }
@@ -2921,6 +2970,8 @@ mod tests {
             preview_images: false,
             iteration_bounds: None,
             video_outputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            speech: None,
             image_outputs: variants
                 .iter()
                 .enumerate()
@@ -3847,6 +3898,8 @@ mod tests {
             logprob_token_ids: Vec::new(),
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            defer_uneconomical_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let mut text_gens = runtime
             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])
@@ -3978,7 +4031,7 @@ mod tests {
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
                 model: runtime.clone(),
-                grammar,
+                grammar: Some(grammar),
             },
             capabilities,
             frontend,
@@ -3992,6 +4045,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -4007,6 +4062,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4246,6 +4302,8 @@ mod tests {
             tag_separator: String::new(),
             open: "<tool_call>".into(),
             close: "</tool_call>".into(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         config.contract.frontend.reasoning = None;
         config.contract.iteration_bounds = Some(IterationBounds {
@@ -4515,7 +4573,7 @@ mod tests {
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
                 model: runtime.clone(),
-                grammar,
+                grammar: Some(grammar),
             },
             capabilities,
             frontend,
@@ -4529,6 +4587,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -4544,6 +4604,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5199,7 +5260,7 @@ mod tests {
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
                 model: runtime.clone(),
-                grammar,
+                grammar: Some(grammar),
             },
             capabilities,
             frontend,
@@ -5213,6 +5274,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -5228,6 +5291,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5648,6 +5712,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -5663,6 +5729,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5976,6 +6043,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -5991,6 +6060,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6153,6 +6223,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -6168,6 +6240,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6537,7 +6610,7 @@ mod tests {
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
                 model: runtime.clone(),
-                grammar,
+                grammar: Some(grammar),
             },
             capabilities,
             frontend,
@@ -6551,6 +6624,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -6566,6 +6641,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6793,6 +6869,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -6808,6 +6886,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7039,6 +7118,8 @@ mod tests {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -7054,6 +7135,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

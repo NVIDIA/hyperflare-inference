@@ -5,6 +5,7 @@
 
 
     use super::*;
+    use crate::disk::DiskThread;
 use std::net::TcpListener;
     use crate::testing::{StoppedCopier, geometry};
     use std::time::{SystemTime, UNIX_EPOCH};
