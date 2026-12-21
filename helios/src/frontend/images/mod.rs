@@ -16,6 +16,7 @@ mod mimo;
 mod glm;
 mod area_budget;
 mod moonvit;
+mod nemotron_parse;
 mod orientation;
 mod conditioned;
 mod padded_grid;
@@ -318,6 +319,7 @@ pub enum ImageSettings {
     PaddedGrid {},
     AreaBudget(AreaBudgetImageSettings),
     MaxSidePatchMerge(MaxSidePatchMergeImageSettings),
+    NemotronParse {},
 }
 
 /// The text that stands for an image in a RADIO prompt.
@@ -346,6 +348,7 @@ impl ImageSettings {
             Self::PaddedGrid {} => ImagePreparationKind::PaddedGrid,
             Self::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Self::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Self::NemotronParse {} => ImagePreparationKind::NemotronParse,
         }
     }
 }
@@ -425,6 +428,7 @@ enum Profile {
     PaddedGrid,
     AreaBudget(area_budget::Processor),
     MaxSidePatchMerge(max_side_patch_merge::Processor),
+    NemotronParse,
 }
 
 impl ImageProcessor {
@@ -458,6 +462,7 @@ impl ImageProcessor {
             ImageSettings::Radio {} => Profile::Radio,
             ImageSettings::Glm {} => Profile::Glm,
             ImageSettings::PaddedGrid {} => Profile::PaddedGrid,
+            ImageSettings::NemotronParse {} => Profile::NemotronParse,
             ImageSettings::AreaBudget(settings) => Profile::AreaBudget(area_budget::Processor::load(settings, limits)?),
             ImageSettings::MaxSidePatchMerge(settings) => {
                 Profile::MaxSidePatchMerge(max_side_patch_merge::Processor::load(settings, limits)?)
@@ -554,6 +559,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => ImagePreparationKind::PaddedGrid,
             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Profile::NemotronParse => ImagePreparationKind::NemotronParse,
         }
     }
 
@@ -610,6 +616,7 @@ impl ImageProcessor {
             Profile::PatchMerge(_) => Some(MERGE * MERGE),
             Profile::AreaBudget(processor) => Some(processor.patches_per_feature()),
             Profile::MaxSidePatchMerge(processor) => Some(processor.patches_per_feature()),
+            Profile::NemotronParse => Some(4),
             _ => None,
         }
     }
@@ -1080,6 +1087,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::geometry(self.limits, width, height),
             Profile::AreaBudget(profile) => profile.geometry(width, height),
             Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
+            Profile::NemotronParse => nemotron_parse::geometry(self.limits, width, height),
         }
     }
     pub fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
@@ -1096,6 +1104,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => Err("padded-grid preparation pads with values outside RGB8; use process".into()),
             Profile::AreaBudget(profile) => profile.resized_rgb(image),
             Profile::MaxSidePatchMerge(profile) => profile.resized_rgb(image),
+            Profile::NemotronParse => Err("NemotronParse preparation outputs normalized float32 patches; use process".into()),
         }
     }
     pub fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
@@ -1117,6 +1126,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::process(self.limits, images),
             Profile::AreaBudget(profile) => profile.process(images),
             Profile::MaxSidePatchMerge(profile) => profile.process(images),
+            Profile::NemotronParse => nemotron_parse::process(self.limits, images),
         }
     }
     pub fn expand_prompt(
@@ -1146,6 +1156,9 @@ impl ImageProcessor {
             Profile::AreaBudget(_) => {
                 Err("area-budget image expansion requires its prepared layout".into())
             }
+            Profile::NemotronParse => {
+                Err("NemotronParse image expansion requires its prepared layout".into())
+            }
         }
     }
 }
@@ -1163,6 +1176,7 @@ pub(super) fn fixed_patch_features(
         ImagePreparationKind::Radio => Some(768),
         ImagePreparationKind::Glm => Some(1176),
         ImagePreparationKind::PaddedGrid => Some(padded_grid::FEATURES),
+        ImagePreparationKind::NemotronParse => Some(nemotron_parse::FEATURES),
         ImagePreparationKind::PatchMerge
         | ImagePreparationKind::AreaBudget
         | ImagePreparationKind::MaxSidePatchMerge => None,

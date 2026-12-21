@@ -553,6 +553,7 @@ enum ImagePreparationKind {
   PADDED_GRID_IMAGE_PREPARATION = 10;
   AREA_BUDGET_IMAGE_PREPARATION = 11;
   MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
+  NEMOTRON_PARSE_IMAGE_PREPARATION = 13;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -567,6 +568,7 @@ enum ImageLayoutKind {
   BRACKETED_IMAGE_LAYOUT = 9;
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
   ROW_BROKEN_IMAGE_LAYOUT = 11;
+  NEMOTRON_PARSE_IMAGE_LAYOUT = 12;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -707,6 +709,7 @@ message ImageSettings {
     Empty padded_grid = 10;
     AreaBudgetImageSettings area_budget = 11;
     MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
+    Empty nemotron_parse = 13;
   }
 }
 message MaxSidePatchMergeImageSettings {

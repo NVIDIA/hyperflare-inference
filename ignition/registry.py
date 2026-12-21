@@ -18,6 +18,7 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import stat
+from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, CheckpointOverlay, Recipe
 from ignition.errors import FetchError, UsageError
@@ -331,19 +332,40 @@ def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
         and config_path.with_name("model_index.json").exists()
     ):
         metadata_name = "model_index.json"
+    raw_config: MappingProxyType[str, object] | None = None
     try:
-        architectures = _checkpoint_architectures(config_path, allow_model_index=allow_model_index)
+        if metadata_name == "config.json":
+            parsed = json.loads(config_path.read_text())
+            if not isinstance(parsed, dict):
+                raise TypeError("config.json must contain a JSON object")
+            architectures = parsed["architectures"]
+            raw_config = MappingProxyType(parsed)
+        else:
+            architectures = _checkpoint_architectures(config_path, allow_model_index=allow_model_index)
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise _unsupported(f"{source} has no readable {metadata_name} architecture", recipes) from error
-    for recipe in recipes:
+    ordered_recipes = (
+        *(recipe for recipe in recipes if recipe.matches_config is not None),
+        *(recipe for recipe in recipes if recipe.matches_config is None),
+    )
+    for recipe in ordered_recipes:
+        config_matched: bool | None = None
         for checkpoint in recipe.checkpoints:
             if not (isinstance(architectures, list) and checkpoint.architecture in architectures):
                 continue
             if overlays:
-                if checkpoint.overlay in overlays:
-                    return recipe, checkpoint
-            elif checkpoint.overlay is None:
-                return recipe, checkpoint
+                if checkpoint.overlay not in overlays:
+                    continue
+            elif checkpoint.overlay is not None:
+                continue
+            if recipe.matches_config is not None:
+                if raw_config is None:
+                    break
+                if config_matched is None:
+                    config_matched = bool(recipe.matches_config(raw_config))
+                if not config_matched:
+                    break
+            return recipe, checkpoint
     if overlays:
         schemas = ", ".join(dict.fromkeys(overlay.schema for overlay in overlays))
         packaging = f" packaged as {schemas}"

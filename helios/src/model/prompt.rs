@@ -50,12 +50,14 @@ pub fn prepare_image_inputs(
         return Err("prompt contains an input token outside the prepared frontend contract".into());
     }
     let mut prepared = match config.contract.frontend.image_layout {
-        Some(ImageLayoutKind::Bracketed) => crate::frontend::images::layouts::bracketed::prepare_input(
+        Some(ImageLayoutKind::Bracketed) => crate::frontend::images::layouts::bracketed::prepare_input_with_positions(
             frontend,
             processor,
             rendered,
             &images,
             config.contract.frontend.image_tokens.as_ref(),
+            config.contract.frontend.position_dimensions,
+            config.contract.vision.patches_per_feature,
         )?,
         Some(ImageLayoutKind::RowBroken) => crate::frontend::images::layouts::row_broken::prepare_input(
             frontend,
@@ -67,11 +69,20 @@ pub fn prepare_image_inputs(
         Some(ImageLayoutKind::Glm) => crate::frontend::images::layouts::glm::prepare_input(
             frontend, processor, rendered, &images,
         )?,
-        Some(ImageLayoutKind::ClassToken) => crate::frontend::images::layouts::class_token::prepare_input(
-            config.contract.frontend.image_tokens.as_ref()
-                .ok_or("class-token image layout requires a prepared feature token")?.feature_token,
-            processor, rendered, &images,
-        )?,
+        Some(ImageLayoutKind::ClassToken | ImageLayoutKind::NemotronParse) => {
+            crate::frontend::images::layouts::class_token::prepare_input(
+                config
+                    .contract
+                    .frontend
+                    .image_tokens
+                    .as_ref()
+                    .ok_or("class-token or nemotron-parse image layout requires a prepared feature token")?
+                    .feature_token,
+                processor,
+                rendered,
+                &images,
+            )?
+        }
         Some(ImageLayoutKind::Qwen) => crate::frontend::images::layouts::qwen::prepare_input(
             frontend, processor, rendered, &images,
         )?,
@@ -158,13 +169,25 @@ pub(crate) fn validate_conditioned_inputs(
     let mut token_end = 0;
     let mut feature_end = 0;
     let vision = &config.contract.vision;
+    let nemotron_parse = config.contract.frontend.image_layout
+        == Some(crate::model::contract::ImageLayoutKind::NemotronParse);
     for input in inputs {
+        let expected_patches = if nemotron_parse {
+            input
+                .geometry
+                .tokens
+                .checked_sub(1)
+                .filter(|&tokens| tokens > 0)
+                .and_then(|tokens| tokens.checked_mul(vision.patches_per_feature))
+        } else {
+            input.geometry.tokens.checked_mul(vision.patches_per_feature)
+        };
         if input.token_span.start < token_end || input.token_span.start >= input.token_span.end
             || input.token_span.end > tokens.len() || input.feature_range.start != feature_end
             || input.feature_range.end.checked_sub(feature_end) != Some(input.geometry.tokens)
             || input.geometry.tokens == 0 || input.geometry.tokens > vision.features_per_request
             || input.geometry.patches > vision.patch_capacities.last().copied().unwrap_or(0)
-            || input.geometry.tokens.checked_mul(vision.patches_per_feature) != Some(input.geometry.patches)
+            || expected_patches != Some(input.geometry.patches)
             || input.feature_range.end > tokens.len() || input.feature_range.end > i32::MAX as usize
         {
             return Err("conditioned input spans or features violate prompt geometry".into());
@@ -576,6 +599,7 @@ mod tests {
             (ImageLayoutKind::Step, ImageSettings::Step {}, "<im_patch>", 16),
             (ImageLayoutKind::Radio, ImageSettings::Radio {}, "<image>", 4),
             (ImageLayoutKind::ClassToken, ImageSettings::PaddedGrid {}, "<image>", 4),
+            (ImageLayoutKind::NemotronParse, ImageSettings::NemotronParse {}, "<image>", 4),
             (ImageLayoutKind::RowBroken, ImageSettings::MaxSidePatchMerge(MaxSidePatchMergeImageSettings {
                 patch_size: 14, spatial_merge_size: 2, max_image_size: 1540,
                 image_mean: [0.48145466, 0.4578275, 0.40821073],
@@ -1475,5 +1499,69 @@ mod tests {
         for (event, input) in prepared.conditioning.iter().zip(&prepared.conditioned_inputs) {
             assert_eq!(event.position, (input.token_span.start + 1) as u64);
         }
+
+        // Bracketed layout with position_dimensions = 3 populates 3D mRoPE coordinates for
+        // both text-only and multimodal prompts and validates merge-factor alignment.
+        let mut mrope_config = config.clone();
+        mrope_config.contract.frontend.position_dimensions = 3;
+        mrope_config.contract.vision.patches_per_feature = 4;
+        mrope_config.contract.vision.features_per_request = 1024;
+        mrope_config.contract.vision.patch_capacities = vec![4096];
+        let text_only = RenderedPrompt {
+            message_boundaries: Vec::new(),
+            token_ids: frontend.encode("ab", false).unwrap(),
+            text: "ab".into(),
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let text_prepared = prepare_input(
+            &mrope_config,
+            &frontend,
+            Some(&pm_proc),
+            &text_only,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            text_prepared.data.positions,
+            (0..text_prepared.tokens.len())
+                .map(|p| [p as i64; 3])
+                .collect::<Vec<_>>()
+        );
+
+        // 56x56 with patch_size=14 -> grid_thw=[1, 4, 4] -> 2x2=4 features, max(2,2)=2 pos step.
+        let single_text = "a<|image|>b";
+        let single_rendered = RenderedPrompt {
+            message_boundaries: Vec::new(),
+            token_ids: frontend.encode(single_text, false).unwrap(),
+            text: single_text.into(),
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let mm_prepared = prepare_input(
+            &mrope_config,
+            &frontend,
+            Some(&pm_proc),
+            &single_rendered,
+            vec![RgbImage::new(56, 56, vec![128; 56 * 56 * 3]).unwrap()],
+        )
+        .unwrap();
+        // Tokens: [a, start, img*4, end, b] -> 8 tokens.
+        assert_eq!(mm_prepared.tokens.len(), 8);
+        assert_eq!(
+            mm_prepared.data.positions,
+            vec![
+                [0, 0, 0], // a
+                [1, 1, 1], // start
+                [2, 2, 2], // (y=0, x=0)
+                [2, 2, 3], // (y=0, x=1)
+                [2, 3, 2], // (y=1, x=0)
+                [2, 3, 3], // (y=1, x=1)
+                [4, 4, 4], // end (2 + max(2, 2) = 4)
+                [5, 5, 5], // b
+            ]
+        );
     }
 }

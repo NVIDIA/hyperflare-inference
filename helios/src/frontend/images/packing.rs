@@ -44,6 +44,7 @@ pub(crate) fn pixel_row_width(
         ImageLayoutKind::Radio => ImagePreparationKind::Radio,
         ImageLayoutKind::Glm => ImagePreparationKind::Glm,
         ImageLayoutKind::ClassToken => ImagePreparationKind::PaddedGrid,
+        ImageLayoutKind::NemotronParse => ImagePreparationKind::NemotronParse,
         ImageLayoutKind::Bracketed | ImageLayoutKind::RowBroken => unreachable!(),
     };
     Ok(super::fixed_patch_features(prep).expect("every non-Bracketed layout has fixed width"))
@@ -66,6 +67,8 @@ pub(crate) fn tensor_layout(
         }
         // One class-token row precedes each image's patch positions.
         (ImageLayoutKind::ClassToken, "vision_position_ids") => (Int64, (patches + 1) * 2),
+        // NemotronParse carries [[H_pad, W_pad], [content_h, content_w]] = 4 int64 scalars.
+        (ImageLayoutKind::NemotronParse, "vision_position_ids") => (Int64, 4),
         (_, "vision_position_ids") => (Int64, patches * 2),
         (ImageLayoutKind::Step, "vision_cu_seqlens") => (Int32, super::step::MAX_VIEWS + 1),
         (_, "vision_cu_seqlens") => (Int32, 2),
@@ -77,7 +80,8 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
             | ImageLayoutKind::ClassToken
-            | ImageLayoutKind::RowBroken,
+            | ImageLayoutKind::RowBroken
+            | ImageLayoutKind::NemotronParse,
             "vision_num_features",
         ) => (Int32, 1),
         (
@@ -133,6 +137,7 @@ pub(crate) fn prepare(
         ImageLayoutKind::Step => step(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::ClassToken => class_token(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::RowBroken => row_broken(config, handle, images, image, destination_feature_offset),
+        ImageLayoutKind::NemotronParse => nemotron_parse(config, handle, images, image, destination_feature_offset),
     }
 }
 
@@ -685,6 +690,98 @@ fn row_broken(
     )
 }
 
+/// Nemotron Parse C-RADIOv4-SO400M NaViT image staging:
+/// - `vision_pixel_values`: `[patches, 768]` float32 CLIP-normalized patches
+/// - `vision_position_ids`: `[2, 2]` int64 `[[H_pad, W_pad], [content_h, content_w]]`
+/// - `vision_cu_seqlens`: `[0, patches + 10]` int32 (10 prepended C-RADIOv4 class/register tokens)
+/// - `vision_num_patches`: `[patches]` int32
+/// - `vision_num_features`: `[(H_pad/16)*(W_pad/64) + 1]` int32
+fn nemotron_parse(
+    config: &ModelConfig,
+    handle: RequestHandle,
+    images: &ProcessedImages,
+    image: usize,
+    destination_feature_offset: usize,
+) -> Result<UploadBatch> {
+    let width = super::nemotron_parse::FEATURES;
+    let total_patches = images
+        .geometry
+        .iter()
+        .try_fold(0usize, |sum, item| sum.checked_add(item.patches))
+        .ok_or("vision patch count overflows")?;
+    let expected_pixels = total_patches
+        .checked_mul(width)
+        .ok_or("vision pixel extent overflows")?;
+    if images.pixel_values.len() != expected_pixels {
+        return Err("NemotronParse pixel extent differs from declared patch count".into());
+    }
+    if images.position_ids.len() != images.geometry.len().saturating_mul(2) {
+        return Err("NemotronParse position metadata extent differs from image count".into());
+    }
+    let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
+    let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
+    let end = start + geometry.patches;
+    let [t, h, w] = geometry.grid_thw;
+    let expected_tokens = (h as usize)
+        .checked_mul((w as usize) / 4)
+        .and_then(|n| n.checked_add(1));
+    let max_patches = *config
+        .contract
+        .vision
+        .patch_capacities
+        .last()
+        .ok_or("missing vision capacities")?;
+    if t != 1
+        || h <= 0
+        || w <= 0
+        || w % 4 != 0
+        || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
+        || Some(geometry.tokens) != expected_tokens
+        || config.contract.vision.patches_per_feature != 4
+        || geometry.patches > max_patches
+        || geometry
+            .patches
+            .checked_add(super::nemotron_parse::CLS_TOKENS)
+            .is_none_or(|seq_len| seq_len > i32::MAX as usize)
+        || handle.slot as usize >= config.limits.max_active
+        || handle.generation == 0
+        || handle.generation > i64::MAX as u64
+    {
+        return Err("invalid NemotronParse image extent".into());
+    }
+    let mut staging = UploadBatch::default();
+    staging.put(
+        "vision_pixel_values",
+        0,
+        images
+            .pixel_values
+            .get(start * width..end * width)
+            .ok_or("truncated NemotronParse vision pixels")?
+            .iter()
+            .copied()
+            .flat_map(f32::to_le_bytes),
+    );
+    let pos_base = image * 2;
+    let meta = images
+        .position_ids
+        .get(pos_base..pos_base + 2)
+        .ok_or("truncated NemotronParse image/content size metadata")?;
+    staging.i64("vision_position_ids", 0, meta.iter().flatten().copied());
+    staging.i32(
+        "vision_cu_seqlens",
+        0,
+        [0, (geometry.patches + super::nemotron_parse::CLS_TOKENS) as i32],
+    );
+    staging.i32("vision_num_patches", 0, [geometry.patches as i32]);
+    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
+    staging.i32(
+        "vision_feature_offset",
+        0,
+        [destination_feature_offset as i32],
+    );
+    Ok(staging)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,5 +1148,90 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(pos_err.contains("vision position extent"), "{pos_err}");
+    }
+
+    #[test]
+    fn nemotron_parse_stages_patches_metadata_and_rejects_malformed_extents() {
+        let processor = ImageProcessor::load(
+            ImageSettings::NemotronParse {},
+            ImageLimits {
+                max_patches_per_image: 13_312,
+                max_total_patches: 13_312,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 100x50 -> pads to H_pad=64 (4 rows), W_pad=128 (8 cols) -> 32 patches, 4*2+1 = 9 features.
+        let img = crate::frontend::images::RgbImage::new(100, 50, vec![128; 100 * 50 * 3]).unwrap();
+        let processed = processor.process(&[img]).unwrap();
+
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::NemotronParse);
+        config.contract.vision = VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 3329,
+            max_images: 1,
+            patches_per_feature: 4,
+            patch_capacities: vec![13_312],
+            patch_features: 0,
+        };
+        assert_eq!(
+            tensor_layout(ImageLayoutKind::NemotronParse, &config.contract.vision, "vision_pixel_values", 32).unwrap(),
+            (Dtype::Float32, 32 * 768)
+        );
+        assert_eq!(
+            tensor_layout(ImageLayoutKind::NemotronParse, &config.contract.vision, "vision_position_ids", 32).unwrap(),
+            (Dtype::Int64, 4)
+        );
+        assert_eq!(
+            tensor_layout(ImageLayoutKind::NemotronParse, &config.contract.vision, "vision_cu_seqlens", 32).unwrap(),
+            (Dtype::Int32, 2)
+        );
+        assert_eq!(
+            tensor_layout(ImageLayoutKind::NemotronParse, &config.contract.vision, "vision_num_features", 32).unwrap(),
+            (Dtype::Int32, 1)
+        );
+        assert!(
+            tensor_layout(ImageLayoutKind::NemotronParse, &config.contract.vision, "vision_interpolation_indices", 32).is_err()
+        );
+
+        let handle = RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        let batch = prepare(&config, handle, &processed, 0, 5).unwrap();
+        let uploads = batch.uploads();
+        let bytes = |name: &str| -> &[u8] {
+            uploads
+                .iter()
+                .find(|entry| entry.buffer == name)
+                .unwrap_or_else(|| panic!("missing upload {name}"))
+                .bytes
+        };
+        assert_eq!(bytes("vision_pixel_values").len(), 32 * 768 * 4);
+        let positions: Vec<i64> = bytes("vision_position_ids")
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(positions, vec![64, 128, 50, 100]);
+        let cu: Vec<i32> = bytes("vision_cu_seqlens")
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(cu, vec![0, 42]);
+        let num_patches = i32::from_le_bytes(bytes("vision_num_patches")[..4].try_into().unwrap());
+        let num_features = i32::from_le_bytes(bytes("vision_num_features")[..4].try_into().unwrap());
+        let offset = i32::from_le_bytes(bytes("vision_feature_offset")[..4].try_into().unwrap());
+        assert_eq!((num_patches, num_features, offset), (32, 9, 5));
+
+        let mut bad_pos = processed.clone();
+        bad_pos.position_ids.pop();
+        assert!(prepare(&config, handle, &bad_pos, 0, 0).is_err());
+
+        let mut bad_merge = config.clone();
+        bad_merge.contract.vision.patches_per_feature = 9;
+        assert!(prepare(&bad_merge, handle, &processed, 0, 0).is_err());
     }
 }

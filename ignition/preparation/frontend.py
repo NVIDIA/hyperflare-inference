@@ -45,9 +45,17 @@ IMAGE_PROFILES = frozenset({
     "mimo",
     "area_budget",
     "max_side_patch_merge",
+    "nemotron_parse",
 })
 
-_EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
+_EMPTY_IMAGE_PROFILES = frozenset({
+    "padded_grid",
+    "glm",
+    "radio",
+    "moonvit",
+    "deepseek4",
+    "nemotron_parse",
+})
 
 
 @dataclass(frozen=True)
@@ -447,6 +455,28 @@ def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSp
             processor_config = {}
         else:
             path = snapshot / image_spec.default_preprocessor if preprocessor is None else Path(preprocessor)
-            processor_config = json.loads(path.read_text())
+            if path.is_file():
+                processor_config = json.loads(path.read_text())
+            elif (
+                preprocessor is None
+                and image_spec.default_preprocessor == "preprocessor_config.json"
+                and (snapshot / "processor_config.json").is_file()
+            ):
+                unified = json.loads((snapshot / "processor_config.json").read_text())
+                if not isinstance(unified, dict):
+                    raise ValueError("processor_config.json must contain a JSON object")
+                if image_spec.image_processor_key is not None:
+                    processor_config = unified
+                else:
+                    img_proc = unified.get("image_processor")
+                    if not isinstance(img_proc, dict):
+                        raise FileNotFoundError(
+                            f"{path} is missing and processor_config.json has no image_processor object"
+                        )
+                    processor_config = dict(img_proc)
+                    if "processor_class" in unified and "processor_class" not in processor_config:
+                        processor_config["processor_class"] = unified["processor_class"]
+            else:
+                processor_config = json.loads(path.read_text())
         result["image"] = image_settings(processor_config, model, image_spec)
     return result

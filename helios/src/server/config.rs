@@ -858,6 +858,15 @@ pub(crate) fn validate_loaded_image_processor(
             "row-broken image layout requires a max-side patch-merge image processor".into(),
         );
     }
+    if model.contract.frontend.image_layout
+        == Some(crate::model::contract::ImageLayoutKind::NemotronParse)
+        && processor.preparation_kind()
+            != crate::model::contract::ImagePreparationKind::NemotronParse
+    {
+        return Err(
+            "nemotron-parse image layout requires a nemotron-parse image processor".into(),
+        );
+    }
     let vision = &model.contract.vision;
     let width = processor.patch_features();
     if bracketed {
@@ -2220,6 +2229,62 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(wrong_proc_err.contains("max-side patch-merge"), "{wrong_proc_err}");
+    }
+
+    #[test]
+    fn validate_loaded_image_processor_enforces_nemotron_parse_contract() {
+        use crate::{
+            frontend::images::{ImageLimits, ImageProcessor, ImageSettings},
+            model::{
+                VisionCapabilities,
+                contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout},
+            },
+        };
+
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.contract.vision = VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 3329,
+            max_images: 1,
+            patches_per_feature: 4,
+            patch_capacities: vec![13_312],
+            patch_features: 0,
+        };
+        model.contract.frontend.image_preparation = Some(ImagePreparationKind::NemotronParse);
+        model.contract.frontend.image_layout = Some(ImageLayoutKind::NemotronParse);
+        model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: 1,
+            span: None,
+        });
+
+        let mut proc = ImageProcessor::load(
+            ImageSettings::NemotronParse {},
+            ImageLimits {
+                max_patches_per_image: 13_312,
+                max_total_patches: 13_312,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(validate_loaded_image_processor(&model, &mut proc, None).is_ok());
+
+        let mut wrong_merge = model.clone();
+        wrong_merge.contract.vision.patches_per_feature = 9;
+        let merge_err = validate_loaded_image_processor(&wrong_merge, &mut proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(merge_err.contains("patches_per_feature"), "{merge_err}");
+
+        let mut wrong_proc =
+            ImageProcessor::load(ImageSettings::PaddedGrid {}, ImageLimits::default()).unwrap();
+        let mut wrong_layout = model.clone();
+        wrong_layout.contract.frontend.image_preparation = None;
+        let layout_err = validate_loaded_image_processor(&wrong_layout, &mut wrong_proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(layout_err.contains("nemotron-parse"), "{layout_err}");
     }
 
     #[test]

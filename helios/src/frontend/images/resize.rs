@@ -178,6 +178,16 @@ pub(super) fn bilinear(input: &RgbImage, width: usize, height: usize) -> Vec<u8>
     resample(input, width, height, false, true, None)
 }
 
+pub(super) fn pillow_bilinear(input: &RgbImage, width: usize, height: usize) -> Vec<u8> {
+    // Matches Pillow's vertical-first pass rule for images taller than 100 times their width.
+    if input.height > height && input.height > input.width.saturating_mul(100) {
+        let pixels = resample(input, input.width, height, true, true, None);
+        let intermediate = RgbImage::new(input.width, height, pixels).unwrap();
+        return resample(&intermediate, width, height, true, true, None);
+    }
+    resample(input, width, height, true, true, None)
+}
+
 #[inline]
 pub(super) fn composite_sample(pixel: u8, alpha: u8) -> u8 {
     let a = u32::from(alpha);

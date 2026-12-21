@@ -215,12 +215,19 @@ impl PreparedImageInput {
             ]
         } else if matches!(self.processor.profile, Profile::PaddedGrid) {
             vec![0, patches as i32 + 1]
+        } else if matches!(self.processor.profile, Profile::NemotronParse) {
+            vec![0, patches as i32 + super::nemotron_parse::CLS_TOKENS as i32]
         } else {
             vec![0, patches as i32]
         };
+        let expected_positions = if matches!(self.processor.profile, Profile::NemotronParse) {
+            2
+        } else {
+            patches
+        };
         images.geometry.as_slice() == [self.geometry]
             && images.pixel_values.len() == patches * pixel_width
-            && images.position_ids.len() == patches
+            && images.position_ids.len() == expected_positions
             && images.interpolation_indices.len() == if interpolation { patches } else { 0 }
             && images.interpolation_weights.len() == if interpolation { patches } else { 0 }
             && images.cu_seqlens == sequences
