@@ -1033,10 +1033,10 @@ fn wait_backoff(spins: &mut u32) {
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 const PUBLISHED_WAIT_LIMIT_US: u64 = 100;
 
-/// Counter ticks of one `WFET` park in `wait_published_*`, or 0 when the readers yield instead:
-/// parking needs FEAT_WFxT and a generic timer of at least 10 kHz (a `PUBLISHED_WAIT_LIMIT_US`
-/// deadline of zero ticks would end every park at once). CNTFRQ is 32 bits wide, so the product
-/// cannot overflow.
+/// Counter ticks of one `WFET` park in `wait_published_*`, or 0 when `WFET` parking is
+/// unavailable: `WFET` parking needs FEAT_WFxT and a generic timer of at least 10 kHz (a
+/// `PUBLISHED_WAIT_LIMIT_US` deadline of zero ticks would end every park at once). CNTFRQ is 32
+/// bits wide, so the product cannot overflow.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 fn published_park_ticks() -> u64 {
     use crate::execution::host_wait;
@@ -1046,12 +1046,24 @@ fn published_park_ticks() -> u64 {
     host_wait::frequency() * PUBLISHED_WAIT_LIMIT_US / 1_000_000
 }
 
+/// Whether Linux aarch64 `WFE` + `EVTSTRM` parking is eligible when `FEAT_WFxT` is absent:
+/// requires `EVTSTRM` and a generic timer of at least 10 kHz (matching `published_park_ticks`'s
+/// floor, since `EVTSTRM` is derived from `CNTVCT`).
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn published_wfe_available() -> bool {
+    use crate::execution::host_wait;
+    !host_wait::wfxt_available()
+        && host_wait::evtstrm_available()
+        && host_wait::frequency() >= 10_000
+}
+
 /// Test-only count of the `wait_published_*` steps a thread takes after the spin phase.
 #[cfg(test)]
 #[derive(Default)]
 struct PublishedProbe {
     steps: AtomicU64,
-    /// Steps that took a hardware-wait park branch (`WFET` on aarch64, `MWAITX`/`UMWAIT` on x86_64).
+    /// Steps that took a hardware-wait park branch (`WFET` or `WFE` on Linux aarch64,
+    /// `MWAITX`/`UMWAIT` on Linux x86_64).
     parks: AtomicU64,
 }
 
@@ -1073,9 +1085,11 @@ fn probe_published(count: impl Fn(&PublishedProbe) -> u64) {
 
 /// Shared step of `wait_published_u64` and `wait_published_u32`. Spins like `wait_backoff` first.
 /// After that, on Linux aarch64 with FEAT_WFxT and a generic timer of at least 10 kHz, it calls
-/// `park` with the absolute deadline of one `WFET` park on the caller's word; elsewhere it yields.
+/// `park(Some(deadline))` for one `WFET` park on the caller's word; on Linux aarch64 without
+/// FEAT_WFxT but with EVTSTRM and a generic timer of at least 10 kHz, it calls `park(None)` to
+/// park in `WFE` bounded by the architectural event stream; elsewhere it yields.
 #[inline]
-fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
+fn published_wait_step(spins: &mut u32, park: impl FnOnce(Option<u64>)) {
     if *spins < SPIN_ROUNDS {
         std::hint::spin_loop();
         *spins += 1;
@@ -1086,16 +1100,23 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     {
         let ticks = published_park_ticks();
-        if ticks != 0 {
-            #[cfg(test)]
-            probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
-            park(crate::execution::host_wait::ticks().saturating_add(ticks));
+        let deadline = if ticks != 0 {
+            Some(crate::execution::host_wait::ticks().saturating_add(ticks))
+        } else if published_wfe_available() {
+            None
+        } else {
+            thread::yield_now();
             return;
-        }
+        };
+        #[cfg(test)]
+        probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
+        park(deadline);
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
-    let _ = park;
-    thread::yield_now();
+    {
+        let _ = park;
+        thread::yield_now();
+    }
 }
 
 /// Shared Linux x86_64 hardware-wait fast path for `wait_published_u64` and `wait_published_u32`.
@@ -1123,11 +1144,12 @@ fn try_wait_published_x86(spins: &mut u32, park: impl FnOnce()) -> bool {
 }
 
 /// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
-/// Past the spin phase, where hardware parking is available (`WFET` on Linux aarch64 or
-/// `MWAITX`/`UMWAIT` on Linux x86_64), it parks with the monitor armed on `word`; the park returns
-/// at once if the whole word already differs from `seen`, and otherwise when a store may have
-/// changed it or the bounded timeout passes. Elsewhere it yields. It never decides readiness: the
-/// caller reloads the word with Acquire and rechecks cancellation after every step.
+/// Past the spin phase, where hardware parking is available (`WFET` or `WFE` with `EVTSTRM` on
+/// Linux aarch64, or `MWAITX`/`UMWAIT` on Linux x86_64), it parks with the monitor armed on
+/// `word`; the park returns at once if the whole word already differs from `seen`, and otherwise
+/// when a store may have changed it or the bounded timeout / event stream fires. Elsewhere it
+/// yields. It never decides readiness: the caller reloads the word with Acquire and rechecks
+/// cancellation after every step.
 #[inline]
 fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -1138,12 +1160,18 @@ fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
     }
     published_wait_step(spins, |deadline| {
         // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
-        // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The
-        // step calls this only when WFxT is available. The park only delays the caller's next
-        // Acquire load; the graph's publication protocol still orders the GPU's stores.
+        // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The step
+        // passes `Some(deadline)` only when WFxT is available and `None` only when EVTSTRM is
+        // available. The park only delays the caller's next Acquire load; the graph's publication
+        // protocol still orders the GPU's stores.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         unsafe {
-            crate::execution::host_wait::wait_change_wfet_u64(word.as_ptr(), seen, deadline)
+            match deadline {
+                Some(dl) => {
+                    crate::execution::host_wait::wait_change_wfet_u64(word.as_ptr(), seen, dl)
+                }
+                None => crate::execution::host_wait::wait_change_wfe_u64(word.as_ptr(), seen),
+            }
         };
         #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
         let _ = (word, seen, deadline);
@@ -1163,7 +1191,10 @@ fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
         // SAFETY: as in `wait_published_u64`, for a live, naturally aligned AtomicU32.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         unsafe {
-            crate::execution::host_wait::wait_change_wfet(word.as_ptr(), seen, deadline)
+            match deadline {
+                Some(dl) => crate::execution::host_wait::wait_change_wfet(word.as_ptr(), seen, dl),
+                None => crate::execution::host_wait::wait_change_wfe(word.as_ptr(), seen),
+            }
         };
         #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
         let _ = (word, seen, deadline);
@@ -3803,9 +3834,9 @@ mod tests {
     #[test]
     fn published_word_waits_park_and_observe_stores_cancellation_and_retirement() {
         // Where the readers park, the step that ran on the unchanged word must have taken a
-        // hardware-wait park (`WFET` on Linux aarch64, `MWAITX`/`UMWAIT` on Linux x86_64).
+        // hardware-wait park (`WFET` or `WFE` on Linux aarch64, `MWAITX`/`UMWAIT` on Linux x86_64).
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        let parks_expected = published_park_ticks() != 0;
+        let parks_expected = published_park_ticks() != 0 || published_wfe_available();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         let parks_expected = crate::execution::host_wait::has_hw_wait();
         #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
