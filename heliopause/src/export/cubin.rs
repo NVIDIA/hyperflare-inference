@@ -1692,7 +1692,9 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
         } else if s.offset > image.len() {
             return Err(invalid("pruned cubin NOBITS section offset exceeds image"));
         }
-        if (s.flags & SHF_ALLOC) != 0 && (s.flags & SHF_CUDA_MERCURY) == 0 {
+        if (s.flags & SHF_ALLOC) != 0
+            && !((s.flags & SHF_CUDA_MERCURY) != 0 && is_nobits_kind(s.kind))
+        {
             let end = s
                 .offset
                 .checked_add(s.size)
@@ -2986,8 +2988,14 @@ mod tests {
         put(&mut bad_merc_cg, elf.sections[merc_cg].offset + 8 + 4, 3, 4);
         assert!(validate_pruned_cubin(&bad_merc_cg).is_err());
 
-        // Corrupt ABI-8 e_flags[31:24] to point at a non-NOTE section, and at a NOTE section
-        // whose name is neither .note.nv.cuinfo nor .note.nv.cuver.
+        // Corrupt ABI-8 e_flags[31:24] to point out of bounds, at a non-NOTE section, at a NOTE
+        // section whose name is neither .note.nv.cuinfo nor .note.nv.cuver, and corrupt
+        // .note.nv.cuinfo's sh_type away from SHT_NOTE.
+        let shoff = number(&pruned, 40, 8).unwrap() as usize;
+        let mut oob_note_flags = pruned.clone();
+        put(&mut oob_note_flags, 48, (0xffu64 << 24) | 0x0000_7802, 4);
+        assert!(validate_pruned_cubin(&oob_note_flags).is_err());
+
         let mut bad_note_flags = pruned.clone();
         put(&mut bad_note_flags, 48, (1u64 << 24) | 0x0000_7802, 4);
         assert!(validate_pruned_cubin(&bad_note_flags).is_err());
@@ -2997,9 +3005,37 @@ mod tests {
         put(&mut wrong_note_flags, 48, ((tkinfo as u64) << 24) | 0x0000_7802, 4);
         assert!(validate_pruned_cubin(&wrong_note_flags).is_err());
 
-        // Corrupt a NOBITS section sh_offset past EOF.
+        let cuinfo = find_sec(b".note.nv.cuinfo");
+        let mut non_note_cuinfo = pruned.clone();
+        put(&mut non_note_cuinfo, shoff + cuinfo * 64 + 4, SHT_PROGBITS as u64, 4);
+        assert!(validate_pruned_cubin(&non_note_cuinfo).is_err());
+
+        // Corrupt a non-PT_LOAD Mercury NOBITS section sh_offset past EOF, accept sh_offset == EOF,
+        // and reject a non-power-of-two sh_addralign even when sh_offset % sh_addralign == 0.
+        let merc_reserved = find_sec(b".nv.merc.nv.shared.reserved.0");
+        let mut bad_merc_nobits_off = pruned.clone();
+        let past_eof_aligned = (bad_merc_nobits_off.len() + 64).next_multiple_of(16) as u64;
+        put(
+            &mut bad_merc_nobits_off,
+            shoff + merc_reserved * 64 + 24,
+            past_eof_aligned,
+            8,
+        );
+        assert!(validate_pruned_cubin(&bad_merc_nobits_off).is_err());
+
+        let mut eof_merc_nobits = pruned.clone();
+        let eof_len = eof_merc_nobits.len() as u64;
+        put(&mut eof_merc_nobits, shoff + merc_reserved * 64 + 24, eof_len, 8);
+        put(&mut eof_merc_nobits, shoff + merc_reserved * 64 + 48, 1, 8);
+        assert!(validate_pruned_cubin(&eof_merc_nobits).is_ok());
+
+        let mut non_pow2_align = pruned.clone();
+        put(&mut non_pow2_align, shoff + merc_reserved * 64 + 24, 0, 8);
+        put(&mut non_pow2_align, shoff + merc_reserved * 64 + 48, 3, 8);
+        assert!(validate_pruned_cubin(&non_pow2_align).is_err());
+
+        // Corrupt a standard RW NOBITS section sh_offset past EOF and misalign it while in bounds.
         let live_shared = find_sec(b".nv.shared.live_kernel");
-        let shoff = number(&pruned, 40, 8).unwrap() as usize;
         let mut bad_nobits_off = pruned.clone();
         let past_eof = (bad_nobits_off.len() + 64) as u64;
         put(&mut bad_nobits_off, shoff + live_shared * 64 + 24, past_eof, 8);
@@ -3031,6 +3067,18 @@ mod tests {
         let mut short_rx_filesz = pruned.clone();
         put(&mut short_rx_filesz, rx_p + 32, rx_sz - 1, 8);
         assert!(validate_pruned_cubin(&short_rx_filesz).is_err());
+
+        // Move a file-backed Mercury SHF_ALLOC section (.nv.merc.nv.constant.pic) to an aligned
+        // in-bounds offset outside every PT_LOAD segment.
+        let merc_pic = find_sec(b".nv.merc.nv.constant.pic");
+        let mut merc_alloc_outside_load = pruned.clone();
+        put(
+            &mut merc_alloc_outside_load,
+            shoff + merc_pic * 64 + 24,
+            elf.sections[merc_symtab].offset as u64,
+            8,
+        );
+        assert!(validate_pruned_cubin(&merc_alloc_outside_load).is_err());
     }
 
     #[test]

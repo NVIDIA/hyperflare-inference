@@ -390,17 +390,17 @@ def _prepare_cublaslt_core(root: Path) -> None:
             retain_graphs=True,
             compile_decoder=False,
         )
-        # Capture reference output from the exact same CUDA graph replay before export.
-        mm_out.zero_()
-        out.zero_()
-        graphs["decode"].replay()
-        torch.cuda.synchronize()
-        expected_bytes = out.detach().cpu().view(torch.uint8).numpy().tobytes()
-        mm_out.zero_()
-        out.zero_()
-        torch.cuda.synchronize()
-
         try:
+            # Capture reference output from the exact same CUDA graph replay before export.
+            mm_out.zero_()
+            out.zero_()
+            graphs["decode"].replay()
+            torch.cuda.synchronize()
+            expected_bytes = out.detach().cpu().view(torch.uint8).numpy().tobytes()
+            mm_out.zero_()
+            out.zero_()
+            torch.cuda.synchronize()
+
             buffers = dict(
                 lhs=lhs,
                 rhs=rhs,
