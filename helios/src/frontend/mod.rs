@@ -2933,10 +2933,64 @@ impl IncrementalDecoder<'_> {
         })
     }
 
+    fn unemitted_suffix(
+        &self,
+        decoded: &str,
+        changed_prefix_message: &'static str,
+    ) -> Result<String> {
+        if let Some(suffix) = decoded.strip_prefix(&self.prefix) {
+            return Ok(suffix.to_owned());
+        }
+        // `tokenizers::decoders::byte_fallback::ByteFallback` fuses adjacent `<0xXX>`
+        // byte tokens into one `String::from_utf8` call. When an incomplete UTF-8
+        // sequence immediately follows an already-emitted `ByteFallback` character in
+        // `self.ids[..self.prefix_index]`, decoding `self.ids` replaces the whole byte
+        // run with U+FFFD so `decoded` temporarily drops `self.prefix` until the next
+        // character completes. When the committed prefix slice still decodes to
+        // `self.prefix` and the non-empty tail itself ends in U+FFFD, decode only the
+        // unemitted tail to isolate the provisional replacement characters.
+        if self.prefix_index < self.ids.len() && decoded.ends_with('\u{FFFD}') {
+            let prefix_check = self
+                .tokenizer
+                .decode(&self.ids[..self.prefix_index], self.skip_special_tokens)
+                .map_err(|error| {
+                    Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                        error.to_string(),
+                        error,
+                    )))
+                })?;
+            if prefix_check == self.prefix {
+                let tail = self
+                    .tokenizer
+                    .decode(&self.ids[self.prefix_index..], self.skip_special_tokens)
+                    .map_err(|error| {
+                        Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                            error.to_string(),
+                            error,
+                        )))
+                    })?;
+                if tail.ends_with('\u{FFFD}') {
+                    return Ok(tail);
+                }
+            }
+        }
+        Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+            changed_prefix_message,
+        ))))
+    }
+
     #[cfg(feature = "server")]
     pub(crate) fn pending_text(&self) -> Result<String> {
-        let text = self.tokenizer.decode(&self.ids, self.skip_special_tokens).map_err(|e| e.to_string())?;
-        Ok(text.strip_prefix(&self.prefix).ok_or("decoder changed its emitted prefix")?.to_owned())
+        let text = self
+            .tokenizer
+            .decode(&self.ids, self.skip_special_tokens)
+            .map_err(|error| {
+                Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                    error.to_string(),
+                    error,
+                )))
+            })?;
+        self.unemitted_suffix(&text, "decoder changed its emitted prefix")
     }
 
     pub fn finish(&mut self) -> Result<String> {
@@ -2952,14 +3006,10 @@ impl IncrementalDecoder<'_> {
                     error,
                 )))
             })?;
-        let suffix = remainder
-            .strip_prefix(&self.prefix)
-            .ok_or_else(|| {
-                Error::frontend(FrontendError::Tokenizer(Failure::new(
-                    "incremental decoder final text changed its emitted prefix",
-                )))
-            })?
-            .to_owned();
+        let suffix = self.unemitted_suffix(
+            &remainder,
+            "incremental decoder final text changed its emitted prefix",
+        )?;
         self.finished = true;
         Ok(suffix)
     }
@@ -4569,5 +4619,108 @@ mod tests {
         assert_eq!(seg_p1.message_boundaries, seg_s1.message_boundaries);
         assert_eq!(seg_p2.token_ids, seg_s2.token_ids);
         assert_eq!(seg_p2.message_boundaries, seg_s2.message_boundaries);
+    }
+
+    #[test]
+    fn incremental_decoder_handles_consecutive_byte_fallback_multibyte_chars() {
+        use tokenizers::decoders::byte_fallback::ByteFallback;
+        use tokenizers::decoders::fuse::Fuse;
+        use tokenizers::normalizers::replace::Replace;
+        use tokenizers::decoders::sequence::Sequence;
+        use tokenizers::decoders::strip::Strip;
+        use tokenizers::models::bpe::BPE;
+
+        let vocab: tokenizers::models::bpe::Vocab = [
+            ("<0xE2>".to_string(), 0u32),
+            ("<0x96>".to_string(), 1u32),
+            ("<0xB6>".to_string(), 2u32),
+            ("<0xC4>".to_string(), 3u32),
+            ("<0x8D>".to_string(), 4u32),
+            ("▁a".to_string(), 5u32),
+        ]
+        .into_iter()
+        .collect();
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = Tokenizer::new(bpe);
+        tok.with_decoder(Some(Sequence::new(vec![
+            tokenizers::DecoderWrapper::Replace(Replace::new("▁", " ").unwrap()),
+            tokenizers::DecoderWrapper::ByteFallback(ByteFallback::new()),
+            tokenizers::DecoderWrapper::Fuse(Fuse::new()),
+            tokenizers::DecoderWrapper::Strip(Strip::new(' ', 1, 0)),
+        ])));
+
+        let new_decoder = || IncrementalDecoder {
+            tokenizer: &tok,
+            skip_special_tokens: false,
+            ids: Vec::new(),
+            prefix: String::new(),
+            prefix_index: 0,
+            finished: false,
+        };
+
+        // Two consecutive 3-byte UTF-8 chars '▶▶' (E2 96 B6 E2 96 B6) followed by a
+        // 2-byte char 'č' (C4 8D) emitted byte-by-byte after an ordinary SentencePiece token.
+        let mut dec = new_decoder();
+        assert_eq!(dec.push(&[5]).unwrap().as_deref(), Some("a"));
+        assert_eq!(dec.push(&[0]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}");
+        assert_eq!(dec.push(&[1]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}\u{FFFD}");
+        assert_eq!(dec.push(&[2]).unwrap().as_deref(), Some("▶"));
+        // Byte 1 of the second '▶' makes ByteFallback decode all 4 adjacent byte tokens as
+        // U+FFFD; pending_text() isolates the unemitted tail rather than failing.
+        assert_eq!(dec.push(&[0]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}");
+        assert_eq!(dec.push(&[1]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}\u{FFFD}");
+        assert_eq!(dec.push(&[2]).unwrap().as_deref(), Some("▶"));
+        assert_eq!(dec.push(&[3]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}");
+        assert_eq!(dec.push(&[4]).unwrap().as_deref(), Some("č"));
+        assert_eq!(dec.finish().unwrap(), "");
+
+        // Truncation mid-second-char finishes cleanly with the replacement characters for the
+        // incomplete tail instead of failing with a changed-prefix error.
+        let mut dec2 = new_decoder();
+        assert_eq!(dec2.push(&[0]).unwrap(), None);
+        assert_eq!(dec2.push(&[1]).unwrap(), None);
+        assert_eq!(dec2.push(&[2]).unwrap().as_deref(), Some("▶"));
+        assert_eq!(dec2.push(&[0]).unwrap(), None);
+        assert_eq!(dec2.push(&[1]).unwrap(), None);
+        assert_eq!(dec2.finish().unwrap(), "\u{FFFD}\u{FFFD}");
+
+        // A genuine prefix mismatch (not caused by ByteFallback fusing a non-empty tail) must
+        // still fail even when the decoded text ends in U+FFFD.
+        let mut mismatched = new_decoder();
+        assert_eq!(mismatched.push(&[0]).unwrap(), None);
+        assert_eq!(mismatched.push(&[1]).unwrap(), None);
+        assert_eq!(mismatched.push(&[2]).unwrap().as_deref(), Some("▶"));
+        assert_eq!(mismatched.push(&[0]).unwrap(), None);
+        mismatched.prefix = "different".to_owned();
+        #[cfg(feature = "server")]
+        assert!(mismatched.pending_text().is_err());
+        assert!(mismatched.finish().is_err());
+
+        // An empty tail (prefix_index == ids.len()) with a mismatched prefix also fails even
+        // when the decoded text ends in U+FFFD.
+        let mut empty_tail = IncrementalDecoder {
+            tokenizer: &tok,
+            skip_special_tokens: false,
+            ids: vec![0],
+            prefix: "different".to_owned(),
+            prefix_index: 1,
+            finished: false,
+        };
+        #[cfg(feature = "server")]
+        assert!(empty_tail.pending_text().is_err());
+        assert!(empty_tail.finish().is_err());
     }
 }
