@@ -158,8 +158,10 @@ pub struct Advertisement {
 }
 
 impl Advertisement {
-    /// Advertises the endpoint `server` serves. Returns `None` when its listener is bound to a
-    /// loopback address. An error leaves no mDNS thread behind and does not affect `server`.
+    /// Advertises the endpoint `server` serves (including loopback-only advertisement on
+    /// `127.0.0.1` and `::1`). Returns `None` when the listener has no publishable scope (such as
+    /// link-local IPv6) or no supported service protocols. An error leaves no mDNS thread behind
+    /// and does not affect `server`.
     pub fn start(server: &Server) -> Result<Option<Self>, String> {
         let Some(protocols) = protocols_for_capabilities(server.capabilities()) else {
             return Ok(None);

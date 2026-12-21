@@ -3839,6 +3839,7 @@ fn prefill_only_init_packs_positive_budget_and_suppresses_prefill_sampling() {
             prefill_only: true,
             growable_output: false,
             preserve_message_anchor: true,
+            cache_write_policy: Default::default(),
         };
         let handle = scheduler.admit(spec).unwrap();
         let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -3956,6 +3957,7 @@ fn prefill_only_init_packs_positive_budget_and_suppresses_prefill_sampling() {
                 prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         admissions[normal.slot as usize] = Some(Admission {
@@ -3995,5 +3997,79 @@ fn prefill_only_init_packs_positive_budget_and_suppresses_prefill_sampling() {
         scheduler.commit(&prefill2, Fence(5)).unwrap();
         pack_inputs(&mut inputs, &cfg, &scheduler, &prefill2, &admissions).unwrap();
         assert_eq!(read_i32(&inputs.uploads(), "sample_enabled")[0], 1);
+    }
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combinations() {
+    let cfg = config();
+    let prompt_tokens = vec![7u32; 8];
+    let data = PromptData {
+        positions: (0..prompt_tokens.len() as i64).map(|p| [p; 3]).collect(),
+        vision_token_indices: vec![-1; prompt_tokens.len()],
+        ..Default::default()
+    };
+    let make_admission = |max_new_tokens: u32, prompt_logprobs: bool, prefill_only: bool| {
+        Admission {
+            handle: crate::scheduler::RequestHandle {
+                slot: 0,
+                generation: 1,
+            },
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens,
+            prompt: prompt_tokens.clone(),
+            data: data.clone(),
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: false,
+            prompt_logprobs,
+            prefill_only,
+        }
+    };
+    let make_prompt = |max_new_tokens: u32, prompt_logprobs: bool, prefill_only: bool| {
+        crate::server::Prompt {
+            tokens: prompt_tokens.clone(),
+            message_boundaries: Vec::new(),
+            data: data.clone(),
+            conditioned_inputs: Vec::new(),
+            conditioning: Vec::new(),
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens,
+            reasoning_cut: None,
+            stop_sequences: Vec::new(),
+            stop_strings: Vec::new(),
+            grammar: None,
+            tml_guard: None,
+            ignore_eos: false,
+            cache_salt: None,
+            logprobs: false,
+            logprob_token_ids: Vec::new(),
+            prompt_logprobs,
+            prefill_only,
+            preserve_message_anchor: false,
+            defer_uneconomical_anchor: false,
+            cache_write_policy: Default::default(),
+        }
+    };
+
+    // Valid combinations: normal decode, score-only prompt_logprobs, and prefill_only.
+    for (max_new, plp, po) in [(1, false, false), (0, true, false), (0, false, true)] {
+        make_admission(max_new, plp, po).validate(&cfg).unwrap();
+        crate::model::admission::validate_prompt(&cfg, &make_prompt(max_new, plp, po)).unwrap();
+    }
+
+    // Invalid combinations: zero budget without prompt_logprobs/prefill_only, or prefill_only with
+    // positive budget or prompt_logprobs.
+    for (max_new, plp, po) in [(0, false, false), (1, false, true), (0, true, true)] {
+        assert!(
+            make_admission(max_new, plp, po).validate(&cfg).is_err(),
+            "Admission::validate must reject ({max_new}, {plp}, {po})"
+        );
+        assert!(
+            crate::model::admission::validate_prompt(&cfg, &make_prompt(max_new, plp, po)).is_err(),
+            "validate_prompt must reject ({max_new}, {plp}, {po})"
+        );
     }
 }

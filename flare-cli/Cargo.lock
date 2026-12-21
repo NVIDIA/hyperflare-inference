@@ -1051,6 +1051,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "ignore",
+ "libc",
  "mdns-sd",
  "portable-pty",
  "prost",

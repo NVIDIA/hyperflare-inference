@@ -1616,6 +1616,8 @@ impl AgentSession {
         let mut tool_rounds: usize = 0;
         let mut cancelled = false;
         let mut loop_breaks_used: usize = 0;
+        let mut loop_break_base_len: Option<usize> = None;
+        let mut kept_break_reasoning: Option<String> = None;
         let mut last_call_signature: Option<Vec<(String, String)>> = None;
         let mut consecutive_identical_calls: usize = 0;
         let mut rebuilt_after_not_found = false;
@@ -1717,6 +1719,10 @@ impl AgentSession {
                     break Ok(());
                 }
                 SingleTurnOutcome::Steered => {
+                    if let Some(base_len) = loop_break_base_len.take() {
+                        delta_messages.truncate(base_len);
+                        kept_break_reasoning = None;
+                    }
                     if let Some(ref sc) = steer {
                         for ts in sc.take_for_trunk(&mut trunk_steer_cursor) {
                             let msg_text = if ts.delivered_to_workers {
@@ -1748,12 +1754,18 @@ impl AgentSession {
                 } => {
                     if loop_breaks_used < MAX_LOOP_BREAKS_PER_TURN {
                         loop_breaks_used += 1;
+                        if let Some(base_len) = loop_break_base_len {
+                            delta_messages.truncate(base_len);
+                        } else {
+                            loop_break_base_len = Some(delta_messages.len());
+                        }
                         let kept = clean_reasoning.chars().count();
                         on_event(AgentEvent::LoopBroken {
                             reason: detection.reason.clone(),
                             kept_reasoning_chars: if supports_continue { kept } else { 0 },
                         });
                         if supports_continue && kept >= MIN_KEPT_REASONING_CHARS {
+                            kept_break_reasoning = Some(clean_reasoning.clone());
                             delta_messages.push(ConversationMessage {
                                 role: Role::Assistant as i32,
                                 parts: vec![MessagePart {
@@ -1763,6 +1775,7 @@ impl AgentSession {
                             });
                             continue_final_message = "content".to_owned();
                         } else {
+                            kept_break_reasoning = None;
                             delta_messages.push(text_message(
                                 Role::User,
                                 "You entered a repetition loop. Stop repeating and give a concise direct action or final answer.",
@@ -1780,6 +1793,13 @@ impl AgentSession {
                     break Ok(());
                 }
                 SingleTurnOutcome::Completed(done) => {
+                    loop_break_base_len = None;
+                    let merged_reasoning =
+                        match (kept_break_reasoning.take(), done.reasoning.is_empty()) {
+                            (Some(kept), true) => kept,
+                            (Some(kept), false) => format!("{kept}\n{}", done.reasoning),
+                            (None, _) => done.reasoning,
+                        };
                     // Any forks branching off the previous intermediate trunk continuation have
                     // already joined; delete that superseded intermediate continuation immediately
                     // so multi-round turns keep O(1) live trunk records in ContinuationStore.
@@ -1806,11 +1826,11 @@ impl AgentSession {
 
                     if done.tool_calls.is_empty() {
                         final_text = done.text.clone();
-                        final_reasoning = done.reasoning.clone();
+                        final_reasoning = merged_reasoning.clone();
                         pending_transcript.push(StoredMessage {
                             role: "assistant".into(),
                             text: done.text.clone(),
-                            reasoning: (!done.reasoning.is_empty()).then_some(done.reasoning),
+                            reasoning: (!merged_reasoning.is_empty()).then_some(merged_reasoning),
                             tool_calls: Vec::new(),
                             tool_call_id: None,
                             tool_name: None,
@@ -1909,7 +1929,7 @@ impl AgentSession {
                     pending_transcript.push(StoredMessage {
                         role: "assistant".into(),
                         text: done.text,
-                        reasoning: (!done.reasoning.is_empty()).then_some(done.reasoning),
+                        reasoning: (!merged_reasoning.is_empty()).then_some(merged_reasoning),
                         tool_calls: done
                             .tool_calls
                             .iter()
@@ -3955,6 +3975,7 @@ async fn run_single_worker(
     let mut continue_final_message = String::new();
     let mut is_first_round = true;
     let mut loop_breaks_used: usize = 0;
+    let mut loop_break_base_len: Option<usize> = None;
     let mut empty_tool_retries: usize = 0;
     let mut premature_finish_retries: usize = 0;
     let mut workspace_tools_executed: usize = 0;
@@ -4023,9 +4044,13 @@ async fn run_single_worker(
         let done = match turn_res {
             Ok(WorkerTurnOutcome::Completed(done)) => {
                 is_first_round = false;
+                loop_break_base_len = None;
                 done
             }
             Ok(WorkerTurnOutcome::Steered) => {
+                if let Some(base_len) = loop_break_base_len.take() {
+                    delta_messages.truncate(base_len);
+                }
                 continue;
             }
             Ok(WorkerTurnOutcome::Cancelled) => {
@@ -4046,6 +4071,11 @@ async fn run_single_worker(
             }) => {
                 if loop_breaks_used < MAX_LOOP_BREAKS_PER_TURN {
                     loop_breaks_used += 1;
+                    if let Some(base_len) = loop_break_base_len {
+                        delta_messages.truncate(base_len);
+                    } else {
+                        loop_break_base_len = Some(delta_messages.len());
+                    }
                     let kept = clean_reasoning.chars().count();
                     let use_continue =
                         ctx.supports_continue_final_message && kept >= MIN_KEPT_REASONING_CHARS;
@@ -5079,6 +5109,6 @@ pub fn make_tool_call_part(id: &str, name: &str, arguments_json: &str) -> ToolCa
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-server"))]
 #[path = "lib_tests.rs"]
 mod tests;

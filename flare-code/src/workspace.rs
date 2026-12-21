@@ -594,6 +594,9 @@ fn three_way_merge_text(
 }
 
 /// Deterministic line-level 3-way fallback used only when `git merge-file` is unavailable.
+///
+/// Preserves exact line endings (`\n` vs no trailing newline), compares each side against `base`
+/// per edit hunk so non-overlapping edits merge cleanly, and avoids emitting empty conflict blocks.
 fn fallback_three_way_merge(
     label_a: &str,
     text_a: &str,
@@ -610,40 +613,264 @@ fn fallback_three_way_merge(
     if text_b == base {
         return (text_a.to_owned(), false);
     }
-    let lines_a: Vec<&str> = text_a.lines().collect();
-    let lines_b: Vec<&str> = text_b.lines().collect();
+
+    let base_lines: Vec<&str> = base.split_inclusive('\n').collect();
+    let lines_a: Vec<&str> = text_a.split_inclusive('\n').collect();
+    let lines_b: Vec<&str> = text_b.split_inclusive('\n').collect();
+
+    let hunks_a = compute_line_hunks(&base_lines, &lines_a);
+    let hunks_b = compute_line_hunks(&base_lines, &lines_b);
+
+    let mut out = String::with_capacity(text_a.len().max(text_b.len()));
+    let mut had_conflict = false;
+    let mut base_pos = 0usize;
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+
+    while ia < hunks_a.len() || ib < hunks_b.len() {
+        match (hunks_a.get(ia), hunks_b.get(ib)) {
+            (Some(ha), None) => {
+                for line in &base_lines[base_pos..ha.base_start] {
+                    out.push_str(line);
+                }
+                for line in &lines_a[ha.new_start..ha.new_end] {
+                    out.push_str(line);
+                }
+                base_pos = ha.base_end;
+                ia += 1;
+            }
+            (None, Some(hb)) => {
+                for line in &base_lines[base_pos..hb.base_start] {
+                    out.push_str(line);
+                }
+                for line in &lines_b[hb.new_start..hb.new_end] {
+                    out.push_str(line);
+                }
+                base_pos = hb.base_end;
+                ib += 1;
+            }
+            (Some(ha), Some(hb)) => {
+                // Non-overlapping hunk from A strictly before B.
+                if ha.base_end < hb.base_start
+                    || (ha.base_end == hb.base_start && ha.base_start < hb.base_start)
+                {
+                    for line in &base_lines[base_pos..ha.base_start] {
+                        out.push_str(line);
+                    }
+                    for line in &lines_a[ha.new_start..ha.new_end] {
+                        out.push_str(line);
+                    }
+                    base_pos = ha.base_end;
+                    ia += 1;
+                    continue;
+                }
+                // Non-overlapping hunk from B strictly before A.
+                if hb.base_end < ha.base_start
+                    || (hb.base_end == ha.base_start && hb.base_start < ha.base_start)
+                {
+                    for line in &base_lines[base_pos..hb.base_start] {
+                        out.push_str(line);
+                    }
+                    for line in &lines_b[hb.new_start..hb.new_end] {
+                        out.push_str(line);
+                    }
+                    base_pos = hb.base_end;
+                    ib += 1;
+                    continue;
+                }
+
+                // Coalesce any chain of overlapping or co-located hunks across A and B.
+                let span_start = ha.base_start.min(hb.base_start);
+                let mut span_end = ha.base_end.max(hb.base_end);
+                let start_ia = ia;
+                let start_ib = ib;
+                ia += 1;
+                ib += 1;
+                loop {
+                    let mut grew = false;
+                    while ia < hunks_a.len() && hunks_a[ia].base_start <= span_end {
+                        if hunks_a[ia].base_start == span_end
+                            && hunks_a[ia].base_end > span_end
+                            && span_start < span_end
+                        {
+                            break;
+                        }
+                        span_end = span_end.max(hunks_a[ia].base_end);
+                        ia += 1;
+                        grew = true;
+                    }
+                    while ib < hunks_b.len() && hunks_b[ib].base_start <= span_end {
+                        if hunks_b[ib].base_start == span_end
+                            && hunks_b[ib].base_end > span_end
+                            && span_start < span_end
+                        {
+                            break;
+                        }
+                        span_end = span_end.max(hunks_b[ib].base_end);
+                        ib += 1;
+                        grew = true;
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+
+                for line in &base_lines[base_pos..span_start] {
+                    out.push_str(line);
+                }
+
+                let side_a = apply_hunks_in_span(
+                    &base_lines,
+                    &lines_a,
+                    &hunks_a[start_ia..ia],
+                    span_start,
+                    span_end,
+                );
+                let side_b = apply_hunks_in_span(
+                    &base_lines,
+                    &lines_b,
+                    &hunks_b[start_ib..ib],
+                    span_start,
+                    span_end,
+                );
+                if side_a == side_b {
+                    out.push_str(&side_a);
+                } else {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!("<<<<<<< {label_a}\n"));
+                    out.push_str(&side_a);
+                    if !side_a.is_empty() && !side_a.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("=======\n");
+                    out.push_str(&side_b);
+                    if !side_b.is_empty() && !side_b.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!(">>>>>>> {label_b}\n"));
+                    had_conflict = true;
+                }
+                base_pos = span_end;
+            }
+            (None, None) => break,
+        }
+    }
+
+    for line in &base_lines[base_pos..] {
+        out.push_str(line);
+    }
+    (out, had_conflict)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LineHunk {
+    base_start: usize,
+    base_end: usize,
+    new_start: usize,
+    new_end: usize,
+}
+
+fn apply_hunks_in_span(
+    base_lines: &[&str],
+    new_lines: &[&str],
+    hunks: &[LineHunk],
+    span_start: usize,
+    span_end: usize,
+) -> String {
+    let mut out = String::new();
+    let mut pos = span_start;
+    for h in hunks {
+        for line in &base_lines[pos..h.base_start] {
+            out.push_str(line);
+        }
+        for line in &new_lines[h.new_start..h.new_end] {
+            out.push_str(line);
+        }
+        pos = h.base_end;
+    }
+    for line in &base_lines[pos..span_end] {
+        out.push_str(line);
+    }
+    out
+}
+
+/// Computes minimal replacement hunks transforming `base` into `target`.
+fn compute_line_hunks(base: &[&str], target: &[&str]) -> Vec<LineHunk> {
     let mut prefix = 0usize;
-    while prefix < lines_a.len() && prefix < lines_b.len() && lines_a[prefix] == lines_b[prefix] {
+    while prefix < base.len() && prefix < target.len() && base[prefix] == target[prefix] {
         prefix += 1;
     }
     let mut suffix = 0usize;
-    while suffix < lines_a.len() - prefix
-        && suffix < lines_b.len() - prefix
-        && lines_a[lines_a.len() - 1 - suffix] == lines_b[lines_b.len() - 1 - suffix]
+    while suffix < base.len() - prefix
+        && suffix < target.len() - prefix
+        && base[base.len() - 1 - suffix] == target[target.len() - 1 - suffix]
     {
         suffix += 1;
     }
-    let mut out = String::new();
-    for line in &lines_a[..prefix] {
-        out.push_str(line);
-        out.push('\n');
+    let base_mid = &base[prefix..base.len() - suffix];
+    let target_mid = &target[prefix..target.len() - suffix];
+    if base_mid.is_empty() && target_mid.is_empty() {
+        return Vec::new();
     }
-    out.push_str(&format!("<<<<<<< {label_a}\n"));
-    for line in &lines_a[prefix..lines_a.len() - suffix] {
-        out.push_str(line);
-        out.push('\n');
+    // Bound DP table size (~4M cells) to keep fallback memory bounded on huge files.
+    const MAX_LCS_CELLS: usize = 4_000_000;
+    if base_mid.is_empty()
+        || target_mid.is_empty()
+        || base_mid.len().saturating_mul(target_mid.len()) > MAX_LCS_CELLS
+    {
+        return vec![LineHunk {
+            base_start: prefix,
+            base_end: base.len() - suffix,
+            new_start: prefix,
+            new_end: target.len() - suffix,
+        }];
     }
-    out.push_str("=======\n");
-    for line in &lines_b[prefix..lines_b.len() - suffix] {
-        out.push_str(line);
-        out.push('\n');
+
+    let n = base_mid.len();
+    let m = target_mid.len();
+    let stride = m + 1;
+    let mut dp = vec![0u32; (n + 1) * stride];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * stride + j] = if base_mid[i] == target_mid[j] {
+                dp[(i + 1) * stride + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+            };
+        }
     }
-    out.push_str(&format!(">>>>>>> {label_b}\n"));
-    for line in &lines_a[lines_a.len() - suffix..] {
-        out.push_str(line);
-        out.push('\n');
+
+    let mut hunks = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < n || j < m {
+        if i < n && j < m && base_mid[i] == target_mid[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let b_start = i;
+        let t_start = j;
+        while i < n || j < m {
+            if i < n && j < m && base_mid[i] == target_mid[j] {
+                break;
+            }
+            if i < n && (j == m || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        hunks.push(LineHunk {
+            base_start: prefix + b_start,
+            base_end: prefix + i,
+            new_start: prefix + t_start,
+            new_end: prefix + j,
+        });
     }
-    (out, true)
+    hunks
 }
 
 /// Scans merged text for standard `<<<<<<<` .. `>>>>>>>` conflict blocks and returns their
@@ -913,7 +1140,7 @@ fn is_ignored_rel(
 }
 
 #[cfg(target_os = "linux")]
-fn is_overlay_whiteout(path: &Path) -> bool {
+pub(crate) fn is_overlay_whiteout(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     fs::symlink_metadata(path).is_ok_and(|meta| {
         const S_IFMT: u32 = 0o170000;
@@ -926,7 +1153,7 @@ fn is_overlay_whiteout(path: &Path) -> bool {
 /// `trusted.overlay.opaque=y` xattr (set when a directory is removed and recreated inside the
 /// mount).
 #[cfg(target_os = "linux")]
-fn is_overlay_opaque_dir(path: &Path) -> bool {
+pub(crate) fn is_overlay_opaque_dir(path: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -957,6 +1184,41 @@ fn is_overlay_opaque_dir(path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Marks a Linux `overlayfs` upper directory opaque (`user.overlay.opaque=y`) so lowerdir
+/// entries beneath a replaced whiteout directory stay hidden.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_overlay_opaque_dir(path: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn lsetxattr(
+            path: *const std::ffi::c_char,
+            name: *const std::ffi::c_char,
+            value: *const std::ffi::c_void,
+            size: usize,
+            flags: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let rc = unsafe {
+        lsetxattr(
+            c_path.as_ptr(),
+            c"user.overlay.opaque".as_ptr(),
+            b"y".as_ptr().cast(),
+            1,
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1849,5 +2111,33 @@ mod tests {
         );
         assert!(repo.path().join("one.txt").is_file());
         assert!(repo.path().join("two.txt").is_file());
+    }
+
+    #[test]
+    fn fallback_three_way_merge_preserves_newlines_and_merges_disjoint_hunks() {
+        // Non-overlapping hunks relative to base merge cleanly without conflict markers and
+        // preserve the original absence of a trailing newline.
+        let base = "line1\nline2\nline3\nline4";
+        let side_a = "LINE1\nline2\nline3\nline4";
+        let side_b = "line1\nline2\nline3\nLINE4";
+        let (merged, conflict) = fallback_three_way_merge("a", side_a, base, "b", side_b);
+        assert!(!conflict, "disjoint hunks should merge cleanly: {merged:?}");
+        assert_eq!(merged, "LINE1\nline2\nline3\nLINE4");
+
+        // Trailing-newline-only difference against a changed base must not emit an empty conflict.
+        let (nl_merged, nl_conflict) =
+            fallback_three_way_merge("a", "foo\n", "bar", "b", "foo");
+        assert!(nl_conflict);
+        assert!(
+            nl_merged.contains("<<<<<<< a\nfoo\n=======\nfoo\n>>>>>>> b\n"),
+            "expected non-empty conflict block for trailing-newline diff: {nl_merged:?}"
+        );
+        assert!(!nl_merged.contains("<<<<<<< a\n=======\n"));
+
+        // Identical changes on both sides preserve exact trailing newline absence.
+        let (same, same_conflict) =
+            fallback_three_way_merge("a", "alpha\nbeta", "alpha\nold", "b", "alpha\nbeta");
+        assert!(!same_conflict);
+        assert_eq!(same, "alpha\nbeta");
     }
 }

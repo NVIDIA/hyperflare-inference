@@ -15860,3 +15860,99 @@ fn pipelined_decode_and_speculative_error_drains_cleanly_without_forecast_pollut
         s.assert_idle().unwrap();
     }
 }
+
+#[test]
+fn prefill_only_excludes_snapshot_age_pricing_and_awaiting_first_token() {
+    let mut s = engine(4, false);
+    s.policy.checkpoint_extra_work_fraction = 1.0;
+
+    // 1. Interior (non-terminal) Snapshot for a normal decode request must NOT count as servicing
+    //    an age-priced terminal cleanup lane, and once a normal request has generated a token it
+    //    is no longer awaiting_first_token even while in Snapshot phase.
+    let normal = add(&mut s, 1, 128, 8);
+    assert!(policy::awaiting_first_token(s.request(normal).unwrap()));
+    execute_phase(&mut s, GraphKind::Init, normal);
+    execute_phase(&mut s, GraphKind::Prefill, normal);
+    if let Some(req) = s.slots[normal.slot as usize].request.as_mut() {
+        req.phase = RequestPhase::Snapshot;
+        req.consumed_tokens = 64;
+        req.generated_tokens = 0;
+        req.boundary_capture = Some(BoundaryCapture {
+            kind: BoundaryKind::Message,
+            snapshot: SnapshotId(0),
+            consumed_tokens: 64,
+            resume: RequestPhase::Prefill,
+            role: RetentionRole::Anchor,
+        });
+    }
+    let interior_snap = Candidate {
+        draft_tokens: 0,
+        kind: GraphKind::Snapshot,
+        mask: 1u64 << normal.slot,
+        batch: 1,
+        capacity: 1,
+        packed_token_capacity: 1,
+        prefill_capacity: 0,
+        prefill_slot: None,
+        work: 1,
+        duration_ns: MS,
+        rate: ValueRate::new(MS, 0.0, 0.0),
+        feedback: true,
+        cold_seed_prefill: false,
+        host_lengths: None,
+    };
+    assert!(
+        !s.candidate_services_age_priced_lane(&interior_snap),
+        "interior non-terminal Snapshot must not service an age-priced lane"
+    );
+
+    // Marking the normal request as already having generated a token clears awaiting_first_token,
+    // and clearing boundary_capture turns its Snapshot into terminal cleanup (age-priced).
+    if let Some(req) = s.slots[normal.slot as usize].request.as_mut() {
+        req.generated_tokens = 1;
+    }
+    assert!(
+        !policy::awaiting_first_token(s.request(normal).unwrap()),
+        "request with generated_tokens > 0 must not be awaiting_first_token"
+    );
+    if let Some(req) = s.slots[normal.slot as usize].request.as_mut() {
+        req.boundary_capture = None;
+    }
+    assert!(
+        s.candidate_services_age_priced_lane(&interior_snap),
+        "terminal cleanup Snapshot for non-prefill_only request must service an age-priced lane"
+    );
+    s.cancel(normal).unwrap();
+
+    // 2. A prefill_only request is never awaiting_first_token and its terminal Snapshot is never
+    //    age-priced.
+    let po = s
+        .admit(RequestSpec {
+            prompt: vec![7; 64],
+            message_boundaries: Vec::new(),
+            conditioning: Vec::new(),
+            max_new_tokens: 0,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: true,
+            growable_output: false,
+            preserve_message_anchor: true,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    assert!(!policy::awaiting_first_token(s.request(po).unwrap()));
+    if let Some(req) = s.slots[po.slot as usize].request.as_mut() {
+        req.phase = RequestPhase::Snapshot;
+        req.consumed_tokens = 64;
+        req.boundary_capture = None;
+    }
+    let po_snap = Candidate {
+        mask: 1u64 << po.slot,
+        ..interior_snap
+    };
+    assert!(
+        !s.candidate_services_age_priced_lane(&po_snap),
+        "prefill_only Snapshot must never count as age-priced terminal cleanup"
+    );
+    s.cancel(po).unwrap();
+}

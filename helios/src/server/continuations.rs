@@ -10,7 +10,7 @@ use super::inference;
 use crate::frontend::RenderedPrefix;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -86,13 +86,14 @@ pub(crate) struct NewContinuation {
 }
 
 struct Entry {
-    record: ContinuationRecord,
+    record: Arc<ContinuationRecord>,
     estimated_bytes: usize,
     access_tick: u64,
 }
 
 struct StoreInner {
     entries: HashMap<String, Entry>,
+    lru: BTreeSet<(u64, String)>,
     total_bytes: usize,
     next_tick: u64,
     max_entries: usize,
@@ -107,12 +108,7 @@ impl StoreInner {
     }
 
     fn evict_oldest(&mut self) -> bool {
-        let Some(oldest) = self
-            .entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.access_tick)
-            .map(|(id, _)| id.clone())
-        else {
+        let Some((_, oldest)) = self.lru.pop_first() else {
             return false;
         };
         if let Some(removed) = self.entries.remove(&oldest) {
@@ -138,6 +134,7 @@ impl ContinuationStore {
         Self {
             inner: Mutex::new(StoreInner {
                 entries: HashMap::new(),
+                lru: BTreeSet::new(),
                 total_bytes: 0,
                 next_tick: 1,
                 max_entries,
@@ -149,9 +146,9 @@ impl ContinuationStore {
     pub(crate) fn put(
         &self,
         input: NewContinuation,
-    ) -> std::result::Result<ContinuationRecord, ContinuationError> {
+    ) -> std::result::Result<Arc<ContinuationRecord>, ContinuationError> {
         validate_continuation_id(&input.continuation_id)?;
-        let record = ContinuationRecord {
+        let record = Arc::new(ContinuationRecord {
             continuation_id: input.continuation_id,
             parent_continuation_id: input.parent_continuation_id,
             messages: input.messages,
@@ -165,7 +162,7 @@ impl ContinuationStore {
             prompt_tokens: input.prompt_tokens,
             generated_tokens: input.generated_tokens,
             prefix_boundary_tokens: input.prefix_boundary_tokens,
-        };
+        });
         let estimated_bytes = estimate_record_bytes(&record);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.max_entries == 0 || estimated_bytes > inner.max_bytes {
@@ -175,6 +172,9 @@ impl ContinuationStore {
             });
         }
         if let Some(existing) = inner.entries.remove(&record.continuation_id) {
+            inner
+                .lru
+                .remove(&(existing.access_tick, record.continuation_id.clone()));
             inner.total_bytes = inner.total_bytes.saturating_sub(existing.estimated_bytes);
         }
         while inner.entries.len() >= inner.max_entries
@@ -186,10 +186,13 @@ impl ContinuationStore {
         }
         let access_tick = inner.alloc_tick();
         inner.total_bytes = inner.total_bytes.saturating_add(estimated_bytes);
+        inner
+            .lru
+            .insert((access_tick, record.continuation_id.clone()));
         inner.entries.insert(
             record.continuation_id.clone(),
             Entry {
-                record: record.clone(),
+                record: Arc::clone(&record),
                 estimated_bytes,
                 access_tick,
             },
@@ -197,17 +200,24 @@ impl ContinuationStore {
         Ok(record)
     }
 
-    pub(crate) fn get(&self, id: &str) -> Option<ContinuationRecord> {
+    pub(crate) fn get(&self, id: &str) -> Option<Arc<ContinuationRecord>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let tick = inner.alloc_tick();
-        let entry = inner.entries.get_mut(id)?;
-        entry.access_tick = tick;
-        Some(entry.record.clone())
+        let (old_tick, record) = {
+            let entry = inner.entries.get_mut(id)?;
+            let old_tick = entry.access_tick;
+            entry.access_tick = tick;
+            (old_tick, Arc::clone(&entry.record))
+        };
+        inner.lru.remove(&(old_tick, id.to_owned()));
+        inner.lru.insert((tick, id.to_owned()));
+        Some(record)
     }
 
     pub(crate) fn delete(&self, id: &str) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(removed) = inner.entries.remove(id) {
+            inner.lru.remove(&(removed.access_tick, id.to_owned()));
             inner.total_bytes = inner.total_bytes.saturating_sub(removed.estimated_bytes);
             true
         } else {
@@ -416,5 +426,13 @@ mod tests {
         assert!(store.get("cont-parent").is_some());
         assert!(store.get("cont-child-1").is_none());
         assert!(store.get("cont-child-2").is_some());
+    }
+
+    #[test]
+    fn store_shares_arc_records_without_deep_cloning() {
+        let store = ContinuationStore::with_limits(4, MAX_BYTES);
+        let inserted = store.put(sample("cont-arc", "payload")).unwrap();
+        let fetched = store.get("cont-arc").unwrap();
+        assert!(Arc::ptr_eq(&inserted, &fetched));
     }
 }

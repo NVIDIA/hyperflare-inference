@@ -1379,6 +1379,12 @@ async fn loop_guard_steer_rewind_fork_and_compaction_work_end_to_end() {
         .await
         .unwrap();
     assert_eq!(r1.text, "Recovered cleanly.");
+    assert!(
+        r1.reasoning
+            .contains("I analyzed the config parser and verified the defaults carefully"),
+        "recovered turn must preserve kept clean_reasoning in result.reasoning: {:?}",
+        r1.reasoning
+    );
     assert!(ev1.iter().any(|e| matches!(e, AgentEvent::LoopBroken { .. })));
     assert!(ev1.iter().any(|e| matches!(
         e,
@@ -6906,6 +6912,188 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
         .unwrap();
     assert_eq!(resumed_again.session_record().continuation_id, second_id);
     assert_eq!(state.lock().unwrap().store.created_requests.len(), 1);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn second_loop_break_truncates_prior_recovery_and_preserves_kept_reasoning() {
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        turns: Vec<StartTurn>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: false,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let seq = self.0.lock().unwrap().next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(Response::new(cont_info(&format!("loop2-root-{seq}"), "", 100)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+        }
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(64);
+            tokio::spawn(async move {
+                while let Some(Ok(ev)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = ev.event else {
+                        continue;
+                    };
+                    let idx = {
+                        let mut st = state.lock().unwrap();
+                        let idx = st.turns.len();
+                        st.turns.push(start.clone());
+                        idx
+                    };
+                    let cont_id = format!("loop2-c-{idx}");
+                    if idx == 0 {
+                        // First attempt loops in reasoning with enough clean reasoning to trigger
+                        // continue_final_message="content".
+                        let _ = tx.try_send(Ok(SessionServerEvent {
+                            sequence: 1,
+                            event: Some(session_server_event::Event::Started(TurnStarted {
+                                turn_id: "t0".into(),
+                                prompt_tokens: 100,
+                                reused_tokens: 50,
+                                speculative_grammar_active: true,
+                                parent_prefix_tokens: 50,
+                            })),
+                        }));
+                        let _ = tx.try_send(Ok(SessionServerEvent {
+                            sequence: 2,
+                            event: Some(session_server_event::Event::ReasoningDelta(
+                                ReasoningDelta {
+                                    text: "First attempt analyzed the parser invariants carefully before looping. ".into(),
+                                },
+                            )),
+                        }));
+                        let rep = "Wait let me double check the exact same field name over again!! ";
+                        for i in 0..5u64 {
+                            let _ = tx.try_send(Ok(SessionServerEvent {
+                                sequence: 3 + i,
+                                event: Some(session_server_event::Event::ReasoningDelta(
+                                    ReasoningDelta { text: rep.into() },
+                                )),
+                            }));
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    } else if idx == 1 {
+                        // Second attempt loops immediately in text (zero clean reasoning) ->
+                        // must truncate break #1's Assistant(Reasoning) before pushing break #2's
+                        // User nudge.
+                        let _ = tx.try_send(Ok(SessionServerEvent {
+                            sequence: 1,
+                            event: Some(session_server_event::Event::Started(TurnStarted {
+                                turn_id: "t1".into(),
+                                prompt_tokens: 120,
+                                reused_tokens: 50,
+                                speculative_grammar_active: true,
+                                parent_prefix_tokens: 50,
+                            })),
+                        }));
+                        let rep = "Repeating the exact same sentence over and over without progress. ";
+                        for i in 0..5u64 {
+                            let _ = tx.try_send(Ok(SessionServerEvent {
+                                sequence: 2 + i,
+                                event: Some(session_server_event::Event::TextDelta(TextDelta {
+                                    text: rep.into(),
+                                })),
+                            }));
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    } else {
+                        send_text_turn(&tx, &cont_id, "Final concise answer.", 130);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+    let mut session = AgentSession::connect_with_client(cfg, client).await.unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let result = session
+        .run_turn(
+            "Diagnose parser",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.text, "Final concise answer.");
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.turns.len(), 3);
+    // Attempt 2 (break #1): [User("Diagnose parser"), Assistant(Reasoning)] with continue_final_message="content".
+    assert_eq!(st.turns[1].continue_final_message, "content");
+    assert_eq!(st.turns[1].delta_messages.len(), 2);
+    assert_eq!(st.turns[1].delta_messages[1].role, Role::Assistant as i32);
+    // Attempt 3 (break #2): must truncate break #1's Assistant(Reasoning) before pushing User nudge,
+    // leaving [User("Diagnose parser"), User("You entered a repetition loop...")] with no stacked Assistant.
+    assert!(st.turns[2].continue_final_message.is_empty());
+    assert_eq!(st.turns[2].delta_messages.len(), 2);
+    assert!(
+        st.turns[2]
+            .delta_messages
+            .iter()
+            .all(|m| m.role == Role::User as i32),
+        "second loop break must not retain break #1's partial assistant message: {:?}",
+        st.turns[2].delta_messages
+    );
 
     server_task.abort();
 }

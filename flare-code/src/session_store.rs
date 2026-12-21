@@ -141,18 +141,11 @@ pub fn repo_hash(repo_root: &Path) -> String {
     hex
 }
 
-/// Resolves the default user data base directory (`$XDG_DATA_HOME/flare-code/sessions` or
-/// `~/.local/share/flare-code/sessions`).
+/// Resolves the default user session store directory (`~/.local/share/flare-code/sessions`,
+/// falling back to the system temp directory if the user home directory cannot be resolved).
 pub fn default_sessions_base_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("flare-code").join("sessions");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home)
+    if let Some(home) = crate::theme::user_home_dir() {
+        return home
             .join(".local")
             .join("share")
             .join("flare-code")

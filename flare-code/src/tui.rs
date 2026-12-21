@@ -411,8 +411,10 @@ impl Composer {
         let before = &self.text[..self.cursor];
         let trimmed_end = before.trim_end_matches(|c: char| c.is_whitespace()).len();
         let word_start = before[..trimmed_end]
-            .rfind(|c: char| c.is_whitespace() || c == '/')
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| c.is_whitespace() || c == '/')
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         self.text.drain(word_start..self.cursor);
         self.cursor = word_start;
@@ -7783,5 +7785,18 @@ mod tests {
             Ok(WorkerCommand::SwitchServer { ref url, ref name })
                 if url == "http://192.168.1.20:8000" && name == "orion:8000"
         ));
+    }
+
+    #[test]
+    fn input_box_delete_prev_word_handles_multibyte_unicode_whitespace() {
+        let mut box_nbsp = Composer::default();
+        box_nbsp.insert_str("hello\u{00A0}world");
+        box_nbsp.delete_prev_word();
+        assert_eq!(box_nbsp.text(), "hello\u{00A0}");
+
+        let mut box_ideographic = Composer::default();
+        box_ideographic.insert_str("alpha\u{3000}beta");
+        box_ideographic.delete_prev_word();
+        assert_eq!(box_ideographic.text(), "alpha\u{3000}");
     }
 }

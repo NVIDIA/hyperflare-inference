@@ -43,9 +43,12 @@ instance. Alias:
 .BR worker .
 .TP
 .B code
-Launch the interactive flare-code coding agent against a Flare serving
-endpoint, forwarding remaining arguments directly to the sibling flare-code
-executable.
+Launch the built-in Linux coding agent interactive TUI (or run a single
+non-interactive turn via
+.BR "flare code exec" )
+against a local or mDNS-discovered Flare server supporting
+\fIflare.continuations.v1\fR. Requires Linux with unprivileged user namespaces
+and overlayfs.
 .SH OPTIONS
 .TP
 .B \-\-help

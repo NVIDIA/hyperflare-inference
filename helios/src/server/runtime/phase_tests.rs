@@ -21113,6 +21113,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         logprob_token_ids: Vec::new(),
         prompt_logprobs: false,
         prefill_only: false,
+        cache_write_policy: Default::default(),
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
     };
@@ -21372,6 +21373,7 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
                 prefill_only: true,
                 growable_output: false,
                 preserve_message_anchor: true,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let mut fence = 1u64;
@@ -21431,6 +21433,7 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
                 prefill_only: true,
                 growable_output: false,
                 preserve_message_anchor: true,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let mut fence = 20u64;

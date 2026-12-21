@@ -10,9 +10,13 @@ publish = false
 name = "flare_code"
 path = "src/lib.rs"
 
+[features]
+default = ["test-server"]
+test-server = ["tonic/router", "tonic/server"]
+
 [dependencies]
 tokio = { version = "1.53", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal", "io-util"] }
-tonic = { version = "0.14", default-features = false, features = ["channel", "router", "codegen"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
 tonic-prost = "0.14"
 prost = "0.14"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
@@ -30,10 +34,10 @@ portable-pty = "0.9"
 thiserror = "2.0"
 futures-util = "0.3"
 toml = "0.8"
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
-tonic = { version = "0.14", default-features = false, features = ["channel", "router", "server", "codegen"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14"

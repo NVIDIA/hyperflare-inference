@@ -85,7 +85,8 @@ fn grpc_tool_fixture() -> Fixture {
         "{% for k, v in tc.function.arguments|items %}<parameter={{ k }}>{{ v }}</parameter>{% endfor %}",
         "</function></tool_call>",
         "{% endfor %}{% endif %}",
-        "<|im_end|>\n{% mark %}{% endfor %}<|im_start|>assistant{{ '\n' }}"
+        "{% if not (loop.last and continue_final_message) %}<|im_end|>\n{% mark %}{% endif %}",
+        "{% endfor %}{% if not continue_final_message %}<|im_start|>assistant{{ '\n' }}{% endif %}"
     );
     let tok_bytes = tokenizer.to_string(false).unwrap();
     let tok_path = directory.join("tokenizer.json");
@@ -1736,6 +1737,204 @@ async fn grpc_cancel_turn_preserves_parent_continuation_and_allows_exact_prefix_
         }
     }
     assert_eq!(recovered_text, "Recovered after cancel.");
+
+    drop(tx);
+    drop(stream);
+    drop(client);
+    worker_stop.store(true, Ordering::Release);
+    server_task.abort();
+    let _ = server_task.await;
+    worker_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn grpc_continue_final_message_merges_assistant_parts_and_preserves_exact_prefix() {
+    let (addr, frontend, receiver, server_task) =
+        spawn_grpc_http_server(None, vec!["grpc-continue-test".into()], true).await;
+
+    let worker_stop = Arc::new(AtomicBool::new(false));
+    let worker_stop_bg = worker_stop.clone();
+    let worker_frontend = frontend.clone();
+    let captured_prompts = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+    let captured_prompts_bg = captured_prompts.clone();
+
+    let worker_thread = std::thread::spawn(move || {
+        let mut generation_idx = 0usize;
+        while !worker_stop_bg.load(Ordering::Acquire) {
+            let msg = match receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let WorkerMessage::Text(mut group) = msg else {
+                continue;
+            };
+            let incoming = group.remove(0);
+            let prompt_len = incoming.prompt.tokens.len();
+            captured_prompts_bg
+                .lock()
+                .unwrap()
+                .push(incoming.prompt.tokens.clone());
+            if incoming.prompt.prefill_only {
+                if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                    let _ = adm.send(Ok(()));
+                }
+                let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                    prompt_tokens: prompt_len,
+                    generated_tokens: 0,
+                    reused_prompt_tokens: prompt_len as u64,
+                    reason: "stop",
+                    termination: crate::output::Termination::Eos,
+                    stop_sequence: None,
+                });
+                continue;
+            }
+            generation_idx += 1;
+            if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                let _ = adm.send(Ok(()));
+            }
+            if let Some(ft) = incoming.first_token.take() {
+                let _ = ft.send(Ok(prompt_len as u64));
+            }
+            let reply = if generation_idx == 1 {
+                "Final merged answer."
+            } else {
+                "Follow-up confirmed."
+            };
+            let tokens = worker_frontend.encode(reply, false).unwrap();
+            let generated = tokens.len() as u32;
+            for tok in tokens {
+                let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+            }
+            let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                prompt_tokens: prompt_len,
+                generated_tokens: generated,
+                reused_prompt_tokens: prompt_len as u64,
+                reason: "stop",
+                termination: crate::output::Termination::Eos,
+                stop_sequence: None,
+            });
+        }
+    });
+
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ContinuationServiceClient::new(channel);
+
+    let root = client
+        .create_continuation(CreateContinuationRequest {
+            messages: vec![ConversationMessage {
+                role: Role::System as i32,
+                parts: vec![MessagePart {
+                    part: Some(message_part::Part::Text("System header.".into())),
+                }],
+                phase: String::new(),
+            }],
+            tools: Vec::new(),
+            core_parameters: HashMap::new(),
+            cache_salt: "continue-final-session".into(),
+            prefill: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionClientEvent>(16);
+    let outbound = async_stream::stream! {
+        while let Some(ev) = rx.recv().await {
+            yield ev;
+        }
+    };
+    let mut stream = client.session(outbound).await.unwrap().into_inner();
+
+    // Turn 1 continues a partial assistant reasoning message with continue_final_message="content".
+    tx.send(SessionClientEvent {
+        event: Some(session_client_event::Event::Start(StartTurn {
+            parent_continuation_id: root.continuation_id.clone(),
+            delta_messages: vec![
+                user_msg("Solve the problem"),
+                ConversationMessage {
+                    role: Role::Assistant as i32,
+                    parts: vec![MessagePart {
+                        part: Some(message_part::Part::Reasoning("kept plan".into())),
+                    }],
+                    phase: String::new(),
+                },
+            ],
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: false,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            continue_final_message: "content".into(),
+            max_output_tokens: Some(64),
+            thinking_token_budget: None,
+            require_exact_prefix: true,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut turn1_cont = None;
+    while let Some(msg) = stream.message().await.unwrap() {
+        match msg.event.unwrap() {
+            session_server_event::Event::Completed(done) => {
+                turn1_cont = done.continuation.map(|c| c.continuation_id);
+                break;
+            }
+            session_server_event::Event::Error(e) => {
+                panic!("turn 1 continue_final_message failed: {e:?}")
+            }
+            _ => {}
+        }
+    }
+    let turn1_cont = turn1_cont.expect("turn 1 continuation");
+
+    // Turn 2 branches from Turn 1 with require_exact_prefix=true. If Turn 1 had pushed a duplicate
+    // Role::Assistant message, template rendering would insert an extra assistant turn boundary
+    // and fail exact-prefix verification.
+    tx.send(SessionClientEvent {
+        event: Some(session_client_event::Event::Start(StartTurn {
+            parent_continuation_id: turn1_cont,
+            delta_messages: vec![user_msg("Now summarize")],
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: false,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            continue_final_message: String::new(),
+            max_output_tokens: Some(64),
+            thinking_token_budget: None,
+            require_exact_prefix: true,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut turn2_text = String::new();
+    while let Some(msg) = stream.message().await.unwrap() {
+        match msg.event.unwrap() {
+            session_server_event::Event::TextDelta(t) => turn2_text.push_str(&t.text),
+            session_server_event::Event::Completed(_) => break,
+            session_server_event::Event::Error(e) => {
+                panic!("turn 2 exact-prefix child turn failed: {e:?}")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(turn2_text, "Follow-up confirmed.");
+
+    let prompts = captured_prompts.lock().unwrap();
+    let turn2_decoded = frontend.decode(prompts.last().unwrap(), false).unwrap();
+    assert!(
+        turn2_decoded.contains("<|im_start|>assistant\n<think>kept plan</think>Final merged answer.<|im_end|>\n<|im_start|>user\nNow summarize"),
+        "expected single merged assistant turn without duplicate assistant header: {turn2_decoded:?}"
+    );
 
     drop(tx);
     drop(stream);

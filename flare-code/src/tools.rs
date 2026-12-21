@@ -7,11 +7,12 @@
 //! streaming, and disk-backed verbatim code pin hydration.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    ffi::OsString,
     fs::{self, File},
     future::Future,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -202,13 +203,12 @@ pub fn hydrate_image_pins_in_workspace(
         let load_path = if let (Some(upper), Ok(rel)) =
             (canonical_upper.as_deref(), resolved.strip_prefix(&canonical_root))
         {
-            match resolve_target_path(upper, rel) {
-                Ok((_, upper_resolved))
-                    if upper_resolved.starts_with(upper) && upper_resolved.is_file() =>
-                {
-                    upper_resolved
+            match resolve_overlay_read_path(&canonical_root, upper, rel) {
+                Ok(mapped) if mapped.is_file() => mapped,
+                _ => {
+                    out.dropped += 1;
+                    continue;
                 }
-                _ => resolved,
             }
         } else {
             resolved
@@ -488,18 +488,7 @@ impl ToolExecutor {
         let Ok(rel) = resolved.strip_prefix(&self.repo_root) else {
             return Ok(resolved.to_path_buf());
         };
-        let upper = ov.upper_dir.join(rel);
-        if is_overlay_whiteout_file(&upper) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "file deleted in worker workspace",
-            ));
-        }
-        if upper.exists() {
-            Ok(upper)
-        } else {
-            Ok(resolved.to_path_buf())
-        }
+        resolve_overlay_read_path(&self.repo_root, &ov.upper_dir, rel)
     }
 
     fn map_write_path(&self, resolved: &Path) -> Result<PathBuf, std::io::Error> {
@@ -509,14 +498,7 @@ impl ToolExecutor {
         let Ok(rel) = resolved.strip_prefix(&self.repo_root) else {
             return Ok(resolved.to_path_buf());
         };
-        let upper = ov.upper_dir.join(rel);
-        if is_overlay_whiteout_file(&upper) {
-            let _ = fs::remove_file(&upper);
-        }
-        if let Some(parent) = upper.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        Ok(upper)
+        resolve_overlay_write_path(&ov.upper_dir, rel)
     }
 
     pub fn repo_root(&self) -> &Path {
@@ -1194,18 +1176,352 @@ struct PtyRunOutput {
 fn is_overlay_whiteout_file(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
-        fs::symlink_metadata(path).is_ok_and(|meta| {
-            const S_IFMT: u32 = 0o170000;
-            const S_IFCHR: u32 = 0o020000;
-            (meta.mode() & S_IFMT) == S_IFCHR && meta.rdev() == 0
-        })
+        crate::workspace::is_overlay_whiteout(path)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
         false
     }
+}
+
+fn is_overlay_opaque_directory(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::workspace::is_overlay_opaque_dir(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn mark_overlay_opaque_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::workspace::set_overlay_opaque_dir(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+const MAX_OVERLAY_SYMLINK_HOPS: usize = 40;
+
+fn path_has_git_segment(rel: &Path) -> bool {
+    rel.components()
+        .any(|c| matches!(c, Component::Normal(seg) if seg == ".git"))
+}
+
+/// Resolves a symlink target found at `current_rel/link_name` strictly inside `canonical_upper`.
+/// Rejects targets that escape `canonical_upper` or reference `.git/` internals.
+fn resolve_overlay_symlink_target(
+    canonical_upper: &Path,
+    current_rel: &Path,
+    target: &Path,
+) -> std::io::Result<PathBuf> {
+    let mut resolved = if target.is_absolute() {
+        let stripped = target.strip_prefix(canonical_upper).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "overlay symlink target {} escapes worker workspace",
+                    target.display()
+                ),
+            )
+        })?;
+        let mut base = PathBuf::new();
+        for comp in stripped.components() {
+            match comp {
+                Component::Normal(seg) => base.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !base.pop() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "overlay symlink escapes worker workspace",
+                        ));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "overlay symlink escapes worker workspace",
+                    ));
+                }
+            }
+        }
+        base
+    } else {
+        let mut base = current_rel.to_path_buf();
+        for comp in target.components() {
+            match comp {
+                Component::Normal(seg) => base.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !base.pop() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "overlay symlink escapes worker workspace",
+                        ));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "overlay symlink escapes worker workspace",
+                    ));
+                }
+            }
+        }
+        base
+    };
+    if resolved.as_os_str().is_empty() {
+        resolved = PathBuf::new();
+    }
+    if path_has_git_segment(&resolved) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to follow overlay symlink into .git/ internals",
+        ));
+    }
+    Ok(resolved)
+}
+
+fn push_rel_components_front(queue: &mut VecDeque<OsString>, rel: &Path) -> std::io::Result<()> {
+    let mut segs = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => segs.push(seg.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "overlay path escapes worker workspace",
+                ));
+            }
+        }
+    }
+    for seg in segs.into_iter().rev() {
+        queue.push_front(seg);
+    }
+    Ok(())
+}
+
+/// Resolves a repository-relative path `rel` for reading against an `overlayfs` `upper_dir` and
+/// `repo_root` (`lowerdir`). Detects ancestor/leaf whiteouts and `user.overlay.opaque=y`
+/// directories so deleted subtrees never fall back to `repo_root`, and blocks symlinks inside
+/// `upper_dir` that escape `upper_dir` or target `.git/`.
+fn resolve_overlay_read_path(
+    repo_root: &Path,
+    upper_dir: &Path,
+    rel: &Path,
+) -> std::io::Result<PathBuf> {
+    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical_upper = fs::canonicalize(upper_dir).unwrap_or_else(|_| upper_dir.to_path_buf());
+    let mut queue = VecDeque::new();
+    push_rel_components_front(&mut queue, rel)?;
+    if queue.is_empty() {
+        return Ok(canonical_upper);
+    }
+
+    let mut current_rel = PathBuf::new();
+    let mut opaque_ancestor = is_overlay_opaque_directory(&canonical_upper);
+    let mut symlink_hops = 0usize;
+    let mut followed_symlink = false;
+
+    while let Some(comp) = queue.pop_front() {
+        let upper_cur = canonical_upper.join(&current_rel).join(&comp);
+        match fs::symlink_metadata(&upper_cur) {
+            Ok(meta) => {
+                if is_overlay_whiteout_file(&upper_cur) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "file deleted in worker workspace",
+                    ));
+                }
+                if meta.file_type().is_symlink() {
+                    symlink_hops += 1;
+                    if symlink_hops > MAX_OVERLAY_SYMLINK_HOPS {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "too many symlink levels in worker workspace",
+                        ));
+                    }
+                    let target = fs::read_link(&upper_cur)?;
+                    let resolved_rel =
+                        resolve_overlay_symlink_target(&canonical_upper, &current_rel, &target)?;
+                    push_rel_components_front(&mut queue, &resolved_rel)?;
+                    current_rel.clear();
+                    opaque_ancestor = is_overlay_opaque_directory(&canonical_upper);
+                    followed_symlink = true;
+                    continue;
+                }
+                if meta.is_dir() {
+                    if is_overlay_opaque_directory(&upper_cur) {
+                        opaque_ancestor = true;
+                    }
+                    current_rel.push(&comp);
+                } else {
+                    if !queue.is_empty() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "path traverses a non-directory entry in worker workspace",
+                        ));
+                    }
+                    let canonical_file = fs::canonicalize(&upper_cur)?;
+                    if !canonical_file.starts_with(&canonical_upper) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "resolved overlay file escapes worker workspace",
+                        ));
+                    }
+                    return Ok(canonical_file);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if opaque_ancestor {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "file deleted in worker workspace",
+                    ));
+                }
+                let mut full_rel = current_rel.join(&comp);
+                for rest in queue {
+                    full_rel.push(rest);
+                }
+                if followed_symlink && path_has_git_segment(&full_rel) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing to follow overlay symlink into .git/ internals",
+                    ));
+                }
+                let (_, lower_resolved) =
+                    resolve_target_path(&canonical_root, &full_rel).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+                    })?;
+                if !lower_resolved.starts_with(&canonical_root) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "resolved lower path escapes repository workspace",
+                    ));
+                }
+                if followed_symlink
+                    && lower_resolved
+                        .strip_prefix(&canonical_root)
+                        .is_ok_and(path_has_git_segment)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing to follow overlay symlink into .git/ internals",
+                    ));
+                }
+                return Ok(lower_resolved);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(canonical_upper.join(&current_rel))
+}
+
+/// Resolves a repository-relative path `rel` for writing strictly inside `upper_dir`.
+/// Rejects symlinks escaping `upper_dir` or targeting `.git/`, and replaces any ancestor whiteout
+/// node with an opaque directory (`user.overlay.opaque=y`) so deleted lowerdir files stay hidden.
+fn resolve_overlay_write_path(upper_dir: &Path, rel: &Path) -> std::io::Result<PathBuf> {
+    let canonical_upper = fs::canonicalize(upper_dir).unwrap_or_else(|_| upper_dir.to_path_buf());
+    let mut queue = VecDeque::new();
+    push_rel_components_front(&mut queue, rel)?;
+    if queue.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "write path must name a file inside worker workspace",
+        ));
+    }
+
+    let mut current_rel = PathBuf::new();
+    let mut symlink_hops = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
+        if comp == ".git" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to write inside .git/ internals",
+            ));
+        }
+        let upper_cur = canonical_upper.join(&current_rel).join(&comp);
+        let is_last = queue.is_empty();
+        match fs::symlink_metadata(&upper_cur) {
+            Ok(meta) => {
+                if is_overlay_whiteout_file(&upper_cur) {
+                    fs::remove_file(&upper_cur)?;
+                    if !is_last {
+                        fs::create_dir(&upper_cur)?;
+                        mark_overlay_opaque_directory(&upper_cur)?;
+                    }
+                    current_rel.push(&comp);
+                } else if meta.file_type().is_symlink() {
+                    symlink_hops += 1;
+                    if symlink_hops > MAX_OVERLAY_SYMLINK_HOPS {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "too many symlink levels in worker workspace",
+                        ));
+                    }
+                    let target = fs::read_link(&upper_cur)?;
+                    let resolved_rel =
+                        resolve_overlay_symlink_target(&canonical_upper, &current_rel, &target)?;
+                    if resolved_rel.as_os_str().is_empty() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "overlay symlink resolves to workspace root",
+                        ));
+                    }
+                    push_rel_components_front(&mut queue, &resolved_rel)?;
+                    current_rel.clear();
+                    continue;
+                } else if meta.is_dir() {
+                    if is_last {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::IsADirectory,
+                            "write target is a directory",
+                        ));
+                    }
+                    current_rel.push(&comp);
+                } else {
+                    if !is_last {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "write path parent is not a directory",
+                        ));
+                    }
+                    current_rel.push(&comp);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !is_last {
+                    fs::create_dir(&upper_cur)?;
+                }
+                current_rel.push(&comp);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let final_path = canonical_upper.join(&current_rel);
+    if let Some(parent) = final_path.parent() {
+        let canonical_parent = fs::canonicalize(parent)?;
+        if !canonical_parent.starts_with(&canonical_upper) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "write destination escapes worker workspace",
+            ));
+        }
+    }
+    Ok(final_path)
 }
 
 /// Resolves the preferred Unix interactive shell executable (`bash` when present, falling back to
@@ -2639,5 +2955,172 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn overlay_tools_block_upper_dir_symlink_escapes_and_respect_opaque_and_whiteout_ancestors()
+    {
+        use std::os::unix::fs::symlink;
+
+        let repo = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::write(repo.path().join(".git/config"), "[core]\n").unwrap();
+        fs::create_dir_all(repo.path().join("subdir")).unwrap();
+        fs::write(repo.path().join("subdir/old.rs"), "fn old() {}\n").unwrap();
+        let secret_file = outside.path().join("secret.txt");
+        fs::write(&secret_file, "top-secret-host-data\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(&upper_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+
+        // Symlinks in upper_dir pointing outside workspace or into `.git/`.
+        symlink(&secret_file, upper_dir.join("escape_file.txt")).unwrap();
+        symlink(outside.path(), upper_dir.join("escape_dir")).unwrap();
+        symlink(".git/config", upper_dir.join("git_link.txt")).unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir: upper_dir.clone(),
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        // read, view_image, edit, and write must all reject upper_dir symlink escapes without
+        // reading or mutating host files outside the overlay.
+        let r_file = exec
+            .read("escape_file.txt", None, None, &DenyAllAuthorizer)
+            .await;
+        assert!(r_file.is_error, "read through upper symlink must fail");
+        assert!(!r_file.content.contains("top-secret-host-data"));
+
+        let r_dir = exec
+            .read("escape_dir/secret.txt", None, None, &DenyAllAuthorizer)
+            .await;
+        assert!(r_dir.is_error, "read through upper dir symlink must fail");
+
+        let r_git = exec
+            .read("git_link.txt", None, None, &DenyAllAuthorizer)
+            .await;
+        assert!(r_git.is_error, "read through upper symlink into .git must fail");
+
+        let v_escape = exec
+            .view_image("escape_file.txt", &DenyAllAuthorizer)
+            .await;
+        assert!(v_escape.is_error, "view_image through upper symlink must fail");
+
+        let e_escape = exec
+            .edit(
+                "escape_file.txt",
+                "top-secret",
+                "tampered",
+                &DenyAllAuthorizer,
+            )
+            .await;
+        assert!(e_escape.is_error, "edit through upper symlink must fail");
+
+        let w_escape = exec
+            .write("escape_file.txt", "overwritten\n", &DenyAllAuthorizer)
+            .await;
+        assert!(w_escape.is_error, "write through upper symlink must fail");
+
+        let w_dir_escape = exec
+            .write("escape_dir/pwned.txt", "overwritten\n", &DenyAllAuthorizer)
+            .await;
+        assert!(
+            w_dir_escape.is_error,
+            "write through upper dir symlink must fail"
+        );
+        assert_eq!(
+            fs::read_to_string(&secret_file).unwrap(),
+            "top-secret-host-data\n",
+            "host file outside repo must remain untouched"
+        );
+        assert!(!outside.path().join("pwned.txt").exists());
+
+        // An opaque upper directory must block lowerdir fallback (preventing deleted file
+        // resurrection) while still allowing new files to be written and read inside it.
+        let upper_subdir = upper_dir.join("subdir");
+        fs::create_dir_all(&upper_subdir).unwrap();
+        mark_overlay_opaque_directory(&upper_subdir).unwrap();
+        let read_deleted = exec
+            .read("subdir/old.rs", None, None, &DenyAllAuthorizer)
+            .await;
+        assert!(
+            read_deleted.is_error,
+            "read under opaque upper dir must not resurrect lowerdir subdir/old.rs"
+        );
+        let write_new = exec
+            .write("subdir/new.rs", "fn fresh() {}\n", &DenyAllAuthorizer)
+            .await;
+        assert!(!write_new.is_error, "write under opaque upper dir failed: {}", write_new.content);
+        let read_new = exec
+            .read("subdir/new.rs", None, None, &DenyAllAuthorizer)
+            .await;
+        assert!(!read_new.is_error && read_new.content.contains("fn fresh()"));
+
+        // Live overlayfs test when userns overlayfs is supported on this host: `rm -rf subdir`
+        // creates an ancestor whiteout; `read`/`edit` must report deleted and `write` must
+        // replace the ancestor whiteout with an opaque dir without resurrecting `subdir/old.rs`.
+        if crate::workspace::OverlayfsBackend::is_available_for(repo.path()).is_ok() {
+            use crate::workspace::WorkspaceBackend as _;
+            let backend = crate::workspace::OverlayfsBackend;
+            let ws = backend.create_branch(repo.path(), 77).unwrap();
+            let mut live_exec = ws.tool_executor(logs.path().to_path_buf());
+            let rm_out = live_exec
+                .shell(
+                    "rm-subdir",
+                    "rm -rf subdir",
+                    None,
+                    Some(30),
+                    &AllowAllAuthorizer,
+                    ShellStreamHooks::default(),
+                )
+                .await;
+            assert!(!rm_out.is_error, "rm -rf subdir failed: {}", rm_out.content);
+
+            let read_after_rm = live_exec
+                .read("subdir/old.rs", None, None, &DenyAllAuthorizer)
+                .await;
+            assert!(
+                read_after_rm.is_error,
+                "read after rm -rf subdir must not fall back to lowerdir: {}",
+                read_after_rm.content
+            );
+
+            let write_after_rm = live_exec
+                .write("subdir/new.rs", "fn recreated() {}\n", &DenyAllAuthorizer)
+                .await;
+            assert!(
+                !write_after_rm.is_error,
+                "write after rm -rf subdir must replace ancestor whiteout with opaque dir: {}",
+                write_after_rm.content
+            );
+
+            let read_old_still_gone = live_exec
+                .read("subdir/old.rs", None, None, &DenyAllAuthorizer)
+                .await;
+            assert!(
+                read_old_still_gone.is_error,
+                "subdir/old.rs must stay deleted after writing subdir/new.rs"
+            );
+            let read_recreated = live_exec
+                .read("subdir/new.rs", None, None, &DenyAllAuthorizer)
+                .await;
+            assert!(!read_recreated.is_error && read_recreated.content.contains("fn recreated()"));
+        }
     }
 }

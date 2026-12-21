@@ -302,7 +302,7 @@ fn normalize_theme_key(raw: &str) -> String {
         .collect()
 }
 
-/// Persistent interactive TUI preferences stored under `$XDG_CONFIG_HOME/flare-code/config.toml`
+/// Persistent interactive TUI preferences stored under `~/.config/flare-code/config.toml`.
 /// (or `~/.config/flare-code/config.toml`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -404,23 +404,81 @@ impl TuiPreferences {
         Ok(())
     }
 
-    /// Atomically persists preferences to the default XDG user config path.
+    /// Atomically persists preferences to the default user config path (`~/.config/flare-code/config.toml`).
     pub fn save_default(&self) -> Result<(), String> {
         self.save_to(&default_tui_config_path())
     }
 }
 
-/// Resolves `$XDG_CONFIG_HOME/flare-code/config.toml` or `~/.config/flare-code/config.toml`.
-pub fn default_tui_config_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("flare-code").join("config.toml");
+#[cfg(unix)]
+fn validate_unix_home_path(raw: &std::ffi::OsStr) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+    let path = Path::new(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
     {
-        return PathBuf::from(home)
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+/// Resolves the Unix home directory from the system user database (`getpwuid_r`), falling back to
+/// validated `HOME` solely when the running UID has no passwd entry (matching Flare's documented
+/// environment-variable policy).
+#[cfg(unix)]
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    const MAX_PASSWD_BUFFER: usize = 1024 * 1024;
+    let uid = unsafe { libc::getuid() };
+    let mut capacity = 65_536usize;
+    loop {
+        let mut storage = vec![0u8; capacity];
+        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                record.as_mut_ptr(),
+                storage.as_mut_ptr().cast(),
+                storage.len(),
+                &mut result,
+            )
+        };
+        if status == libc::ERANGE && capacity < MAX_PASSWD_BUFFER {
+            capacity = (capacity * 2).min(MAX_PASSWD_BUFFER);
+            continue;
+        }
+        if status == 0 && !result.is_null() {
+            let dir_ptr = unsafe { (*result).pw_dir };
+            if !dir_ptr.is_null() {
+                let dir_bytes = unsafe { std::ffi::CStr::from_ptr(dir_ptr).to_bytes() };
+                if let Some(path) = validate_unix_home_path(std::ffi::OsStr::from_bytes(dir_bytes))
+                {
+                    return Some(path);
+                }
+            }
+            return None;
+        }
+        break;
+    }
+    std::env::var_os("HOME").and_then(|raw| validate_unix_home_path(&raw))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Resolves `~/.config/flare-code/config.toml` (falling back to the system temp directory if the
+/// user home directory cannot be resolved).
+pub fn default_tui_config_path() -> PathBuf {
+    if let Some(home) = user_home_dir() {
+        return home
             .join(".config")
             .join("flare-code")
             .join("config.toml");

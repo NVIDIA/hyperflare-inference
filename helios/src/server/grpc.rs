@@ -1090,10 +1090,77 @@ async fn run_session_loop(
                     match maybe_event {
                         Some(output) => {
                             let terminal = output.terminal;
-                            if !send_session_event(&out_tx, &mut sequence, output.event).await {
-                                if let Some(turn) = active_turn.take() {
-                                    turn.abort();
+                            let mut pending_event = Some(output.event);
+                            let mut keep_running = true;
+                            while let Some(event) = pending_event.take() {
+                                tokio::select! {
+                                    biased;
+                                    _ = shutdown.changed() => {
+                                        if *shutdown.borrow() {
+                                            if let Some(turn) = active_turn.take() {
+                                                turn.abort();
+                                            }
+                                            keep_running = false;
+                                        } else {
+                                            pending_event = Some(event);
+                                        }
+                                    }
+                                    maybe_client = inbound.next() => {
+                                        match maybe_client {
+                                            Some(Ok(msg)) => {
+                                                if matches!(
+                                                    msg.event,
+                                                    Some(session_client_event::Event::Cancel(_))
+                                                ) {
+                                                    if let Some(turn) = active_turn.take() {
+                                                        turn.abort();
+                                                    }
+                                                    // Drop the backpressured event from the cancelled turn.
+                                                    break;
+                                                }
+                                                if !handle_session_client_event(
+                                                    &state,
+                                                    msg,
+                                                    &out_tx,
+                                                    &mut sequence,
+                                                    &mut active_turn,
+                                                ).await {
+                                                    if let Some(turn) = active_turn.take() {
+                                                        turn.abort();
+                                                    }
+                                                    keep_running = false;
+                                                    break;
+                                                }
+                                                pending_event = Some(event);
+                                            }
+                                            Some(Err(_)) | None => {
+                                                if let Some(turn) = active_turn.take() {
+                                                    turn.abort();
+                                                }
+                                                keep_running = false;
+                                            }
+                                        }
+                                    }
+                                    permit = out_tx.reserve() => {
+                                        match permit {
+                                            Ok(permit) => {
+                                                sequence = sequence.saturating_add(1);
+                                                permit.send(Ok(SessionServerEvent {
+                                                    sequence,
+                                                    event: Some(event),
+                                                }));
+                                            }
+                                            Err(_) => {
+                                                if let Some(turn) = active_turn.take() {
+                                                    turn.abort();
+                                                }
+                                                keep_running = false;
+                                            }
+                                        }
+                                    }
                                 }
+                            }
+                            if !keep_running {
                                 break;
                             }
                             if terminal {
@@ -1227,6 +1294,34 @@ async fn emit_turn_error(
     terminal: bool,
 ) -> bool {
     emit_turn(tx, make_session_error(code, message), terminal).await
+}
+
+fn merge_assistant_continuation(
+    messages: &mut Vec<inference::Message>,
+    assistant: inference::Message,
+    continue_final_message: &str,
+) {
+    if !continue_final_message.is_empty()
+        && let Some(last) = messages.last_mut()
+        && last.role == inference::Role::Assistant
+    {
+        for part in assistant.parts {
+            match (last.parts.last_mut(), part) {
+                (Some(inference::Part::Text(existing)), inference::Part::Text(suffix)) => {
+                    existing.push_str(&suffix);
+                }
+                (
+                    Some(inference::Part::Reasoning(existing)),
+                    inference::Part::Reasoning(suffix),
+                ) => {
+                    existing.push_str(&suffix);
+                }
+                (_, other) => last.parts.push(other),
+            }
+        }
+        return;
+    }
+    messages.push(assistant);
 }
 
 fn assistant_message_from_output(blocks: &[output::Block]) -> Option<inference::Message> {
@@ -1939,7 +2034,11 @@ async fn run_session_turn(
                 };
 
                 if let Some(assistant) = assistant_message_from_output(&response_output.blocks) {
-                    messages.push(assistant);
+                    merge_assistant_continuation(
+                        &mut messages,
+                        assistant,
+                        &start.continue_final_message,
+                    );
                 }
 
                 let continuation_id = next_continuation_id(&state);
@@ -2093,5 +2192,61 @@ mod tests {
             convert_message(bad_tool).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
+    }
+
+    #[test]
+    fn merge_assistant_continuation_merges_into_trailing_assistant_message() {
+        let mut messages = vec![
+            inference::Message {
+                role: inference::Role::User,
+                parts: vec![inference::Part::Text("solve".into())],
+                phase: None,
+            },
+            inference::Message {
+                role: inference::Role::Assistant,
+                parts: vec![inference::Part::Reasoning("clean plan".into())],
+                phase: None,
+            },
+        ];
+        merge_assistant_continuation(
+            &mut messages,
+            inference::Message {
+                role: inference::Role::Assistant,
+                parts: vec![inference::Part::Text("answer".into())],
+                phase: None,
+            },
+            "content",
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].role, inference::Role::Assistant);
+        assert_eq!(messages[1].parts.len(), 2);
+        assert!(matches!(&messages[1].parts[0], inference::Part::Reasoning(r) if r == "clean plan"));
+        assert!(matches!(&messages[1].parts[1], inference::Part::Text(t) if t == "answer"));
+
+        // Continuing text concatenates directly into the trailing Text part.
+        merge_assistant_continuation(
+            &mut messages,
+            inference::Message {
+                role: inference::Role::Assistant,
+                parts: vec![inference::Part::Text(" suffix".into())],
+                phase: None,
+            },
+            "true",
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].parts.len(), 2);
+        assert!(matches!(&messages[1].parts[1], inference::Part::Text(t) if t == "answer suffix"));
+
+        // Empty continue_final_message keeps normal append semantics.
+        merge_assistant_continuation(
+            &mut messages,
+            inference::Message {
+                role: inference::Role::Assistant,
+                parts: vec![inference::Part::Text("next".into())],
+                phase: None,
+            },
+            "",
+        );
+        assert_eq!(messages.len(), 3);
     }
 }

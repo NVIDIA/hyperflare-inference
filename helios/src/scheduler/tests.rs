@@ -6299,6 +6299,7 @@ fn prefill_only_completes_with_zero_output_zero_age_price_and_publishes_anchor_f
             prefill_only: false,
             growable_output: false,
             preserve_message_anchor: true,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     assert_eq!(s.request(decode_handle).unwrap().reused_prompt_tokens(), 256);
@@ -6322,4 +6323,92 @@ fn prefill_only_completes_with_zero_output_zero_age_price_and_publishes_anchor_f
     assert_eq!(live_cached.phase, RequestPhase::Finishing);
     assert_eq!(live_cached.generated_tokens, 0);
     s.finish(cached_handle).unwrap();
+}
+
+#[test]
+fn prefill_only_promotes_endpoint_to_anchor_only_on_exact_full_prompt_hit() {
+    let mut s = scheduler(4, 32, 4);
+    let seed_prompt: Vec<u32> = vec![42u32; 64];
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&seed_prompt, &[]).unwrap();
+
+    // Publish an Endpoint checkpoint at 64 tokens.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    let p1 = s.pop_free_page().unwrap();
+    let s1 = s.free_snapshots.pop_first().unwrap();
+    let checkpoint_id = s
+        .cache
+        .publish_with_retention_and_cost(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![p1],
+                snapshot: StateSnapshot {
+                    id: s1,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            false,
+            crate::cache::CheckpointCost::default(),
+        )
+        .unwrap()
+        .id();
+    assert_eq!(
+        s.cache().checkpoint(checkpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Endpoint
+    );
+
+    // 1. A longer prefill_only request (128 tokens) that only partially hits the 64-token
+    //    Endpoint must NOT promote that interior Endpoint to Anchor on admission.
+    let mut extended_prompt = seed_prompt.clone();
+    extended_prompt.extend(std::iter::repeat_n(43u32, 64));
+    let partial = s
+        .admit(RequestSpec {
+            prompt: extended_prompt,
+            message_boundaries: vec![64],
+            conditioning: Vec::new(),
+            max_new_tokens: 0,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: true,
+            growable_output: false,
+            preserve_message_anchor: true,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(s.request(partial).unwrap().reused_prompt_tokens(), 64);
+    assert_eq!(
+        s.cache().checkpoint(checkpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Endpoint,
+        "partial prefix hit must not promote interior Endpoint to Anchor"
+    );
+    s.cancel(partial).unwrap();
+
+    // 2. An exact-length prefill_only request (64 tokens) hitting 100% of the cached Endpoint
+    //    MUST promote it to Anchor on admission.
+    let exact = s
+        .admit(RequestSpec {
+            prompt: seed_prompt,
+            message_boundaries: Vec::new(),
+            conditioning: Vec::new(),
+            max_new_tokens: 0,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: true,
+            growable_output: false,
+            preserve_message_anchor: true,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(s.request(exact).unwrap().reused_prompt_tokens(), 64);
+    assert_eq!(
+        s.cache().checkpoint(checkpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Anchor,
+        "full-prompt prefill_only hit must promote Endpoint to Anchor"
+    );
+    s.cancel(exact).unwrap();
 }

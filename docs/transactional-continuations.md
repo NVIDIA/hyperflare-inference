@@ -283,7 +283,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   `Esc` revert; persistent auto-approve-all safety override; default
   thinking-trace expansion; footer telemetry; live worker pane height;
   compaction threshold; and `AGENTS.md` loading, persisted in
-  `$XDG_CONFIG_HOME/flare-code/config.toml`), `Ctrl-T` thinking toggle, `LoopGuard`
+  `~/.config/flare-code/config.toml`), `Ctrl-T` thinking toggle, `LoopGuard`
   repetition recovery, and `85%` schema-constrained context compaction. Because
   committed rows belong to the terminal, `Ctrl-T` re-renders only rows that
   have not been committed yet. A `shell` card follows its live output tail

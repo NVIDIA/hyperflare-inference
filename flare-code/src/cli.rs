@@ -9,13 +9,11 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Write},
-    net::IpAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
 };
 
 use clap::{Args, Parser, Subcommand};
-use serde::Deserialize;
 use tokio::sync::watch;
 
 use crate::{
@@ -35,10 +33,6 @@ use crate::{
     about = "Native Rust coding agent for Flare ContinuationService servers"
 )]
 struct Cli {
-    /// Optional path to a Flare configuration file (reads `[server]` connection defaults if present).
-    #[arg(long, global = true)]
-    config: Option<PathBuf>,
-
     /// Explicit Flare server URL (skips loopback probe and mDNS discovery).
     #[arg(long, global = true)]
     url: Option<String>,
@@ -98,76 +92,34 @@ struct ExecArgs {
     prompt: String,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct FlareConfigSubset {
-    server: ServerConfigSubset,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct ServerConfigSubset {
-    host: Option<IpAddr>,
-    port: Option<u16>,
-    api_key: Option<String>,
-    api_key_file: Option<String>,
-}
-
-fn read_config_defaults(path: &Path) -> (Option<String>, Option<String>) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return (None, None);
-    };
-    let Ok(parsed) = toml::from_str::<FlareConfigSubset>(&raw) else {
-        return (None, None);
-    };
-    let url = parsed.server.port.map(|port| {
-        let host = match parsed.server.host {
-            Some(IpAddr::V4(v4)) if !v4.is_unspecified() => v4.to_string(),
-            Some(IpAddr::V6(v6)) if !v6.is_unspecified() => format!("[{v6}]"),
-            _ => "127.0.0.1".to_owned(),
-        };
-        format!("http://{host}:{port}")
-    });
-    let api_key = parsed
-        .server
-        .api_key
-        .filter(|k| !k.trim().is_empty())
-        .or_else(|| {
-            parsed
-                .server
-                .api_key_file
-                .as_deref()
-                .and_then(|file| fs::read_to_string(file).ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|k| !k.is_empty())
-        });
-    (url, api_key)
+/// Server connection defaults resolved once by `flare-cli` from `Configuration::load`
+/// (`~/.config/flare/config.toml` or `--config`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliServerDefaults {
+    pub server_url: Option<String>,
+    pub api_key: Option<String>,
 }
 
 fn build_harness_config(
     cli: &Cli,
+    defaults: &CliServerDefaults,
     resume_override: Option<String>,
 ) -> Result<HarnessConfig, String> {
     let repo_root = match &cli.repo {
         Some(path) => path.clone(),
         None => std::env::current_dir().map_err(|err| format!("failed to read cwd: {err}"))?,
     };
-    let (cfg_url, cfg_api_key) = cli
-        .config
-        .as_deref()
-        .map(read_config_defaults)
-        .unwrap_or((None, None));
 
     let mut config = HarnessConfig::new(repo_root);
-    config.server_url = cli.url.clone().or(cfg_url);
-    config.api_key = cli.api_key.clone().or(cfg_api_key);
+    config.server_url = cli.url.clone().or_else(|| defaults.server_url.clone());
+    config.api_key = cli.api_key.clone().or_else(|| defaults.api_key.clone());
     config.resume_session_id = resume_override.or_else(|| cli.resume.clone());
     config.allow_unsafe = cli.allow_unsafe;
     config.load_agents_md = !cli.no_agents_md;
     Ok(config)
 }
 
-async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
+async fn run_exec(cli: &Cli, defaults: &CliServerDefaults, args: &ExecArgs) -> ExitCode {
     let answer_format = if let Some(schema_path) = &args.output_schema {
         match fs::read_to_string(schema_path) {
             Ok(text) => AnswerFormat::JsonSchema(text),
@@ -194,7 +146,7 @@ async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
         AnswerFormat::None
     };
 
-    let config = match build_harness_config(cli, args.resume.clone()) {
+    let config = match build_harness_config(cli, defaults, args.resume.clone()) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("flare code: {err}");
@@ -268,8 +220,8 @@ async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
     }
 }
 
-async fn run_interactive(cli: &Cli) -> ExitCode {
-    let mut config = match build_harness_config(cli, None) {
+async fn run_interactive(cli: &Cli, defaults: &CliServerDefaults) -> ExitCode {
+    let mut config = match build_harness_config(cli, defaults, None) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("flare code: {err}");
@@ -360,28 +312,30 @@ async fn run_interactive(cli: &Cli) -> ExitCode {
     }
 }
 
-/// Builds the full `argv` passed to `flare code`, prepending `"flare code"` and forwarding any
-/// top-level `flare --config <PATH>` option.
-pub fn build_subcommand_argv(config: Option<&Path>, args: &[OsString]) -> Vec<OsString> {
-    let mut argv = Vec::with_capacity(args.len() + 3);
+/// Builds the full `argv` passed to `flare code`, prepending `"flare code"`.
+pub fn build_subcommand_argv(args: &[OsString]) -> Vec<OsString> {
+    let mut argv = Vec::with_capacity(args.len() + 1);
     argv.push(OsString::from("flare code"));
-    if let Some(path) = config {
-        argv.push(OsString::from("--config"));
-        argv.push(path.as_os_str().to_owned());
-    }
     argv.extend(args.iter().cloned());
     argv
 }
 
-/// Executes `flare code` in-process from an explicit `flare` top-level `--config` path and
-/// trailing subcommand arguments.
-pub fn run_for_flare_cli(config: Option<&Path>, args: &[OsString]) -> ExitCode {
-    let argv = build_subcommand_argv(config, args);
-    run_from_args(argv)
+/// Executes `flare code` in-process using server defaults already resolved by `flare-cli`.
+pub fn run_for_flare_cli(defaults: CliServerDefaults, args: &[OsString]) -> ExitCode {
+    let argv = build_subcommand_argv(args);
+    run_from_args_with_defaults(argv, defaults)
 }
 
 /// Parses CLI arguments and runs the interactive TUI or `exec` subcommand on a Tokio runtime.
 pub fn run_from_args<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    run_from_args_with_defaults(args, CliServerDefaults::default())
+}
+
+fn run_from_args_with_defaults<I, T>(args: I, defaults: CliServerDefaults) -> ExitCode
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -399,8 +353,8 @@ where
     };
     runtime.block_on(async move {
         match &cli.command {
-            Some(Commands::Exec(args)) => run_exec(&cli, args).await,
-            None => run_interactive(&cli).await,
+            Some(Commands::Exec(args)) => run_exec(&cli, &defaults, args).await,
+            None => run_interactive(&cli, &defaults).await,
         }
     })
 }
@@ -408,13 +362,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
-    fn clap_accepts_global_config_flag_and_exec_subcommand() {
+    fn clap_accepts_tui_and_exec_subcommand_flags() {
         let tui_cli = Cli::try_parse_from([
             "flare code",
-            "--config",
-            "/tmp/flare.toml",
             "--url",
             "http://127.0.0.1:8000",
             "--resume",
@@ -422,14 +375,12 @@ mod tests {
             "Inspect lib.rs",
         ])
         .expect("parse TUI args");
-        assert_eq!(tui_cli.config.as_deref(), Some(Path::new("/tmp/flare.toml")));
+        assert_eq!(tui_cli.url.as_deref(), Some("http://127.0.0.1:8000"));
         assert_eq!(tui_cli.resume.as_deref(), Some("s-123"));
         assert_eq!(tui_cli.prompt.as_deref(), Some("Inspect lib.rs"));
 
         let exec_cli = Cli::try_parse_from([
             "flare code",
-            "--config",
-            "/tmp/flare.toml",
             "exec",
             "--json",
             "--output-schema",
@@ -438,7 +389,6 @@ mod tests {
             "Fix tests",
         ])
         .expect("parse exec args");
-        assert_eq!(exec_cli.config.as_deref(), Some(Path::new("/tmp/flare.toml")));
         assert!(exec_cli.allow_unsafe);
         match exec_cli.command {
             Some(Commands::Exec(args)) => {
@@ -451,13 +401,13 @@ mod tests {
     }
 
     #[test]
-    fn build_subcommand_argv_prepends_config_and_preserves_trailing_args() {
-        let argv = build_subcommand_argv(
-            Some(Path::new("/tmp/flare.toml")),
-            &[OsString::from("exec"), OsString::from("--json"), OsString::from("hello")],
-        );
+    fn build_subcommand_argv_prepends_name_and_preserves_trailing_args() {
+        let argv = build_subcommand_argv(&[
+            OsString::from("exec"),
+            OsString::from("--json"),
+            OsString::from("hello"),
+        ]);
         let parsed = Cli::try_parse_from(&argv).expect("parse forwarded flare code argv");
-        assert_eq!(parsed.config.as_deref(), Some(Path::new("/tmp/flare.toml")));
         match parsed.command {
             Some(Commands::Exec(args)) => {
                 assert!(args.json);
@@ -468,34 +418,48 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_parse_optional_server_section_without_failing_on_unknown_fields() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let cfg = dir.path().join("config.toml");
-        fs::write(
-            &cfg,
-            r#"
-[server]
-host = "127.0.0.1"
-port = 8123
-api_key = "secret-key"
-unknown_future_field = true
+    fn resolved_defaults_fill_missing_cli_flags_while_explicit_flags_win() {
+        let defaults = CliServerDefaults {
+            server_url: Some("http://127.0.0.1:8123".into()),
+            api_key: Some("cfg-secret".into()),
+        };
 
-[memory]
-limit = "24 GiB"
-"#,
-        )
-        .unwrap();
-        let (url, key) = read_config_defaults(&cfg);
-        assert_eq!(url.as_deref(), Some("http://127.0.0.1:8123"));
-        assert_eq!(key.as_deref(), Some("secret-key"));
+        let inherited_cli =
+            Cli::try_parse_from(["flare code", "--repo", "/tmp/repo", "Inspect lib.rs"])
+                .expect("parse inherited args");
+        let inherited_cfg = build_harness_config(&inherited_cli, &defaults, None).unwrap();
+        assert_eq!(
+            inherited_cfg.server_url.as_deref(),
+            Some("http://127.0.0.1:8123")
+        );
+        assert_eq!(inherited_cfg.api_key.as_deref(), Some("cfg-secret"));
+
+        let explicit_cli = Cli::try_parse_from([
+            "flare code",
+            "--repo",
+            "/tmp/repo",
+            "--url",
+            "http://127.0.0.1:9000",
+            "--api-key",
+            "cli-secret",
+            "Inspect lib.rs",
+        ])
+        .expect("parse explicit args");
+        let explicit_cfg = build_harness_config(&explicit_cli, &defaults, None).unwrap();
+        assert_eq!(
+            explicit_cfg.server_url.as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
+        assert_eq!(explicit_cfg.api_key.as_deref(), Some("cli-secret"));
     }
 
     #[test]
     fn no_agents_md_flag_disables_repository_guidance_loading() {
+        let defaults = CliServerDefaults::default();
         let default_cli =
             Cli::try_parse_from(["flare code", "--repo", "/tmp/repo", "Inspect lib.rs"])
                 .expect("parse default args");
-        let default_cfg = build_harness_config(&default_cli, None).unwrap();
+        let default_cfg = build_harness_config(&default_cli, &defaults, None).unwrap();
         assert!(default_cfg.load_agents_md);
 
         let opt_out_cli = Cli::try_parse_from([
@@ -506,7 +470,7 @@ limit = "24 GiB"
             "Inspect lib.rs",
         ])
         .expect("parse opt-out args");
-        let opt_out_cfg = build_harness_config(&opt_out_cli, None).unwrap();
+        let opt_out_cfg = build_harness_config(&opt_out_cli, &defaults, None).unwrap();
         assert!(!opt_out_cfg.load_agents_md);
     }
 }
