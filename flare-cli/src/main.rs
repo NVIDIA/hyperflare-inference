@@ -1854,8 +1854,8 @@ mod tests {
         std::fs::write(&key_path, "secret-from-file\n").unwrap();
 
         let cfg = crate::config::Configuration::parse(&format!(
-            "[server]\nhost = \"0.0.0.0\"\nport = 8123\napi_key_file = \"{}\"\n",
-            key_path.display()
+            "[server]\nhost = \"0.0.0.0\"\nport = 8123\napi_key_file = {}\n",
+            toml::Value::String(key_path.display().to_string())
         ))
         .unwrap();
         let (url, key) = super::resolve_code_server_defaults(&cfg, home.path()).unwrap();
