@@ -762,27 +762,7 @@ fn resolve_server_sleep_wake(
     }
     #[cfg(not(feature = "runtime-core"))]
     {
-        if is_diffusion_only {
-            if raw_sleep_on_idle.is_some() && !sleep_from_config {
-                reject_for_diffusion(true, "sleep_on_idle_seconds")?;
-            }
-            if raw_wake_on_request == Some(true) && !wake_from_config {
-                reject_for_diffusion(true, "wake_on_request")?;
-            }
-            if raw_sleep_on_idle.is_some() {
-                eprintln!(
-                    "warning: ignoring [server] sleep_on_idle from host configuration for diffusion-only runtime"
-                );
-                return Ok((None, false));
-            }
-            if raw_wake_on_request == Some(true) {
-                eprintln!(
-                    "warning: ignoring [server] wake_on_request from host configuration for diffusion-only runtime"
-                );
-                return Ok((None, false));
-            }
-            return Ok((None, false));
-        }
+        let _ = (sleep_from_config, wake_from_config, is_diffusion_only);
         let wake = raw_wake_on_request.unwrap_or(raw_sleep_on_idle.is_some());
         Ok((raw_sleep_on_idle, wake))
     }
@@ -2037,21 +2017,34 @@ mod tests {
     }
 
     #[test]
-    fn diffusion_sleep_and_wake_skip_config_sources_and_reject_cli_sources() {
+    fn diffusion_sleep_and_wake_resolve_identically_across_sources() {
         let idle = Some(std::time::Duration::from_secs(300));
-        // Config-sourced sleep/wake (including implied wake) warn and skip on diffusion cores.
+        // Diffusion-only cores accept both config and CLI sleep/wake settings with implied wake
+        // unless explicitly disabled, matching non-diffusion cores.
         assert_eq!(
-            resolve_server_sleep_wake(idle, true, Some(true), true, true).unwrap(),
-            (None, false)
+            resolve_server_sleep_wake(idle, true, None, false, true).unwrap(),
+            (idle, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(idle, true, Some(false), true, true).unwrap(),
+            (idle, false)
         );
         assert_eq!(
             resolve_server_sleep_wake(None, false, Some(true), true, true).unwrap(),
-            (None, false)
+            (None, true)
         );
-        // Explicit CLI sleep or wake still fails closed on diffusion cores.
-        assert!(resolve_server_sleep_wake(idle, false, None, false, true).is_err());
-        assert!(resolve_server_sleep_wake(None, false, Some(true), false, true).is_err());
-        assert!(resolve_server_sleep_wake(idle, true, Some(true), false, true).is_err());
+        assert_eq!(
+            resolve_server_sleep_wake(idle, false, None, false, true).unwrap(),
+            (idle, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(None, false, Some(true), false, true).unwrap(),
+            (None, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(idle, true, Some(true), false, true).unwrap(),
+            (idle, true)
+        );
         // Non-diffusion cores keep implied wake unless explicitly disabled.
         assert_eq!(
             resolve_server_sleep_wake(idle, false, None, false, false).unwrap(),

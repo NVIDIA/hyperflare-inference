@@ -3916,4 +3916,169 @@ mod tests {
             "unexpected error message: {msg}"
         );
     }
+
+    #[tokio::test]
+    async fn audio_speech_idle_sleep_and_wake_on_request() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use std::sync::atomic::AtomicUsize;
+
+        struct AudioMockSleep {
+            sleep_calls: AtomicUsize,
+            wake_calls: AtomicUsize,
+            state: Mutex<SleepStatus>,
+        }
+        impl SleepController for AudioMockSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> SleepStatus {
+                *self.state.lock().unwrap()
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+                let mut s = self.state.lock().unwrap();
+                s.is_sleeping = true;
+                s.level = Some(level.as_u8());
+                s.reclaimed_bytes = 8u64 << 30;
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 8u64 << 30,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 8u64 << 30,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                self.wake_calls.fetch_add(1, Ordering::AcqRel);
+                let mut s = self.state.lock().unwrap();
+                *s = SleepStatus::default();
+                Ok(WakeOutcome {
+                    restored_bytes: 8u64 << 30,
+                })
+            }
+        }
+
+        let (manifest, config) = audio_speech_manifest_and_config(true, vec!["en"], false, false);
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let frontend = Arc::new(test_audio_frontend());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mock_cfg = Arc::new(Mutex::new(MockAudioConfig::default()));
+        let runtime = Arc::new(
+            ModelRuntime::start_with_executor(
+                manifest,
+                config,
+                8,
+                64,
+                frontend.clone(),
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| Ok(MockAudioExecutor::new(m, recorded, mock_cfg, 64)),
+            )
+            .unwrap(),
+        );
+        let mock_sleep = Arc::new(AudioMockSleep {
+            sleep_calls: AtomicUsize::new(0),
+            wake_calls: AtomicUsize::new(0),
+            state: Mutex::new(SleepStatus::default()),
+        });
+        runtime.attach_sleep_controller(mock_sleep.clone());
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-audio-wake-voices-{}-{}",
+            std::process::id(),
+            super::super::images::os_random_seed()
+        ));
+        let store = Arc::new(VoiceStore::new(dir.clone()).unwrap());
+        let served_names = vec!["tts-alias".to_owned()];
+        let response_model =
+            super::super::models::response_name(runtime.config(), &served_names).to_owned();
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar: None,
+            },
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            max_body_bytes: 256 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 4,
+            run: super::super::run_id(),
+            ids: AtomicU64::new(1),
+            api_key: None,
+            videos: None,
+            voice_store: Some(store),
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: served_names.clone(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: std::time::Instant::now(),
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: Some(std::time::Duration::from_millis(80)),
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: true,
+            last_activity_ms: AtomicU64::new(0),
+            shutdown_tx: shutdown_tx.clone(),
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        });
+        let idle_state = state.clone();
+        let idle_task = tokio::spawn(async move {
+            super::super::idle_sleep_loop(idle_state, std::time::Duration::from_millis(80)).await;
+        });
+        let app = super::super::router(state.clone(), &served_names, 256 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !runtime.sleep_status().is_sleeping && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(runtime.sleep_status().is_sleeping);
+        assert_eq!(mock_sleep.sleep_calls.load(Ordering::Acquire), 1);
+
+        let wav = make_wav(24_000, 1, 64, 0.25);
+        let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+        let body = serde_json::to_vec(&json!({
+            "model": "tts-alias",
+            "input": "hello",
+            "ref_audio": wav_b64,
+            "language": "en",
+            "response_format": "wav"
+        }))
+        .unwrap();
+        let (st, _, bytes) = http_call(
+            addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            &body,
+        )
+        .await;
+        assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&bytes));
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert_eq!(mock_sleep.wake_calls.load(Ordering::Acquire), 1);
+
+        let _ = shutdown_tx.send(true);
+        let _ = idle_task.await;
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

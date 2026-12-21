@@ -2757,6 +2757,19 @@ impl DiffusionRuntime {
         let _ = self.sleep_controller.set(controller);
     }
 
+    /// Whether a VMM sleep controller is attached to this runtime.
+    pub fn has_sleep_controller(&self) -> bool {
+        self.sleep_controller.get().is_some()
+    }
+
+    /// Preferred sleep level for this runtime's hardware topology (`Level2` on integrated GPUs,
+    /// `Level1` on discrete GPUs).
+    pub fn default_sleep_level(&self) -> SleepLevel {
+        self.sleep_controller
+            .get()
+            .map_or(SleepLevel::Level1, |c| c.default_sleep_level())
+    }
+
     /// Current VMM sleep state sampled without blocking the diffusion worker loop.
     pub fn sleep_status(&self) -> SleepStatus {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner())
@@ -6048,6 +6061,86 @@ pub(crate) mod tests {
                 Error::Admission(AdmissionError::Feature(_))
             ));
             let _ = runtime.close();
+        }
+    }
+
+    #[test]
+    fn diffusion_runtime_reports_sleep_controller_presence_and_default_sleep_level() {
+        struct IntegratedDiffusionSleep;
+        impl SleepController for IntegratedDiffusionSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> SleepStatus {
+                SleepStatus::default()
+            }
+            fn default_sleep_level(&self) -> SleepLevel {
+                SleepLevel::Level2
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 0,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                Ok(WakeOutcome { restored_bytes: 0 })
+            }
+        }
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+
+        // 1. Before attaching a controller: has_sleep_controller is false, default level is Level1.
+        //    After attaching a discrete controller (default Level1): has_sleep_controller is true.
+        {
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config.clone(),
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    ))
+                },
+            )
+            .unwrap();
+            assert!(!runtime.has_sleep_controller());
+            assert_eq!(runtime.default_sleep_level(), SleepLevel::Level1);
+            runtime.attach_sleep_controller(TestDiffusionSleep::new());
+            assert!(runtime.has_sleep_controller());
+            assert_eq!(runtime.default_sleep_level(), SleepLevel::Level1);
+            let shutdown = runtime.close();
+            assert!(shutdown.drained);
+        }
+
+        // 2. Integrated GPU controller reports Level2 as default_sleep_level().
+        {
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    ))
+                },
+            )
+            .unwrap();
+            runtime.attach_sleep_controller(Arc::new(IntegratedDiffusionSleep));
+            assert!(runtime.has_sleep_controller());
+            assert_eq!(runtime.default_sleep_level(), SleepLevel::Level2);
+            let shutdown = runtime.close();
+            assert!(shutdown.drained);
         }
     }
 }

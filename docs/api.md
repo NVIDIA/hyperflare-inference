@@ -981,15 +981,18 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   internally inside `DIFFUSION_ENCODE` while exposing guidance strength through
   declared `core_parameters` such as `guidance_scale`.
 - **Sleep and cache reset.** Both multimodal omni cores (`ServingRuntime::Text`)
-  and pure-diffusion cores (`ServingRuntime::Diffusion`) support `POST /v1/sleep`
-  and `POST /v1/wake_up`, draining in-flight diffusion steps and image
-  preprocessing before releasing VMM physical backing. When no VMM sleep
-  controller is attached, `POST /v1/sleep` returns HTTP 400 on both runtimes,
-  `POST /v1/wake_up` returns HTTP 400 on `ServingRuntime::Diffusion` and is an
-  idempotent HTTP 200 no-op (`restored_bytes: 0`) on `ServingRuntime::Text`,
-  and `GET /v1/sleep` remains a status query. `POST /v1/cache/reset` is
-  supported on multimodal omni cores and returns HTTP 400 on pure-diffusion
-  cores because they do not allocate a prefix KV cache.
+  and pure-diffusion cores (`ServingRuntime::Diffusion`) support `POST /v1/sleep`,
+  `POST /v1/wake_up`, `--sleep-on-idle`, `--sleep-on-idle-level`, and
+  `--wake-on-request`, draining in-flight diffusion steps, image preprocessing,
+  streaming image responses, and background video jobs before releasing VMM
+  physical backing and waking transparently on arriving `/v1/images/generations`,
+  `/v1/images/edits`, `/v1/videos`, and `/v1/audio/speech` requests. When no VMM
+  sleep controller is attached, `POST /v1/sleep` returns HTTP 400 on both
+  runtimes, `POST /v1/wake_up` returns HTTP 400 on `ServingRuntime::Diffusion`
+  and is an idempotent HTTP 200 no-op (`restored_bytes: 0`) on
+  `ServingRuntime::Text`, and `GET /v1/sleep` remains a status query.
+  `POST /v1/cache/reset` is supported on multimodal omni cores and returns HTTP
+  400 on pure-diffusion cores because they do not allocate a prefix KV cache.
 - **Scheduler policy.** Configuring `--scheduler-policy throughput` selects
   both `PolicyConfig::throughput()` for autoregressive text and
   `DiffusionPolicyConfig::throughput()` for iterative diffusion.

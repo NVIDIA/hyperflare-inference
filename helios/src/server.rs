@@ -315,14 +315,14 @@ impl ServingRuntime {
     fn has_sleep_controller(&self) -> bool {
         match self {
             Self::Text { model, .. } => model.has_sleep_controller(),
-            Self::Diffusion(_) => false,
+            Self::Diffusion(diffusion) => diffusion.has_sleep_controller(),
         }
     }
 
     fn default_sleep_level(&self) -> SleepLevel {
         match self {
             Self::Text { model, .. } => model.default_sleep_level(),
-            Self::Diffusion(_) => SleepLevel::Level1,
+            Self::Diffusion(diffusion) => diffusion.default_sleep_level(),
         }
     }
 
@@ -375,7 +375,7 @@ impl ServingRuntime {
 
 const GENERATED_WINDOW: Duration = Duration::from_secs(60);
 const GENERATED_SAMPLE_PERIOD: Duration = Duration::from_secs(5);
-struct HttpState {
+pub(crate) struct HttpState {
     first_response: Arc<latency::FirstResponseSamples>,
     log_to_stderr: bool,
     runtime: ServingRuntime,
@@ -837,9 +837,7 @@ impl Server {
                             sampler.sample_generated();
                         }
                     });
-                    if let Some(idle_timeout) = state.sleep_on_idle
-                        && !matches!(state.runtime, ServingRuntime::Diffusion(_))
-                    {
+                    if let Some(idle_timeout) = state.sleep_on_idle {
                         let idle_state = state.clone();
                         tokio::spawn(async move {
                             idle_sleep_loop(idle_state, idle_timeout).await;
@@ -1107,7 +1105,7 @@ impl Drop for Server {
 
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
-fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
+pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
     let tokenizer_names: Arc<[String]> = models::model_names(state.runtime.config(), served_names).into();
     let model_catalog = Arc::new(models::ModelCatalog::new(
         state.runtime.config(),
@@ -1475,7 +1473,7 @@ async fn wake_up_handler(
     }
 }
 
-async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
+pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     let poll = (idle_timeout / 4)
         .max(Duration::from_millis(25))
@@ -2090,6 +2088,55 @@ fn acquire_ingress(
     slots: &Arc<Semaphore>,
 ) -> std::result::Result<OwnedSemaphorePermit, IngressRejection> {
     acquire_ingress_checked(accepting, &AtomicBool::new(false), slots).map_err(|(err, _)| err)
+}
+
+#[cfg(test)]
+pub(crate) fn test_pure_diffusion_http_state(
+    runtime: Arc<DiffusionRuntime>,
+    capabilities: Arc<crate::model::CoreCapabilities>,
+    response_model: String,
+    sleep_on_idle: Option<Duration>,
+    sleep_on_idle_level: IdleSleepLevel,
+    wake_on_request: bool,
+    shutdown_tx: watch::Sender<bool>,
+) -> HttpState {
+    HttpState {
+        first_response: Arc::new(latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: ServingRuntime::Diffusion(runtime),
+        capabilities,
+        frontend: Arc::new(images::tests::raw_text_frontend()),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(2)),
+        ingress_slots: Arc::new(Semaphore::new(8)),
+        max_body_bytes: 1024 * 1024,
+        frontend_capacity: 2,
+        ingress_capacity: 8,
+        run: run_id(),
+        ids: AtomicU64::new(1),
+        api_key: None,
+        videos: None,
+        voice_store: None,
+        responses: Arc::new(responses::ResponseStore::default()),
+        continuations: Arc::new(continuations::ContinuationStore::default()),
+        served_names: Vec::new(),
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model,
+        started: Instant::now(),
+        generated: Mutex::new(VecDeque::new()),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle,
+        sleep_on_idle_level,
+        wake_on_request,
+        last_activity_ms: AtomicU64::new(0),
+        shutdown_tx,
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
+    }
 }
 
 #[cfg(test)]

@@ -351,12 +351,14 @@
     lifecycle tests, and the corresponding `designed, not implemented` marker
     in helios/model-contract.md is removed.
 
-[ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
-    for pure-diffusion runtimes (`ServingRuntime::Diffusion`) against a full
-    exported pure-diffusion core on Blackwell GPU hardware. `DiffusionRuntime`
-    drain, `SleepController` coordination, CPU/HTTP lifecycle coverage,
-    `live_cuda_vmm_pure_diffusion_runtime_sleep_wake_roundtrip`, and
-    `docs/api.md` updates are in place.
+[ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`,
+    `--sleep-on-idle`, and `--wake-on-request`) for pure-diffusion runtimes
+    (`ServingRuntime::Diffusion`) against a full exported pure-diffusion core on
+    Blackwell GPU hardware. `DiffusionRuntime` drain, `SleepController`
+    coordination, idle sleep and coalesced wake-on-request wiring, CPU/HTTP
+    lifecycle coverage, `live_cuda_vmm_pure_diffusion_runtime_sleep_wake_roundtrip`,
+    `live_cuda_vmm_pure_diffusion_http_idle_sleep_and_wake_on_request_roundtrip`,
+    and `docs/api.md` / `docs/cli-design.md` updates are in place.
 
 [x] Support cross-rank bulk output gathering and agreement for `OutputReadback`
     bindings with `rank_zero_only = false` on multi-rank deployments

@@ -351,17 +351,16 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 - **Idle sleep and wake-on-request.** `--sleep-on-idle DURATION|off`
   (`[server] sleep_on_idle`, default `off`) accepts `off` or a positive
   whole-second duration of at least `1s` (for example `5m`, `300s`, `1h`) and
-  puts a VMM-sleep-capable server to sleep automatically after that idle
-  duration with no active HTTP or WebSocket generation requests.
+  puts a VMM-sleep-capable server (autoregressive, multimodal, or
+  pure-diffusion) to sleep automatically after that idle duration with no
+  active HTTP, WebSocket, or background video generation requests.
   `--sleep-on-idle-level 1|2|auto` (`[server] sleep_on_idle_level`, default
   `auto`) selects level 2 on integrated unified-memory GPUs and level 1 on
   discrete GPUs. Enabling `--sleep-on-idle` (or `[server] sleep_on_idle`)
   implies `wake_on_request = true` by default unless `--no-wake-on-request` or
   `[server] wake_on_request = false` is explicitly set (used by Orbit
-  multi-standby GPU sharing). Explicit CLI `--sleep-on-idle` /
-  `--wake-on-request` fails on pure-diffusion runtimes; host-configured
-  `[server] sleep_on_idle` warns and skips on pure-diffusion cores. `flare orbit
-  run` forwards these flags to rank zero.
+  multi-standby GPU sharing). `flare orbit run` forwards these flags to rank
+  zero.
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,

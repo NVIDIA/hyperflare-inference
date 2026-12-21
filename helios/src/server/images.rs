@@ -904,6 +904,7 @@ pub(super) async fn generate(
 
     if decoded.stream {
         stream_response(
+            state.clone(),
             id,
             "image_generation",
             generations,
@@ -1845,6 +1846,7 @@ pub(super) async fn edit(
 
     if decoded.stream {
         stream_response(
+            state.clone(),
             id,
             "image_edit",
             generations,
@@ -1981,6 +1983,7 @@ async fn json_response(
 
 #[allow(clippy::too_many_arguments)]
 fn stream_response(
+    state: Arc<HttpState>,
     id: String,
     event_prefix: &'static str,
     generations: Vec<DiffusionGeneration>,
@@ -1990,9 +1993,25 @@ fn stream_response(
     ingress: Arc<OwnedSemaphorePermit>,
     extra_ingress: Option<OwnedSemaphorePermit>,
 ) -> Response {
+    struct StreamIngressGuard {
+        state: Arc<HttpState>,
+        _ingress: Arc<OwnedSemaphorePermit>,
+        _extra_ingress: Option<OwnedSemaphorePermit>,
+    }
+    impl Drop for StreamIngressGuard {
+        fn drop(&mut self) {
+            // Update activity strictly before permit fields drop so idle sleep
+            // measures from SSE completion or client disconnect.
+            self.state.touch_activity();
+        }
+    }
+
     let stream = async_stream::stream! {
-        let _ingress = ingress;
-        let _extra_ingress = extra_ingress;
+        let _guard = StreamIngressGuard {
+            state,
+            _ingress: ingress,
+            _extra_ingress: extra_ingress,
+        };
         let mut active: Vec<Option<DiffusionGeneration>> =
             generations.into_iter().map(Some).collect();
         let mut remaining = active.len();
@@ -2142,7 +2161,7 @@ async fn next_optional_generation_event(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         execution::GraphKind,
@@ -2167,7 +2186,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Semaphore, watch};
 
-    fn raw_text_frontend() -> Frontend {
+    pub(crate) fn raw_text_frontend() -> Frontend {
         let dir = std::env::temp_dir().join(format!(
             "flare-diffusion-test-tok-{}",
             os_random_seed()
@@ -2939,8 +2958,6 @@ mod tests {
             ("mtp_adaptive_verification_alpha", json!(0.25)),
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
-            ("sleep_on_idle_seconds", json!(60)),
-            ("wake_on_request", json!(true)),
         ] {
             let mut bad = base_config.clone();
             bad[key] = val;
@@ -2952,9 +2969,44 @@ mod tests {
                 "{key}: {err}"
             );
         }
+        // Sleep-on-idle and wake-on-request load cleanly for diffusion-only cores.
+        let mut idle_cfg = base_config.clone();
+        idle_cfg["sleep_on_idle_seconds"] = json!(60);
+        idle_cfg["sleep_on_idle_level"] = json!("auto");
+        let loaded_idle = crate::server::Bootstrap::load(&idle_cfg.to_string(), &manifest).unwrap();
+        assert_eq!(
+            loaded_idle.server.sleep_on_idle,
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert_eq!(
+            loaded_idle.server.sleep_on_idle_level,
+            crate::execution::IdleSleepLevel::Auto
+        );
+        assert!(loaded_idle.server.wake_on_request);
+
+        let mut opt_out_cfg = idle_cfg.clone();
+        opt_out_cfg["wake_on_request"] = json!(false);
+        let loaded_opt_out =
+            crate::server::Bootstrap::load(&opt_out_cfg.to_string(), &manifest).unwrap();
+        assert_eq!(
+            loaded_opt_out.server.sleep_on_idle,
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert!(!loaded_opt_out.server.wake_on_request);
+
+        let mut wake_only = base_config.clone();
+        wake_only["wake_on_request"] = json!(true);
+        let loaded_wake_only =
+            crate::server::Bootstrap::load(&wake_only.to_string(), &manifest).unwrap();
+        assert_eq!(loaded_wake_only.server.sleep_on_idle, None);
+        assert!(loaded_wake_only.server.wake_on_request);
+
         let mut wake_false = base_config.clone();
         wake_false["wake_on_request"] = json!(false);
-        assert!(crate::server::Bootstrap::load(&wake_false.to_string(), &manifest).is_ok());
+        let loaded_wake_false =
+            crate::server::Bootstrap::load(&wake_false.to_string(), &manifest).unwrap();
+        assert_eq!(loaded_wake_false.server.sleep_on_idle, None);
+        assert!(!loaded_wake_false.server.wake_on_request);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7294,6 +7346,575 @@ mod tests {
             String::from_utf8_lossy(&post_rt_bytes)
         );
 
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn pure_diffusion_idle_sleep_and_coalesced_wake_on_request_for_images_and_edits() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use crate::frontend::{
+            FrontendAssets, FrontendSettings, PromptEncoder, TokenizerSettings,
+            images::{ImageLimits, ImageProcessor, ImageSettings, QwenImageSettings},
+        };
+        use crate::server::diffusion_runtime::{
+            DiffusionRuntime,
+            tests::{MockDiffusionExecutor, test_diffusion_vision_manifest_and_config},
+        };
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct IntegratedCoalescedDiffusionSleep {
+            sleep_levels: Mutex<Vec<u8>>,
+            wake_calls: AtomicUsize,
+            state: Mutex<SleepStatus>,
+        }
+        impl SleepController for IntegratedCoalescedDiffusionSleep {
+            fn validate(&self, level: SleepLevel) -> Result<()> {
+                if level == SleepLevel::Level1 {
+                    return Err(Error::admission(
+                        AdmissionError::Feature,
+                        "level-1 sleep unsupported on integrated GPU",
+                    ));
+                }
+                Ok(())
+            }
+            fn status(&self) -> SleepStatus {
+                *self.state.lock().unwrap()
+            }
+            fn default_sleep_level(&self) -> SleepLevel {
+                SleepLevel::Level2
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                self.sleep_levels.lock().unwrap().push(level.as_u8());
+                let mut s = self.state.lock().unwrap();
+                s.is_sleeping = true;
+                s.level = Some(level.as_u8());
+                s.reclaimed_bytes = 24u64 << 30;
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 24u64 << 30,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                self.wake_calls.fetch_add(1, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(40));
+                let mut s = self.state.lock().unwrap();
+                if !s.is_sleeping {
+                    return Ok(WakeOutcome { restored_bytes: 0 });
+                }
+                *s = SleepStatus::default();
+                Ok(WakeOutcome {
+                    restored_bytes: 24u64 << 30,
+                })
+            }
+        }
+
+        let vocab: tokenizers::models::bpe::Vocab = (0u32..128)
+            .map(|b| {
+                let ch = match b {
+                    33..=126 => char::from_u32(b).unwrap(),
+                    0..=32 => char::from_u32(256 + b).unwrap(),
+                    _ => char::from_u32(256 + 33).unwrap(),
+                };
+                (ch.to_string(), b)
+            })
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+            .add_special_tokens([
+                tokenizers::AddedToken::from("<|vision_start|>", true),
+                tokenizers::AddedToken::from("<|vision_end|>", true),
+                tokenizers::AddedToken::from("<|image_pad|>", true),
+                tokenizers::AddedToken::from("<|video_pad|>", true),
+            ])
+            .unwrap();
+        let image_pad_id = tokenizer.token_to_id("<|image_pad|>").unwrap();
+        let video_pad_id = tokenizer.token_to_id("<|video_pad|>").unwrap();
+        let vocab_size = tokenizer.get_vocab_size(true);
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-diff-idle-wake-{}",
+            os_random_seed()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        let tpl_path = dir.join("chat_template.jinja");
+        let raw_tok = tokenizer.to_string(false).unwrap().into_bytes();
+        let raw_tpl = concat!(
+            "{% for m in messages %}",
+            "{% if m.content is string %}{{ m.content }}",
+            "{% else %}{% for p in m.content %}",
+            "{% if p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>",
+            "{% elif p.type == 'text' %}{{ p.text }}{% endif %}",
+            "{% endfor %}{% endif %}",
+            "{% endfor %}",
+        )
+        .as_bytes();
+        std::fs::write(&tok_path, &raw_tok).unwrap();
+        std::fs::write(&tpl_path, raw_tpl).unwrap();
+
+        let qwen_image_settings = QwenImageSettings {
+            min_pixels: 1024,
+            max_pixels: 16_777_216,
+            position_side: 48,
+            image_token_id: image_pad_id,
+            video_token_id: video_pad_id,
+        };
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            image_placeholder_token_id: None,
+            tokenizer: TokenizerSettings::default(),
+            eos_token_ids: Vec::new(),
+            template_encoding: crate::frontend::TemplateEncoding::default(),
+            image: Some(ImageSettings::Qwen(qwen_image_settings.clone())),
+        };
+        let frontend = Frontend::load_with_settings_unmarked(
+            FrontendAssets {
+                tokenizer: crate::frontend::Asset {
+                    path: tok_path,
+                    sha256: format!("{:x}", Sha256::digest(&raw_tok)),
+                    range: None,
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: Some(crate::frontend::Asset {
+                    path: tpl_path,
+                    sha256: format!("{:x}", Sha256::digest(raw_tpl)),
+                    range: None,
+                }),
+            },
+            Map::new(),
+            &settings,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (manifest, config) =
+            test_diffusion_vision_manifest_and_config(1, Vec::new(), image_pad_id, vocab_size);
+        let declared =
+            crate::model::declared_control_tokens(&frontend, &config.contract.frontend).unwrap();
+        let frontend = Arc::new(frontend.with_controls(declared));
+        let image_processor = Arc::new(
+            ImageProcessor::load(
+                ImageSettings::Qwen(qwen_image_settings),
+                ImageLimits::for_vision(&config.contract.vision, config.limits.max_sequence_tokens)
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                16,
+                64,
+                DiffusionPolicyConfig::default(),
+                move || Ok(MockDiffusionExecutor::new(exec_manifest, Arc::new(pattern_rgb))),
+            )
+            .unwrap(),
+        );
+        let mock_sleep = Arc::new(IntegratedCoalescedDiffusionSleep {
+            sleep_levels: Mutex::new(Vec::new()),
+            wake_calls: AtomicUsize::new(0),
+            state: Mutex::new(SleepStatus::default()),
+        });
+        runtime.attach_sleep_controller(mock_sleep.clone());
+
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let response_model = runtime.config().model_id.clone();
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: Some(image_processor),
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 4 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: Some(Duration::from_millis(80)),
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: true,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: shutdown_tx.clone(),
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        });
+
+        let idle_state = state.clone();
+        let idle_task = tokio::spawn(async move {
+            crate::server::idle_sleep_loop(idle_state, Duration::from_millis(80)).await;
+        });
+
+        let app = router(state.clone(), &[], 4 * 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. idle_sleep_loop resolves Auto -> Level2 via DiffusionRuntime::default_sleep_level().
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !runtime.sleep_status().is_sleeping && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            runtime.sleep_status().is_sleeping,
+            "pure-diffusion idle_sleep_loop must sleep after idle timeout"
+        );
+        assert_eq!(runtime.sleep_status().level, Some(2));
+        assert_eq!(*mock_sleep.sleep_levels.lock().unwrap(), vec![2]);
+
+        let (health_status, _, health_bytes) = send_json(addr, "GET", "/health", None).await;
+        assert_eq!(health_status, StatusCode::OK);
+        let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
+        assert_eq!(health_json, json!({"status": "sleeping", "level": 2}));
+
+        // 2. Two concurrent POST /v1/images/generations coalesce onto a single wake_up().
+        let body_a = json!({
+            "prompt": "sunlit mesa",
+            "size": "16x16",
+            "num_inference_steps": 2,
+            "seed": 31
+        });
+        let body_b = json!({
+            "prompt": "night harbor",
+            "size": "16x16",
+            "num_inference_steps": 2,
+            "seed": 32
+        });
+        let ((st_a, _, bytes_a), (st_b, _, bytes_b)) = tokio::join!(
+            send_json(addr, "POST", "/v1/images/generations", Some(body_a)),
+            send_json(addr, "POST", "/v1/images/generations", Some(body_b)),
+        );
+        assert_eq!(st_a, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes_a));
+        assert_eq!(st_b, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes_b));
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert_eq!(
+            mock_sleep.wake_calls.load(Ordering::Acquire),
+            1,
+            "concurrent diffusion requests must coalesce onto one wake_up() call"
+        );
+
+        // 3. After idling back to sleep, POST /v1/images/edits wakes transparently and succeeds.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !runtime.sleep_status().is_sleeping && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(runtime.sleep_status().is_sleeping);
+        let landscape_png =
+            encode_image_bytes(64, 32, 3, &pattern_rgb(64, 32, 3), OutputFormat::Png, 90).unwrap();
+        let landscape_b64 = base64::engine::general_purpose::STANDARD.encode(&landscape_png);
+        let (edit_st, _, edit_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/edits",
+            Some(json!({
+                "prompt": "charcoal sketch",
+                "image": format!("data:image/png;base64,{landscape_b64}"),
+                "num_inference_steps": 2,
+                "seed": 33
+            })),
+        )
+        .await;
+        assert_eq!(
+            edit_st,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&edit_bytes)
+        );
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert_eq!(mock_sleep.wake_calls.load(Ordering::Acquire), 2);
+
+        // 4. Explicit operator pause_admission() must NOT be bypassed by wake_on_request.
+        *state.accepting.lock().unwrap() = false;
+        state.sleep_paused_admission.store(false, Ordering::Release);
+        let (paused_st, _, paused_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "blocked",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 34
+            })),
+        )
+        .await;
+        assert_eq!(
+            paused_st,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&paused_bytes)
+        );
+        assert!(
+            String::from_utf8_lossy(&paused_bytes).contains("paused"),
+            "{}",
+            String::from_utf8_lossy(&paused_bytes)
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = idle_task.await;
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn pure_diffusion_idle_sleep_respects_wake_opt_out_and_active_sse_stream() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use crate::server::diffusion_runtime::{
+            DiffusionRuntime,
+            tests::{MockDiffusionExecutor, test_diffusion_manifest_and_config},
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct TrackingDiffusionSleep {
+            sleep_calls: AtomicUsize,
+            wake_calls: AtomicUsize,
+            state: Mutex<SleepStatus>,
+        }
+        impl SleepController for TrackingDiffusionSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> SleepStatus {
+                *self.state.lock().unwrap()
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+                let mut s = self.state.lock().unwrap();
+                s.is_sleeping = true;
+                s.level = Some(level.as_u8());
+                s.reclaimed_bytes = 16u64 << 30;
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 16u64 << 30,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 16u64 << 30,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                self.wake_calls.fetch_add(1, Ordering::AcqRel);
+                let mut s = self.state.lock().unwrap();
+                *s = SleepStatus::default();
+                Ok(WakeOutcome {
+                    restored_bytes: 16u64 << 30,
+                })
+            }
+        }
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let denoise_gate = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let gate_exec = denoise_gate.clone();
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec =
+                        MockDiffusionExecutor::new(exec_manifest, Arc::new(pattern_rgb));
+                    exec.recorded = recorded_exec;
+                    exec.hold_gates
+                        .insert(GraphKind::DiffusionDenoise, gate_exec);
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        let mock_sleep = Arc::new(TrackingDiffusionSleep {
+            sleep_calls: AtomicUsize::new(0),
+            wake_calls: AtomicUsize::new(0),
+            state: Mutex::new(SleepStatus::default()),
+        });
+        runtime.attach_sleep_controller(mock_sleep.clone());
+
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let response_model = runtime.config().model_id.clone();
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend: Arc::new(raw_text_frontend()),
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: Some(Duration::from_millis(80)),
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: shutdown_tx.clone(),
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        });
+
+        let idle_state = state.clone();
+        let idle_task = tokio::spawn(async move {
+            crate::server::idle_sleep_loop(idle_state, Duration::from_millis(80)).await;
+        });
+
+        let app = router(state.clone(), &[], 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Active SSE image generation holds its ingress permit and prevents idle sleep.
+        let sse_req = tokio::spawn(async move {
+            send_json(
+                addr,
+                "POST",
+                "/v1/images/generations",
+                Some(json!({
+                    "prompt": "long sse render",
+                    "size": "16x16",
+                    "num_inference_steps": 2,
+                    "seed": 41,
+                    "stream": true
+                })),
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == GraphKind::DiffusionDenoise)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            !runtime.sleep_status().is_sleeping,
+            "idle sleep must not trigger while an SSE image generation stream is active"
+        );
+        assert_eq!(mock_sleep.sleep_calls.load(Ordering::Acquire), 0);
+
+        // Release SSE generation -> stream finishes -> server auto-sleeps at Level 1.
+        denoise_gate.store(true, Ordering::Release);
+        let (sse_status, _, sse_body) = sse_req.await.unwrap();
+        assert_eq!(sse_status, StatusCode::OK);
+        assert!(
+            String::from_utf8_lossy(&sse_body).contains("image_generation.completed"),
+            "{}",
+            String::from_utf8_lossy(&sse_body)
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !runtime.sleep_status().is_sleeping && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(runtime.sleep_status().is_sleeping);
+        assert_eq!(runtime.sleep_status().level, Some(1));
+
+        // 2. With wake_on_request = false, arriving image request returns 503 without waking.
+        let (rej_status, _, rej_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "rejected while asleep",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 42
+            })),
+        )
+        .await;
+        assert_eq!(rej_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            String::from_utf8_lossy(&rej_bytes).contains("server is sleeping"),
+            "{}",
+            String::from_utf8_lossy(&rej_bytes)
+        );
+        assert_eq!(mock_sleep.wake_calls.load(Ordering::Acquire), 0);
+
+        // 3. Explicit POST /v1/wake_up resumes serving.
+        let (wake_st, _, wake_bytes) = send_json(addr, "POST", "/v1/wake_up", None).await;
+        assert_eq!(wake_st, StatusCode::OK, "{}", String::from_utf8_lossy(&wake_bytes));
+        assert_eq!(mock_sleep.wake_calls.load(Ordering::Acquire), 1);
+        let (ok_st, _, ok_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "post manual wake",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 43
+            })),
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK, "{}", String::from_utf8_lossy(&ok_bytes));
+
+        let _ = shutdown_tx.send(true);
+        let _ = idle_task.await;
         serving.abort();
         let shutdown = runtime.close();
         assert!(shutdown.drained);

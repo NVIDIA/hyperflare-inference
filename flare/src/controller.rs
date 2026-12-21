@@ -4150,9 +4150,13 @@ mod download_root_workflow_tests {
         let plan = resolve_from_config(&opt_out_json, false);
         assert_eq!(plan.sleep_on_idle, Some(Duration::from_secs(300)));
         assert!(!plan.wake_on_request);
+        let diff_opt_out = resolve_from_config(&opt_out_json, true);
+        assert_eq!(diff_opt_out.sleep_on_idle, Some(Duration::from_secs(300)));
+        assert!(!diff_opt_out.wake_on_request);
+        assert!(diff_opt_out.warning.is_none());
 
-        // Omitted `wake_on_request` alongside `sleep_on_idle = "5m"` enables wake on text cores
-        // and warns/ignores on diffusion cores without failing startup.
+        // Omitted `wake_on_request` alongside `sleep_on_idle = "5m"` enables wake on both text
+        // and diffusion-only cores without warnings.
         let coupled_cfg = Configuration::parse("[server]\nsleep_on_idle = '5m'\n").unwrap();
         let coupled_settings =
             Settings::resolve(coupled_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
@@ -4162,9 +4166,9 @@ mod download_root_workflow_tests {
         assert_eq!(text_plan.sleep_on_idle, Some(Duration::from_secs(300)));
         assert!(text_plan.wake_on_request);
         let diff_plan = resolve_from_config(&coupled_json, true);
-        assert_eq!(diff_plan.sleep_on_idle, None);
-        assert!(!diff_plan.wake_on_request);
-        assert!(diff_plan.warning.is_some());
+        assert_eq!(diff_plan.sleep_on_idle, Some(Duration::from_secs(300)));
+        assert!(diff_plan.wake_on_request);
+        assert!(diff_plan.warning.is_none());
 
         // Empty config leaves both keys unset.
         let empty_settings = Settings::resolve(

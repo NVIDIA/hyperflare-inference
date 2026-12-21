@@ -1074,8 +1074,7 @@ pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPla
     })
 }
 
-/// Origin of a serving setting so diffusion/zero-KV cores distinguish explicit CLI flags from
-/// host `config.toml` defaults.
+/// Origin of a serving setting (default, host `config.toml`, or explicit CLI flag).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingSource {
     Default,
@@ -1093,51 +1092,14 @@ pub struct SleepWakePlan {
 
 /// Resolve `--sleep-on-idle` and `--[no-]wake-on-request`:
 /// - Enabling idle sleep implies `wake_on_request = true` unless explicitly disabled.
-/// - On diffusion-only cores, explicit CLI flags error, whereas host `config.toml` settings
-///   warn and skip cleanly.
+/// - Applies uniformly to autoregressive, multimodal, and diffusion-only cores.
 pub fn resolve_sleep_wake(
     sleep_on_idle: Option<Duration>,
-    sleep_source: SettingSource,
+    _sleep_source: SettingSource,
     explicit_wake: Option<bool>,
-    wake_source: SettingSource,
-    is_diffusion_only: bool,
+    _wake_source: SettingSource,
+    _is_diffusion_only: bool,
 ) -> Result<SleepWakePlan, String> {
-    if is_diffusion_only {
-        if sleep_on_idle.is_some() && sleep_source == SettingSource::Cli {
-            return Err(
-                "sleep_on_idle_seconds is not supported for diffusion-only runtimes".into(),
-            );
-        }
-        if explicit_wake == Some(true) && wake_source == SettingSource::Cli {
-            return Err("wake_on_request is not supported for diffusion-only runtimes".into());
-        }
-        if sleep_on_idle.is_some() {
-            return Ok(SleepWakePlan {
-                sleep_on_idle: None,
-                wake_on_request: false,
-                warning: Some(
-                    "ignoring [server] sleep_on_idle from host configuration for diffusion-only runtime"
-                        .into(),
-                ),
-            });
-        }
-        if explicit_wake == Some(true) {
-            return Ok(SleepWakePlan {
-                sleep_on_idle: None,
-                wake_on_request: false,
-                warning: Some(
-                    "ignoring [server] wake_on_request from host configuration for diffusion-only runtime"
-                        .into(),
-                ),
-            });
-        }
-        return Ok(SleepWakePlan {
-            sleep_on_idle: None,
-            wake_on_request: false,
-            warning: None,
-        });
-    }
-
     let wake_on_request = match (sleep_on_idle.is_some(), explicit_wake) {
         (true, Some(explicit)) => explicit,
         (true, None) => true,
@@ -1979,37 +1941,55 @@ mod tests {
     }
 
     #[test]
-    fn diffusion_core_skips_config_sleep_with_warning_but_rejects_cli_sleep() {
+    fn diffusion_core_resolves_sleep_and_wake_identically_to_text_cores() {
+        let idle = Some(Duration::from_secs(300));
         let from_config = resolve_sleep_wake(
-            Some(Duration::from_secs(300)),
+            idle,
             SettingSource::Config,
             None,
             SettingSource::Default,
             true,
         )
         .unwrap();
-        assert!(from_config.sleep_on_idle.is_none());
-        assert!(!from_config.wake_on_request);
-        assert!(from_config.warning.is_some());
+        assert_eq!(from_config.sleep_on_idle, idle);
+        assert!(from_config.wake_on_request);
+        assert!(from_config.warning.is_none());
 
         let from_cli = resolve_sleep_wake(
-            Some(Duration::from_secs(300)),
+            idle,
             SettingSource::Cli,
             None,
             SettingSource::Default,
             true,
-        );
-        assert!(from_cli.is_err());
+        )
+        .unwrap();
+        assert_eq!(from_cli.sleep_on_idle, idle);
+        assert!(from_cli.wake_on_request);
+        assert!(from_cli.warning.is_none());
 
-        // Explicit CLI `--wake-on-request` still errors even if `sleep_on_idle` came from config.
-        let mixed = resolve_sleep_wake(
-            Some(Duration::from_secs(300)),
-            SettingSource::Config,
+        let opt_out = resolve_sleep_wake(
+            idle,
+            SettingSource::Cli,
+            Some(false),
+            SettingSource::Cli,
+            true,
+        )
+        .unwrap();
+        assert_eq!(opt_out.sleep_on_idle, idle);
+        assert!(!opt_out.wake_on_request);
+        assert!(opt_out.warning.is_none());
+
+        let wake_only = resolve_sleep_wake(
+            None,
+            SettingSource::Default,
             Some(true),
             SettingSource::Cli,
             true,
-        );
-        assert!(mixed.is_err());
+        )
+        .unwrap();
+        assert_eq!(wake_only.sleep_on_idle, None);
+        assert!(wake_only.wake_on_request);
+        assert!(wake_only.warning.is_none());
     }
 
     // -------------------------------------------------------------------------
