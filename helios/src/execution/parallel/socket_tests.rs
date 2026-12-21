@@ -111,6 +111,7 @@ struct EngineState {
     ready_completions: VecDeque<FrameCompletion>,
     tuning_runs: Vec<usize>,
     wake_tuning_runs: Vec<usize>,
+    wake_tuning_deadlines: Vec<Instant>,
     wake_tuning_barrier: Option<Arc<TimedBarrier>>,
     wake_tuning_events: Option<Arc<Mutex<Vec<String>>>>,
     wake_tuning_rank_label: &'static str,
@@ -512,6 +513,7 @@ impl ParallelRankEngine for MockEngine {
         let (barrier, events, rank_label, failure) = {
             let mut state = self.control.state.lock().unwrap();
             state.wake_tuning_runs.push(index);
+            state.wake_tuning_deadlines.push(deadline);
             (
                 state.wake_tuning_barrier.clone(),
                 state.wake_tuning_events.clone(),
@@ -2004,7 +2006,8 @@ fn peer_rank_async_transfer_fault_aborts_before_sending_complete() {
     use crate::execution::AsyncTransferHealth;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    let manifest0 = pipelined_manifest();
+    let mut manifest0 = pipelined_manifest();
+    manifest0.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
     let mut manifest1 = pipelined_manifest();
     let peer_fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
     let peer_fault_reader = peer_fault.clone();
@@ -3359,6 +3362,10 @@ fn multi_host_async_transfers_wake_splits_vmm_barrier_and_concurrent_tune_replay
         fn status(&self) -> SleepStatus {
             *self.status.lock().unwrap()
         }
+
+        fn defers_wake_tuning(&self) -> bool {
+            true
+        }
     }
 
     let manifest = two_graph_async_transfer_tuning_manifest();
@@ -3549,6 +3556,9 @@ fn multi_host_async_transfers_wake_tuning_failure_propagates_and_handles_drained
         fn status(&self) -> SleepStatus {
             *self.0.lock().unwrap()
         }
+        fn defers_wake_tuning(&self) -> bool {
+            true
+        }
     }
 
     // 1. Drained vs undrained peer wake-tuning failure:
@@ -3608,7 +3618,10 @@ fn multi_host_async_transfers_wake_tuning_failure_propagates_and_handles_drained
         assert!(!shutdown1.drained && shutdown1.error.is_some());
         let peer_state = peer_ctrl.state.lock().unwrap();
         if undrained {
-            assert_eq!(peer_state.close_calls, 0);
+            assert_eq!(
+                peer_state.close_calls, 0,
+                "peer must exit to abandon immediately when wake tuning fails undrained"
+            );
             assert_eq!(peer_state.abandon_calls, 1);
             assert!(
                 shutdown1
@@ -3727,6 +3740,9 @@ fn multi_host_async_transfers_partial_sleep_fails_closed_without_waking_subset()
         fn status(&self) -> SleepStatus {
             *self.status.lock().unwrap()
         }
+        fn defers_wake_tuning(&self) -> bool {
+            true
+        }
     }
 
     let manifest = two_graph_async_transfer_tuning_manifest();
@@ -3790,7 +3806,10 @@ fn multi_host_async_transfers_partial_sleep_fails_closed_without_waking_subset()
     let err = coord
         .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
         .unwrap_err();
-    assert!(matches!(err, Error::Execution(_)), "{err:?}");
+    assert!(
+        matches!(err, Error::Execution(_)),
+        "partial sleep on Execution.async_transfers core must poison without waking subset: {err:?}"
+    );
     assert!(err.to_string().contains("Execution.async_transfers"), "{err}");
     assert!(coord.poison.is_some());
     assert_eq!(sleep1.wake_calls.load(AtomicOrdering::Acquire), 0);
@@ -3800,4 +3819,249 @@ fn multi_host_async_transfers_partial_sleep_fails_closed_without_waking_subset()
     drop(coord);
     let _ = t1.join().unwrap();
     let _ = t2.join().unwrap();
+}
+
+#[test]
+fn peer_wake_tuning_deadline_starts_at_first_tune_and_rejects_unsolicited_tune() {
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+
+    struct DeferredSleep(Mutex<SleepStatus>);
+    impl SleepController for DeferredSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            let mut s = self.0.lock().unwrap();
+            s.is_sleeping = true;
+            s.level = Some(level.as_u8());
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                ..Default::default()
+            })
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            *self.0.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome { restored_bytes: 0 })
+        }
+        fn status(&self) -> SleepStatus {
+            *self.0.lock().unwrap()
+        }
+        fn defers_wake_tuning(&self) -> bool {
+            true
+        }
+    }
+
+    // 1. Unsolicited TUNE without a preceding successful WAKE is rejected by the peer.
+    {
+        let manifest = two_graph_async_transfer_tuning_manifest();
+        let local_ctrl = MockControl::new();
+        let peer_ctrl = MockControl::new();
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let pm = manifest.clone();
+        let pc = peer_ctrl.clone();
+        let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
+        let peer_thread = thread::spawn(move || {
+            serve_rank_with_controller(
+                peer_stream,
+                1,
+                2,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(pm, pc),
+                Some(sc),
+            )
+        });
+        let lc = local_ctrl.clone();
+        let mut coord = ParallelCoordinator::new_with(
+            manifest.clone(),
+            vec![root_stream],
+            move |m| Ok(MockEngine::new(m, lc)),
+        )
+        .unwrap();
+        let err = coord
+            .replay_wake_tuning(Duration::from_secs(5))
+            .expect_err("peer must reject TUNE when WakeTuningState is Closed");
+        assert!(coord.poison.is_some(), "expected poison on unsolicited TUNE: {err}");
+        let _ = coord.close();
+        drop(coord);
+        let peer_shutdown = peer_thread.join().unwrap();
+        assert!(!peer_shutdown.drained);
+        assert!(
+            peer_shutdown
+                .error
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("without a preceding successful WAKE"),
+            "{peer_shutdown:?}"
+        );
+    }
+
+    // 2. WAKE -> SLEEP resets peer wake-tuning state to Closed so subsequent TUNE is rejected.
+    {
+        let manifest = two_graph_async_transfer_tuning_manifest();
+        let local_ctrl = MockControl::new();
+        let peer_ctrl = MockControl::new();
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let pm = manifest.clone();
+        let pc = peer_ctrl.clone();
+        let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
+        let peer_thread = thread::spawn(move || {
+            serve_rank_with_controller(
+                peer_stream,
+                1,
+                2,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(pm, pc),
+                Some(sc),
+            )
+        });
+        let lc = local_ctrl.clone();
+        let mut coord = ParallelCoordinator::new_with(
+            manifest.clone(),
+            vec![root_stream],
+            move |m| Ok(MockEngine::new(m, lc)),
+        )
+        .unwrap();
+        coord.sleep_peers(SleepLevel::Level1, Duration::from_secs(5)).unwrap();
+        coord.wake_peers(SleepLevel::Level1, Duration::from_secs(5)).unwrap();
+        coord.sleep_peers(SleepLevel::Level1, Duration::from_secs(5)).unwrap();
+        let _ = coord.replay_wake_tuning(Duration::from_secs(5)).unwrap_err();
+        let _ = coord.close();
+        drop(coord);
+        let peer_shutdown = peer_thread.join().unwrap();
+        assert!(!peer_shutdown.drained);
+        assert!(
+            peer_shutdown
+                .error
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("without a preceding successful WAKE"),
+            "{peer_shutdown:?}"
+        );
+    }
+
+    // 3. Peer seeds its 540 s tuning deadline on the first TUNE packet rather than at WAKE
+    //    completion, so delay between WOKEN and TUNE(0) (for example, rank-0 VMM wake) does not
+    //    consume the peer's tuning budget, and subsequent graphs in the same wake share it.
+    {
+        let manifest = two_graph_async_transfer_tuning_manifest();
+        let local_ctrl = MockControl::new();
+        let peer_ctrl = MockControl::new();
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let pm = manifest.clone();
+        let pc = peer_ctrl.clone();
+        let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
+        let peer_thread = thread::spawn(move || {
+            serve_rank_with_controller(
+                peer_stream,
+                1,
+                2,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(pm, pc),
+                Some(sc),
+            )
+        });
+        let lc = local_ctrl.clone();
+        let mut coord = ParallelCoordinator::new_with(
+            manifest.clone(),
+            vec![root_stream],
+            move |m| Ok(MockEngine::new(m, lc)),
+        )
+        .unwrap();
+        coord.sleep_peers(SleepLevel::Level1, Duration::from_secs(5)).unwrap();
+        coord.wake_peers(SleepLevel::Level1, Duration::from_secs(5)).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let before_tune = Instant::now();
+        coord.replay_wake_tuning(Duration::from_secs(5)).unwrap();
+
+        let peer_deadlines = peer_ctrl.state.lock().unwrap().wake_tuning_deadlines.clone();
+        assert_eq!(peer_deadlines.len(), 2);
+        assert_eq!(
+            peer_deadlines[0], peer_deadlines[1],
+            "all wake tuning graphs in one wake cycle must share one aggregate deadline"
+        );
+        let expected_min = before_tune + crate::execution::transport::WAKE_TUNING_TIMEOUT;
+        assert!(
+            peer_deadlines[0] >= expected_min,
+            "peer tuning deadline was seeded before first TUNE: delta={:?}",
+            expected_min.saturating_duration_since(peer_deadlines[0])
+        );
+
+        let shutdown0 = coord.close();
+        drop(coord);
+        assert!(shutdown0.drained && shutdown0.error.is_none());
+        let shutdown1 = peer_thread.join().unwrap();
+        assert!(shutdown1.drained && shutdown1.error.is_none());
+    }
+}
+
+#[test]
+fn wire_layout_and_peer_sleep_enforce_async_transfers_agreement() {
+    use crate::error::AdmissionError;
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+
+    // 1. Ranks disagreeing on async_transfers presence or channel count fail HELLO layout check.
+    let mut with_async = two_graph_async_transfer_tuning_manifest();
+    with_async.async_transfer_channels = 2;
+    let mut without_async = two_graph_async_transfer_tuning_manifest();
+    without_async.async_transfers = None;
+    without_async.async_transfer_channels = 0;
+    let mut diff_channels = two_graph_async_transfer_tuning_manifest();
+    diff_channels.async_transfer_channels = 1;
+
+    assert_ne!(wire::layout(&with_async), wire::layout(&without_async));
+    assert_ne!(wire::layout(&with_async), wire::layout(&diff_channels));
+
+    // 2. Peer whose SleepController does not defer wake tuning rejects SLEEP on an async_transfers core.
+    struct NonDeferredSleep;
+    impl SleepController for NonDeferredSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn sleep(&self, _level: SleepLevel) -> Result<SleepOutcome> {
+            unreachable!("must reject before mutating sleep state")
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            unreachable!("must reject before mutating wake state")
+        }
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+    }
+
+    let manifest = two_graph_async_transfer_tuning_manifest();
+    let local_ctrl = MockControl::new();
+    let peer_ctrl = MockControl::new();
+    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let pm = manifest.clone();
+    let pc = peer_ctrl.clone();
+    let sc: Arc<dyn SleepController> = Arc::new(NonDeferredSleep);
+    let peer_thread = thread::spawn(move || {
+        serve_rank_with_controller(
+            peer_stream,
+            1,
+            2,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(pm, pc),
+            Some(sc),
+        )
+    });
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(
+        manifest.clone(),
+        vec![root_stream],
+        move |m| Ok(MockEngine::new(m, lc)),
+    )
+    .unwrap();
+    let err = coord.validate_peers_sleep(SleepLevel::Level1).unwrap_err();
+    assert!(
+        matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+        "expected AdmissionError::Invalid when peer controller does not defer wake tuning, got {err:?}"
+    );
+    let shutdown0 = coord.close();
+    drop(coord);
+    assert!(shutdown0.drained && shutdown0.error.is_none());
+    let shutdown1 = peer_thread.join().unwrap();
+    assert!(shutdown1.drained && shutdown1.error.is_none());
 }

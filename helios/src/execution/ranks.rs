@@ -171,6 +171,11 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn coordinates_wake_tuning(&self) -> bool {
+        matches!(self, Self::Parallel(_)) && self.manifest().async_transfers.is_some()
+    }
+
     fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
         match self {
             Self::Local(_) | Self::Threaded(_) => Ok(()),
@@ -364,6 +369,11 @@ impl RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<Option<WakeOutcome>> {
         self.inner.wake_peers(current_level, timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn coordinates_wake_tuning(&self) -> bool {
+        self.inner.coordinates_wake_tuning()
     }
 
     #[cfg(feature = "server")]

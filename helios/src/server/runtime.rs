@@ -1437,6 +1437,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         Ok(None)
     }
+    fn coordinates_wake_tuning(&self) -> bool {
+        false
+    }
     fn replay_wake_tuning(&mut self, _timeout: std::time::Duration) -> Result<()> {
         Ok(())
     }
@@ -1523,6 +1526,9 @@ impl RuntimeExecutor for RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         RankExecutor::wake_peers(self, current_level, timeout)
+    }
+    fn coordinates_wake_tuning(&self) -> bool {
+        RankExecutor::coordinates_wake_tuning(self)
     }
     fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
         RankExecutor::replay_wake_tuning(self, timeout)
@@ -3427,6 +3433,12 @@ impl<'a> Worker<'a> {
                 ));
             }
             // Level 1 -> Level 2 downgrade while already sleeping.
+            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ));
+            }
             controller.validate(level)?;
             executor.validate_peers_sleep(level)?;
             let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
@@ -3470,6 +3482,12 @@ impl<'a> Worker<'a> {
                 evicted_checkpoints: 0,
                 evicted_pages: 0,
             });
+        }
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
         }
         controller.validate(level)?;
         let started = std::time::Instant::now();
@@ -3672,6 +3690,12 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep controller missing during wake",
                 )
             })?;
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
+        }
         let wake_timeout = std::time::Duration::from_secs(600);
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.wake_peers(current_level, wake_timeout)?;

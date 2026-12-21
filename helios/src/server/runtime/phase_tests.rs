@@ -17242,11 +17242,15 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
         log: Arc<Mutex<Vec<&'static str>>>,
         fail_next_wake_oom: AtomicBool,
         fail_next_sleep_oom: AtomicBool,
+        defers_wake_tuning: AtomicBool,
         state: Mutex<SleepStatus>,
     }
     impl crate::execution::SleepController for OrderedLocalSleep {
         fn validate(&self, _level: SleepLevel) -> Result<()> {
             Ok(())
+        }
+        fn defers_wake_tuning(&self) -> bool {
+            self.defers_wake_tuning.load(Ordering::Acquire)
         }
         fn status(&self) -> SleepStatus {
             *self.state.lock().unwrap()
@@ -17344,6 +17348,9 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
                 restored_bytes: 3 << 30,
             }))
         }
+        fn coordinates_wake_tuning(&self) -> bool {
+            true
+        }
         fn replay_wake_tuning(&mut self, _timeout: Duration) -> Result<()> {
             self.log.lock().unwrap().push("replay_wake_tuning");
             if self.fail_replay_tuning {
@@ -17376,6 +17383,7 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
         log: log.clone(),
         fail_next_wake_oom: AtomicBool::new(true),
         fail_next_sleep_oom: AtomicBool::new(false),
+        defers_wake_tuning: AtomicBool::new(true),
         state: Mutex::new(SleepStatus::default()),
     });
     let health = AtomicBool::new(true);
@@ -17486,6 +17494,45 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     assert!(matches!(fatal_sleep, Error::Execution(_)), "{fatal_sleep:?}");
     let _ = reply_rx.recv().unwrap().unwrap_err();
     assert_eq!(*log.lock().unwrap(), vec!["sleep_peers"]);
+    assert!(!health.load(Ordering::Acquire));
+
+    // 6. Mismatched wake-tuning deferral rejects sleep (Admission::Invalid) and fails closed on wake.
+    health.store(true, Ordering::Release);
+    worker.set_sleep_status(SleepStatus::default());
+    *mock.state.lock().unwrap() = SleepStatus::default();
+    mock.defers_wake_tuning.store(false, Ordering::Release);
+    log.lock().unwrap().clear();
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level1,
+                timeout: Duration::from_secs(5),
+                reply: reply_tx,
+            },
+        )
+        .unwrap();
+    let mismatch_sleep = reply_rx.recv().unwrap().unwrap_err();
+    assert!(
+        matches!(mismatch_sleep, Error::Admission(AdmissionError::Invalid(_))),
+        "{mismatch_sleep:?}"
+    );
+    assert!(log.lock().unwrap().is_empty());
+    assert!(health.load(Ordering::Acquire));
+
+    worker.set_sleep_status(SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        ..Default::default()
+    });
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let mismatch_wake = worker
+        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .unwrap_err();
+    assert!(matches!(mismatch_wake, Error::Execution(_)), "{mismatch_wake:?}");
+    let _ = reply_rx.recv().unwrap().unwrap_err();
+    assert!(log.lock().unwrap().is_empty());
     assert!(!health.load(Ordering::Acquire));
 }
 

@@ -2081,6 +2081,16 @@ impl SleepController for ModelSleepController {
         })
     }
 
+    fn defers_wake_tuning(&self) -> bool {
+        let Ok(ranks) = self.upgrade_ranks() else {
+            return false;
+        };
+        ranks.iter().any(|rank| {
+            let state = rank.lock().unwrap_or_else(|e| e.into_inner());
+            state.multi_host && !state.async_transfers.is_empty()
+        })
+    }
+
     fn has_undrained_work(&self) -> bool {
         if self.undrained_work.load(Ordering::Acquire) {
             return true;
@@ -3534,10 +3544,146 @@ mod tests {
             TensorParallelExecutor, TunedBinding, TuningGraphDescriptor, serve_rank_with_sleep,
         };
         use crate::runtime_core::driver::{
-            Access, CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_MEMHOSTREGISTER_DEVICEMAP, MemsetParams,
+            Access, CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_MEMHOSTREGISTER_DEVICEMAP,
+            CU_MEMHOSTREGISTER_PORTABLE, KernelParams,
         };
+        use std::ffi::CString;
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+        // Real cross-GPU collective PTX kernels executed inside captured CUDA graphs:
+        // - `collective_tune_allreduce` reads the rank's remapped VMM weights, synchronizes with
+        //   the peer GPU over a `.sys` release/acquire epoch barrier, sums both ranks' weight
+        //   words, writes the epoch-mixed result into remapped VMM `device_pool`, and signals 0.
+        // - `collective_decode_step` reads the post-wake tuning output at `pool[0]` and the
+        //   post-wake AsyncTransfer payload at `pool[65536]`, performs a cross-GPU `.sys` barrier
+        //   and allreduce with the peer GPU, and stamps the live completion record slot.
+        const COLLECTIVE_PTX: &str = "\
+.version 7.0
+.target sm_80
+.address_size 64
+.visible .entry collective_tune_allreduce(
+    .param .u64 p_weights,
+    .param .u64 p_pool,
+    .param .u64 p_status,
+    .param .u64 p_my_slot,
+    .param .u64 p_peer_slot,
+    .param .u32 p_barrier
+) {
+    .reg .pred %p, %use_bar;
+    .reg .u32 %w, %ep, %peer_ep, %peer_val, %sum, %bar;
+    .reg .u64 %weights, %pool, %status, %my, %peer;
+    ld.param.u64 %weights, [p_weights];
+    ld.param.u64 %pool, [p_pool];
+    ld.param.u64 %status, [p_status];
+    ld.param.u64 %my, [p_my_slot];
+    ld.param.u64 %peer, [p_peer_slot];
+    ld.param.u32 %bar, [p_barrier];
+
+    ld.global.u32 %w, [%weights];
+    ld.acquire.sys.global.u32 %ep, [%my];
+    add.u32 %ep, %ep, 1;
+    st.relaxed.sys.global.u32 [%my + 4], %w;
+    st.release.sys.global.u32 [%my], %ep;
+
+    setp.ne.u32 %use_bar, %bar, 0;
+    @!%use_bar bra skip_wait;
+wait_peer:
+    ld.acquire.sys.global.u32 %peer_ep, [%peer];
+    setp.lt.u32 %p, %peer_ep, %ep;
+    @%p bra wait_peer;
+    ld.relaxed.sys.global.u32 %peer_val, [%peer + 4];
+    add.u32 %sum, %w, %peer_val;
+    bra write_out;
+skip_wait:
+    mov.u32 %sum, %w;
+write_out:
+    xor.b32 %sum, %sum, %ep;
+    st.global.u32 [%pool], %sum;
+    st.global.u32 [%status], 0;
+    ret;
+}
+
+.visible .entry collective_decode_step(
+    .param .u64 p_pool,
+    .param .u64 p_frame_idx,
+    .param .u64 p_seq,
+    .param .u64 p_records,
+    .param .u64 p_slot_bytes,
+    .param .u64 p_my_slot,
+    .param .u64 p_peer_slot,
+    .param .u32 p_barrier
+) {
+    .reg .pred %p, %use_bar;
+    .reg .u32 %tuned, %xfer, %mix, %ep, %peer_ep, %peer_mix, %comb, %bar, %slot;
+    .reg .u64 %pool, %fi, %sp, %rp, %sbytes, %my, %peer, %seq, %slot64, %off, %base, %tok, %zero, %one, %neg1;
+    ld.param.u64 %pool, [p_pool];
+    ld.param.u64 %fi, [p_frame_idx];
+    ld.param.u64 %sp, [p_seq];
+    ld.param.u64 %rp, [p_records];
+    ld.param.u64 %sbytes, [p_slot_bytes];
+    ld.param.u64 %my, [p_my_slot];
+    ld.param.u64 %peer, [p_peer_slot];
+    ld.param.u32 %bar, [p_barrier];
+
+    ld.global.u32 %tuned, [%pool];
+    ld.global.u32 %xfer, [%pool + 65536];
+    xor.b32 %mix, %tuned, %xfer;
+
+    ld.acquire.sys.global.u32 %ep, [%my];
+    add.u32 %ep, %ep, 1;
+    st.relaxed.sys.global.u32 [%my + 4], %mix;
+    st.release.sys.global.u32 [%my], %ep;
+
+    setp.ne.u32 %use_bar, %bar, 0;
+    @!%use_bar bra skip_wait;
+wait_peer:
+    ld.acquire.sys.global.u32 %peer_ep, [%peer];
+    setp.lt.u32 %p, %peer_ep, %ep;
+    @%p bra wait_peer;
+    ld.relaxed.sys.global.u32 %peer_mix, [%peer + 4];
+    add.u32 %comb, %mix, %peer_mix;
+    bra stamp;
+skip_wait:
+    mov.u32 %comb, %mix;
+stamp:
+    and.b32 %comb, %comb, 0x7fffffff;
+    cvt.u64.u32 %tok, %comb;
+    ld.global.u32 %slot, [%fi];
+    ld.global.u64 %seq, [%sp];
+    cvt.u64.u32 %slot64, %slot;
+    mul.lo.u64 %off, %slot64, %sbytes;
+    add.u64 %base, %rp, %off;
+    mov.u64 %zero, 0;
+    mov.u64 %one, 1;
+    mov.u64 %neg1, 0xffffffffffffffff;
+    st.global.u64 [%base + 0], %one;
+    st.global.u64 [%base + 8], %seq;
+    st.global.u64 [%base + 16], %one;
+    st.global.u64 [%base + 24], %one;
+    st.global.u64 [%base + 32], %tok;
+    st.global.u64 [%base + 40], %one;
+    st.global.u64 [%base + 48], %zero;
+    st.global.u64 [%base + 56], %zero;
+    st.global.u64 [%base + 64], %one;
+    st.global.u64 [%base + 72], %zero;
+    st.global.u64 [%base + 80], %zero;
+    st.global.u64 [%base + 88], %zero;
+    st.global.u64 [%base + 96], %zero;
+    st.global.u64 [%base + 104], %zero;
+    st.global.u64 [%base + 112], %zero;
+    st.global.u64 [%base + 120], %one;
+    st.global.u64 [%base + 128], %tok;
+    st.global.u64 [%base + 136], %neg1;
+    st.global.u64 [%base + 144], %neg1;
+    st.global.u64 [%base + 152], %neg1;
+    st.global.u64 [%base + 160], %neg1;
+    st.global.u64 [%base + 168], %neg1;
+    st.global.u64 [%base + 176], %neg1;
+    st.global.u64 [%base + 184], %neg1;
+    ret;
+}
+";
 
         struct TrackingCollectives {
             check_running_calls: AtomicUsize,
@@ -3563,6 +3709,19 @@ mod tests {
                 .unwrap();
         }
         assert!(device_count >= 1);
+        let two_gpu_collective = device_count >= 2;
+        if std::env::var_os("FLARE_RUN_TP_CUDA_TESTS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            assert!(
+                two_gpu_collective,
+                "FLARE_RUN_TP_CUDA_TESTS=1 requires >= 2 visible CUDA devices"
+            );
+        }
+        let coll_addr = crate::os::map_host(4096).unwrap();
+        unsafe {
+            std::ptr::write_bytes(coll_addr as *mut u8, 0, 4096);
+        }
 
         let dir = std::env::temp_dir().join(format!(
             "flare-vmm-sleep-multihost-async-{}",
@@ -3592,6 +3751,7 @@ mod tests {
             ctrl_addr: usize,
             ctrl_alloc_bytes: usize,
             ring_capacity: u32,
+            module: Handle,
             tuning_exec: Handle,
             decode_exec: Handle,
             channel: Arc<AsyncTransferRuntime>,
@@ -3781,73 +3941,162 @@ mod tests {
             };
             channel.start().unwrap();
 
-            let build_graph = |write_pool_marker: bool, dst: u64, val: u32, len: usize| -> Handle {
-                unsafe {
-                    let mut graph = null_mut();
-                    driver
-                        .check("cuGraphCreate", (driver.graph_create)(&mut graph, 0))
-                        .unwrap();
-                    let mut node = null_mut();
-                    let params = MemsetParams {
-                        destination: dst,
-                        pitch: len,
-                        value: val,
-                        element_size: 4,
-                        width: len / 4,
-                        height: 1,
-                    };
+            let mut coll_dev = 0u64;
+            let mut module = null_mut();
+            let mut tune_fn = null_mut();
+            let mut decode_fn = null_mut();
+            let ptx_c = CString::new(COLLECTIVE_PTX).unwrap();
+            let tune_c = CString::new("collective_tune_allreduce").unwrap();
+            let decode_c = CString::new("collective_decode_step").unwrap();
+            unsafe {
+                if rank == 0 {
                     driver
                         .check(
-                            "cuGraphAddMemsetNode",
-                            (driver.graph_memset)(
-                                &mut node,
-                                graph,
-                                std::ptr::null(),
-                                0,
-                                &params,
-                                context,
+                            "cuMemHostRegister_v2(coll)",
+                            (driver.host_register)(
+                                coll_addr as Handle,
+                                4096,
+                                CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
                             ),
                         )
                         .unwrap();
-                    if write_pool_marker {
-                        let mut marker = null_mut();
-                        let marker_params = MemsetParams {
-                            destination: pool_va,
-                            pitch: 4096,
-                            value: 0xA5,
-                            element_size: 1,
-                            width: 4096,
-                            height: 1,
-                        };
-                        driver
-                            .check(
-                                "cuGraphAddMemsetNode(marker)",
-                                (driver.graph_memset)(
-                                    &mut marker,
-                                    graph,
-                                    std::ptr::null(),
-                                    0,
-                                    &marker_params,
-                                    context,
-                                ),
-                            )
-                            .unwrap();
-                    }
-                    let mut exec = null_mut();
-                    driver
-                        .check(
-                            "cuGraphInstantiateWithFlags",
-                            (driver.graph_instantiate)(&mut exec, graph, 0),
-                        )
-                        .unwrap();
-                    driver
-                        .check("cuGraphDestroy", (driver.graph_destroy)(graph))
-                        .unwrap();
-                    exec
                 }
+                driver
+                    .check(
+                        "cuMemHostGetDevicePointer_v2(coll)",
+                        (driver.host_device)(&mut coll_dev, coll_addr as Handle, 0),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuModuleLoadData(collective)",
+                        (driver.module_load)(&mut module, ptx_c.as_ptr().cast()),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuModuleGetFunction(collective_tune_allreduce)",
+                        (driver.function)(&mut tune_fn, module, tune_c.as_ptr()),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuModuleGetFunction(collective_decode_step)",
+                        (driver.function)(&mut decode_fn, module, decode_c.as_ptr()),
+                    )
+                    .unwrap();
+            }
+
+            let completion_fields = crate::execution::DEFAULT_COMPLETION_TOKEN_CAPACITY
+                + crate::execution::COMPLETION_METADATA_FIELDS;
+            let slot_bytes = (completion_fields * 8) as u64;
+            let my_tune_slot = coll_dev + (rank as u64) * 8;
+            let peer_tune_slot = coll_dev + ((1 - rank) as u64) * 8;
+            let my_decode_slot = coll_dev + 64 + (rank as u64) * 8;
+            let peer_decode_slot = coll_dev + 64 + ((1 - rank) as u64) * 8;
+            let barrier_flag: u32 = u32::from(two_gpu_collective);
+
+            let tuning_exec = unsafe {
+                let mut graph = null_mut();
+                driver
+                    .check("cuGraphCreate(tune)", (driver.graph_create)(&mut graph, 0))
+                    .unwrap();
+                let mut a_weights = weights_va;
+                let mut a_pool = pool_va;
+                let mut a_status = status_va;
+                let mut a_my = my_tune_slot;
+                let mut a_peer = peer_tune_slot;
+                let mut a_bar = barrier_flag;
+                let mut args: [Handle; 6] = [
+                    (&mut a_weights as *mut u64).cast(),
+                    (&mut a_pool as *mut u64).cast(),
+                    (&mut a_status as *mut u64).cast(),
+                    (&mut a_my as *mut u64).cast(),
+                    (&mut a_peer as *mut u64).cast(),
+                    (&mut a_bar as *mut u32).cast(),
+                ];
+                let kparams = KernelParams {
+                    function: tune_fn,
+                    grid: [1, 1, 1],
+                    block: [1, 1, 1],
+                    shared: 0,
+                    arguments: args.as_mut_ptr(),
+                    extra: null_mut(),
+                    kernel: null_mut(),
+                    context: null_mut(),
+                };
+                let mut node = null_mut();
+                driver
+                    .check(
+                        "cuGraphAddKernelNode_v2(tune)",
+                        (driver.graph_kernel)(&mut node, graph, std::ptr::null(), 0, &kparams),
+                    )
+                    .unwrap();
+                let mut exec = null_mut();
+                driver
+                    .check(
+                        "cuGraphInstantiateWithFlags(tune)",
+                        (driver.graph_instantiate)(&mut exec, graph, 0),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuGraphDestroy(tune)", (driver.graph_destroy)(graph))
+                    .unwrap();
+                exec
             };
-            let tuning_exec = build_graph(true, status_va, 0, 4);
-            let decode_exec = build_graph(false, completion_va, 0, 4);
+
+            let decode_exec = unsafe {
+                let mut graph = null_mut();
+                driver
+                    .check("cuGraphCreate(decode)", (driver.graph_create)(&mut graph, 0))
+                    .unwrap();
+                let mut a_pool = pool_va;
+                let mut a_fi = frame_index_va;
+                let mut a_seq = submission_seq_va;
+                let mut a_rec = completion_va;
+                let mut a_sbytes = slot_bytes;
+                let mut a_my = my_decode_slot;
+                let mut a_peer = peer_decode_slot;
+                let mut a_bar = barrier_flag;
+                let mut args: [Handle; 8] = [
+                    (&mut a_pool as *mut u64).cast(),
+                    (&mut a_fi as *mut u64).cast(),
+                    (&mut a_seq as *mut u64).cast(),
+                    (&mut a_rec as *mut u64).cast(),
+                    (&mut a_sbytes as *mut u64).cast(),
+                    (&mut a_my as *mut u64).cast(),
+                    (&mut a_peer as *mut u64).cast(),
+                    (&mut a_bar as *mut u32).cast(),
+                ];
+                let kparams = KernelParams {
+                    function: decode_fn,
+                    grid: [1, 1, 1],
+                    block: [1, 1, 1],
+                    shared: 0,
+                    arguments: args.as_mut_ptr(),
+                    extra: null_mut(),
+                    kernel: null_mut(),
+                    context: null_mut(),
+                };
+                let mut node = null_mut();
+                driver
+                    .check(
+                        "cuGraphAddKernelNode_v2(decode)",
+                        (driver.graph_kernel)(&mut node, graph, std::ptr::null(), 0, &kparams),
+                    )
+                    .unwrap();
+                let mut exec = null_mut();
+                driver
+                    .check(
+                        "cuGraphInstantiateWithFlags(decode)",
+                        (driver.graph_instantiate)(&mut exec, graph, 0),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuGraphDestroy(decode)", (driver.graph_destroy)(graph))
+                    .unwrap();
+                exec
+            };
 
             let mut active_mappings = HashMap::new();
             active_mappings.insert("weights".into(), vec![(weights_va, weights_bytes)]);
@@ -4046,6 +4295,7 @@ mod tests {
                 ctrl_addr,
                 ctrl_alloc_bytes,
                 ring_capacity,
+                module,
                 tuning_exec,
                 decode_exec,
                 channel,
@@ -4069,6 +4319,7 @@ mod tests {
                     total_va,
                     ctrl_addr,
                     ctrl_alloc_bytes,
+                    module,
                     tuning_exec,
                     decode_exec,
                     channel,
@@ -4091,6 +4342,7 @@ mod tests {
                     total_va,
                     ctrl_addr,
                     ctrl_alloc_bytes,
+                    module,
                     tuning_exec,
                     decode_exec,
                     rem,
@@ -4099,18 +4351,23 @@ mod tests {
             // Phase 2: unmap VMM ranges, release handles, and destroy contexts on scoped threads
             // so stacked thread-local contexts on the main thread cannot dangle across ranks.
             for (
-                driver,
-                context,
-                base_va,
-                total_va,
-                ctrl_addr,
-                ctrl_alloc_bytes,
-                tuning_exec,
-                decode_exec,
-                rem,
-            ) in deferred
+                idx,
+                (
+                    driver,
+                    context,
+                    base_va,
+                    total_va,
+                    ctrl_addr,
+                    ctrl_alloc_bytes,
+                    module,
+                    tuning_exec,
+                    decode_exec,
+                    rem,
+                ),
+            ) in deferred.into_iter().enumerate()
             {
                 let ctx_addr = context as usize;
+                let mod_addr = module as usize;
                 let tuning_addr = tuning_exec as usize;
                 let decode_addr = decode_exec as usize;
                 let _ = run_on_scoped_thread(move || {
@@ -4121,13 +4378,20 @@ mod tests {
                         }
                         let _ = (driver.executable_destroy)(tuning_addr as Handle);
                         let _ = (driver.executable_destroy)(decode_addr as Handle);
+                        let _ = (driver.module_unload)(mod_addr as Handle);
                         let _ = (driver.release_address)(base_va, total_va);
                         let _ = (driver.host_unregister)(ctrl_addr as Handle);
                         crate::os::unmap_host(ctrl_addr, ctrl_alloc_bytes);
+                        if idx == 0 {
+                            let _ = (driver.host_unregister)(coll_addr as Handle);
+                        }
                         let _ = (driver.context_destroy)(ctx_addr as Handle);
                     }
                     Ok(())
                 });
+            }
+            unsafe {
+                crate::os::unmap_host(coll_addr, 4096);
             }
         };
 
@@ -4178,9 +4442,23 @@ mod tests {
         let mut executor =
             unsafe { TensorParallelExecutor::new(r0.manifest.clone(), vec![root_stream]).unwrap() };
 
-        // Startup tuning wrote the 0xA5 pool marker on both ranks.
-        assert!(read_device(&r0, r0.pool_va, 4096).iter().all(|&b| b == 0xA5));
-        assert!(read_device(&r1, r1.pool_va, 4096).iter().all(|&b| b == 0xA5));
+        let w0 = u32::from_le_bytes(r0.static_pattern[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(r1.static_pattern[0..4].try_into().unwrap());
+        let expected_tune = |rank_w: u32, epoch: u32| -> u32 {
+            let base = if two_gpu_collective {
+                w0.wrapping_add(w1)
+            } else {
+                rank_w
+            };
+            base ^ epoch
+        };
+        let read_u32 = |r: &RankFixture, va: u64| -> u32 {
+            u32::from_le_bytes(read_device(r, va, 4).try_into().unwrap())
+        };
+
+        // Startup tuning executed the collective kernel (epoch 1) across both ranks.
+        assert_eq!(read_u32(&r0, r0.pool_va), expected_tune(w0, 1));
+        assert_eq!(read_u32(&r1, r1.pool_va), expected_tune(w1, 1));
 
         // 1. Validate + Sleep both ranks (level 1).
         r0.controller.validate(SleepLevel::Level1).unwrap();
@@ -4194,7 +4472,7 @@ mod tests {
 
         // 2. Phase 1 cross-host VMM remap + channel start barrier:
         //    both ranks restore weights, zero device_pool, and restart async_transfers WITHOUT
-        //    running tuning graphs yet (pool_va..+4096 must still be 0x00, not 0xA5).
+        //    running tuning graphs yet (pool_va..+4096 must still be 0x00).
         executor
             .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
             .unwrap();
@@ -4206,13 +4484,16 @@ mod tests {
         assert!(read_device(&r0, r0.pool_va, 4096).iter().all(|&b| b == 0));
         assert!(read_device(&r1, r1.pool_va, 4096).iter().all(|&b| b == 0));
 
-        // 3. Phase 2 cross-host TUNE/TUNED replay executes on both ranks with collective health
-        //    polling and rebuilds the 0xA5 pool marker on both GPUs.
+        // 3. Phase 2 cross-host TUNE/TUNED replay executes the cross-GPU collective tuning kernel
+        //    (epoch 2) concurrently across both GPUs with collective health polling and writes the
+        //    fresh epoch-2 allreduce output into remapped VMM device_pool.
         let r0_health_before = r0.collectives.health_calls.load(Ordering::Acquire);
         let r1_health_before = r1.collectives.health_calls.load(Ordering::Acquire);
         executor.replay_wake_tuning(Duration::from_secs(60)).unwrap();
-        assert!(read_device(&r0, r0.pool_va, 4096).iter().all(|&b| b == 0xA5));
-        assert!(read_device(&r1, r1.pool_va, 4096).iter().all(|&b| b == 0xA5));
+        let post_wake_tune0 = expected_tune(w0, 2);
+        let post_wake_tune1 = expected_tune(w1, 2);
+        assert_eq!(read_u32(&r0, r0.pool_va), post_wake_tune0);
+        assert_eq!(read_u32(&r1, r1.pool_va), post_wake_tune1);
         assert!(r0.collectives.health_calls.load(Ordering::Acquire) > r0_health_before);
         assert!(r1.collectives.health_calls.load(Ordering::Acquire) > r1_health_before);
 
@@ -4263,6 +4544,33 @@ mod tests {
             );
             assert_eq!(read_device(r, r.pool_va + 65536, extent_bytes), ext1);
         }
+
+        // 5. Post-wake forward decode step executes a real cross-GPU collective kernel reading
+        //    both the post-wake tuning output (`pool_va[0]`) and the post-wake AsyncTransfer
+        //    extent (`pool_va[65536]`) and verifies cross-rank completion agreement.
+        let xfer_word = u32::from_le_bytes(ext1[0..4].try_into().unwrap());
+        let mix0 = post_wake_tune0 ^ xfer_word;
+        let mix1 = post_wake_tune1 ^ xfer_word;
+        let expected_token = if two_gpu_collective {
+            (mix0.wrapping_add(mix1) & 0x7fff_ffff) as i64
+        } else {
+            (mix0 & 0x7fff_ffff) as i64
+        };
+        let fence = executor.submit(0, &[], false).unwrap().unwrap();
+        let step_deadline = Instant::now() + Duration::from_secs(10);
+        let completion = loop {
+            if let Some(done) = executor.poll().unwrap() {
+                break done;
+            }
+            assert!(
+                Instant::now() < step_deadline,
+                "post-wake collective decode step timed out"
+            );
+            std::thread::sleep(Duration::from_micros(50));
+        };
+        assert_eq!(completion.fence, fence);
+        assert_eq!(completion.records[0].submission_sequence, fence.0 as i64);
+        assert_eq!(completion.records[0].token_id, expected_token);
 
         let shutdown0 = executor.close();
         drop(executor);
