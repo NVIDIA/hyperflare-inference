@@ -64,33 +64,52 @@ fn configure_tcp_timeouts(stream: &TcpStream, write_timeout: Duration) -> io::Re
     {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
-        set_sockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1 as libc::c_int)?;
+        let mut first_error = None;
+        let mut apply = |result: io::Result<()>| {
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        };
+        apply(set_sockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            1 as libc::c_int,
+        ));
         #[cfg(target_os = "linux")]
         {
-            set_sockopt(
+            apply(set_sockopt(
                 fd,
                 libc::IPPROTO_TCP,
                 libc::TCP_KEEPIDLE,
                 TCP_KEEPALIVE_IDLE_SECS,
-            )?;
-            set_sockopt(
+            ));
+            apply(set_sockopt(
                 fd,
                 libc::IPPROTO_TCP,
                 libc::TCP_KEEPINTVL,
                 TCP_KEEPALIVE_INTERVAL_SECS,
-            )?;
-            set_sockopt(
+            ));
+            apply(set_sockopt(
                 fd,
                 libc::IPPROTO_TCP,
                 libc::TCP_KEEPCNT,
                 TCP_KEEPALIVE_PROBES,
-            )?;
+            ));
             // Zero disables `TCP_USER_TIMEOUT`; clamp sub-millisecond durations to 1 ms.
             let timeout_ms = write_timeout.as_millis().clamp(1, u32::MAX as u128) as libc::c_uint;
-            set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, timeout_ms)?;
+            apply(set_sockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                timeout_ms,
+            ));
         }
         #[cfg(not(target_os = "linux"))]
         let _ = write_timeout;
+        if let Some(error) = first_error {
+            return Err(error);
+        }
     }
     #[cfg(not(unix))]
     {
