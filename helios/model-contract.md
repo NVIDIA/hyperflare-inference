@@ -448,7 +448,10 @@ parallel calls in consecutive frames; `tool` accepts any registered name, named
 tools require matching canonical registered names—both `to=` headers and
 `<atem:invoke name="...">` normalize independently by accepting exact matches
 or collapsing an unregistered doubled `name.name` spelling to registered bare
-tool `name` before parameter-schema lookup and recipient binding; `<|eom|>`
+tool `name` before parameter-schema lookup and recipient binding, and an
+explicit bare-tool header `to=name` also collapses an unregistered single-segment
+`name.method` invocation when `name` has no `name.*` siblings and `method` is
+not another registered tool; `<|eom|>`
 closes an internal message while generation stops only on core EOS IDs). Header
 controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
 the recipient suffix, continuation begins inside the prepared body, and
