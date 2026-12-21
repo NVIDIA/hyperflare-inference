@@ -3970,6 +3970,88 @@ fn batched_vision_catalog_validation_upload_batch_and_gpu_raw_packing() {
     }
     assert!(Inputs::new(&no_raw_cfg, &m).is_err());
 
+    // Missing any required raw-RGB tensor binding (e.g. vision_num_features) fails Inputs::new.
+    let mut missing_nf_cfg = cfg.clone();
+    for g in &mut missing_nf_cfg.contract.graphs {
+        if g.kind == GraphOperation::Vision {
+            g.inputs.retain(|i| i.tensor != "vision_num_features");
+        }
+    }
+    assert!(Inputs::new(&missing_nf_cfg, &m).is_err());
+
+    // Unaligned vision_raw_rgb buffer size (not a multiple of 16 bytes) must fail Inputs::new.
+    let mut unaligned_m = m.clone();
+    if let Some(buf) = unaligned_m
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "vision_raw_rgb")
+    {
+        buf.nbytes = 100;
+        buf.shape = vec![100];
+    }
+    assert!(Inputs::new(&cfg, &unaligned_m).is_err());
+
+    // Qwen and Glm layouts/profiles must pass Inputs::new and pack_vision_batch.
+    for (layout, prep) in [
+        (ImageLayoutKind::Qwen, ImagePreparationKind::Qwen),
+        (ImageLayoutKind::Glm, ImagePreparationKind::Glm),
+    ] {
+        let mut qg_cfg = cfg.clone();
+        qg_cfg.contract.frontend.image_layout = Some(layout);
+        qg_cfg.contract.frontend.image_preparation = Some(prep);
+        let mut qg_inputs = Inputs::new(&qg_cfg, &m).unwrap();
+        let raw_qg = RawPreparedImage {
+            rgb: Arc::clone(&rgb0),
+            geometry: ImageGeometry {
+                width: 28,
+                height: 28,
+                grid_thw: [1, 2, 2],
+                patches: 4,
+                tokens: 1,
+            },
+        };
+        let step_qg = crate::scheduler::ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Vision,
+            batch_capacity: 4,
+            token_capacity: 64,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![crate::scheduler::ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 5 },
+                start_position: 0,
+                tokens: 0,
+            }],
+            requires_feedback: false,
+        };
+        qg_inputs
+            .pack_vision_batch(
+                &step_qg,
+                &qg_cfg,
+                &[(RequestHandle { slot: 0, generation: 5 }, 0, &raw_qg, 0)],
+            )
+            .unwrap();
+    }
+
+    // Unsupported raw-RGB layouts and preparation profiles must be rejected by Inputs::new.
+    for (bad_layout, bad_prep) in [
+        (ImageLayoutKind::Deepseek, ImagePreparationKind::Deepseek),
+        (ImageLayoutKind::DeepseekRowMajor, ImagePreparationKind::DeepseekRowMajor),
+        (ImageLayoutKind::Step, ImagePreparationKind::Step),
+        (ImageLayoutKind::ClassToken, ImagePreparationKind::PaddedGrid),
+        (ImageLayoutKind::Moonvit, ImagePreparationKind::Moonvit),
+        (ImageLayoutKind::Bracketed, ImagePreparationKind::PaddedGrid),
+        (ImageLayoutKind::Bracketed, ImagePreparationKind::Moonvit),
+    ] {
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.contract.frontend.image_layout = Some(bad_layout);
+        bad_cfg.contract.frontend.image_preparation = Some(bad_prep);
+        assert!(
+            Inputs::new(&bad_cfg, &m).is_err(),
+            "expected raw-RGB Inputs::new to reject ({bad_layout:?}, {bad_prep:?})"
+        );
+    }
+
     // Pack 2 images (27 bytes + 12 bytes -> second aligned to offset 32, total 44 <= 64).
     let raw0 = RawPreparedImage {
         rgb: Arc::clone(&rgb0),
@@ -4156,6 +4238,48 @@ fn packed_prefill_with_vision_feature_slots_packs_mixed_image_and_text_lanes() {
 
     catalog::validate(&cfg, &m).unwrap();
     let mut inputs = Inputs::new(&cfg, &m).unwrap();
+
+    // Unpaired ImageFeatureSlot (SubmissionRow) without ImageFeatureIndex must fail Inputs::new.
+    let mut unpaired_slot_cfg = cfg.clone();
+    if let Some(g) = unpaired_slot_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == packed_graph.name)
+    {
+        g.inputs
+            .retain(|i| i.source != ValueSource::ImageFeatureIndex);
+    }
+    assert!(Inputs::new(&unpaired_slot_cfg, &m).is_err());
+
+    // Unpaired ImageFeatureIndex (PackedToken) without ImageFeatureSlot must fail Inputs::new.
+    let mut unpaired_idx_cfg = cfg.clone();
+    if let Some(g) = unpaired_idx_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == packed_graph.name)
+    {
+        g.inputs
+            .retain(|i| i.source != ValueSource::ImageFeatureSlot);
+    }
+    assert!(Inputs::new(&unpaired_idx_cfg, &m).is_err());
+
+    // ImageFeatureSlot (SubmissionRow) with padding != -1 must fail Inputs::new.
+    let mut bad_padding_cfg = cfg.clone();
+    if let Some(g) = bad_padding_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == packed_graph.name)
+    {
+        for i in &mut g.inputs {
+            if i.source == ValueSource::ImageFeatureSlot {
+                i.padding = 0;
+            }
+        }
+    }
+    assert!(Inputs::new(&bad_padding_cfg, &m).is_err());
 
     cfg.contract.vision.features_per_request = 16;
     let mut caps = scheduler_capabilities(&cfg);

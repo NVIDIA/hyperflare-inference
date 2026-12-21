@@ -448,7 +448,7 @@ def test_strided_initializer_spec_validates_geometry_and_serializes():
     assert execution.deployment_id == "gb202-tp1-fixed"
 
 
-def test_packed_prefill_signature_validates_geometry_and_rejects_vision(monkeypatch):
+def test_packed_prefill_signature_validates_geometry_and_vision_bindings(monkeypatch):
     for kind in ("prefill", "terminal_prefill"):
         sig = GraphSignature(kind, 4, 128, ("tokens",), packed_token_capacity=512)
         assert (sig.batch_capacity, sig.token_capacity, sig.packed_token_capacity) == (4, 128, 512)

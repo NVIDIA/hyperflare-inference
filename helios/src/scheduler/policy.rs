@@ -264,7 +264,7 @@ struct PrefillDiscoveryFit {
 }
 
 #[derive(Clone, Copy, Default)]
-struct PrefillSlotPlan {
+pub(super) struct PrefillSlotPlan {
     ready: bool,
     cut: Option<usize>,
     terminal_only: bool,
@@ -2663,7 +2663,12 @@ impl RequestScheduler {
             && discovery.has_measured_decode
             && !discovery.has_measured_ordinary_prefill;
         let mut smallest_packed_seed: Option<(usize, usize, usize, u8, PackedCohort)> = None;
-        for &(following, batch, width, packed) in &self.packed_prefill_catalog {
+        let packed_shapes = if kind == GraphKind::Vision {
+            &self.packed_prefill_vision_catalog
+        } else {
+            &self.packed_prefill_catalog
+        };
+        for &(following, batch, width, packed) in packed_shapes {
             let Some(raw_ns) = self.costs.packed_prefill_duration(following, batch, width, packed) else {
                 continue;
             };
@@ -2740,6 +2745,25 @@ impl RequestScheduler {
             if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
                 best = Some((fill(selected), rate));
             }
+            if kind == GraphKind::Vision
+                && shape_binds_vision
+                && capacity > 1
+                && raw_ns > 0
+                && choice.promoted_count() < capacity
+                && let Some((multi_mask, waves, multi_val)) =
+                    Self::pack_promoted_prefill_waves(&offers[..n], batch, packed)
+                && (multi_mask.count_ones() as usize) > choice.promoted_count()
+            {
+                let multi_horizon = if duration_ns == 0 {
+                    0
+                } else {
+                    duration_ns.saturating_add(ns.saturating_mul(waves as u64))
+                };
+                let multi_rate = ValueRate::new(multi_horizon, multi_val, age_price);
+                if best.is_none_or(|(_, old)| multi_rate.compare(old).is_gt()) {
+                    best = Some((fill(multi_mask), multi_rate));
+                }
+            }
         }
         if let Some((_, _, _, _, choice)) = smallest_packed_seed {
             let first_ms = duration_ns as f64 / 1e6;
@@ -2815,7 +2839,7 @@ impl RequestScheduler {
         super::rounds::forecast_tokens(curve, tokens)
     }
 
-    fn prefill_lane_value(
+    pub(super) fn prefill_lane_value(
         &self,
         r: &LiveRequest,
         kind: GraphKind,
@@ -3068,8 +3092,84 @@ impl RequestScheduler {
             && r.conditioned_windows.len() <= usize::from(shape_binds_vision)
     }
 
+    /// Exact 16-byte-aligned raw RGB byte footprint for `mask` in ascending slot order,
+    /// matching `materialize` and `prepare_gpu_batch_into`.
+    fn aligned_rgb_bytes_for_mask(&self, mask: u64) -> Option<usize> {
+        let mut total = 0usize;
+        for slot in bits(mask) {
+            let rgb = self.slots[slot].request.as_ref()?.conditioned_raw_bytes;
+            total = total
+                .checked_next_multiple_of(16)
+                .and_then(|aligned| aligned.checked_add(rgb))?;
+        }
+        Some(total)
+    }
+
+    /// Packs promoted packed-prefill offers into consecutive legal waves (`2..=batch` lanes,
+    /// total tokens `<= packed`) for multi-wave Vision continuation pricing.
+    pub(super) fn pack_promoted_prefill_waves(
+        offers: &[(usize, usize, f64, bool)],
+        batch: usize,
+        packed: usize,
+    ) -> Option<(u64, usize, f64)> {
+        if batch < 2 {
+            return None;
+        }
+        let mut promoted = [(0usize, 0usize, 0.0f64); REQUEST_LANES];
+        let mut count = 0usize;
+        for &(slot, work, val, is_promoted) in offers {
+            if is_promoted && work <= packed {
+                promoted[count] = (slot, work, val);
+                count += 1;
+            }
+        }
+        if count < 4 {
+            return None;
+        }
+        promoted[..count].sort_unstable_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut used = [false; REQUEST_LANES];
+        let mut total_mask = 0u64;
+        let mut total_val = 0.0f64;
+        let mut waves = 0usize;
+        loop {
+            let mut wave_mask = 0u64;
+            let mut wave_val = 0.0f64;
+            let mut wave_work = 0usize;
+            let mut wave_indices = [0usize; REQUEST_LANES];
+            let mut wave_n = 0usize;
+            for i in 0..count {
+                if used[i] || wave_n >= batch {
+                    continue;
+                }
+                let (slot, work, val) = promoted[i];
+                if wave_work.saturating_add(work) > packed {
+                    continue;
+                }
+                wave_indices[wave_n] = i;
+                wave_n += 1;
+                wave_mask |= 1u64 << slot;
+                wave_work += work;
+                wave_val += val;
+            }
+            if wave_n < 2 {
+                break;
+            }
+            for &idx in &wave_indices[..wave_n] {
+                used[idx] = true;
+            }
+            total_mask |= wave_mask;
+            total_val += wave_val;
+            waves += 1;
+        }
+        (waves >= 2).then_some((total_mask, waves, total_val))
+    }
+
     /// Selects a multi-image cohort of `1..=batch` ready vision requests whose total
-    /// patches fit `capacity` and whose 16-byte-aligned raw RGB8 bytes fit
+    /// patches fit `capacity` and whose ascending-slot 16-byte-aligned raw RGB8 bytes fit
     /// `vision_raw_rgb_capacity` (when configured), comparing greedy value and
     /// value-per-patch density orderings.
     pub(super) fn select_vision_batch_cohort(
@@ -3108,21 +3208,21 @@ impl RequestScheduler {
             let mut total_val = 0.0f64;
             let mut used_n = 0usize;
             let mut used_p = 0usize;
-            let mut used_rgb = 0usize;
             if require_mask != 0 {
-                if let Some(&(slot, val, p, rgb)) =
-                    slice.iter().find(|&&(s, _, _, _)| (require_mask & (1u64 << s)) != 0)
-                {
+                if let Some(&(slot, val, p, _rgb)) = slice.iter().find(|&&(s, _, p, rgb)| {
+                    (require_mask & (1u64 << s)) != 0
+                        && p <= capacity
+                        && (rgb_cap == 0 || rgb <= rgb_cap)
+                }) {
                     sel |= 1u64 << slot;
                     total_val += val;
                     used_n = 1;
                     used_p = p;
-                    used_rgb = if rgb_cap > 0 { rgb } else { 0 };
                 } else {
                     return None;
                 }
             }
-            for &(slot, val, p, rgb) in slice.iter() {
+            for &(slot, val, p, _rgb) in slice.iter() {
                 if used_n >= batch {
                     break;
                 }
@@ -3132,25 +3232,18 @@ impl RequestScheduler {
                 if used_p.saturating_add(p) > capacity {
                     continue;
                 }
-                let next_rgb = if rgb_cap > 0 {
-                    let Some(next) = used_rgb
-                        .checked_next_multiple_of(16)
-                        .and_then(|aligned| aligned.checked_add(rgb))
-                    else {
-                        continue;
-                    };
-                    if next > rgb_cap {
-                        continue;
-                    }
-                    next
-                } else {
-                    0
-                };
-                sel |= 1u64 << slot;
+                let next_sel = sel | (1u64 << slot);
+                if rgb_cap > 0
+                    && self
+                        .aligned_rgb_bytes_for_mask(next_sel)
+                        .is_none_or(|bytes| bytes > rgb_cap)
+                {
+                    continue;
+                }
+                sel = next_sel;
                 total_val += val;
                 used_n += 1;
                 used_p += p;
-                used_rgb = next_rgb;
             }
             if sel == 0 {
                 continue;
@@ -3341,7 +3434,7 @@ impl RequestScheduler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn packed_prefill_offers(
+    pub(super) fn packed_prefill_offers(
         &self,
         kind: GraphKind,
         width: usize,
@@ -3730,86 +3823,18 @@ impl RequestScheduler {
                     sel_count += 1;
                 }
             }
-            let mut best_choice = self
-                .continuation_candidate(
-                    kind,
-                    sel_count,
-                    duration_ns,
-                    &sel_offers[..sel_count],
-                    values,
-                    age_price,
-                    discovery,
-                    curves,
-                )
-                .filter(|&(m, _)| require_mask == 0 || (m & require_mask) != 0);
-            if sel_count > 1 && self.any_packed_prefill_binds_vision() {
-                let mut total_val = 0.0f64;
-                let mut total_work = 0usize;
-                let mut max_work = 0usize;
-                let mut all_packable = true;
-                for slot in bits(selected) {
-                    let r = self.slots[slot].request.as_ref().unwrap();
-                    let w = r.prompt_tokens.saturating_sub(Self::prefill_cursor(r));
-                    if w == 0 || !self.is_packable_prefill_request(r, 1, true) {
-                        all_packable = false;
-                        break;
-                    }
-                    total_work = total_work.saturating_add(w);
-                    max_work = max_work.max(w);
-                    total_val +=
-                        self.prefill_lane_value(r, GraphKind::TerminalPrefill, w, values[slot]);
-                }
-                if all_packable {
-                    let mut prefill_ns = self
-                        .packed_prefill_catalog
-                        .iter()
-                        .filter(|&&(k, b, w, p)| {
-                            self.packed_prefill_shape_binds_vision(k, b, w, p)
-                                && b >= sel_count
-                                && w >= max_work
-                                && p >= total_work
-                        })
-                        .filter_map(|&(k, b, w, p)| self.costs.packed_prefill_duration(k, b, w, p))
-                        .filter(|&ns| ns > 0)
-                        .min();
-                    if prefill_ns.is_none() {
-                        // Scale from the largest measured vision-capable packed prefill graph when
-                        // the batch unlocks more tokens than a single packed prefill replay holds.
-                        if let Some((p_cap, p_ns)) = self
-                            .packed_prefill_catalog
-                            .iter()
-                            .filter(|&&(k, b, w, p)| {
-                                self.packed_prefill_shape_binds_vision(k, b, w, p)
-                            })
-                            .filter_map(|&(k, b, w, p)| {
-                                self.costs
-                                    .packed_prefill_duration(k, b, w, p)
-                                    .filter(|&ns| ns > 0)
-                                    .map(|ns| (p, ns))
-                            })
-                            .max_by_key(|&(p, _)| p)
-                        {
-                            prefill_ns = Some(
-                                ((total_work as f64 / p_cap.max(1) as f64).max(1.0) * p_ns as f64)
-                                    as u64,
-                            );
-                        }
-                    }
-                    let multi_rate = if duration_ns == 0 {
-                        Some(ValueRate::new(0, total_val.max(expected), age_price))
-                    } else {
-                        prefill_ns.map(|p_ns| {
-                            ValueRate::new(duration_ns.saturating_add(p_ns), total_val, age_price)
-                        })
-                    };
-                    if let Some(rate) = multi_rate {
-                        if best_choice.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                            best_choice = Some((selected, rate));
-                        }
-                    }
-                }
-            }
-            best_choice.unwrap_or((selected, base_rate))
+            self.continuation_candidate(
+                kind,
+                sel_count,
+                duration_ns,
+                &sel_offers[..sel_count],
+                values,
+                age_price,
+                discovery,
+                curves,
+            )
+            .filter(|&(m, _)| require_mask == 0 || (m & require_mask) != 0)
+            .unwrap_or((selected, base_rate))
         } else {
             self.continuation_candidate(
                 kind,

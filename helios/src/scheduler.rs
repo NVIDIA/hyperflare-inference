@@ -948,6 +948,7 @@ pub struct RequestScheduler {
     scored_prefill_catalog: Vec<usize>,
     packed_prefill_catalog: Vec<(GraphKind, usize, usize, usize)>,
     packed_prefill_vision_shapes: std::collections::HashSet<(GraphKind, usize, usize, usize)>,
+    packed_prefill_vision_catalog: Vec<(GraphKind, usize, usize, usize)>,
     vision_raw_rgb_capacity: usize,
     mixed_catalog: Vec<(usize, usize, usize)>,
     /// `mixed_catalog` as (prompt capacity, physical rows, decode width), ascending. Prefill
@@ -1073,6 +1074,7 @@ impl RequestScheduler {
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             packed_prefill_vision_shapes: std::collections::HashSet::new(),
+            packed_prefill_vision_catalog: Vec::new(),
             vision_raw_rgb_capacity: 0,
             mixed_catalog: Vec::new(),
             mixed_prefill_catalog: Vec::new(),
@@ -1196,6 +1198,7 @@ impl RequestScheduler {
             );
         }
         self.packed_prefill_catalog = catalog;
+        self.rebuild_packed_prefill_vision_catalog();
         Ok(())
     }
 
@@ -1210,6 +1213,16 @@ impl RequestScheduler {
     ) {
         self.vision_raw_rgb_capacity = vision_raw_rgb_capacity;
         self.packed_prefill_vision_shapes = packed_prefill_vision_shapes.iter().copied().collect();
+        self.rebuild_packed_prefill_vision_catalog();
+    }
+
+    fn rebuild_packed_prefill_vision_catalog(&mut self) {
+        self.packed_prefill_vision_catalog = self
+            .packed_prefill_catalog
+            .iter()
+            .copied()
+            .filter(|shape| self.packed_prefill_vision_shapes.contains(shape))
+            .collect();
     }
 
     pub(super) fn packed_prefill_shape_binds_vision(
@@ -1224,7 +1237,7 @@ impl RequestScheduler {
     }
 
     pub(super) fn any_packed_prefill_binds_vision(&self) -> bool {
-        !self.packed_prefill_vision_shapes.is_empty()
+        !self.packed_prefill_vision_catalog.is_empty()
     }
 
     fn recompute_terminal_prefill_window(&mut self) {

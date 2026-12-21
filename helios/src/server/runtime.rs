@@ -2019,6 +2019,8 @@ impl ModelRuntime {
                         return shutdown;
                     }
                 };
+                let vision_raw_rgb_capacity =
+                    vision_raw_rgb_capacity(&worker_config.contract, executor.manifest());
                 if let Err(error) = scheduler
                     .graph_durations(&executor.manifest().graphs)
                     .and_then(|()| scheduler.configure_policy(policy))
@@ -2071,11 +2073,6 @@ impl ModelRuntime {
                         scheduler.packed_prefill_graphs(&packed)
                     })
                     .and_then(|()| {
-                        let vision_raw_rgb_capacity = executor
-                            .manifest()
-                            .buffer("vision_raw_rgb")
-                            .map(|b| b.nbytes)
-                            .unwrap_or(0);
                         let packed_prefill_vision_shapes: Vec<_> = executor
                             .manifest()
                             .graphs
@@ -2210,15 +2207,10 @@ impl ModelRuntime {
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
                 if worker.config.contract.vision.enabled() {
-                    let raw_rgb_cap = executor
-                        .manifest()
-                        .buffer("vision_raw_rgb")
-                        .map(|b| b.nbytes)
-                        .unwrap_or(0);
-                    worker.vision_gpu_preprocess = raw_rgb_cap > 0;
-                    worker.parallel_image_preparation = Some(ParallelImagePreparation::new(
+                    worker.vision_gpu_preprocess = vision_raw_rgb_capacity > 0;
+                    worker.image_preparation = Some(ImagePreparation::parallel(
                         worker_input_store,
-                        raw_rgb_cap,
+                        vision_raw_rgb_capacity,
                     ));
                 }
                 // Narrow affinity only after RankExecutor, host offload (including the
@@ -2745,83 +2737,27 @@ impl Drop for ModelRuntime {
     }
 }
 
-pub(super) type ImagePreparationJob = (
-    RequestHandle,
-    crate::frontend::images::PreparedImageInput,
-    Arc<AtomicBool>,
-);
-pub(super) type ImagePreparationResult = (
-    RequestHandle,
-    Result<Option<crate::frontend::images::ProcessedImages>>,
-);
-
-pub(super) struct ImagePreparation {
-    sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
-    receiver: Option<mpsc::Receiver<ImagePreparationResult>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl ImagePreparation {
-    pub(super) fn new(store: Option<flare_selene::input::InputStore>) -> Self {
-        let (sender, jobs) = mpsc::sync_channel::<ImagePreparationJob>(1);
-        let (results, receiver) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
-        let thread = thread::spawn(move || {
-            while let Ok((handle, image, cancelled)) = jobs.recv() {
-                if worker_stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let prepared = if cancelled.load(Ordering::Acquire) {
-                    Ok(None)
-                } else {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        image.materialize_cached(store.as_ref()).map(Some)
-                    })) {
-                        Ok(result) => result,
-                        Err(_) => Err(Error::execution(
-                            ExecutionError::Worker,
-                            "image preparation panicked",
-                        )),
-                    }
-                };
-                if results.send((handle, prepared)).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            sender: Some(sender),
-            receiver: Some(receiver),
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    pub(super) fn try_send(
-        &self,
-        job: ImagePreparationJob,
-    ) -> std::result::Result<(), mpsc::TrySendError<ImagePreparationJob>> {
-        self.sender.as_ref().unwrap().try_send(job)
-    }
-
-    pub(super) fn try_recv(
-        &self,
-    ) -> std::result::Result<ImagePreparationResult, mpsc::TryRecvError> {
-        self.receiver.as_ref().unwrap().try_recv()
-    }
-}
-
-impl Drop for ImagePreparation {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.sender.take();
-        self.receiver.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+/// Resolves the raw-RGB staging buffer byte capacity semantically across declared
+/// `GraphKind::Vision` contracts (`ImageTensor` binding with `tensor == "vision_raw_rgb"`),
+/// returning the minimum capacity across raw-RGB Vision graphs or `0` for CPU-preprocessed cores.
+fn vision_raw_rgb_capacity(
+    contract: &crate::model::PreparedContract,
+    manifest: &ExecutionManifest,
+) -> usize {
+    manifest
+        .graphs
+        .iter()
+        .filter(|g| g.kind == GraphKind::Vision)
+        .filter_map(|g| {
+            let cg = contract.graph(&g.name).ok()?;
+            let binding = cg.inputs.iter().find(|b| {
+                b.source == crate::model::contract::ValueSource::ImageTensor
+                    && b.tensor == "vision_raw_rgb"
+            })?;
+            manifest.buffer(&binding.buffer).ok().map(|b| b.nbytes)
+        })
+        .min()
+        .unwrap_or(0)
 }
 
 const PARALLEL_IMAGE_PREP_CAPACITY: usize = 64;
@@ -2831,23 +2767,28 @@ pub(super) enum PreparedImagePayload {
     GpuRaw(crate::frontend::images::RawPreparedImage),
 }
 
-pub(super) type ParallelImageJob = (
+pub(super) type ImagePreparationJob = (
     RequestHandle,
     crate::frontend::images::PreparedImageInput,
     Arc<AtomicBool>,
     bool,
 );
-pub(super) type ParallelImageResult = (RequestHandle, Result<Option<PreparedImagePayload>>);
+pub(super) type ImagePreparationResult = (RequestHandle, Result<Option<PreparedImagePayload>>);
 
-pub(super) struct ParallelImagePreparation {
-    sender: Option<mpsc::SyncSender<ParallelImageJob>>,
-    receiver: Option<mpsc::Receiver<ParallelImageResult>>,
+pub(super) struct ImagePreparation {
+    sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
+    receiver: Option<mpsc::Receiver<ImagePreparationResult>>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    capacity: usize,
 }
 
-impl ParallelImagePreparation {
-    pub(super) fn new(
+impl ImagePreparation {
+    pub(super) fn new(store: Option<flare_selene::input::InputStore>) -> Self {
+        Self::with_workers(store, 1, 1, 0)
+    }
+
+    pub(super) fn parallel(
         store: Option<flare_selene::input::InputStore>,
         max_raw_rgb_bytes: usize,
     ) -> Self {
@@ -2855,9 +2796,24 @@ impl ParallelImagePreparation {
             .map(|n| n.get())
             .unwrap_or(4)
             .clamp(4, 16);
-        let (sender, jobs) = mpsc::sync_channel::<ParallelImageJob>(PARALLEL_IMAGE_PREP_CAPACITY);
-        let (results, receiver) =
-            mpsc::sync_channel::<ParallelImageResult>(PARALLEL_IMAGE_PREP_CAPACITY);
+        Self::with_workers(
+            store,
+            num_workers,
+            PARALLEL_IMAGE_PREP_CAPACITY,
+            max_raw_rgb_bytes,
+        )
+    }
+
+    fn with_workers(
+        store: Option<flare_selene::input::InputStore>,
+        num_workers: usize,
+        capacity: usize,
+        max_raw_rgb_bytes: usize,
+    ) -> Self {
+        let num_workers = num_workers.max(1);
+        let capacity = capacity.max(1);
+        let (sender, jobs) = mpsc::sync_channel::<ImagePreparationJob>(capacity);
+        let (results, receiver) = mpsc::sync_channel::<ImagePreparationResult>(capacity);
         let jobs = Arc::new(Mutex::new(jobs));
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::with_capacity(num_workers);
@@ -2908,24 +2864,29 @@ impl ParallelImagePreparation {
             receiver: Some(receiver),
             stop,
             threads,
+            capacity,
         }
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
     }
 
     pub(super) fn try_send(
         &self,
-        job: ParallelImageJob,
-    ) -> std::result::Result<(), mpsc::TrySendError<ParallelImageJob>> {
+        job: ImagePreparationJob,
+    ) -> std::result::Result<(), mpsc::TrySendError<ImagePreparationJob>> {
         self.sender.as_ref().unwrap().try_send(job)
     }
 
     pub(super) fn try_recv(
         &self,
-    ) -> std::result::Result<ParallelImageResult, mpsc::TryRecvError> {
+    ) -> std::result::Result<ImagePreparationResult, mpsc::TryRecvError> {
         self.receiver.as_ref().unwrap().try_recv()
     }
 }
 
-impl Drop for ParallelImagePreparation {
+impl Drop for ImagePreparation {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.sender.take();
@@ -3030,8 +2991,6 @@ struct Worker<'a> {
     /// Separate latency tracker for row-only host restores (`pages == 0`).
     row_restore_latency: RowRestoreLatency,
     image_preparation: Option<ImagePreparation>,
-    preparing_image: Option<RequestHandle>,
-    parallel_image_preparation: Option<ParallelImagePreparation>,
     preparing_images: std::collections::HashSet<RequestHandle>,
     vision_gpu_preprocess: bool,
     image_preparation_cursor: usize,
@@ -3205,8 +3164,6 @@ impl<'a> Worker<'a> {
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
             image_preparation: None,
-            preparing_image: None,
-            parallel_image_preparation: None,
             preparing_images: std::collections::HashSet::new(),
             vision_gpu_preprocess: false,
             image_preparation_cursor: 0,
@@ -3358,6 +3315,7 @@ impl<'a> Worker<'a> {
                 progress |= self.service_store()?;
             }
             progress |= self.admit_waiting(Some(executor))?;
+            progress |= self.complete_image_preparation()?;
             if progress {
                 self.proactive_demotion_exhausted = false;
             }
@@ -3918,7 +3876,6 @@ impl<'a> Worker<'a> {
             .store
             .as_ref()
             .is_some_and(|store| store.stats().inbound_in_flight > 0)
-            || self.preparing_image.is_some()
             || !self.preparing_images.is_empty()
             || self.scheduler.stats().inbound_waiting > 0
             || self.omni.as_ref().is_some_and(|omni| !omni.waiting.is_empty())
@@ -4190,7 +4147,7 @@ impl<'a> Worker<'a> {
         let removed = clear_active_entry(
             &mut self.active,
             &mut self.admissions,
-            &mut self.preparing_image,
+            &mut self.preparing_images,
             slot,
         )?;
         if removed.async_grammar
@@ -4207,7 +4164,7 @@ impl<'a> Worker<'a> {
             let Some(worker) = self.image_preparation.as_ref() else {
                 break;
             };
-            let result = match worker.receiver.as_ref().unwrap().try_recv() {
+            let result = match worker.try_recv() {
                 Ok(result) => result,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -4215,73 +4172,6 @@ impl<'a> Worker<'a> {
                 }
             };
             let (handle, prepared) = result;
-            let slot = handle.slot as usize;
-            if let Some(active) = self
-                .active
-                .get_mut(slot)
-                .and_then(Option::as_mut)
-                .filter(|active| active.request == handle)
-            {
-                match prepared {
-                    Ok(Some(images)) => {
-                        active.prepared_image = Some(images);
-                        self.scheduler.conditioned_inputs_ready(handle, true)?;
-                    }
-                    Ok(None) => {
-                        self.preparing_image = None;
-                    }
-                    Err(error) => {
-                        self.preparing_image = None;
-                        self.scheduler.cancel(handle)?;
-                        let active = self.clear_active_slot(slot).unwrap();
-                        active.incoming.fail(error);
-                    }
-                }
-            } else if let Some(active_diff) = self
-                .omni
-                .as_mut()
-                .and_then(|omni| omni.active.get_mut(slot))
-                .and_then(Option::as_mut)
-                .filter(|active| active.handle == handle)
-            {
-                match prepared {
-                    Ok(Some(images)) => {
-                        active_diff.prepared_image = Some(images);
-                        self.scheduler
-                            .diffusion_conditioned_inputs_ready(handle, true)?;
-                    }
-                    Ok(None) => {
-                        self.preparing_image = None;
-                    }
-                    Err(error) => {
-                        self.preparing_image = None;
-                        let _ = self.scheduler.cancel_diffusion(handle);
-                        let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
-                        removed.incoming.fail(error);
-                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            } else {
-                if self.preparing_image == Some(handle) {
-                    self.preparing_image = None;
-                }
-                continue;
-            }
-            progress = true;
-        }
-        loop {
-            let Some(worker) = self.parallel_image_preparation.as_ref() else {
-                break;
-            };
-            let result = match worker.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err("parallel image preparation worker disconnected".into());
-                }
-            };
-            let (handle, prepared) = result;
-            self.preparing_images.remove(&handle);
             let slot = handle.slot as usize;
             if let Some(active) = self
                 .active
@@ -4300,8 +4190,11 @@ impl<'a> Worker<'a> {
                         self.scheduler
                             .conditioned_inputs_ready_with_bytes(handle, true, raw_bytes)?;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        self.preparing_images.remove(&handle);
+                    }
                     Err(error) => {
+                        self.preparing_images.remove(&handle);
                         self.scheduler.cancel(handle)?;
                         let active = self.clear_active_slot(slot).unwrap();
                         active.incoming.fail(error);
@@ -4321,6 +4214,7 @@ impl<'a> Worker<'a> {
                             .diffusion_conditioned_inputs_ready(handle, true)?;
                     }
                     Ok(Some(PreparedImagePayload::GpuRaw(_))) => {
+                        self.preparing_images.remove(&handle);
                         let _ = self.scheduler.cancel_diffusion(handle);
                         let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
                         removed.incoming.fail(Error::execution(
@@ -4329,8 +4223,11 @@ impl<'a> Worker<'a> {
                         ));
                         self.metrics.failed.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        self.preparing_images.remove(&handle);
+                    }
                     Err(error) => {
+                        self.preparing_images.remove(&handle);
                         let _ = self.scheduler.cancel_diffusion(handle);
                         let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
                         removed.incoming.fail(error);
@@ -4338,6 +4235,7 @@ impl<'a> Worker<'a> {
                     }
                 }
             } else {
+                self.preparing_images.remove(&handle);
                 continue;
             }
             progress = true;
@@ -4414,7 +4312,7 @@ impl<'a> Worker<'a> {
                 &mut omni.waiting,
                 &mut omni.active,
                 self.metrics,
-                Some(&mut self.preparing_image),
+                Some(&mut self.preparing_images),
             );
         }
         Ok(std::ops::ControlFlow::Continue(progress))
@@ -5152,165 +5050,87 @@ impl<'a> Worker<'a> {
 
     fn start_image_preparation(&mut self) -> Result<bool> {
         let mut progress = false;
-        if let Some(preparation) = &self.parallel_image_preparation {
-            let total_slots = self
-                .active
-                .len()
-                .max(self.omni.as_ref().map_or(0, |o| o.active.len()));
-            if total_slots == 0 {
-                return Ok(false);
+        let Some(preparation) = &self.image_preparation else {
+            return Ok(false);
+        };
+        let total_slots = self
+            .active
+            .len()
+            .max(self.omni.as_ref().map_or(0, |o| o.active.len()));
+        if total_slots == 0 {
+            return Ok(false);
+        }
+        let capacity = preparation.capacity();
+        let gpu_preprocess = self.vision_gpu_preprocess;
+        for offset in 0..total_slots {
+            if self.preparing_images.len() >= capacity {
+                break;
             }
-            let gpu_preprocess = self.vision_gpu_preprocess;
-            for offset in 0..total_slots {
-                if self.preparing_images.len() >= PARALLEL_IMAGE_PREP_CAPACITY {
-                    break;
-                }
-                let slot = (self.image_preparation_cursor + offset) % total_slots;
-                let candidate = if let Some(active) = self.active.get(slot).and_then(Option::as_ref)
+            let slot = (self.image_preparation_cursor + offset) % total_slots;
+            let candidate = if let Some(active) = self.active.get(slot).and_then(Option::as_ref) {
+                if self.preparing_images.contains(&active.request)
+                    || active.prepared_image.is_some()
+                    || active.prepared_raw_image.is_some()
+                    || self.scheduler.request(active.request)?.phase == RequestPhase::Inbound
+                    || active.next_image
+                        >= self
+                            .scheduler
+                            .request(active.request)?
+                            .conditioned_input_end()
                 {
-                    if self.preparing_images.contains(&active.request)
-                        || active.prepared_image.is_some()
-                        || active.prepared_raw_image.is_some()
-                        || self.scheduler.request(active.request)?.phase == RequestPhase::Inbound
-                        || active.next_image
-                            >= self
-                                .scheduler
-                                .request(active.request)?
-                                .conditioned_input_end()
-                    {
-                        None
-                    } else {
-                        active.selected_images.get(active.next_image).map(|image| {
+                    None
+                } else {
+                    active.selected_images.get(active.next_image).map(|image| {
+                        (
+                            active.request,
+                            image.clone(),
+                            active.incoming.cancelled.clone(),
+                            gpu_preprocess,
+                        )
+                    })
+                }
+            } else if let Some(active_diff) = self
+                .omni
+                .as_ref()
+                .and_then(|omni| omni.active.get(slot))
+                .and_then(Option::as_ref)
+            {
+                if self.preparing_images.contains(&active_diff.handle)
+                    || !self.scheduler.diffusion_awaits_vision(active_diff.handle)
+                    || active_diff.prepared_image.is_some()
+                {
+                    None
+                } else {
+                    active_diff
+                        .incoming
+                        .request
+                        .vision_images
+                        .get(active_diff.next_image)
+                        .map(|image| {
                             (
-                                active.request,
+                                active_diff.handle,
                                 image.clone(),
-                                active.incoming.cancelled.clone(),
-                                gpu_preprocess,
+                                active_diff.incoming.cancelled_handle(),
+                                false,
                             )
                         })
-                    }
-                } else if let Some(active_diff) = self
-                    .omni
-                    .as_ref()
-                    .and_then(|omni| omni.active.get(slot))
-                    .and_then(Option::as_ref)
-                {
-                    if self.preparing_images.contains(&active_diff.handle)
-                        || !self.scheduler.diffusion_awaits_vision(active_diff.handle)
-                        || active_diff.prepared_image.is_some()
-                    {
-                        None
-                    } else {
-                        active_diff
-                            .incoming
-                            .request
-                            .vision_images
-                            .get(active_diff.next_image)
-                            .map(|image| {
-                                (
-                                    active_diff.handle,
-                                    image.clone(),
-                                    active_diff.incoming.cancelled_handle(),
-                                    false,
-                                )
-                            })
-                    }
-                } else {
-                    None
-                };
-                let Some(job) = candidate else {
-                    continue;
-                };
-                let handle = job.0;
-                match preparation.try_send(job) {
-                    Ok(()) => {
-                        self.preparing_images.insert(handle);
-                        self.image_preparation_cursor = (slot + 1) % total_slots;
-                        progress = true;
-                    }
-                    Err(mpsc::TrySendError::Full(_)) => break,
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        return Err("parallel image preparation worker disconnected".into());
-                    }
                 }
-            }
-            return Ok(progress);
-        }
-        if self.preparing_image.is_none() {
-            if let Some(preparation) = &self.image_preparation {
-                let total_slots = self
-                    .active
-                    .len()
-                    .max(self.omni.as_ref().map_or(0, |o| o.active.len()));
-                if total_slots == 0 {
-                    return Ok(false);
+            } else {
+                None
+            };
+            let Some(job) = candidate else {
+                continue;
+            };
+            let handle = job.0;
+            match preparation.try_send(job) {
+                Ok(()) => {
+                    self.preparing_images.insert(handle);
+                    self.image_preparation_cursor = (slot + 1) % total_slots;
+                    progress = true;
                 }
-                for offset in 0..total_slots {
-                    let slot = (self.image_preparation_cursor + offset) % total_slots;
-                    let candidate = if let Some(active) =
-                        self.active.get(slot).and_then(Option::as_ref)
-                    {
-                        if self.scheduler.request(active.request)?.phase == RequestPhase::Inbound {
-                            None
-                        } else if active.next_image
-                            >= self
-                                .scheduler
-                                .request(active.request)?
-                                .conditioned_input_end()
-                        {
-                            None
-                        } else {
-                            active.selected_images.get(active.next_image).map(|image| {
-                                (
-                                    active.request,
-                                    image.clone(),
-                                    active.incoming.cancelled.clone(),
-                                )
-                            })
-                        }
-                    } else if let Some(active_diff) = self
-                        .omni
-                        .as_ref()
-                        .and_then(|omni| omni.active.get(slot))
-                        .and_then(Option::as_ref)
-                    {
-                        if !self.scheduler.diffusion_awaits_vision(active_diff.handle)
-                            || active_diff.prepared_image.is_some()
-                        {
-                            None
-                        } else {
-                            active_diff
-                                .incoming
-                                .request
-                                .vision_images
-                                .get(active_diff.next_image)
-                                .map(|image| {
-                                    (
-                                        active_diff.handle,
-                                        image.clone(),
-                                        active_diff.incoming.cancelled_handle(),
-                                    )
-                                })
-                        }
-                    } else {
-                        None
-                    };
-                    let Some(job) = candidate else {
-                        continue;
-                    };
-                    let handle = job.0;
-                    match preparation.sender.as_ref().unwrap().try_send(job) {
-                        Ok(()) => {
-                            self.preparing_image = Some(handle);
-                            self.image_preparation_cursor = (slot + 1) % total_slots;
-                            progress = true;
-                            break;
-                        }
-                        Err(mpsc::TrySendError::Full(_)) => break,
-                        Err(mpsc::TrySendError::Disconnected(_)) => {
-                            return Err("image preparation worker disconnected".into());
-                        }
-                    }
+                Err(mpsc::TrySendError::Full(_)) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err("image preparation worker disconnected".into());
                 }
             }
         }
@@ -6549,7 +6369,7 @@ impl<'a> Worker<'a> {
             &mut self.scheduler,
             &mut self.active,
             &mut self.admissions,
-            &mut self.preparing_image,
+            &mut self.preparing_images,
         )
     }
 
@@ -6599,7 +6419,7 @@ impl<'a> Worker<'a> {
             self.config,
             &omni.catalog,
             &mut omni.active,
-            &mut self.preparing_image,
+            &mut self.preparing_images,
             self.inputs.as_mut(),
             &mut omni.inputs,
             self.metrics,
@@ -6657,6 +6477,7 @@ impl<'a> Worker<'a> {
                     let request = self.active[slot].as_mut().unwrap();
                     request.prepared_raw_image = None;
                     request.next_image += 1;
+                    self.preparing_images.remove(&handle);
                     self.scheduler.conditioned_inputs_ready(handle, false)?;
                 }
             } else {
@@ -6693,7 +6514,7 @@ impl<'a> Worker<'a> {
                 )?;
                 request.prepared_image = None;
                 request.next_image += 1;
-                self.preparing_image = None;
+                self.preparing_images.remove(&request.request);
                 self.scheduler
                     .conditioned_inputs_ready(request.request, false)?;
             }
@@ -7483,79 +7304,6 @@ impl<'a> Worker<'a> {
             self.requeue(handle, true);
             progress = true;
         }
-        loop {
-            let Some(worker) = self.parallel_image_preparation.as_ref() else {
-                break;
-            };
-            let result = match worker.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err("parallel image preparation worker disconnected".into());
-                }
-            };
-            let (handle, prepared) = result;
-            self.preparing_images.remove(&handle);
-            let slot = handle.slot as usize;
-            if let Some(active) = self
-                .active
-                .get_mut(slot)
-                .and_then(Option::as_mut)
-                .filter(|active| active.request == handle)
-            {
-                match prepared {
-                    Ok(Some(PreparedImagePayload::Cpu(images))) => {
-                        active.prepared_image = Some(images);
-                        self.scheduler.conditioned_inputs_ready(handle, true)?;
-                    }
-                    Ok(Some(PreparedImagePayload::GpuRaw(raw))) => {
-                        let raw_bytes = raw.rgb.pixels().len();
-                        active.prepared_raw_image = Some(raw);
-                        self.scheduler
-                            .conditioned_inputs_ready_with_bytes(handle, true, raw_bytes)?;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.scheduler.cancel(handle)?;
-                        let active = self.clear_active_slot(slot).unwrap();
-                        active.incoming.fail(error);
-                    }
-                }
-            } else if let Some(active_diff) = self
-                .omni
-                .as_mut()
-                .and_then(|omni| omni.active.get_mut(slot))
-                .and_then(Option::as_mut)
-                .filter(|active| active.handle == handle)
-            {
-                match prepared {
-                    Ok(Some(PreparedImagePayload::Cpu(images))) => {
-                        active_diff.prepared_image = Some(images);
-                        self.scheduler
-                            .diffusion_conditioned_inputs_ready(handle, true)?;
-                    }
-                    Ok(Some(PreparedImagePayload::GpuRaw(_))) => {
-                        let _ = self.scheduler.cancel_diffusion(handle);
-                        let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
-                        removed.incoming.fail(Error::execution(
-                            ExecutionError::Worker,
-                            "diffusion received raw RGB image payload instead of processed tensors",
-                        ));
-                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        let _ = self.scheduler.cancel_diffusion(handle);
-                        let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
-                        removed.incoming.fail(error);
-                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            } else {
-                continue;
-            }
-            progress = true;
-        }
         Ok(progress)
     }
 
@@ -8219,17 +7967,17 @@ fn admit_with_host_store(
 fn clear_active_entry<'a>(
     active: &mut [Option<Active<'a>>],
     admissions: &mut [Option<crate::model::Admission>],
-    preparing_image: &mut Option<RequestHandle>,
+    preparing_images: &mut std::collections::HashSet<RequestHandle>,
     slot: usize,
 ) -> Option<Active<'a>> {
     admissions[slot] = None;
     let removed = active[slot].take()?;
-    // When the worker already delivered `prepared_image`, no reply remains in flight to
-    // clear `preparing_image`, so releasing the slot must release the global preparation slot.
-    // When `prepared_image` is `None`, any in-flight worker reply clears `preparing_image`
-    // once drained by `complete_image_preparation`.
-    if removed.prepared_image.is_some() {
-        *preparing_image = None;
+    // When the worker already delivered `prepared_image` or `prepared_raw_image`, no reply
+    // remains in flight to clear the preparation permit, so releasing the slot must release it.
+    // When both are `None`, any in-flight worker reply clears the permit once drained by
+    // `complete_image_preparation`.
+    if removed.prepared_image.is_some() || removed.prepared_raw_image.is_some() {
+        preparing_images.remove(&removed.request);
     }
     Some(removed)
 }
@@ -8239,7 +7987,7 @@ fn cancel_stopped(
     scheduler: &mut RequestScheduler,
     active: &mut [Option<Active<'_>>],
     admissions: &mut [Option<crate::model::Admission>],
-    preparing_image: &mut Option<RequestHandle>,
+    preparing_images: &mut std::collections::HashSet<RequestHandle>,
 ) -> Result<()> {
     for (index, &handle) in stopped.iter().enumerate() {
         // Several tokens from one completion can encounter the same poisoned grammar.
@@ -8247,7 +7995,7 @@ fn cancel_stopped(
             continue;
         }
         scheduler.cancel(handle)?;
-        clear_active_entry(active, admissions, preparing_image, handle.slot as usize);
+        clear_active_entry(active, admissions, preparing_images, handle.slot as usize);
     }
     Ok(())
 }
@@ -8961,7 +8709,7 @@ mod tests {
         }
         assert_eq!(stopped, [failed; 3]);
         assert_eq!(failure_metrics.failed.load(Ordering::Relaxed), 1);
-        let mut preparing_image = Some(failed);
+        let mut preparing_images = std::collections::HashSet::from([failed]);
         active[failed.slot as usize].as_mut().unwrap().prepared_image =
             Some(crate::frontend::images::ProcessedImages::default());
         cancel_stopped(
@@ -8969,10 +8717,10 @@ mod tests {
             &mut scheduler,
             &mut active,
             &mut admissions,
-            &mut preparing_image,
+            &mut preparing_images,
         )
         .unwrap();
-        assert_eq!(preparing_image, None);
+        assert!(preparing_images.is_empty());
         assert!(scheduler.request(failed).is_err());
         assert!(active[failed.slot as usize].is_none());
         assert!(admissions[failed.slot as usize].is_none());
@@ -9026,12 +8774,13 @@ mod tests {
         let free_snapshots = scheduler.free_snapshot_count();
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         let mut admissions: [_; 4] = std::array::from_fn(|_| None);
+        let mut preparing_images = std::collections::HashSet::new();
         cancel_stopped(
             &[handle, handle],
             &mut scheduler,
             &mut active,
             &mut admissions,
-            &mut None,
+            &mut preparing_images,
         )
         .unwrap();
         assert_eq!(scheduler.stats().retiring_slots, 1);
@@ -9070,12 +8819,13 @@ mod tests {
         };
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         let mut admissions: [_; 4] = std::array::from_fn(|_| None);
+        let mut preparing_images = std::collections::HashSet::new();
         let error = cancel_stopped(
             &[first, first, different_epoch, second],
             &mut scheduler,
             &mut active,
             &mut admissions,
-            &mut None,
+            &mut preparing_images,
         )
         .unwrap_err();
         assert!(matches!(error, Error::Execution(ExecutionError::State(_))));

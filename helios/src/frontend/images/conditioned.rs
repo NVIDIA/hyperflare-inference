@@ -269,6 +269,19 @@ impl PreparedImageInput {
     /// compositing is required. Outliers exceeding `max_rgb_bytes` fall back to CPU
     /// resizing to the target geometry so staging stays within the prepared buffer.
     pub fn materialize_raw_rgb(&self, max_rgb_bytes: usize) -> Result<RawPreparedImage> {
+        if matches!(
+            self.processor.profile,
+            super::Profile::DeepSeek4
+                | super::Profile::DeepseekRowMajor(_)
+                | super::Profile::Step
+                | super::Profile::PaddedGrid
+                | super::Profile::Moonvit
+        ) {
+            return Err(
+                "image preparation profile does not support raw-RGB GPU vision preprocessing"
+                    .into(),
+            );
+        }
         let (image, verify_identity) = match &self.source {
             ImageSource::Decoded(image) => (
                 RetainedDecoded {

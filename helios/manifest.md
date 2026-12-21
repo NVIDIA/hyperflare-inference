@@ -352,11 +352,15 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   `16`, or a positive multiple of `64`.
 - `vision` uses `batch_capacity` in `1..=request_slots` and positive patch
   capacities listed in increasing order in `vision.patch_capacities`, each a
-  multiple of `patches_per_feature`. Graphs with `batch_capacity > 1` bind
-  `vision_raw_rgb`, `vision_img_meta`, `vision_req_gens`, `vision_cu_seqlens`,
-  `vision_num_images`, `vision_num_patches`, and `vision_num_features` as
-  `ImageTensor` inputs for GPU-side preprocessing of up to `batch_capacity`
-  decoded RGB8 images per replay.
+  multiple of `patches_per_feature`. Cores use either CPU-preprocessed `vision`
+  graphs (`batch_capacity = 1` only) or GPU-preprocessed raw-RGB `vision` graphs
+  (`batch_capacity >= 1`, required when `batch_capacity > 1`), and cannot mix
+  the two modes. Raw-RGB `vision` graphs bind only `ImageTensor` inputs covering
+  `vision_raw_rgb` (positive 16-byte-aligned byte capacity), `vision_img_meta`,
+  `vision_req_gens`, `vision_cu_seqlens`, `vision_num_images`,
+  `vision_num_patches`, and `vision_num_features`, and support non-tiled
+  square-merge layouts and RGB8 preparation profiles as specified in
+  [model-contract.md](model-contract.md#vision-encoding-and-feature-arena).
 - `audio_encode` uses `batch_capacity = 1` and `token_capacity = 1`, encoding
   one reference-audio input into a prepared speaker-embedding feature slot.
 - `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode` use

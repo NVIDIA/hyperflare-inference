@@ -16168,3 +16168,219 @@ fn packed_prefill_vision_shapes_gate_image_lanes_and_release_image_slot_on_decod
     s.set_vision_images(v2, &[64]).unwrap();
     assert!(s.request(v2).unwrap().image_slot.is_some());
 }
+
+#[test]
+fn vision_batch_cohort_respects_ascending_slot_alignment_and_continuation_guards() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let limits = SchedulerLimits {
+        max_active: 8,
+        request_slots: 8,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 1024,
+        pages: 512,
+        snapshots: 64,
+    };
+    let caps = SchedulerCapabilities {
+        completion_token_capacity: 16,
+        vocabulary: 1024,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities {
+            feature_slots: 8,
+            features_per_request: 256,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![512, 2048],
+            patch_features: 588,
+        },
+        draft_pages_per_request: 0,
+        completion_inputs: vec![],
+        async_grammar_graphs: vec![],
+        speculative_allocations: vec![],
+        state_rows_per_request: None,
+        core_parameters: vec![],
+    };
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| g.kind != GraphKind::Vision);
+    for (name, kind, b, w, p, ns) in [
+        ("vision_b1_p512", GraphKind::Vision, 1usize, 512usize, 0usize, 8 * MS),
+        ("vision_b4_p2048", GraphKind::Vision, 4, 2048, 0, 12 * MS),
+        ("prefill_b4_w256_p512", GraphKind::Prefill, 4, 256, 512, 5 * MS),
+        ("tp_b4_w256_p512", GraphKind::TerminalPrefill, 4, 256, 512, 6 * MS),
+        ("tp_b1_w1024", GraphKind::TerminalPrefill, 1, 1024, 0, 10 * MS),
+    ] {
+        graphs.push(GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: false,
+        });
+    }
+
+    let mut s = RequestScheduler::new([13; 32], limits, caps).unwrap();
+    s.prefill_graphs(&[64, 128, 256, 512, 1024]).unwrap();
+    s.terminal_prefill_graphs(&[1024]).unwrap();
+    let packed = [
+        (GraphKind::Prefill, 4, 256, 512),
+        (GraphKind::TerminalPrefill, 4, 256, 512),
+    ];
+    s.packed_prefill_graphs(&packed).unwrap();
+    s.set_vision_execution_capabilities(100, &packed);
+    s.measured_graph_durations(&graphs).unwrap();
+    for batch in [1, 2, 4, 8] {
+        set_cost(&mut s, GraphKind::Init, batch, 1, MS);
+        set_cost(&mut s, GraphKind::Decode, batch, 1, 2 * MS);
+    }
+    set_cost(&mut s, GraphKind::Vision, 1, 512, 8 * MS);
+    set_cost(&mut s, GraphKind::Vision, 4, 2048, 12 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 1024, 10 * MS);
+    s.costs.set_measured(
+        &ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 4,
+            token_capacity: 256,
+            packed_token_capacity: 512,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        },
+        5 * MS,
+    );
+    s.costs.set_measured(
+        &ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 4,
+            token_capacity: 256,
+            packed_token_capacity: 512,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: true,
+        },
+        6 * MS,
+    );
+
+    // 1. Order-dependent alignment regression (rgb_cap = 100):
+    //    Slot 0 = 18 B (aligns to 32 B, val 10.0), Slot 1 = 69 B (aligns to 80 B, val 50.0).
+    //    Value order [Slot 1, Slot 0] would sum 80 + 18 = 98 <= 100, whereas ascending-slot
+    //    packing [Slot 0, Slot 1] requires 32 + 69 = 101 > 100. Must NOT admit both!
+    let h0 = add(&mut s, 1, 256, 8);
+    let h1 = add(&mut s, 2, 256, 8);
+    assert_eq!((h0.slot, h1.slot), (0, 1));
+    s.set_vision_images(h0, &[64]).unwrap();
+    s.set_vision_images(h1, &[64]).unwrap();
+    for h in [h0, h1] {
+        s.request_mut(h).unwrap().phase = RequestPhase::Vision;
+    }
+    s.conditioned_inputs_ready_with_bytes(h0, true, 18).unwrap();
+    s.conditioned_inputs_ready_with_bytes(h1, true, 69).unwrap();
+    let offers = [(0usize, 10.0), (1usize, 50.0)];
+    let sel = s
+        .select_vision_batch_cohort(&offers, 4, 2048, 0)
+        .unwrap();
+    assert_eq!(
+        sel,
+        1u64 << 1,
+        "must not admit ascending-slot sum 32 + 69 = 101 > 100"
+    );
+
+    // 2. Multi-image request (`vision_patches.len() == 2`) must NOT be promoted into packed
+    //    prefill continuation by `continuation_candidate` (still requires a second Vision step).
+    let h2 = add(&mut s, 3, 256, 8);
+    let h3 = add(&mut s, 4, 256, 8);
+    s.set_vision_images(h2, &[64, 64]).unwrap();
+    s.set_vision_images(h3, &[64, 64]).unwrap();
+    for h in [h2, h3] {
+        s.request_mut(h).unwrap().phase = RequestPhase::Vision;
+        s.conditioned_inputs_ready_with_bytes(h, true, 16).unwrap();
+    }
+    assert_eq!(s.following_kind(s.request(h2).unwrap(), GraphKind::Vision), None);
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut prefill_plans = [policy::PrefillSlotPlan::default(); REQUEST_LANES];
+    let multi_mask = (1u64 << h2.slot) | (1u64 << h3.slot);
+    let (_, n_multi) = s.packed_prefill_offers(
+        GraphKind::TerminalPrefill,
+        256,
+        false,
+        true,
+        &values,
+        age_price,
+        &mut prefill_plans,
+        Some((multi_mask, GraphKind::Vision)),
+    );
+    assert_eq!(
+        n_multi, 0,
+        "requests with >1 remaining vision image must not enter packed prefill continuation"
+    );
+
+    // 3. Multi-wave packed prefill continuation: 4 single-image 256-token requests fit in
+    //    2 waves of TerminalPrefill(4, 256, 512), valuing Vision(4, 2048) across all 4 lanes.
+    for h in [h0, h1, h2, h3] {
+        let req = s.request_mut(h).unwrap();
+        req.vision_patches.clear();
+        req.vision_patches.push_back(256);
+        s.conditioned_inputs_ready_with_bytes(h, true, 16).unwrap();
+    }
+    let all_mask = (1u64 << h0.slot) | (1u64 << h1.slot) | (1u64 << h2.slot) | (1u64 << h3.slot);
+    let mut prefill_plans = [policy::PrefillSlotPlan::default(); REQUEST_LANES];
+    let (wave_offers, n_wave) = s.packed_prefill_offers(
+        GraphKind::TerminalPrefill,
+        256,
+        false,
+        true,
+        &values,
+        age_price,
+        &mut prefill_plans,
+        Some((all_mask, GraphKind::Vision)),
+    );
+    assert_eq!(n_wave, 4);
+    let (wave_mask, waves, wave_val) =
+        RequestScheduler::pack_promoted_prefill_waves(&wave_offers[..n_wave], 4, 512).unwrap();
+    assert_eq!(wave_mask, all_mask);
+    assert_eq!(waves, 2);
+    assert!(wave_val > 0.0);
+
+    // 4. Non-terminal-only vision packed shape must NOT credit terminal first_output_value when
+    //    request prompts exceed `width` (here 512 tokens > width 256 -> only non-terminal chunk).
+    s.set_vision_execution_capabilities(100, &[(GraphKind::Prefill, 4, 256, 512)]);
+    let h_long = add(&mut s, 5, 512, 8);
+    s.set_vision_images(h_long, &[64]).unwrap();
+    s.request_mut(h_long).unwrap().phase = RequestPhase::Vision;
+    s.conditioned_inputs_ready_with_bytes(h_long, true, 16).unwrap();
+    let (values_long, age_long, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut plans_long = [policy::PrefillSlotPlan::default(); REQUEST_LANES];
+    let (long_offers, n_long) = s.packed_prefill_offers(
+        GraphKind::Prefill,
+        256,
+        false,
+        true,
+        &values_long,
+        age_long,
+        &mut plans_long,
+        Some((1u64 << h_long.slot, GraphKind::Vision)),
+    );
+    assert_eq!(n_long, 1);
+    assert_eq!(long_offers[0].1, 256);
+    let full_terminal_val = s.prefill_lane_value(
+        s.request(h_long).unwrap(),
+        GraphKind::TerminalPrefill,
+        512,
+        values_long[h_long.slot as usize],
+    );
+    assert!(
+        long_offers[0].2 < full_terminal_val,
+        "non-terminal chunk (256/512) must not credit full terminal prefill value"
+    );
+}

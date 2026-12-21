@@ -924,6 +924,7 @@ impl RequestScheduler {
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             packed_prefill_vision_shapes: std::collections::HashSet::new(),
+            packed_prefill_vision_catalog: Vec::new(),
             vision_raw_rgb_capacity: 0,
             mixed_catalog: Vec::new(),
             mixed_prefill_catalog: Vec::new(),

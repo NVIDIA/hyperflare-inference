@@ -172,7 +172,12 @@ impl Inputs {
                                     || (graph.kind.is_prefill() && graph.batch_capacity == 1)))
                                 || (binding.indexing == SubmissionRow
                                     && graph.kind.is_prefill()
-                                    && graph.batch_capacity >= 2),
+                                    && graph.batch_capacity >= 2
+                                    && binding.padding == -1
+                                    && semantics.inputs.iter().any(|b| {
+                                        b.source == ImageFeatureIndex
+                                            && b.indexing == PackedToken
+                                    })),
                             PageTable | LiveStateRows => binding.indexing == RequestRow,
                             PromptToken | PromptTargetToken
                             | PromptLookaheadToken
@@ -357,20 +362,56 @@ impl Inputs {
             .collect::<Result<Vec<_>>>()?;
         #[cfg(feature = "images")]
         {
+            const RAW_VISION_TENSORS: [&str; 7] = [
+                "vision_raw_rgb",
+                "vision_img_meta",
+                "vision_req_gens",
+                "vision_cu_seqlens",
+                "vision_num_images",
+                "vision_num_patches",
+                "vision_num_features",
+            ];
             let mut saw_raw_vision = false;
             let mut saw_cpu_vision = false;
             for graph in graphs.iter().flatten().filter(|g| g.kind == GraphKind::Vision) {
-                let binds_raw = graph.inputs.iter().any(|i| {
+                let raw_rgb_input = graph.inputs.iter().find(|i| {
                     i.binding.source == ValueSource::ImageTensor
                         && i.binding.tensor == "vision_raw_rgb"
                 });
-                if graph.batch > 1 && !binds_raw {
+                if graph.batch > 1 && raw_rgb_input.is_none() {
                     return Err(
                         "batched vision graph requires vision_raw_rgb GPU preprocessing inputs"
                             .into(),
                     );
                 }
-                if binds_raw {
+                if let Some(raw_input) = raw_rgb_input {
+                    crate::frontend::images::packing::validate_raw_rgb_vision_contract(config)?;
+                    if raw_input.elements == 0 || raw_input.elements % 16 != 0 {
+                        return Err(
+                            "vision_raw_rgb buffer size must be a positive multiple of 16 bytes"
+                                .into(),
+                        );
+                    }
+                    if graph
+                        .inputs
+                        .iter()
+                        .any(|i| i.binding.source != ValueSource::ImageTensor)
+                    {
+                        return Err(
+                            "raw-RGB vision graph only accepts ImageTensor input bindings".into(),
+                        );
+                    }
+                    for required in RAW_VISION_TENSORS {
+                        if !graph.inputs.iter().any(|i| {
+                            i.binding.source == ValueSource::ImageTensor
+                                && i.binding.tensor == required
+                        }) {
+                            return Err(format!(
+                                "raw-RGB vision graph is missing required tensor binding {required}"
+                            )
+                            .into());
+                        }
+                    }
                     saw_raw_vision = true;
                 } else {
                     saw_cpu_vision = true;
@@ -1037,7 +1078,7 @@ impl Inputs {
                             .map_or(binding.padding, |s| s as i64),
                     ),
                     ImageFeatureSlot => values.push(
-                        live.image_slot.map_or(-1, |s| s as i64),
+                        live.image_slot.map_or(binding.padding, |s| s as i64),
                     ),
                     QueryLength | SpeculativePrefixLimit => values.push(lane.tokens as i64),
                     PromptLookaheadLength => values.push(lookahead[row].1 as i64),

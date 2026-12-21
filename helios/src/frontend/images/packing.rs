@@ -86,17 +86,7 @@ pub(crate) fn tensor_layout_with_batch(
         (_, "vision_position_ids") => (Int64, patches * 2),
         (ImageLayoutKind::Step, "vision_cu_seqlens") => (Int32, super::step::MAX_VIEWS + 1),
         (_, "vision_cu_seqlens") => (Int32, 2),
-        (_, "vision_num_patches" | "vision_feature_offset") => (Int32, 1),
-        (
-            ImageLayoutKind::Bracketed | ImageLayoutKind::Mimo
-            | ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor
-            | ImageLayoutKind::Moonvit
-            | ImageLayoutKind::Step
-            | ImageLayoutKind::Radio
-            | ImageLayoutKind::ClassToken
-            | ImageLayoutKind::RowBroken,
-            "vision_num_features",
-        ) => (Int32, 1),
+        (_, "vision_num_patches" | "vision_feature_offset" | "vision_num_features") => (Int32, 1),
         (
             ImageLayoutKind::Qwen
             | ImageLayoutKind::Moonvit
@@ -609,6 +599,53 @@ fn merged_grid_upload(
         [destination_feature_offset as i32],
     );
     Ok(staging)
+}
+
+/// Validates that a core's image layout, preparation profile, and merge geometry
+/// are supported by the GPU-preprocessed raw-RGB vision graph contract.
+pub(crate) fn validate_raw_rgb_vision_contract(config: &ModelConfig) -> Result<()> {
+    use crate::model::contract::ImagePreparationKind;
+    let layout = config
+        .contract
+        .frontend
+        .image_layout
+        .ok_or("raw-RGB vision graph requires a prepared image layout")?;
+    if !matches!(
+        layout,
+        ImageLayoutKind::Bracketed
+            | ImageLayoutKind::RowBroken
+            | ImageLayoutKind::Qwen
+            | ImageLayoutKind::Glm
+            | ImageLayoutKind::Mimo
+            | ImageLayoutKind::Radio
+    ) {
+        return Err(
+            "raw-RGB vision graphs only support non-tiled square-merge image layouts (Bracketed, RowBroken, Qwen, Glm, Mimo, Radio)"
+                .into(),
+        );
+    }
+    let prep = config
+        .contract
+        .frontend
+        .image_preparation
+        .ok_or("raw-RGB vision graph requires a prepared image preparation profile")?;
+    if !matches!(
+        prep,
+        ImagePreparationKind::Qwen
+            | ImagePreparationKind::Glm
+            | ImagePreparationKind::Mimo
+            | ImagePreparationKind::Radio
+            | ImagePreparationKind::PatchMerge
+            | ImagePreparationKind::AreaBudget
+            | ImagePreparationKind::MaxSidePatchMerge
+    ) {
+        return Err(
+            "raw-RGB vision graphs only support RGB8 square-merge image preparation profiles (Qwen, Glm, Mimo, Radio, PatchMerge, AreaBudget, MaxSidePatchMerge)"
+                .into(),
+        );
+    }
+    square_merge_side(config.contract.vision.patches_per_feature)?;
+    Ok(())
 }
 
 /// Packs `1..=max_batch` decoded RGB8 images into `staging` for GPU-preprocessed
@@ -1187,5 +1224,109 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(pos_err.contains("vision position extent"), "{pos_err}");
+    }
+
+    #[test]
+    fn raw_rgb_tensor_layout_and_packing_support_qwen_glm_and_reject_unsupported_profiles() {
+        use std::sync::Arc;
+        use crate::frontend::images::{RawPreparedImage, RgbImage};
+        use crate::model::contract::ImagePreparationKind;
+
+        let vision = VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 128,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![64],
+            patch_features: 0,
+        };
+        for (layout, prep) in [
+            (ImageLayoutKind::Qwen, ImagePreparationKind::Qwen),
+            (ImageLayoutKind::Glm, ImagePreparationKind::Glm),
+        ] {
+            assert_eq!(
+                tensor_layout_with_batch(layout, &vision, "vision_num_features", 64, 4).unwrap(),
+                (Dtype::Int32, 1),
+            );
+            assert_eq!(
+                tensor_layout_with_batch(layout, &vision, "vision_cu_seqlens", 64, 4).unwrap(),
+                (Dtype::Int32, 5),
+            );
+            assert_eq!(
+                tensor_layout_with_batch(layout, &vision, "vision_img_meta", 64, 4).unwrap(),
+                (Dtype::Int32, 40),
+            );
+            let mut cfg = crate::frontend::test_support::model_config(
+                crate::model::testing::metadata(),
+            );
+            cfg.limits.max_active = 4;
+            cfg.limits.request_slots = 4;
+            cfg.contract.vision = vision.clone();
+            cfg.contract.frontend.image_layout = Some(layout);
+            cfg.contract.frontend.image_preparation = Some(prep);
+            validate_raw_rgb_vision_contract(&cfg).unwrap();
+
+            let rgb = Arc::new(RgbImage::new(4, 4, vec![9u8; 4 * 4 * 3]).unwrap());
+            let raw = RawPreparedImage {
+                rgb,
+                geometry: ImageGeometry {
+                    width: 32,
+                    height: 32,
+                    grid_thw: [1, 2, 2],
+                    patches: 4,
+                    tokens: 1,
+                },
+            };
+            let handle = RequestHandle { slot: 0, generation: 7 };
+            let mut staging = UploadBatch::default();
+            prepare_gpu_batch_into(
+                &cfg,
+                4,
+                64,
+                64,
+                &[(handle, 1, &raw, 0)],
+                &mut staging,
+                |name, _nbytes| Ok(name.to_owned()),
+            )
+            .unwrap();
+            let ups = staging.uploads();
+            let nf = i32::from_le_bytes(
+                ups.iter()
+                    .find(|u| u.buffer == "vision_num_features")
+                    .unwrap()
+                    .bytes[..4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(nf, 1);
+        }
+
+        // Unsupported layouts and profiles must be rejected cleanly.
+        let mut cfg = crate::frontend::test_support::model_config(
+            crate::model::testing::metadata(),
+        );
+        cfg.contract.vision = vision;
+        for bad_layout in [
+            ImageLayoutKind::Deepseek,
+            ImageLayoutKind::DeepseekRowMajor,
+            ImageLayoutKind::Step,
+            ImageLayoutKind::ClassToken,
+            ImageLayoutKind::Moonvit,
+        ] {
+            cfg.contract.frontend.image_layout = Some(bad_layout);
+            cfg.contract.frontend.image_preparation = Some(ImagePreparationKind::PatchMerge);
+            assert!(validate_raw_rgb_vision_contract(&cfg).is_err());
+        }
+        for bad_prep in [
+            ImagePreparationKind::Deepseek,
+            ImagePreparationKind::DeepseekRowMajor,
+            ImagePreparationKind::Step,
+            ImagePreparationKind::PaddedGrid,
+            ImagePreparationKind::Moonvit,
+        ] {
+            cfg.contract.frontend.image_layout = Some(ImageLayoutKind::Bracketed);
+            cfg.contract.frontend.image_preparation = Some(bad_prep);
+            assert!(validate_raw_rgb_vision_contract(&cfg).is_err());
+        }
     }
 }
