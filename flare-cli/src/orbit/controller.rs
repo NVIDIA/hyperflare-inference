@@ -7526,6 +7526,9 @@ mod tests {
                 fixed_device_bytes,
                 fixed_mapped_host_bytes,
                 uses_tma: false,
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+                worker_sm_count: 0,
                 device_pools: if pooled {
                     vec![runtime_core::DevicePoolBounds {
                         min_bytes: 338 * MIB_U64,
@@ -12927,6 +12930,9 @@ mod tests {
             fixed_device_bytes: 8 * GIB,
             fixed_mapped_host_bytes: 2 * GIB,
             uses_tma: false,
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            worker_sm_count: 0,
             device_pools: vec![runtime_core::DevicePoolBounds {
                 min_bytes: 256 * MIB,
                 max_bytes: 16 * GIB,
