@@ -1,0 +1,65 @@
+diff --git a/hyperflare_recipes/components/weights.py b/hyperflare_recipes/components/weights.py
+index 896bd9aa..e1fb229b 100644
+--- a/hyperflare_recipes/components/weights.py
++++ b/hyperflare_recipes/components/weights.py
+@@ -1902,12 +1902,13 @@ class DirectWeightLoader:
+             raise ValueError("each routed expert group must use one complete MXFP4 scale encoding")
+         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
+         local, count = last - first, len(prefixes)
++        scratch_local = (local + 127) // 128 * 128
+         key = count, hidden_size, local
+         if key not in scale_scratch:
+             with retained_storage_context():
+                 scale_scratch[key] = tuple(
+                     torch.empty(shape, dtype=torch.uint8, device=self.device)
+-                    for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size))
++                    for shape in ((count, hidden_size // 32, 2 * scratch_local), (count, scratch_local // 32, hidden_size))
+                 )
+         if not any(encoded):
+             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
+diff --git a/hyperflare_recipes/recipes/deepseek41/bootstrap.py b/hyperflare_recipes/recipes/deepseek41/bootstrap.py
+index 5277743d..7e441e36 100644
+--- a/hyperflare_recipes/recipes/deepseek41/bootstrap.py
++++ b/hyperflare_recipes/recipes/deepseek41/bootstrap.py
+@@ -341,8 +341,8 @@ class PreparationConfig(BasePreparationConfig):
+         worlds = (
+             (1,) if self.sm103 is not None
+             else (
+-                (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+-                else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
++                (1, 2, 3, 4, 6, 8) if self.tiered_moe_offload.enabled
++                else ((2, 3, 4, 6, 8) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6, 8))
+             )
+         )
+         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
+@@ -350,7 +350,7 @@ class PreparationConfig(BasePreparationConfig):
+                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
+                 or any(type(d) is not int or d < 0 for d in self.devices)):
+             raise ValueError(
+-                "DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, "
++                "DeepSeek V4.1 Flash preparation requires three, four, six, or eight distinct GPUs, "
+                 "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, or explicit SM103 TP1 preparation"
+             )
+         if self.is_dfly2 and len(self.devices) < 2:
+diff --git a/hyperflare_recipes/recipes/deepseek41/recipe.py b/hyperflare_recipes/recipes/deepseek41/recipe.py
+index e6cb8d68..ba5e8c6c 100644
+--- a/hyperflare_recipes/recipes/deepseek41/recipe.py
++++ b/hyperflare_recipes/recipes/deepseek41/recipe.py
+@@ -38,7 +38,7 @@ from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITOR
+ 
+ _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
+ _STANDARD_HEADROOM_OVERHEAD = 8 << 30
+-_DS41_WORLD_SIZES = (1, 2, 3, 4, 6)
++_DS41_WORLD_SIZES = (1, 2, 3, 4, 6, 8)
+ 
+ 
+ def _rank_costs_table(
+@@ -182,7 +182,7 @@ class DeepSeek41Parameters(RecipeParameters):
+     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
+     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
+     vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
+-    row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
++    row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4, 8)
+ 
+     @staticmethod
+     def _pcie_dcp_supports_tp3() -> bool:
