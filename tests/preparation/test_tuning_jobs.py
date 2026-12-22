@@ -127,7 +127,12 @@ def test_tune_synchronizes_job_splitting_and_reuses_jobs_on_reconcile(
             self.contract = SimpleNamespace(config_payload=lambda cfg: SimpleNamespace(to_dict=lambda: {"cfg": cfg}))
 
     def make_req(name):
-        return SimpleNamespace(name=name, collective=SimpleNamespace(ranks=(0, 1)), dependencies=(), plan=_Plan(name))
+        return SimpleNamespace(
+            name=name,
+            collective=SimpleNamespace(key=name, ranks=(0, 1)),
+            dependencies=(),
+            plan=_Plan(name),
+        )
 
     reqs = [make_req(f"c{i}") for i in range(4)]
     prepare_jobs = []
@@ -173,7 +178,7 @@ def test_tune_synchronizes_job_splitting_and_reuses_jobs_on_reconcile(
     session._replica_coordinator = None
     session.autotune = True
     session._coordinator = _FakeCoordinator()
-    session.device = SimpleNamespace(ordinal=0, identity=None)
+    session.device = SimpleNamespace(ordinal=0, identity=SimpleNamespace(vendor="nvidia", compute_capability=(12, 1), sm_count=48, product_name="NVIDIA GB10"))
     session._scratch_limit = None
     session.configure_tuning_shard = lambda rank, ranks: None
     session._reserve_scratch = lambda items: {}
@@ -262,11 +267,17 @@ def test_tune_synchronizes_job_splitting_across_tuning_replicas(
     class _FakeReplicaPreparation:
         def __init__(self, role, r, *, ranks, share_across_ranks=False):
             self.role = role
+            self.share_across_ranks = share_across_ranks
+            self._bool_gathers = 0
 
         def gather(self, value):
-            if isinstance(value, tuple):
-                return [value] * 2
-            return list(gathered_splits)
+            if isinstance(value, bool):
+                self._bool_gathers += 1
+                # First bool gather checks _scratch_arena presence; second synchronizes _split_tuning_jobs.
+                if self._bool_gathers == 1:
+                    return [value, value]
+                return list(gathered_splits)
+            return [value, value]
 
         def prepare(self, session, job, *, progress=None, autotune=None):
             prepared_jobs.append([item.name for item in job])
@@ -371,7 +382,12 @@ def _gloo_mixed_tier_worker(rank, store_path, queue):
                     selection=SimpleNamespace(source="autotuned", config=1),
                     contract=SimpleNamespace(config_payload=lambda cfg: SimpleNamespace(to_dict=lambda: {"cfg": cfg})),
                 )
-                return SimpleNamespace(name=name, collective=SimpleNamespace(ranks=(0, 1)), dependencies=(), plan=plan)
+                return SimpleNamespace(
+                    name=name,
+                    collective=SimpleNamespace(key=name, ranks=(0, 1)),
+                    dependencies=(),
+                    plan=plan,
+                )
 
             reqs = [make_req(f"c{i}") for i in range(4)]
             session = object.__new__(RecordedPreparationSession)
@@ -436,3 +452,17 @@ def test_mixed_tier_gloo_ranks_synchronize_job_splitting_without_deadlock(tmp_pa
     results = dict([queue.get(timeout=5), queue.get(timeout=5)])
     assert results[0] == [["c0", "c1"], ["c2", "c3"]]
     assert results[1] == [["c0", "c1"], ["c2", "c3"]]
+
+
+def test_jobs_explicit_split_overrides_local_integrated_flag(monkeypatch):
+    monkeypatch.setattr(tuning, "_COLLECTIVES_PER_JOB", 2)
+    reqs = tuple(request(f"c{i}", collective=True) for i in range(3))
+    discrete = SimpleNamespace(_integrated=False, _coordinator=object())
+    integrated = SimpleNamespace(_integrated=True, _coordinator=object())
+    assert [[item.name for item in job] for job in RecordedPreparationSession._jobs(discrete, reqs, split=True)] == [
+        ["c0", "c1"],
+        ["c2"],
+    ]
+    assert [[item.name for item in job] for job in RecordedPreparationSession._jobs(integrated, reqs, split=False)] == [
+        ["c0", "c1", "c2"],
+    ]
