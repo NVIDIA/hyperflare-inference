@@ -4,11 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use super::otlp;
 use super::protocol::{Encoder, Frame, PromptUsage, Protocol};
 use super::responses::CachedResponse;
 use super::*;
 use futures_util::{Stream, StreamExt};
-use std::{borrow::Cow, io::Read, pin::Pin, task::Poll};
+use std::{
+    borrow::Cow,
+    io::Read,
+    ops::{Deref, DerefMut},
+    pin::Pin,
+    task::Poll,
+};
 
 pub(super) fn error(
     protocol: Protocol,
@@ -240,6 +247,145 @@ impl StartMode {
     }
 }
 
+fn finish_trace_error(
+    trace: &mut Option<otlp::ActiveRequestTrace>,
+    status: StatusCode,
+    error_type: &str,
+    message: &str,
+) {
+    if let Some(trace) = trace.as_mut() {
+        trace.finish_error(status.as_u16(), error_type, message, None);
+    }
+}
+
+struct TracedEncoder {
+    encoder: Encoder,
+    trace: Option<otlp::ActiveRequestTrace>,
+}
+
+impl TracedEncoder {
+    fn new(encoder: Encoder, trace: Option<otlp::ActiveRequestTrace>) -> Self {
+        Self { encoder, trace }
+    }
+
+    fn is_tracing(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    fn finish_ok(&mut self) {
+        let Some(trace) = self.trace.as_ref() else {
+            return;
+        };
+        let capture_content = trace.capture_content();
+        let summary = self.encoder.trace_summary(capture_content);
+        if let Some(trace) = self.trace.as_mut() {
+            trace.finish_ok(summary);
+        }
+    }
+
+    fn finish_error(&mut self, status: u16, error_type: &str, message: &str) {
+        let Some(trace) = self.trace.as_ref() else {
+            return;
+        };
+        let capture_content = trace.capture_content();
+        let summary = self.encoder.trace_summary(capture_content);
+        if let Some(trace) = self.trace.as_mut() {
+            trace.finish_error(status, error_type, message, Some(summary));
+        }
+    }
+}
+
+impl Deref for TracedEncoder {
+    type Target = Encoder;
+
+    fn deref(&self) -> &Encoder {
+        &self.encoder
+    }
+}
+
+impl DerefMut for TracedEncoder {
+    fn deref_mut(&mut self) -> &mut Encoder {
+        &mut self.encoder
+    }
+}
+
+impl Drop for TracedEncoder {
+    fn drop(&mut self) {
+        let Some(trace) = self.trace.as_ref() else {
+            return;
+        };
+        if trace.is_finished() {
+            return;
+        }
+        let capture_content = trace.capture_content();
+        let summary = self.encoder.trace_summary(capture_content);
+        if let Some(trace) = self.trace.as_mut() {
+            trace.finish_cancelled(summary);
+        }
+    }
+}
+
+fn report_pending_cached(
+    encoder: &mut TracedEncoder,
+    generations: &mut [Option<Generation>],
+    pending_cached: &mut Vec<usize>,
+) {
+    if pending_cached.is_empty() {
+        return;
+    }
+    pending_cached.retain(|&i| {
+        let Some(generation) = generations[i].as_mut() else {
+            return false;
+        };
+        match generation.take_reused_prompt_tokens() {
+            Some(reused) => {
+                encoder.report_cached_tokens(i, reused);
+                false
+            }
+            None => generation.has_pending_first_token(),
+        }
+    });
+}
+
+fn refresh_trace_choice(
+    encoder: &mut TracedEncoder,
+    generations: &mut [Option<Generation>],
+    decoders: &mut [output::Decoder<'_, crate::output::OutputPipeline>],
+    pending_cached: &mut Vec<usize>,
+    index: usize,
+) {
+    if !encoder.is_tracing() {
+        return;
+    }
+    report_pending_cached(encoder, generations, pending_cached);
+    if let Some(generation) = generations.get(index).and_then(Option::as_ref) {
+        encoder.report_timings(index, generation.request_timings());
+    }
+    if let Some(decoder) = decoders.get(index) {
+        encoder.report_reasoning_tokens(index, decoder.reasoning_tokens());
+    }
+}
+
+fn refresh_trace_all(
+    encoder: &mut TracedEncoder,
+    generations: &mut [Option<Generation>],
+    decoders: &mut [output::Decoder<'_, crate::output::OutputPipeline>],
+    pending_cached: &mut Vec<usize>,
+) {
+    if !encoder.is_tracing() {
+        return;
+    }
+    report_pending_cached(encoder, generations, pending_cached);
+    for (index, generation) in generations.iter().enumerate() {
+        if let Some(generation) = generation.as_ref() {
+            encoder.report_timings(index, generation.request_timings());
+        }
+    }
+    for (index, decoder) in decoders.iter().enumerate() {
+        encoder.report_reasoning_tokens(index, decoder.reasoning_tokens());
+    }
+}
+
 fn push_or_merge_message(messages: &mut Vec<inference::Message>, message: inference::Message) {
     if message.role == inference::Role::Assistant
         && messages
@@ -386,6 +532,7 @@ pub(super) struct GenerationIngress {
     pub(super) ws_local_cache: Option<Arc<CachedResponse>>,
     pub(super) admitted_at: Instant,
     pub(super) ingress_ns: u64,
+    pub(super) trace: Option<otlp::ActiveRequestTrace>,
 }
 
 pub(super) async fn start_generation(
@@ -402,12 +549,19 @@ pub(super) async fn start_generation(
         ws_local_cache,
         admitted_at,
         ingress_ns,
+        mut trace,
     } = request_ingress;
     let count = mode.is_count();
     let is_websocket = mode.is_websocket();
     let permit = match state.frontend_slots.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
+            finish_trace_error(
+                &mut trace,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_unavailable",
+                "native frontend is shutting down",
+            );
             return StartGenerationResult::Error {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 body: protocol.error(
@@ -420,6 +574,7 @@ pub(super) async fn start_generation(
     };
     let prepare_state = state.clone();
     let preparation_ingress = ingress.clone();
+    let capture_trace_content = trace.as_ref().is_some_and(|trace| trace.capture_content());
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
@@ -577,6 +732,7 @@ pub(super) async fn start_generation(
             prepared.push(first);
             prepared.extend(clones);
         }
+        let serialized = capture_trace_content.then(|| otlp::serialize_request_input(&decoded));
         Ok((
             decoded,
             prepared,
@@ -585,6 +741,7 @@ pub(super) async fn start_generation(
             strict_validators,
             canonical_conversation,
             capture_prefix,
+            serialized,
         ))
     })
     .await;
@@ -596,10 +753,23 @@ pub(super) async fn start_generation(
         strict_validators,
         mut canonical_conversation,
         capture_state,
+        serialized,
     ) = match preparation {
         Ok(Ok(v)) => v,
         Ok(Err(err)) => {
             let (status, body) = err.into_http_parts(&state, protocol);
+            let message = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("request failed")
+                .to_owned();
+            let error_type = body
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .or_else(|| body.pointer("/error/type").and_then(Value::as_str))
+                .unwrap_or("invalid_request")
+                .to_owned();
+            finish_trace_error(&mut trace, status, &error_type, &message);
             return StartGenerationResult::Error {
                 status,
                 body,
@@ -607,9 +777,16 @@ pub(super) async fn start_generation(
             };
         }
         Err(e) => {
+            let message = e.to_string();
+            finish_trace_error(
+                &mut trace,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                &message,
+            );
             return StartGenerationResult::Error {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
-                body: protocol.error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                body: protocol.error(StatusCode::INTERNAL_SERVER_ERROR, message),
                 request_id: None,
             };
         }
@@ -679,6 +856,12 @@ pub(super) async fn start_generation(
         Protocol::Responses => match random_id_hex() {
             Ok(hex) => format!("resp-{hex}"),
             Err(message) => {
+                finish_trace_error(
+                    &mut trace,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    message,
+                );
                 return StartGenerationResult::Error {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     body: protocol.error(StatusCode::INTERNAL_SERVER_ERROR, message),
@@ -692,12 +875,16 @@ pub(super) async fn start_generation(
             state.ids.fetch_add(1, Ordering::Relaxed)
         ),
     };
+    if let Some(trace) = trace.as_mut() {
+        trace.set_request_details_with_serialized(id.clone(), &decoded, serialized);
+    }
     let (model, _) = match state.text_runtime() {
         Ok(pair) => pair,
         Err(e) => {
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);
             }
+            finish_trace_error(&mut trace, super::status(&e), super::error_code(&e), &e.to_string());
             let (status, body) = failure_body(&state, protocol, e);
             return StartGenerationResult::Error {
                 status,
@@ -706,6 +893,7 @@ pub(super) async fn start_generation(
             };
         }
     };
+    let trace_enqueue_ns = trace.as_ref().map(|_| observation::monotonic_ns());
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
@@ -713,12 +901,16 @@ pub(super) async fn start_generation(
             .then_some(observation.timestamps);
         model.generate_for_output(prompts, observation)
     };
+    if let (Some(trace), Some(enqueue_ns)) = (trace.as_mut(), trace_enqueue_ns) {
+        trace.set_enqueue_ns(enqueue_ns);
+    }
     let mut generation = match submitted {
         Ok(g) => g,
         Err(e) => {
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);
             }
+            finish_trace_error(&mut trace, super::status(&e), super::error_code(&e), &e.to_string());
             let (status, body) = failure_body(&state, protocol, e);
             return StartGenerationResult::Error {
                 status,
@@ -732,6 +924,7 @@ pub(super) async fn start_generation(
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);
             }
+            finish_trace_error(&mut trace, super::status(&e), super::error_code(&e), &e.to_string());
             let (status, body) = failure_body(&state, protocol, e);
             return StartGenerationResult::Error {
                 status,
@@ -788,6 +981,7 @@ pub(super) async fn start_generation(
     encoder.set_tool_grammars(tool_grammars);
     encoder.set_strict_validators(strict_validators);
     encoder.set_continuous_usage(continuous_usage);
+    let mut encoder = TracedEncoder::new(encoder, trace);
     let streaming = decoded.stream;
     let stream_state = state.clone();
     let stream_id = id.clone();
@@ -809,9 +1003,10 @@ pub(super) async fn start_generation(
         let mut raw_tokens = vec![Vec::new(); size];
         let mut timestamps = vec![Vec::new(); size];
         let mut role_emitted = vec![false; size];
+        let mut remaining_choices = size;
         // Prompt cached usage reads each prompt's first choice (`step_by(choices)`).
         // Track only representative first choices whose `first_token` is still pending.
-        let mut pending_cached: Vec<usize> = if continuous_usage {
+        let mut pending_cached: Vec<usize> = if continuous_usage || encoder.is_tracing() {
             (0..size)
                 .step_by(decoded.request.choices)
                 .filter(|&i| generations[i].is_some())
@@ -837,8 +1032,19 @@ pub(super) async fn start_generation(
                         pending_cached.clear();
                     }
                     Err(error) => {
+                        refresh_trace_all(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                        );
                         abort_choices(&mut decoders, &generations, 0);
                         let frame = encoder.failure(&error);
+                        encoder.finish_error(
+                            super::status(&error).as_u16(),
+                            super::error_code(&error),
+                            &error.to_string(),
+                        );
                         yield Delivery::Failed(error, frame);
                         return;
                     }
@@ -863,8 +1069,19 @@ pub(super) async fn start_generation(
                         }
                     }
                     Err(e) => {
+                        refresh_trace_all(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                        );
                         abort_choices(&mut decoders, &generations, i);
                         let frame = encoder.failure(&e);
+                        encoder.finish_error(
+                            super::status(&e).as_u16(),
+                            super::error_code(&e),
+                            &e.to_string(),
+                        );
                         yield Delivery::Failed(e, frame);
                         return;
                     }
@@ -883,6 +1100,10 @@ pub(super) async fn start_generation(
             };
             match frames {
                 Ok(frames) => {
+                    remaining_choices -= 1;
+                    if remaining_choices == 0 {
+                        encoder.finish_ok();
+                    }
                     if protocol == Protocol::Responses
                         && let Some(cached) = finalize_cached_response(
                             &id,
@@ -900,8 +1121,19 @@ pub(super) async fn start_generation(
                     }
                 }
                 Err(e) => {
+                    refresh_trace_all(
+                        &mut encoder,
+                        &mut generations,
+                        &mut decoders,
+                        &mut pending_cached,
+                    );
                     decoders[i].abort(crate::output::Termination::ExecutionError);
                     let frame = encoder.failure(&e);
+                    encoder.finish_error(
+                        super::status(&e).as_u16(),
+                        super::error_code(&e),
+                        &e.to_string(),
+                    );
                     yield Delivery::Failed(e, frame);
                     return;
                 }
@@ -952,36 +1184,89 @@ pub(super) async fn start_generation(
             let mut cached_ready = None;
             let result = match event {
                 GenerationEvent::PromptLogprobs { start, tokens, values } => encoder.prompt_logprobs(index, start, &tokens, &values),
-                GenerationEvent::LogprobToken(value) => decoders[index]
-                    .push_logprob(value)
-                    .and_then(|events| encoder.apply(index, events)),
-                GenerationEvent::Token(token) => decoders[index]
-                    .push(token)
-                    .and_then(|events| encoder.apply(index, events)),
-                GenerationEvent::Protocol(pieces) => decoders[index]
-                    .push_protocol(pieces)
-                    .and_then(|events| encoder.apply(index, events)),
+                GenerationEvent::LogprobToken(value) => {
+                    if encoder.is_tracing() && !continuous_usage {
+                        encoder.observe_generated_token(index);
+                    }
+                    let result = decoders[index]
+                        .push_logprob(value)
+                        .and_then(|events| encoder.apply(index, events));
+                    if !continuous_usage {
+                        refresh_trace_choice(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                            index,
+                        );
+                    }
+                    result
+                }
+                GenerationEvent::Token(token) => {
+                    if encoder.is_tracing() && !continuous_usage {
+                        encoder.observe_generated_token(index);
+                    }
+                    let result = decoders[index]
+                        .push(token)
+                        .and_then(|events| encoder.apply(index, events));
+                    if !continuous_usage {
+                        refresh_trace_choice(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                            index,
+                        );
+                    }
+                    result
+                }
+                GenerationEvent::Protocol(pieces) => {
+                    if encoder.is_tracing() && !continuous_usage {
+                        for piece in &pieces {
+                            if matches!(piece, crate::output::Piece::Token(_)) {
+                                encoder.observe_generated_token(index);
+                            }
+                        }
+                    }
+                    let result = decoders[index]
+                        .push_protocol(pieces)
+                        .and_then(|events| encoder.apply(index, events));
+                    if !continuous_usage {
+                        refresh_trace_choice(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                            index,
+                        );
+                    }
+                    result
+                }
                 GenerationEvent::ObservedToken {
                     token,
                     timestamp_ns,
                 } => {
                     if continuous_usage {
-                        if !pending_cached.is_empty() {
-                            pending_cached.retain(|&i| {
-                                let Some(generation) = generations[i].as_mut() else {
-                                    return false;
-                                };
-                                match generation.take_reused_prompt_tokens() {
-                                    Some(reused) => {
-                                        encoder.report_cached_tokens(i, reused);
-                                        false
-                                    }
-                                    None => generation.has_pending_first_token(),
-                                }
-                            });
-                        }
+                        report_pending_cached(
+                            &mut encoder,
+                            &mut generations,
+                            &mut pending_cached,
+                        );
                         encoder.observe_generated_token(index);
                         encoder.report_reasoning_tokens(index, decoders[index].reasoning_tokens());
+                        if encoder.is_tracing()
+                            && let Some(generation) = generations.get(index).and_then(Option::as_ref)
+                        {
+                            encoder.report_timings(index, generation.request_timings());
+                        }
+                    } else {
+                        refresh_trace_choice(
+                            &mut encoder,
+                            &mut generations,
+                            &mut decoders,
+                            &mut pending_cached,
+                            index,
+                        );
                     }
                     if observation.token_ids {
                         raw_tokens[index].push(token);
@@ -1019,13 +1304,20 @@ pub(super) async fn start_generation(
                         .finish(if encoder.tool_limit_reached(index) { crate::output::Termination::Cancelled } else { termination })
                         .and_then(|events| encoder.apply(index, events))
                         .and_then(|mut frames| {
-                            if let Some(generation) = &generations[index] {
+                            if let Some(generation) = generations[index].as_ref() {
                                 encoder.report_timings(index, generation.request_timings());
                             }
                             encoder.report_reasoning_tokens(
                                 index,
                                 decoders[index].reasoning_tokens(),
                             );
+                            if encoder.is_tracing() {
+                                report_pending_cached(
+                                    &mut encoder,
+                                    &mut generations,
+                                    &mut pending_cached,
+                                );
+                            }
                             let mut final_frames = encoder.finish(
                                 index,
                                 termination,
@@ -1073,6 +1365,12 @@ pub(super) async fn start_generation(
                             captured_prefix.take(),
                         );
                     }
+                    if result.is_ok() {
+                        remaining_choices -= 1;
+                        if remaining_choices == 0 {
+                            encoder.finish_ok();
+                        }
+                    }
                     result
                 }
                 GenerationEvent::AudioChunk { .. } => Ok(Vec::new()),
@@ -1101,8 +1399,19 @@ pub(super) async fn start_generation(
                     }
                 }
                 Err(e) => {
+                    refresh_trace_all(
+                        &mut encoder,
+                        &mut generations,
+                        &mut decoders,
+                        &mut pending_cached,
+                    );
                     abort_choices(&mut decoders, &generations, index);
                     let frame = encoder.failure(&e);
+                    encoder.finish_error(
+                        super::status(&e).as_u16(),
+                        super::error_code(&e),
+                        &e.to_string(),
+                    );
                     yield Delivery::Failed(e, frame);
                     return;
                 }
@@ -1160,11 +1469,39 @@ pub(super) async fn generate(
     let count = request.uri().path() == "/v1/messages/count_tokens";
     state.runtime.metrics().http_requests[protocol.request_metric(count)]
         .fetch_add(1, Ordering::Relaxed);
+    let trace_context = if !count && state.tracer.is_some() {
+        otlp::extract_from_headers(request.headers())
+    } else {
+        None
+    };
+    let mut trace = if !count {
+        state.tracer.as_ref().map(|tracer| {
+            otlp::ActiveRequestTrace::new(
+                tracer.clone(),
+                protocol,
+                false,
+                request.uri().path(),
+                "POST",
+                None,
+                ingress_ns,
+                state.response_model.clone(),
+                trace_context.as_ref(),
+            )
+        })
+    } else {
+        None
+    };
     if let Err(failure) = state.text_runtime() {
         let id = format!(
             "err-{:016x}-{}",
             state.run,
             state.ids.fetch_add(1, Ordering::Relaxed)
+        );
+        finish_trace_error(
+            &mut trace,
+            super::status(&failure),
+            super::error_code(&failure),
+            &failure.to_string(),
         );
         return rejection(&state, protocol, &id, "admission", failure);
     }
@@ -1176,6 +1513,12 @@ pub(super) async fn generate(
             .and_then(|v| v.to_str().ok())
             != Some("2023-06-01")
     {
+        finish_trace_error(
+            &mut trace,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "anthropic-version must be 2023-06-01",
+        );
         return error(
             protocol,
             StatusCode::BAD_REQUEST,
@@ -1200,8 +1543,23 @@ pub(super) async fn generate(
     .await
     {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
+        Ok(Err(e)) => {
+            let message = e.to_string();
+            finish_trace_error(
+                &mut trace,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+                &message,
+            );
+            return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, message);
+        }
         Err(_) => {
+            finish_trace_error(
+                &mut trace,
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "request body read timed out",
+            );
             return error(
                 protocol,
                 StatusCode::REQUEST_TIMEOUT,
@@ -1229,6 +1587,7 @@ pub(super) async fn generate(
             ws_local_cache: None,
             admitted_at,
             ingress_ns,
+            trace,
         },
     )
     .await

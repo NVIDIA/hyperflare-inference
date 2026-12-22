@@ -22,7 +22,7 @@ runtime-core = ["dep:serde", "dep:serde_json", "dep:prost", "dep:prost-build", "
 frontend = ["dep:serde", "dep:tokenizers", "dep:serde_json", "dep:sha2", "dep:ryu", "dep:deepseek-recipe-core", "dep:deepseek-recipe-encoding"]
 images = ["frontend", "dep:png", "dep:turbojpeg", "dep:image-webp", "dep:gif"]
 grammar = ["frontend", "dep:llguidance"]
-server = ["dep:serde", "dep:ring", "images", "grammar", "dep:axum", "dep:hyper-util", "dep:tokio", "dep:async-stream", "dep:base64", "dep:ratatui", "dep:crossterm", "dep:futures-util", "dep:flate2", "dep:zstd", "dep:brotli", "dep:httpdate", "dep:deepseek-recipe", "dep:prost", "dep:tonic", "dep:tonic-prost", "dep:tonic-prost-build"]
+server = ["dep:serde", "dep:ring", "images", "grammar", "dep:prost", "dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:tower-service", "dep:webpki-roots", "dep:axum", "dep:tokio", "dep:async-stream", "dep:base64", "dep:ratatui", "dep:crossterm", "dep:futures-util", "dep:flate2", "dep:zstd", "dep:brotli", "dep:httpdate", "dep:deepseek-recipe", "dep:tonic", "dep:tonic-prost", "dep:tonic-prost-build"]
 # RoCEnante's native Rust RDMA proxy for ranks on separate hosts; loads libibverbs.so.1 lazily at run time.
 roce = ["runtime-core"]
 # Lets the prefix cache pool's data channel use RDMA when its manager offers it (experimental);
@@ -46,6 +46,16 @@ tinymp4 = { git = "https://github.com/lukealonso/tinymp4", rev = "6dbff307077e8b
 flare-selene = { path = "../selene" }
 serde = { version = "1.0", features = ["derive"], optional = true }
 prost = { version = "0.14", optional = true }
+bytes = { version = "=1.12.1", optional = true }
+http = { version = "=1.5.0", optional = true }
+http-body-util = { version = "=0.1.5", optional = true }
+hyper = { version = "=1.11.1", features = ["client", "http1", "http2"], optional = true }
+hyper-util = { version = "=0.1.20", default-features = false, features = ["client-legacy", "http1", "http2", "server-auto", "service", "tokio"], optional = true }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "=1.15.1", optional = true }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"], optional = true }
+tower-service = { version = "=0.3.3", optional = true }
+webpki-roots = { version = "=1.0.9", optional = true }
 blake2 = "0.10"
 libloading = "0.8.9"
 libc = "0.2.189"
@@ -58,7 +68,6 @@ image-webp = { version = "0.2.4", optional = true }
 gif = { version = "0.14.2", default-features = false, features = ["std"], optional = true }
 turbojpeg = { version = "=1.5.1", default-features = false, features = ["cmake"], optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio", "multipart", "ws"], optional = true }
-hyper-util = { version = "0.1.20", default-features = false, features = ["tokio", "server-auto", "service"], optional = true }
 tonic = { version = "0.14", default-features = false, features = ["router", "codegen"], optional = true }
 tonic-prost = { version = "0.14", optional = true }
 tokio = { version = "1.53.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "macros"], optional = true }

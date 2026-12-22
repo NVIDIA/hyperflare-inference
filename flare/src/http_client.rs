@@ -11,33 +11,23 @@
 //! the caller controls hop bounds and same-origin credential isolation.
 
 use std::{
-    future::Future,
     io,
-    pin::Pin,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 
 use bytes::{Buf, Bytes};
+use flare_helios::server::http_connector::HttpsConnector;
 use http::{HeaderMap, Request, Uri, Version};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Incoming;
 use hyper_util::{
-    client::legacy::{
-        Client,
-        connect::{Connected, Connection, HttpConnector},
-    },
-    rt::{TokioExecutor, TokioIo, TokioTimer},
+    client::legacy::Client,
+    rt::{TokioExecutor, TokioTimer},
 };
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::ServerName;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tower_service::Service;
 
 /// Bound pool allocation and prevent capacity overflow for stripe counts such as `usize::MAX`.
 const MAX_STRIPES: usize = 64;
@@ -45,8 +35,6 @@ const MAX_STRIPES: usize = 64;
 /// Maximum poll interval while waiting for the next body frame so cancellation
 /// aborts stalled streams promptly without weakening the total body deadline.
 const READ_POLL_QUANTUM: Duration = Duration::from_millis(200);
-
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Transport error returned by `HttpClient`. Never embeds raw request URLs so
 /// presigned query parameters or credentials cannot leak into logs or messages.
@@ -77,15 +65,6 @@ impl HttpError {
     }
 }
 
-/// Connector supporting plaintext `http` (HTTP/1.1) and TLS `https` with ALPN
-/// `["h2", "http/1.1"]`.
-#[derive(Clone)]
-struct HttpsConnector {
-    http: HttpConnector,
-    tls: TlsConnector,
-    handshake_timeout: Duration,
-}
-
 fn shared_runtime() -> &'static Arc<tokio::runtime::Runtime> {
     static RUNTIME: OnceLock<Arc<tokio::runtime::Runtime>> = OnceLock::new();
     RUNTIME.get_or_init(|| {
@@ -99,163 +78,6 @@ fn shared_runtime() -> &'static Arc<tokio::runtime::Runtime> {
                 .expect("HTTP client runtime initialization failed"),
         )
     })
-}
-
-fn shared_tls_config() -> &'static Arc<ClientConfig> {
-    static TLS: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    TLS.get_or_init(|| {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls_config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("TLS default protocol versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Arc::new(tls_config)
-    })
-}
-
-impl HttpsConnector {
-    fn new(connect_timeout: Duration) -> Self {
-        let mut http = HttpConnector::new();
-        http.enforce_http(false);
-        http.set_connect_timeout(Some(connect_timeout));
-        http.set_nodelay(true);
-        http.set_keepalive(Some(Duration::from_secs(30)));
-
-        Self {
-            http,
-            tls: TlsConnector::from(Arc::clone(shared_tls_config())),
-            handshake_timeout: connect_timeout,
-        }
-    }
-}
-
-enum MaybeTlsStream {
-    Plain(TokioIo<TcpStream>),
-    Tls(TokioIo<tokio_rustls::client::TlsStream<TcpStream>>),
-}
-
-impl hyper::rt::Read for MaybeTlsStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
-        }
-    }
-}
-
-impl hyper::rt::Write for MaybeTlsStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
-        }
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        match self {
-            Self::Plain(stream) => stream.is_write_vectored(),
-            Self::Tls(stream) => stream.is_write_vectored(),
-        }
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
-            Self::Tls(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
-        }
-    }
-}
-
-impl Connection for MaybeTlsStream {
-    fn connected(&self) -> Connected {
-        match self {
-            Self::Plain(stream) => stream.connected(),
-            Self::Tls(stream) => {
-                let (tcp, session) = stream.inner().get_ref();
-                let mut connected = Connected::new();
-                if let (Ok(remote), Ok(local)) = (tcp.peer_addr(), tcp.local_addr()) {
-                    let _ = (remote, local);
-                }
-                if session.alpn_protocol() == Some(b"h2") {
-                    connected = connected.negotiated_h2();
-                }
-                connected
-            }
-        }
-    }
-}
-
-impl Service<Uri> for HttpsConnector {
-    type Response = MaybeTlsStream;
-    type Error = BoxError;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.http.poll_ready(cx).map_err(Into::into)
-    }
-
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let scheme = uri.scheme_str().unwrap_or("");
-        let is_https = scheme.eq_ignore_ascii_case("https");
-        if !is_https && !scheme.eq_ignore_ascii_case("http") {
-            return Box::pin(async { Err(io::Error::other("unsupported URL scheme").into()) });
-        }
-        let host = uri
-            .host()
-            .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned());
-        let tcp_fut = self.http.call(uri);
-        let tls = self.tls.clone();
-        let handshake_timeout = self.handshake_timeout;
-
-        Box::pin(async move {
-            let tcp_io = tcp_fut
-                .await
-                .map_err(|error| -> BoxError { Box::new(error) })?;
-            if !is_https {
-                return Ok(MaybeTlsStream::Plain(tcp_io));
-            }
-            let host = host.ok_or_else(|| io::Error::other("HTTPS URL missing host"))?;
-            let server_name = ServerName::try_from(host)
-                .map_err(|_| io::Error::other("invalid TLS server name"))?;
-            let tls_stream = tokio::time::timeout(
-                handshake_timeout,
-                tls.connect(server_name, tcp_io.into_inner()),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
-            Ok(MaybeTlsStream::Tls(TokioIo::new(tls_stream)))
-        })
-    }
 }
 
 type HyperClient = Client<HttpsConnector, Empty<Bytes>>;
@@ -284,7 +106,7 @@ impl HttpClient {
         let stripe_count = stripes.clamp(1, MAX_STRIPES);
         let mut clients = Vec::with_capacity(stripe_count);
         for _ in 0..stripe_count {
-            let connector = HttpsConnector::new(connect_timeout);
+            let connector = HttpsConnector::new(connect_timeout, false);
             let mut builder = Client::builder(TokioExecutor::new());
             // Do not enable `http2_adaptive_window`: hyper overrides explicit
             // stream and connection window sizes back to 64 KiB when enabled.
