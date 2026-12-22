@@ -22,6 +22,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  SCCACHE_VERSION: v0.22.0
   UV_VERSION: "0.12.7"
 
 jobs:
@@ -60,6 +61,10 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     timeout-minutes: 45
     runs-on: linux-amd64-gpu-rtxpro6000-latest-1
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
     steps:
       - name: Report GPU runner environment
         run: |
@@ -99,6 +104,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server
+        run: sccache --stop-server >/dev/null 2>&1 || true
       - name: Install Linux and CUDA 13.2 build dependencies
         run: |
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
@@ -187,6 +198,10 @@ jobs:
       )
     timeout-minutes: 45
     runs-on: linux-amd64-gpu-rtxpro6000-latest-2
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
     steps:
       - name: Report GPU runner environment
         run: |
@@ -226,6 +241,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server
+        run: sccache --stop-server >/dev/null 2>&1 || true
       - name: Install Linux and CUDA 13.2 build dependencies
         run: |
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
