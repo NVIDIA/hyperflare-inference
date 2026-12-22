@@ -749,16 +749,18 @@ impl LoadCatalog {
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
         let mut engram: Vec<(crate::engram::Index, Vec<usize>)> = Vec::new();
         if let Some(catalog) = tables.as_ref() {
+            let mut prefetch = vec![None; table_count];
             for (local, core) in cores.iter().enumerate() {
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));
-                let index = super::engram::decode(
+                let index = super::engram::decode_rank(
                     catalog.clone(),
                     files,
-                    std::slice::from_ref(core),
+                    core,
                     rank,
                     world,
+                    &mut prefetch,
                 )?;
                 if let Some((_, ranks)) = engram
                     .iter_mut()
