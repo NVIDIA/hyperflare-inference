@@ -16,10 +16,11 @@ pub use describe::InspectionOptions;
 pub mod address_space;
 mod va_guard;
 mod deployment_select;
+pub use deployment_select::plan::{MemoryEstimate, ServingEstimate, ServingProfile};
 #[cfg(windows)]
 mod wddm;
 pub use deployment_select::{
-    CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, EngramMemoryProfile,
+    CapabilitySelection, DeploymentCapabilities, DeploymentDecision, DevicePoolBounds, EngramMemoryProfile,
     EngramRankBytes, Feasibility, InfeasibilityScope, RankCapability, RankMemoryProfile,
     SelectedDeployment, select_cluster_deployment,
 };
@@ -49,6 +50,7 @@ pub use metadata::{
     unverified_metadata, unverified_metadata_for_deployment, unverified_metadata_selected,
 };
 mod memory;
+pub use memory::{CacheEstimate, DevicePoolEstimate, RankCacheEstimate};
 pub use memory::{DEFAULT_KV_TARGET, KvPlaneBounds, MemorySnapshot, host_ram_bytes, integrated_host_reserve_bytes};
 mod model;
 mod payload;
@@ -103,7 +105,7 @@ pub use model::{
     CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster,
     core_requires_closed_ring_proxy, rank_needs, rank_ranges, reserve_bytes,
 };
-pub use selection::LoadOptions;
+pub use selection::{LoadOptions, SpeculationPlan};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_uint};

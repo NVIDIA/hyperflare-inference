@@ -19,6 +19,8 @@
 //! finally pooled asynchronous-transfer deployments (which then fill pinned host RAM before
 //! spilling cold extents to disk as a last resort).
 
+pub(super) mod plan;
+
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
@@ -168,6 +170,29 @@ pub struct SelectedDeployment {
     pub deployment_id: String,
     /// Short human-readable summary of why this deployment was selected among multiple candidates.
     pub summary: String,
+    /// Candidates evaluated by the selector, with feasible alternatives in preference order.
+    pub candidates: Vec<DeploymentDecision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DeploymentDecision {
+    pub deployment: String,
+    pub tensor_parallel: u32,
+    pub mode: &'static str,
+    pub outcome: &'static str,
+    pub reason: String,
+}
+
+impl DeploymentCapabilities {
+    fn decision(&self, outcome: &'static str, reason: impl Into<String>) -> DeploymentDecision {
+        DeploymentDecision {
+            deployment: self.deployment_id.clone(),
+            tensor_parallel: self.tensor_parallel,
+            mode: self.mode_label(),
+            outcome,
+            reason: reason.into(),
+        }
+    }
 }
 
 impl DeploymentCapabilities {
@@ -1130,16 +1155,7 @@ impl DeploymentCapabilities {
             .clamp(1, self.max_active.max(1))
     }
 
-    /// Minimum physical cache requirements (execution state rows + minimum KV pages) required on
-    /// `rank` under `options`, computed via the shared `memory.rs` planning helper.
-    fn min_cache_requirement(
-        &self,
-        rank: &RankMemoryProfile,
-        integrated: bool,
-        options: &LoadOptions,
-        preferred_tokens: Option<u64>,
-    ) -> Result<MinCacheRequirement> {
-        let active = self.effective_active(options);
+    fn cache_geometry(&self, options: &LoadOptions) -> (u64, u64) {
         let speculating = options.mtp_draft_tokens != Some(0) && self.max_draft_tokens > 0;
         let rows_per_request = if speculating {
             self.spec_state_rows_per_request
@@ -1152,6 +1168,20 @@ impl DeploymentCapabilities {
         } else {
             self.plain_draft_page_offset
         };
+        (rows_per_request, draft_page_offset)
+    }
+
+    /// Minimum physical cache requirements (execution state rows + minimum KV pages) required on
+    /// `rank` under `options`, computed via the shared `memory.rs` planning helper.
+    fn min_cache_requirement(
+        &self,
+        rank: &RankMemoryProfile,
+        integrated: bool,
+        options: &LoadOptions,
+        preferred_tokens: Option<u64>,
+    ) -> Result<MinCacheRequirement> {
+        let active = self.effective_active(options);
+        let (rows_per_request, draft_page_offset) = self.cache_geometry(options);
         min_cache_requirement(
             options.kv_cache_limit,
             integrated,
@@ -1663,6 +1693,18 @@ fn check_deployment_feasibility(
     options: &LoadOptions,
     preferred_tokens: Option<u64>,
 ) -> Result<Feasibility> {
+    evaluate_memory(cap, devices, host_ram, requested_rank, options, preferred_tokens, None)
+}
+
+fn evaluate_memory(
+    cap: &DeploymentCapabilities,
+    devices: &[DeviceCapability],
+    host_ram: MemorySnapshot,
+    requested_rank: Option<u32>,
+    options: &LoadOptions,
+    preferred_tokens: Option<u64>,
+    mut budgets: Option<&mut plan::Budgets>,
+) -> Result<Feasibility> {
     options
         .prefix_cache
         .validate_compression()
@@ -1743,12 +1785,7 @@ fn check_deployment_feasibility(
                 ),
             });
         }
-        let speculating = options.mtp_draft_tokens != Some(0) && cap.max_draft_tokens > 0;
-        let draft_page_offset = if speculating {
-            cap.spec_draft_page_offset
-        } else {
-            cap.plain_draft_page_offset
-        };
+        let (_, draft_page_offset) = cap.cache_geometry(options);
         let ceiling_pages = match options.kv_cache_limit {
             KvCacheLimit::Memory => None,
             KvCacheLimit::Auto if !any_integrated => None,
@@ -1894,7 +1931,19 @@ fn check_deployment_feasibility(
         // Match `memory.rs`: apply `limited_budget` and divide across local integrated ranks
         // before computing `AsyncTransfer` reserves and checking `DEVICE_POOL` minimums.
         let per_rank_avail = avail_after_fixed / (integrated_count as u64);
+        if let Some(budgets) = &mut budgets {
+            budgets.prefix = offload_plan;
+            budgets.unified = Some(plan::UnifiedBudget {
+                memory,
+                fixed: shared_fixed.saturating_sub(engram_plan.total_bytes),
+                pools: integrated_ranks.iter().fold(0u64, |sum, r| sum.saturating_add(r.2)),
+                charged_embeddings: engram_plan.total_bytes,
+            });
+        }
         for (rank, dev, min_pools, min_cache, state_bytes) in integrated_ranks {
+            if let Some(budgets) = &mut budgets {
+                budgets.available[rank.rank as usize] = per_rank_avail;
+            }
             let ram_avail = per_rank_avail.saturating_sub(min_cache.saturating_add(min_pools));
             let async_budget = async_transfer_device_reserve_from_specs(
                 &rank.async_channels,
@@ -2069,6 +2118,10 @@ fn check_deployment_feasibility(
         ),
         total: host_ram.total,
     };
+    if let Some(budgets) = &mut budgets {
+        budgets.prefix = offload_plan;
+        budgets.async_host = async_host_ram.free;
+    }
     let pinned_host_for_pt = total_fixed_mapped_host.saturating_add(engram_plan.staging_bytes);
     // Host RAM for `--kv-cache-extend <TOKENS>` KV bytes beyond each rank's VRAM: rank-private
     // planes count on every local rank, replicated planes once for the whole host.
@@ -2138,6 +2191,9 @@ fn check_deployment_feasibility(
                 });
             }
         };
+        if let Some(budgets) = &mut budgets {
+            budgets.available[rank.rank as usize] = avail_after_fixed;
+        }
         let post_fixed_needed = mins
             .min_pools
             .saturating_add(mins.min_cache)
@@ -2302,16 +2358,21 @@ fn select_from_matching<'a>(
             index: only.index,
             deployment_id: only.deployment_id.clone(),
             summary: format!("{} ({})", only.deployment_id, only.mode_label()),
+            candidates: vec![only.decision("selected", "only matching deployment")],
         });
     }
 
     // Stage 2: Requested runtime capability filters.
+    let mut decisions = Vec::with_capacity(matching.len());
     let mut cap_rejections: Vec<String> = Vec::new();
     let mut capable: Vec<&DeploymentCapabilities> = Vec::new();
     for &cand in &matching {
         match cand.check_requested_capabilities(options) {
             Ok(()) => capable.push(cand),
-            Err(reason) => cap_rejections.push(reason),
+            Err(reason) => {
+                decisions.push(cand.decision("filtered", &reason));
+                cap_rejections.push(reason);
+            }
         }
     }
     if capable.is_empty() {
@@ -2348,6 +2409,7 @@ fn select_from_matching<'a>(
             break;
         }
         if let Some(reason) = rejection {
+            decisions.push(cand.decision("infeasible", &reason));
             mem_rejections.push(format!("{}: {reason}", cand.deployment_id));
         }
     }
@@ -2376,7 +2438,37 @@ fn select_from_matching<'a>(
             id,
         )
     });
-    let chosen = feasible[0].2;
+    let (reduced, missed, chosen) = feasible[0];
+    for &(lower, below, candidate) in &feasible {
+        let decision = if candidate.deployment_id == chosen.deployment_id {
+            let reason = match (reduced, missed) {
+                (true, _) => "fits after reducing automatic concurrency",
+                (_, true) => "fits at the minimum KV capacity",
+                _ => "best fit for the requested limits",
+            };
+            candidate.decision("selected", reason)
+        } else {
+            let reason = if lower != reduced {
+                "requires lower concurrency"
+            } else if below != missed {
+                "misses the preferred KV capacity"
+            } else if candidate.has_external_extents != chosen.has_external_extents {
+                "prefers weights without external extents"
+            } else if candidate.has_async_transfers != chosen.has_async_transfers {
+                "prefers weights without async transfers"
+            } else if candidate.has_device_pool != chosen.has_device_pool {
+                "prefers resident weights over device pools"
+            } else if candidate.has_mapped_host_weights != chosen.has_mapped_host_weights {
+                "prefers device weights over mapped host weights"
+            } else if candidate.tensor_parallel != chosen.tensor_parallel {
+                "narrower tensor parallelism"
+            } else {
+                "deployment ID tie-break"
+            };
+            candidate.decision("alternative", reason)
+        };
+        decisions.push(decision);
+    }
     let mut summary = format!("{} ({})", chosen.deployment_id, chosen.mode_label());
     if !mem_rejections.is_empty() {
         summary.push_str(&format!("; skipped {}", mem_rejections.join(", ")));
@@ -2386,6 +2478,7 @@ fn select_from_matching<'a>(
     Ok(SelectedDeployment {
         index: chosen.index,
         deployment_id: chosen.deployment_id.clone(),
+        candidates: decisions,
         summary,
     })
 }
@@ -2406,10 +2499,11 @@ pub fn select_deployment(
         requested_tp.is_none() && requested_rank.is_none() && !selection.devices.is_empty();
     let prefer_multi_host = selection.options.cluster_rank.is_some();
 
+    let mut excluded = Vec::new();
     let mut matching: Vec<&DeploymentCapabilities> = candidates
         .iter()
         .filter(|c| {
-            if let Some(tp) = requested_tp {
+            let fits = if let Some(tp) = requested_tp {
                 c.tensor_parallel == tp
             } else if auto_local {
                 // Multi-host deployments run one rank per host; single-host deployments run all
@@ -2431,10 +2525,21 @@ pub fn select_deployment(
                 }
             } else {
                 true
+            };
+            if !fits {
+                let reason = if requested_tp.is_some() {
+                    "different requested TP size"
+                } else {
+                    "too few compatible GPUs"
+                };
+                excluded.push(c.decision("filtered", reason));
+                return false;
             }
-        })
-        .filter(|c| {
-            requested_rank.is_none_or(|rank| c.ranks.iter().any(|r| r.rank == rank))
+            if requested_rank.is_some_and(|rank| !c.ranks.iter().any(|r| r.rank == rank)) {
+                excluded.push(c.decision("filtered", "requested rank is absent"));
+                return false;
+            }
+            true
         })
         .collect();
 
@@ -2484,6 +2589,11 @@ pub fn select_deployment(
             .filter(|c| c.architecture == arch)
             .collect();
         if !arch_matching.is_empty() {
+            for cand in &matching {
+                if cand.architecture != arch {
+                    excluded.push(cand.decision("filtered", "different GPU architecture"));
+                }
+            }
             matching = arch_matching;
         }
     }
@@ -2494,7 +2604,13 @@ pub fn select_deployment(
     let has_single_host = matching.iter().any(|c| c.cluster_world.is_none());
     let has_multi_host = matching.iter().any(|c| c.cluster_world.is_some());
     if has_single_host && has_multi_host {
-        matching.retain(|c| preferred_topology(c));
+        matching.retain(|c| {
+            let keep = preferred_topology(c);
+            if !keep {
+                excluded.push(c.decision("filtered", "different host topology"));
+            }
+            keep
+        });
     }
 
     // Local GPU count disambiguates distinct TP sizes only for single-host deployments.
@@ -2506,7 +2622,7 @@ pub fn select_deployment(
     let host_ram = selection
         .host_ram
         .unwrap_or_else(|| super::memory::host_ram_bytes().unwrap_or_default());
-    select_from_matching(
+    let mut selected = select_from_matching(
         matching,
         target_arch,
         allow_multi_tp,
@@ -2541,7 +2657,9 @@ pub fn select_deployment(
                 Feasibility::Infeasible { reason, .. } => Ok(Some(reason)),
             }
         },
-    )
+    )?;
+    selected.candidates.extend(excluded);
+    Ok(selected)
 }
 
 /// Select one multi-host deployment across a cluster of per-rank hosts.
@@ -3319,6 +3437,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sel_vram.deployment_id, "gb202-tp1-fixed");
+        let decisions = &sel_vram.candidates;
+        assert_eq!(decisions.len(), 3);
+        assert_eq!(decisions[0].outcome, "selected");
+        assert_eq!(decisions[1].outcome, "alternative");
+        assert!(decisions[1].reason.contains("mapped host"));
+        assert_eq!(decisions[2].mode, "pooled + async offload");
 
         // On 32 GiB VRAM + 512 GiB RAM, pure VRAM fails -> mapped-host resident beats pooled.
         let sel_mapped = select_deployment(
@@ -3347,6 +3471,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sel_pooled.deployment_id, "gb202-tp1-pooled");
+        assert!(sel_pooled.candidates.iter().any(|d|
+            d.outcome == "infeasible" && d.reason.contains("fixed mapped host memory")
+        ));
         assert!(
             sel_pooled.summary.contains("fixed mapped host memory"),
             "{}",

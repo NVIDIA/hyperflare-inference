@@ -1593,11 +1593,7 @@ impl SleepController for ModelSleepController {
         let integrated = ranks
             .iter()
             .any(|rank| rank.lock().unwrap_or_else(|e| e.into_inner()).integrated);
-        if integrated {
-            SleepLevel::Level2
-        } else {
-            SleepLevel::Level1
-        }
+        SleepLevel::for_memory_topology(integrated)
     }
 
     fn status(&self) -> SleepStatus {

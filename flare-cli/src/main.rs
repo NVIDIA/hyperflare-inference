@@ -32,6 +32,7 @@ mod launch;
 #[cfg(unix)]
 mod orbit;
 mod parallax;
+mod plan;
 mod trust;
 #[cfg(windows)]
 use flare::windows;
@@ -106,6 +107,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     let mut args = match parsed.command {
         cli::Command::Run(args) => *args,
+        cli::Command::Plan { run, json } => {
+            plan::run(*run, &configuration, json, matches.subcommand_matches("plan").unwrap())?;
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
         cli::Command::Download(args) => {
             hub::run_download(args)?;
             return Ok(std::process::ExitCode::SUCCESS);
@@ -570,19 +575,34 @@ fn auto_orbit_cluster_for_world(
     }
 }
 
+#[derive(Debug)]
+struct GpuPlacement {
+    gpus: Vec<i32>,
+    used_nvlink_clique: Option<bool>,
+}
+
+impl From<flare_helios::runtime_core::policy::GpuDeploymentSelection> for GpuPlacement {
+    fn from(selected: flare_helios::runtime_core::policy::GpuDeploymentSelection) -> Self {
+        Self {
+            used_nvlink_clique: (selected.gpus.len() > 1).then_some(selected.used_nvlink_clique),
+            gpus: selected.gpus,
+        }
+    }
+}
+
 fn resolve_core_gpus(
     topology: Option<&flare_helios::runtime_core::policy::GpuTopology>,
     candidate: Option<flare_helios::runtime_core::policy::DeploymentCandidate>,
     memory_limit: Option<flare_helios::runtime_core::MemoryLimit>,
     local_ranks: usize,
-) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+) -> Result<GpuPlacement, Box<dyn std::error::Error>> {
     use flare_helios::runtime_core::policy::{PlacementError, select_deployment_and_gpus};
 
-    let Some(topology) = topology.filter(|t| !t.gpus.is_empty()) else {
-        return Ok((0..local_ranks as i32).collect());
-    };
-    let Some(candidate) = candidate else {
-        return Ok((0..local_ranks as i32).collect());
+    let Some((topology, candidate)) = topology.filter(|t| !t.gpus.is_empty()).zip(candidate) else {
+        return Ok(GpuPlacement {
+            gpus: (0..local_ranks as i32).collect(),
+            used_nvlink_clique: None,
+        });
     };
     match select_deployment_and_gpus(
         topology,
@@ -592,7 +612,7 @@ fn resolve_core_gpus(
         None,
         memory_limit,
     ) {
-        Ok(selection) => Ok(selection.gpus),
+        Ok(selection) => Ok(selection.into()),
         Err(
             err @ (PlacementError::NoCompatibleGpu { .. }
             | PlacementError::InsufficientCompatibleGpus { .. }
@@ -645,7 +665,7 @@ fn resolve_core_gpus(
                 None,
                 memory_limit,
             ) {
-                Ok(selection) => Ok(selection.gpus),
+                Ok(selection) => Ok(selection.into()),
                 Err(busy @ PlacementError::BusyCompatibleGpu { .. }) => Err(busy.to_string().into()),
                 Err(_) => Err(err.to_string().into()),
             }
@@ -692,6 +712,57 @@ fn placement_min_per_gpu_bytes(
         .map_err(|err| err.to_string().into())
 }
 
+fn select_core_gpus(
+    args: &cli::Run,
+    needs: &[flare_helios::runtime_core::RankNeeds],
+    is_cluster: bool,
+    caps: Option<&flare_helios::runtime_core::DeploymentCapabilities>,
+    probed_topology: Option<&flare_helios::runtime_core::policy::GpuTopology>,
+) -> Result<GpuPlacement, Box<dyn std::error::Error>> {
+    let local_ranks = if is_cluster { 1 } else { needs.len() };
+    let candidate = if !is_cluster && !needs.is_empty() {
+        let load_options = args.load_options();
+        let fallback_fixed_bytes = needs.iter().map(|n| n.device_bytes).max().unwrap_or(0);
+        let (resident, min_per_gpu_bytes) = match caps {
+            Some(caps) => {
+                let integrated = probed_topology.is_some_and(|topo| {
+                    topo.gpus
+                        .iter()
+                        .filter(|g| g.architecture == caps.architecture)
+                        .any(|g| g.integrated)
+                });
+                let host_snap =
+                    flare_helios::runtime_core::host_ram_bytes().unwrap_or_default();
+                let min_bytes = placement_min_per_gpu_bytes(
+                    caps,
+                    &load_options,
+                    integrated,
+                    host_snap,
+                    fallback_fixed_bytes,
+                )?;
+                let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
+                (is_resident, min_bytes)
+            }
+            None => (true, fallback_fixed_bytes),
+        };
+        Some(flare_helios::runtime_core::policy::DeploymentCandidate {
+            id: caps.map_or("default", |c| c.deployment_id.as_str()).to_owned(),
+            tensor_parallel: needs.len() as u32,
+            architecture: needs[0].architecture,
+            resident,
+            min_per_gpu_bytes,
+        })
+    } else {
+        None
+    };
+    resolve_core_gpus(
+        (!is_cluster).then_some(probed_topology).flatten(),
+        candidate,
+        args.load_options().memory_limit,
+        local_ranks,
+    )
+}
+
 fn configure_core_devices(
     args: &mut cli::Run,
     core: &flare_helios::runtime_core::AuthorizedCore,
@@ -701,48 +772,13 @@ fn configure_core_devices(
     if args.gpus.is_empty() {
         let is_cluster = flare_helios::runtime_core::core_cluster(core).is_some();
         let needs = flare_helios::runtime_core::rank_needs(core);
-        let local_ranks = if is_cluster { 1 } else { needs.len() };
-        let candidate = if !is_cluster && !needs.is_empty() {
-            let load_options = args.load_options();
-            let fallback_fixed_bytes = needs.iter().map(|n| n.device_bytes).max().unwrap_or(0);
-            let (resident, min_per_gpu_bytes) = match core.deployment_capabilities()? {
-                Some(caps) => {
-                    let integrated = probed_topology.is_some_and(|topo| {
-                        topo.gpus
-                            .iter()
-                            .filter(|g| g.architecture == caps.architecture)
-                            .any(|g| g.integrated)
-                    });
-                    let host_snap =
-                        flare_helios::runtime_core::host_ram_bytes().unwrap_or_default();
-                    let min_bytes = placement_min_per_gpu_bytes(
-                        &caps,
-                        &load_options,
-                        integrated,
-                        host_snap,
-                        fallback_fixed_bytes,
-                    )?;
-                    let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
-                    (is_resident, min_bytes)
-                }
-                None => (true, fallback_fixed_bytes),
-            };
-            Some(flare_helios::runtime_core::policy::DeploymentCandidate {
-                id: core.deployment_id().unwrap_or("default").to_owned(),
-                tensor_parallel: needs.len() as u32,
-                architecture: needs[0].architecture,
-                resident,
-                min_per_gpu_bytes,
-            })
-        } else {
+        let caps = if is_cluster {
             None
+        } else {
+            core.deployment_capabilities()?
         };
-        args.serving.gpus = resolve_core_gpus(
-            (!is_cluster).then_some(probed_topology).flatten(),
-            candidate,
-            args.load_options().memory_limit,
-            local_ranks,
-        )?;
+        args.serving.gpus =
+            select_core_gpus(args, &needs, is_cluster, caps.as_ref(), probed_topology)?.gpus;
         progress.with_animation_paused(|| environment::configure(&args.gpus))?;
     }
     Ok(())
@@ -770,8 +806,15 @@ fn local_core_lease(
         .map_err(|error| error.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoreSource {
+    Installed,
+    Refresh,
+}
+
 fn resolve_core_path(
     args: &cli::Run,
+    source: CoreSource,
     progress: &mut StartupProgress,
 ) -> Result<
     (
@@ -793,7 +836,7 @@ fn resolve_core_path(
             let store = flare_helios::core::cache::Root::open(cache_root)?;
             crate::cache_support::local_model(&store, core)
                 .map_err(|error| error.to_string())?
-                .map(|(entry, pinned)| hub::refresh_model(&store, entry, pinned, args))
+                .map(|(entry, pinned)| hub::refresh_model(&store, entry, pinned, args, source))
                 .transpose()?
         };
     let path = if let Some((entry, repository)) = local {
@@ -804,20 +847,22 @@ fn resolve_core_path(
     } else if hub::is_repository(core) {
         let text = core.to_str().ok_or("repository must be UTF-8")?;
         origin = Some(hub::repository(text)?.0.to_owned());
-        let hub_options = args.hub.clone();
-        let entry = hub::download(
-            text,
-            &hub_options,
-            if !args.hosts.is_empty() {
-                args.hosts.len() + 1
-            } else {
-                args.gpus.len()
-            },
-            &args.publisher_keys,
-            args.trust_store.as_deref(),
-            &[],
-            progress,
-        )?;
+        let entry = match source {
+            CoreSource::Installed => hub::cached(text, args)?,
+            CoreSource::Refresh => hub::download(
+                text,
+                &args.hub,
+                if !args.hosts.is_empty() {
+                    args.hosts.len() + 1
+                } else {
+                    args.gpus.len()
+                },
+                &args.publisher_keys,
+                args.trust_store.as_deref(),
+                &[],
+                progress,
+            )?,
+        };
         let directory = entry.directory().to_path_buf();
         lease = Some(entry);
         directory
@@ -842,6 +887,35 @@ fn resolve_core_path(
     Ok((root, origin, lease))
 }
 
+fn apply_catalog_config(
+    root: &std::path::Path,
+    args: &mut cli::Run,
+    configuration: &config::Configuration,
+    progress: &mut StartupProgress,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let review_options = flare::trust::ReviewOptions {
+        publisher_keys: args.publisher_keys.clone(),
+        profiles: Vec::new(),
+        hub: (&args.hub).into(),
+        trust_store: args.trust_store.clone(),
+        rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
+        tensor_parallel: None,
+        deployment_id: args.deployment.clone(),
+        capability_selection: None,
+    };
+    if let Ok(names) = flare::trust::catalog_model_names(root, &review_options) {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let had_gpus = !args.gpus.is_empty();
+        configuration
+            .apply_model(&mut args.serving, Some(&mut args.served_model_name), &refs)
+            .map_err(|error| error.to_string())?;
+        if !had_gpus && !args.gpus.is_empty() {
+            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+        }
+    }
+    Ok(())
+}
+
 fn load_core_with_config(
     args: &mut cli::Run,
     configuration: &config::Configuration,
@@ -857,27 +931,8 @@ fn load_core_with_config(
     ),
     Box<dyn std::error::Error>,
 > {
-    let (root, origin, lease) = resolve_core_path(args, progress)?;
-    let review_options = flare::trust::ReviewOptions {
-        publisher_keys: args.publisher_keys.clone(),
-        profiles: Vec::new(),
-        hub: (&args.hub).into(),
-        trust_store: args.trust_store.clone(),
-        rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
-        tensor_parallel: None,
-        deployment_id: args.deployment.clone(),
-        capability_selection: None,
-    };
-    if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let had_gpus = !args.gpus.is_empty();
-        configuration
-            .apply_model(&mut args.serving, Some(&mut args.served_model_name), &refs)
-            .map_err(|error| error.to_string())?;
-        if !had_gpus && !args.gpus.is_empty() {
-            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
-        }
-    }
+    let (root, origin, lease) = resolve_core_path(args, CoreSource::Refresh, progress)?;
+    apply_catalog_config(&root, args, configuration, progress)?;
     let (authorized, publisher, rank0_capability, probed_topology) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
     Ok((
@@ -903,7 +958,7 @@ fn load_core(
     ),
     Box<dyn std::error::Error>,
 > {
-    let (root, origin, lease) = resolve_core_path(args, progress)?;
+    let (root, origin, lease) = resolve_core_path(args, CoreSource::Refresh, progress)?;
     let (authorized, publisher, _, _) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
     Ok((root, authorized, publisher, lease))
@@ -1384,7 +1439,7 @@ mod tests {
         }
     }
 
-    fn install_fixture(
+    pub(super) fn install_fixture(
         core: &Path,
         publisher: &flare_helios::runtime_core::Publisher,
         model_root: &Path,
@@ -1620,7 +1675,7 @@ mod tests {
         assert!(infeasible.contains("exceeding device capacity/limit"), "{infeasible}");
 
         // Without probed topology, fall back to 0..local_ranks.
-        assert_eq!(super::resolve_core_gpus(None, None, None, 2).unwrap(), vec![0, 1]);
+        assert_eq!(super::resolve_core_gpus(None, None, None, 2).unwrap().gpus, vec![0, 1]);
     }
 
     #[test]
@@ -1718,7 +1773,7 @@ mod tests {
             min_per_gpu_bytes: auto_min,
         };
         assert_eq!(
-            super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1).unwrap(),
+            super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1).unwrap().gpus,
             vec![0]
         );
 
@@ -1835,10 +1890,9 @@ mod tests {
             ],
             nvlink_pairs: vec![(2, 3)],
         };
-        assert_eq!(
-            super::resolve_core_gpus(Some(&topo), Some(cand.clone()), None, 2).unwrap(),
-            vec![2, 3]
-        );
+        let placement = super::resolve_core_gpus(Some(&topo), Some(cand.clone()), None, 2).unwrap();
+        assert_eq!(placement.gpus, vec![2, 3]);
+        assert_eq!(placement.used_nvlink_clique, Some(true));
 
         // If only one GPU is eligible after excluding known-undersized GPUs, stay Infeasible.
         let too_few = GpuTopology {

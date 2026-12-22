@@ -55,8 +55,8 @@ impl Configuration {
             .hub_cache(home)
             .unwrap_or_else(|| crate::cache_support::hub_cache_default(home));
         match &mut cli.command {
-            cli::Command::Run(run) => {
-                let matches = matches.subcommand_matches("run").expect("run matches");
+            cli::Command::Run(run) | cli::Command::Plan { run, .. } => {
+                let (_, matches) = matches.subcommand().expect("serving command");
                 if matches.value_source("host") != Some(ValueSource::CommandLine) {
                     if let Some(host) = self.server.host {
                         run.host = host;

@@ -73,6 +73,96 @@ struct LoadCatalog {
     embedding_table_sharing: Option<crate::engram::SharedResident>,
 }
 
+pub(super) type EmbeddingGroup = (crate::engram::Index, Vec<usize>);
+
+pub(super) fn embedding_groups(
+    cores: &[Core],
+    decode: impl Fn(usize, &Core) -> Result<crate::engram::Index>,
+) -> Result<Vec<EmbeddingGroup>> {
+    let mut groups: Vec<EmbeddingGroup> = Vec::new();
+    for (local, core) in cores.iter().enumerate() {
+        let index = decode(local, core)?;
+        if let Some((_, ranks)) = groups
+            .iter_mut()
+            .find(|(existing, _)| existing.shares_delivery_with(&index))
+        {
+            ranks.push(local);
+        } else {
+            groups.push((index, vec![local]));
+        }
+    }
+    Ok(groups)
+}
+
+pub(super) fn embedding_geometry(
+    engram: &[EmbeddingGroup],
+    cores: &[Core],
+) -> Result<(Vec<usize>, u64)> {
+    let engram_tokens = engram.iter().map(|(_, ranks)| {
+        ranks.iter().flat_map(|rank| cores[*rank].execution.iter().flat_map(|exec| &exec.graphs))
+            .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
+                .is_ok_and(crate::engram::consumes))
+            .map(|graph| super::protobuf::size(graph.packed_tokens()))
+            .collect::<Result<Vec<_>>>()?.into_iter().max()
+            .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
+    }).collect::<Result<Vec<_>>>()?;
+    let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
+        |total, ((index, ranks), tokens)| {
+            total
+                .checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
+                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+        })?;
+    Ok((engram_tokens, staging_bytes))
+}
+
+pub(super) fn embedding_profile(
+    engram: &[EmbeddingGroup],
+    has_scale_planes: bool,
+    staging_bytes: u64,
+    any_integrated: bool,
+    options: &LoadOptions,
+) -> Result<(super::policy::EmbeddingProfile, u64)> {
+    let engram_weight_bytes = engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .try_fold(0u64, |bytes, table| {
+            bytes
+                .checked_add(table.planes.weights.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+        })?;
+    let engram_scale_bytes = engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .filter_map(|table| table.planes.scales.as_ref())
+        .try_fold(0u64, |bytes, plane| {
+            bytes
+                .checked_add(plane.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+        })?;
+    let engram_prefetch_queue_bytes =
+        engram.iter().try_fold(0u64, |total, (index, ranks)| {
+            total
+                .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
+                .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
+        })?;
+    let disk_resident_scales = has_scale_planes
+        && options
+            .embedding_table_resident_scales
+            .unwrap_or(!any_integrated);
+    let smallest_table_weight_bytes =
+        crate::engram::smallest_logical_table_promo_bytes(engram, disk_resident_scales)?;
+    let embedding_profile = super::policy::EmbeddingProfile {
+        has_tables: !engram.is_empty(),
+        has_scale_planes,
+        has_prefetch_mailboxes: engram_prefetch_queue_bytes > 0,
+        weight_bytes: engram_weight_bytes,
+        scale_bytes: engram_scale_bytes,
+        smallest_table_weight_bytes,
+        staging_and_queue_bytes: staging_bytes.saturating_add(engram_prefetch_queue_bytes),
+    };
+    Ok((embedding_profile, engram_prefetch_queue_bytes))
+}
+
 struct StagedCatalog {
     prepared: crate::model::PreparedContract,
     peer_readers: Vec<std::collections::HashMap<u64, Vec<usize>>>,
@@ -356,10 +446,13 @@ pub struct RankNeeds {
 /// Every rank bundle's needs, in index order: one entry per host of a multi-host core, or
 /// one per GPU of a single-host tensor-parallel core.
 pub fn rank_needs(core: &AuthorizedCore) -> Vec<RankNeeds> {
-    let index = match &core.kind {
-        AuthorizedKind::Legacy { index, .. } => index,
-        AuthorizedKind::Payload(payload) => return payload.rank_needs(),
-    };
+    match &core.kind {
+        AuthorizedKind::Legacy { index, .. } => legacy_rank_needs(index),
+        AuthorizedKind::Payload(payload) => payload.rank_needs(),
+    }
+}
+
+pub(super) fn legacy_rank_needs(index: &protobuf::wire::ModelIndex) -> Vec<RankNeeds> {
     index
         .ranks
         .iter()
@@ -747,29 +840,16 @@ impl LoadCatalog {
         } = self;
         let files = &*files;
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
-        let mut engram: Vec<(crate::engram::Index, Vec<usize>)> = Vec::new();
-        if let Some(catalog) = tables.as_ref() {
-            for (local, core) in cores.iter().enumerate() {
+        let engram = if let Some(catalog) = tables.as_ref() {
+            embedding_groups(cores, |local, core| {
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));
-                let index = super::engram::decode(
-                    catalog.clone(),
-                    files,
-                    std::slice::from_ref(core),
-                    rank,
-                    world,
-                )?;
-                if let Some((_, ranks)) = engram
-                    .iter_mut()
-                    .find(|(existing, _)| existing.shares_delivery_with(&index))
-                {
-                    ranks.push(local);
-                } else {
-                    engram.push((index, vec![local]));
-                }
-            }
-        }
+                super::engram::decode(catalog.clone(), files, std::slice::from_ref(core), rank, world)
+            })?
+        } else {
+            Vec::new()
+        };
         if options
             .embedding_table_cache_bytes
             .is_some_and(|bytes| bytes != 0)
@@ -793,20 +873,7 @@ impl LoadCatalog {
             // Advisory host key with no planes to share: load_catalog drops the inert
             // share context with a startup note, so the load is provably private-tables.
         }
-        let engram_tokens = engram.iter().map(|(_, ranks)| {
-            ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
-                .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
-                    .is_ok_and(crate::engram::consumes))
-                .map(|graph| super::protobuf::size(graph.packed_tokens()))
-                .collect::<Result<Vec<_>>>()?.into_iter().max()
-                .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
-        }).collect::<Result<Vec<_>>>()?;
-        let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
-            |total, ((index, ranks), tokens)| {
-                total
-                    .checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
-                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
-            })?;
+        let (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
         let prepared: crate::model::PreparedContract =
             serde_json::from_value(server_config["model_contract"].clone())
                 .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
@@ -1525,29 +1592,6 @@ impl NativeModel {
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
             let has_engram = !engram.is_empty();
-            let engram_weight_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .try_fold(0u64, |bytes, table| {
-                    bytes
-                        .checked_add(table.planes.weights.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_scale_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .filter_map(|table| table.planes.scales.as_ref())
-                .try_fold(0u64, |bytes, plane| {
-                    bytes
-                        .checked_add(plane.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_prefetch_queue_bytes =
-                engram.iter().try_fold(0u64, |total, (index, ranks)| {
-                    total
-                        .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
-                        .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
-                })?;
             let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
             let initial = match before_contexts {
                 Some(initial) => initial,
@@ -1557,21 +1601,13 @@ impl NativeModel {
                     .map(|rank| rank.memory_snapshot())
                     .collect::<Result<Vec<_>>>()?,
             };
-            let disk_resident_scales = has_scale_planes
-                && options
-                    .embedding_table_resident_scales
-                    .unwrap_or(!any_integrated);
-            let smallest_table_weight_bytes =
-                crate::engram::smallest_logical_table_promo_bytes(&engram, disk_resident_scales)?;
-            let embedding_profile = super::policy::EmbeddingProfile {
-                has_tables: has_engram,
+            let (embedding_profile, engram_prefetch_queue_bytes) = embedding_profile(
+                &engram,
                 has_scale_planes,
-                has_prefetch_mailboxes: engram_prefetch_queue_bytes > 0,
-                weight_bytes: engram_weight_bytes,
-                scale_bytes: engram_scale_bytes,
-                smallest_table_weight_bytes,
-                staging_and_queue_bytes: staging_bytes.saturating_add(engram_prefetch_queue_bytes),
-            };
+                staging_bytes,
+                any_integrated,
+                options,
+            )?;
             let resolved_embedding = if !has_engram {
                 super::policy::ResolvedEmbeddingPlan::default()
             } else if any_integrated {
@@ -1815,6 +1851,7 @@ impl NativeModel {
                         host_avail_pinned,
                         host.total,
                         options,
+                        None,
                     )
                     .unwrap_or(0)
                 } else {
@@ -1858,8 +1895,8 @@ impl NativeModel {
             let base_engram_plan = super::memory::engram_host_plan_from_resolved(
                 has_engram,
                 resolved_embedding,
-                engram_weight_bytes,
-                engram_scale_bytes,
+                embedding_profile.weight_bytes,
+                embedding_profile.scale_bytes,
                 staging_bytes,
                 engram_prefetch_queue_bytes,
             )?;
@@ -3872,7 +3909,7 @@ fn validate_peer_memory(cores: &[Core], peers: &[protobuf::wire::PeerMemory]) ->
 /// omitted, retries at `active = 1` (mirroring `size_caches` automatic concurrency step-down); if
 /// sizing still fails, reserves `u64::MAX` so doomed runs do not eagerly promote embeddings.
 #[allow(clippy::too_many_arguments)]
-fn unified_kv_priority_bytes(
+pub(super) fn unified_kv_priority_bytes(
     cores: &[Core],
     rank_integrated: &[bool],
     kv_cache_limit: KvCacheLimit,

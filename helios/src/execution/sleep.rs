@@ -22,6 +22,11 @@ pub enum SleepLevel {
 }
 
 impl SleepLevel {
+    /// Integrated ranks release weights from shared DRAM and reload them on wake.
+    pub fn for_memory_topology(any_integrated: bool) -> Self {
+        if any_integrated { Self::Level2 } else { Self::Level1 }
+    }
+
     pub fn from_u8(value: u8) -> Result<Self> {
         match value {
             1 => Ok(Self::Level1),

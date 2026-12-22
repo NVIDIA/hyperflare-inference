@@ -530,6 +530,15 @@ pub enum ResolvedKvLimit {
     },
 }
 
+/// The automatic unified mode retains its own minimum even with a concurrency ceiling.
+pub(super) fn effective_kv_mode(mode: KvCacheLimit, integrated: bool) -> KvCacheLimit {
+    match mode {
+        KvCacheLimit::Auto if integrated => KvCacheLimit::Concurrency,
+        KvCacheLimit::Auto => KvCacheLimit::Memory,
+        other => other,
+    }
+}
+
 /// Resolve `--kv-cache-limit` into concrete minimum floor and optional upper ceiling pages.
 ///
 /// Key invariant: on unified-memory GPUs, `KvCacheLimit::Auto` caps growth at
@@ -553,11 +562,7 @@ pub fn resolve_kv_cache_limit(
     if context == 0 || page_tokens == 0 {
         return Err("KV cache limit requires a positive context and page size".into());
     }
-    let effective_mode = match mode {
-        KvCacheLimit::Auto if integrated => KvCacheLimit::Concurrency,
-        KvCacheLimit::Auto => KvCacheLimit::Memory,
-        other => other,
-    };
+    let effective_mode = effective_kv_mode(mode, integrated);
     let is_unified_auto = mode == KvCacheLimit::Auto && integrated;
 
     if effective_mode == KvCacheLimit::Memory {
@@ -830,6 +835,8 @@ pub struct DiscreteHostMemoryRequest {
 /// Deterministic output of the discrete-GPU host-RAM waterfall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscreteHostMemoryPlan {
+    pub host_reserve_bytes: u64,
+    pub embedding_budget_bytes: u64,
     /// True when guarded `auto` (or explicit `ram`/`tokens`) spills KV to host VMM.
     pub kv_extend_active: bool,
     /// Host RAM bytes reserved across all local ranks for online host-VMM KV pages.
@@ -1000,6 +1007,8 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
     );
 
     DiscreteHostMemoryPlan {
+        host_reserve_bytes: os_reserve,
+        embedding_budget_bytes: general_for_embeddings,
         kv_extend_active,
         kv_extend_host_bytes,
         kv_extend_target_pages,

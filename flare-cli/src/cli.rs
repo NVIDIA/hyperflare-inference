@@ -43,6 +43,31 @@ pub struct Cli {
 pub enum Command {
     /// Serve a local core or download a prepared core from Hugging Face.
     Run(Box<Run>),
+    /// Preview single-host placement and memory for a local or cached core without serving.
+    #[command(
+        after_help = "Examples:\n  flare plan model.safetensors\n  flare plan MODEL --memory-limit 30G --json\n\nUses local and cached cores only. Publisher checks may contact the Hub unless --offline is set.\nGraph upload and host memory limits can change the final concurrency and cache sizes.",
+        mut_arg("hosts", |a| a.hide(true)),
+        mut_arg("api_key_file", |a| a.hide(true)),
+        mut_arg("video_dir", |a| a.hide(true)),
+        mut_arg("audio_voices_dir", |a| a.hide(true)),
+        mut_arg("no_advertise", |a| a.hide(true)),
+        mut_arg("bypass_performance_check", |a| a.hide(true)),
+        mut_arg("dangerously_approve_key", |a| a.hide(true)),
+        mut_arg("dangerously_accept_publisher", |a| a.hide(true)),
+        mut_arg("tensor_parallel", |a| a.value_name("N").help("Select a prepared tensor-parallel size.")),
+        mut_arg("publisher_keys", |a| a.help("Additional publisher verification profiles (JSON). Planning never grants execution trust.")),
+        mut_arg("core", |a| a
+            .required_unless_present(clap::builder::Resettable::Reset)
+            .required(true)
+            .help("Local core, MODEL[@VERSION], or cached Hugging Face repository.")),
+    )]
+    Plan {
+        #[command(flatten)]
+        run: Box<Run>,
+        /// Print the serving plan as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Download a prepared core from the hardware's Hugging Face revision.
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.

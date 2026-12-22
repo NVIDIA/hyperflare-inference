@@ -2069,7 +2069,7 @@ fn split_selector_rank(selector: &str) -> (&str, Option<u32>) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct HubOrigin {
+pub struct HubOrigin {
     pub repository: String,
     pub revision: String,
     pub commit: String,
@@ -2187,6 +2187,11 @@ pub struct InstalledHubCore {
 }
 
 impl InstalledHubCore {
+    /// The selector and resolved commit recorded for this installed version.
+    pub fn origin(&self) -> &HubOrigin {
+        &self.origin
+    }
+
     /// Read cached acquisition provenance for an inventory entry.
     pub fn read(
         store: &flare_helios::core::cache::Root,
