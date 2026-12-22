@@ -371,6 +371,10 @@ mod tests {
             ImageSettings::Radio {},
             ImageSettings::Glm {},
             ImageSettings::PaddedGrid {},
+            ImageSettings::LanczosPatchMerge(crate::frontend::images::LanczosPatchMergeImageSettings {
+                max_image_tokens: 4096, image_mean: [0.5; 3], image_std: [0.5; 3],
+                image_token: "image".into(), start_token: "start".into(), end_token: "end".into(),
+            }),
             ImageSettings::AreaBudget(crate::frontend::images::AreaBudgetImageSettings {
                 patch_size: 16,
                 pooling_kernel_size: 3,

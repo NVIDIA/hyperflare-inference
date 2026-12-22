@@ -629,6 +629,8 @@ pub(super) fn vision_json(
             Profile::Radio(_) => json!({"profile": "radio"}),
             Profile::PatchMerge(c) => json!({"profile": "patch_merge", "patch_size": c.patch_size,
                 "min_pixels": c.min_pixels, "max_pixels": c.max_pixels}),
+            Profile::LanczosPatchMerge(c) => json!({"profile": "lanczos_patch_merge",
+                "max_image_tokens": c.max_image_tokens}),
             Profile::AreaBudget(c) => json!({"profile": "area_budget", "patch_size": c.patch_size,
                 "pooling_kernel_size": c.pooling_kernel_size, "max_soft_tokens": c.max_soft_tokens}),
             Profile::MaxSidePatchMerge(c) => json!({"profile": "max_side_patch_merge", "patch_size": c.patch_size,

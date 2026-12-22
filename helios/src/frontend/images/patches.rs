@@ -80,6 +80,14 @@ impl PatchProcessor {
             .iter()
             .map(|image| self.geometry(image.width, image.height))
             .collect::<Result<_>>()?;
+        self.pack(images, geometry)
+    }
+
+    pub(super) fn pack(&self, images: &[RgbImage], geometry: Vec<ImageGeometry>) -> Result<ProcessedImages> {
+        self.limits.check_batch(images.len(), 0)?;
+        if images.len() != geometry.len() {
+            return Err("patch geometry count differs from image count".into());
+        }
         let total: usize = geometry
             .iter()
             .try_fold(0usize, |sum, image| sum.checked_add(image.patches))

@@ -472,6 +472,25 @@ require `image_tokens.span` whenever graphs bind `ImageLeftContext` or
 `ImageRightContext`, bound the maximum image envelope (`max_image_tokens + 2`)
 against `prefill_chunk_size` and `span.max_tokens`, and verify/cache any
 processor-declared envelope token strings against the loaded tokenizer IDs.
+For temporal merge-block RGB inputs, `PATCH_MERGE_IMAGE_PREPARATION` retains
+antialiased bicubic resizing and its minimum/maximum pixel-area grid rule.
+`LANCZOS_PATCH_MERGE_IMAGE_PREPARATION` selects antialiased Lanczos-3 with
+per-pass uint8 rounding and a token-budgeted grid: choose the floor/ceiling
+28-pixel grid nearest the source aspect ratio without exceeding
+`max_image_tokens`. Equal-distance grids follow 64-bit CPython 3.12's
+tuple-set order. Its `lanczos_patch_merge` settings contain
+`max_image_tokens`, three-channel `image_mean`/`image_std`, and the distinct
+`image_token`, `start_token` and `end_token` strings. Both profiles produce
+1,176-value temporal CHW patches in 2x2 merge-block order for the existing
+`Bracketed` layout; encoder-specific window ordering remains in captured graphs.
+
+The recipe chooses the profile when exporting, and records the corresponding
+`image_preparation` and settings in the signed core. `flare run CORE` uses that
+choice without a resize flag or per-request override. Different profiles have
+different prepared-image cache identities. Existing bicubic cores are unchanged;
+Lanczos cores require an engine that recognizes the distinct profile, so older
+readers reject them rather than silently applying bicubic preprocessing.
+
 For `RowBroken` vision cores, `MAX_SIDE_PATCH_MERGE` preparation resizes images
 within `max_image_size` on merge-block boundaries and packs CHW patches in
 spatial merge-block order (`patch_features` defaults to `588`), while
