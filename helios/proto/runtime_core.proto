@@ -553,6 +553,7 @@ enum ImagePreparationKind {
   PADDED_GRID_IMAGE_PREPARATION = 10;
   AREA_BUDGET_IMAGE_PREPARATION = 11;
   MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
+  LANCZOS_PATCH_MERGE_IMAGE_PREPARATION = 14;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -713,6 +714,7 @@ message ImageSettings {
     Empty padded_grid = 10;
     AreaBudgetImageSettings area_budget = 11;
     MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
+    LanczosPatchMergeImageSettings lanczos_patch_merge = 14;
   }
 }
 message MaxSidePatchMergeImageSettings {
@@ -734,6 +736,15 @@ message PatchMergeImageSettings {
   string image_token = 6;
   string start_token = 7;
   string end_token = 8;
+}
+// Token-budgeted grid selection and antialiased Lanczos-3 RGB resizing.
+message LanczosPatchMergeImageSettings {
+  uint64 max_image_tokens = 1;
+  repeated float image_mean = 2;
+  repeated float image_std = 3;
+  string image_token = 4;
+  string start_token = 5;
+  string end_token = 6;
 }
 message AreaBudgetImageSettings {
   uint32 patch_size = 1;

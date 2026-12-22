@@ -92,7 +92,7 @@ def test_image_processor_spec_rejects_unknown_profile_and_invalid_mimo_payload()
         ImageProcessorSpec(profile="unknown_profile")
     assert {
         "padded_grid", "glm", "radio", "moonvit", "deepseek_row_major",
-        "deepseek4", "qwen", "mimo", "area_budget", "max_side_patch_merge",
+        "deepseek4", "qwen", "mimo", "area_budget", "max_side_patch_merge", "lanczos_patch_merge",
     } == IMAGE_PROFILES
     bad_mimo = ImageProcessorSpec(
         profile="mimo",
@@ -105,3 +105,39 @@ def test_image_processor_spec_rejects_unknown_profile_and_invalid_mimo_payload()
     )
     with pytest.raises(ValueError, match="resize area"):
         image_settings({}, {}, bad_mimo)
+
+
+def lanczos_payload():
+    return {"max_image_tokens": 4096, "image_mean": [0.5] * 3, "image_std": [0.5] * 3,
+            "image_token": "<|patch|>", "start_token": "<|image_start|>", "end_token": "<|image_end|>"}
+
+
+def test_lanczos_profile_round_trips_the_distinct_wire_profile():
+    from google.protobuf.json_format import ParseDict
+    from ignition.preparation import runtime_core_pb2 as wire
+
+    payload = lanczos_payload()
+    settings = image_settings({}, {}, ImageProcessorSpec(
+        profile="lanczos_patch_merge", extract=lambda image, model: payload))
+    assert settings == {"lanczos_patch_merge": payload}
+    encoded = ParseDict(settings, wire.ImageSettings()).SerializeToString()
+    decoded = wire.ImageSettings.FromString(encoded)
+    assert decoded.WhichOneof("profile") == "lanczos_patch_merge"
+    assert decoded.lanczos_patch_merge.max_image_tokens == 4096
+    assert wire.PATCH_MERGE_IMAGE_PREPARATION == 9
+    assert wire.LANCZOS_PATCH_MERGE_IMAGE_PREPARATION == 14
+
+
+@pytest.mark.parametrize("key,value", [
+    ("max_image_tokens", 0), ("max_image_tokens", True), ("max_image_tokens", 2**64),
+    ("max_image_tokens", 2**64 - 1), ("image_mean", [2**2000] * 3),
+    ("image_mean", [float("nan")] * 3), ("image_mean", [1e39] * 3),
+    ("image_mean", [1e38] * 3), ("image_std", [0.0] * 3),
+    ("image_std", [1e-50] * 3), ("image_std", [1e-39] * 3),
+    ("start_token", ""), ("image_token", "<|image_end|>"), ("unknown", 1),
+])
+def test_lanczos_profile_rejects_invalid_preparation_metadata(key, value):
+    payload = {**lanczos_payload(), key: value}
+    spec = ImageProcessorSpec(profile="lanczos_patch_merge", extract=lambda image, model: payload)
+    with pytest.raises(ValueError):
+        image_settings({}, {}, spec)

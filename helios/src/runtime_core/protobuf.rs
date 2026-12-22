@@ -231,6 +231,11 @@ pub(super) fn frontend_settings_for(
                     "image_mean": config.image_mean, "image_std": config.image_std,
                     "image_token": config.image_token, "start_token": config.start_token, "end_token": config.end_token,
                 }}),
+                Profile::LanczosPatchMerge(config) => serde_json::json!({"lanczos_patch_merge": {
+                    "max_image_tokens": config.max_image_tokens,
+                    "image_mean": config.image_mean, "image_std": config.image_std,
+                    "image_token": config.image_token, "start_token": config.start_token, "end_token": config.end_token,
+                }}),
                 Profile::AreaBudget(config) => serde_json::json!({"area_budget": {
                     "patch_size": config.patch_size, "pooling_kernel_size": config.pooling_kernel_size,
                     "max_soft_tokens": config.max_soft_tokens,
@@ -769,6 +774,26 @@ pub(super) fn edge(value: wire::Edge) -> Result<Edge> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lanczos_image_profile_decodes_to_native_settings() {
+        use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
+        use prost::Message;
+        let value = wire::FrontendSettings {
+            eos_token_ids: vec![2], tokenizer: Some(wire::TokenizerSettings::default()),
+            image: Some(wire::ImageSettings {
+                profile: Some(wire::image_settings::Profile::LanczosPatchMerge(wire::LanczosPatchMergeImageSettings {
+                    max_image_tokens: 4096, image_mean: vec![0.5; 3], image_std: vec![0.5; 3],
+                    image_token: "image".into(), start_token: "start".into(), end_token: "end".into(),
+                })),
+            }), ..Default::default()
+        };
+        let decoded = wire::FrontendSettings::decode(value.encode_to_vec().as_slice()).unwrap();
+        let json = super::frontend_settings(decoded).unwrap();
+        let settings: ImageSettings = serde_json::from_value(json["image"].clone()).unwrap();
+        assert_eq!(settings.preparation_kind(), crate::model::contract::ImagePreparationKind::LanczosPatchMerge);
+        assert!(ImageProcessor::load(settings, ImageLimits::default()).is_ok());
+    }
+
     use super::*;
     use prost::Message;
 

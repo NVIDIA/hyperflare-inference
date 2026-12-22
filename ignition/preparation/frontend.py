@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
+import struct
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ IMAGE_PROFILES = frozenset({
     "mimo",
     "area_budget",
     "max_side_patch_merge",
+    "lanczos_patch_merge",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -182,6 +184,13 @@ def _validate_uint32(value: Any, name: str) -> int:
     return value
 
 
+def _float32(value):
+    try:
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+    except (OverflowError, struct.error) as error:
+        raise ValueError("unsupported image processor normalization") from error
+
+
 def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise ValueError("image settings payload must be a mapping")
@@ -229,6 +238,38 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
                     or (key == "image_std" and any(v <= 0 for v in values))):
                 raise ValueError(f"unsupported image processor {key}")
             result[key] = [float(v) for v in values]
+        return result
+    if profile == "lanczos_patch_merge":
+        if set(payload) != {"max_image_tokens", "image_mean", "image_std", "image_token", "start_token", "end_token"}:
+            raise ValueError("unsupported lanczos_patch_merge image payload fields")
+        cap = _validate_positive_int(payload["max_image_tokens"], "max_image_tokens")
+        if cap > (2**64 - 1) // (28 * 28):
+            raise ValueError("unsupported image processor max_image_tokens")
+        result = {"max_image_tokens": cap}
+        for key in ("image_mean", "image_std"):
+            values = payload[key]
+            if (not isinstance(values, (list, tuple)) or len(values) != 3
+                    or any(type(v) not in (int, float) for v in values)):
+                raise ValueError(f"unsupported image processor {key}")
+            try:
+                numbers = [float(v) for v in values]
+            except OverflowError as error:
+                raise ValueError(f"unsupported image processor {key}") from error
+            if any(not math.isfinite(v) for v in numbers) or (key == "image_std" and any(v <= 0 for v in numbers)):
+                raise ValueError(f"unsupported image processor {key}")
+            result[key] = numbers
+        for mean, std in zip(result["image_mean"], result["image_std"]):
+            m, scale = _float32(_float32(mean) * 255), _float32(_float32(std) * 255)
+            if not math.isfinite(m) or not math.isfinite(scale) or scale <= 0:
+                raise ValueError("unsupported image processor normalization")
+            if not all(math.isfinite(_float32((endpoint - m) / scale)) for endpoint in (0, 255)):
+                raise ValueError("unsupported image processor normalization")
+        for key in ("image_token", "start_token", "end_token"):
+            if not isinstance(payload[key], str) or not payload[key]:
+                raise ValueError(f"unsupported image processor {key}")
+            result[key] = payload[key]
+        if len({result[key] for key in ("image_token", "start_token", "end_token")}) != 3:
+            raise ValueError("Lanczos patch-merge image tokens must be distinct")
         return result
     if profile == "area_budget":
         expected_keys = {"patch_size", "pooling_kernel_size", "max_soft_tokens"}
