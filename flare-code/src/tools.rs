@@ -1588,20 +1588,27 @@ fn run_pty_command(
         let shell_bin = "/bin/sh";
 
         // Retry transient `EBUSY` (exit 32) from asynchronous kernel `ovl_put_super` teardown on
-        // back-to-back overlay mounts, and synchronously `umount` before leaving the namespace so
-        // `upperdir`/`workdir` locks are released before the next tool call starts.
+        // back-to-back overlay mounts, synchronously `umount` before leaving the namespace, and
+        // isolate each command in its own PID namespace (`--pid --fork --kill-child=SIGKILL`) so
+        // detached/backgrounded or timed-out descendants can never outlive the `shell` call and
+        // pin the `upperdir`/`workdir` overlay lock. Use a dedicated mount source name
+        // (`flare-code-ov`) so `mount(8)` never blames an unrelated host `overlay` mount on EBUSY.
         let ov_mount_fn = "ov_mount() { \
 _i=0; while :; do \
-_err=$(mount -t overlay overlay -o \"$1\" \"$2\" 2>&1) && return 0; \
+_err=$(mount -t overlay flare-code-ov -o \"$1\" \"$2\" 2>&1) && return 0; \
 _rc=$?; _i=$((_i + 1)); \
 if [ \"$_rc\" -ne 32 ] || [ \"$_i\" -ge 40 ]; then printf '%s\\n' \"$_err\" >&2; return \"$_rc\"; fi; \
 sleep 0.05; \
-done; }; ";
+done; }; \
+mount -t proc proc /proc 2>/dev/null || true; ";
 
         let mut c = CommandBuilder::new("unshare");
         c.arg("--user");
         c.arg("--map-root-user");
         c.arg("--mount");
+        c.arg("--pid");
+        c.arg("--fork");
+        c.arg("--kill-child=SIGKILL");
         c.arg("/bin/sh");
         c.arg("-c");
         if ov.read_only {

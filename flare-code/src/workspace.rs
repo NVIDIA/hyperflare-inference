@@ -1014,9 +1014,12 @@ impl OverlayfsBackend {
                     "--user",
                     "--map-root-user",
                     "--mount",
+                    "--pid",
+                    "--fork",
+                    "--kill-child=SIGKILL",
                     "/bin/sh",
                     "-c",
-                    "mount -t overlay overlay -o \"userxattr,lowerdir=$1,upperdir=$2,workdir=$3\" \"$4\" && mount --bind \"$4\" \"$1\"",
+                    "mount -t overlay flare-code-ov -o \"userxattr,lowerdir=$1,upperdir=$2,workdir=$3\" \"$4\" && mount --bind \"$4\" \"$1\"",
                     "--",
                 ])
                 .arg(&canonical)
@@ -2366,5 +2369,82 @@ mod tests {
             fs::read_link(repo.path().join("clash.link")).unwrap(),
             PathBuf::from("lib.rs")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn overlayfs_shell_reaps_backgrounded_and_timed_out_descendants_without_ebusy() {
+        let repo = TempDir::new().unwrap();
+        fs::write(repo.path().join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        let backend = OverlayfsBackend;
+        if OverlayfsBackend::is_available_for(repo.path()).is_err() {
+            return;
+        }
+        let logs = TempDir::new().unwrap();
+        let ws = backend.create_branch(repo.path(), 0).unwrap();
+        let mut exec = ws.tool_executor(logs.path().to_path_buf());
+
+        // 1. Backgrounded/detached child (`setsid ... &`) must be reaped when the shell exits so
+        // the next command on the same overlay does not hit `EBUSY`.
+        let bg = exec
+            .shell(
+                "bg-detach",
+                "(setsid sleep 300 >/dev/null 2>&1 &) && echo spawned",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!bg.is_error, "background spawn failed: {}", bg.content);
+        assert!(bg.content.contains("spawned"));
+
+        let after_bg = exec
+            .shell(
+                "after-bg",
+                "echo after-bg-ok && cat lib.rs",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(
+            !after_bg.is_error,
+            "remount after backgrounded child must not hit EBUSY: {}",
+            after_bg.content
+        );
+        assert!(after_bg.content.contains("after-bg-ok"));
+
+        // 2. Timed-out shell that spawned a detached child must also tear down its entire PID
+        // namespace (`--kill-child=SIGKILL`) without pinning the overlay lock.
+        let timed = exec
+            .shell(
+                "timeout-detach",
+                "(setsid sleep 300 >/dev/null 2>&1 &); sleep 30",
+                None,
+                Some(1),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(timed.is_error, "expected timeout error: {}", timed.content);
+
+        let after_timeout = exec
+            .shell(
+                "after-timeout",
+                "echo after-timeout-ok",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(
+            !after_timeout.is_error,
+            "remount after timed-out shell must not hit EBUSY: {}",
+            after_timeout.content
+        );
+        assert!(after_timeout.content.contains("after-timeout-ok"));
     }
 }
