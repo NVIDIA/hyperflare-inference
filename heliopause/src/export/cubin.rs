@@ -205,17 +205,27 @@ pub(crate) fn strip_global_source(symbol: &str, data: &[u8]) -> ExportResult<Vec
     Ok(result)
 }
 
+struct DebugStripPlan {
+    debug_sections: BTreeSet<usize>,
+    assert_redactions: Vec<(usize, Vec<u8>)>,
+    symbol_metadata_untouched: bool,
+}
+
 pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
     let elf = Elf::parse(image)?;
-    let mut debug = BTreeSet::new();
+    let plan = plan_strip_debug(image, &elf)?;
+    Ok(apply_strip_debug(image, &elf, &plan))
+}
+
+fn plan_strip_debug(image: &[u8], elf: &Elf<'_>) -> ExportResult<DebugStripPlan> {
+    let mut debug_sections = BTreeSet::new();
     for (i, s) in elf.sections.iter().enumerate() {
         let name = elf.string(elf.names, s.name)?;
         if is_debug_section(name) {
-            debug.insert(i);
+            debug_sections.insert(i);
         }
     }
-    let mut result = image.to_vec();
-    for &i in &debug {
+    for &i in &debug_sections {
         let s = &elf.sections[i];
         if (s.flags & SHF_ALLOC) != 0
             || s.offset
@@ -225,16 +235,16 @@ pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
             return Err(invalid("invalid or device-allocated cubin debug section"));
         }
         for (j, t) in elf.sections.iter().enumerate() {
-            if !debug.contains(&j)
+            if !debug_sections.contains(&j)
                 && !is_nobits_kind(t.kind)
                 && overlap(s.offset, s.size, t.offset, t.size)
             {
                 return Err(invalid("cubin debug section overlaps executable metadata"));
             }
         }
-        result[s.offset..s.offset + s.size].fill(0);
-        put(&mut result, elf.offset + i * 64 + 32, 0, 8);
     }
+    let mut redacted_sections = BTreeSet::new();
+    let mut assert_redactions = Vec::new();
     for (_, _, name, kind, index, value, size) in elf.symbols(true)? {
         if kind != 1
             || !name.starts_with(b"assertFile_")
@@ -254,9 +264,48 @@ pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
         elf.contents(index)?;
         let start = s.offset + value as usize;
         let clean = strip_global_source(std::str::from_utf8(name)?, &image[start..start + size])?;
-        result[start..start + size].copy_from_slice(&clean);
+        redacted_sections.insert(index);
+        assert_redactions.push((start, clean));
     }
-    Ok(result)
+    // `global_symbols_inner` reads `.shstrtab`, every `SHT_SYMTAB`, and each symtab's `.strtab`.
+    // When none of those sections is zeroed as debug data or overlapped by `assertFile_`
+    // redaction, reusing `elf` produces the same globals and pruned layout as re-parsing `clean`.
+    let touches = |sec_idx: usize| {
+        if debug_sections.contains(&sec_idx) || redacted_sections.contains(&sec_idx) {
+            return true;
+        }
+        let Some(target) = elf.sections.get(sec_idx) else {
+            return false;
+        };
+        redacted_sections.iter().any(|&redacted| {
+            let r = &elf.sections[redacted];
+            overlap(target.offset, target.size, r.offset, r.size)
+        })
+    };
+    let symbol_metadata_untouched = !touches(elf.names)
+        && elf
+            .sections
+            .iter()
+            .enumerate()
+            .all(|(i, s)| s.kind != SHT_SYMTAB || (!touches(i) && !touches(s.link)));
+    Ok(DebugStripPlan {
+        debug_sections,
+        assert_redactions,
+        symbol_metadata_untouched,
+    })
+}
+
+fn apply_strip_debug(image: &[u8], elf: &Elf<'_>, plan: &DebugStripPlan) -> Vec<u8> {
+    let mut result = image.to_vec();
+    for &i in &plan.debug_sections {
+        let s = &elf.sections[i];
+        result[s.offset..s.offset + s.size].fill(0);
+        put(&mut result, elf.offset + i * 64 + 32, 0, 8);
+    }
+    for (start, clean) in &plan.assert_redactions {
+        result[*start..*start + clean.len()].copy_from_slice(clean);
+    }
+    result
 }
 
 pub(crate) fn global_symbols(image: &[u8]) -> ExportResult<Vec<String>> {
@@ -1634,10 +1683,15 @@ fn emit_pruned_cubin(
     Ok(Some(out))
 }
 
-fn validate_symtab_entries(elf: &Elf<'_>, symtab_idx: usize) -> ExportResult<Vec<bool>> {
+fn validate_symtab_entries<'a>(
+    elf: &Elf<'a>,
+    symtab_idx: usize,
+    global_or_constant_secs: Option<&[bool]>,
+    mut raw_global_names: Option<&mut BTreeSet<&'a [u8]>>,
+) -> ExportResult<Vec<bool>> {
     let symtab = &elf.sections[symtab_idx];
     let strtab_idx = symtab.link;
-    if symtab.stride != 24 || symtab.size % 24 != 0 {
+    if strtab_idx == 0 || symtab.stride != 24 || symtab.size % 24 != 0 {
         return Err(invalid("pruned cubin has invalid symbol table geometry"));
     }
     let sym_bytes = elf.contents(symtab_idx)?;
@@ -1647,18 +1701,36 @@ fn validate_symtab_entries(elf: &Elf<'_>, symtab_idx: usize) -> ExportResult<Vec
         let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
         let st_info = chunk[4];
         let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
-        elf.string(strtab_idx, st_name)?;
+        let name = elf.string(strtab_idx, st_name)?;
         if st_shndx != 0 && st_shndx < SHN_LORESERVE && (st_shndx as usize) >= elf.sections.len() {
             return Err(invalid("pruned cubin symbol st_shndx out of bounds"));
         }
         if idx > 0 && st_name == 0 && (st_info & 0x0f) == 0 && st_shndx == 0 {
             zeroed_syms[idx] = true;
         }
+        if let (Some(sec_flags), Some(out)) = (global_or_constant_secs, raw_global_names.as_deref_mut()) {
+            let kind = st_info & 0x0f;
+            let st_size = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+            let shx = st_shndx as usize;
+            if kind == 1
+                && st_size != 0
+                && shx != 0
+                && shx < elf.sections.len()
+                && sec_flags[shx]
+            {
+                out.insert(name);
+            }
+        }
     }
     Ok(zeroed_syms)
 }
 
+#[cfg(test)]
 fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
+    validate_pruned_cubin_with_symbols(image).map(|_| ())
+}
+
+fn validate_pruned_cubin_with_symbols(image: &[u8]) -> ExportResult<Vec<String>> {
     let elf = Elf::parse(image)?;
     let phoff = number(image, 32, 8)? as usize;
     let phentsize = number(image, 54, 2)? as usize;
@@ -1713,8 +1785,11 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
     let mut symtab_idx = None;
     let mut merc_symtab_idx = None;
     let mut text_sections: BTreeMap<&[u8], usize> = BTreeMap::new();
+    let mut is_global_or_constant_sec = vec![false; elf.sections.len()];
     for (si, s) in elf.sections.iter().enumerate().skip(1) {
         let name = elf.string(elf.names, s.name)?;
+        is_global_or_constant_sec[si] =
+            name.starts_with(b".nv.global") || name.starts_with(b".nv.constant");
         if let Some(fn_name) = name.strip_prefix(b".text.") {
             text_sections.insert(fn_name, si);
         }
@@ -1766,9 +1841,15 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
 
     let symtab_idx =
         symtab_idx.ok_or_else(|| invalid("pruned cubin is missing a symbol table"))?;
-    let zeroed_syms = validate_symtab_entries(&elf, symtab_idx)?;
+    let mut raw_global_names: BTreeSet<&[u8]> = BTreeSet::new();
+    let zeroed_syms = validate_symtab_entries(
+        &elf,
+        symtab_idx,
+        Some(&is_global_or_constant_sec),
+        Some(&mut raw_global_names),
+    )?;
     let zeroed_merc_syms = match merc_symtab_idx {
-        Some(ms_idx) => Some(validate_symtab_entries(&elf, ms_idx)?),
+        Some(ms_idx) => Some(validate_symtab_entries(&elf, ms_idx, None, None)?),
         None => None,
     };
 
@@ -1841,7 +1922,84 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
         }
     }
 
-    Ok(())
+    raw_global_names
+        .into_iter()
+        .map(|name| Ok(std::str::from_utf8(name)?.to_owned()))
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrunedCubin {
+    pub(crate) image: Vec<u8>,
+    pub(crate) global_symbols: Vec<String>,
+}
+
+enum PruneOutcome {
+    Pruned(Vec<u8>),
+    Unchanged(Vec<String>),
+}
+
+/// Strip debug sections and assertion filenames, compact out unreferenced
+/// kernel sections when the cubin follows standard NVIDIA ELF64 layout (including
+/// Blackwell Mercury `.nv.merc.*`/`.nv.capmerc.*` sections), and return both the
+/// exported cubin and its post-prune `.nv.global*`/`.nv.constant*` `STT_OBJECT`
+/// symbol names without a separate ELF re-parse.
+///
+/// Standalone modules (`keep_functions` empty) and cubins with stripped section
+/// names, missing program headers, unrecognized Mercury sections, indirect-call
+/// metadata, prototype sections, or non-standard segment layouts are returned
+/// debug-stripped without structural pruning.
+pub(crate) fn strip_and_prune_with_symbols(
+    image: &[u8],
+    keep_functions: &BTreeSet<&str>,
+) -> ExportResult<PrunedCubin> {
+    let elf = Elf::parse(image)?;
+    let plan = plan_strip_debug(image, &elf)?;
+    if !keep_functions.is_empty()
+        && plan.assert_redactions.is_empty()
+        && plan.symbol_metadata_untouched
+    {
+        // Structural pruning drops all debug sections; when no `assertFile_` payload requires
+        // redaction, prune directly from `elf` without allocating an intermediate `image.to_vec()`.
+        if let Some(pruned) = try_prune_parsed_elf(&elf, keep_functions)? {
+            let global_symbols = validate_pruned_cubin_with_symbols(&pruned)?;
+            return Ok(PrunedCubin {
+                image: pruned,
+                global_symbols,
+            });
+        }
+        let clean = apply_strip_debug(image, &elf, &plan);
+        let global_symbols = elf.global_symbols_inner()?;
+        return Ok(PrunedCubin {
+            image: clean,
+            global_symbols,
+        });
+    }
+    let clean = apply_strip_debug(image, &elf, &plan);
+    if keep_functions.is_empty() {
+        let global_symbols = if plan.symbol_metadata_untouched {
+            elf.global_symbols_inner()?
+        } else {
+            global_symbols(&clean)?
+        };
+        return Ok(PrunedCubin {
+            image: clean,
+            global_symbols,
+        });
+    }
+    match try_prune_unused_kernels_or_globals(&clean, keep_functions)? {
+        PruneOutcome::Pruned(pruned) => {
+            let global_symbols = validate_pruned_cubin_with_symbols(&pruned)?;
+            Ok(PrunedCubin {
+                image: pruned,
+                global_symbols,
+            })
+        }
+        PruneOutcome::Unchanged(global_symbols) => Ok(PrunedCubin {
+            image: clean,
+            global_symbols,
+        }),
+    }
 }
 
 /// Strip debug sections and assertion filenames, then compact out unreferenced
@@ -1852,39 +2010,40 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
 /// names, missing program headers, unrecognized Mercury sections, indirect-call
 /// metadata, prototype sections, or non-standard segment layouts are returned
 /// debug-stripped without structural pruning.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn strip_and_prune(
     image: &[u8],
     keep_functions: &BTreeSet<&str>,
 ) -> ExportResult<Vec<u8>> {
-    let clean = strip_debug(image)?;
-    if keep_functions.is_empty() {
-        return Ok(clean);
-    }
-    match try_prune_unused_kernels(&clean, keep_functions)? {
-        Some(pruned) => {
-            validate_pruned_cubin(&pruned)?;
-            Ok(pruned)
-        }
-        None => Ok(clean),
-    }
+    Ok(strip_and_prune_with_symbols(image, keep_functions)?.image)
 }
 
-fn try_prune_unused_kernels(
-    image: &[u8],
+fn try_prune_parsed_elf(
+    elf: &Elf<'_>,
     keep_functions: &BTreeSet<&str>,
 ) -> ExportResult<Option<Vec<u8>>> {
+    if let Some(layout) = parse_prunable_layout(elf, keep_functions)?
+        && let Some(keep_text) = compute_reachable_text(elf, &layout)?
+        && let Some(pruned) = emit_pruned_cubin(elf, &layout, &keep_text)?
+    {
+        return Ok(Some(pruned));
+    }
+    Ok(None)
+}
+
+fn try_prune_unused_kernels_or_globals(
+    image: &[u8],
+    keep_functions: &BTreeSet<&str>,
+) -> ExportResult<PruneOutcome> {
     let elf = Elf::parse(image)?;
-    let Some(layout) = parse_prunable_layout(&elf, keep_functions)? else {
-        return Ok(None);
-    };
-    let Some(keep_text) = compute_reachable_text(&elf, &layout)? else {
-        return Ok(None);
-    };
-    emit_pruned_cubin(&elf, &layout, &keep_text)
+    if let Some(pruned) = try_prune_parsed_elf(&elf, keep_functions)? {
+        return Ok(PruneOutcome::Pruned(pruned));
+    }
+    Ok(PruneOutcome::Unchanged(elf.global_symbols_inner()?))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn cubin() -> Vec<u8> {
@@ -2017,6 +2176,8 @@ mod tests {
         direct_sentinel_first: bool,
         corrupt_live_info: bool,
         rw_nobits_align: Option<u64>,
+        dead_text_bytes: Option<usize>,
+        extra_symbols: Vec<(Vec<u8>, u8, u16, u64)>,
     }
 
     fn multi_kernel_cubin_with(opts: FixtureOptions) -> Vec<u8> {
@@ -2058,18 +2219,28 @@ mod tests {
         let sym_dead = add_st(b"dead_kernel");
         let sym_glob = add_st(b"shared_lut");
 
+        let dead_text_bytes = opts.dead_text_bytes.unwrap_or(4096);
         let mut symtab = vec![0u8; 24]; // sym 0 = NULL
         for (name_off, info, shndx, sz) in [
-            (sym_live, 0x12u8, 10u16, 64u64),   // sym 1
-            (sym_helper, 0x12u8, 11u16, 32u64), // sym 2
-            (sym_dead, 0x12u8, 12u16, 4096u64), // sym 3
-            (sym_glob, 0x11u8, 14u16, 16u64),   // sym 4
+            (sym_live, 0x12u8, 10u16, 64u64),                // sym 1
+            (sym_helper, 0x12u8, 11u16, 32u64),              // sym 2
+            (sym_dead, 0x12u8, 12u16, dead_text_bytes as u64), // sym 3
+            (sym_glob, 0x11u8, 14u16, 16u64),                // sym 4
         ] {
             let mut e = [0u8; 24];
             put(&mut e, 0, name_off as u64, 4);
             e[4] = info;
             put(&mut e, 6, shndx as u64, 2);
             put(&mut e, 16, sz, 8);
+            symtab.extend_from_slice(&e);
+        }
+        for (sym_name, info, shndx, sz) in &opts.extra_symbols {
+            let name_off = add_st(sym_name);
+            let mut e = [0u8; 24];
+            put(&mut e, 0, name_off as u64, 4);
+            e[4] = *info;
+            put(&mut e, 6, *shndx as u64, 2);
+            put(&mut e, 16, *sz, 8);
             symtab.extend_from_slice(&e);
         }
 
@@ -2151,7 +2322,7 @@ mod tests {
             vec![0xaa; 64],
             vec![0x11; 64],
             vec![0x22; 32],
-            vec![0xdd; 4096],
+            vec![0xdd; dead_text_bytes],
             vec![0xcc; 256],
             rw_payload,
             b"/tmp/private.cu\0".to_vec(),
@@ -3968,5 +4139,187 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
         }
 
         assert!(has_module_state_sections(b"not-an-elf").is_err());
+    }
+
+    pub(crate) fn test_prunable_multi_kernel_cubin(
+        dead_text_bytes: usize,
+        extra_global_name: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut extra_symbols = Vec::new();
+        if let Some(name) = extra_global_name {
+            extra_symbols.push((name.to_vec(), 0x11u8, 14u16, 8u64));
+        }
+        multi_kernel_cubin_with(FixtureOptions {
+            dead_text_bytes: Some(dead_text_bytes),
+            extra_symbols,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn test_prunable_bench_cubin(
+        dead_text_bytes: usize,
+        extra_sym_count: usize,
+    ) -> Vec<u8> {
+        let mut extra_symbols = Vec::with_capacity(extra_sym_count);
+        for i in 0..extra_sym_count {
+            let (shndx, info, sz) = if i % 8 == 0 {
+                (14u16, 0x11u8, 16u64) // live .nv.global STT_OBJECT
+            } else if i % 4 == 0 {
+                (13u16, 0x11u8, 8u64) // dead .nv.constant0.dead_kernel STT_OBJECT
+            } else {
+                (12u16, 0x12u8, 64u64) // dead .text.dead_kernel STT_FUNC
+            };
+            extra_symbols.push((format!("sym_bench_{i:04}").into_bytes(), info, shndx, sz));
+        }
+        multi_kernel_cubin_with(FixtureOptions {
+            dead_text_bytes: Some(dead_text_bytes),
+            extra_symbols,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn test_no_phdr_cubin() -> Vec<u8> {
+        cubin()
+    }
+
+    #[test]
+    fn strip_and_prune_with_symbols_matches_two_pass_across_all_paths() {
+        let keep_live = BTreeSet::from(["live_kernel"]);
+        let keep_empty: BTreeSet<&str> = BTreeSet::new();
+
+        // Standard pruned cubin with both live and dead per-kernel constant-bank STT_OBJECT
+        // symbols: pruning must drop `dead_const` along with `.nv.constant0.dead_kernel`,
+        // while standalone (`keep_functions` empty) retains all three symbols.
+        let with_const_syms = multi_kernel_cubin_with(FixtureOptions {
+            extra_symbols: vec![
+                (b"live_const".to_vec(), 0x11, 9, 8),
+                (b"dead_const".to_vec(), 0x11, 13, 8),
+                (b"zero_size_const".to_vec(), 0x11, 9, 0),
+                (b"non_object_const".to_vec(), 0x12, 9, 8),
+            ],
+            ..Default::default()
+        });
+        let standalone = strip_and_prune_with_symbols(&with_const_syms, &keep_empty).unwrap();
+        assert_eq!(standalone.image, strip_debug(&with_const_syms).unwrap());
+        assert_eq!(
+            standalone.global_symbols,
+            global_symbols(&standalone.image).unwrap()
+        );
+        assert_eq!(
+            standalone.global_symbols,
+            vec!["dead_const", "live_const", "shared_lut"]
+        );
+
+        let pruned = strip_and_prune_with_symbols(&with_const_syms, &keep_live).unwrap();
+        let clean_ref = strip_debug(&with_const_syms).unwrap();
+        let PruneOutcome::Pruned(two_pass_pruned) =
+            try_prune_unused_kernels_or_globals(&clean_ref, &keep_live).unwrap()
+        else {
+            panic!("expected structural pruning on standard fixture");
+        };
+        assert_eq!(pruned.image, two_pass_pruned);
+        assert_eq!(
+            pruned.global_symbols,
+            global_symbols(&pruned.image).unwrap()
+        );
+        assert_eq!(pruned.global_symbols, vec!["live_const", "shared_lut"]);
+
+        // Blackwell Mercury prunable cubins across all three reachability modes.
+        for mode in [
+            MercuryReachabilityMode::MercCallgraph,
+            MercuryReachabilityMode::MercExterns,
+            MercuryReachabilityMode::MercRela,
+        ] {
+            let merc = mercury_multi_kernel_cubin(mode);
+            let res = strip_and_prune_with_symbols(&merc, &keep_live).unwrap();
+            let clean_merc = strip_debug(&merc).unwrap();
+            let PruneOutcome::Pruned(two_pass_merc) =
+                try_prune_unused_kernels_or_globals(&clean_merc, &keep_live).unwrap()
+            else {
+                panic!("expected structural pruning on Mercury fixture");
+            };
+            assert_eq!(res.image, two_pass_merc);
+            assert_eq!(res.global_symbols, global_symbols(&res.image).unwrap());
+            assert_eq!(res.global_symbols, vec!["shared_lut"]);
+        }
+
+        // Fallback unpruned paths (non-empty `keep_functions` that bail out to `strip_debug`).
+        let no_phdr = cubin();
+        let fallback_no_phdr =
+            strip_and_prune_with_symbols(&no_phdr, &BTreeSet::from(["descriptive_kernel"]))
+                .unwrap();
+        assert_eq!(fallback_no_phdr.image, strip_debug(&no_phdr).unwrap());
+        assert_eq!(
+            fallback_no_phdr.global_symbols,
+            global_symbols(&fallback_no_phdr.image).unwrap()
+        );
+
+        let icall_fallback = multi_kernel_cubin_with(FixtureOptions {
+            extra_callgraph_pairs: vec![(0, 0xffff_fffd), (1, 2)],
+            ..Default::default()
+        });
+        let fallback_icall = strip_and_prune_with_symbols(&icall_fallback, &keep_live).unwrap();
+        assert_eq!(fallback_icall.image, strip_debug(&icall_fallback).unwrap());
+        assert_eq!(
+            fallback_icall.global_symbols,
+            global_symbols(&fallback_icall.image).unwrap()
+        );
+
+        // Embedded `assertFile_` symbol redaction on both unpruned and prunable multi-kernel
+        // cubins preserves redaction in the output image and exact global symbol parity.
+        let mut with_assert = cubin();
+        let sym_pos = with_assert
+            .windows(13)
+            .position(|w| w == b"weight_layout")
+            .unwrap();
+        with_assert[sym_pos..sym_pos + 13].copy_from_slice(b"assertFile_1\0");
+        let start = Elf::parse(&with_assert).unwrap().sections[5].offset;
+        with_assert[start..start + 8].copy_from_slice(b"/tmp/a\0\0");
+        let redacted = strip_and_prune_with_symbols(&with_assert, &keep_empty).unwrap();
+        assert_eq!(redacted.image, strip_debug(&with_assert).unwrap());
+        assert_eq!(
+            redacted.global_symbols,
+            global_symbols(&redacted.image).unwrap()
+        );
+        assert_eq!(
+            redacted.global_symbols,
+            vec![".nv.reservedSmem.offset0", "assertFile_1"]
+        );
+
+        let mut prunable_assert = multi_kernel_cubin_with(FixtureOptions {
+            extra_symbols: vec![(b"assertFile_2".to_vec(), 0x11, 14, 16)],
+            ..Default::default()
+        });
+        let glob_off = Elf::parse(&prunable_assert).unwrap().sections[14].offset;
+        prunable_assert[glob_off..glob_off + 16].copy_from_slice(b"/tmp/secret.cu\0\0");
+        let pruned_assert = strip_and_prune_with_symbols(&prunable_assert, &keep_live).unwrap();
+        assert!(pruned_assert.image.len() < prunable_assert.len() - 3000);
+        assert!(!pruned_assert.image.windows(9).any(|w| w == b"secret.cu"));
+        let pruned_assert_elf = Elf::parse(&pruned_assert.image).unwrap();
+        let pruned_glob_si = pruned_assert_elf
+            .sections
+            .iter()
+            .position(|s| {
+                pruned_assert_elf
+                    .string(pruned_assert_elf.names, s.name)
+                    .unwrap()
+                    == b".nv.global"
+            })
+            .unwrap();
+        assert_eq!(
+            &pruned_assert_elf.contents(pruned_glob_si).unwrap()[..7],
+            b"kernel\0"
+        );
+        assert_eq!(
+            pruned_assert.global_symbols,
+            global_symbols(&pruned_assert.image).unwrap()
+        );
+        assert_eq!(
+            pruned_assert.global_symbols,
+            vec!["assertFile_2", "shared_lut"]
+        );
+
+        // Invalid ELF fails cleanly.
+        assert!(strip_and_prune_with_symbols(b"not-an-elf", &keep_live).is_err());
     }
 }

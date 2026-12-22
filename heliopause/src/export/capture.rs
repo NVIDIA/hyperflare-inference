@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use helios_core::runtime_core::{
     CU_STREAM_MEM_OP_BARRIER, CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES,
@@ -3835,6 +3835,133 @@ fn deduplicate_discovered_modules(
     Ok((deduped_modules, deduped_bytes))
 }
 
+fn cubin_prune_workers(module_count: usize, local_ranks: usize) -> usize {
+    if module_count <= 1 {
+        return module_count;
+    }
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let per_rank = (available / local_ranks.max(1)).max(1);
+    per_rank.min(module_count)
+}
+
+fn prune_captured_modules(
+    modules: BTreeMap<String, Arc<[u8]>>,
+    keep_by_module: &HashMap<String, BTreeSet<String>>,
+    local_ranks: usize,
+) -> ExportResult<(BTreeMap<String, Arc<[u8]>>, HashMap<String, Vec<String>>)> {
+    let workers = cubin_prune_workers(modules.len(), local_ranks);
+    prune_captured_modules_with_workers(modules, keep_by_module, workers)
+}
+
+fn prune_captured_modules_with_workers(
+    modules: BTreeMap<String, Arc<[u8]>>,
+    keep_by_module: &HashMap<String, BTreeSet<String>>,
+    workers: usize,
+) -> ExportResult<(BTreeMap<String, Arc<[u8]>>, HashMap<String, Vec<String>>)> {
+    if modules.is_empty() {
+        return Ok((BTreeMap::new(), HashMap::new()));
+    }
+    let workers = workers.max(1).min(modules.len());
+    if workers == 1 {
+        let mut stripped_modules = BTreeMap::new();
+        let mut module_globals = HashMap::with_capacity(modules.len());
+        for (name, image) in modules {
+            let keep_functions: BTreeSet<&str> = keep_by_module
+                .get(&name)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let pruned = cubin::strip_and_prune_with_symbols(&image, &keep_functions)?;
+            stripped_modules.insert(name.clone(), Arc::from(pruned.image));
+            module_globals.insert(name, pruned.global_symbols);
+        }
+        return Ok((stripped_modules, module_globals));
+    }
+
+    let entries: Vec<(String, Arc<[u8]>)> = modules.into_iter().collect();
+    // Dispatch largest cubins first so a single fat library module does not tail-stall workers,
+    // while keeping original `BTreeMap` indices for deterministic output and error ordering.
+    let mut dispatch_order: Vec<usize> = (0..entries.len()).collect();
+    dispatch_order.sort_by(|&a, &b| {
+        entries[b]
+            .1
+            .len()
+            .cmp(&entries[a].1.len())
+            .then_with(|| a.cmp(&b))
+    });
+
+    let next_job = AtomicUsize::new(0);
+    let first_failed = AtomicUsize::new(usize::MAX);
+    let run_worker = || -> Vec<(usize, ExportResult<cubin::PrunedCubin>)> {
+        let mut local = Vec::new();
+        loop {
+            let job_pos = next_job.fetch_add(1, Ordering::Relaxed);
+            if job_pos >= dispatch_order.len() {
+                break;
+            }
+            let orig_idx = dispatch_order[job_pos];
+            // Only skip entries strictly after an already-observed failing key index; every
+            // entry at or before the minimum failing index still runs so the returned error is
+            // always the first failing module in `BTreeMap` key order.
+            if orig_idx > first_failed.load(Ordering::Acquire) {
+                continue;
+            }
+            let (name, image) = &entries[orig_idx];
+            let keep_functions: BTreeSet<&str> = keep_by_module
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let result = cubin::strip_and_prune_with_symbols(image, &keep_functions);
+            if result.is_err() {
+                first_failed.fetch_min(orig_idx, Ordering::AcqRel);
+            }
+            local.push((orig_idx, result));
+        }
+        local
+    };
+
+    let worker_batches = std::thread::scope(
+        |scope| -> ExportResult<Vec<Vec<(usize, ExportResult<cubin::PrunedCubin>)>>> {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 1..workers {
+                handles.push(scope.spawn(run_worker));
+            }
+            let mut batches = Vec::with_capacity(workers);
+            batches.push(run_worker());
+            for handle in handles {
+                batches.push(
+                    handle
+                        .join()
+                        .map_err(|_| invalid("cubin pruning worker panicked"))?,
+                );
+            }
+            Ok(batches)
+        },
+    )?;
+
+    let mut results: Vec<Option<ExportResult<cubin::PrunedCubin>>> =
+        (0..entries.len()).map(|_| None).collect();
+    for batch in worker_batches {
+        for (orig_idx, result) in batch {
+            results[orig_idx] = Some(result);
+        }
+    }
+
+    let mut stripped_modules = BTreeMap::new();
+    let mut module_globals = HashMap::with_capacity(entries.len());
+    for ((name, _), slot) in entries.into_iter().zip(results) {
+        let pruned = slot.ok_or_else(|| invalid("missing cubin pruning result"))??;
+        stripped_modules.insert(name.clone(), Arc::from(pruned.image));
+        module_globals.insert(name, pruned.global_symbols);
+    }
+    Ok((stripped_modules, module_globals))
+}
+
 pub(crate) fn capture_rank(
     request: &CaptureRequest,
     recorder: Option<&Recorder>,
@@ -4295,17 +4422,8 @@ pub(crate) fn capture_rank(
             .or_default()
             .insert(function.symbol.clone());
     }
-    let mut stripped_modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
-    for (name, image) in modules {
-        let keep_functions: BTreeSet<&str> = keep_by_module
-            .get(&name)
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
-        let exported = cubin::strip_and_prune(&image, &keep_functions)?;
-        stripped_modules.insert(name, Arc::from(exported));
-    }
+    let (mut stripped_modules, mut stripped_globals) =
+        prune_captured_modules(modules, &keep_by_module, local_ranks)?;
     let (post_prune_deduped_modules, post_prune_deduped_bytes) = deduplicate_discovered_modules(
         &discovered_modules,
         &mut stripped_modules,
@@ -4314,7 +4432,10 @@ pub(crate) fn capture_rank(
     )?;
     for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
-        let global_symbols = cubin::global_symbols(&exported)?;
+        let global_symbols = match stripped_globals.remove(&name) {
+            Some(symbols) => symbols,
+            None => cubin::global_symbols(&exported)?,
+        };
         let mut globals = Vec::new();
         let Some(kernel) = kernels.iter().find(|k| k.module == name) else {
             if !global_symbols.is_empty() {
@@ -8390,5 +8511,327 @@ mod tests {
         );
         assert!(device_reservation_range(0x800_0000_0000, 2 << 20, (1 << 30) + 1).is_err());
         assert!(device_reservation_range(u64::MAX - 16, 32, 2 << 20).is_err());
+    }
+
+    #[test]
+    fn cubin_prune_workers_bounds_by_modules_and_local_ranks() {
+        assert_eq!(cubin_prune_workers(0, 1), 0);
+        assert_eq!(cubin_prune_workers(1, 1), 1);
+        assert_eq!(cubin_prune_workers(1, 8), 1);
+        assert_eq!(cubin_prune_workers(100, usize::MAX), 1);
+        let single_rank = cubin_prune_workers(64, 1);
+        let four_ranks = cubin_prune_workers(64, 4);
+        assert!(single_rank >= 1 && single_rank <= 64);
+        assert!(four_ranks >= 1 && four_ranks <= single_rank);
+        assert!(cubin_prune_workers(2, 1) <= 2);
+        assert!(cubin_prune_workers(16, 0) >= 1);
+    }
+
+    #[test]
+    fn prune_captured_modules_matches_sequential_across_worker_counts_and_batch_sizes()
+    -> ExportResult<()> {
+        // 0 modules
+        let (empty_mods, empty_globals) =
+            prune_captured_modules_with_workers(BTreeMap::new(), &HashMap::new(), 4)?;
+        assert!(empty_mods.is_empty());
+        assert!(empty_globals.is_empty());
+
+        // 1 module
+        let single_img: Arc<[u8]> =
+            Arc::from(cubin::tests::test_prunable_multi_kernel_cubin(8192, Some(b"g_single")));
+        let mut single_keep = HashMap::new();
+        single_keep.insert("mod-0".to_owned(), BTreeSet::from(["live_kernel".to_owned()]));
+        let (single_mods, single_globals) = prune_captured_modules_with_workers(
+            BTreeMap::from([("mod-0".to_owned(), Arc::clone(&single_img))]),
+            &single_keep,
+            4,
+        )?;
+        let expected_single =
+            cubin::strip_and_prune(&single_img, &BTreeSet::from(["live_kernel"]))?;
+        assert_eq!(single_mods["mod-0"].as_ref(), expected_single.as_slice());
+        assert_eq!(
+            single_globals["mod-0"],
+            cubin::global_symbols(&expected_single)?
+        );
+
+        // Many mixed modules: prunable multi-kernel cubins with varying sizes (testing LPT
+        // dispatch), standalone modules (empty keep set), and no-PHDR fallback modules.
+        let mut modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        let mut keep_by_module: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for i in 0..24usize {
+            let name = format!("module-{i:02}");
+            let extra_sym = format!("extra_global_{i:02}");
+            let img = if i % 5 == 0 {
+                cubin::tests::test_no_phdr_cubin()
+            } else {
+                let dead_bytes = 2048 + ((i * 7) % 11) * 4096;
+                cubin::tests::test_prunable_multi_kernel_cubin(
+                    dead_bytes,
+                    Some(extra_sym.as_bytes()),
+                )
+            };
+            modules.insert(name.clone(), Arc::from(img));
+            if i % 4 != 0 {
+                let fn_name = if i % 5 == 0 {
+                    "descriptive_kernel"
+                } else {
+                    "live_kernel"
+                };
+                keep_by_module.insert(name, BTreeSet::from([fn_name.to_owned()]));
+            }
+        }
+
+        // Sequential ground truth via two-pass `strip_and_prune` + `global_symbols`.
+        let mut expected_mods: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut expected_globals: HashMap<String, Vec<String>> = HashMap::new();
+        for (name, img) in &modules {
+            let keep: BTreeSet<&str> = keep_by_module
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let exported = cubin::strip_and_prune(img, &keep)?;
+            let syms = cubin::global_symbols(&exported)?;
+            expected_mods.insert(name.clone(), exported);
+            expected_globals.insert(name.clone(), syms);
+        }
+
+        for workers in [1, 2, 4, 8] {
+            let (got_mods, got_globals) =
+                prune_captured_modules_with_workers(modules.clone(), &keep_by_module, workers)?;
+            let got_keys: Vec<&String> = got_mods.keys().collect();
+            let exp_keys: Vec<&String> = expected_mods.keys().collect();
+            assert_eq!(got_keys, exp_keys);
+            assert_eq!(got_globals, expected_globals);
+            for (name, exp_bytes) in &expected_mods {
+                assert_eq!(got_mods[name].as_ref(), exp_bytes.as_slice());
+            }
+        }
+
+        for local_ranks in [1, 4] {
+            let (got_mods, got_globals) =
+                prune_captured_modules(modules.clone(), &keep_by_module, local_ranks)?;
+            assert_eq!(got_globals, expected_globals);
+            for (name, exp_bytes) in &expected_mods {
+                assert_eq!(got_mods[name].as_ref(), exp_bytes.as_slice());
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn prune_captured_modules_returns_first_key_error_deterministically() {
+        let valid_small = Arc::<[u8]>::from(cubin::tests::test_prunable_multi_kernel_cubin(
+            2048,
+            Some(b"ok_small"),
+        ));
+        let valid_large = Arc::<[u8]>::from(cubin::tests::test_prunable_multi_kernel_cubin(
+            65536,
+            Some(b"ok_large"),
+        ));
+
+        // Distinct error #1 (earlier key, smaller image -> dispatched later under LPT):
+        // valid ELF64 magic with corrupted section header table.
+        let mut bad_shdr = vec![0u8; 64];
+        bad_shdr[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        let err_early = Arc::<[u8]>::from(bad_shdr);
+
+        // Distinct error #2 (later key, much larger image -> dispatched first under LPT):
+        // non-ELF bytes.
+        let err_late = Arc::<[u8]>::from(vec![0xffu8; 131_072]);
+
+        let mut modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        modules.insert("m00_ok".into(), Arc::clone(&valid_large));
+        modules.insert("m01_ok".into(), Arc::clone(&valid_small));
+        modules.insert("m02_early_err".into(), Arc::clone(&err_early));
+        modules.insert("m03_ok".into(), Arc::clone(&valid_large));
+        modules.insert("m04_late_err".into(), Arc::clone(&err_late));
+        modules.insert("m05_ok".into(), Arc::clone(&valid_small));
+
+        let mut keep_by_module: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for name in modules.keys() {
+            keep_by_module.insert(name.clone(), BTreeSet::from(["live_kernel".to_owned()]));
+        }
+
+        let expected_err =
+            prune_captured_modules_with_workers(modules.clone(), &keep_by_module, 1)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            expected_err.contains("invalid cubin ELF section table"),
+            "unexpected baseline error: {expected_err}"
+        );
+
+        // Single middle error case.
+        let mut single_err_mods = modules.clone();
+        single_err_mods.remove("m02_early_err");
+        let middle_err =
+            prune_captured_modules_with_workers(single_err_mods, &keep_by_module, 4)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            middle_err.contains("expected an ELF64 little-endian cubin"),
+            "unexpected middle error: {middle_err}"
+        );
+
+        // Multi-error determinism: even though `m04_late_err` is 2048x larger and dispatched
+        // before `m02_early_err`, parallel pruning must always return `m02_early_err`'s error.
+        for _ in 0..16 {
+            for workers in [2, 4, 8] {
+                let got_err =
+                    prune_captured_modules_with_workers(modules.clone(), &keep_by_module, workers)
+                        .unwrap_err()
+                        .to_string();
+                assert_eq!(got_err, expected_err);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "host-CPU synthetic cubin pruning benchmark; run with -- --ignored --nocapture"]
+    fn bench_prune_captured_modules_host_cpu() -> ExportResult<()> {
+        use std::time::Instant;
+
+        // Synthetic batch mimicking an export with 256 captured cubins:
+        // 240 medium kernel modules (128 KiB - 512 KiB, 256 symbols) plus 16 fat library
+        // modules (2 MiB - 4 MiB, 1024 symbols) to exercise LPT load balancing and symbol parsing.
+        let mut modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        let mut keep_by_module: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut total_input_bytes = 0usize;
+        for i in 0..256usize {
+            let name = format!("module-{i:03}");
+            let (dead_bytes, sym_count) = if i % 16 == 0 {
+                (2 * 1024 * 1024 + ((i / 16) % 3) * 1024 * 1024, 1024)
+            } else {
+                (128 * 1024 + (i % 4) * 128 * 1024, 256)
+            };
+            let img: Arc<[u8]> = Arc::from(cubin::tests::test_prunable_bench_cubin(
+                dead_bytes, sym_count,
+            ));
+            total_input_bytes += img.len();
+            modules.insert(name.clone(), img);
+            keep_by_module.insert(name, BTreeSet::from(["live_kernel".to_owned()]));
+        }
+
+        let run_seq_two_pass = || -> ExportResult<(BTreeMap<String, Arc<[u8]>>, HashMap<String, Vec<String>>)> {
+            let mut stripped = BTreeMap::new();
+            for (name, img) in modules.clone() {
+                let keep: BTreeSet<&str> = keep_by_module
+                    .get(&name)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                let exported = cubin::strip_and_prune(&img, &keep)?;
+                stripped.insert(name, Arc::from(exported));
+            }
+            let mut globals = HashMap::with_capacity(stripped.len());
+            for (name, exported) in &stripped {
+                globals.insert(name.clone(), cubin::global_symbols(exported)?);
+            }
+            Ok((stripped, globals))
+        };
+
+        // Warmup and exact output parity check across all modes.
+        let (base_mods, base_globals) = run_seq_two_pass()?;
+        let (s1_mods, s1_globals) =
+            prune_captured_modules_with_workers(modules.clone(), &keep_by_module, 1)?;
+        let (p1_mods, p1_globals) = prune_captured_modules(modules.clone(), &keep_by_module, 1)?;
+        let (p4_mods, p4_globals) = prune_captured_modules(modules.clone(), &keep_by_module, 4)?;
+        assert_eq!(base_globals, s1_globals);
+        assert_eq!(base_globals, p1_globals);
+        assert_eq!(base_globals, p4_globals);
+        for (name, exp) in &base_mods {
+            assert_eq!(s1_mods[name].as_ref(), exp.as_ref());
+            assert_eq!(p1_mods[name].as_ref(), exp.as_ref());
+            assert_eq!(p4_mods[name].as_ref(), exp.as_ref());
+        }
+
+        // Interleaved A/B/C/D / D/C/B/A rounds to eliminate thermal/boost drift.
+        const ROUNDS: usize = 6;
+        let mut seq_two_ms = Vec::with_capacity(ROUNDS);
+        let mut seq_one_ms = Vec::with_capacity(ROUNDS);
+        let mut par_r1_ms = Vec::with_capacity(ROUNDS);
+        let mut par_r4_ms = Vec::with_capacity(ROUNDS);
+        for round in 0..ROUNDS {
+            let order: [usize; 4] = if round % 2 == 0 {
+                [0, 1, 2, 3]
+            } else {
+                [3, 2, 1, 0]
+            };
+            for mode in order {
+                let t0 = Instant::now();
+                match mode {
+                    0 => {
+                        let out = std::hint::black_box(run_seq_two_pass()?);
+                        seq_two_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                        drop(out);
+                    }
+                    1 => {
+                        let out = std::hint::black_box(prune_captured_modules_with_workers(
+                            modules.clone(),
+                            &keep_by_module,
+                            1,
+                        )?);
+                        seq_one_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                        drop(out);
+                    }
+                    2 => {
+                        let out = std::hint::black_box(prune_captured_modules(
+                            modules.clone(),
+                            &keep_by_module,
+                            1,
+                        )?);
+                        par_r1_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                        drop(out);
+                    }
+                    _ => {
+                        let out = std::hint::black_box(prune_captured_modules(
+                            modules.clone(),
+                            &keep_by_module,
+                            4,
+                        )?);
+                        par_r4_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                        drop(out);
+                    }
+                }
+            }
+        }
+
+        let median = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2])
+        };
+        let m_seq_two = median(seq_two_ms);
+        let m_seq_one = median(seq_one_ms);
+        let m_par_r1 = median(par_r1_ms);
+        let m_par_r4 = median(par_r4_ms);
+        let w1 = cubin_prune_workers(modules.len(), 1);
+        let w4 = cubin_prune_workers(modules.len(), 4);
+        eprintln!(
+            "synthetic host-CPU cubin prune benchmark: {} modules, {:.2} MiB input ({} interleaved rounds)",
+            modules.len(),
+            total_input_bytes as f64 / (1024.0 * 1024.0),
+            ROUNDS
+        );
+        eprintln!("  seq_two_pass (baseline):                {m_seq_two:.2} ms");
+        eprintln!(
+            "  seq_single_pass (workers=1):            {m_seq_one:.2} ms (speedup {:.2}x, latency reduction {:.1}%)",
+            m_seq_two / m_seq_one,
+            (m_seq_two - m_seq_one) / m_seq_two * 100.0
+        );
+        eprintln!(
+            "  par_single_pass (local_ranks=1, w={w1:2}): {m_par_r1:.2} ms (speedup {:.2}x, latency reduction {:.1}%)",
+            m_seq_two / m_par_r1,
+            (m_seq_two - m_par_r1) / m_seq_two * 100.0
+        );
+        eprintln!(
+            "  par_single_pass (local_ranks=4, w={w4:2}): {m_par_r4:.2} ms (speedup {:.2}x, latency reduction {:.1}%)",
+            m_seq_two / m_par_r4,
+            (m_seq_two - m_par_r4) / m_seq_two * 100.0
+        );
+        Ok(())
     }
 }
