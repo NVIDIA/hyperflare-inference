@@ -189,8 +189,7 @@ cores that declare any `GraphContract.outputs` entry derive every output
 capability solely from those bindings. Discovery endpoints (`/v1/models`,
 `/v1/model/info`, `/api/show`), mDNS `protocols` advertisement, and HTTP route
 admission consume `CoreCapabilities` directly. Serving routes for
-`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and standalone diffusion `AUDIO_PCM_F32`
-(without a co-emitted `VIDEO_NV12_U8` track) are designed, not implemented.
+`IMAGE_PREVIEW_RGB_U8` and `VIDEO_RGB_U8` are designed, not implemented.
 
 ### Autoregressive speech and voice cloning
 
@@ -246,10 +245,11 @@ require a single conditioning pass, and undistilled classifier-free guidance
 inside the prepared `DIFFUSION_ENCODE` graph rather than extending the runtime
 ABI with CFG-only negative inputs. Each `DIFFUSION_DECODE` graph sets
 `token_capacity` to its latent `patch_tokens` matching the corresponding
-`DIFFUSION_DENOISE` graph and declares either an image output (`IMAGE_RGB_U8`
-or `IMAGE_RGBA_U8`) or a video output (`VIDEO_NV12_U8`, optionally paired with
-a co-emitted `AUDIO_PCM_F32` buffer on the same decode graph) as
-`OutputBinding` entries matched 1:1 by `ExecutionGraph.output_bindings`. All
+`DIFFUSION_DENOISE` graph and declares an image output (`IMAGE_RGB_U8` or
+`IMAGE_RGBA_U8`), a video output (`VIDEO_NV12_U8`, optionally paired with a
+co-emitted `AUDIO_PCM_F32` buffer on the same decode graph), or a standalone
+audio output (`AUDIO_PCM_F32`, served on `/v1/audio/speech`) as `OutputBinding`
+entries matched 1:1 by `ExecutionGraph.output_bindings`. All
 stochastic noise generation, schedule arithmetic, classifier-free guidance,
 sampler updates, and RGB or BT.709 limited-range NV12 uint8 conversion execute
 inside captured CUDA graphs. For `VIDEO_NV12_U8` (`rank_zero_only = true`),

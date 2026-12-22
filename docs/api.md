@@ -1116,9 +1116,11 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
 
 ## Audio speech
 
-Enabled on autoregressive cores whose `CoreCapabilities::serves_audio_speech()`
-is true (declaring at least one streaming `AUDIO_PCM_F32` output on a
-non-diffusion graph). Speech-capable cores advertise `"/v1/audio/speech"` and
+Enabled on cores whose `CoreCapabilities::serves_audio_speech()` is true:
+either autoregressive cores declaring at least one streaming `AUDIO_PCM_F32`
+output on a non-diffusion graph, or diffusion cores declaring a standalone
+`AUDIO_PCM_F32` output on `DIFFUSION_DECODE` (without a co-emitted
+`VIDEO_NV12_U8` track). Speech-capable cores advertise `"/v1/audio/speech"` and
 `"/v1/audio/voices"` in `model_info.supported_endpoints`, `"audio_speech"` in
 Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
 
@@ -1129,18 +1131,29 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   `X-Audio-Sample-Rate` and `X-Audio-Channels` headers. Setting `stream: true`
   with `stream_format: "audio"` (default) streams chunked binary audio; setting
   `stream_format: "sse"` streams `speech.audio.delta` (base64 audio chunks)
-  followed by `speech.audio.done` (with token usage) or `error`. `language`
-  values are validated against `FrontendContract.speech.languages` (rejected
-  with HTTP 400 when unknown). Voice conditioning uses reference audio via
-  `AUDIO_ENCODE` and `AudioInputCapacity`: callers pass either inline
-  base64/data-URI `ref_audio` or a registered `voice` (by generated ID or
-  user-chosen name, or `{"id": "..."}`) stored under `--audio-voices-dir`; the
-  two cannot be combined, and `AUDIO_ENCODE`-enabled cores require one of them.
-  `instructions`, `ref_text`, and non-unit `speed` (when the core declares no
-  `"speed"` core parameter) return HTTP 400 when unsupported. Sampling
-  parameters are clamped to core-declared ranges; `max_tokens: 0` is rejected.
-  Prefix-cache keys isolate requests by `language_index` and a SHA-256 digest
-  of the prepared `audio_reference` PCM.
+  followed by `speech.audio.done` (with token usage) or `error`. On
+  autoregressive cores, `language` values are validated against
+  `FrontendContract.speech.languages` (rejected with HTTP 400 when unknown);
+  voice conditioning uses reference audio via `AUDIO_ENCODE` and
+  `AudioInputCapacity` (inline base64/data-URI `ref_audio` or registered
+  `voice`, mutually exclusive and required when `AUDIO_ENCODE` is enabled);
+  sampling parameters are clamped to core-declared ranges (`max_tokens: 0` is
+  rejected); and prefix-cache keys isolate requests by `language_index` and a
+  SHA-256 digest of the prepared `audio_reference` PCM. On standalone diffusion
+  `AUDIO_PCM_F32` cores, requests run the core's `DIFFUSION_ENCODE` ->
+  `DIFFUSION_DENOISE` (`default_steps`) -> `DIFFUSION_DECODE` schedule with
+  optional `seed` (defaulting to OS entropy) and `core_parameters` (including
+  `"speed"` when declared; conflicting top-level `speed` and
+  `core_parameters.speed` or unknown/non-finite `core_parameters` return HTTP
+  400), delivering the decoded buffer in one shot or as a single streamed/SSE
+  payload; autoregressive-only parameters (`temperature`, `top_p`, `top_k`,
+  `repetition_penalty`, `max_tokens`), `language`, `instructions`, `ref_audio`,
+  `ref_text`, and `voice` return HTTP 400, and non-unit `speed` returns HTTP 400
+  when the core declares no `"speed"` core parameter. On standalone diffusion
+  audio cores without an autoregressive streaming audio output,
+  `GET /v1/audio/voices` reports `voice_cloning: false`,
+  `supports_instructions: false`, `supports_ref_text: false`, and empty
+  `languages`/`default_language`, and `POST /v1/audio/voices` returns HTTP 400.
 - **`GET /v1/audio/voices`, `POST /v1/audio/voices`, and
   `DELETE /v1/audio/voices/{id}`.** `GET` returns registered reference `voices`
   (stored under `--audio-voices-dir`), `languages`, `default_language`,

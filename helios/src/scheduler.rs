@@ -6365,6 +6365,7 @@ mod tail_balance_tests {
             default_steps: 4,
             default_resolution: 0,
             default_video_resolution: None,
+            default_audio_resolution: None,
             encode_graphs: vec![diffusion::DiffusionGraphEntry {
                 graph_index: 100,
                 kind: GraphKind::DiffusionEncode,

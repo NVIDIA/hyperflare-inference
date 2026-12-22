@@ -349,8 +349,7 @@
     and `helios/src/server/{runtime,diffusion_runtime}.rs`. Close when verified
     end-to-end on physical multi-host RoCE hardware.
 
-[ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
-    standalone `AUDIO_PCM_F32` (without a co-emitted `VIDEO_NV12_U8` track).
+[ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8` and `VIDEO_RGB_U8`.
     Close each modality when implemented, covered by scheduler/API and
     lifecycle tests, and the corresponding `designed, not implemented` marker
     in helios/model-contract.md is removed.
