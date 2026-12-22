@@ -83,6 +83,9 @@ pub(super) struct PreparedInference {
 impl PreparedInference {
     pub(super) fn clone_for_choice(&self, seed: u64, omit_prompt_logprobs: bool) -> Self {
         let mut prompt = self.prompt.clone();
+        crate::frontend::images::PreparedImageInput::fork_video_clip_windows(
+            &mut prompt.conditioned_inputs,
+        );
         prompt.sampling.seed = seed;
         if omit_prompt_logprobs {
             prompt.prompt_logprobs = false;
@@ -294,6 +297,9 @@ fn prepare_inference_inner(
     }
     let object = &object;
     let structured = opts.constraint.is_some();
+    if let super::inference::Input::Conversation(messages) = &request.input {
+        validate_media_parts(messages, processor)?;
+    }
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
     let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
@@ -494,6 +500,22 @@ fn prepare_inference_inner(
         }
     };
     let mut message_boundaries = rendered.message_boundaries.clone();
+    let media_conditioned_ends: Vec<usize> = {
+        let mut cursor = 0usize;
+        images
+            .iter()
+            .map(|input| {
+                let count = match &input.source {
+                    crate::frontend::images::ImageSource::VideoClip(_) => {
+                        usize::try_from(input.description.geometry.grid_thw[0]).unwrap_or(1)
+                    }
+                    _ => 1,
+                };
+                cursor += count;
+                cursor - 1
+            })
+            .collect()
+    };
     let crate::model::PreparedInput {
         tokens,
         token_expansions,
@@ -514,8 +536,12 @@ fn prepare_inference_inner(
     }
     if !rendered.image_checkpoint_hints.is_empty() {
         for &index in &rendered.image_checkpoint_hints {
-            let image = conditioned_inputs
+            let conditioned_index = media_conditioned_ends
                 .get(index)
+                .copied()
+                .ok_or("image checkpoint hint has no prepared image")?;
+            let image = conditioned_inputs
+                .get(conditioned_index)
                 .ok_or("image checkpoint hint has no prepared image")?;
             if image.token_span.end < tokens.len() {
                 message_boundaries.push(image.token_span.end);
@@ -1689,12 +1715,465 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn video_data_url_parsing_admission_and_per_chunk_materialization() {
+        use crate::frontend::images::video::{
+            VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings, VideoSeekPlan,
+            VideoTrackProbe,
+        };
+        use crate::frontend::images::{
+            ImageLimits, ImageSettings, QwenImageSettings, RgbImage, packing,
+        };
+        use crate::frontend::{Asset, Frontend, FrontendAssets};
+        use crate::model::VisionCapabilities;
+        use crate::model::contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout};
+        use crate::scheduler::RequestHandle;
+        use crate::server::inference::{Message, Part, Role};
+        use sha2::{Digest, Sha256};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct StubVideoDecoder {
+            frames: usize,
+            width: usize,
+            height: usize,
+            decode_calls: AtomicUsize,
+            undrained: AtomicBool,
+        }
+
+        impl StubVideoDecoder {
+            fn new(frames: usize, width: usize, height: usize) -> Self {
+                Self {
+                    frames,
+                    width,
+                    height,
+                    decode_calls: AtomicUsize::new(0),
+                    undrained: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl VideoDecoder for StubVideoDecoder {
+            fn probe_mp4(
+                &self,
+                _bytes: &[u8],
+                video: &VideoConfig,
+                _limits: ImageLimits,
+            ) -> Result<VideoTrackProbe> {
+                let chunks = self.frames.div_ceil(video.chunk_frames);
+                Ok(VideoTrackProbe {
+                    width: self.width,
+                    height: self.height,
+                    chunk_timestamps_ms: (0..chunks).map(|c| (c as u64) * 1000 + 250).collect(),
+                    seek_plan: VideoSeekPlan {
+                        sample_count: self.frames,
+                        keep_indices: (0..self.frames).collect(),
+                        closed_gop_keyframes: vec![0],
+                    },
+                })
+            }
+
+            fn decode_mp4_window(
+                &self,
+                _bytes: &[u8],
+                _video: &VideoConfig,
+                _limits: ImageLimits,
+                _seek_plan: &VideoSeekPlan,
+                _expected_src_width: usize,
+                _expected_src_height: usize,
+                _target_width: usize,
+                _target_height: usize,
+                start_frame: usize,
+                _min_needed: usize,
+                max_keep: usize,
+            ) -> Result<Vec<Arc<RgbImage>>> {
+                self.decode_calls.fetch_add(1, Ordering::Relaxed);
+                let end = (start_frame + max_keep).min(self.frames);
+                let mut frames = Vec::with_capacity(end.saturating_sub(start_frame));
+                for idx in start_frame..end {
+                    let v = (idx as u8).saturating_mul(40).saturating_add(10);
+                    frames.push(Arc::new(
+                        RgbImage::new(
+                            self.width,
+                            self.height,
+                            vec![v; self.width * self.height * 3],
+                        )
+                        .unwrap(),
+                    ));
+                }
+                Ok(frames)
+            }
+
+            fn is_undrained(&self) -> bool {
+                self.undrained.load(Ordering::Acquire)
+            }
+        }
+
+        // Build a minimal Qwen-style frontend with image/video/vision special tokens.
+        let root = std::env::temp_dir().join(format!("flare-req-video-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(model);
+        tok.add_special_tokens(
+            [
+                "<|image_pad|>",
+                "<|video_pad|>",
+                "<|vision_start|>",
+                "<|vision_end|>",
+            ]
+            .map(|text| tokenizers::AddedToken::from(text, true)),
+        )
+        .unwrap();
+        let image_id = tok.token_to_id("<|image_pad|>").unwrap();
+        let video_id = tok.token_to_id("<|video_pad|>").unwrap();
+        let start_id = tok.token_to_id("<|vision_start|>").unwrap();
+        let end_id = tok.token_to_id("<|vision_end|>").unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let template = b"{% for m in messages %}{% mark %}{% if m.content is iterable and m.content is not string %}{% for p in m.content %}{% if p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% elif p.type == 'video' %}<|vision_start|><|video_pad|><|vision_end|>{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% else %}{{ m.content }}{% endif %}{% endfor %}";
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", template)),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Video data URL parsing (case-insensitive, optional params, strict MP4 + base64).
+        assert_eq!(parse_video_data_url("data:video/mp4;base64,AA=="), Some("AA=="));
+        assert_eq!(
+            parse_video_data_url("DATA:VIDEO/MP4;CHARSET=BINARY;BASE64,AA=="),
+            Some("AA==")
+        );
+        for bad in [
+            "https://example.com/clip.mp4",
+            "data:video/webm;base64,AA==",
+            "data:image/png;base64,AA==",
+            "data:video/mp4,AA==",
+            "data:video/mp4;base64;extra=1,AA==",
+        ] {
+            assert_eq!(parse_video_data_url(bad), None, "expected None for {bad:?}");
+        }
+
+        let qwen_settings = QwenImageSettings {
+            min_pixels: 4096,
+            max_pixels: 65536,
+            position_side: 48,
+            image_token_id: image_id,
+            video_token_id: video_id,
+        };
+        let video_settings = VideoInputSettings {
+            fps: 2.0,
+            min_frames: 4,
+            max_frames: 768,
+            min_pixels: 4096,
+            max_pixels: 65536,
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            framing: VideoFramingKind::TimestampedBracketed,
+        };
+        let limits = ImageLimits {
+            max_images: 4,
+            max_patches_per_image: 1024,
+            max_total_patches: 1024,
+            patches_per_feature: 4,
+            ..ImageLimits::default()
+        };
+        let video_url = "data:video/mp4;base64,AAAAIGZ0eXBpc29t".to_string();
+        let img_url = png_data_url(64, 64);
+
+        // 2. Reject video on model without video settings, missing NVDEC decoder, undrained decoder, and non-MP4 URLs.
+        let deepseek =
+            ImageProcessor::load(ImageSettings::Deepseek4 {}, limits.clone()).unwrap();
+        let video_msg = vec![Message {
+            role: Role::User,
+            parts: vec![Part::Video(video_url.clone())],
+            phase: None,
+        }];
+        let err = validate_media_parts(&video_msg, Some(&deepseek))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not support video"), "{err}");
+
+        let qwen_no_nvdec =
+            ImageProcessor::load(ImageSettings::Qwen(qwen_settings.clone()), limits.clone())
+                .unwrap()
+                .with_video_settings(Some(video_settings))
+                .unwrap();
+        let err = validate_media_parts(&video_msg, Some(&qwen_no_nvdec))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NVDEC"), "{err}");
+
+        let undrained_stub = Arc::new(StubVideoDecoder::new(4, 64, 64));
+        undrained_stub.undrained.store(true, Ordering::Release);
+        let qwen_undrained = qwen_no_nvdec
+            .clone()
+            .with_test_video_decoder(undrained_stub);
+        assert!(matches!(
+            validate_media_parts(&video_msg, Some(&qwen_undrained)),
+            Err(Error::Admission(AdmissionError::Unavailable(_)))
+        ));
+        assert!(matches!(
+            describe_images(&[video_url.clone()], Some(&qwen_undrained), None),
+            Err(Error::Admission(AdmissionError::Unavailable(_)))
+        ));
+
+        let main_stub = Arc::new(StubVideoDecoder::new(4, 64, 64));
+        let qwen_with_stub = Arc::new(qwen_no_nvdec.with_test_video_decoder(main_stub.clone()));
+        let remote_msg = vec![Message {
+            role: Role::User,
+            parts: vec![Part::Video("https://example.com/clip.mp4".into())],
+            phase: None,
+        }];
+        let err = validate_media_parts(&remote_msg, Some(qwen_with_stub.as_ref()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("data:video/mp4"), "{err}");
+
+        // 3. End-to-end mixed image + video: describe (zero NVDEC!) -> render -> prepare_image_inputs -> materialize -> pack.
+        let mixed_msg = vec![Message {
+            role: Role::User,
+            parts: vec![
+                Part::Image(img_url.clone()),
+                Part::Video(video_url.clone()),
+                Part::Text("describe".into()),
+            ],
+            phase: None,
+        }];
+        validate_media_parts(&mixed_msg, Some(qwen_with_stub.as_ref())).unwrap();
+        let described = describe_images(
+            &[img_url, video_url.clone()],
+            Some(qwen_with_stub.as_ref()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            main_stub.decode_calls.load(Ordering::Relaxed),
+            0,
+            "admission describe_images must not invoke NVDEC decode"
+        );
+        assert_eq!(described.len(), 2);
+        assert_eq!(described[0].description.geometry.grid_thw, [1, 4, 4]);
+        assert_eq!(described[1].description.geometry.grid_thw, [2, 4, 4]);
+        assert_eq!(described[1].description.video_chunk_timestamps_ms, vec![250, 1250]);
+
+        let rendered_msgs = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "video"},
+                    {"type": "text", "text": "describe"},
+                ]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "ok",
+            }),
+        ];
+        let rendered = frontend
+            .render_chat(&rendered_msgs, &serde_json::Map::new())
+            .unwrap();
+
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        config.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+        config.contract.frontend.position_dimensions = 3;
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: image_id,
+            video_feature_token: Some(video_id),
+            span: None,
+        });
+        config.contract.vision = VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 256,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256, 1024],
+            patch_features: 0,
+        };
+
+        let prepared = crate::model::prepare_image_inputs(
+            &config,
+            &frontend,
+            Some(qwen_with_stub.as_ref()),
+            &rendered,
+            described,
+        )
+        .unwrap();
+        // Verify chat-templated video absorbs outer `<|vision_start|>`/`<|vision_end|>` delimiters:
+        // 1 image + 2 temporal pairs = exactly 3 vision_start and 3 vision_end tokens, with no
+        // duplicated adjacent delimiters.
+        assert_eq!(
+            prepared.tokens.iter().filter(|&&t| t == start_id).count(),
+            3
+        );
+        assert_eq!(
+            prepared.tokens.iter().filter(|&&t| t == end_id).count(),
+            3
+        );
+        assert!(
+            !prepared
+                .tokens
+                .windows(2)
+                .any(|w| (w[0] == start_id && w[1] == start_id) || (w[0] == end_id && w[1] == end_id)),
+            "spurious duplicate vision delimiters in {:?}",
+            prepared.tokens
+        );
+        // Verify message boundary shift lands exactly on the start of the assistant message `"ok"`.
+        let mut shifted_boundaries = rendered.message_boundaries.clone();
+        let mut expansions = prepared.token_expansions.iter().peekable();
+        let mut additional = 0usize;
+        for boundary in &mut shifted_boundaries {
+            let orig = *boundary;
+            while let Some(&&(idx, count)) = expansions.peek() {
+                if idx >= orig {
+                    break;
+                }
+                additional += count;
+                expansions.next();
+            }
+            *boundary += additional;
+        }
+        let assistant_boundary = *shifted_boundaries.last().unwrap();
+        assert_eq!(
+            &prepared.tokens[assistant_boundary..],
+            frontend.encode("ok", false).unwrap().as_slice()
+        );
+
+        // 1 image + 2 temporal pairs = 3 conditioned vision inputs, each grid_thw = [1, 4, 4].
+        assert_eq!(prepared.conditioned_inputs.len(), 3);
+        let mut feature_offset = 0;
+        let handle = RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        for item in &prepared.conditioned_inputs {
+            assert_eq!(item.geometry.grid_thw, [1, 4, 4]);
+            assert_eq!(item.geometry.patches, 16);
+            assert_eq!(item.geometry.tokens, 4);
+            let processed = item.materialize().unwrap();
+            let batch = packing::prepare(&config, handle, &processed, 0, feature_offset).unwrap();
+            assert!(!batch.uploads().is_empty());
+            feature_offset += item.geometry.tokens;
+        }
+        assert_eq!(feature_offset, 12);
+        // Verify feature indices align with both image_id and video_id placeholders.
+        let visual_tokens: Vec<u32> = prepared
+            .tokens
+            .iter()
+            .zip(&prepared.data.vision_token_indices)
+            .filter_map(|(&tok, &idx)| (idx >= 0).then_some(tok))
+            .collect();
+        assert_eq!(visual_tokens.len(), 12);
+        assert_eq!(visual_tokens.iter().filter(|&&t| t == image_id).count(), 4);
+        assert_eq!(visual_tokens.iter().filter(|&&t| t == video_id).count(), 8);
+
+        // 4. Patch budget overrun rejects oversized clip from metadata probe with ZERO NVDEC decodes.
+        let tight_limits = ImageLimits {
+            max_images: 4,
+            max_patches_per_image: 16,
+            max_total_patches: 24,
+            patches_per_feature: 4,
+            ..ImageLimits::default()
+        };
+        let tight_stub = Arc::new(StubVideoDecoder::new(4, 64, 64));
+        let tight_processor =
+            ImageProcessor::load(ImageSettings::Qwen(qwen_settings), tight_limits)
+                .unwrap()
+                .with_video_settings(Some(video_settings))
+                .unwrap()
+                .with_test_video_decoder(tight_stub.clone());
+        let budget_err = describe_images(&[video_url.clone(), video_url], Some(&tight_processor), None)
+            .unwrap_err()
+            .to_string();
+        assert!(budget_err.contains("patch"), "{budget_err}");
+        assert_eq!(
+            tight_stub.decode_calls.load(Ordering::Relaxed),
+            0,
+            "over-budget videos must be rejected from metadata probe without invoking NVDEC decode"
+        );
+
+        // 5. `PreparedInference::clone_for_choice` decouples mutable `VideoClipSource` windows
+        // across choices while keeping chunks of the same clip linked within each choice.
+        let base_inference = PreparedInference {
+            prompt: Prompt {
+                tokens: prepared.tokens.clone(),
+                message_boundaries: Vec::new(),
+                data: prepared.data.clone(),
+                conditioned_inputs: prepared.conditioned_inputs.clone(),
+                conditioning: prepared.conditioning.clone(),
+                sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
+                max_new_tokens: 16,
+                reasoning_cut: None,
+                stop_sequences: Vec::new(),
+                stop_strings: Vec::new(),
+                grammar: None,
+                tml_guard: None,
+                ignore_eos: false,
+                cache_salt: None,
+                cache_write_policy: Default::default(),
+                logprobs: false,
+                logprob_token_ids: Vec::new(),
+                prompt_logprobs: true,
+                prefill_only: false,
+                preserve_message_anchor: false,
+                defer_uneconomical_anchor: false,
+            },
+            output: None,
+            rendered_prompt: String::new(),
+            echo: String::new(),
+            prefix: None,
+            sampling_clamps: SamplingClamps::default(),
+        };
+        let cloned = base_inference.clone_for_choice(42, true);
+        let clip_ptrs = |inputs: &[crate::frontend::images::PreparedImageInput]| -> Vec<usize> {
+            inputs
+                .iter()
+                .filter_map(|item| match &item.source {
+                    crate::frontend::images::ImageSource::VideoChunk { clip, .. } => {
+                        Some(Arc::as_ptr(clip) as usize)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let base_clips = clip_ptrs(&base_inference.prompt.conditioned_inputs);
+        let cloned_clips = clip_ptrs(&cloned.prompt.conditioned_inputs);
+        assert_eq!(base_clips.len(), 2);
+        assert_eq!(cloned_clips.len(), 2);
+        assert_eq!(base_clips[0], base_clips[1]);
+        assert_eq!(cloned_clips[0], cloned_clips[1]);
+        assert_ne!(base_clips[0], cloned_clips[0]);
+    }
 }
 
-/// Parses an RFC 2397 base64 image data URL (`data:<mime>[;<name>=<value>]*;base64,<payload>`)
-/// case-insensitively and maps supported MIME types (including the `image/jpg` alias).
-fn parse_image_data_url(url: &str) -> Option<(&str, crate::frontend::images::ImageEncoding)> {
-    use crate::frontend::images::ImageEncoding;
+/// Parses an RFC 2397 base64 data URL (`data:<mime>[;<name>=<value>]*;base64,<payload>`)
+/// case-insensitively and returns `(mime, base64_payload)`.
+fn parse_data_url(url: &str) -> Option<(&str, &str)> {
     let (header, data) = url.split_once(',')?;
     let scheme = header.get(..5)?;
     if !scheme.eq_ignore_ascii_case("data:") {
@@ -1720,9 +2199,14 @@ fn parse_image_data_url(url: &str) -> Option<(&str, crate::frontend::images::Ima
             return None;
         }
     }
-    if !is_base64 {
-        return None;
-    }
+    is_base64.then_some((mime, data))
+}
+
+/// Parses an RFC 2397 base64 image data URL (`data:<mime>[;<name>=<value>]*;base64,<payload>`)
+/// case-insensitively and maps supported MIME types (including the `image/jpg` alias).
+fn parse_image_data_url(url: &str) -> Option<(&str, crate::frontend::images::ImageEncoding)> {
+    use crate::frontend::images::ImageEncoding;
+    let (mime, data) = parse_data_url(url)?;
     let encoding = if mime.eq_ignore_ascii_case("image/png") {
         ImageEncoding::Png
     } else if mime.eq_ignore_ascii_case("image/jpeg") || mime.eq_ignore_ascii_case("image/jpg") {
@@ -1737,6 +2221,141 @@ fn parse_image_data_url(url: &str) -> Option<(&str, crate::frontend::images::Ima
     Some((data, encoding))
 }
 
+/// Parses a base64 `data:video/mp4;base64,...` data URL (case-insensitive header, optional
+/// MIME parameters), matching the no-remote-fetch policy used for images.
+fn parse_video_data_url(url: &str) -> Option<&str> {
+    let (mime, data) = parse_data_url(url)?;
+    mime.eq_ignore_ascii_case("video/mp4").then_some(data)
+}
+
+fn require_video_processor(processor: Option<&ImageProcessor>) -> Result<&ImageProcessor> {
+    let processor = processor.filter(|p| p.video_config().is_some()).ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support video inputs",
+        )
+    })?;
+    if !processor.has_video_decoder() {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "video input requires hardware NVDEC H.264 decoding, which is unavailable on this host",
+        ));
+    }
+    if processor.is_video_decoder_undrained() {
+        return Err(Error::admission(
+            AdmissionError::Unavailable,
+            "NVDEC video decoder is unavailable after an unconfirmed CUDA stream drain",
+        ));
+    }
+    Ok(processor)
+}
+
+fn map_video_admission_error(error: Error) -> Error {
+    match super::runtime::classify_image_preparation_error(error) {
+        error @ Error::Admission(_) => error,
+        other => other.admission_context(AdmissionError::Image),
+    }
+}
+
+fn validate_media_parts(
+    messages: &[super::inference::Message],
+    processor: Option<&ImageProcessor>,
+) -> Result<()> {
+    fn check_parts(
+        parts: &[super::inference::Part],
+        processor: Option<&ImageProcessor>,
+    ) -> Result<()> {
+        for part in parts {
+            match part {
+                super::inference::Part::Video(url) => {
+                    let _ = require_video_processor(processor)?;
+                    if parse_video_data_url(url).is_none() {
+                        return Err(Error::admission(
+                            AdmissionError::Image,
+                            "video input requires a base64 MP4 (data:video/mp4) data URL",
+                        ));
+                    }
+                }
+                super::inference::Part::Image(url) => {
+                    if parse_video_data_url(url).is_some() {
+                        return Err(Error::admission(
+                            AdmissionError::Image,
+                            "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
+                        ));
+                    }
+                }
+                super::inference::Part::ToolResult { content, .. } => {
+                    check_parts(content, processor)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    for message in messages {
+        check_parts(&message.parts, processor)?;
+    }
+    Ok(())
+}
+
+fn decode_bounded_base64(
+    data: &str,
+    max_encoded_bytes: usize,
+    kind_label: &str,
+) -> Result<Vec<u8>> {
+    let max_b64_bytes = max_encoded_bytes.div_ceil(3).saturating_mul(4);
+    let data_bytes = data.as_bytes();
+    let prefix_len = data_bytes.len().min(max_b64_bytes.saturating_add(1));
+    let stripped;
+    let payload = match data_bytes[..prefix_len]
+        .iter()
+        .position(u8::is_ascii_whitespace)
+    {
+        None => {
+            if data_bytes.len() > max_b64_bytes {
+                return Err(Error::admission(
+                    AdmissionError::Image,
+                    format!("encoded {kind_label} exceeds the configured byte limit"),
+                ));
+            }
+            data_bytes
+        }
+        Some(ws_pos) => {
+            let mut buf = Vec::with_capacity(ws_pos);
+            buf.extend_from_slice(&data_bytes[..ws_pos]);
+            for &byte in &data_bytes[ws_pos + 1..] {
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
+                if buf.len() >= max_b64_bytes {
+                    return Err(Error::admission(
+                        AdmissionError::Image,
+                        format!("encoded {kind_label} exceeds the configured byte limit"),
+                    ));
+                }
+                buf.push(byte);
+            }
+            stripped = buf;
+            stripped.as_slice()
+        }
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|error| {
+            Error::Admission(AdmissionError::Image(Failure::caused_by(
+                format!("invalid {kind_label} base64: {error}"),
+                error,
+            )))
+        })?;
+    if bytes.len() > max_encoded_bytes {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            format!("encoded {kind_label} exceeds the configured byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn describe_images(
     sources: &[String],
     processor: Option<&ImageProcessor>,
@@ -1745,9 +2364,9 @@ fn describe_images(
     use crate::frontend::images::{ImageDescription, ImageInput};
     use std::sync::Arc;
 
-    // Every image is described and costed before the budget verdict, so a rejection reports
-    // the request's complete image-token total and the image that crossed the budget.
-    // Images past the overrun are costed but not retained.
+    // Every image and video is described and costed before the budget verdict, so a rejection
+    // reports the request's complete visual-token total and the item that crossed the budget.
+    // Items past the overrun are costed but not retained.
     let mut images = Vec::new();
     let mut image_patches = 0usize;
     let mut overrun = None;
@@ -1761,62 +2380,40 @@ fn describe_images(
         processor
             .check_batch(index + 1, 0)
             .map_err(|error| error.admission_context(AdmissionError::Image))?;
+
+        if let Some(video_b64) = parse_video_data_url(url) {
+            let processor = require_video_processor(Some(processor))?;
+            let bytes = decode_bounded_base64(video_b64, processor.max_encoded_bytes(), "video")?;
+            let input = processor
+                .describe_video_mp4(bytes.into())
+                .map_err(map_video_admission_error)?;
+            let geometry = input.description.geometry;
+            image_patches = image_patches
+                .checked_add(geometry.patches)
+                .ok_or_else(|| {
+                    Error::admission(AdmissionError::Image, "image patch count overflow")
+                })?;
+            if overrun.is_none() && image_patches > processor.limits().max_total_patches {
+                overrun = Some(crate::frontend::images::ImageOverrun {
+                    ordinal: index + 1,
+                    width: input.description.width,
+                    height: input.description.height,
+                    tokens: geometry.tokens,
+                });
+            }
+            if overrun.is_none() {
+                images.push(input);
+            }
+            continue;
+        }
+
         let (data, encoding) = parse_image_data_url(url).ok_or_else(|| {
             Error::admission(
                 AdmissionError::Image,
                 "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
             )
         })?;
-        let max_b64_bytes = processor.max_encoded_bytes().div_ceil(3).saturating_mul(4);
-        let data_bytes = data.as_bytes();
-        let prefix_len = data_bytes.len().min(max_b64_bytes.saturating_add(1));
-        let stripped;
-        let payload = match data_bytes[..prefix_len]
-            .iter()
-            .position(u8::is_ascii_whitespace)
-        {
-            None => {
-                if data_bytes.len() > max_b64_bytes {
-                    return Err(Error::admission(
-                        AdmissionError::Image,
-                        "encoded image exceeds the configured byte limit",
-                    ));
-                }
-                data_bytes
-            }
-            Some(ws_pos) => {
-                let mut buf = Vec::with_capacity(ws_pos);
-                buf.extend_from_slice(&data_bytes[..ws_pos]);
-                for &byte in &data_bytes[ws_pos + 1..] {
-                    if byte.is_ascii_whitespace() {
-                        continue;
-                    }
-                    if buf.len() >= max_b64_bytes {
-                        return Err(Error::admission(
-                            AdmissionError::Image,
-                            "encoded image exceeds the configured byte limit",
-                        ));
-                    }
-                    buf.push(byte);
-                }
-                stripped = buf;
-                stripped.as_slice()
-            }
-        };
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(payload)
-            .map_err(|error| {
-                Error::Admission(AdmissionError::Image(Failure::caused_by(
-                    format!("invalid image base64: {error}"),
-                    error,
-                )))
-            })?;
-        if bytes.len() > processor.max_encoded_bytes() {
-            return Err(Error::admission(
-                AdmissionError::Image,
-                "encoded image exceeds the configured byte limit",
-            ));
-        }
+        let bytes = decode_bounded_base64(data, processor.max_encoded_bytes(), "image")?;
         let source_key = processor.source_identity(encoding, &bytes);
         let _source_guard = input_store.map(|store| store.source_guard(source_key));
         let description = input_store.and_then(|store| {

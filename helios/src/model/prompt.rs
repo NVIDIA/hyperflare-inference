@@ -138,11 +138,85 @@ pub fn prepare_image_inputs(
         for ((input, geometry), (original, additional)) in inputs.into_iter().zip(&geometry)
             .zip(&prepared.token_expansions) {
             let start = original + expansion_offset;
-            prepared.conditioned_inputs.push(crate::frontend::images::PreparedImageInput::new(
-                input, start..start + additional + 1,
-                feature_offset..feature_offset + geometry.tokens, processor.clone(),
-            ));
-            feature_offset += geometry.tokens;
+            let span_end = start + additional + 1;
+            if let crate::frontend::images::ImageSource::VideoClip(clip) = input.source {
+                let chunks = usize::try_from(geometry.grid_thw[0])
+                    .ok()
+                    .filter(|&c| c >= 1)
+                    .ok_or("invalid video temporal chunk count")?;
+                let chunk_patches = geometry.patches / chunks;
+                let chunk_tokens = geometry.tokens / chunks;
+                let chunk_geometry = crate::frontend::images::ImageGeometry {
+                    height: geometry.height,
+                    width: geometry.width,
+                    grid_thw: [1, geometry.grid_thw[1], geometry.grid_thw[2]],
+                    patches: chunk_patches,
+                    tokens: chunk_tokens,
+                };
+                // Split both timestamped-bracketed and contiguous video spans into per-chunk
+                // `PreparedImageInput` entries so every chunk executes in an independent vision
+                // attention sequence.
+                let mut pos = start;
+                for chunk in 0..chunks {
+                    while pos < span_end && prepared.data.vision_token_indices[pos] < 0 {
+                        pos += 1;
+                    }
+                    let run_start = pos;
+                    let run_end = run_start + chunk_tokens;
+                    if run_end > span_end
+                        || prepared.data.vision_token_indices[run_start..run_end]
+                            .iter()
+                            .any(|&idx| idx < 0)
+                    {
+                        return Err("video chunk token span does not match frame geometry".into());
+                    }
+                    pos = run_end;
+                    let frame_start = chunk * clip.chunk_frames();
+                    let frame_end = (frame_start + clip.chunk_frames()).min(clip.frame_count());
+                    let identity = input
+                        .description
+                        .video_chunk_identities
+                        .get(chunk)
+                        .copied()
+                        .ok_or("missing video chunk identity")?;
+                    prepared.conditioned_inputs.push(
+                        crate::frontend::images::PreparedImageInput::new(
+                            crate::frontend::images::ImageInput {
+                                description: crate::frontend::images::ImageDescription {
+                                    identity,
+                                    width: input.description.width,
+                                    height: input.description.height,
+                                    geometry: chunk_geometry,
+                                    video_chunk_timestamps_ms: Vec::new(),
+                                    video_chunk_identities: Vec::new(),
+                                },
+                                source: crate::frontend::images::ImageSource::VideoChunk {
+                                    clip: clip.clone(),
+                                    frame_range: frame_start..frame_end,
+                                },
+                            },
+                            run_start..run_end,
+                            feature_offset..feature_offset + chunk_tokens,
+                            processor.clone(),
+                        ),
+                    );
+                    feature_offset += chunk_tokens;
+                }
+                if prepared.data.vision_token_indices[pos..span_end]
+                    .iter()
+                    .any(|&idx| idx >= 0)
+                {
+                    return Err("video chunk token span has unexpected trailing visual tokens".into());
+                }
+            } else {
+                prepared.conditioned_inputs.push(crate::frontend::images::PreparedImageInput::new(
+                    input,
+                    start..span_end,
+                    feature_offset..feature_offset + geometry.tokens,
+                    processor.clone(),
+                ));
+                feature_offset += geometry.tokens;
+            }
             expansion_offset += additional;
         }
     }
@@ -563,8 +637,7 @@ mod tests {
         let profiles = [
             (ImageLayoutKind::Qwen, ImageSettings::Qwen(QwenImageSettings {
                 min_pixels: 4096, max_pixels: 65536, position_side: 48,
-                image_token_id: token("<|image_pad|>"), video_token_id: token("<|video_pad|>"),
-            }), "<|image_pad|>", 4),
+                image_token_id: token("<|image_pad|>"), video_token_id: token("<|video_pad|>"), ..Default::default() }), "<|image_pad|>", 4),
             (ImageLayoutKind::Mimo, ImageSettings::Mimo(MimoImageSettings {
                 min_pixels: 4096, max_pixels: 65536, image_mean: [0.5; 3], image_std: [0.5; 3],
             }), "<|image_pad|>", 4),
@@ -611,6 +684,7 @@ mod tests {
                         max_tokens: 4096, interior_tokens: vec![1002], unscoped_tokens: vec![] }),
                     _ => None,
                 },
+                video_feature_token: None,
             });
             let limits = crate::frontend::images::ImageLimits {
                 max_images: config.limits.max_sequence_tokens,
@@ -829,6 +903,7 @@ mod tests {
                 interior_tokens: vec![id("<row>")],
                 unscoped_tokens: vec![],
             }),
+            video_feature_token: None,
         });
         let content = added.join(" ");
         let render = |frontend: &Frontend| {
@@ -1358,6 +1433,7 @@ mod tests {
                 interior_tokens: vec![],
                 unscoped_tokens: vec![],
             }),
+            video_feature_token: None,
         });
 
         let prepared = prepare_input(
@@ -1442,6 +1518,7 @@ mod tests {
         pm_config.contract.frontend.image_tokens = Some(ImageTokenLayout {
             feature_token: image_token,
             span: None,
+            video_feature_token: None,
         });
         let pm_proc = ImageProcessor::load(
             ImageSettings::PatchMerge(PatchMergeImageSettings {

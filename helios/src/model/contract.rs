@@ -861,6 +861,8 @@ impl SpeechFrontendContract {
 pub struct ImageTokenLayout {
     pub feature_token: u32,
     pub span: Option<ImageSpan>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub video_feature_token: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -881,7 +883,12 @@ pub struct ImageSpan {
 }
 
 impl ImageTokenLayout {
-    /// The feature token and every token that the image span writes.
+    /// Whether `token` is a declared image or video feature placeholder token.
+    pub fn is_feature_token(&self, token: u32) -> bool {
+        token == self.feature_token || self.video_feature_token == Some(token)
+    }
+
+    /// The feature token(s) and every token that the image span writes.
     pub fn token_ids(&self) -> impl Iterator<Item = u32> + '_ {
         let span = self.span.iter().flat_map(|span| {
             [span.start_token, span.end_token]
@@ -889,7 +896,9 @@ impl ImageTokenLayout {
                 .chain(span.interior_tokens.iter().copied())
                 .chain(span.unscoped_tokens.iter().copied())
         });
-        std::iter::once(self.feature_token).chain(span)
+        std::iter::once(self.feature_token)
+            .chain(self.video_feature_token)
+            .chain(span)
     }
 }
 
@@ -1154,6 +1163,9 @@ impl PreparedContract {
         if self.vision.enabled() != self.frontend.image_tokens.is_some()
             || self.frontend.image_tokens.as_ref().is_some_and(|layout| {
                 layout.feature_token as usize >= self.input_vocabulary
+                    || layout
+                        .video_feature_token
+                        .is_some_and(|token| token as usize >= self.input_vocabulary)
                     || layout.span.as_ref().is_some_and(|span| {
                         span.max_tokens == 0
                             || span.start_token == span.end_token
@@ -3149,6 +3161,7 @@ mod tests {
         config.contract.frontend.image_tokens = Some(ImageTokenLayout {
             feature_token: 151_655,
             span: None,
+            video_feature_token: None,
         });
         config.contract.frontend.tools = Some(ToolParser {
             kind: ToolParserKind::TaggedJson,

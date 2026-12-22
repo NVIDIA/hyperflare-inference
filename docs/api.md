@@ -674,17 +674,31 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   injects the unique legal control token (without logprobs) or parks for a
   single width-1 masked step (`one_shot_mask`), terminating cleanly via
   `Termination::ProtocolStop` on empty-frame spin or intervention-cap overflow.
-- **Multi-window vision & Anthropic specifics.** Accepts base64 PNG, JPEG,
-  static WebP, and non-animated GIF (no remote fetch/animation). Images encode
-  sequentially into bounded feature windows reused across chunked prefill via
-  private snapshot/restore (not counted as cached tokens). Admission costs all
-  images before rejecting (never downscales for history); framing tokens count
-  in `prompt_tokens` not `multimodal_tokens.image`. Full-span prefix hits skip
-  vision graphs; partial hits recompute; host cache skips decode/preprocess
-  without persistent GPU embeddings. On Messages: `context_management` accepts
-  `clear_thinking_20251015` with `keep: "all"` only; `cache_control` on the
-  first four user-message `text`/`image`/`tool_result` blocks marks advisory
-  checkpoint candidates without overriding anchor priority
+- **Multi-window vision, video inputs, & Anthropic specifics.** Accepts base64
+  PNG, JPEG, static WebP, and non-animated GIF (no remote fetch/animation). On
+  vision cores declaring `image_tokens.video_feature_token` and video
+  preprocessing settings whose host passes hardware NVDEC H.264 probing at
+  startup, `video_url` content parts also accept base64 MP4
+  (`data:video/mp4;base64,...`, H.264, no remote fetch) and advertise `"video"`
+  in `input_modalities`; when NVDEC is unavailable, servers fail closed by
+  omitting `"video"` from `input_modalities` and rejecting `video_url` requests
+  with HTTP 400 `unsupported_feature` (or HTTP 503 `server_unavailable` if an
+  unconfirmed NVDEC stream drain disables the decoder). Admission demuxes MP4
+  container metadata without invoking GPU decode and splits each clip into
+  per-chunk conditioned vision inputs packed through existing `VISION` graphs
+  alongside images; frames are decoded lazily on demand through a bounded
+  sliding window during vision preparation, so full-span prefix hits and
+  over-budget rejections perform zero NVDEC decode. Images and video chunks
+  encode sequentially into bounded feature windows reused across chunked
+  prefill via private snapshot/restore (not counted as cached tokens).
+  Admission costs all images and video clips before rejecting (never
+  downscaling for history); framing tokens count in `prompt_tokens` not
+  `multimodal_tokens.image`. Full-span prefix hits skip vision graphs; partial
+  hits recompute; host cache skips decode/preprocess without persistent GPU
+  embeddings. On Messages: `context_management` accepts `clear_thinking_20251015`
+  with `keep: "all"` only; `cache_control` on the first four user-message
+  `text`/`image`/`tool_result` blocks marks advisory checkpoint candidates
+  without overriding anchor priority
   ([exact endpoint capture](gpu-prefix-cache.md#exact-endpoint-capture));
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
   thinking from other providers replays normally).

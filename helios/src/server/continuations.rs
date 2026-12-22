@@ -290,7 +290,10 @@ fn estimate_record_bytes(record: &ContinuationRecord) -> usize {
 fn estimate_part_bytes(part: &inference::Part) -> usize {
     let base = std::mem::size_of::<inference::Part>();
     match part {
-        inference::Part::Text(s) | inference::Part::Image(s) | inference::Part::Reasoning(s) => {
+        inference::Part::Text(s)
+        | inference::Part::Image(s)
+        | inference::Part::Video(s)
+        | inference::Part::Reasoning(s) => {
             base + s.len()
         }
         inference::Part::ToolCall {

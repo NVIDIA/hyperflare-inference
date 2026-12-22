@@ -1659,6 +1659,7 @@ mod tests {
             page_tokens: 64,
             logical_page_tokens: 64,
             reserve_bytes: 0,
+            transient_video_headroom_bytes: 0,
             engram: EngramMemoryProfile::default(),
             input_window_bytes: 0,
             source_window_bytes: 0,

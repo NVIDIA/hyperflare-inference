@@ -597,6 +597,75 @@ impl Drop for HttpLifetime {
     fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 
+/// Attach an NVDEC decoder on `cuda_context` when `capabilities` declares video input, or fail
+/// closed by stripping `Modality::Video` from `capabilities` when probing fails or no CUDA context
+/// is available.
+fn probe_video_input_capabilities<F>(
+    capabilities: &mut crate::model::CoreCapabilities,
+    mut images: Option<ImageProcessor>,
+    cuda_context: usize,
+    log_to_stderr: bool,
+    probe: F,
+) -> Option<ImageProcessor>
+where
+    F: FnOnce(usize) -> Result<Arc<dyn crate::frontend::images::video::VideoDecoder>>,
+{
+    if !capabilities.accepts(crate::model::Modality::Video) {
+        return images;
+    }
+    let Some(processor) = images.take() else {
+        capabilities
+            .input_modalities
+            .retain(|m| *m != crate::model::Modality::Video);
+        return None;
+    };
+    if processor.has_video_decoder() {
+        return Some(processor);
+    }
+    if cuda_context == 0 {
+        if log_to_stderr {
+            eprintln!("warning: disabling video input (no live CUDA context available for NVDEC)");
+        }
+        capabilities
+            .input_modalities
+            .retain(|m| *m != crate::model::Modality::Video);
+        return Some(processor);
+    }
+    match probe(cuda_context) {
+        Ok(decoder) => Some(processor.with_video_decoder(decoder)),
+        Err(error) => {
+            if log_to_stderr {
+                eprintln!("warning: disabling video input (NVDEC probe failed: {error})");
+            }
+            capabilities
+                .input_modalities
+                .retain(|m| *m != crate::model::Modality::Video);
+            Some(processor)
+        }
+    }
+}
+
+/// Propagate an unconfirmed NVDEC CUDA stream drain into `Server::close()`'s `Shutdown` verdict
+/// and retain `ImageProcessor` (owning `NvdecVideoDecoder` / `libnvcuvid`) until process exit so
+/// callers cannot destroy the CUDA context or unload the decoder library while work may remain live.
+fn finalize_video_decoder_shutdown(
+    shutdown: &mut Shutdown,
+    images: Option<&Arc<ImageProcessor>>,
+) {
+    if let Some(images) = images
+        && images.is_video_decoder_undrained()
+    {
+        shutdown.drained = false;
+        if shutdown.error.is_none() {
+            shutdown.error = Some(Error::execution(
+                ExecutionError::Drain,
+                "NVDEC video decoder left a CUDA stream undrained",
+            ));
+        }
+        std::mem::forget(Arc::clone(images));
+    }
+}
+
 #[derive(Debug)]
 pub struct StartFailure {
     pub message: Error,
@@ -669,10 +738,25 @@ impl Server {
             );
         }
         let diffusion_only = has_diffusion && !has_text;
-        let capabilities = Arc::new(crate::model::CoreCapabilities::from_contract(
-            &model.contract,
-            &manifest,
-        )?);
+        let mut capabilities =
+            crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
+        let images = probe_video_input_capabilities(
+            &mut capabilities,
+            images,
+            manifest.context,
+            config.log_to_stderr,
+            |ctx| {
+                // SAFETY: `manifest.context` is a live rank-0 CUDA context owned by the caller
+                // through confirmed drain of this server.
+                let decoder = unsafe {
+                    crate::frontend::images::video::NvdecVideoDecoder::probe(
+                        ctx as *mut std::ffi::c_void,
+                    )
+                }?;
+                Ok(Arc::new(decoder))
+            },
+        );
+        let capabilities = Arc::new(capabilities);
         for variant in &capabilities.video_outputs {
             if !manifest.is_video_output(variant.graph_index, &variant.buffer) {
                 return Err(Error::execution(
@@ -1092,6 +1176,7 @@ impl Server {
             }
         }
         let mut shutdown = self.runtime.close();
+        finalize_video_decoder_shutdown(&mut shutdown, self.state.images.as_ref());
         if shutdown.error.is_none() { shutdown.error = http_error; }
         *self.shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown.clone());
         shutdown
@@ -2395,5 +2480,192 @@ mod observation_tests {
         .unwrap();
         assert_eq!(level, SleepLevel::Level2);
         assert_eq!(timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn server_start_fails_closed_without_nvdec_context_and_close_retains_undrained_decoder() {
+        use crate::{
+            frontend::images::{
+                ImageLimits, ImageProcessor, ImageSettings, QwenImageSettings, RgbImage,
+                video::{
+                    VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings, VideoSeekPlan,
+                    VideoTrackProbe,
+                },
+            },
+            model::{
+                CoreCapabilities, Modality, VisionCapabilities,
+                contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout},
+            },
+        };
+
+        struct DrainTestDecoder {
+            undrained: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DrainTestDecoder {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        impl VideoDecoder for DrainTestDecoder {
+            fn probe_mp4(
+                &self,
+                _: &[u8],
+                _: &VideoConfig,
+                _: ImageLimits,
+            ) -> Result<VideoTrackProbe> {
+                unreachable!()
+            }
+            fn decode_mp4_window(
+                &self,
+                _: &[u8],
+                _: &VideoConfig,
+                _: ImageLimits,
+                _: &VideoSeekPlan,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) -> Result<Vec<Arc<RgbImage>>> {
+                unreachable!()
+            }
+            fn is_undrained(&self) -> bool {
+                self.undrained.load(Ordering::Acquire)
+            }
+        }
+
+        let make_caps_and_processor = || {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+            model.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+            model.contract.frontend.position_dimensions = 3;
+            model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+                feature_token: 248_056,
+                video_feature_token: Some(248_057),
+                span: None,
+            });
+            model.contract.vision = VisionCapabilities {
+                feature_slots: 1,
+                features_per_request: 256,
+                max_images: 4,
+                patches_per_feature: 4,
+                patch_capacities: vec![256, 1024],
+                patch_features: 0,
+            };
+            let manifest = crate::model::testing::manifest(&model);
+            let caps = CoreCapabilities::from_contract(&model.contract, &manifest).unwrap();
+            let qwen = QwenImageSettings {
+                min_pixels: 4096,
+                max_pixels: 65_536,
+                position_side: 48,
+                image_token_id: 248_056,
+                video_token_id: 248_057,
+            };
+            let video = VideoInputSettings {
+                fps: 2.0,
+                min_frames: 4,
+                max_frames: 768,
+                min_pixels: 4096,
+                max_pixels: 65_536,
+                temporal_patch_size: 2,
+                chunk_frames: 2,
+                framing: VideoFramingKind::TimestampedBracketed,
+            };
+            let limits =
+                ImageLimits::for_vision(&model.contract.vision, model.limits.max_sequence_tokens)
+                    .unwrap();
+            let proc = ImageProcessor::load(ImageSettings::Qwen(qwen), limits)
+                .unwrap()
+                .with_video_settings(Some(video))
+                .unwrap();
+            (caps, proc)
+        };
+
+        // 1. Fail-closed degradation when `cuda_context == 0`: strips Modality::Video, keeps Image.
+        let (mut caps, proc) = make_caps_and_processor();
+        assert!(caps.accepts(Modality::Video));
+        let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0, false, |_| {
+            panic!("probe must not run when cuda_context == 0");
+        })
+        .unwrap();
+        assert!(caps.accepts(Modality::Image));
+        assert!(!caps.accepts(Modality::Video));
+        assert!(!proc.has_video_decoder());
+
+        // 2. Fail-closed degradation when NVDEC probe returns an error.
+        let (mut caps, proc) = make_caps_and_processor();
+        let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
+            Err("libnvcuvid unavailable".into())
+        })
+        .unwrap();
+        assert!(caps.accepts(Modality::Image));
+        assert!(!caps.accepts(Modality::Video));
+        assert!(!proc.has_video_decoder());
+
+        // 3. Successful NVDEC probe attaches decoder and preserves Modality::Video.
+        let (mut caps, proc) = make_caps_and_processor();
+        let undrained_ok = Arc::new(AtomicBool::new(false));
+        let dropped_ok = Arc::new(AtomicBool::new(false));
+        let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
+            Ok(Arc::new(DrainTestDecoder {
+                undrained: undrained_ok.clone(),
+                dropped: dropped_ok.clone(),
+            }))
+        })
+        .unwrap();
+        assert!(caps.accepts(Modality::Video));
+        assert!(proc.has_video_decoder());
+
+        // 4. Drained shutdown leaves `Shutdown { drained: true, error: None }` and drops decoder.
+        let proc_arc = Arc::new(proc);
+        let mut shutdown = Shutdown {
+            drained: true,
+            error: None,
+        };
+        finalize_video_decoder_shutdown(&mut shutdown, Some(&proc_arc));
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+        drop(proc_arc);
+        assert!(
+            dropped_ok.load(Ordering::Acquire),
+            "drained video decoder must drop normally on shutdown"
+        );
+
+        // 5. Undrained shutdown forces `Shutdown { drained: false, error: Some(_) }` and retains
+        // the decoder until process exit rather than unloading libnvcuvid while stream may be live.
+        let (mut caps, proc) = make_caps_and_processor();
+        let undrained_flag = Arc::new(AtomicBool::new(true));
+        let dropped_flag = Arc::new(AtomicBool::new(false));
+        let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
+            Ok(Arc::new(DrainTestDecoder {
+                undrained: undrained_flag.clone(),
+                dropped: dropped_flag.clone(),
+            }))
+        })
+        .unwrap();
+        let proc_arc = Arc::new(proc);
+        let mut shutdown = Shutdown {
+            drained: true,
+            error: None,
+        };
+        finalize_video_decoder_shutdown(&mut shutdown, Some(&proc_arc));
+        assert!(!shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("undrained")),
+            "expected undrained shutdown error, got {:?}",
+            shutdown.error
+        );
+        drop(proc_arc);
+        assert!(
+            !dropped_flag.load(Ordering::Acquire),
+            "undrained video decoder must be retained until process exit"
+        );
     }
 }

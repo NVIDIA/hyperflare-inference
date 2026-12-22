@@ -1712,7 +1712,8 @@ fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixe
     contract.frontend.image_tokens = Some(ImageTokenLayout {
         feature_token: 42,
         span: None,
-    });
+            video_feature_token: None,
+        });
     let scalar_binding = |name: &str, source: ValueSource, tensor: &str| ValueBinding {
         buffer: name.into(),
         source,
@@ -2996,7 +2997,8 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
     cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
         feature_token: 18,
         span: None,
-    });
+            video_feature_token: None,
+        });
 
     let positions = |len: usize| (0..len).map(|p| [p as i64; 3]).collect();
 
@@ -3086,7 +3088,8 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
             interior_tokens: vec![19],
             unscoped_tokens: vec![],
         }),
-    });
+            video_feature_token: None,
+        });
     let span_tokens = vec![1, 16, 18, 19, 17, 2, 16, 18, 19, 17];
     let span_data = PromptData {
         positions: positions(10),

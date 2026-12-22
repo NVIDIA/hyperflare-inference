@@ -482,6 +482,34 @@ terminated by row-break and end tokens; load-time validation requires a
 max_rows`) against `prefill_chunk_size` and declared `span.max_tokens`, and
 binds/verifies the feature, row-break, and end token IDs against
 `frontend.image_tokens`.
+For video-capable vision cores, `ImageTokenLayout.video_feature_token` (field
+`3`) declares the optional video feature placeholder token ID (validated within
+`input_vocabulary`, and permitted to equal `feature_token` for models that
+share one visual placeholder token across images and video);
+`CoreCapabilities::from_contract` derives input `Modality::Video` declaratively
+when `has_image_input`, `has_text_output`, and
+`image_tokens.video_feature_token` are present. Video preprocessing parameters
+live on `FrontendSettings.video` (field `7`, message `VideoInputSettings`:
+`fps`, `min_frames`, `max_frames`, `min_pixels`, `max_pixels`,
+`temporal_patch_size`, `chunk_frames`, and `framing`) rather than on a
+model-specific image profile. Load-time `validate_loaded_image_processor`
+enforces that `image_tokens.video_feature_token` and `FrontendSettings.video`
+are declared together (with `video_token_id` parity on profiles that carry one),
+and fails closed for image preparation profiles and layouts whose video
+preprocessing or multi-chunk layout expansion is not implemented (currently
+accepting `ImagePreparationKind::Qwen` paired with `ImageLayoutKind::Qwen` at
+`temporal_patch_size == 2` and `chunk_frames == 2`). Cores declaring
+`image_tokens.video_feature_token` reserve 256 MiB of
+transient device VRAM headroom for per-clip NVDEC sessions (matching the
+4096×2160 NVDEC decode cap) in both `memory::headroom` and
+`DeploymentCapabilities::serving_headroom_bytes`. Admission demuxes MP4
+container metadata without GPU decode, computes content-addressed per-chunk
+identities, and splits each clip into per-chunk conditioned vision inputs whose
+frames are decoded lazily on demand through a bounded sliding window during
+`ImagePreparation` (so prefix-cache hits and over-budget rejections invoke zero
+NVDEC work). `Server::start` fails closed by dropping `Modality::Video` when
+hardware NVDEC probing on the live rank-0 CUDA context fails or no CUDA context
+is available.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool

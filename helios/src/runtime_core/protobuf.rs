@@ -258,12 +258,30 @@ pub(super) fn frontend_settings_for(
             })
         })
         .transpose()?;
-    Ok(
-        serde_json::json!({"tokenizer": tokenizer, "image": image, "eos_token_ids": value.eos_token_ids,
-                          "template_encoding": value.template_encoding,
-                          "prompt_encoder": value.prompt_encoder,
-                          "image_placeholder_token_id": value.image_placeholder_token_id}),
-    )
+    let video = value.video.map(|video| {
+        serde_json::json!({
+            "temporal_patch_size": video.temporal_patch_size,
+            "chunk_frames": video.chunk_frames,
+            "fps": video.fps,
+            "min_frames": video.min_frames,
+            "max_frames": video.max_frames,
+            "min_pixels": video.min_pixels,
+            "max_pixels": video.max_pixels,
+            "framing": video.framing,
+        })
+    });
+    let mut frontend = serde_json::json!({
+        "tokenizer": tokenizer,
+        "image": image,
+        "eos_token_ids": value.eos_token_ids,
+        "template_encoding": value.template_encoding,
+        "prompt_encoder": value.prompt_encoder,
+        "image_placeholder_token_id": value.image_placeholder_token_id,
+    });
+    if let Some(video) = video {
+        frontend["video"] = video;
+    }
+    Ok(frontend)
 }
 fn required<T>(value: Option<T>, name: &str) -> Result<T> {
     value.ok_or_else(|| invalid(format!("missing protobuf {name}")))
@@ -1145,6 +1163,7 @@ mod tests {
             }),
             eos_token_ids: vec![17, 23],
             image: None,
+            video: None,
         };
         let decoded = wire::FrontendSettings::decode(value.encode_to_vec().as_slice()).unwrap();
         let json = frontend_settings(decoded).unwrap();
@@ -1344,6 +1363,7 @@ mod tests {
             image: Some(wire::ImageSettings {
                 profile: Some(wire::image_settings::Profile::Deepseek4(wire::Empty {})),
             }),
+            video: None,
         };
         let json = frontend_settings(value).unwrap();
         assert_eq!(json["image"], serde_json::json!({"deepseek4": {}}));
@@ -3037,5 +3057,81 @@ mod payload_tests {
             contract.inputs[2].source,
             crate::model::contract::ValueSource::ImageFeatureSlot
         );
+    }
+
+    #[test]
+    fn video_input_settings_and_image_token_layout_preserve_legacy_compatibility() {
+        use prost::Message as _;
+        // Legacy FrontendSettings without video field 7 decodes cleanly with None.
+        let legacy = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            image: Some(wire::ImageSettings {
+                profile: Some(wire::image_settings::Profile::Qwen(
+                    wire::QwenImageSettings {
+                        min_pixels: 65_536,
+                        max_pixels: 16_777_216,
+                        position_side: 48,
+                        image_token_id: 248_056,
+                        video_token_id: 248_057,
+                    },
+                )),
+            }),
+            eos_token_ids: vec![1],
+            video: None,
+            ..Default::default()
+        };
+        let legacy_decoded =
+            wire::FrontendSettings::decode(legacy.encode_to_vec().as_slice()).unwrap();
+        assert!(legacy_decoded.video.is_none());
+        let legacy_json = frontend_settings(legacy_decoded).unwrap();
+        assert!(legacy_json.get("video").is_none());
+
+        // Populated generic VideoInputSettings round-trips through wire and frontend JSON.
+        let populated = wire::FrontendSettings {
+            video: Some(wire::VideoInputSettings {
+                temporal_patch_size: 2,
+                chunk_frames: 2,
+                fps: 2.0,
+                min_frames: 4,
+                max_frames: 768,
+                min_pixels: 65_536,
+                max_pixels: 786_432,
+                framing: wire::VideoFramingKind::TimestampedBracketedVideoFraming as i32,
+            }),
+            ..legacy
+        };
+        let populated_decoded =
+            wire::FrontendSettings::decode(populated.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(populated_decoded, populated);
+        let populated_json = frontend_settings(populated_decoded).unwrap();
+        assert_eq!(populated_json["video"]["temporal_patch_size"], 2);
+        assert_eq!(populated_json["video"]["chunk_frames"], 2);
+        assert_eq!(populated_json["video"]["framing"], 2);
+
+        // Legacy ImageTokenLayout without video_feature_token and populated layout both round-trip.
+        let legacy_tokens = wire::ImageTokenLayout {
+            feature_token: 248_056,
+            span: None,
+            video_feature_token: None,
+        };
+        let legacy_tokens_rt =
+            wire::ImageTokenLayout::decode(legacy_tokens.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(legacy_tokens_rt, legacy_tokens);
+        let legacy_contract_tokens: crate::model::contract::ImageTokenLayout =
+            serde_json::from_value(serde_json::to_value(&legacy_tokens_rt).unwrap()).unwrap();
+        assert_eq!(legacy_contract_tokens.feature_token, 248_056);
+        assert_eq!(legacy_contract_tokens.video_feature_token, None);
+
+        let video_tokens = wire::ImageTokenLayout {
+            feature_token: 248_056,
+            span: None,
+            video_feature_token: Some(248_057),
+        };
+        let video_tokens_rt =
+            wire::ImageTokenLayout::decode(video_tokens.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(video_tokens_rt, video_tokens);
+        let video_contract_tokens: crate::model::contract::ImageTokenLayout =
+            serde_json::from_value(serde_json::to_value(&video_tokens_rt).unwrap()).unwrap();
+        assert_eq!(video_contract_tokens.video_feature_token, Some(248_057));
     }
 }

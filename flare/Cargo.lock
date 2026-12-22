@@ -2970,7 +2970,7 @@ dependencies = [
 [[package]]
 name = "tinymp4"
 version = "0.1.0"
-source = "git+https://github.com/lukealonso/tinymp4?rev=a77ab295924aefb59361648ec69a16fc243d2941#a77ab295924aefb59361648ec69a16fc243d2941"
+source = "git+https://github.com/lukealonso/tinymp4?rev=6dbff307077e8b5d7dc09078ab6a5c6670c0adbc#6dbff307077e8b5d7dc09078ab6a5c6670c0adbc"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",

@@ -2741,6 +2741,19 @@ impl Drop for ModelRuntime {
     }
 }
 
+pub(super) fn classify_image_preparation_error(error: Error) -> Error {
+    match error {
+        Error::Admission(_) => error,
+        Error::Execution(ExecutionError::Drain(_)) => {
+            error.admission_context(AdmissionError::Unavailable)
+        }
+        Error::Frontend(crate::FrontendError::ImageDecode(_)) => {
+            error.admission_context(AdmissionError::Image)
+        }
+        other => other,
+    }
+}
+
 pub(super) type ImagePreparationJob = (
     RequestHandle,
     crate::frontend::images::PreparedImageInput,
@@ -4173,7 +4186,9 @@ impl<'a> Worker<'a> {
                         self.preparing_image = None;
                         self.scheduler.cancel(handle)?;
                         let active = self.clear_active_slot(slot).unwrap();
-                        active.incoming.fail(error);
+                        active
+                            .incoming
+                            .fail(classify_image_preparation_error(error));
                     }
                 }
             } else if let Some(active_diff) = self
@@ -4196,7 +4211,9 @@ impl<'a> Worker<'a> {
                         self.preparing_image = None;
                         let _ = self.scheduler.cancel_diffusion(handle);
                         let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
-                        removed.incoming.fail(error);
+                        removed
+                            .incoming
+                            .fail(classify_image_preparation_error(error));
                         self.metrics.failed.fetch_add(1, Ordering::Relaxed);
                     }
                 }

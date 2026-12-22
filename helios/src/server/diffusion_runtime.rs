@@ -1821,7 +1821,9 @@ impl DiffusionWorker {
                         self.preparing_image = None;
                         let _ = self.scheduler.cancel(handle);
                         let removed = self.active[slot].take().unwrap();
-                        removed.incoming.fail(error);
+                        removed
+                            .incoming
+                            .fail(super::runtime::classify_image_preparation_error(error));
                         self.metrics.failed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -3929,7 +3931,8 @@ pub(crate) mod tests {
             Some(crate::model::contract::ImageTokenLayout {
                 feature_token: 1,
                 span: None,
-            });
+            video_feature_token: None,
+        });
 
         let mut next_addr = manifest
             .buffers
@@ -4174,7 +4177,8 @@ pub(crate) mod tests {
             Some(crate::model::contract::ImageTokenLayout {
                 feature_token: image_pad_id,
                 span: None,
-            });
+            video_feature_token: None,
+        });
 
         let mut next_addr = manifest
             .buffers
@@ -4361,8 +4365,7 @@ pub(crate) mod tests {
                     max_pixels: 1024,
                     position_side: 48,
                     image_token_id: 200,
-                    video_token_id: 201,
-                }),
+                    video_token_id: 201, ..Default::default() }),
                 ImageLimits::for_vision(&config.contract.vision, config.limits.max_sequence_tokens)
                     .unwrap(),
             )

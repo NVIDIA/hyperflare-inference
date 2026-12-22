@@ -345,8 +345,7 @@ fn image_admission_queues_excess_images_and_admits_text() {
                     identity: [7; 32],
                     width: 32,
                     height: 32,
-                    geometry,
-                },
+                    geometry, video_chunk_timestamps_ms: Vec::new(), video_chunk_identities: Vec::new() },
                 source: ImageSource::Decoded(Arc::new(
                     RgbImage::new(32, 32, vec![0; 32 * 32 * 3]).unwrap(),
                 )),
@@ -7002,8 +7001,7 @@ fn described_image(
                 identity: [span.start as u8; 32],
                 width: 112,
                 height: 112,
-                geometry,
-            },
+                geometry, video_chunk_timestamps_ms: Vec::new(), video_chunk_identities: Vec::new() },
             source: processor.encoded_source(
                 ImageEncoding::Png,
                 Arc::from(&b"invalid PNG must stay unprocessed on a prefix hit"[..]),
@@ -7465,6 +7463,65 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
 }
 
 #[test]
+fn complete_image_preparation_maps_decode_and_drain_errors_to_http_status_and_code() {
+    let cases = [
+        (
+            Error::frontend(crate::FrontendError::ImageDecode(Failure::new(
+                "corrupt H.264 bitstream during lazy NVDEC decode",
+            ))),
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_image",
+        ),
+        (
+            Error::execution(
+                ExecutionError::Drain,
+                "unconfirmed CUDA stream drain during NVDEC decode",
+            ),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "server_unavailable",
+        ),
+        (
+            Error::execution(ExecutionError::Worker, "image preparation panicked"),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+        ),
+    ];
+
+    for (raw_error, expected_status, expected_code) in cases {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, mut generation) = fixture.incoming(vec![0; 8], 4);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let (_job_tx, _job_rx) = mpsc::sync_channel::<ImagePreparationJob>(1);
+        let (res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(1);
+        worker.image_preparation = Some(ImagePreparation {
+            sender: Some(_job_tx),
+            receiver: Some(res_rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        });
+        worker.preparing_image = Some(handle);
+        res_tx.send((handle, Err(raw_error))).unwrap();
+
+        worker.complete_image_preparation().unwrap();
+        assert_eq!(worker.preparing_image, None);
+        assert!(worker.active[0].is_none());
+        let GenerationEvent::Error(mapped) = generation.events.try_recv().unwrap() else {
+            panic!("expected GenerationEvent::Error");
+        };
+        assert_eq!(crate::server::status(&mapped), expected_status, "{mapped}");
+        assert_eq!(
+            crate::server::error_code(&mapped),
+            expected_code,
+            "{mapped}"
+        );
+    }
+}
+
+#[test]
 fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampling() {
     use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
     use crate::frontend::images::{
@@ -7566,8 +7623,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
                 max_pixels: 1024,
                 position_side: 48,
                 image_token_id: 248056,
-                video_token_id: 248057,
-            }),
+                video_token_id: 248057, ..Default::default() }),
             ImageLimits {
                 patches_per_feature: 4,
                 ..Default::default()
@@ -9697,8 +9753,7 @@ fn async_grammar_rekeys_controller_slot_on_conditioned_window_resume() {
                 max_pixels: 1024,
                 position_side: 48,
                 image_token_id: 248056,
-                video_token_id: 248057,
-            }),
+                video_token_id: 248057, ..Default::default() }),
             ImageLimits {
                 patches_per_feature: 4,
                 ..Default::default()
@@ -11913,7 +11968,8 @@ fn enable_vlm_image_tokens(
     config.contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
         feature_token,
         span,
-    });
+            video_feature_token: None,
+        });
 }
 
 #[test]

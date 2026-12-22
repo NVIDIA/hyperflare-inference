@@ -2225,6 +2225,7 @@ pub(crate) mod tests {
             eos_token_ids: Vec::new(),
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: None,
+            video: None,
         };
         let frontend = Frontend::load_with_settings(
             FrontendAssets {
@@ -3121,6 +3122,7 @@ pub(crate) mod tests {
             eos_token_ids: vec![eos_id],
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: None,
+            video: None,
         };
         let frontend = Frontend::load_with_settings(
             FrontendAssets {
@@ -4302,8 +4304,7 @@ pub(crate) mod tests {
             max_pixels: 1024,
             position_side: 48,
             image_token_id: image_pad_id,
-            video_token_id: video_pad_id,
-        };
+            video_token_id: video_pad_id, ..Default::default() };
         let settings = FrontendSettings {
             prompt_encoder: PromptEncoder::Jinja,
             image_placeholder_token_id: None,
@@ -4311,6 +4312,7 @@ pub(crate) mod tests {
             eos_token_ids: vec![eos_id],
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: Some(ImageSettings::Qwen(qwen_image_settings.clone())),
+            video: None,
         };
         let frontend = Frontend::load_with_settings(
             FrontendAssets {
@@ -4352,6 +4354,7 @@ pub(crate) mod tests {
         config.contract.frontend.image_tokens = Some(ImageTokenLayout {
             feature_token: image_pad_id,
             span: None,
+            video_feature_token: None,
         });
         config.contract.frontend.tools = Some(ToolParser {
             kind: ToolParserKind::TaggedJson,
@@ -4928,8 +4931,7 @@ pub(crate) mod tests {
             max_pixels: 16_777_216,
             position_side: 48,
             image_token_id: image_pad_id,
-            video_token_id: video_pad_id,
-        };
+            video_token_id: video_pad_id, ..Default::default() };
         let settings = FrontendSettings {
             prompt_encoder: PromptEncoder::Jinja,
             image_placeholder_token_id: None,
@@ -4937,6 +4939,7 @@ pub(crate) mod tests {
             eos_token_ids: vec![eos_id],
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: Some(ImageSettings::Qwen(qwen_image_settings.clone())),
+            video: None,
         };
         let frontend = Frontend::load_with_settings(
             FrontendAssets {
@@ -4978,6 +4981,7 @@ pub(crate) mod tests {
         config.contract.frontend.image_tokens = Some(ImageTokenLayout {
             feature_token: image_pad_id,
             span: None,
+            video_feature_token: None,
         });
         config.contract.iteration_bounds = Some(IterationBounds {
             default_steps: 2,
@@ -5679,8 +5683,7 @@ pub(crate) mod tests {
             max_pixels: 16_777_216,
             position_side: 48,
             image_token_id: image_pad_id,
-            video_token_id: video_pad_id,
-        };
+            video_token_id: video_pad_id, ..Default::default() };
         let settings = FrontendSettings {
             prompt_encoder: PromptEncoder::Jinja,
             image_placeholder_token_id: None,
@@ -5688,6 +5691,7 @@ pub(crate) mod tests {
             eos_token_ids: Vec::new(),
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: Some(ImageSettings::Qwen(qwen_image_settings.clone())),
+            video: None,
         };
         let frontend = Frontend::load_with_settings_unmarked(
             FrontendAssets {
@@ -6450,8 +6454,7 @@ pub(crate) mod tests {
                 max_pixels: 65_536,
                 position_side: 48,
                 image_token_id: 200,
-                video_token_id: 201,
-            }),
+                video_token_id: 201, ..Default::default() }),
             ImageLimits {
                 patches_per_feature: 4,
                 ..Default::default()
@@ -6493,8 +6496,7 @@ pub(crate) mod tests {
                 max_pixels: 16_777_216,
                 position_side: 48,
                 image_token_id: 200,
-                video_token_id: 201,
-            }),
+                video_token_id: 201, ..Default::default() }),
             ImageLimits::for_vision(&vision, 1024).unwrap(),
         )
         .unwrap();
@@ -7471,6 +7473,7 @@ pub(crate) mod tests {
             position_side: 48,
             image_token_id: image_pad_id,
             video_token_id: video_pad_id,
+            ..Default::default()
         };
         let settings = FrontendSettings {
             prompt_encoder: PromptEncoder::Jinja,
@@ -7479,6 +7482,7 @@ pub(crate) mod tests {
             eos_token_ids: Vec::new(),
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: Some(ImageSettings::Qwen(qwen_image_settings.clone())),
+            video: None,
         };
         let frontend = Frontend::load_with_settings_unmarked(
             FrontendAssets {

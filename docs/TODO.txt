@@ -401,3 +401,13 @@
     WDDM or registration hazard, and re-enable Windows batching once qualified
     on live Windows serving workloads without hangs. Close when Windows
     `AsyncTransfer` H2D batching is re-enabled and verified on Windows hardware.
+
+[ ] Qualify hardware NVDEC MP4 decoding and live `flare run` video serving on
+    an exported Qwen VL core declaring `image_tokens.video_feature_token` and
+    `FrontendSettings.video` (`VideoInputSettings`), including
+    `FLARE_RUN_CUDA_TESTS=1` test
+    `frontend::images::video::tests::nvdec_probes_and_decodes_h264_mp4_on_gpu`
+    plus end-to-end `/v1/chat/completions` `video_url` serving, and measure
+    CPU NV12-to-RGB8 conversion plus bicubic resize latency on target hardware.
+    Close when live GPU NVDEC decode, live Qwen VL `video_url` serving, and
+    conversion latency measurements are recorded.

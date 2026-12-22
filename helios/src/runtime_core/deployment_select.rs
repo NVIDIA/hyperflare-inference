@@ -127,6 +127,9 @@ pub struct DeploymentCapabilities {
     /// Scheduler tokens per page, including all shards of a sequence-parallel KV page.
     pub logical_page_tokens: u64,
     pub reserve_bytes: u64,
+    /// Additional transient VRAM headroom reserved for hardware video decode/encode sessions
+    /// (NVDEC / NVENC) declared by the model contract.
+    pub transient_video_headroom_bytes: u64,
     pub engram: EngramMemoryProfile,
     pub input_window_bytes: u64,
     pub source_window_bytes: u64,
@@ -590,6 +593,24 @@ impl DeploymentCapabilities {
 
         let engram = extract_engram_profile(deployment.engram.as_ref(), ranks, &mut rank_profiles)?;
 
+        let mut transient_video_headroom_bytes = 0u64;
+        if model_graphs.iter().any(|g| {
+            g.outputs
+                .iter()
+                .any(|o| o.kind == rwire::OutputKind::VideoNv12U8 as i32)
+        }) {
+            transient_video_headroom_bytes = transient_video_headroom_bytes
+                .saturating_add(super::memory::NVENC_TRANSIENT_HEADROOM_BYTES);
+        }
+        if model_contract
+            .and_then(|m| m.frontend.as_ref())
+            .and_then(|f| f.image_tokens.as_ref())
+            .is_some_and(|t| t.video_feature_token.is_some())
+        {
+            transient_video_headroom_bytes = transient_video_headroom_bytes
+                .saturating_add(super::memory::NVDEC_TRANSIENT_HEADROOM_BYTES);
+        }
+
         let tensor_parallel = if deployment.tensor_parallel == 0 {
             ranks.len() as u32
         } else {
@@ -619,6 +640,7 @@ impl DeploymentCapabilities {
             page_tokens,
             logical_page_tokens,
             reserve_bytes,
+            transient_video_headroom_bytes,
             engram,
             input_window_bytes,
             source_window_bytes,
@@ -778,7 +800,9 @@ impl DeploymentCapabilities {
     /// Default serving headroom reserved beyond fixed allocations, minimum pools, and minimum
     /// caches when no explicit `--memory-limit` overrides it. Matches `memory.rs::headroom`.
     pub fn serving_headroom_bytes(&self) -> u64 {
-        self.reserve_bytes.saturating_add(HEADROOM_BYTES)
+        self.reserve_bytes
+            .saturating_add(HEADROOM_BYTES)
+            .saturating_add(self.transient_video_headroom_bytes)
     }
 
     /// Minimum aligned `Capacity::DEVICE_POOL` bytes required on `rank`.
@@ -2617,6 +2641,7 @@ mod tests {
             page_tokens: 64,
             logical_page_tokens: 64,
             reserve_bytes: 2 * GIB,
+            transient_video_headroom_bytes: 0,
             engram: EngramMemoryProfile::default(),
             input_window_bytes: 0,
             source_window_bytes: 0,
@@ -2672,6 +2697,7 @@ mod tests {
             page_tokens: 64,
             logical_page_tokens: 64,
             reserve_bytes: 2 * GIB,
+            transient_video_headroom_bytes: 0,
             engram: EngramMemoryProfile::default(),
             input_window_bytes: 0,
             source_window_bytes: 0,
@@ -3419,6 +3445,60 @@ mod tests {
 
         cap.reserve_bytes = 2 * GIB;
         assert_eq!(cap.serving_headroom_bytes(), 2 * GIB + HEADROOM_BYTES);
+
+        // Video-input deployments reserve the same 256 MiB NVDEC transient headroom as `memory::headroom`.
+        let mut video_dep = pwire::DeploymentBody {
+            deployment_id: "video-dep".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(rwire::ServingContract {
+                max_sequence_tokens: 4096,
+                page_tokens: 64,
+                reserve_bytes: Some(64 * MIB),
+                model_contract: Some(rwire::ModelContract {
+                    frontend: Some(rwire::FrontendContract {
+                        image_tokens: Some(rwire::ImageTokenLayout {
+                            feature_token: 248_056,
+                            video_feature_token: Some(248_057),
+                            span: None,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rank = pwire::RankBody::default();
+        let video_cap =
+            DeploymentCapabilities::from_bodies(0, "gb202", &video_dep, &[rank.clone()]).unwrap();
+        assert_eq!(
+            video_cap.transient_video_headroom_bytes,
+            super::super::memory::NVDEC_TRANSIENT_HEADROOM_BYTES
+        );
+        assert_eq!(
+            video_cap.serving_headroom_bytes(),
+            64 * MIB + HEADROOM_BYTES + super::super::memory::NVDEC_TRANSIENT_HEADROOM_BYTES
+        );
+        video_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .frontend
+            .as_mut()
+            .unwrap()
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .video_feature_token = None;
+        let image_only_cap =
+            DeploymentCapabilities::from_bodies(0, "gb202", &video_dep, &[rank]).unwrap();
+        assert_eq!(image_only_cap.transient_video_headroom_bytes, 0);
+        assert_eq!(image_only_cap.serving_headroom_bytes(), 64 * MIB + HEADROOM_BYTES);
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub struct Message {
 pub enum Part {
     Text(String),
     Image(String),
+    Video(String),
     Reasoning(String),
     ToolCall {
         id: Option<String>,
@@ -245,7 +246,8 @@ fn content(parts: &[Part]) -> Result<Value> {
         match part {
             Part::Text(text) => values.push(json!({"type":"text","text":text})),
             Part::Image(url) => values.push(json!({"type":"image_url","image_url":{"url":url}})),
-            _ => return Err("tool result content must contain text or images".into()),
+            Part::Video(url) => values.push(json!({"type":"video_url","video_url":{"url":url}})),
+            _ => return Err("tool result content must contain text, images, or videos".into()),
         }
     }
     if values.is_empty() {
@@ -336,7 +338,7 @@ pub fn template_messages(
         };
         for (part_index, part) in message.parts.iter().enumerate() {
             match part {
-                Part::Text(_) | Part::Image(_) => {
+                Part::Text(_) | Part::Image(_) | Part::Video(_) => {
                     if current.get("tool_calls").is_some() {
                         flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
                     }

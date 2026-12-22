@@ -636,8 +636,12 @@ impl NativeResources {
     }
 }
 
-/// Transient VRAM headroom reserved on video-capable cores for per-clip NVENC sessions.
-const NVENC_TRANSIENT_HEADROOM_BYTES: u64 = 256 << 20;
+/// Transient VRAM headroom reserved on video-output cores for per-clip NVENC sessions.
+pub(super) const NVENC_TRANSIENT_HEADROOM_BYTES: u64 = 256 << 20;
+
+/// Transient VRAM headroom reserved on video-input cores for per-clip NVDEC sessions
+/// (20 NV12 DPB surfaces at the 4096×2160 decode cap ≈ 253 MiB).
+pub(super) const NVDEC_TRANSIENT_HEADROOM_BYTES: u64 = 256 << 20;
 
 fn contract_declares_nvenc_video(contract: &crate::model::PreparedContract) -> bool {
     contract.graphs.iter().any(|graph| {
@@ -646,6 +650,14 @@ fn contract_declares_nvenc_video(contract: &crate::model::PreparedContract) -> b
             .iter()
             .any(|output| output.kind == crate::model::contract::OutputKind::VideoNv12U8)
     })
+}
+
+fn contract_declares_nvdec_video(contract: &crate::model::PreparedContract) -> bool {
+    contract
+        .frontend
+        .image_tokens
+        .as_ref()
+        .is_some_and(|tokens| tokens.video_feature_token.is_some())
 }
 
 pub(super) fn headroom(
@@ -666,9 +678,15 @@ pub(super) fn headroom(
     } else {
         0
     };
+    let nvdec_reserve = if contract.is_some_and(contract_declares_nvdec_video) {
+        NVDEC_TRANSIENT_HEADROOM_BYTES
+    } else {
+        0
+    };
     reserve
         .checked_add(HEADROOM_BYTES)
         .and_then(|bytes| bytes.checked_add(nvenc_reserve))
+        .and_then(|bytes| bytes.checked_add(nvdec_reserve))
         .ok_or_else(|| invalid("memory reserve overflows the device budget"))
 }
 
@@ -9193,6 +9211,35 @@ Threads:\t48
         assert_eq!(
             headroom(&config, Some(&video_contract)).unwrap(),
             (64 << 20) + HEADROOM_BYTES + NVENC_TRANSIENT_HEADROOM_BYTES
+        );
+    }
+
+    #[test]
+    fn nvdec_video_input_contract_reserves_transient_vram_headroom() {
+        let mut contract = crate::model::testing::metadata();
+        let config = serde_json::json!({
+            "reserve_bytes": 64u64 << 20,
+        });
+        // Image-only core does not reserve NVDEC transient headroom.
+        contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
+            feature_token: 248_056,
+            video_feature_token: None,
+            span: None,
+        });
+        assert_eq!(
+            headroom(&config, Some(&contract)).unwrap(),
+            (64 << 20) + HEADROOM_BYTES
+        );
+
+        // Video-input core reserves 256 MiB for NVDEC DPB surfaces.
+        contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
+            feature_token: 248_056,
+            video_feature_token: Some(248_057),
+            span: None,
+        });
+        assert_eq!(
+            headroom(&config, Some(&contract)).unwrap(),
+            (64 << 20) + HEADROOM_BYTES + NVDEC_TRANSIENT_HEADROOM_BYTES
         );
     }
 

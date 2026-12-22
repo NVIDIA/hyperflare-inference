@@ -137,6 +137,9 @@ pub struct FrontendSettings {
     pub template_encoding: TemplateEncoding,
     #[cfg(feature = "images")]
     pub image: Option<images::ImageSettings>,
+    #[cfg(feature = "images")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<images::video::VideoInputSettings>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2080,6 +2083,16 @@ impl Frontend {
                         let image_index = image_sources.len();
                         image_sources.push(url.to_owned());
                         *part = serde_json::json!({"type":"image", "image_index":image_index});
+                    } else if kind == "video_url" {
+                        let url = part["video_url"]["url"]
+                            .as_str()
+                            .ok_or_else(|| deepseek::invalid("video_url.url must be a string"))?;
+                        if checkpoint_hints.contains(&(index, part_index + 1)) {
+                            image_checkpoint_hints.push(image_sources.len());
+                        }
+                        let image_index = image_sources.len();
+                        image_sources.push(url.to_owned());
+                        *part = serde_json::json!({"type":"video", "image_index":image_index});
                     }
                 }
             }
@@ -4451,6 +4464,8 @@ mod tests {
             template_encoding: encoding,
             #[cfg(feature = "images")]
             image: None,
+            #[cfg(feature = "images")]
+            video: None,
         };
         Frontend::load_with_settings(
             FrontendAssets {

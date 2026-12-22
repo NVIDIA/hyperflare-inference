@@ -649,6 +649,22 @@ pub(super) fn vision_json(
     if vision.patch_features != 0 {
         value["patch_features"] = json!(vision.patch_features);
     }
+    if let Some(video) = settings.video.as_ref() {
+        value["video"] = json!({
+            "temporal_patch_size": video.temporal_patch_size,
+            "chunk_frames": video.chunk_frames,
+            "fps": video.fps,
+            "min_frames": video.min_frames,
+            "max_frames": video.max_frames,
+            "min_pixels": video.min_pixels,
+            "max_pixels": video.max_pixels,
+            "framing": match wire::VideoFramingKind::try_from(video.framing).ok() {
+                Some(wire::VideoFramingKind::ContiguousVideoFraming) => "contiguous",
+                Some(wire::VideoFramingKind::TimestampedBracketedVideoFraming) => "timestamped_bracketed",
+                _ => "unspecified",
+            },
+        });
+    }
     value
 }
 
@@ -1500,6 +1516,7 @@ mod tests {
             template_encoding: 0,
             prompt_encoder: wire::PromptEncoder::DeepseekV41 as i32,
             image_placeholder_token_id: Some(7),
+            video: None,
         };
         let disabled = wire::VisionCapacity {
             feature_slots: 0,

@@ -386,7 +386,106 @@ def frontend_assets(snapshot, *, prompt_encoder: PromptEncoder | str = PromptEnc
     return assets
 
 
+class VideoFraming(IntEnum):
+    CONTIGUOUS_VIDEO_FRAMING = 1
+    TIMESTAMPED_BRACKETED_VIDEO_FRAMING = 2
+
+
+_VIDEO_FRAMING_NAMES = {
+    "contiguous": int(VideoFraming.CONTIGUOUS_VIDEO_FRAMING),
+    "timestamped_bracketed": int(VideoFraming.TIMESTAMPED_BRACKETED_VIDEO_FRAMING),
+}
+_VIDEO_FRAMING_VALUES = frozenset(_VIDEO_FRAMING_NAMES.values())
+
+
+@dataclass(frozen=True)
+class VideoInputSpec:
+    """Declarative video-input sampling and framing settings for `FrontendSettings.video`."""
+
+    temporal_patch_size: int
+    fps: float
+    min_frames: int
+    max_frames: int
+    min_pixels: int
+    max_pixels: int
+    chunk_frames: int | None = None
+    framing: VideoFraming | int | str = VideoFraming.CONTIGUOUS_VIDEO_FRAMING
+
+
+def video_settings(spec: VideoInputSpec | Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a recipe-declared `FrontendSettings.video` payload."""
+    if isinstance(spec, VideoInputSpec):
+        raw: Mapping[str, Any] = {
+            "temporal_patch_size": spec.temporal_patch_size,
+            "chunk_frames": spec.temporal_patch_size if spec.chunk_frames is None else spec.chunk_frames,
+            "fps": spec.fps,
+            "min_frames": spec.min_frames,
+            "max_frames": spec.max_frames,
+            "min_pixels": spec.min_pixels,
+            "max_pixels": spec.max_pixels,
+            "framing": spec.framing,
+        }
+    elif isinstance(spec, Mapping):
+        raw = spec
+    else:
+        raise TypeError("video_settings requires a VideoInputSpec or mapping")
+    required_keys = {
+        "temporal_patch_size",
+        "fps",
+        "min_frames",
+        "max_frames",
+        "min_pixels",
+        "max_pixels",
+        "framing",
+    }
+    optional_keys = {"chunk_frames"}
+    keys = set(raw)
+    if not required_keys <= keys or not keys <= (required_keys | optional_keys):
+        raise ValueError("unsupported video_settings payload fields")
+    temporal_patch_size = _validate_positive_int(raw["temporal_patch_size"], "temporal_patch_size")
+    if temporal_patch_size not in (1, 2):
+        raise ValueError("unsupported video temporal_patch_size")
+    chunk_frames = (
+        temporal_patch_size
+        if raw.get("chunk_frames") is None
+        else _validate_positive_int(raw["chunk_frames"], "chunk_frames")
+    )
+    if chunk_frames < temporal_patch_size or chunk_frames % temporal_patch_size != 0:
+        raise ValueError("video chunk_frames must be a positive multiple of temporal_patch_size")
+    fps = raw["fps"]
+    if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("unsupported video fps")
+    min_frames = _validate_positive_int(raw["min_frames"], "min_frames")
+    max_frames = _validate_positive_int(raw["max_frames"], "max_frames")
+    if min_frames > max_frames:
+        raise ValueError("unsupported video frame bounds")
+    min_pixels = _validate_positive_int(raw["min_pixels"], "min_pixels")
+    max_pixels = _validate_positive_int(raw["max_pixels"], "max_pixels")
+    if min_pixels > max_pixels:
+        raise ValueError("unsupported video pixel bounds")
+    framing_raw = raw["framing"]
+    if isinstance(framing_raw, str):
+        if framing_raw not in _VIDEO_FRAMING_NAMES:
+            raise ValueError(f"unsupported video framing {framing_raw!r}")
+        framing = _VIDEO_FRAMING_NAMES[framing_raw]
+    elif (isinstance(framing_raw, VideoFraming) or type(framing_raw) is int) and int(framing_raw) in _VIDEO_FRAMING_VALUES:
+        framing = int(framing_raw)
+    else:
+        raise ValueError(f"unsupported video framing {framing_raw!r}")
+    return {
+        "temporal_patch_size": temporal_patch_size,
+        "chunk_frames": chunk_frames,
+        "fps": float(fps),
+        "min_frames": min_frames,
+        "max_frames": max_frames,
+        "min_pixels": min_pixels,
+        "max_pixels": max_pixels,
+        "framing": framing,
+    }
+
+
 def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSpec | None = None,
+                     video_spec: VideoInputSpec | Mapping[str, Any] | None = None,
                      preprocessor=None, prompt_encoder: PromptEncoder | str = PromptEncoder.PROMPT_JINJA,
                      overlay=None, encode_only: bool | None = None):
     """Resolve checkpoint structure during preparation; sampling and image specs are recipe-owned."""
@@ -449,4 +548,8 @@ def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSp
             path = snapshot / image_spec.default_preprocessor if preprocessor is None else Path(preprocessor)
             processor_config = json.loads(path.read_text())
         result["image"] = image_settings(processor_config, model, image_spec)
+    if video_spec is not None:
+        if image_spec is None:
+            raise ValueError("video_spec requires image_spec")
+        result["video"] = video_settings(video_spec)
     return result
