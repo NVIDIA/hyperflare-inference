@@ -618,30 +618,15 @@ impl LoadCatalog {
         authorized.require_loadable()?;
         let core_envelope_digest = authorized.envelope_digest();
         let mut options = options.clone();
-        if options.embedding_table_share_directory.is_some() {
-            let missing = if !cfg!(target_os = "linux") {
-                Some("Linux")
-            } else if options.embedding_table_storage != Some(crate::engram::Storage::Ram) {
-                Some("RAM table storage")
-            } else {
-                None
-            };
-            if let Some(requirement) = missing {
-                if options.embedding_table_share_from_config {
-                    // A host-wide `config.toml` key is advisory: loads that cannot share (other
-                    // models, per-invocation storage overrides, non-Linux hosts) fall back to
-                    // private tables instead of failing. An explicit CLI flag stays fail-closed.
-                    ignore_advisory_embedding_table_share(
-                        &mut options.embedding_table_share_directory,
-                        &mut options.embedding_table_share_from_config,
-                        format_args!("shared embedding tables require {requirement}."),
-                    );
-                } else if cfg!(target_os = "linux") {
-                    return Err(invalid("shared embedding tables require RAM table storage"));
-                } else {
-                    return Err(invalid("shared resident embedding tables require Linux"));
-                }
+        if let Some(reason) = options.embedding_share_requirement(false) {
+            if !options.embedding_table_share_from_config {
+                return Err(invalid(reason));
             }
+            ignore_advisory_embedding_table_share(
+                &mut options.embedding_table_share_directory,
+                &mut options.embedding_table_share_from_config,
+                format_args!("{reason}."),
+            );
         }
         #[cfg(target_os = "linux")]
         let embedding_table_sharing = match options
@@ -1536,9 +1521,9 @@ impl NativeModel {
                     reserve_codec_partition,
                 )?);
             }
-            if options.embedding_table_share_directory.is_some()
-                && model.ranks.iter().any(|rank| rank.integrated)
-            {
+            if let Some(reason) = options.embedding_share_requirement(
+                model.ranks.iter().any(|rank| rank.integrated),
+            ) {
                 if options.embedding_table_share_from_config {
                     // Sharing is qualified on discrete GPUs only; a host-wide key must not
                     // break integrated loads, so it degrades to private tables here. The
@@ -1549,14 +1534,12 @@ impl NativeModel {
                         *embedding_table_sharing = None;
                     }
                     eprintln!(
-                        "Ignoring [paths] embedding_table_share for this load: shared resident embedding tables require discrete GPUs."
+                        "Ignoring [paths] embedding_table_share for this load: {reason}."
                     );
                     share_downgraded = true;
                     embedding_table_shared = false;
                 } else {
-                    return Err(invalid(
-                        "shared resident embedding tables require discrete GPUs",
-                    ));
+                    return Err(invalid(reason));
                 }
             }
             let rank_devices: Vec<_> = model.ranks.iter().map(|rank| rank.device).collect();

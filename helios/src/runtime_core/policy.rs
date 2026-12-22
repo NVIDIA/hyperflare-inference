@@ -845,8 +845,6 @@ pub struct DiscreteHostMemoryRequest {
 /// Deterministic output of the discrete-GPU host-RAM waterfall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscreteHostMemoryPlan {
-    pub host_reserve_bytes: u64,
-    pub embedding_budget_bytes: u64,
     /// True when guarded `auto` (or explicit `ram`/`tokens`) spills KV to host VMM.
     pub kv_extend_active: bool,
     /// Host RAM bytes reserved across all local ranks for online host-VMM KV pages.
@@ -867,6 +865,15 @@ pub struct DiscreteHostMemoryPlan {
 /// 2. `HOST_POOL` (`Execution.async_transfers`), bounded by remaining pinned budget.
 /// 3. `--embedding-table-storage auto` (`ram` -> `disk` with promotion or bounded row cache) from remaining general host RAM.
 pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHostMemoryPlan {
+    discrete_host_budgets(req, 0).0
+}
+
+/// A pre-load snapshot includes mandatory embedding storage. Keep it available to
+/// the embedding resolver, but exclude it from the bytes KV and transfers can spend.
+pub(super) fn discrete_host_budgets(
+    req: DiscreteHostMemoryRequest,
+    reserved_embedding_bytes: u64,
+) -> (DiscreteHostMemoryPlan, u64) {
     let ranks = req.local_ranks.max(1);
     let os_reserve = if req.apply_host_reserve {
         flare_selene::offload::host_reserve_bytes(req.host_ram_total)
@@ -881,7 +888,8 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
         .wddm_non_local_budget
         .map_or(general_initial, |wddm| {
             general_initial.min(wddm.saturating_sub(req.fixed_mapped_host))
-        });
+        })
+        .saturating_sub(reserved_embedding_bytes);
 
     let bytes_per_page_total = req
         .spillable_bytes_per_page_per_rank
@@ -1016,15 +1024,14 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
         req.no_embedding_prefetch,
     );
 
-    DiscreteHostMemoryPlan {
-        host_reserve_bytes: os_reserve,
-        embedding_budget_bytes: general_for_embeddings,
+    let plan = DiscreteHostMemoryPlan {
         kv_extend_active,
         kv_extend_host_bytes,
         kv_extend_target_pages,
         async_host_pool_budget_bytes,
         embedding,
-    }
+    };
+    (plan, general_for_embeddings)
 }
 
 /// Inputs to the unified-memory DRAM waterfall (DGX Spark / RTX Spark N1X).

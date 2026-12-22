@@ -5,6 +5,7 @@
 
 //! Pre-context estimates for the deployment selected from authenticated metadata.
 
+pub use super::DeploymentDecision;
 use super::{DeploymentCapabilities, Feasibility, evaluate_memory};
 use crate::Result;
 use crate::runtime_core::{
@@ -12,10 +13,16 @@ use crate::runtime_core::{
     format::{Core, invalid},
     memory, model, policy, protobuf, wire,
 };
+pub use crate::runtime_core::{
+    memory::{CacheEstimate, DevicePoolEstimate, RankCacheEstimate},
+    selection::SpeculationPlan,
+};
 
 /// The selected deployment and its adapted ranks remain owned by the verified core.
 pub struct ServingProfile<'a> {
     pub contract: &'a wire::ServingContract,
+    /// Automatic selection records each decision in preference order. Pinned cores skip it.
+    pub candidates: &'a [DeploymentDecision],
     pub ranks: Vec<RankNeeds>,
     pub deployment: Option<DeploymentCapabilities>,
     pub(in crate::runtime_core) cores: &'a [Core],
@@ -28,7 +35,7 @@ pub struct ServingProfile<'a> {
 pub struct ServingEstimate {
     pub concurrency: u64,
     pub concurrency_reason: Option<String>,
-    pub speculation: Option<super::super::SpeculationPlan>,
+    pub speculation: Option<SpeculationPlan>,
     pub memory: MemoryEstimate,
     pub cache: memory::CacheEstimate,
     pub kv_ceiling_pages: Option<u64>,
@@ -121,6 +128,13 @@ impl ServingProfile<'_> {
                 )));
             }
         }
+        let integrated: Vec<_> = devices.iter().map(|d| d.integrated).collect();
+        let unified = integrated.contains(&true);
+        if !options.embedding_table_share_from_config
+            && let Some(reason) = options.embedding_share_requirement(unified)
+        {
+            return Err(invalid(reason));
+        }
         let Some(cap) = &self.deployment else {
             return Ok(None);
         };
@@ -153,8 +167,6 @@ impl ServingProfile<'_> {
                 options.speculation(execution, active as usize, &config)
             })
             .transpose()?;
-        let integrated: Vec<_> = devices.iter().map(|d| d.integrated).collect();
-        let unified = integrated.contains(&true);
         let totals: Vec<_> = devices.iter().map(|d| d.memory.total).collect();
         let (width, draft) = cap.cache_geometry(options);
         let logical = cap.logical_page_tokens;
@@ -217,7 +229,10 @@ impl ServingProfile<'_> {
         let budget = policy::ServingMemoryBudget::for_device(
             options.memory_limit,
             unified,
-            budgets.unified.as_ref().map_or(totals[0], |shared| shared.memory.total),
+            budgets
+                .unified
+                .as_ref()
+                .map_or(totals[0], |shared| shared.memory.total),
         );
         let mut detail = MemoryEstimate {
             device_headroom_bytes: memory::device_headroom(
@@ -325,8 +340,22 @@ impl ServingProfile<'_> {
                 0
             };
             let spillable = memory::spillable_kv_bytes_per_page(self.cores);
-            let plan = policy::plan_discrete_host_memory(policy::DiscreteHostMemoryRequest {
-                host_ram_free: host.free,
+            // Forced storage is loaded before KV sizing. Automatic tiering only
+            // requires staging up front and consumes the remaining budget once.
+            if cap.engram.has_tables && options.embedding_table_storage.is_some() {
+                let forced = policy::resolve_auto_embedding_plan(
+                    embedding,
+                    0,
+                    false,
+                    options.embedding_table_storage,
+                    options.embedding_table_cache_bytes,
+                    options.embedding_table_resident_scales,
+                    options.no_embedding_table_prefetch,
+                );
+                tables = Some(resolve_tables(forced, &mut detail)?);
+            }
+            let request = policy::DiscreteHostMemoryRequest {
+                host_ram_free: host.free.saturating_sub(budgets.prefix.host_future),
                 host_ram_total: host.total,
                 apply_host_reserve: true,
                 wddm_non_local_budget: None,
@@ -356,8 +385,12 @@ impl ServingProfile<'_> {
                 explicit_embedding_cache_bytes: options.embedding_table_cache_bytes,
                 explicit_resident_scales: options.embedding_table_resident_scales,
                 no_embedding_prefetch: options.no_embedding_table_prefetch,
-            });
-            detail.host_reserve_bytes = plan.host_reserve_bytes;
+            };
+            let (plan, embedding_budget) = policy::discrete_host_budgets(
+                request,
+                detail.embedding_host_bytes.unwrap_or(staging),
+            );
+            detail.host_reserve_bytes = flare_selene::offload::host_reserve_bytes(host.total);
             if cap.has_async_transfers {
                 let budget = if options.pool_ram_limit.is_none() {
                     plan.async_host_pool_budget_bytes.min(budgets.async_host)
@@ -370,8 +403,10 @@ impl ServingProfile<'_> {
                 }
             }
             if cap.engram.has_tables {
-                detail.embedding_budget_bytes = Some(plan.embedding_budget_bytes);
-                tables = Some(resolve_tables(plan.embedding, &mut detail)?);
+                detail.embedding_budget_bytes = Some(embedding_budget);
+                if tables.is_none() {
+                    tables = Some(resolve_tables(plan.embedding, &mut detail)?);
+                }
             }
             if logical > 0 && options.kv_cache_extend == super::super::KvCacheExtend::Auto {
                 host_kv_floor_pages = Some(floor);

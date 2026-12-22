@@ -862,7 +862,7 @@ pub enum VerifiedCore {
 
 impl VerifiedCore {
     /// Placement and sizing inputs from the selected signed metadata, before execution consent.
-    pub fn serving_profile(&self) -> Result<super::ServingProfile<'_>> {
+    pub fn serving_profile(&self) -> Result<super::plan::ServingProfile<'_>> {
         let (contract, ranks, deployment, cores, embedding_groups) = match self {
             Self::Legacy(core) => (
                 core.index.contract.as_ref(),
@@ -879,7 +879,11 @@ impl VerifiedCore {
                 core.embedding_groups()?,
             ),
         };
-        Ok(super::ServingProfile {
+        Ok(super::plan::ServingProfile {
+            candidates: match self {
+                Self::Legacy(_) => &[],
+                Self::Payload(core) => &core.decisions,
+            },
             contract: contract.ok_or_else(|| invalid("core has no serving contract"))?,
             ranks,
             deployment,
@@ -1108,13 +1112,13 @@ impl VerifiedCore {
                         tensor_parallel.unwrap()
                     )));
                 }
-                let chosen = super::deployment_select::select_deployment(
+                let (chosen, decisions) = super::deployment_select::select_deployment_with_decisions(
                     &candidates,
                     tensor_parallel,
                     rank_u32,
                     selection,
                 )?;
-                let opened = Self::open_selected(
+                let mut opened = PayloadVerifiedCore::open(
                     path,
                     &profiles,
                     payload_auth::Selection::Deployment {
@@ -1122,7 +1126,8 @@ impl VerifiedCore {
                         rank: rank_u32,
                     },
                 )?;
-                Ok((opened, Some(chosen)))
+                opened.decisions = decisions;
+                Ok((Self::Payload(opened), Some(chosen)))
             }
         }
     }
@@ -2497,6 +2502,7 @@ impl super::payload::Files for PayloadSource {
 
 /// An authenticated payload-format core with one prepared deployment adapted for the loader.
 pub struct PayloadVerifiedCore {
+    decisions: Vec<super::plan::DeploymentDecision>,
     metadata: payload_reader::Metadata,
     verified: payload_auth::VerifiedCore,
     cores: Vec<super::format::Core>,
@@ -2814,6 +2820,7 @@ impl PayloadVerifiedCore {
                 link: publisher.license_link.clone(),
             });
         Ok(Self {
+            decisions: Vec::new(),
             metadata,
             verified,
             cores,
@@ -3244,6 +3251,7 @@ impl PayloadVerifiedCore {
         progress: Option<&crate::startup::StartupProgress>,
     ) -> Result<PayloadAuthorizedCore> {
         let Self {
+            decisions: _,
             metadata,
             verified,
             cores,

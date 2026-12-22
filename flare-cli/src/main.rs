@@ -107,8 +107,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     let mut args = match parsed.command {
         cli::Command::Run(args) => *args,
-        cli::Command::Plan { run, json } => {
-            plan::run(*run, &configuration, json, matches.subcommand_matches("plan").unwrap())?;
+        cli::Command::Plan(plan) => {
+            let json = plan.json;
+            plan::run(plan.into_run(), &configuration, json, matches.subcommand_matches("plan").unwrap())?;
             return Ok(std::process::ExitCode::SUCCESS);
         }
         cli::Command::Download(args) => {
@@ -294,7 +295,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configuration
             .apply_model(
                 &mut args.serving,
-                Some(&mut args.served_model_name),
+                Some(&mut args.server.served_model_name),
                 &authorized.model_names()?,
             )
             .map_err(|error| error.to_string())?;
@@ -392,7 +393,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configuration
             .apply_model(
                 &mut args.serving,
-                Some(&mut args.served_model_name),
+                Some(&mut args.server.served_model_name),
                 &authorized.model_names()?,
             )
             .map_err(|error| error.to_string())?;
@@ -464,31 +465,31 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let phase = progress.phase("Read model configuration", None);
     let mut config = owner.server_config().clone();
     config["bind"] = bind.to_string().into();
-    config["scheduler_policy"] = args.scheduler_policy.into();
+    config["scheduler_policy"] = args.server.scheduler_policy.into();
     if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
-    if let Some(idle) = args.sleep_on_idle.filter(|d| !d.is_zero()) {
+    if let Some(idle) = args.server.sleep_on_idle.filter(|d| !d.is_zero()) {
         config["sleep_on_idle_seconds"] = idle.as_secs().into();
-        if args.sleep_on_idle_from_config {
+        if args.server.sleep_on_idle_from_config {
             config["sleep_on_idle_from_config"] = true.into();
         }
     }
-    if let Some(level) = args.sleep_on_idle_level {
+    if let Some(level) = args.server.sleep_on_idle_level {
         config["sleep_on_idle_level"] = level.to_string().into();
     }
-    if args.wake_on_request {
+    if args.server.wake_on_request {
         config["wake_on_request"] = true.into();
-        if args.wake_on_request_from_config {
+        if args.server.wake_on_request_from_config {
             config["wake_on_request_from_config"] = true.into();
         }
-    } else if args.no_wake_on_request {
+    } else if args.server.no_wake_on_request {
         config["wake_on_request"] = false.into();
-        if args.wake_on_request_from_config {
+        if args.server.wake_on_request_from_config {
             config["wake_on_request_from_config"] = true.into();
         }
     }
-    if let Some(name) = args.served_model_name {
+    if let Some(name) = args.server.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
     if !core_parameter_defaults.is_empty() {
@@ -907,7 +908,7 @@ fn apply_catalog_config(
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let had_gpus = !args.gpus.is_empty();
         configuration
-            .apply_model(&mut args.serving, Some(&mut args.served_model_name), &refs)
+            .apply_model(&mut args.serving, Some(&mut args.server.served_model_name), &refs)
             .map_err(|error| error.to_string())?;
         if !had_gpus && !args.gpus.is_empty() {
             progress.with_animation_paused(|| environment::configure(&args.gpus))?;

@@ -128,6 +128,20 @@ impl LoadOptions {
         })
     }
 
+    /// Configuration is advisory. An explicit shared directory must work on every rank.
+    pub(super) fn embedding_share_requirement(&self, integrated: bool) -> Option<&'static str> {
+        self.embedding_table_share_directory.as_ref()?;
+        if !cfg!(target_os = "linux") {
+            Some("shared resident embedding tables require Linux")
+        } else if self.embedding_table_storage != Some(crate::engram::Storage::Ram) {
+            Some("shared embedding tables require RAM table storage")
+        } else if integrated {
+            Some("shared resident embedding tables require discrete GPUs")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn validate_limits(&self, prefill_chunk_size: Option<u64>) -> Result<()> {
         self.prefix_cache
             .validate_compression()

@@ -45,29 +45,11 @@ pub enum Command {
     Run(Box<Run>),
     /// Preview single-host placement and memory for a local or cached core without serving.
     #[command(
-        after_help = "Examples:\n  flare plan model.safetensors\n  flare plan MODEL --memory-limit 30G --json\n\nUses local and cached cores only. Publisher checks may contact the Hub unless --offline is set.\nGraph upload and host memory limits can change the final concurrency and cache sizes.",
-        mut_arg("hosts", |a| a.hide(true)),
-        mut_arg("api_key_file", |a| a.hide(true)),
-        mut_arg("video_dir", |a| a.hide(true)),
-        mut_arg("audio_voices_dir", |a| a.hide(true)),
-        mut_arg("no_advertise", |a| a.hide(true)),
-        mut_arg("bypass_performance_check", |a| a.hide(true)),
-        mut_arg("dangerously_approve_key", |a| a.hide(true)),
-        mut_arg("dangerously_accept_publisher", |a| a.hide(true)),
+        after_help = "Examples:\n  flare plan model.safetensors\n  flare plan MODEL --memory-limit 30G --json\n\nUses local and cached cores only. Publisher checks may contact the Hub unless --offline is set.\nGraph upload and host memory limits can change the final concurrency and cache sizes.\nFor multi-host placement use flare orbit run CORE --dry-run.",
         mut_arg("tensor_parallel", |a| a.value_name("N").help("Select a prepared tensor-parallel size.")),
         mut_arg("publisher_keys", |a| a.help("Additional publisher verification profiles (JSON). Planning never grants execution trust.")),
-        mut_arg("core", |a| a
-            .required_unless_present(clap::builder::Resettable::Reset)
-            .required(true)
-            .help("Local core, MODEL[@VERSION], or cached Hugging Face repository.")),
     )]
-    Plan {
-        #[command(flatten)]
-        run: Box<Run>,
-        /// Print the serving plan as JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Plan(Box<PlanArgs>),
     /// Download a prepared core from the hardware's Hugging Face revision.
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.
@@ -766,37 +748,12 @@ impl OrbitPush {
     pub fn run_args(&self) -> Run {
         Run {
             core: Some(PathBuf::from(&self.core)),
-            host: "127.0.0.1".parse().unwrap(),
-            port: 8000,
-            served_model_name: None,
-            core_parameter: Vec::new(),
-            no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             roce_proxy: self.roce_proxy,
-            roce_hairpin: false,
-            rendezvous: None,
-            rank: None,
-            hosts: Vec::new(),
-            agents_file: None,
-            controller_key: None,
             transfer_streams: self.transfer_streams,
-            stage_only: false,
-            prestaged: false,
-            api_key_file: None,
-            video_dir: None,
-            audio_voices_dir: None,
-            scheduler_policy: "balanced".into(),
-            sleep_on_idle: None,
-            sleep_on_idle_level: None,
-            wake_on_request: false,
-            no_wake_on_request: false,
-            sleep_on_idle_from_config: false,
-            wake_on_request_from_config: false,
-            bypass_performance_check: false,
-            config_memory_limit: None,
-            scheduler: SchedulerOptions::default(),
             serving: self.serving.clone(),
+            ..Run::orbit_defaults()
         }
     }
 }
@@ -1010,40 +967,30 @@ impl OrbitRun {
     pub fn run_args(&self) -> Run {
         Run {
             core: Some(PathBuf::from(self.core.as_deref().unwrap_or_default())),
-            host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
-            port: self.port.unwrap_or(8000),
-            served_model_name: self.served_model_name.clone(),
-            core_parameter: self.core_parameter.clone(),
+            server: ServerOptions {
+                host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
+                port: self.port.unwrap_or(8000),
+                served_model_name: self.served_model_name.clone(),
+                core_parameter: self.core_parameter.clone(),
+                scheduler_policy: self.scheduler_policy.clone().unwrap_or_else(|| "balanced".into()),
+                sleep_on_idle: self.sleep_on_idle,
+                sleep_on_idle_level: self.sleep_on_idle_level,
+                wake_on_request: self.wake_on_request,
+                no_wake_on_request: self.no_wake_on_request,
+                sleep_on_idle_from_config: false,
+                wake_on_request_from_config: false,
+                config_memory_limit: self.config_memory_limit,
+            },
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             roce_proxy: self.roce_proxy,
             roce_hairpin: self.roce_hairpin,
-            rendezvous: None,
-            rank: None,
-            hosts: Vec::new(),
-            agents_file: None,
-            controller_key: None,
             transfer_streams: self.transfer_streams,
-            stage_only: false,
-            prestaged: false,
             api_key_file: self.api_key_file.clone(),
-            video_dir: None,
-            audio_voices_dir: None,
-            scheduler_policy: self
-                .scheduler_policy
-                .clone()
-                .unwrap_or_else(|| "balanced".into()),
-            sleep_on_idle: self.sleep_on_idle,
-            sleep_on_idle_level: self.sleep_on_idle_level,
-            wake_on_request: self.wake_on_request,
-            no_wake_on_request: self.no_wake_on_request,
-            sleep_on_idle_from_config: false,
-            wake_on_request_from_config: false,
-            bypass_performance_check: false,
-            config_memory_limit: self.config_memory_limit,
             scheduler: self.scheduler.clone(),
             serving: self.serving.clone(),
+            ..Run::orbit_defaults()
         }
     }
 }
@@ -1058,16 +1005,38 @@ pub enum TrustCommand {
     },
 }
 
-#[derive(Clone, Debug, Args)]
-#[command(
-    args_override_self = true,
-    after_help = "Examples:\n  flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE\n  flare run model.safetensors\n  flare run model.safetensors --host 0.0.0.0 --port 8080\n\nOmitted options derive automatically from hardware, host configuration, and core defaults."
-)]
-pub struct Run {
-    /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
-    #[arg(value_name = "CORE", required_unless_present = "rank")]
-    pub core: Option<PathBuf>,
+#[derive(Debug, Args)]
+#[command(args_override_self = true)]
+pub struct PlanArgs {
+    /// Local core, MODEL[@VERSION], or cached Hugging Face repository.
+    #[arg(value_name = "CORE")]
+    core: PathBuf,
 
+    #[command(flatten)]
+    pub server: ServerOptions,
+
+    #[command(flatten)]
+    pub load: CoreOptions,
+
+    /// Print the serving plan as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl PlanArgs {
+    pub fn into_run(self) -> Run {
+        Run {
+            core: Some(self.core),
+            server: self.server,
+            serving: ServingOptions { load: self.load, ..Default::default() },
+            ..Run::orbit_defaults()
+        }
+    }
+}
+
+/// Listener and policy settings visible in a serving plan.
+#[derive(Debug, Clone, Args)]
+pub struct ServerOptions {
     /// IP address for the HTTP server [default: server.host, else 127.0.0.1].
     #[arg(
         long,
@@ -1101,6 +1070,55 @@ pub struct Run {
         help_heading = "Serving options"
     )]
     pub core_parameter: Vec<(String, f32)>,
+
+    /// Favor token throughput or balance it with output cadence; all retain token-service fairness.
+    /// Interactive is balanced with a 50 ms first-token target.
+    #[arg(long, value_name = "MODE", default_value = "balanced",
+        value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
+    pub scheduler_policy: String,
+
+    /// Put the server to sleep automatically after this whole-second idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
+    #[arg(long, value_name = "DURATION|off", value_parser = flare_helios::execution::parse_sleep_on_idle, help_heading = "Serving options")]
+    pub sleep_on_idle: Option<std::time::Duration>,
+
+    /// Sleep level used by --sleep-on-idle: 1, 2, or auto [default: server.sleep_on_idle_level, else auto].
+    #[arg(long, value_name = "1|2|auto", help_heading = "Serving options")]
+    pub sleep_on_idle_level: Option<flare_helios::execution::IdleSleepLevel>,
+
+    /// Automatically wake a sleeping server when an inference request arrives [default: enabled when --sleep-on-idle is set, else server.wake_on_request or false].
+    #[arg(long, overrides_with = "no_wake_on_request", help_heading = "Serving options")]
+    pub wake_on_request: bool,
+
+    /// Disable automatic wake-on-request, overriding --sleep-on-idle and [server] wake_on_request = true.
+    #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
+    pub no_wake_on_request: bool,
+
+    /// Whether `sleep_on_idle` originated from host `config.toml` rather than the CLI.
+    #[arg(skip)]
+    pub sleep_on_idle_from_config: bool,
+
+    /// Whether `wake_on_request` originated from host `config.toml` rather than the CLI.
+    #[arg(skip)]
+    pub wake_on_request_from_config: bool,
+
+    /// `[memory] limit` or `reserve` inherited from this host's `config.toml`; applied locally
+    /// without leaking into `--hosts` peer forwarding.
+    #[arg(skip)]
+    pub config_memory_limit: Option<MemoryLimit>,
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(
+    args_override_self = true,
+    after_help = "Examples:\n  flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE\n  flare run model.safetensors\n  flare run model.safetensors --host 0.0.0.0 --port 8080\n\nOmitted options derive automatically from hardware, host configuration, and core defaults."
+)]
+pub struct Run {
+    /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
+    #[arg(value_name = "CORE", required_unless_present = "rank")]
+    pub core: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub server: ServerOptions,
 
     /// Do not advertise the HTTP server over mDNS; a non-loopback --host is advertised
     /// unless server.advertise is false.
@@ -1215,44 +1233,9 @@ pub struct Run {
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub audio_voices_dir: Option<PathBuf>,
 
-    /// Favor token throughput or balance it with output cadence; all retain token-service fairness.
-    /// Interactive is balanced with a 50 ms first-token target.
-    #[arg(long, value_name = "MODE", default_value = "balanced",
-        value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
-    pub scheduler_policy: String,
-
-    /// Put the server to sleep automatically after this whole-second idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
-    #[arg(long, value_name = "DURATION|off", value_parser = flare_helios::execution::parse_sleep_on_idle, help_heading = "Serving options")]
-    pub sleep_on_idle: Option<std::time::Duration>,
-
-    /// Sleep level used by --sleep-on-idle: 1, 2, or auto [default: server.sleep_on_idle_level, else auto].
-    #[arg(long, value_name = "1|2|auto", help_heading = "Serving options")]
-    pub sleep_on_idle_level: Option<flare_helios::execution::IdleSleepLevel>,
-
-    /// Automatically wake a sleeping server when an inference request arrives [default: enabled when --sleep-on-idle is set, else server.wake_on_request or false].
-    #[arg(long, overrides_with = "no_wake_on_request", help_heading = "Serving options")]
-    pub wake_on_request: bool,
-
-    /// Disable automatic wake-on-request, overriding --sleep-on-idle and [server] wake_on_request = true.
-    #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
-    pub no_wake_on_request: bool,
-
-    /// Whether `sleep_on_idle` originated from host `config.toml` rather than the CLI.
-    #[arg(skip)]
-    pub sleep_on_idle_from_config: bool,
-
-    /// Whether `wake_on_request` originated from host `config.toml` rather than the CLI.
-    #[arg(skip)]
-    pub wake_on_request_from_config: bool,
-
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
     pub bypass_performance_check: bool,
-
-    /// `[memory] limit` or `reserve` inherited from this host's `config.toml`; applied locally
-    /// without leaking into `--hosts` peer forwarding.
-    #[arg(skip)]
-    pub config_memory_limit: Option<MemoryLimit>,
 
     #[command(flatten)]
     pub scheduler: SchedulerOptions,
@@ -1317,16 +1300,11 @@ impl EmbeddingStorageArg {
 
 /// Options that select a core's trust, loading, speculation and caching; every rank of a
 /// multi-host core loads with the same values.
-#[derive(Debug, Args, Clone)]
+#[derive(Debug, Args, Clone, Default)]
 pub struct ServingOptions {
-    /// Additional publisher verification profiles (JSON); does not grant execution trust.
-    /// Development cores default to ~/.config/flare/development-publisher.json.
-    /// Interactive acquisition can review and import a profile from the repository.
-    #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
-    pub publisher_keys: Vec<PathBuf>,
-    /// Verify stored allocation and table ranges before loading model GPU resources.
-    #[arg(long)]
-    pub verify_weights: bool,
+    #[command(flatten)]
+    pub load: CoreOptions,
+
     /// Permanently accept this exact signing key together with --dangerously-accept-publisher.
     #[arg(
         long,
@@ -1337,6 +1315,43 @@ pub struct ServingOptions {
     /// Exact Hugging Face publisher namespace acknowledged for unattended first use.
     #[arg(long, requires = "dangerously_approve_key", value_name = "NAMESPACE")]
     pub dangerously_accept_publisher: Option<String>,
+    /// Route RoCE rails and fabric transfers only over subnets every rank holds, as on a switch
+    /// alone, leaving direct cables between ranks unused.
+    #[arg(long, hide = true, help_heading = "Multi-host options")]
+    pub roce_switch_only: bool,
+
+    /// This host's RoCE devices and queue-pair traffic class from `[roce]` in this process's
+    /// configuration. Never a flag and never forwarded to peer ranks: device names belong to each
+    /// host, and ranks exchange the resulting endpoints instead.
+    #[arg(skip)]
+    pub roce: Selection,
+}
+
+impl std::ops::Deref for ServingOptions {
+    type Target = CoreOptions;
+
+    fn deref(&self) -> &CoreOptions {
+        &self.load
+    }
+}
+
+impl std::ops::DerefMut for ServingOptions {
+    fn deref_mut(&mut self) -> &mut CoreOptions {
+        &mut self.load
+    }
+}
+
+/// Core selection, verification and sizing options shared by serving and planning.
+#[derive(Debug, Args, Clone, Default)]
+pub struct CoreOptions {
+    /// Additional publisher verification profiles (JSON); does not grant execution trust.
+    /// Development cores default to ~/.config/flare/development-publisher.json.
+    /// Interactive acquisition can review and import a profile from the repository.
+    #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
+    pub publisher_keys: Vec<PathBuf>,
+    /// Verify stored allocation and table ranges before loading model GPU resources.
+    #[arg(long)]
+    pub verify_weights: bool,
     /// Persistent trust file [default: ~/.config/flare/trust.toml].
     #[arg(long, value_name = "PATH")]
     pub trust_store: Option<PathBuf>,
@@ -1404,17 +1419,6 @@ pub struct ServingOptions {
         help_heading = "Serving options"
     )]
     pub pool_ram: Option<PoolMemoryLimit>,
-
-    /// Route RoCE rails and fabric transfers only over subnets every rank holds, as on a switch
-    /// alone, leaving direct cables between ranks unused.
-    #[arg(long, hide = true, help_heading = "Multi-host options")]
-    pub roce_switch_only: bool,
-
-    /// This host's RoCE devices and queue-pair traffic class from `[roce]` in this process's
-    /// configuration. Never a flag and never forwarded to peer ranks: device names belong to each
-    /// host, and ranks exchange the resulting endpoints instead.
-    #[arg(skip)]
-    pub roce: Selection,
 
     /// Maximum simultaneous requests [default: model/default configuration, then core setting].
     #[arg(long, value_name = "N", help_heading = "Serving options")]
@@ -1619,17 +1623,27 @@ impl std::ops::Deref for Run {
 impl Run {
     /// Core-parameter default overrides keyed by name; later occurrences win.
     pub fn core_parameter_defaults(&self) -> std::collections::BTreeMap<String, f32> {
-        core_parameter_map(&self.core_parameter)
+        core_parameter_map(&self.server.core_parameter)
     }
 
-    /// Default `Run` arguments used by `flare orbit apply` when resolving saved group cores.
+    /// Defaults for Orbit and single-host previews before applying their respective options.
     pub fn orbit_defaults() -> Self {
         Self {
             core: None,
-            host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            port: 8000,
-            served_model_name: None,
-            core_parameter: Vec::new(),
+            server: ServerOptions {
+                host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port: 8000,
+                served_model_name: None,
+                core_parameter: Vec::new(),
+                scheduler_policy: "balanced".to_owned(),
+                wake_on_request: false,
+                no_wake_on_request: false,
+                sleep_on_idle_from_config: false,
+                wake_on_request_from_config: false,
+                sleep_on_idle: None,
+                sleep_on_idle_level: None,
+                config_memory_limit: None,
+            },
             no_advertise: false,
             roce_ring: false,
             roce_chain: false,
@@ -1646,70 +1660,14 @@ impl Run {
             api_key_file: None,
             video_dir: None,
             audio_voices_dir: None,
-            scheduler_policy: "balanced".to_owned(),
             scheduler: SchedulerOptions::default(),
             bypass_performance_check: false,
-            config_memory_limit: None,
-            wake_on_request: false,
-            no_wake_on_request: false,
-            sleep_on_idle_from_config: false,
-            wake_on_request_from_config: false,
-            sleep_on_idle: None,
-            sleep_on_idle_level: None,
-            serving: ServingOptions {
-                deployment: None,
-                publisher_keys: Vec::new(),
-                verify_weights: false,
-                dangerously_approve_key: None,
-                dangerously_accept_publisher: None,
-                trust_store: None,
-                hub: HubOptions {
-                    revision: None,
-                    filename: None,
-                    cache_dir: None,
-                    token_file: None,
-                    offline: false,
-                    tensor_parallel: Vec::new(),
-                    rank: None,
-                    core_cache: None,
-                    hub_cache: None,
-                },
-                gpus: Vec::new(),
-                kv_cache_limit: KvCacheLimit::Auto,
-                kv_cache_extend: None,
-                memory_limit: None,
-                pool_vram: None,
-                pool_ram: None,
-                roce_switch_only: false,
-                roce: Selection::default(),
-                max_concurrency: None,
-                embedding_table_storage: None,
-                embedding_table_share_directory: None,
-                no_embedding_table_share_directory: false,
-                embedding_table_share_from_config: false,
-                embedding_table_cache_size: None,
-                embedding_table_resident_scales: false,
-                no_embedding_table_resident_scales: false,
-                no_embedding_table_prefetch: false,
-                embedding_table_workers: None,
-                mtp_draft_tokens: None,
-                mtp_adaptive_verification: false,
-                no_mtp_adaptive_verification: false,
-                lossless_kv_compression: None,
-                prefix_cache_memory: None,
-                prefix_cache_background_batch_bytes: None,
-                prefix_cache_disk: None,
-                prefix_cache_disk_limit: None,
-                prefix_cache_drain_on_shutdown: None,
-                prefix_cache_max_age: None,
-                prefix_cache_pool: None,
-                prefix_cache_pool_ca: None,
-            },
+            serving: ServingOptions::default(),
         }
     }
 
     pub fn bind_address(&self) -> SocketAddr {
-        SocketAddr::new(self.host, self.port)
+        SocketAddr::new(self.server.host, self.server.port)
     }
 
     /// Serving options every rank of a multi-host core must load with: they select the same
@@ -1726,7 +1684,7 @@ impl Run {
     pub fn load_options(&self) -> LoadOptions {
         let mut options = self.serving.load_options(self.rank);
         if options.memory_limit.is_none() {
-            options.memory_limit = self.config_memory_limit;
+            options.memory_limit = self.server.config_memory_limit;
         }
         options
     }
@@ -2191,13 +2149,13 @@ mod tests {
             let Command::Run(effective) = Cli::try_parse_from(saved).unwrap().command else {
                 panic!()
             };
-            assert_eq!(effective.port, if explicit { 8000 } else { 8001 });
+            assert_eq!(effective.server.port, if explicit { 8000 } else { 8001 });
             assert_eq!(
-                effective.host.to_string(),
+                effective.server.host.to_string(),
                 if explicit { "127.0.0.1" } else { "0.0.0.0" }
             );
             assert_eq!(
-                effective.scheduler_policy,
+                effective.server.scheduler_policy,
                 if explicit { "balanced" } else { "throughput" }
             );
             assert_eq!(
@@ -2313,8 +2271,8 @@ mod tests {
     fn omitted_limits_preserve_core_defaults() {
         let args = run(&["flare", "run", "model.safetensors"]);
         assert_eq!(args.bind_address().to_string(), "127.0.0.1:8000");
-        assert_eq!(args.served_model_name, None);
-        assert_eq!(args.scheduler_policy, "balanced");
+        assert_eq!(args.server.served_model_name, None);
+        assert_eq!(args.server.scheduler_policy, "balanced");
         let options = args.load_options();
         assert_eq!(options.device_labels, None);
         assert_eq!(options.embedding_table_storage, None);
@@ -2345,7 +2303,7 @@ mod tests {
                 "--scheduler-policy",
                 "throughput"
             ])
-            .scheduler_policy,
+            .server.scheduler_policy,
             "throughput"
         );
         assert!(
@@ -2900,7 +2858,7 @@ mod tests {
                 "--served-model-name",
                 name,
             ]);
-            assert_eq!(args.served_model_name.as_deref(), Some(name));
+            assert_eq!(args.server.served_model_name.as_deref(), Some(name));
         }
         for name in ["", " ", "\t"] {
             assert!(

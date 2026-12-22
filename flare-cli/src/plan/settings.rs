@@ -36,13 +36,15 @@ impl Source {
                 .ok()
                 .flatten()
         });
-        let origin = installed.as_ref().map(|i| i.origin());
+        let origin = installed.as_ref();
         Self {
             version: lease.map(|e| e.id().to_owned()),
-            repository: origin.map(|o| o.repository.clone()),
-            revision: origin.map(|o| o.revision.clone()),
-            commit: origin.map(|o| o.commit.clone()),
-            cached_tp_sizes: origin.map(|o| o.sizes.clone()).unwrap_or_default(),
+            repository: origin.map(|o| o.repository().to_owned()),
+            revision: origin.map(|o| o.revision().to_owned()),
+            commit: origin.map(|o| o.commit().to_owned()),
+            cached_tp_sizes: origin
+                .map(|o| o.tensor_parallel_sizes().to_vec())
+                .unwrap_or_default(),
             publisher: publisher.to_owned(),
             verified_weights: args.verify_weights,
         }
@@ -116,7 +118,7 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
         ("port", config.server.port.is_some(), "default"),
         (
             "served_model_name",
-            args.served_model_name.is_some(),
+            args.server.served_model_name.is_some(),
             "core",
         ),
         (
@@ -131,7 +133,7 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
         ("max_concurrency", args.max_concurrency.is_some(), "auto"),
         (
             "memory_limit",
-            args.config_memory_limit.is_some(),
+            args.server.config_memory_limit.is_some(),
             "default",
         ),
         ("pool_vram", args.pool_vram.is_some(), "auto"),
@@ -202,13 +204,21 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
         ),
         ("mtp_draft_tokens", false, "core"),
         ("mtp_adaptive_verification", false, "core"),
-        ("sleep_on_idle", args.sleep_on_idle_from_config, "default"),
+        (
+            "sleep_on_idle",
+            args.server.sleep_on_idle_from_config,
+            "default",
+        ),
         (
             "sleep_on_idle_level",
-            args.sleep_on_idle_level.is_some(),
+            args.server.sleep_on_idle_level.is_some(),
             "auto",
         ),
-        ("wake_on_request", args.wake_on_request_from_config, "auto"),
+        (
+            "wake_on_request",
+            args.server.wake_on_request_from_config,
+            "auto",
+        ),
     ] {
         let opposite = match id {
             "wake_on_request" => Some("no_wake_on_request"),

@@ -1008,6 +1008,19 @@ enum DevicePoolFitError {
     Fatal(crate::Error),
 }
 
+impl DevicePoolFitError {
+    fn into_error(self) -> crate::Error {
+        match self {
+            Self::Fatal(error) => error,
+            Self::Insufficient { pool_name, min_pool, chosen } => invalid(format!(
+                "device pool {pool_name} requires at least {} MiB, but only {} MiB are available",
+                min_pool >> 20,
+                chosen >> 20,
+            )),
+        }
+    }
+}
+
 fn collect_device_pool_bounds(
     cores: &[Core],
     device_pool_names: &[String],
@@ -1228,8 +1241,10 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
     options: &LoadOptions,
     mut report: Option<&mut CacheEstimate>,
 ) -> Result<u64> {
+    // The loader can retry with fewer active requests. A preview must explain a failed fit.
+    let best_effort = report.is_none();
     if cores.is_empty() || available.len() != cores.len() || integrated.len() != cores.len() {
-        return Ok(0);
+        return if best_effort { Ok(0) } else { Err(invalid("invalid cache planning geometry")) };
     }
     let mut est_avail = available.to_vec();
     let mut device_pool_names: Vec<String> = cores[0]
@@ -1308,11 +1323,12 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
         }
     }
     if !device_pool_names.is_empty() {
-        let Ok(per_pool_bounds) = collect_device_pool_bounds(cores, &device_pool_names) else {
-            return Ok(0);
+        let per_pool_bounds = match collect_device_pool_bounds(cores, &device_pool_names) {
+            Err(_) if best_effort => return Ok(0),
+            result => result?,
         };
         let preferred_tokens = preferred_kv_tokens(options, true);
-        let preferred_reserve = compute_preferred_kv_reserve(
+        let preferred_reserve = match compute_preferred_kv_reserve(
             cores,
             &est_avail,
             &min_pool_reserve,
@@ -1325,9 +1341,11 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
             ceiling,
             preferred_tokens,
             |_, _| Some(0),
-        )
-        .unwrap_or_else(|_| min_kv_reserve.clone());
-        let Ok(pools) = size_local_device_pools(
+        ) {
+            Err(_) if best_effort => min_kv_reserve.clone(),
+            result => result?,
+        };
+        let pools = match size_local_device_pools(
             &device_pool_names,
             &per_pool_bounds,
             &est_avail,
@@ -1337,8 +1355,9 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
             None,
             None,
             options.pool_vram_limit,
-        ) else {
-            return Ok(0);
+        ) {
+            Err(_) if best_effort => return Ok(0),
+            result => result.map_err(DevicePoolFitError::into_error)?,
         };
         let total_pools: u64 = pools
             .sizes
@@ -1358,10 +1377,11 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
             }).collect());
         }
     }
-    let Ok((_, pages, snapshots)) =
-        capacities(cores, &est_avail, active, width, page_tokens, ceiling, |_, _| Some(0))
-    else {
-        return Ok(0);
+    let (_, pages, snapshots) = match capacities(
+        cores, &est_avail, active, width, page_tokens, ceiling, |_, _| Some(0),
+    ) {
+        Err(_) if best_effort => return Ok(0),
+        result => result?,
     };
     if let Some(detail) = report {
         detail.snapshot_rows = Some(snapshots);
@@ -4428,18 +4448,7 @@ impl NativeModel {
                 Err(DevicePoolFitError::Insufficient { .. }) if can_decline_locally => {
                     return Ok(CacheSizing::CandidateFits(false));
                 }
-                Err(DevicePoolFitError::Insufficient {
-                    pool_name,
-                    min_pool,
-                    chosen,
-                }) => {
-                    return Err(invalid(format!(
-                        "device pool {pool_name} requires at least {} MiB, but only {} MiB are available",
-                        min_pool >> 20,
-                        chosen >> 20,
-                    )));
-                }
-                Err(DevicePoolFitError::Fatal(err)) => return Err(err),
+                Err(error) => return Err(error.into_error()),
             };
             agreed_pools = if probe {
                 local_pools.clone()
@@ -5168,7 +5177,7 @@ pub(super) fn cache_geometry(
 mod codec_layout_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{
         format::{Allocation, Context, Memory},
         protobuf::wire::Sizing,
@@ -5574,7 +5583,7 @@ mod tests {
         assert!(page_ceiling(KvCacheLimit::Context, false, 1, 64, &contract).is_err());
     }
 
-    fn core(row_bytes: u64, page_bytes: u64, maximum_pages: u64) -> Core {
+    pub(in crate::runtime_core) fn core(row_bytes: u64, page_bytes: u64, maximum_pages: u64) -> Core {
         Core {
             resources: std::collections::HashMap::new(),
             events: vec![],
@@ -9287,6 +9296,45 @@ Threads:\t48
             headroom(&config, Some(&contract)).unwrap(),
             (64 << 20) + HEADROOM_BYTES + NVDEC_TRANSIENT_HEADROOM_BYTES
         );
+    }
+
+    #[test]
+    fn preview_reports_pool_and_capacity_failures_while_load_can_retry() {
+        let check = |cores: &[Core], available: u64, message: &str| {
+            let estimate = |report| estimate_post_pool_vram_kv_pages(
+                cores, &vec![available; cores.len()], &[], &vec![false; cores.len()],
+                1, 1, 64, 64, 128, None, 0, 0, &LoadOptions::default(), report,
+            );
+            assert_eq!(estimate(None).unwrap(), 0);
+            let mut report = CacheEstimate::default();
+            let error = estimate(Some(&mut report)).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        };
+        let pooled = |alignment| {
+            let mut rank = core(65536, 65536, 4096);
+            rank.allocations.push(Allocation {
+                name: "transfer".into(),
+                memory: Memory::Device,
+                alignment,
+                sizing: Some(Sizing {
+                    capacity: 2,
+                    unit_bytes: 1 << 20,
+                    minimum: 16,
+                    maximum: 64,
+                    ..Default::default()
+                }),
+                nbytes: 0,
+                address: Some(0x8000_0000),
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+            });
+            rank
+        };
+        check(&[pooled(65536), pooled(131072)], 1 << 30, "disagree on device pool");
+        check(&[pooled(65536)], 12 << 20, "device pool transfer requires at least");
+        check(&[core(65536, 65536, 4096)], 0, "exceed available memory");
     }
 
     #[test]

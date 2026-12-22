@@ -2069,7 +2069,7 @@ fn split_selector_rank(selector: &str) -> (&str, Option<u32>) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct HubOrigin {
+pub(crate) struct HubOrigin {
     pub repository: String,
     pub revision: String,
     pub commit: String,
@@ -2187,9 +2187,21 @@ pub struct InstalledHubCore {
 }
 
 impl InstalledHubCore {
-    /// The selector and resolved commit recorded for this installed version.
-    pub fn origin(&self) -> &HubOrigin {
-        &self.origin
+    pub fn repository(&self) -> &str {
+        &self.origin.repository
+    }
+
+    pub fn revision(&self) -> &str {
+        &self.origin.revision
+    }
+
+    pub fn commit(&self) -> &str {
+        &self.origin.commit
+    }
+
+    /// Tensor-parallel sizes recorded at acquisition, independent of local readiness.
+    pub fn tensor_parallel_sizes(&self) -> &[u32] {
+        &self.origin.sizes
     }
 
     /// Read cached acquisition provenance for an inventory entry.

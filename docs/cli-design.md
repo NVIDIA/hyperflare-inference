@@ -637,8 +637,10 @@ reasoning-effort vocabulary with its served default, come from core metadata
 ### Serving plans
 
 `flare plan CORE [--json]` previews a single-host launch on the visible GPUs.
-Use the same configuration and serving options as `flare run` to compare
-automatic placement with an explicit choice.
+Use the same placement, memory and policy settings as `flare run` to compare
+automatic placement with an explicit choice. The parser rejects options for
+launching peers, granting trust, configuring API credentials or media directories,
+advertising the server and changing startup diagnostics.
 
 ```sh
 flare plan model.safetensors
@@ -648,10 +650,11 @@ flare plan model.safetensors --gpus 0,1 --max-concurrency 4 --json
 The command accepts local paths, installed `MODEL[@VERSION]` names and cached
 Hub repositories. It keeps the installed version, checks signed metadata and
 uses the same isolated hardware probe and deployment selector as `flare run`.
-Use `--offline` to skip online publisher checks. Planning never downloads a
-core, changes the default version, grants execution trust, creates serving
-contexts or starts a listener. Use `flare download` for a missing core and
-`flare orbit run CORE --dry-run` for multi-host placement.
+Use `--offline` to skip online publisher checks. By default, planning verifies
+signed metadata. `--verify-weights` also reads and hashes stored payload data.
+Planning never downloads a core, changes the default version, grants execution
+trust, creates serving contexts or starts a listener. Use `flare download` for
+a missing core and `flare orbit run CORE --dry-run` for multi-host placement.
 
 The report identifies the core, its publisher, and the cached Hub revision and
 commit when recorded. It describes the selected deployment, other deployments
@@ -689,12 +692,17 @@ speculative verification widths, embedding storage and cache capacity. Use
 - `estimates.device_kv_tokens` counts shared logical pages once across all
   ranks, including draft storage. The KV preference guides device pool
   sizing. The minimum takes precedence when it exceeds that preference.
-  `estimates.host_kv_tokens` estimates extra
-  capacity assuming compatible host-backed CUDA virtual memory.
+  `estimates.host_kv_tokens` estimates extra capacity assuming compatible
+  host-backed CUDA virtual memory. On discrete GPUs, the host budget reserves
+  prefix-cache and input storage, fixed mappings and mandatory embedding
+  allocations before sizing KV extension and transfer pools. Automatic table
+  placement uses the remaining host memory.
 
 Graph upload, host allocation limits, table promotion and memory use by other
-processes can change the final sizes. Legacy cores report placement without
-estimates. Use `flare inspect` to read prepared limits on a machine without a
+processes can change the final sizes. A failed pool or cache calculation
+stops the preview. Legacy cores report placement after basic option and device
+checks. They skip payload-specific cache, concurrency and speculative graph
+validation. Use `flare inspect` to read prepared limits on a machine without a
 compatible GPU.
 
 ### 5.3 `flare inspect`

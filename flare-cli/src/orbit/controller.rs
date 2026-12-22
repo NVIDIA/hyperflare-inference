@@ -4002,7 +4002,7 @@ fn merge_launch_serving_into_run_args(
         run_args.serving.dangerously_accept_publisher.clone();
     parsed_run.serving.trust_store = run_args.serving.trust_store.clone();
     parsed_run.serving.gpus = run_args.serving.gpus.clone();
-    let merged_tp = parsed_run.serving.hub.tensor_parallel;
+    let merged_tp = std::mem::take(&mut parsed_run.serving.hub.tensor_parallel);
     parsed_run.serving.hub = run_args.serving.hub.clone();
     if !merged_tp.is_empty() {
         parsed_run.serving.hub.tensor_parallel = merged_tp;

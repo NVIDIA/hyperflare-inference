@@ -19,7 +19,7 @@
 //! finally pooled asynchronous-transfer deployments (which then fill pinned host RAM before
 //! spilling cold extents to disk as a last resort).
 
-pub(super) mod plan;
+pub mod plan;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -170,8 +170,6 @@ pub struct SelectedDeployment {
     pub deployment_id: String,
     /// Short human-readable summary of why this deployment was selected among multiple candidates.
     pub summary: String,
-    /// Candidates evaluated by the selector, with feasible alternatives in preference order.
-    pub candidates: Vec<DeploymentDecision>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -2314,7 +2312,7 @@ fn select_from_matching<'a>(
     options: &LoadOptions,
     target_label: &str,
     mut check: impl FnMut(&DeploymentCapabilities, &LoadOptions, Option<u64>) -> Result<Option<String>>,
-) -> Result<SelectedDeployment> {
+) -> Result<(SelectedDeployment, Vec<DeploymentDecision>)> {
     if let Some(arch) = target_arch {
         let arch_matching: Vec<&DeploymentCapabilities> = matching
             .iter()
@@ -2354,12 +2352,12 @@ fn select_from_matching<'a>(
                 only.deployment_id
             )));
         }
-        return Ok(SelectedDeployment {
+        let selected = SelectedDeployment {
             index: only.index,
             deployment_id: only.deployment_id.clone(),
             summary: format!("{} ({})", only.deployment_id, only.mode_label()),
-            candidates: vec![only.decision("selected", "only matching deployment")],
-        });
+        };
+        return Ok((selected, vec![only.decision("selected", "only matching deployment")]));
     }
 
     // Stage 2: Requested runtime capability filters.
@@ -2475,22 +2473,22 @@ fn select_from_matching<'a>(
     } else if !cap_rejections.is_empty() {
         summary.push_str(&format!("; filtered {}", cap_rejections.join(", ")));
     }
-    Ok(SelectedDeployment {
+    let selected = SelectedDeployment {
         index: chosen.index,
         deployment_id: chosen.deployment_id.clone(),
-        candidates: decisions,
         summary,
-    })
+    };
+    Ok((selected, decisions))
 }
 
 /// Select one deployment from `candidates` using only structural capabilities, topology,
 /// target device capabilities, and serving options.
-pub fn select_deployment(
+pub(super) fn select_deployment_with_decisions(
     candidates: &[DeploymentCapabilities],
     requested_tp: Option<u32>,
     requested_rank: Option<u32>,
     selection: &CapabilitySelection,
-) -> Result<SelectedDeployment> {
+) -> Result<(SelectedDeployment, Vec<DeploymentDecision>)> {
     if candidates.is_empty() {
         return Err(invalid("core holds no prepared deployment"));
     }
@@ -2622,7 +2620,7 @@ pub fn select_deployment(
     let host_ram = selection
         .host_ram
         .unwrap_or_else(|| super::memory::host_ram_bytes().unwrap_or_default());
-    let mut selected = select_from_matching(
+    let (selected, mut decisions) = select_from_matching(
         matching,
         target_arch,
         allow_multi_tp,
@@ -2658,8 +2656,8 @@ pub fn select_deployment(
             }
         },
     )?;
-    selected.candidates.extend(excluded);
-    Ok(selected)
+    decisions.extend(excluded);
+    Ok((selected, decisions))
 }
 
 /// Select one multi-host deployment across a cluster of per-rank hosts.
@@ -2695,7 +2693,7 @@ pub fn select_cluster_deployment(
         )));
     }
 
-    select_from_matching(
+    let (selected, _) = select_from_matching(
         matching,
         ranks.iter().find_map(|r| r.device.map(|d| d.architecture)),
         false,
@@ -2720,7 +2718,8 @@ pub fn select_cluster_deployment(
             }
             Ok(None)
         },
-    )
+    )?;
+    Ok(selected)
 }
 
 /// Default `MemoryLimit::Reserve` helper exposed for tests and diagnostic formatting.
@@ -2734,6 +2733,15 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
+
+    fn select_deployment(
+        candidates: &[DeploymentCapabilities],
+        tp: Option<u32>,
+        rank: Option<u32>,
+        selection: &CapabilitySelection,
+    ) -> Result<SelectedDeployment> {
+        select_deployment_with_decisions(candidates, tp, rank, selection).map(|(selected, _)| selected)
+    }
 
     fn qwen38_resident(index: usize) -> DeploymentCapabilities {
         DeploymentCapabilities {
@@ -3425,7 +3433,7 @@ mod tests {
 
         // On 96 GiB VRAM + 512 GiB RAM, all three fit -> pure VRAM wins.
         let candidates = vec![pooled.clone(), mapped_host.clone(), pure_vram.clone()];
-        let sel_vram = select_deployment(
+        let (sel_vram, decisions) = select_deployment_with_decisions(
             &candidates,
             Some(1),
             None,
@@ -3437,7 +3445,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sel_vram.deployment_id, "gb202-tp1-fixed");
-        let decisions = &sel_vram.candidates;
         assert_eq!(decisions.len(), 3);
         assert_eq!(decisions[0].outcome, "selected");
         assert_eq!(decisions[1].outcome, "alternative");
@@ -3459,7 +3466,7 @@ mod tests {
         assert_eq!(sel_mapped.deployment_id, "gb202-tp1-mapped-host");
 
         // On 32 GiB VRAM + 128 GiB RAM, 250 GiB mapped host cannot fit -> falls back to pooled.
-        let sel_pooled = select_deployment(
+        let (sel_pooled, decisions) = select_deployment_with_decisions(
             &candidates,
             Some(1),
             None,
@@ -3471,7 +3478,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sel_pooled.deployment_id, "gb202-tp1-pooled");
-        assert!(sel_pooled.candidates.iter().any(|d|
+        assert!(decisions.iter().any(|d|
             d.outcome == "infeasible" && d.reason.contains("fixed mapped host memory")
         ));
         assert!(
@@ -5080,6 +5087,112 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn preview_reserves_prefix_inputs_and_embedding_tables_before_discrete_kv_extension() {
+        use crate::engram::{Index, Plane, Planes, Storage, Table};
+        use crate::runtime_core::{RankNeeds, memory::tests::core};
+        let mut cap = qwen38_resident(0);
+        cap.ranks[0].kv_planes[0].unit_bytes = 2 * MIB;
+        cap.input_window_bytes = 64 * MIB;
+        let mut rank = core(4 * MIB, 2 * MIB, 65536);
+        rank.execution = Some(rwire::Execution {
+            graphs: vec![rwire::ExecutionGraph {
+                kind: "decode".into(),
+                batch_capacity: 16,
+                token_capacity: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let index = Index {
+            tables: vec![Table {
+                layer: 0,
+                planes: Planes::single(Plane::single(0, 0, (40 * GIB) as usize, 64)),
+                partition: None,
+                heads: 1,
+                per_rank: false,
+                weights: "w".into(),
+                scales: None,
+                hashes: "hash".into(),
+                event: "ready".into(),
+                request: None,
+                prefetch: None,
+            }],
+        };
+        cap.engram = EngramMemoryProfile {
+            has_tables: true,
+            shared_weight_bytes: 40 * GIB,
+            shared_staging_bytes: crate::engram::staging_bytes(&index, 16, 1).unwrap(),
+            ..Default::default()
+        };
+        let profile = plan::ServingProfile {
+            contract: &rwire::ServingContract::default(),
+            candidates: &[],
+            ranks: vec![RankNeeds {
+                architecture: cap.architecture,
+                device_bytes: cap.ranks[0].fixed_device_bytes,
+            }],
+            deployment: Some(cap),
+            cores: &[rank],
+            embedding_groups: vec![(index, vec![0])],
+        };
+        let host = ram(64 * GIB, 64 * GIB);
+        let estimate = |integrated, options: &LoadOptions| {
+            let gpu = DeviceCapability { integrated, ..discrete_gpu(94, 96) };
+            profile.estimate(&[gpu], host, options).map(Option::unwrap)
+        };
+        let mut options = LoadOptions {
+            kv_cache_extend: KvCacheExtend::Off,
+            ..Default::default()
+        };
+        let plain = estimate(false, &options).unwrap();
+        assert_eq!(plain.embedding.unwrap().storage, Storage::Ram);
+        options.prefix_cache.memory_bytes = Some(48 * GIB);
+        let prefix = estimate(false, &options).unwrap();
+        assert_eq!(prefix.embedding.unwrap().storage, Storage::Disk);
+        assert!(prefix.memory.prefix_host_bytes >= 48 * GIB);
+        assert_eq!(prefix.memory.input_host_bytes, 64 * MIB);
+        assert_eq!(
+            prefix.memory.embedding_budget_bytes.unwrap() + prefix.memory.prefix_host_bytes,
+            plain.memory.embedding_budget_bytes.unwrap()
+        );
+
+        options.kv_cache_extend = KvCacheExtend::Ram;
+        for (storage, prefix_gib) in [(None, 48), (Some(Storage::Ram), 8), (Some(Storage::Disk), 8)] {
+            options.embedding_table_storage = storage;
+            options.prefix_cache.memory_bytes = Some(prefix_gib * GIB);
+            let estimate = estimate(false, &options).unwrap();
+            let m = &estimate.memory;
+            let used = m.host_reserve_bytes + m.input_host_bytes + m.prefix_host_bytes
+                + m.embedding_host_bytes.unwrap() + m.host_kv_bytes.unwrap()
+                + profile.deployment.as_ref().unwrap().ranks[0].fixed_mapped_host_bytes;
+            assert!(m.host_kv_bytes.unwrap() > 0);
+            assert_eq!(m.host_kv_bytes, estimate.host_kv_pages.map(|pages| pages * 2 * MIB));
+            assert!(used <= host.free && host.free - used < 2 * MIB, "{m:?}");
+        }
+
+        options = LoadOptions {
+            embedding_table_share_directory: Some("unused".into()),
+            ..Default::default()
+        };
+        for storage in [None, Some(Storage::Disk), Some(Storage::Ram)] {
+            options.embedding_table_storage = storage;
+            let result = estimate(false, &options);
+            if cfg!(target_os = "linux") && storage == Some(Storage::Ram) {
+                result.unwrap();
+            } else {
+                let message = if cfg!(target_os = "linux") { "RAM table storage" } else { "Linux" };
+                assert!(result.unwrap_err().to_string().contains(message));
+            }
+        }
+        let error = estimate(true, &options).unwrap_err();
+        let message = if cfg!(target_os = "linux") { "discrete GPUs" } else { "Linux" };
+        assert!(error.to_string().contains(message), "{error}");
+        options.embedding_table_storage = None;
+        options.embedding_table_share_from_config = true;
+        estimate(false, &options).unwrap();
     }
 
     #[test]

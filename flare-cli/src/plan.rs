@@ -12,7 +12,8 @@ use flare_helios::{
     core::cache::Entry,
     engram::Storage,
     runtime_core::{
-        CacheEstimate, CapabilitySelection, DeploymentDecision, MemoryEstimate, SpeculationPlan,
+        CapabilitySelection,
+        plan::{CacheEstimate, DeploymentDecision, MemoryEstimate, SpeculationPlan},
         policy::{self, GpuTopology, SettingSource},
     },
     startup::StartupProgress,
@@ -106,20 +107,6 @@ pub fn run(
     json: bool,
     matches: &clap::ArgMatches,
 ) -> Result<()> {
-    if !args.hosts.is_empty()
-        || args.rank.is_some()
-        || args.transfer_streams.is_some()
-        || args.rendezvous.is_some()
-        || args.roce_ring
-        || args.roce_chain
-        || args.stage_only
-        || args.prestaged
-    {
-        return Err(MULTI_HOST.into());
-    }
-    if args.dangerously_approve_key.is_some() || args.dangerously_accept_publisher.is_some() {
-        return Err("plan cannot grant execution trust. Omit the publisher approval flags".into());
-    }
     if !args.gpus.is_empty() {
         environment::configure(&args.gpus)?;
     }
@@ -176,7 +163,11 @@ fn resolve(
         .chain(contract.served_names.iter().map(String::as_str))
         .collect();
     config
-        .apply_model(&mut args.serving, Some(&mut args.served_model_name), &names)
+        .apply_model(
+            &mut args.serving,
+            Some(&mut args.server.served_model_name),
+            &names,
+        )
         .map_err(|e| e.to_string())?;
     profile.validate_parameters(&args.core_parameter_defaults())?;
     let cap = profile.deployment.as_ref();
@@ -290,13 +281,14 @@ fn resolve(
         (true, _) => SettingSource::Config,
         _ => SettingSource::Cli,
     };
-    let idle = args.sleep_on_idle.filter(|d| !d.is_zero());
-    let wake = (args.wake_on_request || args.no_wake_on_request).then_some(args.wake_on_request);
+    let idle = args.server.sleep_on_idle.filter(|d| !d.is_zero());
+    let wake = (args.server.wake_on_request || args.server.no_wake_on_request)
+        .then_some(args.server.wake_on_request);
     let sleep = policy::resolve_sleep_wake(
         idle,
-        source(args.sleep_on_idle_from_config, idle.is_some()),
+        source(args.server.sleep_on_idle_from_config, idle.is_some()),
         wake,
-        source(args.wake_on_request_from_config, wake.is_some()),
+        source(args.server.wake_on_request_from_config, wake.is_some()),
         contract
             .model_contract
             .as_ref()
@@ -305,15 +297,11 @@ fn resolve(
     let default_level = flare_helios::execution::SleepLevel::for_memory_topology(
         devices.iter().any(|d| d.integrated),
     );
-    let sleep_level = args.sleep_on_idle_level.unwrap_or_default();
+    let sleep_level = args.server.sleep_on_idle_level.unwrap_or_default();
     Ok(Plan {
         source: Source::read(&args, lease, &review.disclosure.publisher),
         setting_sources,
-        deployment_candidates: review
-            .selected_deployment
-            .as_ref()
-            .map(|s| s.candidates.clone())
-            .unwrap_or_default(),
+        deployment_candidates: profile.candidates.to_vec(),
         placement,
         used_nvlink_clique,
         visible_gpu_count: selection.devices.len(),
@@ -341,8 +329,8 @@ fn resolve(
         kv_cache_limit: options.kv_cache_limit.to_string(),
         kv_cache_extend: options.kv_cache_extend.to_string(),
         bind: args.bind_address(),
-        served_model_name: args.served_model_name,
-        scheduler_policy: args.scheduler_policy,
+        served_model_name: args.server.served_model_name,
+        scheduler_policy: args.server.scheduler_policy,
         sleep_on_idle_seconds: sleep.sleep_on_idle.map(|d| d.as_secs()),
         sleep_on_idle_level: sleep_level.to_string(),
         wake_on_request: sleep.wake_on_request,
@@ -358,33 +346,39 @@ mod tests {
     use flare_helios::runtime_core::{DeviceCapability, MemorySnapshot, policy::VisibleGpu, wire};
     use std::path::PathBuf;
 
+    fn configure_caches(
+        deployment: &mut flare_helios::core::export::PublishDeployment,
+        active: u64,
+    ) {
+        let contract = deployment.body.contract.as_mut().unwrap();
+        contract.max_active = Some(active);
+        contract.max_sequence_tokens = 32768;
+        contract.page_tokens = 64;
+        for (name, capacity, maximum, address) in [
+            ("state", wire::Capacity::StateRows, 5, 0x100000000),
+            ("kv", wire::Capacity::KvPages, 8192, 0x200000000),
+        ] {
+            deployment.ranks[0].body.allocations.push(
+                flare_helios::core::schema::wire::Allocation {
+                    name: name.into(),
+                    alignment: 65536,
+                    address: Some(address),
+                    sizing: Some(wire::Sizing {
+                        capacity: capacity as i32,
+                        unit_bytes: 65536,
+                        maximum,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
     fn signed_core(dir: &Path) -> (PathBuf, PathBuf) {
         let (root, profile, _, _) =
             crate::hub::tests::publish_fixture(dir, "test-tp1", "sm120", "org/test", |req| {
-                let deployment = &mut req.deployments[0];
-                let contract = deployment.body.contract.as_mut().unwrap();
-                contract.max_active = Some(8);
-                contract.max_sequence_tokens = 32768;
-                contract.page_tokens = 64;
-                for (name, capacity, maximum, address) in [
-                    ("state", wire::Capacity::StateRows, 5, 0x100000000),
-                    ("kv", wire::Capacity::KvPages, 8192, 0x200000000),
-                ] {
-                    deployment.ranks[0].body.allocations.push(
-                        flare_helios::core::schema::wire::Allocation {
-                            name: name.into(),
-                            alignment: 65536,
-                            address: Some(address),
-                            sizing: Some(wire::Sizing {
-                                capacity: capacity as i32,
-                                unit_bytes: 65536,
-                                maximum,
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
-                    );
-                }
+                configure_caches(&mut req.deployments[0], 8);
             });
         (root, profile)
     }
@@ -419,10 +413,11 @@ mod tests {
             .unwrap();
         let mut cli = Cli::from_arg_matches(&matches).unwrap();
         config.apply(&mut cli, &matches, dir).unwrap();
-        let Command::Plan { run, json: true } = cli.command else {
-            panic!("expected a JSON plan")
+        let Command::Plan(plan) = cli.command else {
+            panic!("expected a plan")
         };
-        (*run, matches.remove_subcommand().unwrap().1)
+        assert!(plan.json);
+        (plan.into_run(), matches.remove_subcommand().unwrap().1)
     }
 
     fn device(architecture: [i32; 2], integrated: bool) -> DeviceCapability {
@@ -548,12 +543,32 @@ mod tests {
     }
 
     #[test]
+    fn preview_rejects_a_signed_text_core_without_cache_allocations() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (core, profile, _, _) = crate::hub::tests::signed_payload_fixture(dir);
+        let config = Configuration::default();
+        let args = arguments(dir, &core, &profile, &config, &[]);
+        let error = plan(args, &config, vec![device([12, 0], false)])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("continuation-row and KV-page allocations"),
+            "{error}"
+        );
+        assert!(!dir.join("trust.toml").exists());
+    }
+
+    #[test]
     fn requested_concurrency_filters_the_signed_deployment_catalog() {
         use flare_helios::core::export::{PublishDeployment, PublishRank};
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let (core, profile, _, _) =
             crate::hub::tests::publish_fixture(dir, "single", "sm120", "org/test", |request| {
+                configure_caches(&mut request.deployments[0], 1);
                 let single = &request.deployments[0];
                 let mut body = single.body.clone();
                 body.deployment_id = "batch".into();
@@ -692,15 +707,39 @@ mod tests {
     }
 
     #[test]
-    fn multi_host_requests_direct_users_to_orbit() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        let (core, profile) = signed_core(dir);
-        let config = Configuration::default();
-        let (peers, matches) = arguments(dir, &core, &profile, &config, &["--hosts", "peer"]);
-        let error = run(peers, &config, false, &matches).unwrap_err();
-        assert!(error.to_string().contains("orbit run"), "{error}");
-        assert!(!dir.join("trust.toml").exists());
+    fn planning_rejects_launch_and_trust_options_at_parse_time() {
+        for flag in [
+            "--hosts",
+            "--roce-switch-only",
+            "--roce-ring",
+            "--roce-chain",
+            "--roce-proxy",
+            "--roce-hairpin",
+            "--rank",
+            "--rendezvous",
+            "--agents-file",
+            "--controller-key",
+            "--transfer-streams",
+            "--stage-only",
+            "--prestaged",
+            "--api-key-file",
+            "--video-dir",
+            "--audio-voices-dir",
+            "--no-advertise",
+            "--bypass-performance-check",
+            "--no-scheduler-cost-cache",
+            "--dangerously-approve-key",
+            "--dangerously-accept-publisher",
+        ] {
+            let err = Cli::command()
+                .try_get_matches_from(["flare", "plan", "core", flag])
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag}: {err}"
+            );
+        }
     }
 
     #[test]
