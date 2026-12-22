@@ -779,7 +779,6 @@ pub(super) fn template_inputs<'a>(
         options.insert("tool_choice".into(), choice.into());
     }
     if options.get("reasoning_effort").is_none_or(Value::is_null) {
-        options.remove("reasoning_effort");
         if let Some(effort) = opts.effort {
             options.insert(
                 "reasoning_effort".into(),
@@ -789,7 +788,9 @@ pub(super) fn template_inputs<'a>(
             );
         } else if raw.is_none() {
             // The declared default is what a request that names no effort is served, which is
-            // what `GetCapabilities` reports as `default_reasoning_effort`.
+            // what `GetCapabilities` reports as `default_reasoning_effort`. Keep an explicit
+            // JSON null intact when no replacement is inserted so it overrides any frontend
+            // default during prompt encoding.
             insert_default_reasoning_effort(frontend, &mut options);
         }
     }
