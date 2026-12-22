@@ -941,6 +941,14 @@ pub struct OrbitRun {
     #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
     pub no_wake_on_request: bool,
 
+    /// Drop unsupported hosted tool declarations (such as web_search) instead of rejecting requests with 400 [default: false].
+    #[arg(long, overrides_with = "no_drop_hosted_tools", help_heading = "Serving options")]
+    pub drop_hosted_tools: bool,
+
+    /// Reject unsupported hosted tool declarations with 400, overriding [server] drop_hosted_tools = true.
+    #[arg(long, overrides_with = "drop_hosted_tools", help_heading = "Serving options")]
+    pub no_drop_hosted_tools: bool,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -1026,6 +1034,11 @@ impl OrbitRun {
         } else if self.no_wake_on_request {
             options.push("--no-wake-on-request".into());
         }
+        if self.drop_hosted_tools {
+            options.push("--drop-hosted-tools".into());
+        } else if self.no_drop_hosted_tools {
+            options.push("--no-drop-hosted-tools".into());
+        }
         options.extend(self.scheduler.options());
         options
     }
@@ -1056,6 +1069,8 @@ impl OrbitRun {
             transfer_streams: self.transfer_streams,
             api_key_file: self.api_key_file.clone(),
             allow_origin: self.allow_origin.clone(),
+            drop_hosted_tools: self.drop_hosted_tools,
+            no_drop_hosted_tools: self.no_drop_hosted_tools,
             scheduler: self.scheduler.clone(),
             serving: self.serving.clone(),
             ..Run::orbit_defaults()
@@ -1319,6 +1334,14 @@ pub struct Run {
     /// Directory for /v1/audio/voices uploaded reference audio [default: paths.audio_voices_dir, else ~/.cache/flare/voices].
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub audio_voices_dir: Option<PathBuf>,
+
+    /// Drop unsupported hosted tool declarations (such as web_search) instead of rejecting requests with 400 [default: false].
+    #[arg(long, overrides_with = "no_drop_hosted_tools", help_heading = "Serving options")]
+    pub drop_hosted_tools: bool,
+
+    /// Reject unsupported hosted tool declarations with 400, overriding [server] drop_hosted_tools = true.
+    #[arg(long, overrides_with = "drop_hosted_tools", help_heading = "Serving options")]
+    pub no_drop_hosted_tools: bool,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
@@ -1753,6 +1776,8 @@ impl Run {
             allow_origin: Vec::new(),
             video_dir: None,
             audio_voices_dir: None,
+            drop_hosted_tools: false,
+            no_drop_hosted_tools: false,
             scheduler: SchedulerOptions::default(),
             bypass_performance_check: false,
             serving: ServingOptions::default(),

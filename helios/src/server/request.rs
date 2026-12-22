@@ -413,6 +413,9 @@ fn prepare_inference_inner(
                 .filter(|tool| selected_tool(tool))
                 .map(|tool| tool_definition_value(tool, frontend.prompt_encoder(), false))
                 .collect();
+            if !out.content.tools.is_empty() && config.contract.frontend.tools.is_none() {
+                return Err("tool parsing is not prepared".into());
+            }
         } else if let ToolChoice::Allowed { tools, .. } = &request.tool_choice {
             out.content.tools.retain(|entry| {
                 entry
@@ -1431,6 +1434,7 @@ mod tests {
                 tools: vec![selected.clone()],
                 tool_choice,
                 parallel_tool_calls: true,
+                client_tool_search: false,
                 choices: 1,
             };
             assert!(compile_strict_validators(&compiler, &request).is_ok());
