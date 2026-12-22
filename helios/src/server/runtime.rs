@@ -1610,6 +1610,18 @@ fn collect_async_transfer_health(
     checks
 }
 
+pub(super) fn apply_image_preparation_shutdown(
+    shutdown: &mut Shutdown,
+    image_shutdown: Shutdown,
+) {
+    if !image_shutdown.drained {
+        shutdown.drained = false;
+    }
+    if shutdown.error.is_none() {
+        shutdown.error = image_shutdown.error;
+    }
+}
+
 pub(super) fn apply_sleep_undrained_shutdown(
     shutdown: &mut Shutdown,
     controller: Option<&Arc<dyn crate::execution::SleepController>>,
@@ -2218,7 +2230,15 @@ impl ModelRuntime {
                     Error::execution(ExecutionError::Closed, "model runtime stopped")
                 });
                 worker.fail_all(&final_error);
+                let mut image_shutdown = Shutdown {
+                    drained: true,
+                    error: None,
+                };
+                if let Some(mut image_preparation) = worker.image_preparation.take() {
+                    image_preparation.close(&mut image_shutdown);
+                }
                 let mut shutdown = executor.close();
+                apply_image_preparation_shutdown(&mut shutdown, image_shutdown);
                 apply_sleep_undrained_shutdown(
                     &mut shutdown,
                     worker
@@ -2768,6 +2788,7 @@ pub(super) struct ImagePreparation {
     sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
     receiver: Option<mpsc::Receiver<ImagePreparationResult>>,
     stop: Arc<AtomicBool>,
+    undrained: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -2776,7 +2797,9 @@ impl ImagePreparation {
         let (sender, jobs) = mpsc::sync_channel::<ImagePreparationJob>(1);
         let (results, receiver) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let undrained = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let worker_undrained = undrained.clone();
         let thread = thread::spawn(move || {
             while let Ok((handle, image, cancelled)) = jobs.recv() {
                 if worker_stop.load(Ordering::Acquire) {
@@ -2795,6 +2818,9 @@ impl ImagePreparation {
                         )),
                     }
                 };
+                if matches!(prepared, Err(Error::Execution(ExecutionError::Drain(_)))) {
+                    worker_undrained.store(true, Ordering::Release);
+                }
                 if results.send((handle, prepared)).is_err() {
                     break;
                 }
@@ -2804,6 +2830,7 @@ impl ImagePreparation {
             sender: Some(sender),
             receiver: Some(receiver),
             stop,
+            undrained,
             thread: Some(thread),
         }
     }
@@ -2820,6 +2847,43 @@ impl ImagePreparation {
     ) -> std::result::Result<ImagePreparationResult, mpsc::TryRecvError> {
         self.receiver.as_ref().unwrap().try_recv()
     }
+
+    pub(super) fn has_undrained_work(&self) -> bool {
+        self.undrained.load(Ordering::Acquire)
+    }
+
+    pub(super) fn note_drain_error(&self, error: &Error) {
+        if matches!(error, Error::Execution(ExecutionError::Drain(_))) {
+            self.undrained.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn close(&mut self, shutdown: &mut Shutdown) {
+        self.stop.store(true, Ordering::Release);
+        self.sender.take();
+        self.receiver.take();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            self.undrained.store(true, Ordering::Release);
+            shutdown.drained = false;
+            if shutdown.error.is_none() {
+                shutdown.error = Some(Error::execution(
+                    ExecutionError::Worker,
+                    "image preparation thread panicked during shutdown",
+                ));
+            }
+        }
+        if self.undrained.load(Ordering::Acquire) {
+            shutdown.drained = false;
+            if shutdown.error.is_none() {
+                shutdown.error = Some(Error::execution(
+                    ExecutionError::Drain,
+                    "image preparation left a CUDA stream undrained",
+                ));
+            }
+        }
+    }
 }
 
 impl Drop for ImagePreparation {
@@ -2827,8 +2891,10 @@ impl Drop for ImagePreparation {
         self.stop.store(true, Ordering::Release);
         self.sender.take();
         self.receiver.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            self.undrained.store(true, Ordering::Release);
         }
     }
 }
@@ -3432,6 +3498,12 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn has_undrained_image_preparation(&self) -> bool {
+        self.image_preparation
+            .as_ref()
+            .is_some_and(ImagePreparation::has_undrained_work)
+    }
+
     fn handle_sleep<E: RuntimeExecutor>(
         &mut self,
         executor: &mut E,
@@ -3483,6 +3555,12 @@ impl<'a> Worker<'a> {
                 ));
             }
             // Level 1 -> Level 2 downgrade while already sleeping.
+            if self.has_undrained_image_preparation() {
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+                ));
+            }
             if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
@@ -3550,6 +3628,7 @@ impl<'a> Worker<'a> {
             })
             || self.scheduler.diffusion_active_count() > 0
             || self.scheduler.diffusion_retiring_count() > 0
+            || self.preparing_image.is_some()
             || executor.outstanding() > 0
             || self.kv_migration.is_some()
         {
@@ -3608,6 +3687,12 @@ impl<'a> Worker<'a> {
                     thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
+        }
+        if self.has_undrained_image_preparation() {
+            return Err(Error::execution(
+                ExecutionError::Drain,
+                "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+            ));
         }
         // Validate peer ranks once idle BEFORE draining Selene / evicting GPU KV cache or
         // unmapping any memory.
@@ -4167,6 +4252,9 @@ impl<'a> Worker<'a> {
                 }
             };
             let (handle, prepared) = result;
+            if let Err(ref error) = prepared {
+                worker.note_drain_error(error);
+            }
             let slot = handle.slot as usize;
             if let Some(active) = self
                 .active
@@ -4220,6 +4308,7 @@ impl<'a> Worker<'a> {
             } else {
                 if self.preparing_image == Some(handle) {
                     self.preparing_image = None;
+                    progress = true;
                 }
                 continue;
             }

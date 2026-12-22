@@ -163,16 +163,20 @@ fn qwen(
     if config.contract.frontend.image_layout == Some(ImageLayoutKind::Qwen) {
         let [t, h, w] = geometry.grid_thw;
         let expected = (t == 1)
-            .then(|| usize::try_from(h).ok().filter(|&h| h > 0 && h % 2 == 0))
+            .then(|| {
+                usize::try_from(h)
+                    .ok()
+                    .filter(|&h| h > 0 && h % super::MERGE == 0)
+            })
             .flatten()
             .and_then(|h| {
                 usize::try_from(w)
                     .ok()
-                    .filter(|&w| w > 0 && w % 2 == 0)
+                    .filter(|&w| w > 0 && w % super::MERGE == 0)
                     .and_then(|w| h.checked_mul(w))
             });
         if expected != Some(geometry.patches)
-            || geometry.tokens.checked_mul(4) != Some(geometry.patches)
+            || geometry.tokens.checked_mul(super::MERGE * super::MERGE) != Some(geometry.patches)
         {
             return Err("invalid Qwen vision grid extent".into());
         }

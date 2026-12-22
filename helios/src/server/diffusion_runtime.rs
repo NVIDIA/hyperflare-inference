@@ -1801,6 +1801,9 @@ impl DiffusionWorker {
                 }
             };
             let (handle, prepared) = result;
+            if let Err(ref error) = prepared {
+                worker.note_drain_error(error);
+            }
             let slot = handle.slot as usize;
             if let Some(active) = self
                 .active
@@ -1830,6 +1833,7 @@ impl DiffusionWorker {
             } else {
                 if self.preparing_image == Some(handle) {
                     self.preparing_image = None;
+                    progress = true;
                 }
                 continue;
             }
@@ -2185,6 +2189,16 @@ impl DiffusionWorker {
                 }
             }
             self.update_metrics();
+            if self
+                .image_preparation
+                .as_ref()
+                .is_some_and(super::runtime::ImagePreparation::has_undrained_work)
+            {
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+                ));
+            }
             executor.validate_peers_sleep(level)?;
             executor.synchronize_idle()?;
             Ok(())
@@ -2653,8 +2667,15 @@ impl DiffusionRuntime {
                     Error::execution(ExecutionError::Closed, "diffusion runtime stopped")
                 });
                 worker.fail_all(&final_error);
-                worker.image_preparation = None;
+                let mut image_shutdown = Shutdown {
+                    drained: true,
+                    error: None,
+                };
+                if let Some(mut image_preparation) = worker.image_preparation.take() {
+                    image_preparation.close(&mut image_shutdown);
+                }
                 let mut shutdown = executor.close();
+                super::runtime::apply_image_preparation_shutdown(&mut shutdown, image_shutdown);
                 super::runtime::apply_sleep_undrained_shutdown(
                     &mut shutdown,
                     worker.sleep_controller.get(),

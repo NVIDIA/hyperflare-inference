@@ -1302,7 +1302,7 @@ mod tests {
                 .unwrap()
                 .with_video_settings(Some(video_settings))
                 .unwrap()
-                .with_test_video_decoder(decoder.clone()),
+                .with_video_decoder(decoder.clone()),
         );
 
         // Admission probes MP4 metadata only: zero NVDEC decode, zero DecodedBudget usage.
@@ -1440,7 +1440,7 @@ mod tests {
             .unwrap()
             .with_video_settings(Some(video_settings))
             .unwrap()
-            .with_test_video_decoder(multi_decoder.clone()),
+            .with_video_decoder(multi_decoder.clone()),
         );
         let multi_admitted = multi_processor
             .describe_video_mp4(Arc::from(&b"mp4-multi"[..]))

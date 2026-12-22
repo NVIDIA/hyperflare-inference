@@ -525,11 +525,22 @@ pub(crate) trait VideoDecoder: Send + Sync {
 
 /// Hardware NVDEC H.264 MP4 decoder bound to a live rank-0 CUDA context.
 pub struct NvdecVideoDecoder {
-    lib: tinymp4::NvdecLibrary,
+    lib: std::mem::ManuallyDrop<tinymp4::NvdecLibrary>,
     cuda_ctx: usize,
     caps: tinymp4::NvdecCapabilities,
     lock: Mutex<()>,
     undrained: AtomicBool,
+}
+
+impl Drop for NvdecVideoDecoder {
+    fn drop(&mut self) {
+        if !self.undrained.load(Ordering::Acquire) {
+            // SAFETY: `self.lib` is only dropped once when no CUDA stream was left undrained.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.lib);
+            }
+        }
+    }
 }
 
 impl NvdecVideoDecoder {
@@ -557,7 +568,7 @@ impl NvdecVideoDecoder {
             )))
         })?;
         Ok(Self {
-            lib,
+            lib: std::mem::ManuallyDrop::new(lib),
             cuda_ctx: cuda_ctx as usize,
             caps,
             lock: Mutex::new(()),

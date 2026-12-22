@@ -540,14 +540,6 @@ impl ImageProcessor {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_test_video_decoder(
-        self,
-        decoder: std::sync::Arc<dyn video::VideoDecoder>,
-    ) -> Self {
-        self.with_video_decoder(decoder)
-    }
-
     /// Whether a video decoder is attached to this processor.
     pub fn has_video_decoder(&self) -> bool {
         self.video_decoder.is_some()
@@ -575,7 +567,7 @@ impl ImageProcessor {
 
     /// Content-addressed semantic identity for one sampled video chunk derived from the
     /// immutable MP4 bytes and chunk ordinal without decoding pixels during admission.
-    pub fn video_chunk_semantic_identity(
+    pub(crate) fn video_chunk_semantic_identity(
         &self,
         mp4_sha256: &[u8; 32],
         chunk_index: usize,
@@ -590,7 +582,7 @@ impl ImageProcessor {
     }
 
     /// Semantic identity for a complete sampled video clip (all chunks and timestamps).
-    pub fn video_clip_semantic_identity(
+    pub(crate) fn video_clip_semantic_identity(
         &self,
         chunk_identities: &[[u8; 32]],
         chunk_timestamps_ms: &[u64],

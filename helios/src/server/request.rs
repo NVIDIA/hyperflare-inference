@@ -1930,7 +1930,7 @@ mod tests {
         undrained_stub.undrained.store(true, Ordering::Release);
         let qwen_undrained = qwen_no_nvdec
             .clone()
-            .with_test_video_decoder(undrained_stub);
+            .with_video_decoder(undrained_stub);
         assert!(matches!(
             validate_media_parts(&video_msg, Some(&qwen_undrained)),
             Err(Error::Admission(AdmissionError::Unavailable(_)))
@@ -1941,7 +1941,7 @@ mod tests {
         ));
 
         let main_stub = Arc::new(StubVideoDecoder::new(4, 64, 64));
-        let qwen_with_stub = Arc::new(qwen_no_nvdec.with_test_video_decoder(main_stub.clone()));
+        let qwen_with_stub = Arc::new(qwen_no_nvdec.with_video_decoder(main_stub.clone()));
         let remote_msg = vec![Message {
             role: Role::User,
             parts: vec![Part::Video("https://example.com/clip.mp4".into())],
@@ -2106,7 +2106,7 @@ mod tests {
                 .unwrap()
                 .with_video_settings(Some(video_settings))
                 .unwrap()
-                .with_test_video_decoder(tight_stub.clone());
+                .with_video_decoder(tight_stub.clone());
         let budget_err = describe_images(&[video_url.clone(), video_url], Some(&tight_processor), None)
             .unwrap_err()
             .to_string();

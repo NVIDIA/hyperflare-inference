@@ -7443,6 +7443,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
         sender: Some(_job_tx),
         receiver: Some(res_rx),
         stop: Arc::new(AtomicBool::new(false)),
+        undrained: Arc::new(AtomicBool::new(false)),
         thread: None,
     });
     // Simulate a job currently in flight on the background thread (prepared_image is None).
@@ -7451,14 +7452,15 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
     worker.clear_active_slot(0);
     assert_eq!(worker.preparing_image, Some(handle));
 
-    // When the stale reply finally arrives, complete_image_preparation clears preparing_image.
+    // When the stale reply finally arrives, complete_image_preparation clears preparing_image
+    // and reports progress so sleep/drain loops do not stall.
     res_tx
         .send((
             handle,
             Ok(Some(crate::frontend::images::ProcessedImages::default())),
         ))
         .unwrap();
-    worker.complete_image_preparation().unwrap();
+    assert!(worker.complete_image_preparation().unwrap());
     assert_eq!(worker.preparing_image, None);
 }
 
@@ -7497,10 +7499,12 @@ fn complete_image_preparation_maps_decode_and_drain_errors_to_http_status_and_co
         let handle = worker.active[0].as_ref().unwrap().request;
         let (_job_tx, _job_rx) = mpsc::sync_channel::<ImagePreparationJob>(1);
         let (res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(1);
+        let expected_undrained = matches!(raw_error, Error::Execution(ExecutionError::Drain(_)));
         worker.image_preparation = Some(ImagePreparation {
             sender: Some(_job_tx),
             receiver: Some(res_rx),
             stop: Arc::new(AtomicBool::new(false)),
+            undrained: Arc::new(AtomicBool::new(false)),
             thread: None,
         });
         worker.preparing_image = Some(handle);
@@ -7508,6 +7512,7 @@ fn complete_image_preparation_maps_decode_and_drain_errors_to_http_status_and_co
 
         worker.complete_image_preparation().unwrap();
         assert_eq!(worker.preparing_image, None);
+        assert_eq!(worker.has_undrained_image_preparation(), expected_undrained);
         assert!(worker.active[0].is_none());
         let GenerationEvent::Error(mapped) = generation.events.try_recv().unwrap() else {
             panic!("expected GenerationEvent::Error");
@@ -7519,6 +7524,701 @@ fn complete_image_preparation_maps_decode_and_drain_errors_to_http_status_and_co
             "{mapped}"
         );
     }
+}
+
+#[test]
+fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undrained_stream() {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct OrderedSleepController {
+        decode_finished: Arc<AtomicBool>,
+        sleep_calls: Arc<AtomicUsize>,
+        state: Mutex<crate::execution::SleepStatus>,
+    }
+
+    impl crate::execution::SleepController for OrderedSleepController {
+        fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            *self.state.lock().unwrap()
+        }
+        fn sleep(
+            &self,
+            level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            assert!(
+                self.decode_finished.load(Ordering::Acquire),
+                "handle_sleep_inner entered controller.sleep() before in-flight ImagePreparation drained"
+            );
+            self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+            *self.state.lock().unwrap() = crate::execution::SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            };
+            Ok(crate::execution::SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            })
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            *self.state.lock().unwrap() = crate::execution::SleepStatus::default();
+            Ok(crate::execution::WakeOutcome {
+                restored_bytes: 1024,
+            })
+        }
+    }
+
+    struct IdleSleepExecutor(ExecutionManifest);
+    impl RuntimeExecutor for IdleSleepExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.0
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    // 1. Cancelled active slot with in-flight preparing_image: handle_sleep_inner must wait for
+    //    the stale reply to drain before invoking controller.sleep().
+    {
+        let fixture = Fixture::new();
+        let decode_finished = Arc::new(AtomicBool::new(false));
+        let sleep_calls = Arc::new(AtomicUsize::new(0));
+        let controller: Arc<dyn crate::execution::SleepController> =
+            Arc::new(OrderedSleepController {
+                decode_finished: Arc::clone(&decode_finished),
+                sleep_calls: Arc::clone(&sleep_calls),
+                state: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation) = fixture.incoming(vec![0; 8], 4);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        *worker.sleep_controller.lock().unwrap() = Some(controller);
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let (_job_tx, _job_rx) = mpsc::sync_channel::<ImagePreparationJob>(1);
+        let (res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(1);
+        worker.image_preparation = Some(ImagePreparation {
+            sender: Some(_job_tx),
+            receiver: Some(res_rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            undrained: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        });
+        worker.preparing_image = Some(handle);
+        worker.clear_active_slot(0);
+        assert!(worker.active[0].is_none());
+        assert_eq!(worker.preparing_image, Some(handle));
+
+        let finish_flag = Arc::clone(&decode_finished);
+        let calls_ref = Arc::clone(&sleep_calls);
+        let _keep_res_tx = res_tx.clone();
+        let completer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(
+                calls_ref.load(Ordering::Acquire),
+                0,
+                "controller.sleep() must not run while preparing_image is still in flight"
+            );
+            finish_flag.store(true, Ordering::Release);
+            res_tx
+                .send((
+                    handle,
+                    Ok(Some(crate::frontend::images::ProcessedImages::default())),
+                ))
+                .unwrap();
+        });
+
+        let mut executor = IdleSleepExecutor(crate::model::testing::manifest(&fixture.config));
+        let report = worker
+            .handle_sleep_inner(
+                &mut executor,
+                crate::execution::SleepLevel::Level1,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        completer.join().unwrap();
+        assert_eq!(report.level, 1);
+        assert_eq!(worker.preparing_image, None);
+        assert_eq!(sleep_calls.load(Ordering::Acquire), 1);
+    }
+
+    // 2. Stale cancelled reply returning ExecutionError::Drain must refuse VMM sleep without
+    //    invoking controller.sleep() and propagate drained=false on ImagePreparation::close().
+    {
+        let fixture = Fixture::new();
+        let decode_finished = Arc::new(AtomicBool::new(true));
+        let sleep_calls = Arc::new(AtomicUsize::new(0));
+        let controller: Arc<dyn crate::execution::SleepController> =
+            Arc::new(OrderedSleepController {
+                decode_finished,
+                sleep_calls: Arc::clone(&sleep_calls),
+                state: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation) = fixture.incoming(vec![0; 8], 4);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        *worker.sleep_controller.lock().unwrap() = Some(controller);
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let (_job_tx, _job_rx) = mpsc::sync_channel::<ImagePreparationJob>(1);
+        let (res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(1);
+        worker.image_preparation = Some(ImagePreparation {
+            sender: Some(_job_tx),
+            receiver: Some(res_rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            undrained: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        });
+        worker.preparing_image = Some(handle);
+        worker.clear_active_slot(0);
+        res_tx
+            .send((
+                handle,
+                Err(Error::execution(
+                    ExecutionError::Drain,
+                    "simulated undrained NVDEC stream on cancelled request",
+                )),
+            ))
+            .unwrap();
+
+        let mut executor = IdleSleepExecutor(crate::model::testing::manifest(&fixture.config));
+        let err = worker
+            .handle_sleep_inner(
+                &mut executor,
+                crate::execution::SleepLevel::Level1,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Execution(ExecutionError::Drain(_))),
+            "expected ExecutionError::Drain, got {err:?}"
+        );
+        assert_eq!(worker.preparing_image, None);
+        assert_eq!(
+            sleep_calls.load(Ordering::Acquire),
+            0,
+            "controller.sleep() must not run when NVDEC left a CUDA stream undrained"
+        );
+
+        let mut shutdown = Shutdown {
+            drained: true,
+            error: None,
+        };
+        worker
+            .image_preparation
+            .take()
+            .unwrap()
+            .close(&mut shutdown);
+        assert!(!shutdown.drained);
+        assert!(matches!(
+            shutdown.error,
+            Some(Error::Execution(ExecutionError::Drain(_)))
+        ));
+    }
+
+    // 3. Previously latched ExecutionError::Drain on an active request must also refuse a later
+    //    idle VMM sleep attempt without invoking controller.sleep().
+    {
+        let fixture = Fixture::new();
+        let decode_finished = Arc::new(AtomicBool::new(true));
+        let sleep_calls = Arc::new(AtomicUsize::new(0));
+        let controller: Arc<dyn crate::execution::SleepController> =
+            Arc::new(OrderedSleepController {
+                decode_finished,
+                sleep_calls: Arc::clone(&sleep_calls),
+                state: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation) = fixture.incoming(vec![0; 8], 4);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        *worker.sleep_controller.lock().unwrap() = Some(controller);
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let (_job_tx, _job_rx) = mpsc::sync_channel::<ImagePreparationJob>(1);
+        let (res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(1);
+        worker.image_preparation = Some(ImagePreparation {
+            sender: Some(_job_tx),
+            receiver: Some(res_rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            undrained: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        });
+        worker.preparing_image = Some(handle);
+        res_tx
+            .send((
+                handle,
+                Err(Error::execution(
+                    ExecutionError::Drain,
+                    "simulated undrained NVDEC stream on active request",
+                )),
+            ))
+            .unwrap();
+        worker.complete_image_preparation().unwrap();
+        assert_eq!(worker.preparing_image, None);
+        assert!(worker.active[0].is_none());
+
+        let mut executor = IdleSleepExecutor(crate::model::testing::manifest(&fixture.config));
+        let err = worker
+            .handle_sleep_inner(
+                &mut executor,
+                crate::execution::SleepLevel::Level1,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
+        assert_eq!(sleep_calls.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+fn model_runtime_close_joins_image_preparation_before_executor_close_and_propagates_undrained_nvdec()
+{
+    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
+    use crate::frontend::images::video::{
+        VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings, VideoSeekPlan,
+        VideoTrackProbe,
+    };
+    use crate::frontend::images::{
+        ImageLimits, ImageProcessor, ImageSettings, PreparedImageInput, QwenImageSettings, RgbImage,
+    };
+    use crate::model::contract::{GraphContract, GraphOperation, InputIndexing, ValueSource};
+    use std::time::Duration;
+
+    struct BlockingUndrainedVideoDecoder {
+        decode_started_tx: Mutex<Option<mpsc::SyncSender<()>>>,
+        release_decode_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        executor_closed: Arc<AtomicBool>,
+        decode_exited: Arc<AtomicBool>,
+    }
+
+    impl VideoDecoder for BlockingUndrainedVideoDecoder {
+        fn probe_mp4(
+            &self,
+            _bytes: &[u8],
+            video: &VideoConfig,
+            _limits: ImageLimits,
+        ) -> Result<VideoTrackProbe> {
+            Ok(VideoTrackProbe {
+                width: 64,
+                height: 64,
+                chunk_timestamps_ms: vec![250],
+                seek_plan: VideoSeekPlan {
+                    sample_count: video.chunk_frames,
+                    keep_indices: (0..video.chunk_frames).collect(),
+                    closed_gop_keyframes: vec![0],
+                },
+            })
+        }
+
+        fn decode_mp4_window(
+            &self,
+            _bytes: &[u8],
+            _video: &VideoConfig,
+            _limits: ImageLimits,
+            _seek_plan: &VideoSeekPlan,
+            _expected_src_width: usize,
+            _expected_src_height: usize,
+            _target_width: usize,
+            _target_height: usize,
+            _start_frame: usize,
+            _min_needed: usize,
+            _max_keep: usize,
+        ) -> Result<Vec<Arc<RgbImage>>> {
+            if let Some(tx) = self.decode_started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_decode_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            assert!(
+                !self.executor_closed.load(Ordering::Acquire),
+                "executor.close() ran while ImagePreparation NVDEC decode was still in flight"
+            );
+            self.decode_exited.store(true, Ordering::Release);
+            Err(Error::execution(
+                ExecutionError::Drain,
+                "simulated unconfirmed NVDEC CUDA stream drain during shutdown",
+            ))
+        }
+
+        fn is_undrained(&self) -> bool {
+            self.decode_exited.load(Ordering::Acquire)
+        }
+    }
+
+    struct CloseOrderExecutor {
+        manifest: ExecutionManifest,
+        decode_exited: Arc<AtomicBool>,
+        executor_closed: Arc<AtomicBool>,
+    }
+
+    impl RuntimeExecutor for CloseOrderExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            assert!(
+                self.decode_exited.load(Ordering::Acquire),
+                "ImagePreparation thread must finish and join before executor.close()"
+            );
+            self.executor_closed.store(true, Ordering::Release);
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 2,
+        features_per_request: 64,
+        max_images: 4,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+        patch_features: 0,
+    };
+    fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+        include_str!("../../../tests/support/contracts/qwen38.json"),
+    )
+    .unwrap()
+    .frontend;
+    fixture
+        .config
+        .contract
+        .graphs
+        .retain(|g| g.kind != GraphOperation::Speculative);
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let mut bindings: Vec<InputBinding> = manifest.graphs[0]
+        .input_bindings
+        .iter()
+        .filter(|b| b.buffer_name == "frame_index" || b.buffer_name == "submission_sequence")
+        .cloned()
+        .collect();
+    let mut semantic = vec![];
+    let base_addr = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address.saturating_add(b.nbytes))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(4096);
+    for (index, (name, source, dtype)) in [
+        ("close_vision_slot", ValueSource::RequestSlot, Dtype::Int64),
+        (
+            "close_vision_generation",
+            ValueSource::RequestGeneration,
+            Dtype::Int64,
+        ),
+        (
+            "close_vision_feature_slot",
+            ValueSource::ImageFeatureSlot,
+            Dtype::Int32,
+        ),
+        (
+            "close_vision_feature_offset",
+            ValueSource::ImageTensor,
+            Dtype::Int32,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut binding = crate::model::testing::binding(name, source, InputIndexing::Scalar, 0, 0);
+        if source == ValueSource::ImageTensor {
+            binding.tensor = "vision_feature_offset".into();
+        }
+        semantic.push(binding);
+        let nbytes = dtype.size();
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            address: base_addr + index * 64,
+            nbytes,
+            dtype,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        bindings.push(InputBinding {
+            buffer_name: name.into(),
+            host_offset: manifest.input_frame_bytes,
+            nbytes,
+        });
+        manifest.input_frame_bytes += 16;
+    }
+    fixture.config.contract.graphs.push(GraphContract {
+        tuned_bindings: vec![],
+        graph: "Vision-1-256".into(),
+        kind: GraphOperation::Vision,
+        inputs: semantic,
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        outputs: vec![],
+    });
+    manifest.graphs.push(GraphDescriptor {
+        grammar_delivery: false,
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        name: "Vision-1-256".into(),
+        kind: GraphKind::Vision,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: 256,
+        prefill_capacity: 0,
+        estimated_duration_ns: 1000,
+        input_bindings: bindings,
+        packed_token_capacity: 0,
+        output_bindings: vec![],
+        sampling_mode: SamplingMode::General,
+    });
+    for (idx, graph) in manifest.graphs.iter_mut().enumerate() {
+        graph.handle = idx + 1;
+    }
+    let (decode_started_tx, decode_started_rx) = mpsc::sync_channel(1);
+    let (release_decode_tx, release_decode_rx) = mpsc::sync_channel(1);
+    let executor_closed = Arc::new(AtomicBool::new(false));
+    let decode_exited = Arc::new(AtomicBool::new(false));
+    let decoder = Arc::new(BlockingUndrainedVideoDecoder {
+        decode_started_tx: Mutex::new(Some(decode_started_tx)),
+        release_decode_rx: Mutex::new(Some(release_decode_rx)),
+        executor_closed: Arc::clone(&executor_closed),
+        decode_exited: Arc::clone(&decode_exited),
+    });
+    let qwen_settings = QwenImageSettings {
+        position_side: 48,
+        min_pixels: 4096,
+        max_pixels: 65_536,
+        image_token_id: 248_056,
+        video_token_id: 248_057,
+    };
+    let video_settings = VideoInputSettings {
+        temporal_patch_size: 2,
+        chunk_frames: 2,
+        fps: 2.0,
+        min_frames: 2,
+        max_frames: 16,
+        min_pixels: 4096,
+        max_pixels: 65_536,
+        framing: VideoFramingKind::Contiguous,
+    };
+    let processor = Arc::new(
+        ImageProcessor::load(
+            ImageSettings::Qwen(qwen_settings),
+            ImageLimits {
+                max_patches_per_image: 256,
+                max_total_patches: 256,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_video_settings(Some(video_settings))
+        .unwrap()
+        .with_video_decoder(decoder),
+    );
+    let clip = processor.describe_video_mp4(Arc::from(&b"mp4"[..])).unwrap();
+    let feature_count = clip.description.geometry.tokens;
+    let crate::frontend::images::ImageSource::VideoClip(clip_source) = clip.source else {
+        unreachable!()
+    };
+    let chunk_desc = crate::frontend::images::ImageDescription {
+        width: clip.description.width,
+        height: clip.description.height,
+        geometry: crate::frontend::images::ImageGeometry {
+            grid_thw: [
+                1,
+                clip.description.geometry.grid_thw[1],
+                clip.description.geometry.grid_thw[2],
+            ],
+            ..clip.description.geometry
+        },
+        identity: clip.description.video_chunk_identities[0],
+        video_chunk_timestamps_ms: Vec::new(),
+        video_chunk_identities: Vec::new(),
+    };
+    let conditioned = PreparedImageInput::new(
+        crate::frontend::images::ImageInput {
+            description: chunk_desc,
+            source: crate::frontend::images::ImageSource::VideoChunk {
+                clip: clip_source,
+                frame_range: 0..2,
+            },
+        },
+        2..(2 + feature_count),
+        0..feature_count,
+        processor,
+    );
+
+    let close_decode_exited = Arc::clone(&decode_exited);
+    let close_executor_closed = Arc::clone(&executor_closed);
+    let runtime = Arc::new(
+        ModelRuntime::start_with_executor(
+            manifest,
+            fixture.config.clone(),
+            4,
+            16,
+            Arc::new(fixture.frontend),
+            crate::scheduler::PolicyConfig::default(),
+            crate::scheduler::DiffusionPolicyConfig::default(),
+            move |manifest| {
+                Ok(CloseOrderExecutor {
+                    manifest,
+                    decode_exited: close_decode_exited,
+                    executor_closed: close_executor_closed,
+                })
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut tokens = vec![1u32; 2 + feature_count + 2];
+    let mut vision_token_indices = vec![-1i32; tokens.len()];
+    let feature_token = fixture
+        .config
+        .contract
+        .frontend
+        .image_tokens
+        .as_ref()
+        .unwrap()
+        .feature_token;
+    for i in 0..feature_count {
+        tokens[2 + i] = feature_token;
+        vision_token_indices[2 + i] = i as i32;
+    }
+    let prompt = Prompt {
+        tokens: tokens.clone(),
+        message_boundaries: Vec::new(),
+        data: PromptData {
+            positions: (0..tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices,
+            ..Default::default()
+        },
+        conditioned_inputs: vec![conditioned],
+        conditioning: Vec::new(),
+        sampling: crate::model::SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 4,
+        reasoning_cut: None,
+        stop_sequences: Vec::new(),
+        stop_strings: Vec::new(),
+        grammar: None,
+        tml_guard: None,
+        ignore_eos: false,
+        cache_salt: None,
+        logprobs: false,
+        logprob_token_ids: Vec::new(),
+        prompt_logprobs: false,
+        prefill_only: false,
+        cache_write_policy: Default::default(),
+        preserve_message_anchor: false,
+        defer_uneconomical_anchor: false,
+    };
+    let _generation = runtime.generate(prompt).unwrap();
+
+    // Wait deterministically until ImagePreparation is inside decode_mp4_window.
+    decode_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ImagePreparation did not start video decode");
+
+    // Start direct ModelRuntime::close() while decode is still blocked.
+    let runtime_for_close = Arc::clone(&runtime);
+    let closer = std::thread::spawn(move || runtime_for_close.close());
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(
+        !executor_closed.load(Ordering::Acquire),
+        "executor.close() must wait for ImagePreparation to join"
+    );
+
+    // Release the blocked NVDEC decode, which returns ExecutionError::Drain.
+    release_decode_tx.send(()).unwrap();
+    let shutdown = closer.join().unwrap();
+    assert!(decode_exited.load(Ordering::Acquire));
+    assert!(executor_closed.load(Ordering::Acquire));
+    assert!(
+        !shutdown.drained,
+        "direct ModelRuntime::close() must propagate undrained ImagePreparation state"
+    );
+    assert!(
+        matches!(
+            shutdown.error,
+            Some(Error::Execution(ExecutionError::Drain(_)))
+        ),
+        "expected ExecutionError::Drain on direct ModelRuntime::close(), got {:?}",
+        shutdown.error
+    );
 }
 
 #[test]

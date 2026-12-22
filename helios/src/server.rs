@@ -613,10 +613,12 @@ where
     if !capabilities.accepts(crate::model::Modality::Video) {
         return images;
     }
-    let Some(processor) = images.take() else {
-        capabilities
-            .input_modalities
+    let disable_video = |caps: &mut crate::model::CoreCapabilities| {
+        caps.input_modalities
             .retain(|m| *m != crate::model::Modality::Video);
+    };
+    let Some(processor) = images.take() else {
+        disable_video(capabilities);
         return None;
     };
     if processor.has_video_decoder() {
@@ -626,9 +628,7 @@ where
         if log_to_stderr {
             eprintln!("warning: disabling video input (no live CUDA context available for NVDEC)");
         }
-        capabilities
-            .input_modalities
-            .retain(|m| *m != crate::model::Modality::Video);
+        disable_video(capabilities);
         return Some(processor);
     }
     match probe(cuda_context) {
@@ -637,9 +637,7 @@ where
             if log_to_stderr {
                 eprintln!("warning: disabling video input (NVDEC probe failed: {error})");
             }
-            capabilities
-                .input_modalities
-                .retain(|m| *m != crate::model::Modality::Video);
+            disable_video(capabilities);
             Some(processor)
         }
     }
