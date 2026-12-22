@@ -108,29 +108,27 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
       `file:line` findings and targeted `pins` without dumping whole files,
       editing, or prototyping. Multiple `audit` calls in one turn run
       concurrently off the same trunk continuation.
-    - `modify(task, persist_all?)`: forks the live trunk continuation directly
+    - `modify(task)`: forks the live trunk continuation directly
       (`require_exact_prefix = true`, `allowed_tools = ["read", "edit",
       "write", "shell", "finish"]`, `require_tool_call = true`) inside an
-      isolated copy-on-write overlay. By default (`persist_all` false or null),
-      single or parallel `modify` calls commit only eligible non-ignored source
-      files while discarding gitignored files, `.git/`, and build caches;
-      multiple `modify` calls in one turn run concurrently off the same trunk
-      continuation and 3-way merge against the pre-fork ancestor into the
-      repository (disjoint changes and non-overlapping hunks apply atomically;
-      overlapping hunks write standard `<<<<<<< task i` / `=======` /
-      `>>>>>>> task j` conflict markers to disk, list the paths in `Conflicts`,
-      and auto-pin `±5` lines around each conflict region; modify-vs-delete
-      keeps the modified file and reports a conflict). Setting
-      `persist_all: true` is permitted only on a single `modify` call (combining
-      it with multiple `modify` calls in one turn is rejected with an error) and
-      applies the accepted CoW overlay as-is (for git operations such as
-      `git init`/`git commit`, gitignored config files such as `.env`, final
-      build/bundle artifacts in ignored directories such as `dist/` or `build/`,
-      symlinks, empty directories, deletions, and file permissions). Workers
-      returning `success: false` contribute zero file changes. Multi-hunk Myers
-      unified diffs inline up to 160 lines / 12 KiB into the tool result
-      alongside the full changed-file summary (truncating larger greenfield
-      diffs so trunk context stays compact).
+      isolated copy-on-write overlay. When a single worker succeeds
+      (`success: true`), its accepted CoW overlay is applied to `repo_root`
+      as-is (including build caches, `.git/` operations, gitignored config or
+      build artifacts, symlinks, empty directories, deletions, Unix file modes,
+      and modification timestamps), while keeping the reported diff filtered to
+      non-ignored files. When multiple `modify` calls in one turn succeed,
+      they run concurrently off the same trunk continuation and 3-way merge
+      eligible non-ignored source files against the pre-fork ancestor into the
+      repository while discarding gitignored files, `.git/`, and build caches
+      (disjoint changes and non-overlapping hunks apply atomically; overlapping
+      hunks write standard `<<<<<<< task i` / `=======` / `>>>>>>> task j`
+      conflict markers to disk, list the paths in `Conflicts`, and auto-pin
+      `±5` lines around each conflict region; modify-vs-delete keeps the
+      modified file and reports a conflict). Workers returning `success: false`
+      or cancelled mid-turn contribute zero file changes (atomic rollback).
+      Multi-hunk Myers unified diffs inline up to 160 lines / 12 KiB into the
+      tool result alongside the full changed-file summary (truncating larger
+      greenfield diffs so trunk context stays compact).
 - **Repository guidance in message 0:** `flare-code/src/agents_md.rs` reads
   `AGENTS.md` from `repo_root` and up to eight ancestor directories, spending a
   shared 32 KiB budget from the repository root outward so only the least
@@ -211,27 +209,29 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   `transcript_fallback` instead of reusing a stale server prefix.
 - **Copy-on-write workspace isolation:** `flare-code/src/workspace.rs` isolates
   every worker fork with `OverlayfsBackend` (rootless
-  `unshare --user --map-root-user --mount` mounting `overlay` with `userxattr`
-  and bind-mounting the merged view directly over `repo_root` inside the
-  private mount namespace), preventing absolute-path reads or writes inside
-  `shell` from reaching the live repository. `lowerdir` and `target/` are
-  shared read-only while writes land in a per-worker `upperdir` that is
-  discarded unless the worker's changes are promoted, handling whiteouts and
-  `user.overlay.opaque` directory recreation. By default (`modify` with
-  `persist_all` false or null), eligible non-ignored source files
-  are promoted or 3-way merged (preserving Unix file permissions) while
-  gitignored files, `.git/`, and build caches are discarded (emitting an
-  explicit warning if any worker modified `.git/`). When a single `modify` call
-  sets `persist_all: true`, its accepted CoW overlay is applied to `repo_root`
-  as-is (preserving `.git/` operations, `.gitignore`d config or build outputs,
-  symlinks, empty directories, deletions, and Unix permissions, while keeping
-  the reported `WorkspaceDiff` filtered to non-ignored files); requesting
-  `persist_all: true` alongside multiple `modify` calls in the same turn is
-  rejected before any worker runs.
-  Workspace selection fails closed
-  with the probe's reason when unprivileged user namespaces, `overlayfs` with
-  `userxattr`, or namespace bind mounts are unavailable. The crate compiles
-  only for Linux.
+  `unshare --user --map-root-user --mount --pid --fork --kill-child=SIGKILL`
+  mounting `overlay` under source label `flare-code-ov` with `userxattr`,
+  mounting `/proc` best-effort inside the private PID namespace, and
+  bind-mounting the merged view directly over `repo_root` inside the private
+  mount namespace), preventing absolute-path reads or writes inside `shell`
+  from reaching the live repository and reaping backgrounded or timed-out
+  descendants on exit so they cannot pin the overlay mount. `lowerdir` and
+  `target/` are shared read-only while writes land in a per-worker `upperdir`
+  that is discarded unless the worker's changes are promoted, handling
+  whiteouts and `user.overlay.opaque` directory recreation. When a single
+  `modify` worker succeeds, its accepted CoW overlay is applied to `repo_root`
+  as-is (preserving build caches, `.git/` operations, `.gitignore`d config or
+  build outputs, symlinks, empty directories, deletions, Unix permissions, and
+  modification timestamps so incremental build systems keep mtime ordering,
+  while keeping the reported `WorkspaceDiff` filtered to non-ignored files).
+  When multiple parallel `modify` workers succeed, eligible non-ignored source
+  files are 3-way merged (preserving Unix file permissions) while gitignored
+  files, `.git/`, and build caches are discarded (emitting an explicit warning
+  if any worker modified `.git/`). Failed or cancelled workers roll back
+  atomically with zero host writes. Workspace selection fails closed with the
+  probe's reason when unprivileged user namespaces, `unshare --kill-child`
+  (util-linux >= 2.32), `overlayfs` with `userxattr`, or namespace bind mounts
+  are unavailable. The crate compiles only for Linux.
 - **Fail-closed safety screening:** Every `shell` command and out-of-repo file
   operation is screened by local `POST /v1/systemone` (`safe_prob >= 0.85`
   auto-runs; fails closed to a serialized interactive approval prompt when
@@ -303,8 +303,19 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   boundary while skipping unstarted calls in the same tool batch—and when
   workers return, the trunk also receives the user's steer framed with notice
   that the active worker(s) were steered partway through and may or may not
-  have fully addressed it. Pressing `Esc` while busy performs an atomic
-  transactional abort: active streams and PTY process groups are cancelled,
-  all uncommitted CoW overlays in the active batch are dropped without merging
-  or promoting any edits, and any undelivered steer text is restored to an
-  empty composer.
+  have fully addressed it. While a worker batch is running with a steer pending
+  for at least one active worker, pressing `Esc` once interrupts running PTY
+  tool(s) in workers that have not yet consumed that steer (killing each
+  affected PTY process group, failing the tool call with any partial output,
+  and injecting the pending steer while preserving the worker's CoW overlay and
+  KV prefix, without failing commands that already exited during post-exit PTY
+  drain or interrupting sibling workers that already received the steer);
+  pressing `Esc` a second time before steering again terminates the active
+  worker batch (dropping uncommitted CoW overlays atomically) and returns an
+  error tool result plus the steer to the main thread so it can pivot, and
+  submitting another steer resets the `Esc` escalation back to a tool
+  interrupt. Pressing `Esc` on the main thread (or with no pending steer
+  interrupt active) performs an atomic transactional abort: active streams and
+  PTY process groups are cancelled, all uncommitted CoW overlays in the active
+  batch are dropped without merging or promoting any edits, and any undelivered
+  steer text is restored to an empty composer.

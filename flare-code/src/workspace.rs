@@ -279,11 +279,13 @@ impl Drop for BranchWorkspace {
 /// Merges one or more successful isolated worker workspaces into `repo_root` against their
 /// shared pre-fork base state.
 ///
-/// - When `persist_all` is `true`, requires exactly one workspace and applies its entire accepted
-///   CoW worktree as-is (`.git/`, gitignored outputs, symlinks, empty directories, deletions, and
-///   Unix file modes) while keeping [`MergeOutcome::diff`] filtered to non-ignored files. Passing
-///   `persist_all = true` with multiple workspaces returns [`WorkspaceError::Command`].
-/// - When `persist_all` is `false`, promotes or 3-way merges eligible non-ignored files only
+/// - When `workspaces` is empty (all workers failed or were cancelled), writes nothing and
+///   returns an empty [`MergeOutcome`].
+/// - When `workspaces.len() == 1`, applies the sole accepted CoW worktree as-is (`.git/`,
+///   gitignored outputs, build caches, symlinks, empty directories, deletions, Unix file modes,
+///   and modification timestamps) while keeping [`MergeOutcome::diff`] filtered to non-ignored
+///   files.
+/// - When `workspaces.len() > 1`, 3-way merges eligible non-ignored source files only
 ///   (discarding gitignored files, `.git/`, and build caches):
 ///   - Disjoint file changes and non-overlapping same-file hunks merge cleanly and apply atomically.
 ///   - Overlapping same-file edits write standard `<<<<<<< <label_a>` / `=======` / `>>>>>>> <label_b>`
@@ -293,19 +295,12 @@ impl Drop for BranchWorkspace {
 pub fn merge_workspaces_into_repo(
     repo_root: &Path,
     workspaces: &[(String, &BranchWorkspace)],
-    persist_all: bool,
 ) -> Result<MergeOutcome, WorkspaceError> {
     if workspaces.is_empty() {
         return Ok(MergeOutcome::default());
     }
 
-    if persist_all {
-        if workspaces.len() > 1 {
-            return Err(WorkspaceError::Command(
-                "persist_all=true requires a single modify worker and cannot be combined with parallel modify calls"
-                    .into(),
-            ));
-        }
+    if workspaces.len() == 1 {
         let ws = workspaces[0].1;
         let changes = ws.collect_changes()?;
         let modified_paths: Vec<String> = changes.iter().map(|c| c.rel_path.clone()).collect();
@@ -503,14 +498,10 @@ pub fn merge_workspaces_into_repo(
         .map(|(label, _)| label.as_str())
         .collect();
     let git_discarded_warning = (!git_mutators.is_empty()).then(|| {
-        if workspaces.len() == 1 {
-            "Skipped .git/ changes because `modify` was called with `persist_all: false` (the default); call `modify` with `{\"task\": \"...\", \"persist_all\": true}` as a single `modify` call to persist `.git/` history.".to_owned()
-        } else {
-            format!(
-                "Skipped .git/ changes from parallel `modify` worker(s) ({}); call `modify` with `{{\"task\": \"...\", \"persist_all\": true}}` as a single `modify` call so `.git/` history reflects the merged tree.",
-                git_mutators.join(", ")
-            )
-        }
+        format!(
+            "Skipped .git/ changes from parallel `modify` worker(s) ({}); run git operations in a single `modify` call so `.git/` history reflects the merged tree.",
+            git_mutators.join(", ")
+        )
     });
 
     let diff = build_workspace_diff(&net_changes);
@@ -972,9 +963,10 @@ pub struct OverlayfsBackend;
 
 #[cfg(target_os = "linux")]
 impl OverlayfsBackend {
-    /// Verifies that `unshare --user --map-root-user --mount` can mount `overlay` with
-    /// `userxattr` over `repo_root` using `std::env::temp_dir()`. Returns the failure reason on
-    /// `Err` so callers can report why workspace isolation is unavailable.
+    /// Verifies that `unshare --user --map-root-user --mount --pid --fork --kill-child=SIGKILL`
+    /// (util-linux >= 2.32) can mount `overlay` (`flare-code-ov`) with `userxattr` over
+    /// `repo_root` using `std::env::temp_dir()`. Returns the failure reason on `Err` so callers
+    /// can report why workspace isolation is unavailable.
     pub fn is_available_for(repo_root: &Path) -> Result<(), String> {
         let canonical = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
         let Some(root_str) = canonical.to_str() else {
@@ -1014,9 +1006,12 @@ impl OverlayfsBackend {
                     "--user",
                     "--map-root-user",
                     "--mount",
+                    "--pid",
+                    "--fork",
+                    "--kill-child=SIGKILL",
                     "/bin/sh",
                     "-c",
-                    "mount -t overlay overlay -o \"userxattr,lowerdir=$1,upperdir=$2,workdir=$3\" \"$4\" && mount --bind \"$4\" \"$1\"",
+                    "mount -t overlay flare-code-ov -o \"userxattr,lowerdir=$1,upperdir=$2,workdir=$3\" \"$4\" && mount --bind \"$4\" \"$1\"",
                     "--",
                 ])
                 .arg(&canonical)
@@ -1028,7 +1023,7 @@ impl OverlayfsBackend {
                 Ok(output) if output.status.success() => {}
                 Ok(output) => {
                     failure = Some(format!(
-                        "unshare --user --map-root-user --mount overlayfs probe failed ({}): {}",
+                        "unshare --user --map-root-user --mount --pid --fork --kill-child=SIGKILL overlayfs probe failed ({}): {}",
                         output.status,
                         String::from_utf8_lossy(&output.stderr).trim()
                     ));
@@ -1529,11 +1524,25 @@ fn atomic_copy_file_preserving_mode(src: &Path, dest: &Path) -> io::Result<()> {
         ".flare-code-promote-{}-{seq}.tmp",
         std::process::id()
     ));
-    fs::copy(src, &tmp)?;
+    let mut src_file = fs::File::open(src)?;
+    let src_meta = src_file.metadata()?;
+    {
+        let mut dst_file = fs::File::create(&tmp)?;
+        if let Err(err) = io::copy(&mut src_file, &mut dst_file) {
+            drop(dst_file);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        // Preserve modification timestamps so incremental build systems (`cargo`, `make`,
+        // `ninja`) keep relative mtime ordering between promoted sources and build artifacts.
+        if let Ok(mtime) = src_meta.modified() {
+            let _ = dst_file.set_modified(mtime);
+        }
+    }
     #[cfg(unix)]
-    if let Some(mode) = unix_file_mode(src) {
+    {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(src_meta.permissions().mode()));
     }
     fs::rename(&tmp, dest).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
@@ -1779,7 +1788,6 @@ mod tests {
         let merged = merge_workspaces_into_repo(
             repo.path(),
             &[("task 1".to_owned(), &w1), ("task 2".to_owned(), &w2)],
-            false,
         )
         .unwrap();
 
@@ -2080,6 +2088,8 @@ mod tests {
             echo 'SECRET=1' > .env.local && \
             mkdir -p dist empty_dir && \
             echo 'bundle' > dist/app.bundle.js && \
+            touch -d '2020-01-01 00:00:00 UTC' app.txt && \
+            touch -d '2020-01-02 00:00:00 UTC' dist/app.bundle.js && \
             printf '#!/bin/sh\\necho hi\\n' > run.sh && \
             chmod +x run.sh && \
             ln -s app.txt app_link.txt && \
@@ -2103,30 +2113,9 @@ mod tests {
         assert!(!repo.path().join(".env.local").exists());
         assert!(!repo.path().join("dist/app.bundle.js").exists());
 
-        // 1. Default (`persist_all = false`) commits only eligible non-ignored source files
-        //    (preserving executable bits) and warns that `.git/` changes were skipped.
-        let source_only =
-            merge_workspaces_into_repo(repo.path(), &[("worker-1".into(), &ws)], false).unwrap();
-        assert!(!source_only.git_promoted);
-        assert!(
-            source_only
-                .git_discarded_warning
-                .as_deref()
-                .is_some_and(|w| w.contains("\"persist_all\": true"))
-        );
-        assert_eq!(fs::read_to_string(repo.path().join("app.txt")).unwrap(), "v2\n");
-        let run_mode = fs::metadata(repo.path().join("run.sh"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_ne!(run_mode & 0o111, 0, "run.sh executable bit must be preserved even with persist_all=false");
-        assert!(!repo.path().join(".git").exists());
-        assert!(!repo.path().join(".env.local").exists());
-        assert!(!repo.path().join("dist/app.bundle.js").exists());
-
-        // 2. Explicit `persist_all = true` on a single worker applies the CoW worktree as-is.
-        let merged =
-            merge_workspaces_into_repo(repo.path(), &[("worker-1".into(), &ws)], true).unwrap();
+        // 1. Single accepted worker applies the CoW worktree as-is (including `.git/`,
+        //    gitignored outputs, symlinks, empty dirs, executable modes, and mtimes).
+        let merged = merge_workspaces_into_repo(repo.path(), &[("worker-1".into(), &ws)]).unwrap();
         drop(ws);
 
         assert!(merged.git_promoted);
@@ -2136,6 +2125,7 @@ mod tests {
         assert!(!merged.diff.files.iter().any(|f| f.rel_path == ".env.local"));
 
         // Accepted worktree landed as-is on disk!
+        assert_eq!(fs::read_to_string(repo.path().join("app.txt")).unwrap(), "v2\n");
         assert!(repo.path().join(".git").is_dir());
         assert_eq!(
             fs::read_to_string(repo.path().join(".env.local")).unwrap(),
@@ -2155,6 +2145,18 @@ mod tests {
             .permissions()
             .mode();
         assert_ne!(mode & 0o111, 0, "run.sh executable bit must be preserved");
+        let src_mtime = fs::metadata(repo.path().join("app.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let artifact_mtime = fs::metadata(repo.path().join("dist/app.bundle.js"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(
+            artifact_mtime > src_mtime,
+            "promoted artifact mtime ({artifact_mtime:?}) must stay newer than source mtime ({src_mtime:?})"
+        );
 
         // Real git repo on host has the commit and a clean working tree.
         let log_out = Command::new("git")
@@ -2179,8 +2181,8 @@ mod tests {
             String::from_utf8_lossy(&status_out.stdout)
         );
 
-        // 3. Parallel 2-worker merge rejects `persist_all = true`, and with `persist_all = false`
-        //    merges eligible files while warning about skipped `.git/` changes.
+        // 2. Parallel 2-worker merge 3-way merges eligible non-ignored files only and warns
+        //    about skipped `.git/` changes.
         let w1 = backend.create_branch(repo.path(), 1).unwrap();
         let w2 = backend.create_branch(repo.path(), 2).unwrap();
         let mut e1 = w1.tool_executor(logs.path().to_path_buf());
@@ -2188,7 +2190,7 @@ mod tests {
         let _ = e1
             .shell(
                 "w1-commit",
-                "echo one > one.txt && git add one.txt && git commit -q -m 'from w1'",
+                "echo one > one.txt && echo ignored > dist/from_w1.js && git add one.txt && git commit -q -m 'from w1'",
                 None,
                 Some(30),
                 &AllowAllAuthorizer,
@@ -2197,20 +2199,9 @@ mod tests {
             .await;
         assert!(!e2.write("two.txt", "two\n", &AllowAllAuthorizer).await.is_error);
 
-        let rejected = merge_workspaces_into_repo(
-            repo.path(),
-            &[("worker-1".into(), &w1), ("worker-2".into(), &w2)],
-            true,
-        );
-        assert!(
-            rejected.is_err(),
-            "persist_all=true must error when merging multiple workspaces"
-        );
-
         let parallel = merge_workspaces_into_repo(
             repo.path(),
             &[("worker-1".into(), &w1), ("worker-2".into(), &w2)],
-            false,
         )
         .unwrap();
         drop(w1);
@@ -2220,10 +2211,14 @@ mod tests {
             parallel
                 .git_discarded_warning
                 .as_deref()
-                .is_some_and(|w| w.contains("worker-1") && w.contains("\"persist_all\": true"))
+                .is_some_and(|w| w.contains("worker-1") && w.contains("single `modify` call"))
         );
         assert!(repo.path().join("one.txt").is_file());
         assert!(repo.path().join("two.txt").is_file());
+        assert!(
+            !repo.path().join("dist/from_w1.js").exists(),
+            "parallel 3-way merge must not persist gitignored outputs"
+        );
     }
 
     #[test]
@@ -2293,8 +2288,7 @@ mod tests {
             .await;
         assert!(!sh.is_error, "overlay shell failed: {}", sh.content);
 
-        let merged =
-            merge_workspaces_into_repo(repo.path(), &[("worker-1".into(), &ws)], false).unwrap();
+        let merged = merge_workspaces_into_repo(repo.path(), &[("worker-1".into(), &ws)]).unwrap();
         drop(ws);
         assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
 
@@ -2354,7 +2348,6 @@ mod tests {
         let clash = merge_workspaces_into_repo(
             repo.path(),
             &[("worker-a".into(), &w1), ("worker-b".into(), &w2)],
-            false,
         )
         .unwrap();
         drop(w1);
@@ -2366,5 +2359,82 @@ mod tests {
             fs::read_link(repo.path().join("clash.link")).unwrap(),
             PathBuf::from("lib.rs")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn overlayfs_shell_reaps_backgrounded_and_timed_out_descendants_without_ebusy() {
+        let repo = TempDir::new().unwrap();
+        fs::write(repo.path().join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        let backend = OverlayfsBackend;
+        if OverlayfsBackend::is_available_for(repo.path()).is_err() {
+            return;
+        }
+        let logs = TempDir::new().unwrap();
+        let ws = backend.create_branch(repo.path(), 0).unwrap();
+        let mut exec = ws.tool_executor(logs.path().to_path_buf());
+
+        // 1. Backgrounded/detached child (`setsid ... &`) must be reaped when the shell exits so
+        // the next command on the same overlay does not hit `EBUSY`.
+        let bg = exec
+            .shell(
+                "bg-detach",
+                "(setsid sleep 300 >/dev/null 2>&1 &) && echo spawned",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!bg.is_error, "background spawn failed: {}", bg.content);
+        assert!(bg.content.contains("spawned"));
+
+        let after_bg = exec
+            .shell(
+                "after-bg",
+                "echo after-bg-ok && cat lib.rs",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(
+            !after_bg.is_error,
+            "remount after backgrounded child must not hit EBUSY: {}",
+            after_bg.content
+        );
+        assert!(after_bg.content.contains("after-bg-ok"));
+
+        // 2. Timed-out shell that spawned a detached child must also tear down its entire PID
+        // namespace (`--kill-child=SIGKILL`) without pinning the overlay lock.
+        let timed = exec
+            .shell(
+                "timeout-detach",
+                "(setsid sleep 300 >/dev/null 2>&1 &); sleep 30",
+                None,
+                Some(1),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(timed.is_error, "expected timeout error: {}", timed.content);
+
+        let after_timeout = exec
+            .shell(
+                "after-timeout",
+                "echo after-timeout-ok",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(
+            !after_timeout.is_error,
+            "remount after timed-out shell must not hit EBUSY: {}",
+            after_timeout.content
+        );
+        assert!(after_timeout.content.contains("after-timeout-ok"));
     }
 }

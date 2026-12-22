@@ -43,7 +43,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 pub use crate::{
     orchestrator::{ForkKind, ScoutResult, WorkerReturn},
     session_store::TurnCheckpoint,
-    tools::{CodePin, HydratedImagePin, HydratedPin, ImagePin},
+    tools::{
+        CodePin, HydratedImagePin, HydratedPin, ImagePin, ToolInterruptHook, ToolInterruptSignal,
+    },
     workspace::{
         BackendKind, BranchWorkspace, ConflictSpan, FileChangeKind, MergeConflict, MergeOutcome,
         WorkspaceBackend, WorkspaceDiff, WorkspaceError, WorkspaceFileChange,
@@ -103,7 +105,7 @@ Core operating rules:\n\
 Specialists:\n\
 - `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `shell`, `finish`) for locating files, entry points, symbols, signatures, or call sites in unfamiliar or multi-subsystem codebases. Parallel `scout` calls share your live KV prefix and run concurrently; treat its brief as authoritative.\n\
 - `audit(question)`: optional, targeted read-only code review and invariant/defect audit (`read`, `shell`, `finish`) over named files, symbols, or stages. Ideal for parallel fan-out across independent subsystems or read-only code review requests, returning structured `file:line` violations and root causes without dumping whole files, editing, or prototyping; treat its findings as authoritative.\n\
-- `modify(task, persist_all?)`: autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`). Use `modify` directly without upfront `scout`/`audit` rounds whenever the target is self-contained or implies reading most files in a small repo. Give `modify` a brief 1-2 sentence objective and trust it to read every full file, diagnose root causes, implement, and verify; once it returns `success: true` with verified results and a diff, accept the work as complete and answer the user concisely. Supports single calls and parallel multi-call fan-out across independent modules; pass `persist_all: true` only on a single `modify` call when `.git/`, gitignored files, or ignored build artifacts must persist as-is (see schema).\n\
+- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`). Use `modify` directly without upfront `scout`/`audit` rounds whenever the target is self-contained or implies reading most files in a small repo. Give `modify` a brief 1-2 sentence objective and trust it to read every full file, diagnose root causes, implement, and verify; once it returns `success: true` with verified results and a diff, accept the work as complete and answer the user concisely. A single accepted `modify` applies its full CoW worktree as-is (including build caches, gitignored outputs, and `.git/`); parallel `modify` calls 3-way merge eligible non-ignored source files only; failed or cancelled calls roll back atomically.\n\
 \n\
 Call `finish(success, summary, pins)` alone to complete a workspace mission.";
 
@@ -416,10 +418,38 @@ struct TrunkSteer {
     delivered_to_workers: bool,
 }
 
+struct SteerState {
+    entries: Vec<SteerEntry>,
+    next_worker_token: u64,
+    active_workers: HashMap<u64, u64>,
+}
+
 struct SteerChannelInner {
     next_id: AtomicU64,
-    entries: StdMutex<Vec<SteerEntry>>,
+    state: StdMutex<SteerState>,
     notify: Notify,
+    tool_interrupt_tx: watch::Sender<ToolInterruptSignal>,
+    worker_terminate_tx: watch::Sender<u64>,
+}
+
+/// RAII registration tracking one active worker's consumed steer cursor on a [`SteerChannel`].
+pub(crate) struct WorkerSteerGuard {
+    channel: SteerChannel,
+    token: u64,
+}
+
+impl WorkerSteerGuard {
+    pub(crate) fn take_for_worker(&self, cursor: &mut u64) -> Vec<(u64, String)> {
+        self.channel
+            .take_for_registered_worker(Some(self.token), cursor)
+    }
+}
+
+impl Drop for WorkerSteerGuard {
+    fn drop(&mut self) {
+        let mut state = self.channel.inner.state.lock().unwrap();
+        state.active_workers.remove(&self.token);
+    }
 }
 
 /// Shared broadcast channel for mid-turn steering across the trunk and all active forked workers.
@@ -441,12 +471,98 @@ impl Default for SteerChannel {
 
 impl SteerChannel {
     pub fn new() -> Self {
+        let (tool_interrupt_tx, _) = watch::channel(ToolInterruptSignal::default());
+        let (worker_terminate_tx, _) = watch::channel(0u64);
         Self {
             inner: Arc::new(SteerChannelInner {
                 next_id: AtomicU64::new(1),
-                entries: StdMutex::new(Vec::new()),
+                state: StdMutex::new(SteerState {
+                    entries: Vec::new(),
+                    next_worker_token: 0,
+                    active_workers: HashMap::new(),
+                }),
                 notify: Notify::new(),
+                tool_interrupt_tx,
+                worker_terminate_tx,
             }),
+        }
+    }
+
+    /// Signals active workers that have not yet consumed the latest pending steer to interrupt
+    /// their currently running tool call so pending steers can be injected immediately without
+    /// terminating the worker or discarding its overlay.
+    pub fn interrupt_active_tools(&self) -> u64 {
+        let target_steer_id = {
+            let state = self.inner.state.lock().unwrap();
+            state
+                .entries
+                .iter()
+                .rev()
+                .find(|e| !e.trunk_delivered)
+                .map_or(0, |e| e.id)
+        };
+        let mut next = 0u64;
+        self.inner.tool_interrupt_tx.send_modify(|sig| {
+            sig.seq = sig.seq.saturating_add(1);
+            sig.target_steer_id = target_steer_id;
+            next = sig.seq;
+        });
+        next
+    }
+
+    /// Returns the current monotonic tool-interrupt generation.
+    pub fn tool_interrupt_seq(&self) -> u64 {
+        self.inner.tool_interrupt_tx.borrow().seq
+    }
+
+    /// Subscribes to tool-interrupt signal updates.
+    pub fn subscribe_tool_interrupt(&self) -> watch::Receiver<ToolInterruptSignal> {
+        self.inner.tool_interrupt_tx.subscribe()
+    }
+
+    /// Signals active workers in the current fork batch to terminate cleanly (dropping
+    /// uncommitted CoW overlays atomically) and return control to the trunk with an error result.
+    pub fn terminate_active_workers(&self) -> u64 {
+        let mut next = 0u64;
+        self.inner.worker_terminate_tx.send_modify(|seq| {
+            *seq = seq.saturating_add(1);
+            next = *seq;
+        });
+        next
+    }
+
+    /// Returns the current monotonic worker-termination generation.
+    pub fn worker_terminate_seq(&self) -> u64 {
+        *self.inner.worker_terminate_tx.borrow()
+    }
+
+    /// Returns `true` when a worker-termination signal has been emitted since `baseline`.
+    pub fn terminated_since(&self, baseline: u64) -> bool {
+        self.worker_terminate_seq() > baseline
+    }
+
+    /// Subscribes to worker-termination generation updates.
+    pub fn subscribe_worker_terminate(&self) -> watch::Receiver<u64> {
+        self.inner.worker_terminate_tx.subscribe()
+    }
+
+    async fn wait_for_worker_terminate(&self, baseline: u64) {
+        let mut rx = self.inner.worker_terminate_tx.subscribe();
+        while *rx.borrow() <= baseline {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    pub(crate) fn register_worker(&self, initial_cursor: u64) -> WorkerSteerGuard {
+        let mut state = self.inner.state.lock().unwrap();
+        state.next_worker_token = state.next_worker_token.saturating_add(1);
+        let token = state.next_worker_token;
+        state.active_workers.insert(token, initial_cursor);
+        WorkerSteerGuard {
+            channel: self.clone(),
+            token,
         }
     }
 
@@ -454,8 +570,8 @@ impl SteerChannel {
     pub fn push(&self, text: String) -> u64 {
         let id = self.inner.next_id.fetch_add(1, Ordering::AcqRel);
         {
-            let mut guard = self.inner.entries.lock().unwrap();
-            guard.push(SteerEntry {
+            let mut state = self.inner.state.lock().unwrap();
+            state.entries.push(SteerEntry {
                 id,
                 text,
                 worker_deliveries: 0,
@@ -468,8 +584,9 @@ impl SteerChannel {
 
     /// Returns undelivered steer messages (not yet consumed by any worker or the trunk).
     pub fn pending_undelivered(&self) -> Vec<PendingSteer> {
-        let guard = self.inner.entries.lock().unwrap();
-        guard
+        let state = self.inner.state.lock().unwrap();
+        state
+            .entries
             .iter()
             .filter(|e| e.worker_deliveries == 0 && !e.trunk_delivered)
             .map(|e| PendingSteer {
@@ -479,20 +596,46 @@ impl SteerChannel {
             .collect()
     }
 
+    /// Returns the latest steer ID not yet consumed by every active worker.
+    ///
+    /// When active workers are registered, any non-trunk-delivered steer newer than the slowest
+    /// active worker's cursor remains pending for tool-interrupt `Esc` escalation even if a
+    /// faster sibling worker has already consumed it. When no workers are registered, this falls
+    /// back to the latest globally undelivered steer.
+    pub fn latest_pending_for_active_workers(&self) -> Option<u64> {
+        let state = self.inner.state.lock().unwrap();
+        if let Some(min_cursor) = state.active_workers.values().copied().min() {
+            state
+                .entries
+                .iter()
+                .rev()
+                .find(|e| !e.trunk_delivered && e.id > min_cursor)
+                .map(|e| e.id)
+        } else {
+            state
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.worker_deliveries == 0 && !e.trunk_delivered)
+                .map(|e| e.id)
+        }
+    }
+
     /// Pops the most recent steer message if neither the trunk nor any worker has consumed it yet.
     pub fn pop_last_undelivered(&self) -> Option<String> {
-        let mut guard = self.inner.entries.lock().unwrap();
-        let idx = guard
+        let mut state = self.inner.state.lock().unwrap();
+        let idx = state
+            .entries
             .iter()
             .rposition(|e| e.worker_deliveries == 0 && !e.trunk_delivered)?;
-        Some(guard.remove(idx).text)
+        Some(state.entries.remove(idx).text)
     }
 
     /// Removes and returns all undelivered steer messages in submission order (used on `Esc` abort).
     pub fn clear_undelivered(&self) -> Vec<String> {
-        let mut guard = self.inner.entries.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         let mut removed = Vec::new();
-        guard.retain(|e| {
+        state.entries.retain(|e| {
             if e.worker_deliveries == 0 && !e.trunk_delivered {
                 removed.push(e.text.clone());
                 false
@@ -504,8 +647,8 @@ impl SteerChannel {
     }
 
     fn has_unread(&self, last_seen_id: u64) -> bool {
-        let guard = self.inner.entries.lock().unwrap();
-        guard.iter().any(|e| e.id > last_seen_id)
+        let state = self.inner.state.lock().unwrap();
+        state.entries.iter().any(|e| e.id > last_seen_id)
     }
 
     async fn wait_for_steer(&self, last_seen_id: u64) {
@@ -520,23 +663,37 @@ impl SteerChannel {
         }
     }
 
-    fn take_for_worker(&self, cursor: &mut u64) -> Vec<(u64, String)> {
-        let mut guard = self.inner.entries.lock().unwrap();
+    fn take_for_registered_worker(
+        &self,
+        worker_token: Option<u64>,
+        cursor: &mut u64,
+    ) -> Vec<(u64, String)> {
+        let mut state = self.inner.state.lock().unwrap();
         let mut out = Vec::new();
-        for entry in guard.iter_mut() {
+        for entry in state.entries.iter_mut() {
             if entry.id > *cursor {
                 entry.worker_deliveries += 1;
                 *cursor = entry.id;
                 out.push((entry.id, entry.text.clone()));
             }
         }
+        if let Some(token) = worker_token
+            && let Some(slot) = state.active_workers.get_mut(&token)
+        {
+            *slot = *cursor;
+        }
         out
     }
 
+    #[cfg(test)]
+    fn take_for_worker(&self, cursor: &mut u64) -> Vec<(u64, String)> {
+        self.take_for_registered_worker(None, cursor)
+    }
+
     fn take_for_trunk(&self, cursor: &mut u64) -> Vec<TrunkSteer> {
-        let mut guard = self.inner.entries.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         let mut out = Vec::new();
-        for entry in guard.iter_mut() {
+        for entry in state.entries.iter_mut() {
             if entry.id > *cursor {
                 let delivered_to_workers = entry.worker_deliveries > 0;
                 entry.trunk_delivered = true;
@@ -817,6 +974,8 @@ impl BtwHandle {
         let executor = workspace
             .tool_executor_readonly(self.logs_dir.clone())
             .with_max_image_bytes(max_image_bytes);
+        let worker_terminate_baseline = steer.as_ref().map_or(0, SteerChannel::worker_terminate_seq);
+        let steer_guard = steer.as_ref().map(|sc| sc.register_worker(0));
         let ctx = WorkerExecContext {
             fork_id: fork_id.clone(),
             worker_index: 0,
@@ -834,7 +993,9 @@ impl BtwHandle {
             client: self.client.clone(),
             cancel_rx: cancel_rx.clone(),
             steer,
+            steer_guard,
             initial_steer_cursor: 0,
+            worker_terminate_baseline,
             event_tx: ev_tx,
         };
 
@@ -866,6 +1027,15 @@ impl BtwHandle {
             } => (
                 false,
                 "cancelled".to_owned(),
+                Vec::new(),
+                Vec::new(),
+                deleted_continuations,
+            ),
+            WorkerRunOutcome::TerminatedByUser {
+                deleted_continuations,
+            } => (
+                false,
+                "Worker terminated by user before completion.".to_owned(),
                 Vec::new(),
                 Vec::new(),
                 deleted_continuations,
@@ -2076,7 +2246,7 @@ impl AgentSession {
                     // Partition main orchestrator calls: scout -> audit -> modify -> unknown.
                     let mut scout_calls: Vec<(ToolCallPart, String)> = Vec::new();
                     let mut audit_calls: Vec<(ToolCallPart, String)> = Vec::new();
-                    let mut modify_calls: Vec<(ToolCallPart, String, bool)> = Vec::new();
+                    let mut modify_calls: Vec<(ToolCallPart, String)> = Vec::new();
                     let mut results_by_call_id: BTreeMap<String, (ToolCard, Vec<String>)> =
                         BTreeMap::new();
 
@@ -2107,9 +2277,7 @@ impl AgentSession {
                                 }
                             },
                             "modify" => match parse_modify_args(&tc.arguments_json) {
-                                Ok((task, persist_all)) => {
-                                    modify_calls.push((tc.clone(), task, persist_all))
-                                }
+                                Ok(task) => modify_calls.push((tc.clone(), task)),
                                 Err(err) => {
                                     results_by_call_id.insert(
                                         tc.id.clone(),
@@ -2139,6 +2307,9 @@ impl AgentSession {
                     }
 
                     // 1. Concurrent read-only `scout` batch forked directly off `current_continuation_id`.
+                    let round_terminate_baseline = steer
+                        .as_ref()
+                        .map_or(0, SteerChannel::worker_terminate_seq);
                     if !scout_calls.is_empty() && !*cancel_rx.borrow() {
                         let started = Instant::now();
                         let batch_inputs: Vec<(String, String)> = scout_calls
@@ -2203,9 +2374,10 @@ impl AgentSession {
 
                     // 1b. Concurrent read-only `audit` batch forked directly off `current_continuation_id`.
                     if !audit_calls.is_empty() && !*cancel_rx.borrow() {
-                        let steered_before_audit = steer
-                            .as_ref()
-                            .is_some_and(|sc| sc.has_unread(trunk_steer_cursor));
+                        let steered_before_audit = steer.as_ref().is_some_and(|sc| {
+                            sc.has_unread(trunk_steer_cursor)
+                                || sc.terminated_since(round_terminate_baseline)
+                        });
                         if steered_before_audit {
                             for (tc, _) in audit_calls {
                                 results_by_call_id.insert(
@@ -2283,16 +2455,17 @@ impl AgentSession {
                         }
                     }
 
-                    // If a steer arrived during an earlier batch in a mixed round, skip unstarted
-                    // subsequent phases so the trunk re-evaluates with the user's steer first.
-                    let steered_before_modify = steer
-                        .as_ref()
-                        .is_some_and(|sc| sc.has_unread(trunk_steer_cursor));
+                    // If a steer or worker termination arrived during an earlier batch in a mixed
+                    // round, skip unstarted subsequent phases so the trunk re-evaluates first.
+                    let steered_before_modify = steer.as_ref().is_some_and(|sc| {
+                        sc.has_unread(trunk_steer_cursor)
+                            || sc.terminated_since(round_terminate_baseline)
+                    });
 
                     // 2. Concurrent `modify` batch forked directly off `current_continuation_id`.
                     if !modify_calls.is_empty() && !*cancel_rx.borrow() {
                         if steered_before_modify {
-                            for (tc, _, _) in modify_calls {
+                            for (tc, _) in modify_calls {
                                 results_by_call_id.insert(
                                     tc.id.clone(),
                                     (
@@ -2300,22 +2473,6 @@ impl AgentSession {
                                             &tc,
                                             "Skipped (user steered)",
                                             "Skipped because the user sent mid-turn steering; re-evaluate after reading the user's message.".into(),
-                                        ),
-                                        Vec::new(),
-                                    ),
-                                );
-                            }
-                        } else if modify_calls.len() > 1
-                            && modify_calls.iter().any(|(_, _, persist_all)| *persist_all)
-                        {
-                            for (tc, _, _) in modify_calls {
-                                results_by_call_id.insert(
-                                    tc.id.clone(),
-                                    (
-                                        error_tool_card(
-                                            &tc,
-                                            "Modify (invalid persist_all)",
-                                            "Invalid modify batch: `persist_all: true` cannot be combined with multiple `modify` calls in the same turn. Issue a single `modify(task, persist_all: true)` call to persist the full worktree (`.git/`, gitignored files, symlinks, permissions), or omit `persist_all` (false) to run parallel `modify` calls that 3-way merge eligible non-ignored source files only.".into(),
                                         ),
                                         Vec::new(),
                                     ),
@@ -2486,6 +2643,8 @@ impl AgentSession {
 
         // One batch: every call becomes its own concurrent fork off `parent_continuation_id`.
         for chunk in std::iter::once(calls.as_slice()) {
+            let batch_terminate_baseline =
+                steer.map_or(0, SteerChannel::worker_terminate_seq);
             let fork_id = format!("fork-{}", FORK_SEQ.fetch_add(1, Ordering::Relaxed));
             let labels: Vec<String> = chunk
                 .iter()
@@ -2580,6 +2739,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                 let executor = ws
                     .tool_executor_readonly(self.store.logs_dir())
                     .with_max_image_bytes(max_image_bytes);
+                let steer_guard = steer.map(|sc| sc.register_worker(initial_steer_cursor));
                 let ctx = WorkerExecContext {
                     fork_id: fork_id.clone(),
                     worker_index: idx as u32,
@@ -2597,7 +2757,9 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                     client: self.client.clone(),
                     cancel_rx: cancel_rx.clone(),
                     steer: steer.cloned(),
+                    steer_guard,
                     initial_steer_cursor,
+                    worker_terminate_baseline: batch_terminate_baseline,
                     event_tx: ev_tx.clone(),
                 };
                 let cid = call_id.clone();
@@ -2629,6 +2791,13 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                             WorkerRunOutcome::Cancelled { deleted_continuations } => (
                                 false,
                                 "cancelled".to_owned(),
+                                Vec::new(),
+                                Vec::new(),
+                                deleted_continuations,
+                            ),
+                            WorkerRunOutcome::TerminatedByUser { deleted_continuations } => (
+                                false,
+                                "Worker terminated by user before completion.".to_owned(),
                                 Vec::new(),
                                 Vec::new(),
                                 deleted_continuations,
@@ -2687,15 +2856,23 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                 batch_summary_parts.push(clamp_summary(&item.1.summary, 80));
                 all_results.push(item);
             }
+            let batch_terminated =
+                steer.is_some_and(|sc| sc.terminated_since(batch_terminate_baseline));
             let fork_summary = if *cancel_rx.borrow() {
                 "cancelled".to_owned()
+            } else if batch_terminated {
+                "terminated by user".to_owned()
             } else {
                 batch_summary_parts.join(" | ")
             };
             on_event(AgentEvent::ForkCompleted {
                 fork_id,
                 kind,
-                succeeded: if *cancel_rx.borrow() { 0 } else { succeeded },
+                succeeded: if *cancel_rx.borrow() || batch_terminated {
+                    0
+                } else {
+                    succeeded
+                },
                 total: chunk.len(),
                 winner_index: None,
                 conflicts: Vec::new(),
@@ -2711,7 +2888,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
         &mut self,
         parent_continuation_id: &str,
         all_turn_calls: &[ToolCallPart],
-        calls: Vec<(ToolCallPart, String, bool)>,
+        calls: Vec<(ToolCallPart, String)>,
         cancel_rx: &watch::Receiver<bool>,
         steer: Option<&SteerChannel>,
         initial_steer_cursor: u64,
@@ -2728,12 +2905,14 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
 
         // One batch: every call becomes its own concurrent fork off `parent_continuation_id`.
         for chunk in std::iter::once(calls.as_slice()) {
+            let batch_terminate_baseline =
+                steer.map_or(0, SteerChannel::worker_terminate_seq);
             let started = Instant::now();
             let fork_id = format!("fork-{}", FORK_SEQ.fetch_add(1, Ordering::Relaxed));
             let labels: Vec<String> = chunk
                 .iter()
                 .enumerate()
-                .map(|(i, (_, t, _))| format!("task {}: {}", i + 1, clamp_summary(t, 48)))
+                .map(|(i, (_, t))| format!("task {}: {}", i + 1, clamp_summary(t, 48)))
                 .collect();
             let merge_labels: Vec<String> =
                 (0..chunk.len()).map(|i| format!("task {}", i + 1)).collect();
@@ -2760,7 +2939,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
             let mut futs = FuturesUnordered::new();
 
-            for (idx, ((tc, task, _), ws)) in chunk.iter().zip(workspaces.iter()).enumerate() {
+            for (idx, ((tc, task), ws)) in chunk.iter().zip(workspaces.iter()).enumerate() {
                 let label = labels[idx].clone();
                 let modify_user_prompt = if self.capabilities.supports_vision {
                     format!(
@@ -2804,6 +2983,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 let executor = ws
                     .tool_executor(self.store.logs_dir())
                     .with_max_image_bytes(max_image_bytes);
+                let steer_guard = steer.map(|sc| sc.register_worker(initial_steer_cursor));
                 let ctx = WorkerExecContext {
                     fork_id: fork_id.clone(),
                     worker_index: idx as u32,
@@ -2821,7 +3001,9 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     client: self.client.clone(),
                     cancel_rx: cancel_rx.clone(),
                     steer: steer.cloned(),
+                    steer_guard,
                     initial_steer_cursor,
+                    worker_terminate_baseline: batch_terminate_baseline,
                     event_tx: ev_tx.clone(),
                 };
                 futs.push(async move {
@@ -2864,6 +3046,40 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 return Ok(all_cards);
             }
 
+            // User-initiated worker termination (2nd `Esc` after a steer-interrupt): roll back
+            // uncommitted CoW overlays atomically and return error tool results so the main
+            // thread learns the worker was stopped and can act on the user's steer.
+            if steer.is_some_and(|sc| sc.terminated_since(batch_terminate_baseline)) {
+                drop(workspaces);
+                let elapsed = started.elapsed().as_millis() as u64;
+                on_event(AgentEvent::ForkCompleted {
+                    fork_id,
+                    kind: ForkKind::Modify,
+                    succeeded: 0,
+                    total: chunk.len(),
+                    winner_index: None,
+                    conflicts: Vec::new(),
+                    summary: "terminated by user (uncommitted edits discarded)".into(),
+                });
+                for (tc, _) in chunk {
+                    all_cards.push((
+                        ToolCard {
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments_json: tc.arguments_json.clone(),
+                            summary: "terminated by user".into(),
+                            content: "success: false\nSummary: Worker terminated by user before completion.\n\n[worker terminated by user; 0 file changes were applied to the repository]".into(),
+                            is_error: true,
+                            diff: None,
+                            spill_log_path: None,
+                            elapsed_ms: elapsed,
+                        },
+                        Vec::new(),
+                    ));
+                }
+                return Ok(all_cards);
+            }
+
             // AND-join: merge ONLY workspaces whose worker reported `success == true`.
             let mut successful_indices: Vec<usize> = Vec::new();
             let mut parsed_workers: Vec<(bool, String, Vec<CodePin>, Vec<ImagePin>)> =
@@ -2879,6 +3095,12 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     Some(WorkerRunOutcome::Cancelled { .. }) => {
                         (false, "cancelled".to_owned(), Vec::new(), Vec::new())
                     }
+                    Some(WorkerRunOutcome::TerminatedByUser { .. }) => (
+                        false,
+                        "Worker terminated by user before completion.".to_owned(),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
                     Some(WorkerRunOutcome::Failed { message, .. }) => (
                         false,
                         format!("worker error: {message}"),
@@ -2898,13 +3120,11 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 parsed_workers.push((success, summary, pins, image_pins));
             }
 
-            let persist_all = chunk.len() == 1 && chunk[0].2;
             let merge_inputs: Vec<(String, &BranchWorkspace)> = successful_indices
                 .iter()
                 .map(|&idx| (merge_labels[idx].clone(), &workspaces[idx]))
                 .collect();
-            let merged =
-                merge_workspaces_into_repo(&self.config.repo_root, &merge_inputs, persist_all)?;
+            let merged = merge_workspaces_into_repo(&self.config.repo_root, &merge_inputs)?;
             let max_image_bytes = effective_max_image_bytes(self.capabilities.max_image_bytes);
             // Hydrate image pins before dropping overlays so gitignored screenshot outputs
             // (e.g. `tests/shots/*.png`) expand cleanly without needing tracked files.
@@ -2942,7 +3162,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             let elapsed = started.elapsed().as_millis() as u64;
             let primary_success_idx = successful_indices.first().copied();
 
-            for (idx, ((tc, _, _), ((success, summary, raw_pins, _), hydrated_images))) in chunk
+            for (idx, ((tc, _), ((success, summary, raw_pins, _), hydrated_images))) in chunk
                 .iter()
                 .zip(parsed_workers.into_iter().zip(hydrated_images_by_worker))
                 .enumerate()
@@ -2959,16 +3179,10 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     if primary_success_idx == Some(idx) {
                         content.push_str(&diff_section);
                         content.push_str(&conflicts_section);
-                        if persist_all {
-                            if merged.git_promoted {
-                                content.push_str(
-                                    "\n\nApplied full CoW worktree as-is (persist_all=true), including .git/ metadata.",
-                                );
-                            } else {
-                                content.push_str(
-                                    "\n\nApplied full CoW worktree as-is (persist_all=true).",
-                                );
-                            }
+                        if merged.git_promoted {
+                            content.push_str(
+                                "\n\nPersisted `.git/` metadata changes from the accepted worktree.",
+                            );
                         }
                         if let Some(warn) = &merged.git_discarded_warning {
                             content.push_str(&format!("\n\nWarning: {warn}"));
@@ -3433,8 +3647,18 @@ struct WorkerExecContext {
     client: FlareClient,
     cancel_rx: watch::Receiver<bool>,
     steer: Option<SteerChannel>,
+    steer_guard: Option<WorkerSteerGuard>,
     initial_steer_cursor: u64,
+    worker_terminate_baseline: u64,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl WorkerExecContext {
+    fn is_worker_terminated(&self) -> bool {
+        self.steer
+            .as_ref()
+            .is_some_and(|sc| sc.terminated_since(self.worker_terminate_baseline))
+    }
 }
 
 struct WorkerFinished {
@@ -3445,6 +3669,7 @@ struct WorkerFinished {
 enum WorkerRunOutcome {
     Finished(WorkerFinished),
     Cancelled { deleted_continuations: usize },
+    TerminatedByUser { deleted_continuations: usize },
     Failed {
         message: String,
         deleted_continuations: usize,
@@ -3788,7 +4013,7 @@ fn parse_read_span_from_summary(summary: &str) -> Option<(usize, usize)> {
 }
 
 async fn run_single_worker(
-    ctx: WorkerExecContext,
+    mut ctx: WorkerExecContext,
     mut executor: ToolExecutor,
     authorizer: ScreenedAuthorizer<'_>,
 ) -> WorkerRunOutcome {
@@ -3796,7 +4021,7 @@ async fn run_single_worker(
     let mut deleted_continuations: usize = 0;
     let mut current_cont_id = ctx.parent_continuation_id.clone();
     let mut current_cont_is_append = false;
-    let mut delta_messages = ctx.initial_deltas;
+    let mut delta_messages = std::mem::take(&mut ctx.initial_deltas);
     let mut continue_final_message = String::new();
     let mut is_first_round = true;
     let mut loop_breaks_used: usize = 0;
@@ -3821,9 +4046,21 @@ async fn run_single_worker(
                 deleted_continuations: deleted,
             };
         }
+        if ctx.is_worker_terminated() {
+            let deleted = delete_active_worker_continuation(
+                &ctx.client,
+                &ctx.parent_continuation_id,
+                &mut active_worker_cont,
+                &mut deleted_continuations,
+            )
+            .await;
+            return WorkerRunOutcome::TerminatedByUser {
+                deleted_continuations: deleted,
+            };
+        }
 
-        if let Some(ref sc) = ctx.steer {
-            let steers = sc.take_for_worker(&mut worker_steer_cursor);
+        if let Some(ref guard) = ctx.steer_guard {
+            let steers = guard.take_for_worker(&mut worker_steer_cursor);
             if !steers.is_empty() {
                 for (steer_id, message) in &steers {
                     let _ = ctx.event_tx.send(AgentEvent::WorkerSteered {
@@ -3839,6 +4076,10 @@ async fn run_single_worker(
                 ));
             }
         }
+        let round_tool_interrupt_baseline = ctx
+            .steer
+            .as_ref()
+            .map_or(0, SteerChannel::tool_interrupt_seq);
 
         // Append continuations end at plain-text `</tool_result>` rather than a special EOS token;
         // when a mid-turn `User` steer or loop-break message is appended onto one, BPE can merge
@@ -3863,7 +4104,9 @@ async fn run_single_worker(
             require_exact_prefix,
             ctx.reasoning_effort.clone(),
             &ctx.cancel_rx,
-            ctx.steer.as_ref().map(|s| (s, worker_steer_cursor)),
+            ctx.steer
+                .as_ref()
+                .map(|s| (s, worker_steer_cursor, ctx.worker_terminate_baseline)),
         )
         .await;
         continue_final_message.clear();
@@ -3889,6 +4132,18 @@ async fn run_single_worker(
                 )
                 .await;
                 return WorkerRunOutcome::Cancelled {
+                    deleted_continuations: deleted,
+                };
+            }
+            Ok(WorkerTurnOutcome::TerminatedByUser) => {
+                let deleted = delete_active_worker_continuation(
+                    &ctx.client,
+                    &ctx.parent_continuation_id,
+                    &mut active_worker_cont,
+                    &mut deleted_continuations,
+                )
+                .await;
+                return WorkerRunOutcome::TerminatedByUser {
                     deleted_continuations: deleted,
                 };
             }
@@ -4170,6 +4425,18 @@ async fn run_single_worker(
                 )
                 .await;
                 return WorkerRunOutcome::Cancelled {
+                    deleted_continuations: deleted,
+                };
+            }
+            if ctx.is_worker_terminated() {
+                let deleted = delete_active_worker_continuation(
+                    &ctx.client,
+                    &ctx.parent_continuation_id,
+                    &mut active_worker_cont,
+                    &mut deleted_continuations,
+                )
+                .await;
+                return WorkerRunOutcome::TerminatedByUser {
                     deleted_continuations: deleted,
                 };
             }
@@ -4465,6 +4732,15 @@ async fn run_single_worker(
                 append_tx,
                 display_tx: Some(display_tx),
                 cancel: Some(ctx.cancel_rx.clone()),
+                tool_interrupt: ctx.steer.as_ref().map(|sc| ToolInterruptHook {
+                    rx: sc.subscribe_tool_interrupt(),
+                    baseline_seq: round_tool_interrupt_baseline,
+                    worker_steer_cursor,
+                }),
+                worker_terminate: ctx
+                    .steer
+                    .as_ref()
+                    .map(|sc| (sc.subscribe_worker_terminate(), ctx.worker_terminate_baseline)),
             };
 
             workspace_tools_executed += 1;
@@ -4558,6 +4834,31 @@ async fn run_single_worker(
                 }
             }
 
+            if *ctx.cancel_rx.borrow() {
+                let deleted = delete_active_worker_continuation(
+                    &ctx.client,
+                    &ctx.parent_continuation_id,
+                    &mut active_worker_cont,
+                    &mut deleted_continuations,
+                )
+                .await;
+                return WorkerRunOutcome::Cancelled {
+                    deleted_continuations: deleted,
+                };
+            }
+            if ctx.is_worker_terminated() {
+                let deleted = delete_active_worker_continuation(
+                    &ctx.client,
+                    &ctx.parent_continuation_id,
+                    &mut active_worker_cont,
+                    &mut deleted_continuations,
+                )
+                .await;
+                return WorkerRunOutcome::TerminatedByUser {
+                    deleted_continuations: deleted,
+                };
+            }
+
             if let Some(RepeatVerdict::Terminate(reason)) = readonly_verdict {
                 terminate_reason = Some(reason);
                 break;
@@ -4626,6 +4927,7 @@ async fn run_single_worker(
 enum WorkerTurnOutcome {
     Completed(SingleTurnCompleted),
     Cancelled,
+    TerminatedByUser,
     Steered,
     LoopDetected {
         reason: String,
@@ -4646,7 +4948,7 @@ async fn stream_worker_turn(
     require_exact_prefix: bool,
     reasoning_effort: Option<String>,
     cancel_rx: &watch::Receiver<bool>,
-    steer: Option<(&SteerChannel, u64)>,
+    steer: Option<(&SteerChannel, u64, u64)>,
 ) -> Result<WorkerTurnOutcome, HarnessError> {
     let (tx, rx) = mpsc::channel::<SessionClientEvent>(8);
     let start = StartTurn {
@@ -4702,7 +5004,25 @@ async fn stream_worker_turn(
             }
             _ = async {
                 match steer {
-                    Some((sc, cursor)) => sc.wait_for_steer(cursor).await,
+                    Some((sc, _, terminate_baseline)) => {
+                        sc.wait_for_worker_terminate(terminate_baseline).await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _ = tx.send(SessionClientEvent {
+                    event: Some(session_client_event::Event::Cancel(CancelTurn {})),
+                }).await;
+                drop(tx);
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    server_stream.message(),
+                ).await;
+                return Ok(WorkerTurnOutcome::TerminatedByUser);
+            }
+            _ = async {
+                match steer {
+                    Some((sc, cursor, _)) => sc.wait_for_steer(cursor).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {

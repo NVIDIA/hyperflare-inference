@@ -435,12 +435,45 @@ struct ShellArgs {
     timeout_seconds: Option<i64>,
 }
 
+/// Monotonic tool-interrupt signal emitted on a steer-pending `Esc` press.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToolInterruptSignal {
+    /// Monotonic generation incremented on each `Esc` tool-interrupt request.
+    pub seq: u64,
+    /// Latest steer ID pending when the interrupt was requested (`0` when no steer was recorded).
+    /// Workers whose steer cursor has already reached `target_steer_id` ignore the interrupt.
+    pub target_steer_id: u64,
+}
+
+/// Per-worker hook watching [`ToolInterruptSignal`] against the worker's round baseline and
+/// consumed steer cursor.
+pub struct ToolInterruptHook {
+    pub rx: watch::Receiver<ToolInterruptSignal>,
+    pub baseline_seq: u64,
+    pub worker_steer_cursor: u64,
+}
+
+impl ToolInterruptHook {
+    fn is_triggered(&self) -> bool {
+        let sig = *self.rx.borrow();
+        sig.seq > self.baseline_seq
+            && (sig.target_steer_id == 0 || self.worker_steer_cursor < sig.target_steer_id)
+    }
+}
+
 /// Optional live streaming sinks attached to a `shell` invocation.
 #[derive(Default)]
 pub struct ShellStreamHooks {
     pub append_tx: Option<mpsc::Sender<AppendChunk>>,
     pub display_tx: Option<mpsc::UnboundedSender<String>>,
     pub cancel: Option<watch::Receiver<bool>>,
+    /// Signal hook for interrupting a running shell command on a steer-pending `Esc` press
+    /// without terminating the enclosing worker or interrupting siblings that already consumed
+    /// the steer.
+    pub tool_interrupt: Option<ToolInterruptHook>,
+    /// Generation counter + baseline for terminating the enclosing worker on a
+    /// second `Esc` press without aborting the entire trunk turn.
+    pub worker_terminate: Option<(watch::Receiver<u64>, u64)>,
 }
 
 impl ToolExecutor {
@@ -1140,6 +1173,10 @@ impl ToolExecutor {
                 }
                 let status_label = if result.timed_out {
                     format!("timed out after {timeout_secs}s")
+                } else if result.interrupted_by_steer {
+                    "interrupted by user steer".to_owned()
+                } else if result.terminated_by_user {
+                    "terminated by user".to_owned()
                 } else if result.cancelled {
                     "cancelled".to_owned()
                 } else {
@@ -1148,7 +1185,11 @@ impl ToolExecutor {
                 ToolOutcome {
                     content: result.content,
                     image_urls: Vec::new(),
-                    is_error: result.exit_code != 0 || result.timed_out || result.cancelled,
+                    is_error: result.exit_code != 0
+                        || result.timed_out
+                        || result.cancelled
+                        || result.interrupted_by_steer
+                        || result.terminated_by_user,
                     summary: format!("{} ({status_label})", clamp_chars(cmd_trimmed, 60)),
                     diff: None,
                     spill_log_path: result.spill_log_path,
@@ -1170,6 +1211,8 @@ struct PtyRunOutput {
     exit_code: i32,
     timed_out: bool,
     cancelled: bool,
+    interrupted_by_steer: bool,
+    terminated_by_user: bool,
     spill_log_path: Option<String>,
 }
 
@@ -1588,20 +1631,27 @@ fn run_pty_command(
         let shell_bin = "/bin/sh";
 
         // Retry transient `EBUSY` (exit 32) from asynchronous kernel `ovl_put_super` teardown on
-        // back-to-back overlay mounts, and synchronously `umount` before leaving the namespace so
-        // `upperdir`/`workdir` locks are released before the next tool call starts.
+        // back-to-back overlay mounts, synchronously `umount` before leaving the namespace, and
+        // isolate each command in its own PID namespace (`--pid --fork --kill-child=SIGKILL`) so
+        // detached/backgrounded or timed-out descendants can never outlive the `shell` call and
+        // pin the `upperdir`/`workdir` overlay lock. Use a dedicated mount source name
+        // (`flare-code-ov`) so `mount(8)` never blames an unrelated host `overlay` mount on EBUSY.
         let ov_mount_fn = "ov_mount() { \
 _i=0; while :; do \
-_err=$(mount -t overlay overlay -o \"$1\" \"$2\" 2>&1) && return 0; \
+_err=$(mount -t overlay flare-code-ov -o \"$1\" \"$2\" 2>&1) && return 0; \
 _rc=$?; _i=$((_i + 1)); \
 if [ \"$_rc\" -ne 32 ] || [ \"$_i\" -ge 40 ]; then printf '%s\\n' \"$_err\" >&2; return \"$_rc\"; fi; \
 sleep 0.05; \
-done; }; ";
+done; }; \
+mount -t proc proc /proc 2>/dev/null || true; ";
 
         let mut c = CommandBuilder::new("unshare");
         c.arg("--user");
         c.arg("--map-root-user");
         c.arg("--mount");
+        c.arg("--pid");
+        c.arg("--fork");
+        c.arg("--kill-child=SIGKILL");
         c.arg("/bin/sh");
         c.arg("-c");
         if ov.read_only {
@@ -1704,6 +1754,8 @@ exit \"$_rc\""
     let mut exit_code: Option<i32> = None;
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut interrupted_by_steer = false;
+    let mut terminated_by_user = false;
     let mut child_exit_at: Option<Instant> = None;
 
     let mut raw_all_before_spill: Vec<u8> = Vec::new();
@@ -1732,22 +1784,45 @@ exit \"$_rc\""
     };
 
     loop {
-        if hooks.cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
-            cancelled = true;
-            kill_pty_process_group(&mut *child);
-            break;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            kill_pty_process_group(&mut *child);
-            break;
-        }
-
         if exit_code.is_none()
             && let Ok(Some(status)) = child.try_wait()
         {
             exit_code = Some(status.exit_code() as i32);
             child_exit_at = Some(Instant::now());
+        }
+
+        if hooks.cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            cancelled = true;
+            if exit_code.is_none() {
+                kill_pty_process_group(&mut *child);
+            }
+            break;
+        }
+        if hooks
+            .worker_terminate
+            .as_ref()
+            .is_some_and(|(rx, baseline)| *rx.borrow() > *baseline)
+        {
+            terminated_by_user = true;
+            if exit_code.is_none() {
+                kill_pty_process_group(&mut *child);
+            }
+            break;
+        }
+        if exit_code.is_none()
+            && hooks
+                .tool_interrupt
+                .as_ref()
+                .is_some_and(ToolInterruptHook::is_triggered)
+        {
+            interrupted_by_steer = true;
+            kill_pty_process_group(&mut *child);
+            break;
+        }
+        if exit_code.is_none() && Instant::now() >= deadline {
+            timed_out = true;
+            kill_pty_process_group(&mut *child);
+            break;
         }
 
         match chunk_rx.recv_timeout(Duration::from_millis(25)) {
@@ -1872,7 +1947,7 @@ exit \"$_rc\""
         exit_code = child.try_wait().ok().flatten().map(|s| s.exit_code() as i32);
     }
     drop(pair.master);
-    if !timed_out && !cancelled {
+    if !timed_out && !cancelled && !interrupted_by_steer && !terminated_by_user {
         let _ = reader_handle.join();
     }
 
@@ -1882,6 +1957,10 @@ exit \"$_rc\""
             "\n[timed out after {}s; exit code: {final_exit}]",
             timeout.as_secs()
         )
+    } else if interrupted_by_steer {
+        format!("\n[interrupted by user steering; exit code: {final_exit}]")
+    } else if terminated_by_user {
+        format!("\n[worker terminated by user; exit code: {final_exit}]")
     } else if cancelled {
         format!("\n[cancelled; exit code: {final_exit}]")
     } else {
@@ -1919,6 +1998,8 @@ exit \"$_rc\""
         exit_code: final_exit,
         timed_out,
         cancelled,
+        interrupted_by_steer,
+        terminated_by_user,
         spill_log_path,
     })
 }
@@ -2709,8 +2790,7 @@ mod tests {
                 &AllowAllAuthorizer,
                 ShellStreamHooks {
                     append_tx: Some(append_tx),
-                    display_tx: None,
-                    cancel: None,
+                    ..Default::default()
                 },
             )
             .await;
@@ -3122,5 +3202,140 @@ mod tests {
                 .await;
             assert!(!read_recreated.is_error && read_recreated.content.contains("fn recreated()"));
         }
+    }
+
+    #[tokio::test]
+    async fn tool_interrupt_during_post_exit_pty_drain_does_not_fail_succeeded_shell() {
+        let repo = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        let mut exec = ToolExecutor::new(repo.path().to_path_buf(), logs.path().to_path_buf());
+
+        // 1. Command exits 0 immediately while a backgrounded subshell keeps the PTY open for
+        // 80ms so `run_pty_command` enters the post-exit drain window; firing `tool_interrupt`
+        // during that drain window must not turn the succeeded command into an error.
+        let (interrupt_tx, interrupt_rx) = watch::channel(ToolInterruptSignal::default());
+        let (display_tx, mut display_rx) = mpsc::unbounded_channel::<String>();
+        let interrupt_sender = interrupt_tx.clone();
+        let trigger_task = tokio::spawn(async move {
+            let mut seen = String::new();
+            while let Some(chunk) = display_rx.recv().await {
+                seen.push_str(&chunk);
+                if seen.contains("parent-done") {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = interrupt_sender.send(ToolInterruptSignal {
+                        seq: 1,
+                        target_steer_id: 1,
+                    });
+                    break;
+                }
+            }
+        });
+
+        let drain_out = exec
+            .shell(
+                "drain-ok",
+                "echo parent-done; (trap '' HUP; sleep 0.06; echo tail-after-exit) & exit 0",
+                None,
+                Some(10),
+                &AllowAllAuthorizer,
+                ShellStreamHooks {
+                    display_tx: Some(display_tx),
+                    tool_interrupt: Some(ToolInterruptHook {
+                        rx: interrupt_rx,
+                        baseline_seq: 0,
+                        worker_steer_cursor: 0,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        trigger_task.await.unwrap();
+        assert!(
+            !drain_out.is_error,
+            "tool_interrupt during post-exit drain must not fail exit-0 command: {} | {}",
+            drain_out.summary,
+            drain_out.content
+        );
+        assert!(drain_out.content.contains("parent-done"));
+        assert!(drain_out.content.contains("tail-after-exit"));
+        assert!(drain_out.content.contains("[exit code: 0]"));
+        assert!(!drain_out.content.contains("interrupted by user steering"));
+
+        // 2. A command whose worker already consumed `target_steer_id` ignores the interrupt.
+        let (_already_tx, already_rx) = watch::channel(ToolInterruptSignal {
+            seq: 1,
+            target_steer_id: 1,
+        });
+        let skipped_out = exec
+            .shell(
+                "already-steered",
+                "echo already-consumed-ok",
+                None,
+                Some(10),
+                &AllowAllAuthorizer,
+                ShellStreamHooks {
+                    tool_interrupt: Some(ToolInterruptHook {
+                        rx: already_rx,
+                        baseline_seq: 0,
+                        worker_steer_cursor: 1,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            !skipped_out.is_error && skipped_out.content.contains("already-consumed-ok"),
+            "sibling that already consumed steer must not be interrupted: {}",
+            skipped_out.content
+        );
+
+        // 3. A still-running command whose worker has not consumed `target_steer_id` is
+        // interrupted promptly.
+        let (live_tx, live_rx) = watch::channel(ToolInterruptSignal::default());
+        let (live_display_tx, mut live_display_rx) = mpsc::unbounded_channel::<String>();
+        let live_trigger = tokio::spawn(async move {
+            let mut seen = String::new();
+            while let Some(chunk) = live_display_rx.recv().await {
+                seen.push_str(&chunk);
+                if seen.contains("running-now") {
+                    let _ = live_tx.send(ToolInterruptSignal {
+                        seq: 1,
+                        target_steer_id: 2,
+                    });
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let interrupted_out = exec
+            .shell(
+                "still-running",
+                "echo running-now && sleep 30",
+                None,
+                Some(30),
+                &AllowAllAuthorizer,
+                ShellStreamHooks {
+                    display_tx: Some(live_display_tx),
+                    tool_interrupt: Some(ToolInterruptHook {
+                        rx: live_rx,
+                        baseline_seq: 0,
+                        worker_steer_cursor: 1,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        live_trigger.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "active shell must be interrupted promptly"
+        );
+        assert!(interrupted_out.is_error);
+        assert!(interrupted_out.content.contains("running-now"));
+        assert!(
+            interrupted_out
+                .content
+                .contains("interrupted by user steering")
+        );
     }
 }
