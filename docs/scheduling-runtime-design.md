@@ -668,7 +668,24 @@ accepts, so rejected requests never mutate VRAM:
   batch, and leaves the candidate pending with `AdmissionBlock::KvMigration`
   until that batch finishes. A candidate that needs device pages waits behind
   any in-flight batch, and a prefix hit waits behind an in-flight promotion of
-  its own ancestor chain; other candidates admit while the copy runs.
+  its own ancestor chain; other candidates admit while the copy runs. When free
+  plus unpinned directly evictable VRAM cannot cover a VRAM-fitting request's
+  tail demand (`demand.tail_pages <= device_capacity` and
+  `!unpinned_device_vram_covers_tail(demand.hit_checkpoint, demand.tail_pages)`)
+  because active outbound
+  host-store copies or pool exports exclusively hold the GPU pins on
+  device-resident checkpoints outside the candidate's hit chain (so releasing
+  them will make those checkpoints demotable),
+  `prepare_async_kv_migration_for_admission` returns
+  `AsyncKvMigrationStep::WaitForPins`, parks the candidate in
+  `AdmissionBlock::DevicePinWait` (raising offload copy urgency, refusing new
+  pool exports with `ExportRefusal::Busy`, diverting newly published
+  checkpoints into `deferred_copyouts` so released VRAM is not immediately
+  re-pinned, and polling on a 250 us idle interval), and wakes it as soon as an
+  outbound pin releases,
+  scheduler resources or free device pages advance, or a KV migration finishes.
+  If pins have not released within 5 s (`DEVICE_PIN_WAIT_TIMEOUT`), the
+  candidate wakes and admits with host-VMM fallback allocation.
 - **Subtree-aware coalesced demotion:** `begin_device_demotion_batch_excluding`
   ranks all idle, unpinned, GPU-quiescent checkpoints holding device pages in a
   single bottom-up pass that propagates descendant reuse protection and access

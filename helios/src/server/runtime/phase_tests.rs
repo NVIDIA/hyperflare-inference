@@ -292,6 +292,7 @@ impl Fixture {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                device_pin_wait_deadline: None,
                 one_shot_mask: None,
                 fanout_leader: None,
             },
@@ -498,6 +499,75 @@ impl RuntimeExecutor for TimingStubExecutor {
 
     fn set_offload_background_urgent(&self, _urgent: bool) {}
 
+    fn close(&mut self) -> Shutdown {
+        Shutdown { drained: true, error: None }
+    }
+}
+
+struct VmmStubExecutor {
+    manifest: ExecutionManifest,
+    copy_gate: bool,
+    urgent_transitions: Arc<Mutex<Vec<bool>>>,
+    migrated_pairs: Vec<(crate::cache::PageId, crate::cache::PageId)>,
+}
+
+impl VmmStubExecutor {
+    fn new(config: &ModelConfig, copy_gate: bool) -> Self {
+        Self {
+            manifest: crate::model::testing::manifest(config),
+            copy_gate,
+            urgent_transitions: Arc::new(Mutex::new(Vec::new())),
+            migrated_pairs: Vec::new(),
+        }
+    }
+}
+
+impl RuntimeExecutor for VmmStubExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+    fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+        false
+    }
+    fn next_fence(&self) -> Result<crate::cache::Fence> {
+        Ok(crate::cache::Fence(1))
+    }
+    fn submit_step(
+        &mut self,
+        _: usize,
+        _: &[crate::execution::Upload<'_>],
+        _: bool,
+        _: bool,
+    ) -> Result<Option<crate::cache::Fence>> {
+        Ok(None)
+    }
+    fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+        Ok(None)
+    }
+    fn park(&self) -> bool {
+        false
+    }
+    fn outstanding(&self) -> usize {
+        0
+    }
+    fn has_copy_gate(&self) -> bool {
+        self.copy_gate
+    }
+    fn set_offload_background_urgent(&self, urgent: bool) {
+        self.urgent_transitions.lock().unwrap().push(urgent);
+    }
+    fn supports_kv_page_migration(&self) -> bool {
+        true
+    }
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        _priority: crate::offload::OffloadPriority,
+        _required_fence: crate::cache::Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        self.migrated_pairs.extend_from_slice(pairs);
+        Ok(crate::execution::kv_migration::KvMigrationStart::Completed)
+    }
     fn close(&mut self) -> Shutdown {
         Shutdown { drained: true, error: None }
     }
@@ -2455,6 +2525,12 @@ struct FakeStore {
     retry_slabs_ready: Option<std::collections::HashSet<crate::cache::CheckpointId>>,
     inbound_rate: f64,
     active_inbound_rate: f64,
+    /// Number of queued poll events to withhold for this many `poll` calls.
+    poll_delay: usize,
+    poll_calls: usize,
+    fetch_attempts: usize,
+    /// When set, queued poll events are emitted only after the gate becomes true.
+    events_gate: Option<Arc<AtomicBool>>,
 }
 
 impl FakeStore {
@@ -2498,6 +2574,10 @@ impl FakeStore {
             retry_slabs_ready: None,
             inbound_rate: 0.0,
             active_inbound_rate: 0.0,
+            poll_delay: 0,
+            poll_calls: 0,
+            fetch_attempts: 0,
+            events_gate: None,
         }
     }
 }
@@ -2646,6 +2726,7 @@ impl flare_selene::HostStore for FakeStore {
         hit: flare_selene::HostHit,
         ticket: flare_selene::InboundTicket,
     ) -> flare_selene::Result<()> {
+        self.fetch_attempts += 1;
         if self.reject_fetch || !self.can_fetch(&hit) {
             return Err("fetch rejected".into());
         }
@@ -2655,6 +2736,15 @@ impl flare_selene::HostStore for FakeStore {
     fn poll(&mut self, events: &mut Vec<flare_selene::StoreEvent>) -> flare_selene::Result<()> {
         if let Some(error) = &self.poll_error {
             return Err(error.clone().into());
+        }
+        self.poll_calls += 1;
+        if self.poll_calls <= self.poll_delay {
+            return Ok(());
+        }
+        if let Some(gate) = &self.events_gate
+            && !gate.load(Ordering::Acquire)
+        {
+            return Ok(());
         }
         for event in self.events.drain(..) {
             if let flare_selene::StoreEvent::Stored { key, result: Ok(_), .. } = &event {
@@ -23034,4 +23124,1469 @@ fn host_full_two_tier_vmm_proactive_and_admission_demotion_evict_colder_host_and
     assert!(exec.started.is_empty());
     assert!(worker2.scheduler.cache().checkpoint(parent_turn).is_ok());
     assert!(worker2.scheduler.cache().checkpoint(child_turn).is_ok());
+}
+
+#[test]
+fn source_released_unpins_outbound_checkpoint_before_stored_without_double_unpin() {
+    use flare_selene::{StoreEvent, StoreOutcome};
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    assert_eq!(pins(&worker, id), 0);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, id), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    let key = worker.scheduler.cache().checkpoint(id).unwrap().prefix();
+    assert!(!has_copy(&mut worker, id));
+
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased { checkpoint: id });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, id), 0);
+    assert!(!worker.has_outbound_gpu_pins());
+    assert!(!worker.scheduler.has_pinned_checkpoints());
+    assert!(worker.scheduler.cache().checkpoint(id).unwrap().ready());
+    assert!(!has_copy(&mut worker, id));
+
+    fake_store(&mut worker).events.push_back(StoreEvent::Stored {
+        checkpoint: id,
+        key,
+        result: Ok(4096),
+    });
+    let serviced = worker.service_store().unwrap_or_else(|error| {
+        panic!("early SourceReleased must suppress double unpin before Stored: {error}")
+    });
+    assert!(
+        serviced,
+        "early SourceReleased must still report store progress on Stored"
+    );
+    assert_eq!(pins(&worker, id), 0);
+    assert!(has_copy(&mut worker, id));
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(id)
+            .unwrap()
+            .host_restore_ns()
+            .is_some()
+    );
+    assert!(!worker.has_outbound_gpu_pins());
+}
+
+#[test]
+fn duplicate_source_released_does_not_steal_unrelated_checkpoint_pin() {
+    use flare_selene::{StoreEvent, StoreOutcome};
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    assert_eq!(pins(&worker, id), 0);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, id), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    let key = worker.scheduler.cache().checkpoint(id).unwrap().prefix();
+
+    let export = flare_selene::ExportId(7);
+    fake_store(&mut worker).events.push_back(StoreEvent::ExportRequested {
+        export,
+        key,
+        begin_tokens: 0,
+        want_row: true,
+        reserved_bytes: 1 << 20,
+    });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, id), 2);
+
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased { checkpoint: id });
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased { checkpoint: id });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        pins(&worker, id),
+        1,
+        "duplicate SourceReleased must not steal an unrelated checkpoint pin"
+    );
+
+    fake_store(&mut worker).events.push_back(StoreEvent::Stored {
+        checkpoint: id,
+        key,
+        result: Ok(4096),
+    });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        pins(&worker, id),
+        1,
+        "Stored after an early SourceReleased must not unpin twice"
+    );
+
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::ExportEnded { export });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, id), 0);
+}
+
+#[test]
+fn cache_reset_drains_outbound_offload_pins_and_reclaims_vram() {
+    use flare_selene::{StoreEvent, StoreOutcome};
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(4);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    assert_eq!(worker.scheduler.free_device_page_count(), 3);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, id), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    assert_eq!(worker.store_outbound_in_flight, 1);
+    assert_eq!(worker.scheduler.free_device_page_count(), 3);
+
+    let key = worker.scheduler.cache().checkpoint(id).unwrap().prefix();
+    let export = flare_selene::ExportId(7);
+    let store = fake_store(&mut worker);
+    store.poll_delay = 3;
+    store.events.push_back(flare_selene::StoreEvent::ExportRequested {
+        export,
+        key,
+        begin_tokens: 0,
+        want_row: true,
+        reserved_bytes: 1 << 20,
+    });
+    store.events.push_back(StoreEvent::SourceReleased { checkpoint: id });
+    let (reply, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut exec, AdminCommand::CacheReset(reply))
+        .unwrap();
+    let report = reply_rx.try_recv().unwrap().unwrap();
+    assert!(
+        fake_store(&mut worker)
+            .refused
+            .contains(&(export, flare_selene::ExportRefusal::Busy)),
+        "cache reset drain must refuse new exports with Busy"
+    );
+    assert_eq!(report.remaining_checkpoints, 0);
+    assert_eq!(report.evicted_checkpoints, 1);
+    assert_eq!(
+        worker.scheduler.free_device_page_count(),
+        worker.scheduler.device_page_capacity() as usize
+    );
+    assert!(worker.scheduler.cache().checkpoint(id).is_err());
+    assert!(!worker.has_outbound_gpu_pins());
+    assert!(worker.exports.is_empty());
+    assert_eq!(*exec.urgent_transitions.lock().unwrap(), vec![true, false]);
+    assert!(fake_store(&mut worker).poll_calls >= 4);
+}
+
+#[test]
+fn cache_reset_skips_blocking_drain_while_requests_are_active() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 64;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let pinned = unpinned_checkpoint(&mut worker, 0, 64);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, pinned), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    let unpinned = unpinned_checkpoint(&mut worker, 1, 64);
+    let (incoming, _generation) = fixture.incoming(vec![2; 64], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+
+    fake_store(&mut worker).poll_delay = 100;
+    fake_store(&mut worker).poll_calls = 0;
+    let (reply, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut exec, AdminCommand::CacheReset(reply))
+        .unwrap();
+    let report = reply_rx.try_recv().unwrap().unwrap();
+    assert_eq!(fake_store(&mut worker).poll_calls, 0);
+    assert_eq!(report.evicted_checkpoints, 1);
+    assert_eq!(report.remaining_checkpoints, 1);
+    assert!(worker.scheduler.cache().checkpoint(pinned).is_ok());
+    assert!(worker.scheduler.cache().checkpoint(unpinned).is_err());
+    assert_eq!(pins(&worker, pinned), 1);
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    assert!(worker.has_outbound_gpu_pins());
+}
+
+#[test]
+fn cache_reset_skips_blocking_drain_when_requests_are_pending_or_parked() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 64;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let pinned = unpinned_checkpoint(&mut worker, 0, 64);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, pinned), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    let unpinned = unpinned_checkpoint(&mut worker, 1, 64);
+
+    let (pending_incoming, _pending_generation) = fixture.incoming(vec![2; 64], 4);
+    worker.pending.push_back(pending_incoming);
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert_eq!(worker.pending.len(), 1);
+    fake_store(&mut worker).poll_delay = 100;
+    fake_store(&mut worker).poll_calls = 0;
+    let (reply, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut exec, AdminCommand::CacheReset(reply))
+        .unwrap();
+    let report = reply_rx.try_recv().unwrap().unwrap();
+    assert_eq!(
+        fake_store(&mut worker).poll_calls, 0,
+        "cache reset must skip blocking drain while work is active, parked, or queued"
+    );
+    assert_eq!(report.evicted_checkpoints, 1);
+    assert_eq!(report.remaining_checkpoints, 1);
+    assert!(worker.scheduler.cache().checkpoint(pinned).is_ok());
+    assert_eq!(pins(&worker, pinned), 1);
+    assert!(worker.scheduler.cache().checkpoint(unpinned).is_err());
+    assert_eq!(worker.pending.len(), 1);
+
+    let pending_request = worker.pending.pop_front().unwrap();
+    worker.pending.push_back(pending_request);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    worker.scheduler.cancel(handle).unwrap();
+    worker.requeue(handle, false);
+    assert_eq!(worker.parked.len(), 1);
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert!(worker.active.iter().all(Option::is_none));
+
+    worker.scheduler.reoffer_publication(pinned);
+    assert!(worker.scheduler.publication(pinned).is_some());
+    assert!(worker.scheduler.has_pending_publications());
+    fake_store(&mut worker).poll_calls = 0;
+    let (reply, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut exec, AdminCommand::CacheReset(reply))
+        .unwrap();
+    let _ = reply_rx.try_recv().unwrap().unwrap();
+    assert_eq!(
+        fake_store(&mut worker).poll_calls, 0,
+        "cache reset must skip blocking drain while work is active, parked, or queued"
+    );
+    assert_eq!(worker.parked.len(), 1);
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert_eq!(pins(&worker, pinned), 1);
+    assert!(worker.scheduler.cache().checkpoint(pinned).is_ok());
+    let publications = worker.scheduler.take_publications();
+    assert!(
+        publications.iter().any(|publication| publication.id == pinned),
+        "cache reset with parked work must not discard pending publications"
+    );
+
+    worker.parked.clear();
+    worker.preparing_image = Some(RequestHandle {
+        slot: 0,
+        generation: 1,
+    });
+    assert!(worker.has_active_work());
+    worker.preparing_image = None;
+    assert!(!worker.has_active_work());
+}
+
+#[test]
+fn cache_reset_drain_error_clears_health_and_replies_before_propagating() {
+    use flare_selene::StoreOutcome;
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let health = AtomicBool::new(true);
+    let mut worker = fixture.worker(receiver);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    worker.attach_health(&health);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, id), 1);
+    fake_store(&mut worker).poll_error = Some("store died".into());
+
+    let (reply, reply_rx) = mpsc::sync_channel(1);
+    let error = worker
+        .handle_admin_command(&mut exec, AdminCommand::CacheReset(reply))
+        .unwrap_err();
+    assert!(matches!(error, Error::Execution(_)));
+    assert!(!health.load(Ordering::Acquire));
+    assert!(matches!(reply_rx.try_recv(), Ok(Err(Error::Execution(_)))));
+    assert!(!worker.draining_for_cache_reset);
+    assert!(worker.store.is_some());
+}
+
+#[test]
+fn attach_store_clears_outbound_pin_bookkeeping() {
+    use flare_selene::StoreOutcome;
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, id), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    assert_eq!(worker.store_outbound_in_flight, 1);
+    assert!(!worker.store_outbound_pins.is_empty());
+
+    worker.attach_store(None);
+    assert!(!worker.has_outbound_gpu_pins());
+    assert!(worker.store_outbound_pins.is_empty());
+    assert_eq!(worker.store_outbound_in_flight, 0);
+}
+
+#[test]
+fn cache_reset_polls_retiring_executor_frames_during_outbound_drain() {
+    use flare_selene::{StoreEvent, StoreOutcome};
+    struct RetiringFrameExecutor {
+        manifest: ExecutionManifest,
+        frame: Option<FrameCompletion>,
+        gate: Arc<AtomicBool>,
+        polled: usize,
+        urgent_transitions: Arc<Mutex<Vec<bool>>>,
+    }
+    impl RuntimeExecutor for RetiringFrameExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            self.polled += 1;
+            let frame = self.frame.take();
+            if frame.is_some() {
+                self.gate.store(true, Ordering::Release);
+            }
+            Ok(frame)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            usize::from(self.frame.is_some())
+        }
+        fn has_copy_gate(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, urgent: bool) {
+            self.urgent_transitions.lock().unwrap().push(urgent);
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown { drained: true, error: None }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 64;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    let gate = Arc::new(AtomicBool::new(false));
+    store.events_gate = Some(gate.clone());
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, id), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased { checkpoint: id });
+
+    let (incoming, generation) = fixture.incoming(vec![2; 64], 4);
+    worker.pending.push_back(incoming);
+    assert!(matches!(worker.admit().unwrap(), ControlFlow::Continue(true)));
+    let step = worker.plan().unwrap().0.unwrap();
+    assert_eq!(step.kind, GraphKind::Init);
+    worker.reserve_and_pack(&step, Fence(1)).unwrap();
+    let frame = completion(&worker, &step, 1, None);
+    assert_eq!(
+        crate::model::testing::manifest(&fixture.config).graphs[frame.graph_index].kind,
+        step.kind
+    );
+    generation.cancel();
+    let _ = worker.drain_and_reap().unwrap();
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert_eq!(worker.scheduler.stats().retiring_slots, 1);
+    assert!(worker.active.iter().all(Option::is_none));
+
+    let mut executor = RetiringFrameExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        frame: Some(frame),
+        gate: gate.clone(),
+        polled: 0,
+        urgent_transitions: Arc::new(Mutex::new(Vec::new())),
+    };
+    assert_eq!(executor.outstanding(), 1);
+    let started = std::time::Instant::now();
+    let (reply, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut executor, AdminCommand::CacheReset(reply))
+        .unwrap();
+    let elapsed = started.elapsed();
+    let report = reply_rx.try_recv().unwrap().unwrap();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "cache reset waited on the retiring frame: {elapsed:?}"
+    );
+    assert!(executor.polled > 0);
+    assert_eq!(executor.outstanding(), 0);
+    assert!(worker.scheduler.cache().checkpoint(id).is_err());
+    assert!(!worker.store_outbound_pins.has_active());
+    assert!(!worker.has_outbound_gpu_pins());
+    assert_eq!(report.evicted_checkpoints, 1);
+    assert_eq!(report.remaining_checkpoints, 0);
+    assert!(!worker.draining_for_cache_reset);
+    assert_eq!(worker.scheduler.stats().retiring_slots, 0);
+}
+
+#[test]
+fn source_released_before_deferred_does_not_double_unpin() {
+    use flare_selene::{StoreEvent, StoreOutcome, StoreReason};
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, id), 1);
+
+    worker.scheduler.pin_checkpoint(id).unwrap();
+    assert_eq!(pins(&worker, id), 2);
+
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased { checkpoint: id });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, id), 1);
+    assert!(!worker.has_outbound_gpu_pins());
+
+    fake_store(&mut worker).events.push_back(StoreEvent::Deferred {
+        checkpoint: id,
+        reason: StoreReason::Queue,
+    });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        pins(&worker, id),
+        1,
+        "Deferred after SourceReleased must not double-unpin an unrelated pin"
+    );
+    assert!(worker.store_outbound_pins.is_empty());
+    worker.scheduler.unpin_checkpoint(id).unwrap();
+    assert_eq!(pins(&worker, id), 0);
+}
+
+#[test]
+fn cache_reset_drains_in_flight_proactive_kv_migration_without_outbound_store_pins() {
+    use crate::execution::kv_migration::{KvMigrationOutcome, KvMigrationStart};
+    struct PendingMigrationExecutor {
+        manifest: ExecutionManifest,
+        polls_until_ready: usize,
+        polls: usize,
+        urgent_transitions: Arc<Mutex<Vec<bool>>>,
+    }
+    impl RuntimeExecutor for PendingMigrationExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, urgent: bool) {
+            self.urgent_transitions.lock().unwrap().push(urgent);
+        }
+        fn supports_kv_page_migration(&self) -> bool {
+            true
+        }
+        fn start_kv_migration(
+            &mut self,
+            _: &[(crate::cache::PageId, crate::cache::PageId)],
+            _: crate::offload::OffloadPriority,
+            _: Fence,
+        ) -> Result<KvMigrationStart> {
+            Ok(KvMigrationStart::Pending)
+        }
+        fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+            self.polls += 1;
+            if self.polls >= self.polls_until_ready {
+                Ok(Some(KvMigrationOutcome {
+                    result: Ok(()),
+                    drained: true,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = PendingMigrationExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        polls_until_ready: 3,
+        polls: 0,
+        urgent_transitions: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let cp = unpinned_checkpoint(&mut worker, 1, 512);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    assert!(worker.store.is_none());
+    assert!(worker.maybe_start_proactive_demotion(&mut exec).unwrap());
+    assert!(worker.kv_migration.is_some());
+    assert_eq!(pins(&worker, cp), 1);
+    assert!(!worker.has_outbound_gpu_pins());
+    assert!(!worker.has_active_work());
+
+    let (reply, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut exec, AdminCommand::CacheReset(reply))
+        .unwrap();
+    let report = reply_rx.try_recv().unwrap().unwrap();
+    assert!(
+        worker.kv_migration.is_none(),
+        "idle cache reset must drain in-flight KV migration"
+    );
+    assert_eq!(exec.polls, 3);
+    assert_eq!(
+        report.remaining_checkpoints, 0,
+        "idle cache reset must reclaim checkpoints after draining in-flight KV migration"
+    );
+    assert_eq!(report.evicted_checkpoints, 1);
+    assert_eq!(
+        worker.scheduler.free_device_page_count(),
+        worker.scheduler.device_page_capacity() as usize
+    );
+    assert!(worker.scheduler.cache().checkpoint(cp).is_err());
+    assert_eq!(*exec.urgent_transitions.lock().unwrap(), vec![true, false]);
+}
+
+#[test]
+fn two_tier_vmm_waits_for_outbound_pin_instead_of_spilling_vram_fitting_request() {
+    use flare_selene::{StoreEvent, StoreOutcome};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    assert!(exec.supports_kv_page_migration());
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Request 1 publishes an 8-page checkpoint occupying every device-VRAM page,
+    // then its outbound host-cache copy keeps those pages pinned.
+    let cp1 = unpinned_checkpoint(&mut worker, 1, 512);
+    assert_eq!(
+        worker.scheduler.cache().checkpoint(cp1).unwrap().tail_pages().len(),
+        8
+    );
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(cp1)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .all(|page| page.0 < 8)
+    );
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, cp1), 1);
+    assert!(worker.has_outbound_gpu_pins());
+
+    let (incoming, _generation) = fixture.incoming(vec![2; 64], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::DevicePinWait(..))
+    ));
+    assert!(!worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(worker.idle_wait(), DEVICE_PIN_WAIT_POLL_INTERVAL);
+
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased { checkpoint: cp1 });
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, cp1), 0);
+    assert_eq!(worker.pending[0].blocked, None);
+
+    worker.admit_waiting(Some(&mut exec)).unwrap();
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    assert_eq!(worker.scheduler.stats().device_pages_demoted, 2);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    assert_eq!(worker.scheduler.stats().free_host_pages, 6);
+    assert_eq!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(cp1)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .filter(|page| page.0 >= 8)
+            .count(),
+        2
+    );
+    assert!(!exec.migrated_pairs.is_empty());
+    assert!(
+        exec.migrated_pairs
+            .iter()
+            .all(|&(source, destination)| source.0 < 8 && destination.0 >= 8)
+    );
+
+    let handle = worker
+        .active
+        .iter()
+        .flatten()
+        .next()
+        .unwrap()
+        .request;
+    advance(&mut worker, GraphKind::Init, 10, None);
+    advance(&mut worker, GraphKind::Prefill, 11, Some(1));
+    let allocated: Vec<_> = worker.scheduler.request(handle).unwrap().pages().collect();
+    assert!(!allocated.is_empty());
+    assert!(
+        allocated.iter().all(|page| page.0 < 8),
+        "request must allocate only device-VRAM pages: {allocated:?}"
+    );
+}
+
+#[test]
+fn device_pin_wait_raises_offload_urgency_through_worker_run_loop() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (sender, receiver) = mpsc::channel();
+    let transitions = Arc::new(Mutex::new(Vec::new()));
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let (incoming, _generation) = fixture.incoming(vec![2; 64], 4);
+
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let mut worker = fixture.worker(receiver);
+            worker.scheduler.set_device_pages(8);
+            let mut store = FakeStore::new(None);
+            store.store_outcomes.push_back(StoreOutcome::Queued);
+            worker.attach_store(Some(Box::new(store)));
+            let cp1 = unpinned_checkpoint(&mut worker, 1, 512);
+            assert_eq!(worker.scheduler.free_device_page_count(), 0);
+            worker.service_store().unwrap();
+            assert_eq!(pins(&worker, cp1), 1);
+            assert!(worker.has_outbound_gpu_pins());
+            fake_store(&mut worker).outbound_in_flight = 1;
+            assert_eq!(worker.store_outbound_in_flight, 1);
+            let mut exec = VmmStubExecutor::new(&fixture.config, true);
+            exec.urgent_transitions = Arc::clone(&transitions);
+            let _ = ready_tx.send(());
+            let result = worker.run(&mut exec);
+            (result, worker.offload_background_urgent)
+        });
+        ready_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if transitions.lock().unwrap().contains(&true) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "DevicePinWait admission did not raise offload background urgency"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        fixture.stop.store(true, Ordering::Release);
+        let (result, urgent) = handle.join().unwrap();
+        result.unwrap();
+        assert!(urgent);
+    });
+    assert!(
+        transitions.lock().unwrap().contains(&true),
+        "offload gate urgency never transitioned to true"
+    );
+}
+
+#[test]
+fn host_hit_device_pin_wait_and_fetch_fallback_do_not_double_count_host_lookups() {
+    use flare_selene::{StoreEvent, StoreOutcome};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    // Pin 7 of 8 device-VRAM pages so the incoming 2-page request with a host hit must defer
+    // into `DevicePinWait` before starting a fetch or recording host lookup metrics.
+    let cp1 = unpinned_checkpoint(&mut worker, 1, 448);
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, cp1), 1);
+    assert!(worker.has_outbound_gpu_pins());
+
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![2; 120], 4, 64);
+    fake_store(&mut worker).hit = Some(hit);
+    fake_store(&mut worker).reject_fetch = true;
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(fake_store(&mut worker).fetch_attempts, 0);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::DevicePinWait(..))
+    ));
+    assert_eq!(worker.scheduler.stats().host_lookups, 0);
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    assert!(!worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.scheduler.stats().host_lookups, 0);
+
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased { checkpoint: cp1 });
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, cp1), 0);
+    assert_eq!(worker.pending[0].blocked, None);
+
+    // Once the outbound pin releases, admission tries `store.fetch`, falls back to local
+    // VRAM admission on fetch rejection, and records the host lookup exactly once.
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(fake_store(&mut worker).fetch_attempts, 1);
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    assert_eq!(worker.scheduler.stats().host_lookups, 1);
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    advance(&mut worker, GraphKind::Init, 10, None);
+    advance(&mut worker, GraphKind::Prefill, 11, Some(1));
+    let allocated: Vec<_> = worker.scheduler.request(handle).unwrap().pages().collect();
+    assert!(!allocated.is_empty());
+    assert!(
+        allocated.iter().all(|page| page.0 < 8),
+        "request must allocate device-VRAM pages after pin release: {allocated:?}"
+    );
+}
+
+#[test]
+fn two_tier_vmm_device_pin_wait_falls_back_to_host_ram_after_timeout() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    worker.device_pin_wait_timeout = std::time::Duration::from_millis(20);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    let cp1 = unpinned_checkpoint(&mut worker, 1, 512);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, cp1), 1);
+    assert!(worker.has_outbound_gpu_pins());
+
+    let (incoming, _generation) = fixture.incoming(vec![2; 64], 4);
+    worker.pending.push_back(incoming);
+    worker.admit_waiting(Some(&mut exec)).unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::DevicePinWait(..))
+    ));
+    assert!(worker.pending[0].device_pin_wait_deadline.is_some());
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    assert_eq!(pins(&worker, cp1), 1);
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    worker.admit_waiting(Some(&mut exec)).unwrap();
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    assert_eq!(pins(&worker, cp1), 1);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    assert_eq!(worker.scheduler.stats().free_host_pages, 6);
+    assert_eq!(worker.scheduler.stats().device_pages_demoted, 0);
+    let active = worker.active.iter().flatten().next().unwrap();
+    assert_eq!(active.incoming.blocked, None);
+    assert_eq!(active.incoming.device_pin_wait_deadline, None);
+    let handle = active.request;
+    advance(&mut worker, GraphKind::Init, 10, None);
+    advance(&mut worker, GraphKind::Prefill, 11, Some(1));
+    let allocated: Vec<_> = worker.scheduler.request(handle).unwrap().pages().collect();
+    assert!(!allocated.is_empty());
+    assert!(
+        allocated.iter().all(|page| page.0 >= 8),
+        "timed-out request must fall back to host-VMM pages: {allocated:?}"
+    );
+}
+
+#[test]
+fn two_tier_vmm_prefix_hit_fitting_tail_in_vram_does_not_wait_for_unrelated_pin() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    assert!(exec.supports_kv_page_migration());
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    let cp_hit = unpinned_checkpoint(&mut worker, 1, 256);
+    assert_eq!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(cp_hit)
+            .unwrap()
+            .tail_pages()
+            .len(),
+        4
+    );
+    let _ = worker.scheduler.take_publications();
+    assert_eq!(worker.scheduler.free_device_page_count(), 4);
+    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
+    assert_eq!(demote.checkpoint, cp_hit);
+    assert_eq!(worker.scheduler.commit_device_demotion(demote).unwrap(), 4);
+    assert_eq!(worker.scheduler.free_device_page_count(), 8);
+
+    let cp_other = unpinned_checkpoint(&mut worker, 2, 320);
+    assert_eq!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(cp_other)
+            .unwrap()
+            .tail_pages()
+            .len(),
+        5
+    );
+    assert_eq!(worker.scheduler.free_device_page_count(), 3);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, cp_other), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    assert_eq!(worker.scheduler.free_device_page_count(), 3);
+
+    let mut prompt = vec![1; 256];
+    prompt.extend(std::iter::repeat_n(3, 64));
+    let (incoming, _generation) = fixture.incoming(prompt, 16);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(
+        worker.pending.is_empty(),
+        "prefix hit whose tail fits in VRAM must not defer into DevicePinWait for optional promotion"
+    );
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    assert_eq!(pins(&worker, cp_other), 1);
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    advance(&mut worker, GraphKind::Restore, 10, None);
+    advance(&mut worker, GraphKind::Prefill, 11, Some(1));
+    let hit_pages: HashSet<_> = worker
+        .scheduler
+        .cache()
+        .checkpoint(cp_hit)
+        .unwrap()
+        .tail_pages()
+        .iter()
+        .copied()
+        .collect();
+    let allocated: Vec<_> = worker
+        .scheduler
+        .request(handle)
+        .unwrap()
+        .pages()
+        .filter(|page| !hit_pages.contains(page))
+        .collect();
+    assert!(!allocated.is_empty());
+    assert!(
+        allocated.iter().all(|page| page.0 < 8),
+        "prefix-hit tail must allocate device-VRAM pages: {allocated:?}"
+    );
+}
+
+#[test]
+fn device_pin_wait_ignores_host_only_outbound_in_flight_without_gpu_pins() {
+    use flare_selene::{StoreEvent, StoreOutcome};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    assert!(exec.supports_kv_page_migration());
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    let cp1 = unpinned_checkpoint(&mut worker, 1, 512);
+    assert_eq!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(cp1)
+            .unwrap()
+            .tail_pages()
+            .len(),
+        8
+    );
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, cp1), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    assert_eq!(worker.store_outbound_in_flight, 1);
+
+    fake_store(&mut worker).outbound_in_flight = 1;
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased { checkpoint: cp1 });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, cp1), 0);
+    assert!(!worker.has_outbound_gpu_pins());
+    assert_eq!(worker.store_outbound_in_flight, 1);
+
+    // Even if another non-outbound pin remains in the scheduler while host-only
+    // outbound work (such as async CPU compression) is still in flight, neither
+    // cache reset nor admission may treat `store_outbound_in_flight` as an
+    // active outbound GPU pin.
+    worker.scheduler.pin_checkpoint(cp1).unwrap();
+    assert!(worker.scheduler.has_pinned_checkpoints());
+    assert!(!worker.has_outbound_gpu_pins());
+    assert_eq!(worker.store_outbound_in_flight, 1);
+
+    fake_store(&mut worker).poll_delay = 100;
+    fake_store(&mut worker).poll_calls = 0;
+    let (reply, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut exec, AdminCommand::CacheReset(reply))
+        .unwrap();
+    let report = reply_rx.try_recv().unwrap().unwrap();
+    assert_eq!(
+        fake_store(&mut worker).poll_calls, 0,
+        "cache reset must skip the drain loop when no outbound GPU pins remain"
+    );
+    assert_eq!(report.evicted_checkpoints, 0);
+    assert_eq!(report.remaining_checkpoints, 1);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+
+    let (incoming, _generation) = fixture.incoming(vec![3; 64], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(
+        worker.pending.is_empty(),
+        "host-only outbound in-flight work without GPU pins must not defer admission into DevicePinWait"
+    );
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    worker.scheduler.cancel(handle).unwrap();
+    worker.active.iter_mut().for_each(|slot| *slot = None);
+    worker.scheduler.unpin_checkpoint(cp1).unwrap();
+}
+
+#[test]
+fn device_pin_wait_wakes_immediately_when_active_request_finishes() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    worker.device_pin_wait_timeout = std::time::Duration::from_secs(60);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Pin 4 device-VRAM pages via an outbound offload copy.
+    let cp_outbound = unpinned_checkpoint(&mut worker, 1, 256);
+    assert_eq!(worker.scheduler.free_device_page_count(), 4);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, cp_outbound), 1);
+    assert!(worker.has_outbound_gpu_pins());
+
+    // Occupy the remaining 4 device-VRAM pages with an active request (192 prompt + 4 gen = 4 pages).
+    let (active_inc, _active_gen) = fixture.incoming(vec![2; 192], 4);
+    worker.pending.push_back(active_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    let active_handle = worker.active.iter().flatten().next().unwrap().request;
+    advance(&mut worker, GraphKind::Init, 10, None);
+    advance(&mut worker, GraphKind::Prefill, 11, Some(1));
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+
+    // Enqueue a VRAM-fitting request that cannot fit until either the outbound pin releases or
+    // the active request frees device pages.
+    let (waiting_inc, _waiting_gen) = fixture.incoming(vec![3; 64], 4);
+    worker.pending.push_back(waiting_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::DevicePinWait(..))
+    ));
+    assert!(!worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+
+    // Verify `clear_kv_migration_blocks` also wakes `DevicePinWait` (e.g. on demotion commit).
+    worker.clear_kv_migration_blocks();
+    assert_eq!(worker.pending[0].blocked, None);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::DevicePinWait(..))
+    ));
+
+    // Finish/cancel the active request while `cp_outbound` remains outbound-pinned.
+    worker.scheduler.cancel(active_handle).unwrap();
+    worker.active[active_handle.slot as usize] = None;
+    assert_eq!(pins(&worker, cp_outbound), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    assert!(worker.scheduler.free_device_page_count() >= 4);
+
+    // The waiting request must wake immediately without waiting for `device_pin_wait_timeout`.
+    assert!(
+        worker.admit_waiting(Some(&mut exec)).unwrap(),
+        "active-request completion must wake DevicePinWait without waiting for timeout"
+    );
+    assert!(
+        worker.pending.is_empty(),
+        "waiting request must admit immediately once active request frees device VRAM"
+    );
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    assert_eq!(pins(&worker, cp_outbound), 1);
+    let admitted = worker.active.iter().flatten().next().unwrap().request;
+    advance(&mut worker, GraphKind::Init, 12, None);
+    advance(&mut worker, GraphKind::Prefill, 13, Some(1));
+    let allocated: Vec<_> = worker.scheduler.request(admitted).unwrap().pages().collect();
+    assert!(!allocated.is_empty());
+    assert!(
+        allocated.iter().all(|page| page.0 < 8),
+        "woken request must allocate device-VRAM pages: {allocated:?}"
+    );
+}
+
+#[test]
+fn host_only_outbound_pin_does_not_trigger_device_pin_wait_on_active_request_device_pin() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Create a host-only checkpoint (0 device pages) in host VMM first.
+    let cp_host = unpinned_checkpoint(&mut worker, 1, 256);
+    let _ = worker.scheduler.take_publications();
+    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
+    assert_eq!(demote.checkpoint, cp_host);
+    assert_eq!(worker.scheduler.commit_device_demotion(demote).unwrap(), 4);
+    assert_eq!(worker.scheduler.free_device_page_count(), 8);
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(cp_host)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .all(|page| page.0 >= 8)
+    );
+
+    // Fill all 8 device-VRAM pages with an active request pinning its own prefix checkpoint.
+    let cp_active = unpinned_checkpoint(&mut worker, 2, 448);
+    let _ = worker.scheduler.take_publications();
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+    let mut active_prompt = vec![2; 448];
+    active_prompt.extend(std::iter::repeat_n(4, 64));
+    let (active_inc, _active_gen) = fixture.incoming(active_prompt, 4);
+    worker.pending.push_back(active_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    advance(&mut worker, GraphKind::Restore, 10, None);
+    advance(&mut worker, GraphKind::Prefill, 11, Some(1));
+    assert_eq!(pins(&worker, cp_active), 1);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+
+    // Now pin the host-only checkpoint via outbound offload while `cp_active` holds device pins.
+    worker.scheduler.reoffer_publication(cp_host);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, cp_host), 1);
+    assert!(worker.has_outbound_gpu_pins());
+    assert_eq!(worker.outbound_pinned_device_pages_excluding(None), 0);
+
+    // An incoming request must not park in `DevicePinWait`: releasing `cp_host` frees zero
+    // device pages, and `cp_active`'s device pin belongs to an active request, not outbound copy.
+    let (incoming, _generation) = fixture.incoming(vec![3; 64], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(
+        worker.pending.is_empty(),
+        "host-only outbound pin must not trigger DevicePinWait on an active request's device pin"
+    );
+    assert_eq!(worker.scheduler.active_request_count(), 2);
+}
+
+#[test]
+fn co_pinned_outbound_checkpoint_does_not_trigger_device_pin_wait() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Fill all 8 device-VRAM pages with an active request pinning its own 7-page prefix
+    // checkpoint plus 1 private page.
+    let cp_active = unpinned_checkpoint(&mut worker, 2, 448);
+    let _ = worker.scheduler.take_publications();
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+    let mut active_prompt = vec![2; 448];
+    active_prompt.extend(std::iter::repeat_n(4, 64));
+    let (active_inc, _active_gen) = fixture.incoming(active_prompt, 4);
+    worker.pending.push_back(active_inc);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    advance(&mut worker, GraphKind::Restore, 10, None);
+    advance(&mut worker, GraphKind::Prefill, 11, Some(1));
+    assert_eq!(pins(&worker, cp_active), 1);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+
+    // Queue an outbound offload copy for the same checkpoint so it is co-pinned by both the
+    // active request and the outbound copy (pins == 2, outbound count == 1).
+    worker.scheduler.reoffer_publication(cp_active);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, cp_active), 2);
+    assert!(worker.has_outbound_gpu_pins());
+
+    // An arriving VRAM-fitting request must admit immediately rather than stalling in
+    // `DevicePinWait` for an outbound pin whose release cannot free any device page.
+    let (incoming, _generation) = fixture.incoming(vec![3; 64], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(
+        worker.pending.is_empty(),
+        "co-pinned outbound checkpoint held by an active request must not trigger DevicePinWait"
+    );
+    assert_eq!(worker.scheduler.active_request_count(), 2);
+    assert_eq!(
+        worker.outbound_pinned_device_pages_excluding(None),
+        0,
+        "releasing outbound pin alone cannot demote a checkpoint still pinned by an active request"
+    );
+}
+
+#[test]
+fn service_store_suppresses_exports_and_diverts_publications_during_device_pin_wait() {
+    use flare_selene::{ExportId, ExportRefusal, StoreEvent, StoreOutcome, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Create two checkpoints in device VRAM: `cp_out` is pinned by an in-flight outbound copy,
+    // `cp_new` is a second checkpoint queued for publication, and `cp_retry` waits in deferred_stores.
+    let cp_out = unpinned_checkpoint(&mut worker, 1, 256);
+    let _ = worker.scheduler.take_publications();
+    let cp_new = unpinned_checkpoint(&mut worker, 2, 128);
+    let _ = worker.scheduler.take_publications();
+    let cp_retry = unpinned_checkpoint(&mut worker, 3, 128);
+    let _ = worker.scheduler.take_publications();
+
+    // Capture a clean `copyout_resources` snapshot and pin `cp_out` via normal `service_store`.
+    worker.scheduler.reoffer_publication(cp_out);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, cp_out), 1);
+    assert!(worker.copyout_resources.is_some());
+    let saved_progress = worker.store_progress;
+
+    // Queue `cp_retry` in `deferred_stores` so we verify `store_progress` stays untouched during wait.
+    worker.deferred_stores.push((cp_retry, StoreReason::Slabs));
+
+    // Park a VRAM-fitting request (needs 6 device pages > 0 free) in `DevicePinWait`.
+    let (incoming, _generation) = fixture.incoming(vec![9; 384], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::DevicePinWait(..))
+    ));
+
+    // Reoffer `cp_new`, enqueue an `ExportRequested` plus `SourceReleased` + progress bump on the
+    // same `service_store()` tick: even though `SourceReleased` wakes the waiter mid-tick,
+    // `had_device_pin_waiter` must refuse the export with Busy, divert `cp_new` into
+    // `deferred_copyouts`, invalidate `copyout_resources`, and leave `store_progress` untouched.
+    worker.scheduler.reoffer_publication(cp_new);
+    let cp_new_key = worker.scheduler.cache().checkpoint(cp_new).unwrap().prefix();
+    {
+        let store = fake_store(&mut worker);
+        store.progress += 1;
+        store.events.push_back(StoreEvent::ExportRequested {
+            export: ExportId(7),
+            key: cp_new_key,
+            begin_tokens: 0,
+            want_row: false,
+            reserved_bytes: 1 << 20,
+        });
+        store
+            .events
+            .push_back(StoreEvent::SourceReleased { checkpoint: cp_out });
+    }
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        fake_store(&mut worker).refused,
+        vec![(ExportId(7), ExportRefusal::Busy)],
+        "export during DevicePinWait must be refused with Busy"
+    );
+    assert_eq!(
+        pins(&worker, cp_new),
+        0,
+        "diverted publication must not be pinned while DevicePinWait waiter is present"
+    );
+    assert!(
+        worker.deferred_copyouts.contains(&cp_new),
+        "newly taken publication must be diverted into deferred_copyouts"
+    );
+    assert!(
+        worker.copyout_resources.is_none(),
+        "copyout_resources must be cleared when publications are diverted"
+    );
+    assert_eq!(
+        worker.store_progress, saved_progress,
+        "store_progress must stay untouched during DevicePinWait so deferred_stores retain their retry edge"
+    );
+    assert!(
+        worker.pending[0].blocked.is_none(),
+        "SourceReleased must wake the parked DevicePinWait request"
+    );
+
+    // Clear the waiter (simulating admission) and run a normal `service_store()` pass with no new
+    // events or resource changes: both the diverted `cp_new` and `deferred_stores` `cp_retry` must submit.
+    worker.pending.clear();
+    assert!(worker.service_store().unwrap());
+    assert!(
+        worker.deferred_copyouts.is_empty(),
+        "diverted publication must drain on the next normal service_store pass"
+    );
+    assert!(
+        worker.deferred_stores.is_empty(),
+        "deferred_stores must observe the preserved store_progress retry edge on the next normal pass"
+    );
+    assert_eq!(pins(&worker, cp_new), 1);
+    assert_eq!(pins(&worker, cp_retry), 1);
+}
+
+#[test]
+fn unpinned_reclaimable_vram_covering_tail_skips_device_pin_wait_when_host_vmm_full() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    // 10 total pages: [0..8) device VRAM, [8..10) host VMM (2 host pages total).
+    fixture.config.limits.pages = 10;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Fill both host VMM pages [8..10) by demoting a 2-page checkpoint and pinning it so host VMM
+    // has 0 free pages and no strictly colder evictable host leaf, causing
+    // `begin_device_demotion_batch_excluding` to return `None`.
+    let cp_host = unpinned_checkpoint(&mut worker, 1, 128);
+    let _ = worker.scheduler.take_publications();
+    let demote = worker.scheduler.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(demote.checkpoint, cp_host);
+    assert_eq!(worker.scheduler.commit_device_demotion(demote).unwrap(), 2);
+    worker.scheduler.pin_checkpoint(cp_host).unwrap();
+
+    // Fill device VRAM with one small outbound-pinned 1-page checkpoint (`cp_pinned`) and one large
+    // unpinned cold 6-page checkpoint (`cp_cold`), leaving 1 free device page and 0 free host pages.
+    let cp_pinned = unpinned_checkpoint(&mut worker, 2, 64);
+    let _ = worker.scheduler.take_publications();
+    let _cp_cold = unpinned_checkpoint(&mut worker, 3, 384);
+    let _ = worker.scheduler.take_publications();
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+    assert_eq!(worker.scheduler.free_page_count(), 1);
+
+    // Pin the small 1-page checkpoint via outbound store offload.
+    worker.scheduler.reoffer_publication(cp_pinned);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, cp_pinned), 1);
+    assert_eq!(worker.outbound_pinned_device_pages_excluding(None), 1);
+
+    // An incoming 4-page request fits in VRAM (`free_device_page_count() == 1 < 4`) and unpinned
+    // `cp_cold` (6 VRAM pages) already covers its tail via direct eviction in `admit_planned`, so
+    // it must admit immediately instead of parking in `DevicePinWait` for `cp_pinned`.
+    let (incoming, _generation) = fixture.incoming(vec![7; 256], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(
+        exec.migrated_pairs.is_empty(),
+        "pinned full host VMM must bypass demotion and reach unpinned_device_vram_covers_tail directly"
+    );
+    assert!(
+        worker.pending.is_empty(),
+        "unpinned reclaimable VRAM covering tail must skip DevicePinWait even when host VMM is full"
+    );
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    let admitted = worker.active.iter().flatten().next().unwrap().request;
+    advance(&mut worker, GraphKind::Init, 20, None);
+    advance(&mut worker, GraphKind::Prefill, 21, Some(1));
+    let allocated: Vec<_> = worker.scheduler.request(admitted).unwrap().pages().collect();
+    assert!(!allocated.is_empty());
+    assert!(
+        allocated.iter().all(|page| page.0 < 8),
+        "admitted request must reclaim unpinned VRAM directly: {allocated:?}"
+    );
+}
+
+#[test]
+fn requeue_clears_device_pin_wait_deadline() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (incoming, _generation) = fixture.incoming(vec![1; 64], 4);
+    worker.pending.push_back(incoming);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let slot = worker.active.iter().position(Option::is_some).unwrap();
+    let handle = worker.active[slot].as_ref().unwrap().request;
+    worker.active[slot]
+        .as_mut()
+        .unwrap()
+        .incoming
+        .device_pin_wait_deadline = Some(std::time::Instant::now());
+
+    worker.requeue(handle, false);
+    assert_eq!(worker.parked.len(), 1);
+    assert!(
+        worker.parked[0].0.device_pin_wait_deadline.is_none(),
+        "Worker::requeue must clear device_pin_wait_deadline"
+    );
 }

@@ -2989,6 +2989,50 @@ impl RequestScheduler {
             required_fence,
         })
     }
+    /// Counts device-VRAM pages currently held by ready checkpoints outside `exclude_leaf` and
+    /// its ancestor chain whose entire pin count is accounted for by `direct_pins`. Returns `0`
+    /// on single-tier pools.
+    pub fn pinned_device_page_count_in_chains_excluding(
+        &self,
+        direct_pins: impl IntoIterator<Item = (CheckpointId, u64)>,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> usize {
+        if self.device_pages >= self.limits.pages {
+            return 0;
+        }
+        self.cache.pinned_device_pages_in_chains_excluding(
+            self.device_pages,
+            direct_pins,
+            exclude_leaf,
+        )
+    }
+    /// Returns true when free device-VRAM pages plus unpinned, directly evictable checkpoints
+    /// outside `exclude_leaf` and its ancestor chain already cover `tail_pages`.
+    pub fn unpinned_device_vram_covers_tail(
+        &self,
+        exclude_leaf: Option<CheckpointId>,
+        tail_pages: usize,
+    ) -> bool {
+        use std::ops::ControlFlow;
+        let mut available = self.free_device_page_count();
+        if available >= tail_pages {
+            return true;
+        }
+        let walk = self.cache.walk_reclaimable(exclude_leaf, |step| {
+            if let crate::cache::ReclaimStep::Pages(pages) = step {
+                for page in pages {
+                    if page.0 < self.device_pages {
+                        available += 1;
+                        if available >= tail_pages {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        matches!(walk, Ok(ControlFlow::Break(())))
+    }
     /// Completes an asynchronous demotion batch after GPU copy completion, committing every
     /// quiescent plan while releasing destination pages cleanly for any plan concurrently
     /// pinned or read while the background copy was in flight.

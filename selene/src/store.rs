@@ -173,6 +173,11 @@ pub struct ExportChain {
 /// Completion of work a store accepted earlier.
 #[derive(Debug)]
 pub enum StoreEvent {
+    /// D2H copy-out of a published checkpoint finished and no copy still reads
+    /// its GPU pages, while host-side processing (such as async CPU compression)
+    /// continues before [`Self::Stored`] arrives. The worker may unpin the GPU
+    /// checkpoint immediately.
+    SourceReleased { checkpoint: CheckpointId },
     /// The copy-out of a published checkpoint finished; the worker may unpin it.
     Stored {
         checkpoint: CheckpointId,
@@ -357,7 +362,7 @@ pub(crate) fn retry_once(failures: &mut u8) -> Retirement {
 /// A host tier the model worker drives without waiting on it.
 ///
 /// `store` and `fetch` enqueue work and return. `poll` reports completions.
-/// The worker pins queued copy-outs until Stored or Deferred.
+/// The worker pins queued copy-outs until SourceReleased, Stored, or Deferred.
 /// Ticket IDs belong to the scheduler until Fetched.
 ///
 /// A store whose transfers can no longer be trusted reports the failure from
@@ -367,7 +372,7 @@ pub trait HostStore {
     /// Deepest record chain extending `resident` and strictly below `before`.
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit>;
     /// Copy a published checkpoint. Only Queued promises an event and retains
-    /// its GPU copy-out pin until Stored or Deferred.
+    /// its GPU copy-out pin until SourceReleased, Stored, or Deferred.
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome>;
     /// Whether retrying a publication deferred for [`StoreReason::Slabs`] can
     /// make progress now. Returns `false` only when `store(checkpoint)` would

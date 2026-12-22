@@ -1509,6 +1509,57 @@ impl PrefixCheckpointCache {
             .collect()
     }
 
+    /// Counts device-VRAM pages (`page_id < device_pages`) held by ready checkpoints outside
+    /// `exclude_leaf` and its ancestor chain whose entire pin count (`node.pins`) is accounted for
+    /// by the provided `(checkpoint, direct_pin_count)` holders. Fails closed by returning `0` if
+    /// `exclude_leaf` names an unknown checkpoint.
+    pub fn pinned_device_pages_in_chains_excluding(
+        &self,
+        device_pages: u32,
+        direct_pins: impl IntoIterator<Item = (CheckpointId, u64)>,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> usize {
+        let mut iter = direct_pins.into_iter().peekable();
+        if iter.peek().is_none() {
+            return 0;
+        }
+        let Ok(excluded) = self.demotion_excluded(exclude_leaf) else {
+            return 0;
+        };
+        let mut held_by_caller: HashMap<CheckpointId, u64> = HashMap::new();
+        for (leaf, weight) in iter {
+            if weight == 0 {
+                continue;
+            }
+            let mut next = Some(leaf);
+            while let Some(id) = next {
+                if excluded.contains(&id) {
+                    break;
+                }
+                let Some(node) = self.nodes.get(&id) else {
+                    break;
+                };
+                let entry = held_by_caller.entry(id).or_insert(0);
+                *entry = entry.saturating_add(weight);
+                next = node.parent;
+            }
+        }
+        let mut total = 0usize;
+        for (id, held) in held_by_caller {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if node.ready && node.pins > 0 && node.pins <= held {
+                total += node
+                    .tail_pages
+                    .iter()
+                    .filter(|page| page.0 < device_pages)
+                    .count();
+            }
+        }
+        total
+    }
+
     /// Selects the lowest-priority idle, unpinned, GPU-quiescent checkpoint that still holds at
     /// least one device-VRAM page (`page_id < device_pages`) together with its subtree heat,
     /// excluding `excluded`.
