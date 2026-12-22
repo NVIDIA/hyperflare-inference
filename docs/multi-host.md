@@ -396,8 +396,17 @@ sequences, fault recovery, or full-model serving correctness.
 
 Helios enforces three runtime safety boundaries around the proxy:
 
-1. **Pre-replay validation:** Validates proxy ABI, collective region layout, and routing
-   tables; rank zero waits until all ranks connect.
+1. **Pre-replay validation and memory isolation:** Bounds decoded fabric endpoint records
+   (`MAX_DECODED_ENDPOINTS = 16` devices per rank and `MAX_LLDP_NEIGHBORS = 64` LLDP neighbors
+   per device), validates proxy ABI, collective region layout, routing tables, peer `RoceBlob`
+   lengths (`2232` bytes), remote address bounds, nonzero active `rkey`s, random 24-bit PSNs,
+   and IPv4-mapped RoCEv2 GIDs against discovered peer endpoints before connecting queue pairs;
+   rank zero waits until all ranks connect. Each HCA registers the full collective region and
+   ring buffer with `IBV_ACCESS_LOCAL_WRITE` only (discarding their `rkey`s) and grants
+   `IBV_ACCESS_REMOTE_WRITE` only on disjoint sub-ranges covering receive/flag slots,
+   control-page credits, optional pipelined/variable-length receive tail, and the ring
+   inbox+ack prefix (3–4 region MRs and 2 ring MRs per HCA), excluding send buffers, the
+   control-page header, `pipe_send`, and outgoing ring descriptors from remote writes.
 2. **Running and post-frame health and poisoning:** Polls CPU proxy liveness while a frame
    is in flight so proxy failure poisons the executor immediately without waiting for GPU kernel
    timeouts, and checks full transport and GPU control-page health after CUDA frame completion
@@ -508,4 +517,7 @@ unsupported; stop and restart all ranks together.
 | `RoCE rails have a link to rank ...` or missing GID | Check active ports, IPv4 RoCEv2 GIDs, rank order, and neighbor subnets (link-local needs LLDP; switches need configured subnets). |
 | `rank R selected RoCE transport shape ...` or `rank zero did not select --roce-ring` | Pass `--roce-ring` or `--roce-chain` on rank zero with matching builds. |
 | Preparation auth failed or source changed | Use identical `checkpoint_token_file` contents (mode `0600`) and keep source files immutable during load. |
+| `RoCE queue-pair blob for rank R is ... bytes, expected 2232 bytes` | Run matching Flare builds on every rank (the serialized `RoceBlob` wire format is 2232 bytes). |
+| `rank R remote device D GID does not match discovered IPv4 ...` | Verify each host's active RoCEv2 IPv4 GID matches the address advertised during rendezvous and that no stale peer record was replayed. |
+| `RoCE endpoint record names more than 16 devices` or `invalid RoCE endpoint device name` | Confirm every rank advertises valid bare RDMA device names within the 16-device and 64-LLDP-neighbor decode bounds. |
 | Proxy error, timeout, rollover failure, or `RoCE sequence space exhausted` | Stop all ranks, inspect the originating rank's log, and restart cleanly. |

@@ -481,6 +481,8 @@ pub struct QpConnectParams {
     pub dgid: [u8; 16],
     pub sgid_index: u8,
     pub traffic_class: u8,
+    pub local_psn: u32,
+    pub remote_psn: u32,
 }
 
 /// Registered memory region handle returned by a `VerbsBackend`.
@@ -519,6 +521,7 @@ pub trait VerbsBackend: Send + Sync + 'static {
         hca: Self::HcaHandle,
         addr: *mut u8,
         len: usize,
+        access: c_int,
     ) -> Result<RegisteredMr<Self::MrHandle>, String>;
     fn dereg_mr(&self, hca: Self::HcaHandle, mr: Self::MrHandle);
 
@@ -667,9 +670,13 @@ impl VerbsBackend for LiveVerbs {
         hca: Self::HcaHandle,
         addr: *mut u8,
         len: usize,
+        access: c_int,
     ) -> Result<RegisteredMr<Self::MrHandle>, String> {
+        let allowed = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+        if (access & !allowed) != 0 {
+            return Err(format!("ibv_reg_mr: disallowed access flags 0x{access:x}"));
+        }
         let api = ensure_libibverbs()?;
-        let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
         let mr = unsafe { (api.reg_mr)(hca.pd.as_ptr(), addr.cast(), len, access) };
         let Some(mr) = NonNull::new(mr) else {
             return Err(errno_msg("ibv_reg_mr", last_errno()));
@@ -778,7 +785,7 @@ impl VerbsBackend for LiveVerbs {
         rtr.qp_state = IBV_QPS_RTR;
         rtr.path_mtu = params.path_mtu;
         rtr.dest_qp_num = params.dest_qp_num;
-        rtr.rq_psn = 0;
+        rtr.rq_psn = params.remote_psn & 0x00ff_ffff;
         rtr.max_dest_rd_atomic = 1;
         rtr.min_rnr_timer = 12;
         rtr.ah_attr.is_global = 1;
@@ -812,7 +819,7 @@ impl VerbsBackend for LiveVerbs {
         rts.timeout = 14;
         rts.retry_cnt = 7;
         rts.rnr_retry = 7;
-        rts.sq_psn = 0;
+        rts.sq_psn = params.local_psn & 0x00ff_ffff;
         rts.max_rd_atomic = 1;
         let rc = unsafe {
             (api.modify_qp)(
@@ -921,5 +928,32 @@ impl VerbsBackend for LiveVerbs {
             }
         }
         format!("status({status})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_reg_mr_rejects_disallowed_access_flags_before_verbs_call() {
+        let hca = LiveHca {
+            ctx: NonNull::dangling(),
+            pd: NonNull::dangling(),
+        };
+        for disallowed in [
+            1 << 2, // IBV_ACCESS_REMOTE_READ
+            1 << 3, // IBV_ACCESS_REMOTE_ATOMIC
+            IBV_ACCESS_LOCAL_WRITE | (1 << 2),
+            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | (1 << 4),
+        ] {
+            // SAFETY: `LiveVerbs::reg_mr` rejects disallowed access flags before calling
+            // `ensure_libibverbs` or dereferencing `hca` or `addr`.
+            let err = match unsafe { LiveVerbs.reg_mr(hca, std::ptr::null_mut(), 0, disallowed) } {
+                Err(err) => err,
+                Ok(_) => panic!("accepted disallowed access flags 0x{disallowed:x}"),
+            };
+            assert!(err.contains("disallowed access flags"), "flags=0x{disallowed:x}: {err}");
+        }
     }
 }
