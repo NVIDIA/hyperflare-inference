@@ -65,6 +65,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
       ARCHIVE: flare-linux-${{ matrix.arch }}.tgz
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up sccache
@@ -97,6 +98,7 @@ jobs:
             --env RUSTC_WRAPPER=sccache \
             --env CARGO_INCREMENTAL=0 \
             --env SCCACHE_GHA_ENABLED=true \
+            --env SCCACHE_GHA_RW_MODE \
             --env ACTIONS_CACHE_SERVICE_V2 \
             --env ACTIONS_RESULTS_URL \
             --env ACTIONS_RUNTIME_TOKEN \
@@ -209,6 +211,7 @@ jobs:
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: 0
       SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up sccache
