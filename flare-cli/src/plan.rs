@@ -224,12 +224,9 @@ fn resolve(
                 c.ranks[i].fixed_device_bytes
             }),
             fixed_mapped_host_bytes: cap.map(|c| c.ranks[i].fixed_mapped_host_bytes),
-            occupied_limit_bytes: policy::ServingMemoryBudget::for_device(
-                options.memory_limit,
-                d.integrated,
-                d.memory.total,
-            )
-            .occupied,
+            occupied_limit_bytes: options
+                .memory_limit
+                .and_then(|limit| limit.occupied_bytes(d.memory.total)),
             estimated_cache_and_pool_bytes: estimate.as_ref().map(|e| e.cache_and_pool_bytes[i]),
         })
         .collect();
@@ -753,10 +750,12 @@ mod tests {
         let report = preview(&["--gpus", "3", "--sleep-on-idle", "60s"]).unwrap();
         assert_eq!(report.ranks[0].gpu, 3);
         assert_eq!(report.memory_limit, None);
-        assert_eq!(
-            report.ranks[0].occupied_limit_bytes,
-            policy::ServingMemoryBudget::for_device(None, true, 16 << 30).occupied
-        );
+        assert_eq!(report.ranks[0].occupied_limit_bytes, None);
+        let fractional = preview(&["--memory-limit", "0.5"]).unwrap();
+        assert_eq!(fractional.ranks[0].occupied_limit_bytes, Some(8 << 30));
+        let memory = fractional.estimates.unwrap().memory;
+        assert_eq!(memory.device_headroom_bytes, 0);
+        assert_eq!(memory.host_reserve_bytes, 0);
         assert_eq!(report.placement, "explicit GPU order");
         assert_eq!(report.effective_sleep_level, Some(2));
         let estimates = report.estimates.unwrap();

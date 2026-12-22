@@ -1728,6 +1728,9 @@ fn evaluate_memory(
             ),
         });
     }
+    if let Some(budgets) = &mut budgets {
+        budgets.available.resize(selected_ranks.len(), 0);
+    }
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
         if dev.architecture != cap.architecture {
             return Ok(Feasibility::Infeasible {
@@ -1935,11 +1938,13 @@ fn evaluate_memory(
                 pools: integrated_ranks.iter().fold(0u64, |sum, r| sum.saturating_add(r.2)),
                 charged_embeddings: engram_plan.total_bytes,
             });
+            for (slot, dev) in budgets.available.iter_mut().zip(devices) {
+                if dev.integrated {
+                    *slot = per_rank_avail;
+                }
+            }
         }
         for (rank, dev, min_pools, min_cache, state_bytes) in integrated_ranks {
-            if let Some(budgets) = &mut budgets {
-                budgets.available[rank.rank as usize] = per_rank_avail;
-            }
             let ram_avail = per_rank_avail.saturating_sub(min_cache.saturating_add(min_pools));
             let async_budget = async_transfer_device_reserve_from_specs(
                 &rank.async_channels,
@@ -2127,7 +2132,7 @@ fn evaluate_memory(
     let mut kv_host_replicated = 0u64;
 
     // Per-rank feasibility for discrete GPUs.
-    for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
+    for (local, (rank, dev)) in selected_ranks.iter().zip(devices).enumerate() {
         if dev.integrated {
             continue;
         }
@@ -2190,7 +2195,7 @@ fn evaluate_memory(
             }
         };
         if let Some(budgets) = &mut budgets {
-            budgets.available[rank.rank as usize] = avail_after_fixed;
+            budgets.available[local] = avail_after_fixed;
         }
         let post_fixed_needed = mins
             .min_pools
@@ -5087,6 +5092,36 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn preview_budgets_use_local_device_order_for_a_selected_rank() {
+        let mut cap = qwen38_resident(0);
+        cap.tensor_parallel = 2;
+        cap.ranks.push(RankMemoryProfile { rank: 1, ..cap.ranks[0].clone() });
+        let host = ram(96 * GIB, 96 * GIB);
+        for integrated in [true, false] {
+            let device = DeviceCapability { integrated, ..discrete_gpu(96, 96) };
+            let available = |rank| {
+                let mut budgets = plan::Budgets::default();
+                let fit = evaluate_memory(
+                    &cap,
+                    &[device],
+                    host,
+                    Some(rank),
+                    &LoadOptions::default(),
+                    None,
+                    Some(&mut budgets),
+                )
+                .unwrap();
+                assert_eq!(fit, Feasibility::Feasible);
+                assert_eq!(budgets.available.len(), 1);
+                budgets.available[0]
+            };
+            let first = available(0);
+            assert!(first > 0);
+            assert_eq!(available(1), first);
+        }
     }
 
     fn preview_with_tables(

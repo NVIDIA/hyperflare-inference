@@ -72,6 +72,7 @@ pub struct MemoryEstimate {
     pub host_kv_bytes: u64,
 }
 
+#[derive(Default)]
 pub(super) struct Budgets {
     pub prefix: memory::PrefixCachePlan,
     pub concurrency_reason: Option<String>,
@@ -213,21 +214,13 @@ impl ServingProfile<'_> {
             )?;
             Ok((resolved, storage.promotion))
         };
-        let budget = policy::ServingMemoryBudget::for_device(
-            options.memory_limit,
-            unified,
-            budgets
-                .unified
-                .as_ref()
-                .map_or(totals[0], |shared| shared.memory.total),
-        );
         let mut detail = MemoryEstimate {
             device_headroom_bytes: memory::device_headroom(
-                budget.numeric,
+                options.memory_limit,
                 cap.serving_headroom_bytes(),
             ),
             host_reserve_bytes: budgets.unified.as_ref().map_or(0, |shared| {
-                memory::unified_reserve(shared.memory.total, true, budget.numeric.is_some())
+                memory::unified_reserve(shared.memory.total, true, options.memory_limit.is_some())
             }),
             prefix_device_bytes_per_rank: budgets.prefix.device_bytes,
             prefix_host_bytes: budgets.prefix.offload_host,
@@ -456,13 +449,7 @@ impl DeploymentCapabilities {
         options: &LoadOptions,
     ) -> Result<(u64, Budgets)> {
         let mut trial = options.clone();
-        let mut budgets = Budgets {
-            prefix: memory::PrefixCachePlan::default(),
-            concurrency_reason: None,
-            available: vec![0; devices.len()],
-            async_host: 0,
-            unified: None,
-        };
+        let mut budgets = Budgets::default();
         let prepared = usize::try_from(self.max_active)
             .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
         let max = options.active_slots(prepared)? as u64;
