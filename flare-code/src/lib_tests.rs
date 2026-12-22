@@ -7014,3 +7014,411 @@ async fn second_loop_break_truncates_prior_recovery_and_preserves_kept_reasoning
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn steer_esc_first_press_interrupts_worker_tool_preserves_overlay_and_second_press_terminates_worker_to_trunk() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        worker_round: usize,
+        saw_interrupted_tool_and_steer: bool,
+        saw_trunk_worker_termination: bool,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.get(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.delete(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut stream = req.into_inner();
+            while let Some(Ok(_)) = stream.next().await {}
+            let mut st = self.0.lock().unwrap();
+            let id = st.store.put("app");
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&id, "", 130)),
+                prompt_tokens: 130,
+                reused_tokens: 120,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let tools = allowed_tools(&start);
+                    let delta = extract_delta_text(&start);
+                    let parent = start.parent_continuation_id.clone();
+
+                    let mut st = state.lock().unwrap();
+                    if !st.store.get(&parent) {
+                        send_session_error(&tx, "not_found", "missing parent".to_owned());
+                        continue;
+                    }
+
+                    if tools.contains(&"modify") {
+                        let round = st.trunk_round;
+                        st.trunk_round += 1;
+                        match round {
+                            0 => {
+                                let id = st.store.put("t-1");
+                                drop(st);
+                                send_tool_call_turn(
+                                    &tx,
+                                    &id,
+                                    vec![(
+                                        0,
+                                        "m-1",
+                                        "modify",
+                                        json!({"task": "Run checks and write output"}).to_string(),
+                                    )],
+                                    120,
+                                );
+                            }
+                            1 => {
+                                let id = st.store.put("t-1-done");
+                                drop(st);
+                                send_text_turn(&tx, &id, "Phase 1 complete.", 140);
+                            }
+                            2 => {
+                                let id = st.store.put("t-2");
+                                drop(st);
+                                send_tool_call_turn(
+                                    &tx,
+                                    &id,
+                                    vec![(
+                                        0,
+                                        "m-2",
+                                        "modify",
+                                        json!({"task": "Run long task"}).to_string(),
+                                    )],
+                                    150,
+                                );
+                            }
+                            _ => {
+                                assert!(
+                                    delta.contains("Worker terminated by user before completion")
+                                        && delta.contains("Actually do not edit anything"),
+                                    "trunk must receive worker termination notice and steer: {delta}"
+                                );
+                                st.saw_trunk_worker_termination = true;
+                                let id = st.store.put("t-2-done");
+                                drop(st);
+                                send_text_turn(
+                                    &tx,
+                                    &id,
+                                    "Understood, stopped worker and left repo untouched.",
+                                    170,
+                                );
+                            }
+                        }
+                    } else {
+                        let step = st.worker_round;
+                        st.worker_round += 1;
+                        let id = st.store.put("w");
+                        match step {
+                            0 => {
+                                // Phase 1 worker: write a file in overlay, then start a slow shell
+                                // that will be interrupted by 1st Esc.
+                                drop(st);
+                                send_tool_call_turn(
+                                    &tx,
+                                    &id,
+                                    vec![
+                                        (
+                                            0,
+                                            "w-keep",
+                                            "write",
+                                            json!({
+                                                "path": "kept_before_interrupt.txt",
+                                                "content": "before\n"
+                                            })
+                                            .to_string(),
+                                        ),
+                                        (
+                                            1,
+                                            "sh-interrupt",
+                                            "shell",
+                                            json!({
+                                                "command": "echo partial-out && sleep 30",
+                                                "cwd": ".",
+                                                "timeout_seconds": 30
+                                            })
+                                            .to_string(),
+                                        ),
+                                    ],
+                                    130,
+                                );
+                            }
+                            1 => {
+                                // Must receive failed interrupted shell result + pending steer.
+                                assert!(
+                                    delta.contains("interrupted by user steering")
+                                        && delta.contains("partial-out")
+                                        && delta.contains("Stop waiting and write steered.txt"),
+                                    "worker must receive interrupted tool result and injected steer: {delta}"
+                                );
+                                st.saw_interrupted_tool_and_steer = true;
+                                drop(st);
+                                send_tool_call_turn(
+                                    &tx,
+                                    &id,
+                                    vec![(
+                                        0,
+                                        "w-steered",
+                                        "write",
+                                        json!({
+                                            "path": "steered.txt",
+                                            "content": "after-steer\n"
+                                        })
+                                        .to_string(),
+                                    )],
+                                    135,
+                                );
+                            }
+                            2 => {
+                                drop(st);
+                                send_finish_turn(
+                                    &tx,
+                                    &id,
+                                    json!({
+                                        "success": true,
+                                        "summary": "Handled steer after tool interrupt.",
+                                        "pins": []
+                                    }),
+                                    138,
+                                );
+                            }
+                            _ => {
+                                // Phase 2 worker: write an overlay file, then block in shell until
+                                // 2nd Esc terminates the worker.
+                                drop(st);
+                                send_tool_call_turn(
+                                    &tx,
+                                    &id,
+                                    vec![
+                                        (
+                                            0,
+                                            "w-rollback",
+                                            "write",
+                                            json!({
+                                                "path": "rolled_back.txt",
+                                                "content": "should-not-land\n"
+                                            })
+                                            .to_string(),
+                                        ),
+                                        (
+                                            1,
+                                            "sh-terminate",
+                                            "shell",
+                                            json!({
+                                                "command": "sleep 30",
+                                                "cwd": ".",
+                                                "timeout_seconds": 30
+                                            })
+                                            .to_string(),
+                                        ),
+                                    ],
+                                    155,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(32),
+        trunk_round: 0,
+        worker_round: 0,
+        saw_interrupted_tool_and_steer: false,
+        saw_trunk_worker_termination: false,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+
+    // Phase 1: 1st Esc interrupts the running shell tool inside the worker, injects the pending
+    // steer, preserves the CoW overlay, and lets the worker finish cleanly.
+    let (_cancel_tx1, cancel_rx1) = watch::channel(false);
+    let steer1 = SteerChannel::new();
+    let steer1_cb = steer1.clone();
+    let mut saw_worker_steered = false;
+    let mut saw_interrupted_card = false;
+    let started1 = std::time::Instant::now();
+    let res1 = session
+        .run_turn_steerable(
+            "Do phase 1",
+            AnswerFormat::None,
+            cancel_rx1,
+            Some(steer1),
+            |ev| match ev {
+                AgentEvent::WorkerToolCall { call_id, .. } if call_id == "sh-interrupt" => {
+                    let s = steer1_cb.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        s.push("Stop waiting and write steered.txt".into());
+                        s.interrupt_active_tools();
+                    });
+                }
+                AgentEvent::WorkerToolResult { card, .. } if card.call_id == "sh-interrupt" => {
+                    assert!(card.is_error);
+                    assert!(
+                        card.summary.contains("interrupted by user steer"),
+                        "unexpected summary: {}",
+                        card.summary
+                    );
+                    saw_interrupted_card = true;
+                }
+                AgentEvent::WorkerSteered { .. } => {
+                    saw_worker_steered = true;
+                }
+                _ => {}
+            },
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert!(
+        started1.elapsed() < std::time::Duration::from_secs(10),
+        "1st Esc must interrupt sleep 30 promptly"
+    );
+    assert!(!res1.cancelled);
+    assert_eq!(res1.text, "Phase 1 complete.");
+    assert!(saw_interrupted_card);
+    assert!(saw_worker_steered);
+    assert!(state.lock().unwrap().saw_interrupted_tool_and_steer);
+    // Both pre-interrupt and post-steer writes in the worker's CoW overlay must have persisted.
+    assert_eq!(
+        fs::read_to_string(repo.path().join("kept_before_interrupt.txt")).unwrap(),
+        "before\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("steered.txt")).unwrap(),
+        "after-steer\n"
+    );
+
+    // Phase 2: 2nd Esc terminates the worker, rolls back its uncommitted CoW overlay atomically,
+    // and notifies the main thread without aborting the turn.
+    let (_cancel_tx2, cancel_rx2) = watch::channel(false);
+    let steer2 = SteerChannel::new();
+    let steer2_cb = steer2.clone();
+    let started2 = std::time::Instant::now();
+    let res2 = session
+        .run_turn_steerable(
+            "Do phase 2",
+            AnswerFormat::None,
+            cancel_rx2,
+            Some(steer2),
+            |ev| {
+                if let AgentEvent::WorkerToolCall { call_id, .. } = ev
+                    && call_id == "sh-terminate"
+                {
+                    let s = steer2_cb.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        s.push("Actually do not edit anything".into());
+                        s.terminate_active_workers();
+                    });
+                }
+            },
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert!(
+        started2.elapsed() < std::time::Duration::from_secs(10),
+        "2nd Esc must terminate sleep 30 promptly"
+    );
+    assert!(
+        !res2.cancelled,
+        "2nd Esc must notify the main thread rather than aborting the whole turn"
+    );
+    assert_eq!(
+        res2.text,
+        "Understood, stopped worker and left repo untouched."
+    );
+    assert!(state.lock().unwrap().saw_trunk_worker_termination);
+    assert!(
+        !repo.path().join("rolled_back.txt").exists(),
+        "terminated worker overlay must roll back atomically"
+    );
+
+    server_task.abort();
+}

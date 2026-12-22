@@ -393,6 +393,8 @@ struct SteerChannelInner {
     next_id: AtomicU64,
     entries: StdMutex<Vec<SteerEntry>>,
     notify: Notify,
+    tool_interrupt_tx: watch::Sender<u64>,
+    worker_terminate_tx: watch::Sender<u64>,
 }
 
 /// Shared broadcast channel for mid-turn steering across the trunk and all active forked workers.
@@ -414,12 +416,67 @@ impl Default for SteerChannel {
 
 impl SteerChannel {
     pub fn new() -> Self {
+        let (tool_interrupt_tx, _) = watch::channel(0u64);
+        let (worker_terminate_tx, _) = watch::channel(0u64);
         Self {
             inner: Arc::new(SteerChannelInner {
                 next_id: AtomicU64::new(1),
                 entries: StdMutex::new(Vec::new()),
                 notify: Notify::new(),
+                tool_interrupt_tx,
+                worker_terminate_tx,
             }),
+        }
+    }
+
+    /// Signals active workers to interrupt their currently running tool call so pending steers
+    /// can be injected immediately without terminating the worker or discarding its overlay.
+    pub fn interrupt_active_tools(&self) -> u64 {
+        let mut next = 0u64;
+        self.inner.tool_interrupt_tx.send_modify(|seq| {
+            *seq = seq.saturating_add(1);
+            next = *seq;
+        });
+        next
+    }
+
+    /// Returns the current monotonic tool-interrupt generation.
+    pub fn tool_interrupt_seq(&self) -> u64 {
+        *self.inner.tool_interrupt_tx.borrow()
+    }
+
+    /// Subscribes to tool-interrupt generation updates.
+    pub fn subscribe_tool_interrupt(&self) -> watch::Receiver<u64> {
+        self.inner.tool_interrupt_tx.subscribe()
+    }
+
+    /// Signals active workers in the current fork batch to terminate cleanly (dropping
+    /// uncommitted CoW overlays atomically) and return control to the trunk with an error result.
+    pub fn terminate_active_workers(&self) -> u64 {
+        let mut next = 0u64;
+        self.inner.worker_terminate_tx.send_modify(|seq| {
+            *seq = seq.saturating_add(1);
+            next = *seq;
+        });
+        next
+    }
+
+    /// Returns the current monotonic worker-termination generation.
+    pub fn worker_terminate_seq(&self) -> u64 {
+        *self.inner.worker_terminate_tx.borrow()
+    }
+
+    /// Subscribes to worker-termination generation updates.
+    pub fn subscribe_worker_terminate(&self) -> watch::Receiver<u64> {
+        self.inner.worker_terminate_tx.subscribe()
+    }
+
+    async fn wait_for_worker_terminate(&self, baseline: u64) {
+        let mut rx = self.inner.worker_terminate_tx.subscribe();
+        while *rx.borrow() <= baseline {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
@@ -789,6 +846,7 @@ impl BtwHandle {
         let executor = workspace
             .tool_executor_readonly(self.logs_dir.clone())
             .with_max_image_bytes(max_image_bytes);
+        let worker_terminate_baseline = steer.as_ref().map_or(0, SteerChannel::worker_terminate_seq);
         let ctx = WorkerExecContext {
             fork_id: fork_id.clone(),
             worker_index: 0,
@@ -806,6 +864,7 @@ impl BtwHandle {
             cancel_rx: cancel_rx.clone(),
             steer,
             initial_steer_cursor: 0,
+            worker_terminate_baseline,
             event_tx: ev_tx,
         };
 
@@ -837,6 +896,15 @@ impl BtwHandle {
             } => (
                 false,
                 "cancelled".to_owned(),
+                Vec::new(),
+                Vec::new(),
+                deleted_continuations,
+            ),
+            WorkerRunOutcome::TerminatedByUser {
+                deleted_continuations,
+            } => (
+                false,
+                "Worker terminated by user before completion.".to_owned(),
                 Vec::new(),
                 Vec::new(),
                 deleted_continuations,
@@ -2085,6 +2153,9 @@ impl AgentSession {
                     }
 
                     // 1. Concurrent read-only `scout` batch forked directly off `current_continuation_id`.
+                    let round_terminate_baseline = steer
+                        .as_ref()
+                        .map_or(0, SteerChannel::worker_terminate_seq);
                     if !scout_calls.is_empty() && !*cancel_rx.borrow() {
                         let started = Instant::now();
                         let batch_inputs: Vec<(String, String)> = scout_calls
@@ -2149,9 +2220,10 @@ impl AgentSession {
 
                     // 1b. Concurrent read-only `audit` batch forked directly off `current_continuation_id`.
                     if !audit_calls.is_empty() && !*cancel_rx.borrow() {
-                        let steered_before_audit = steer
-                            .as_ref()
-                            .is_some_and(|sc| sc.has_unread(trunk_steer_cursor));
+                        let steered_before_audit = steer.as_ref().is_some_and(|sc| {
+                            sc.has_unread(trunk_steer_cursor)
+                                || sc.worker_terminate_seq() > round_terminate_baseline
+                        });
                         if steered_before_audit {
                             for (tc, _) in audit_calls {
                                 results_by_call_id.insert(
@@ -2229,11 +2301,12 @@ impl AgentSession {
                         }
                     }
 
-                    // If a steer arrived during an earlier batch in a mixed round, skip unstarted
-                    // subsequent phases so the trunk re-evaluates with the user's steer first.
-                    let steered_before_modify = steer
-                        .as_ref()
-                        .is_some_and(|sc| sc.has_unread(trunk_steer_cursor));
+                    // If a steer or worker termination arrived during an earlier batch in a mixed
+                    // round, skip unstarted subsequent phases so the trunk re-evaluates first.
+                    let steered_before_modify = steer.as_ref().is_some_and(|sc| {
+                        sc.has_unread(trunk_steer_cursor)
+                            || sc.worker_terminate_seq() > round_terminate_baseline
+                    });
 
                     // 2. Concurrent `modify` batch forked directly off `current_continuation_id`.
                     if !modify_calls.is_empty() && !*cancel_rx.borrow() {
@@ -2416,6 +2489,8 @@ impl AgentSession {
 
         // One batch: every call becomes its own concurrent fork off `parent_continuation_id`.
         for chunk in std::iter::once(calls.as_slice()) {
+            let batch_terminate_baseline =
+                steer.map_or(0, SteerChannel::worker_terminate_seq);
             let fork_id = format!("fork-{}", FORK_SEQ.fetch_add(1, Ordering::Relaxed));
             let labels: Vec<String> = chunk
                 .iter()
@@ -2527,6 +2602,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                     cancel_rx: cancel_rx.clone(),
                     steer: steer.cloned(),
                     initial_steer_cursor,
+                    worker_terminate_baseline: batch_terminate_baseline,
                     event_tx: ev_tx.clone(),
                 };
                 let cid = call_id.clone();
@@ -2558,6 +2634,13 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                             WorkerRunOutcome::Cancelled { deleted_continuations } => (
                                 false,
                                 "cancelled".to_owned(),
+                                Vec::new(),
+                                Vec::new(),
+                                deleted_continuations,
+                            ),
+                            WorkerRunOutcome::TerminatedByUser { deleted_continuations } => (
+                                false,
+                                "Worker terminated by user before completion.".to_owned(),
                                 Vec::new(),
                                 Vec::new(),
                                 deleted_continuations,
@@ -2616,15 +2699,23 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                 batch_summary_parts.push(clamp_summary(&item.1.summary, 80));
                 all_results.push(item);
             }
+            let batch_terminated = steer
+                .is_some_and(|sc| sc.worker_terminate_seq() > batch_terminate_baseline);
             let fork_summary = if *cancel_rx.borrow() {
                 "cancelled".to_owned()
+            } else if batch_terminated {
+                "terminated by user".to_owned()
             } else {
                 batch_summary_parts.join(" | ")
             };
             on_event(AgentEvent::ForkCompleted {
                 fork_id,
                 kind,
-                succeeded: if *cancel_rx.borrow() { 0 } else { succeeded },
+                succeeded: if *cancel_rx.borrow() || batch_terminated {
+                    0
+                } else {
+                    succeeded
+                },
                 total: chunk.len(),
                 winner_index: None,
                 conflicts: Vec::new(),
@@ -2657,6 +2748,8 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
 
         // One batch: every call becomes its own concurrent fork off `parent_continuation_id`.
         for chunk in std::iter::once(calls.as_slice()) {
+            let batch_terminate_baseline =
+                steer.map_or(0, SteerChannel::worker_terminate_seq);
             let started = Instant::now();
             let fork_id = format!("fork-{}", FORK_SEQ.fetch_add(1, Ordering::Relaxed));
             let labels: Vec<String> = chunk
@@ -2750,6 +2843,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     cancel_rx: cancel_rx.clone(),
                     steer: steer.cloned(),
                     initial_steer_cursor,
+                    worker_terminate_baseline: batch_terminate_baseline,
                     event_tx: ev_tx.clone(),
                 };
                 futs.push(async move {
@@ -2792,6 +2886,40 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 return Ok(all_cards);
             }
 
+            // User-initiated worker termination (2nd `Esc` after a steer-interrupt): roll back
+            // uncommitted CoW overlays atomically and return error tool results so the main
+            // thread learns the worker was stopped and can act on the user's steer.
+            if steer.is_some_and(|sc| sc.worker_terminate_seq() > batch_terminate_baseline) {
+                drop(workspaces);
+                let elapsed = started.elapsed().as_millis() as u64;
+                on_event(AgentEvent::ForkCompleted {
+                    fork_id,
+                    kind: ForkKind::Modify,
+                    succeeded: 0,
+                    total: chunk.len(),
+                    winner_index: None,
+                    conflicts: Vec::new(),
+                    summary: "terminated by user (uncommitted edits discarded)".into(),
+                });
+                for (tc, _) in chunk {
+                    all_cards.push((
+                        ToolCard {
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments_json: tc.arguments_json.clone(),
+                            summary: "terminated by user".into(),
+                            content: "success: false\nSummary: Worker terminated by user before completion.\n\n[worker terminated by user; 0 file changes were applied to the repository]".into(),
+                            is_error: true,
+                            diff: None,
+                            spill_log_path: None,
+                            elapsed_ms: elapsed,
+                        },
+                        Vec::new(),
+                    ));
+                }
+                return Ok(all_cards);
+            }
+
             // AND-join: merge ONLY workspaces whose worker reported `success == true`.
             let mut successful_indices: Vec<usize> = Vec::new();
             let mut parsed_workers: Vec<(bool, String, Vec<CodePin>, Vec<ImagePin>)> =
@@ -2807,6 +2935,12 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     Some(WorkerRunOutcome::Cancelled { .. }) => {
                         (false, "cancelled".to_owned(), Vec::new(), Vec::new())
                     }
+                    Some(WorkerRunOutcome::TerminatedByUser { .. }) => (
+                        false,
+                        "Worker terminated by user before completion.".to_owned(),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
                     Some(WorkerRunOutcome::Failed { message, .. }) => (
                         false,
                         format!("worker error: {message}"),
@@ -3351,7 +3485,16 @@ struct WorkerExecContext {
     cancel_rx: watch::Receiver<bool>,
     steer: Option<SteerChannel>,
     initial_steer_cursor: u64,
+    worker_terminate_baseline: u64,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl WorkerExecContext {
+    fn is_worker_terminated(&self) -> bool {
+        self.steer
+            .as_ref()
+            .is_some_and(|sc| sc.worker_terminate_seq() > self.worker_terminate_baseline)
+    }
 }
 
 struct WorkerFinished {
@@ -3362,6 +3505,7 @@ struct WorkerFinished {
 enum WorkerRunOutcome {
     Finished(WorkerFinished),
     Cancelled { deleted_continuations: usize },
+    TerminatedByUser { deleted_continuations: usize },
     Failed {
         message: String,
         deleted_continuations: usize,
@@ -3705,7 +3849,7 @@ fn parse_read_span_from_summary(summary: &str) -> Option<(usize, usize)> {
 }
 
 async fn run_single_worker(
-    ctx: WorkerExecContext,
+    mut ctx: WorkerExecContext,
     mut executor: ToolExecutor,
     authorizer: ScreenedAuthorizer<'_>,
 ) -> WorkerRunOutcome {
@@ -3713,7 +3857,7 @@ async fn run_single_worker(
     let mut deleted_continuations: usize = 0;
     let mut current_cont_id = ctx.parent_continuation_id.clone();
     let mut current_cont_is_append = false;
-    let mut delta_messages = ctx.initial_deltas;
+    let mut delta_messages = std::mem::take(&mut ctx.initial_deltas);
     let mut continue_final_message = String::new();
     let mut is_first_round = true;
     let mut loop_breaks_used: usize = 0;
@@ -3738,6 +3882,18 @@ async fn run_single_worker(
                 deleted_continuations: deleted,
             };
         }
+        if ctx.is_worker_terminated() {
+            let deleted = delete_active_worker_continuation(
+                &ctx.client,
+                &ctx.parent_continuation_id,
+                &mut active_worker_cont,
+                &mut deleted_continuations,
+            )
+            .await;
+            return WorkerRunOutcome::TerminatedByUser {
+                deleted_continuations: deleted,
+            };
+        }
 
         if let Some(ref sc) = ctx.steer {
             let steers = sc.take_for_worker(&mut worker_steer_cursor);
@@ -3756,6 +3912,10 @@ async fn run_single_worker(
                 ));
             }
         }
+        let round_tool_interrupt_baseline = ctx
+            .steer
+            .as_ref()
+            .map_or(0, SteerChannel::tool_interrupt_seq);
 
         // Append continuations end at plain-text `</tool_result>` rather than a special EOS token;
         // when a mid-turn `User` steer or loop-break message is appended onto one, BPE can merge
@@ -3779,7 +3939,9 @@ async fn run_single_worker(
             continue_final_message.clone(),
             require_exact_prefix,
             &ctx.cancel_rx,
-            ctx.steer.as_ref().map(|s| (s, worker_steer_cursor)),
+            ctx.steer
+                .as_ref()
+                .map(|s| (s, worker_steer_cursor, ctx.worker_terminate_baseline)),
         )
         .await;
         continue_final_message.clear();
@@ -3805,6 +3967,18 @@ async fn run_single_worker(
                 )
                 .await;
                 return WorkerRunOutcome::Cancelled {
+                    deleted_continuations: deleted,
+                };
+            }
+            Ok(WorkerTurnOutcome::TerminatedByUser) => {
+                let deleted = delete_active_worker_continuation(
+                    &ctx.client,
+                    &ctx.parent_continuation_id,
+                    &mut active_worker_cont,
+                    &mut deleted_continuations,
+                )
+                .await;
+                return WorkerRunOutcome::TerminatedByUser {
                     deleted_continuations: deleted,
                 };
             }
@@ -4086,6 +4260,18 @@ async fn run_single_worker(
                 )
                 .await;
                 return WorkerRunOutcome::Cancelled {
+                    deleted_continuations: deleted,
+                };
+            }
+            if ctx.is_worker_terminated() {
+                let deleted = delete_active_worker_continuation(
+                    &ctx.client,
+                    &ctx.parent_continuation_id,
+                    &mut active_worker_cont,
+                    &mut deleted_continuations,
+                )
+                .await;
+                return WorkerRunOutcome::TerminatedByUser {
                     deleted_continuations: deleted,
                 };
             }
@@ -4381,6 +4567,14 @@ async fn run_single_worker(
                 append_tx,
                 display_tx: Some(display_tx),
                 cancel: Some(ctx.cancel_rx.clone()),
+                tool_interrupt: ctx
+                    .steer
+                    .as_ref()
+                    .map(|sc| (sc.subscribe_tool_interrupt(), round_tool_interrupt_baseline)),
+                worker_terminate: ctx
+                    .steer
+                    .as_ref()
+                    .map(|sc| (sc.subscribe_worker_terminate(), ctx.worker_terminate_baseline)),
             };
 
             workspace_tools_executed += 1;
@@ -4474,6 +4668,31 @@ async fn run_single_worker(
                 }
             }
 
+            if *ctx.cancel_rx.borrow() {
+                let deleted = delete_active_worker_continuation(
+                    &ctx.client,
+                    &ctx.parent_continuation_id,
+                    &mut active_worker_cont,
+                    &mut deleted_continuations,
+                )
+                .await;
+                return WorkerRunOutcome::Cancelled {
+                    deleted_continuations: deleted,
+                };
+            }
+            if ctx.is_worker_terminated() {
+                let deleted = delete_active_worker_continuation(
+                    &ctx.client,
+                    &ctx.parent_continuation_id,
+                    &mut active_worker_cont,
+                    &mut deleted_continuations,
+                )
+                .await;
+                return WorkerRunOutcome::TerminatedByUser {
+                    deleted_continuations: deleted,
+                };
+            }
+
             if let Some(RepeatVerdict::Terminate(reason)) = readonly_verdict {
                 terminate_reason = Some(reason);
                 break;
@@ -4542,6 +4761,7 @@ async fn run_single_worker(
 enum WorkerTurnOutcome {
     Completed(SingleTurnCompleted),
     Cancelled,
+    TerminatedByUser,
     Steered,
     LoopDetected {
         reason: String,
@@ -4561,7 +4781,7 @@ async fn stream_worker_turn(
     continue_final_message: String,
     require_exact_prefix: bool,
     cancel_rx: &watch::Receiver<bool>,
-    steer: Option<(&SteerChannel, u64)>,
+    steer: Option<(&SteerChannel, u64, u64)>,
 ) -> Result<WorkerTurnOutcome, HarnessError> {
     let (tx, rx) = mpsc::channel::<SessionClientEvent>(8);
     let start = StartTurn {
@@ -4616,7 +4836,25 @@ async fn stream_worker_turn(
             }
             _ = async {
                 match steer {
-                    Some((sc, cursor)) => sc.wait_for_steer(cursor).await,
+                    Some((sc, _, terminate_baseline)) => {
+                        sc.wait_for_worker_terminate(terminate_baseline).await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _ = tx.send(SessionClientEvent {
+                    event: Some(session_client_event::Event::Cancel(CancelTurn {})),
+                }).await;
+                drop(tx);
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    server_stream.message(),
+                ).await;
+                return Ok(WorkerTurnOutcome::TerminatedByUser);
+            }
+            _ = async {
+                match steer {
+                    Some((sc, cursor, _)) => sc.wait_for_steer(cursor).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {

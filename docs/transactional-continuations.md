@@ -298,8 +298,16 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   boundary while skipping unstarted calls in the same tool batch—and when
   workers return, the trunk also receives the user's steer framed with notice
   that the active worker(s) were steered partway through and may or may not
-  have fully addressed it. Pressing `Esc` while busy performs an atomic
-  transactional abort: active streams and PTY process groups are cancelled,
-  all uncommitted CoW overlays in the active batch are dropped without merging
-  or promoting any edits, and any undelivered steer text is restored to an
-  empty composer.
+  have fully addressed it. While a worker is running with a pending steer,
+  pressing `Esc` once interrupts the running tool inside the worker (killing
+  its PTY process group, failing the tool call with any partial output, and
+  injecting the pending steer while preserving the worker's CoW overlay and KV
+  prefix); pressing `Esc` a second time before steering again terminates the
+  active worker batch (dropping uncommitted CoW overlays atomically) and
+  returns an error tool result plus the steer to the main thread so it can
+  pivot, and submitting another steer resets the `Esc` escalation back to a
+  tool interrupt. Pressing `Esc` on the main thread (or with no pending steer
+  interrupt active) performs an atomic transactional abort: active streams and
+  PTY process groups are cancelled, all uncommitted CoW overlays in the active
+  batch are dropped without merging or promoting any edits, and any undelivered
+  steer text is restored to an empty composer.
