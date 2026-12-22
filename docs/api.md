@@ -910,8 +910,8 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `default_reasoning_effort`; a core that declares none reports the levels its
   prompt encoder or prepared chat template implements, and both fields are empty
   when it implements no level. A turn names its own level through
-  `StartTurn.reasoning_effort`. No OpenAI route carries the vocabulary.
-  `reasoning_effort` is absent/null. Chat deliberately tightens validation on
+  `StartTurn.reasoning_effort`. No OpenAI route carries the vocabulary. Chat
+  deliberately tightens validation on
   `thinking` (`bool` or `{"type": "disabled"|"enabled"|"adaptive"}`, rejecting
   Anthropic `budget_tokens` and malformed shapes with HTTP 400) and
   `reasoning.enabled` (`bool`), rejecting conflicting values with HTTP 400. When
