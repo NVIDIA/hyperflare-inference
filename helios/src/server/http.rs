@@ -1387,6 +1387,11 @@ pub(super) async fn gemini_generate(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("identity")
         .to_owned();
+    let cache_write_policy = if method == gemini::Method::Count {
+        crate::cache::PrefixCacheWritePolicy::Default
+    } else {
+        parse_cache_control_write_policy(request.headers())
+    };
     let bytes = match tokio::time::timeout(
         std::time::Duration::from_secs(60),
         axum::body::to_bytes(request.into_body(), state.max_body_bytes),
@@ -1417,12 +1422,15 @@ pub(super) async fn gemini_generate(
         } else {
             StartMode::Http
         },
-        serde_json::to_vec(&chat).unwrap_or_default().into(),
-        "identity".to_owned(),
-        ingress,
-        None,
-        admitted_at,
-        ingress_ns,
+        GenerationIngress {
+            bytes: serde_json::to_vec(&chat).unwrap_or_default().into(),
+            encoding: "identity".to_owned(),
+            cache_write_policy,
+            ingress,
+            ws_local_cache: None,
+            admitted_at,
+            ingress_ns,
+        },
     )
     .await
     {
