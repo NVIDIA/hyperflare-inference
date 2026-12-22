@@ -1627,7 +1627,7 @@ mod tests {
     fn placement_allows_automatic_concurrency_step_down_on_tight_gpu_and_enforces_explicit() {
         use flare_helios::runtime_core::{
             DeploymentCapabilities, EngramMemoryProfile, EngramRankBytes, KvPlaneBounds,
-            LoadOptions, MemorySnapshot, RankMemoryProfile,
+            LoadOptions, MemoryLimit, MemorySnapshot, RankMemoryProfile,
             policy::{DeploymentCandidate, GpuTopology, VisibleGpu},
         };
 
@@ -1717,8 +1717,18 @@ mod tests {
             resident: true,
             min_per_gpu_bytes: auto_min,
         };
+        // The single-request floor exceeds half of unified memory even with 60 GiB free.
+        let default = super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1);
+        if cfg!(windows) {
+            let err = default.unwrap_err().to_string();
+            assert!(err.contains("--memory-limit greedy"), "{err}");
+        } else {
+            assert_eq!(default.unwrap(), vec![0]);
+        }
+
+        let greedy = Some(MemoryLimit::Greedy);
         assert_eq!(
-            super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1).unwrap(),
+            super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), greedy, 1).unwrap(),
             vec![0]
         );
 
@@ -1735,7 +1745,7 @@ mod tests {
             min_per_gpu_bytes: explicit_min,
             ..auto_cand.clone()
         };
-        let err = super::resolve_core_gpus(Some(&topo), Some(explicit_cand), None, 1)
+        let err = super::resolve_core_gpus(Some(&topo), Some(explicit_cand), greedy, 1)
             .unwrap_err()
             .to_string();
         assert!(err.contains("busy"), "{err}");
@@ -1748,7 +1758,7 @@ mod tests {
             }],
             nvlink_pairs: Vec::new(),
         };
-        let busy_err = super::resolve_core_gpus(Some(&busy_topo), Some(auto_cand), None, 1)
+        let busy_err = super::resolve_core_gpus(Some(&busy_topo), Some(auto_cand), greedy, 1)
             .unwrap_err()
             .to_string();
         assert!(busy_err.contains("busy"), "{busy_err}");

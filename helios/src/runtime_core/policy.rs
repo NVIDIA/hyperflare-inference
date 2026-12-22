@@ -143,30 +143,84 @@ impl std::fmt::Display for PlacementError {
     }
 }
 
+/// RTX Spark on Windows shares the SM121 architecture with DGX Spark on Linux.
+pub(super) const SPARK_ARCHITECTURE: [i32; 2] = [12, 1];
+
+/// Only numeric overrides replace the core, driver and unified host reserves.
+/// The workstation ceiling and the available memory after reserves are independent bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ServingMemoryBudget {
+    pub(super) numeric: Option<MemoryLimit>,
+    /// Maximum occupied bytes, shared across local ranks on integrated GPUs.
+    pub(super) occupied: Option<u64>,
+}
+
+impl ServingMemoryBudget {
+    /// Discrete GPUs have no unified-memory architecture.
+    pub(super) fn for_device(
+        limit: Option<MemoryLimit>,
+        unified_architecture: Option<[i32; 2]>,
+        total: u64,
+    ) -> Self {
+        Self::resolve(limit, cfg!(windows), unified_architecture, total)
+    }
+
+    pub(super) fn resolve(
+        limit: Option<MemoryLimit>,
+        windows: bool,
+        unified_architecture: Option<[i32; 2]>,
+        total: u64,
+    ) -> Self {
+        let occupied = match limit {
+            None if windows && unified_architecture == Some(SPARK_ARCHITECTURE) => Some(total / 2),
+            None => None,
+            Some(limit) => limit.occupied_bytes(total),
+        };
+        Self {
+            numeric: limit.filter(|&l| l != MemoryLimit::Greedy),
+            occupied,
+        }
+    }
+
+    pub(super) fn workstation(self) -> bool {
+        self.numeric.is_none() && self.occupied.is_some()
+    }
+
+    pub(super) fn ceiling_hint(self, required: u64) -> &'static str {
+        if self.workstation() && self.occupied.is_some_and(|cap| required > cap) {
+            ". Use --memory-limit greedy to remove the RTX Spark ceiling on Windows"
+        } else {
+            ""
+        }
+    }
+
+    fn bound(self, bytes: u64) -> u64 {
+        match self.numeric {
+            Some(MemoryLimit::Reserve(reserve)) => bytes.saturating_sub(reserve),
+            _ => bytes.min(self.occupied.unwrap_or(bytes)),
+        }
+    }
+}
+
+impl VisibleGpu {
+    fn serving_budget(&self, limit: Option<MemoryLimit>) -> ServingMemoryBudget {
+        ServingMemoryBudget::for_device(
+            limit,
+            self.integrated.then_some(self.architecture),
+            self.total_bytes,
+        )
+    }
+}
+
 /// Effective per-GPU upper ceiling from total memory and optional `--memory-limit`.
 fn effective_gpu_capacity(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    match limit {
-        None => gpu.total_bytes,
-        Some(MemoryLimit::Bytes(bytes)) => gpu.total_bytes.min(bytes),
-        Some(MemoryLimit::Fraction(frac)) => {
-            gpu.total_bytes
-                .min((gpu.total_bytes as f64 * frac).floor() as u64)
-        }
-        Some(MemoryLimit::Reserve(reserve)) => gpu.total_bytes.saturating_sub(reserve),
-    }
+    gpu.serving_budget(limit).bound(gpu.total_bytes)
 }
 
 /// Effective available memory on `gpu` right now under optional `--memory-limit`.
 fn effective_gpu_free(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    let free = gpu.free_bytes.min(gpu.total_bytes);
-    match limit {
-        None => free,
-        Some(MemoryLimit::Bytes(bytes)) => free.min(bytes),
-        Some(MemoryLimit::Fraction(frac)) => {
-            free.min((gpu.total_bytes as f64 * frac).floor() as u64)
-        }
-        Some(MemoryLimit::Reserve(reserve)) => free.saturating_sub(reserve),
-    }
+    gpu.serving_budget(limit)
+        .bound(gpu.free_bytes.min(gpu.total_bytes))
 }
 
 /// Enumerate all `k`-combinations of `items` in ascending lexicographical order.
@@ -230,6 +284,15 @@ pub fn select_deployment_and_gpus(
         });
     }
 
+    let ceiling_hint = |indices: &[usize], required: u64| {
+        indices.iter().find_map(|&index| {
+            let gpu = &topology.gpus[index];
+            let policy = gpu.serving_budget(memory_limit);
+            let hint = policy.ceiling_hint(required);
+            (required <= gpu.total_bytes && !hint.is_empty()).then_some(hint)
+        }).unwrap_or("")
+    };
+
     // If `--gpus` is explicit, restrict candidate TPs to that exact GPU count and evaluate those GPUs.
     if let Some(requested_ordinals) = explicit_gpus {
         if requested_ordinals.is_empty() {
@@ -279,9 +342,10 @@ pub fn select_deployment_and_gpus(
                 });
             }
             last_reason = format!(
-                "deployment {} needs {:.2} GiB per GPU",
+                "deployment {} needs {:.2} GiB per GPU{}",
                 cand.id,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
+                ceiling_hint(&selected_indices, cand.min_per_gpu_bytes),
             );
         }
         return Err(PlacementError::Infeasible {
@@ -344,10 +408,11 @@ pub fn select_deployment_and_gpus(
             .collect();
         if cap_fitting.is_empty() {
             last_infeasible = format!(
-                "deployment {} (TP{}) needs {:.2} GiB per GPU, exceeding device capacity/limit",
+                "deployment {} (TP{}) needs {:.2} GiB per GPU, exceeding device capacity/limit{}",
                 cand.id,
                 cand.tensor_parallel,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
+                ceiling_hint(&compatible, cand.min_per_gpu_bytes),
             );
             continue;
         }
@@ -1011,6 +1076,7 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
 /// Inputs to the unified-memory DRAM waterfall (DGX Spark / RTX Spark N1X).
 #[derive(Clone, Copy, Debug)]
 pub struct UnifiedMemoryRequest {
+    pub architecture: [i32; 2],
     /// Pre-allocation unified DRAM snapshot (`free` still includes `fixed_model_bytes`).
     pub memory: MemorySnapshot,
     pub memory_limit: Option<MemoryLimit>,
@@ -1047,7 +1113,7 @@ pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPla
         0,
         req.memory_limit,
         req.default_headroom,
-        true,
+        Some(req.architecture),
         req.fixed_model_bytes,
     )
     .map_err(|e| e.to_string())?;
@@ -1385,6 +1451,43 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
 
+    #[test]
+    fn workstation_ceiling_only_applies_to_automatic_rtx_spark_on_windows() {
+        for windows in [false, true] {
+            for (arch, spark) in [
+                (None, false),
+                (Some([8, 7]), false),
+                (Some([11, 0]), false),
+                (Some([12, 1]), true),
+            ] {
+                for gib in [32, 48, 64, 128] {
+                    let total = gib * GIB;
+                    let resolve = |limit| ServingMemoryBudget::resolve(limit, windows, arch, total);
+                    let auto = resolve(None);
+                    let capped = windows && spark;
+                    assert_eq!(auto.workstation(), capped);
+                    assert_eq!(auto.occupied, capped.then_some(total / 2));
+                    assert_eq!(auto.bound(total - GIB), if capped { total / 2 } else { total - GIB });
+                    assert_eq!(auto.bound(10 * GIB), 10 * GIB);
+                    let greedy = resolve(Some(MemoryLimit::Greedy));
+                    assert_eq!(greedy.numeric, None);
+                    assert_eq!(greedy.occupied, None);
+                    assert_eq!(greedy.bound(total - GIB), total - GIB);
+                    for (limit, expected) in [
+                        (MemoryLimit::Bytes(24 * GIB), 24 * GIB),
+                        (MemoryLimit::Fraction(0.75), total * 3 / 4),
+                        (MemoryLimit::Reserve(4 * GIB), total - 5 * GIB),
+                    ] {
+                        let policy = resolve(Some(limit));
+                        assert_eq!(policy.numeric, Some(limit));
+                        assert_eq!(policy.bound(total - GIB), expected);
+                        assert!(!policy.workstation());
+                    }
+                }
+            }
+        }
+    }
+
     fn gpu(ord: i32, arch: [i32; 2], platform: Option<&'static str>, total_gib: u64, free_gib: u64) -> VisibleGpu {
         VisibleGpu {
             ordinal: ord,
@@ -1420,6 +1523,48 @@ mod tests {
     // -------------------------------------------------------------------------
     // 1. GPU, Deployment & TP Placement Matrix
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn workstation_placement_preserves_other_gpu_budgets() {
+        for (arch, integrated) in [([12, 1], false), ([12, 0], false), ([11, 0], true)] {
+            let mut device = gpu(0, arch, None, 64, 56);
+            device.integrated = integrated;
+            let topology = GpuTopology {
+                gpus: vec![device],
+                ..Default::default()
+            };
+            let candidates = [cand("resident", 1, arch, true, 36)];
+            for limit in [None, Some(MemoryLimit::Greedy)] {
+                let choice = select_deployment_and_gpus(
+                    &topology, &candidates, None, None, None, limit,
+                ).unwrap();
+                assert_eq!(choice.gpus, [0]);
+            }
+        }
+    }
+
+    #[test]
+    fn workstation_placement_explains_the_ceiling_and_honors_greedy() {
+        let topology = GpuTopology {
+            gpus: vec![spark(0, 64, 56)],
+            ..Default::default()
+        };
+        let candidates = [cand("resident", 1, [12, 1], true, 36)];
+        for devices in [None, Some(&[0][..])] {
+            let select = |limit| {
+                select_deployment_and_gpus(&topology, &candidates, devices, None, None, limit)
+            };
+            if cfg!(windows) {
+                let error = select(None).unwrap_err();
+                assert!(error.to_string().contains("--memory-limit greedy"));
+            } else {
+                assert_eq!(select(None).unwrap().gpus, [0]);
+            }
+            assert_eq!(select(Some(MemoryLimit::Greedy)).unwrap().gpus, [0]);
+            let error = select(Some(MemoryLimit::Fraction(0.5))).unwrap_err();
+            assert!(!error.to_string().contains("greedy"));
+        }
+    }
 
     #[test]
     fn skips_incompatible_display_gpu_at_ordinal_zero() {
@@ -1838,8 +1983,9 @@ mod tests {
 
         // Case 1: Ample surplus above concurrency*context KV -> promotes full Ram.
         let ample = plan_unified_memory(UnifiedMemoryRequest {
+            architecture: [12, 1],
             memory: spark_mem,
-            memory_limit: None,
+            memory_limit: Some(MemoryLimit::Greedy),
             default_headroom: 64 * MIB,
             fixed_model_bytes: 30 * GIB,
             min_device_pool_bytes: 0,
@@ -1852,13 +1998,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ample.embedding.storage, Storage::Ram);
-        // Verify pre-allocation fixed weights are deducted even when `memory_limit` is `None`.
+        // Greedy sizing still charges fixed weights before promotion.
         let tight_unlimited = plan_unified_memory(UnifiedMemoryRequest {
+            architecture: [12, 1],
             memory: MemorySnapshot {
                 free: 60 * GIB,
                 total: 64 * GIB,
             },
-            memory_limit: None,
+            memory_limit: Some(MemoryLimit::Greedy),
             default_headroom: 64 * MIB,
             fixed_model_bytes: 40 * GIB,
             min_device_pool_bytes: 0,
@@ -1874,6 +2021,7 @@ mod tests {
 
         // Case 2: Tight --memory-limit 80G leaves 8 GiB above 40 GiB weights + 32 GiB KV -> Disk with promotion budget!
         let promoted = plan_unified_memory(UnifiedMemoryRequest {
+            architecture: [12, 1],
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(80 * GIB)),
             default_headroom: 64 * MIB,
@@ -1893,6 +2041,7 @@ mod tests {
 
         // Case 3: Tight --memory-limit 74G leaves only 2 GiB (< 3 GiB table) -> Disk (capped, scales on disk)!
         let disk = plan_unified_memory(UnifiedMemoryRequest {
+            architecture: [12, 1],
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(74 * GIB)),
             default_headroom: 64 * MIB,

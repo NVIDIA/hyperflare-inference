@@ -1350,8 +1350,10 @@ pub struct ServingOptions {
     #[arg(long, value_name = "MODE", help_heading = "Serving options")]
     pub kv_cache_extend: Option<KvCacheExtend>,
 
-    /// Per-GPU serving memory: occupied size (30G), free reserve (-30G), or total fraction (0.8).
-    /// Omitted: memory.limit or memory.reserve from configuration, then the core serving reserve.
+    /// Set a serving budget per GPU with a size (30G), free reserve (-30G), total fraction (0.8)
+    /// or greedy. Defaults to memory.limit or memory.reserve from config. Otherwise RTX Spark
+    /// on Windows uses at most 50% of unified memory. Greedy removes that ceiling and keeps
+    /// the usual reserves on all GPUs. Numeric limits replace those reserves.
     #[arg(
         long,
         allow_hyphen_values = true,
@@ -3282,7 +3284,7 @@ mod tests {
 
     #[test]
     fn memory_limits_accept_signed_values_and_reach_every_rank() {
-        for value in ["30g", "-30g", "0.8", "-0G"] {
+        for value in ["30g", "-30g", "0.8", "-0G", "greedy"] {
             for flags in [
                 vec!["--memory-limit".to_owned(), value.to_owned()],
                 vec![format!("--memory-limit={value}")],

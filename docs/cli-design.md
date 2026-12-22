@@ -423,6 +423,17 @@ A graph set that exceeds the available budget can require a cold retry.
 Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 
+On RTX Spark workstations running Windows (integrated SM121), Flare defaults
+to 50% of CUDA-visible unified memory. A GPU reporting 64 GiB gives Flare at most
+32 GiB, whether other applications start before or after Flare. Available
+memory after the usual reserves and the Windows commit limit can reduce the
+budget further. The ceiling applies once across all integrated ranks on a host.
+
+`--memory-limit greedy` uses available memory after the usual reserves without
+the workstation ceiling. This is the default on all other GPUs and on Linux,
+including DGX Spark. Set `limit = "greedy"` under `[memory]` to persist that choice.
+The command line overrides both `[memory] limit` and `[memory] reserve`.
+
 `--memory-limit 30g` caps Flare at `30 GiB` per selected GPU (weights, graphs,
 scratch, state, caches); `-30g` leaves `30 GiB` free at startup; `0.8` budgets
 80% of CUDA-visible total memory (not free memory; other processes still limit
@@ -431,9 +442,11 @@ and `GiB`); occupied/reserve forms require a suffix, bare fractions must lie in
 `(0, 1]`, and zero/negative-fraction/nonfinite/overflow values are rejected.
 Both `--memory-limit -30g` and `--memory-limit=-30g` work.
 
-An explicit `--memory-limit` or configured `[memory] reserve` replaces default
-serving reserve, `64 MiB` driver margin, and integrated-GPU reserves with no
-hidden reserve subtracted on top. Integrated GPUs charge resident host tables,
+A numeric `--memory-limit`, numeric `[memory] limit`, or configured `[memory]
+reserve` replaces the workstation ceiling, default serving reserve, `64 MiB`
+driver margin, and integrated-GPU reserves. An explicit `0.5` therefore allows
+more memory under pressure than the automatic RTX Spark budget on Windows.
+Integrated GPUs charge resident host tables,
 embedding row caches, and prefix-cache host pools once per host against the
 same physical budget. Occupied caps below fixed resources fail pre-load; the
 loader reconciles observed footprint post-graph-upload (NVML on discrete GPUs;
@@ -570,7 +583,7 @@ below; additional optional keys are accepted when added manually:
 | `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
-| `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
+| `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |

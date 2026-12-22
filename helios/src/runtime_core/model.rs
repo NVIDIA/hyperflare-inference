@@ -1446,18 +1446,19 @@ impl NativeModel {
                 },
                 None,
             );
-            let before_contexts = if matches!(
-                options.memory_limit,
-                Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_))
-            ) {
-                Some(
-                    devices
-                        .iter()
-                        .map(|&device| NativeResources::memory_before_context(device))
+            // Only occupied limits charge context creation. Discover the integrated
+            // attribute before taking the baseline for an automatic Windows budget.
+            let before_contexts = match options.memory_limit {
+                Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_)) => Some(
+                    devices.iter().map(|&device| NativeResources::memory_before_context(device))
                         .collect::<Result<Vec<_>>>()?,
-                )
-            } else {
-                None
+                ),
+                None if cfg!(windows) && cores[0].architecture == super::policy::SPARK_ARCHITECTURE => {
+                    let caps = NativeResources::visible_device_capabilities(devices)?;
+                    caps.iter().any(|cap| cap.integrated)
+                        .then(|| caps.into_iter().map(|cap| cap.memory).collect())
+                }
+                _ => None,
             };
             let reserve_codec_partition = options.prefix_cache.enabled()
                 && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
@@ -1626,6 +1627,7 @@ impl NativeModel {
                     draft_page_offset,
                 );
                 match super::policy::plan_unified_memory(super::policy::UnifiedMemoryRequest {
+                    architecture: cores[0].architecture,
                     memory: super::memory::MemorySnapshot {
                         free: min_free,
                         total: min_total,
@@ -1793,7 +1795,7 @@ impl NativeModel {
                             0,
                             options.memory_limit,
                             default_headroom,
-                            false,
+                            None,
                             fixed,
                         )
                         .unwrap_or(0)
@@ -5038,7 +5040,7 @@ mod identity_tests {
             };
             let loaded = fixed_model.max(initial_free.saturating_sub(memory.free));
             let budget =
-                super::super::memory::limited_budget(memory, loaded, limit, headroom, true, 0)
+                super::super::memory::limited_budget(memory, loaded, limit, headroom, Some([12, 1]), 0)
                     .unwrap();
             budget / page_bytes
         };
@@ -5742,6 +5744,7 @@ mod identity_tests {
             staging_and_queue_bytes: 64 * mib,
         };
         let mem_plan = plan_unified_memory(UnifiedMemoryRequest {
+            architecture: [12, 1],
             memory: MemorySnapshot {
                 free: 50 * gib,
                 total: 128 * gib,
@@ -5807,6 +5810,7 @@ mod identity_tests {
         );
         assert_eq!(mtp_doomed, u64::MAX);
         let doomed_plan = plan_unified_memory(UnifiedMemoryRequest {
+            architecture: [12, 1],
             memory: MemorySnapshot {
                 free: 50 * gib,
                 total: 128 * gib,

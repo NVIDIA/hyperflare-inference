@@ -119,10 +119,10 @@ def _validate_pool_memory_limit(text: str, what: str) -> None:
 def _validate_memory_limit(text: str, what: str) -> None:
     """Validate `[memory] limit` matching `MemoryLimit`."""
     value = text.strip()
-    if not value:
+    if not value or value == "greedy":
         return
     message = (
-        f"{what} {text!r} must be a positive size (30G), a reserve (-30G), "
+        f"{what} {text!r} must be greedy, a positive size (30G), a reserve (-30G), "
         "or a fraction greater than zero and at most one (0.8)"
     )
     reserve = value.startswith("-")

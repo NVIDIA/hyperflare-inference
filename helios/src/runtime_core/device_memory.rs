@@ -71,7 +71,8 @@ impl NativeResources {
     /// `cuInit(0)` (which adds ~0.6-1.3 s and prematurely latches `CUDA_VISIBLE_DEVICES` before
     /// core-driven device selection completes). Falls back to CUDA driver queries for integrated
     /// GPUs, MIG slices, heterogeneous multi-GPU hosts under default `FASTEST_FIRST` ordering,
-    /// or environments without NVML.
+    /// or environments without NVML. RTX Spark needs CUDA on Windows because NVML reports
+    /// only the dedicated carveout.
     pub fn visible_device_capabilities(ordinals: &[i32]) -> Result<Vec<DeviceCapability>> {
         if let Some(devices) = visible_device_capabilities_nvml(ordinals) {
             return Ok(devices);
@@ -355,7 +356,9 @@ fn nvml_device_capability(
     // (such as Tegra/Grace) return NOT_SUPPORTED and fall back to the CUDA + meminfo path.
     let pci = nvml.device_pci_info(handle).ok()?;
     let (major, minor) = nvml.device_cuda_compute_capability(handle)?.ok()?;
-    if major <= 0 || minor < 0 {
+    if major <= 0 || minor < 0
+        || (cfg!(windows) && [major, minor] == super::policy::SPARK_ARCHITECTURE)
+    {
         return None;
     }
     let memory = nvml.device_memory_info(handle).ok()?;

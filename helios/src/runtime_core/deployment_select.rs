@@ -798,7 +798,7 @@ impl DeploymentCapabilities {
     }
 
     /// Default serving headroom reserved beyond fixed allocations, minimum pools, and minimum
-    /// caches when no explicit `--memory-limit` overrides it. Matches `memory.rs::headroom`.
+    /// caches when no numeric `--memory-limit` overrides it. Matches `memory.rs::headroom`.
     pub fn serving_headroom_bytes(&self) -> u64 {
         self.reserve_bytes
             .saturating_add(HEADROOM_BYTES)
@@ -1838,6 +1838,9 @@ fn check_deployment_feasibility(
             free: post_load_free,
             total: memory.total,
         };
+        let policy = super::policy::ServingMemoryBudget::for_device(
+            options.memory_limit, Some(cap.architecture), memory.total,
+        );
         let offload_plan = match cap.plan_prefix_cache_for_ranks(
             &selected_ranks,
             active,
@@ -1849,7 +1852,7 @@ fn check_deployment_feasibility(
                 Ok(integrated_offload_host_budget(
                     post_load_memory,
                     shared_fixed,
-                    options.memory_limit,
+                    policy,
                     future,
                 ))
             },
@@ -1867,24 +1870,22 @@ fn check_deployment_feasibility(
             .saturating_mul(integrated_count as u64)
             .saturating_add(offload_plan.host_future);
         shared_min_total = shared_min_total.saturating_add(future);
-        let avail_after_fixed = match limited_budget(
+        let ceiling_hint = policy.ceiling_hint(shared_min_total);
+        let avail_after_fixed = match super::memory::remaining_budget(
             post_load_memory,
             shared_fixed,
-            options.memory_limit,
+            policy,
             headroom,
             true,
             future,
         ) {
             Ok(avail) => avail,
             Err(_) => {
-                let budget_cap = options
-                    .memory_limit
-                    .and_then(|l| l.occupied_bytes(memory.total))
-                    .unwrap_or(memory.free);
+                let budget_cap = policy.occupied.unwrap_or(memory.free);
                 return Ok(Feasibility::Infeasible {
                     scope: InfeasibilityScope::Host,
                     reason: format!(
-                        "{host_prefix}needs {} > {} unified budget",
+                        "{host_prefix}needs {} > {} unified budget{ceiling_hint}",
                         format_gib(shared_min_total),
                         format_gib(budget_cap),
                     ),
@@ -1915,7 +1916,7 @@ fn check_deployment_feasibility(
                 return Ok(Feasibility::Infeasible {
                     scope: InfeasibilityScope::Host,
                     reason: format!(
-                        "{host_prefix}needs {} > {} available unified memory",
+                        "{host_prefix}needs {} > {} available unified memory{ceiling_hint}",
                         format_gib(
                             shared_fixed
                                 .saturating_add(future)
@@ -2118,7 +2119,7 @@ fn check_deployment_feasibility(
             mins.fixed,
             options.memory_limit,
             headroom,
-            false,
+            None,
             offload_plan.device_bytes,
         ) {
             Ok(avail) => avail,
@@ -3208,20 +3209,30 @@ mod tests {
         .unwrap();
         assert_eq!(chosen.deployment_id, "gb202-tp1-pooled");
 
-        // Smaller 69 GiB fixed model fits in 128 GiB unified DRAM -> selects resident.
+        // A 69 GiB model fits physical DRAM but exceeds the Windows workstation ceiling.
         res.ranks[0].fixed_device_bytes = 69 * GIB;
-        let chosen_res = select_deployment(
-            &[res, pooled],
-            Some(1),
-            None,
-            &CapabilitySelection {
-                devices: vec![spark_128g],
-                host_ram: Some(ram(112 * GIB, 128 * GIB)),
-                options: LoadOptions::default(),
-            },
-        )
-        .unwrap();
-        assert_eq!(chosen_res.deployment_id, "gb202-tp1-fixed");
+        let candidates = [res, pooled];
+        let choose = |memory_limit| {
+            select_deployment(
+                &candidates,
+                Some(1),
+                None,
+                &CapabilitySelection {
+                    devices: vec![spark_128g],
+                    host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                    options: LoadOptions { memory_limit, ..Default::default() },
+                },
+            ).unwrap()
+        };
+        let auto = choose(None);
+        if cfg!(windows) {
+            assert_eq!(auto.deployment_id, "gb202-tp1-pooled");
+            assert!(auto.summary.contains("--memory-limit greedy"), "{}", auto.summary);
+        } else {
+            assert_eq!(auto.deployment_id, "gb202-tp1-fixed");
+        }
+        assert_eq!(choose(Some(MemoryLimit::Greedy)).deployment_id, "gb202-tp1-fixed");
+        assert_eq!(choose(Some(MemoryLimit::Fraction(0.5))).deployment_id, "gb202-tp1-pooled");
     }
 
     #[test]
@@ -3689,6 +3700,10 @@ mod tests {
             },
             multi_processor_count: Some(48),
         };
+        let greedy = LoadOptions {
+            memory_limit: Some(MemoryLimit::Greedy),
+            ..Default::default()
+        };
         let spark_res = select_cluster_deployment(
             &[res_spark.clone(), pool_spark.clone()],
             Some(2),
@@ -3702,7 +3717,7 @@ mod tests {
                     host_ram: Some(ram(112 * GIB, 128 * GIB)),
                 },
             ],
-            &LoadOptions::default(),
+            &greedy,
         )
         .unwrap();
         assert_eq!(spark_res.deployment_id, "gb10-tp2-fixed");
@@ -3721,7 +3736,7 @@ mod tests {
                     host_ram: Some(ram(60 * GIB, 128 * GIB)),
                 },
             ],
-            &LoadOptions::default(),
+            &greedy,
         )
         .unwrap();
         assert_eq!(spark_pool.deployment_id, "gb10-tp2-pooled");
@@ -3801,7 +3816,7 @@ mod tests {
         // Single TP2 multi-host deployment on a 1-GPU Spark succeeds without --tensor-parallel
         // for both `--rank 0 --rendezvous` (cluster_rank = Some(0)) and zero-arg auto-Orbit
         // (cluster_rank = None).
-        let spark_tp2 = make_dep(0, "gb10-tp2-cluster", [12, 1], 2, Some(2), 75, false);
+        let spark_tp2 = make_dep(0, "gb10-tp2-cluster", [12, 1], 2, Some(2), 55, false);
         for cluster_rank in [Some(0), None] {
             let sel = select_deployment(
                 std::slice::from_ref(&spark_tp2),
@@ -4783,6 +4798,7 @@ mod tests {
         let mut unpart_single_host = unpart.clone();
         unpart_single_host.cluster_world = None;
         let ram_opts = LoadOptions {
+            memory_limit: Some(MemoryLimit::Greedy),
             embedding_table_storage: Some(crate::engram::Storage::Ram),
             ..Default::default()
         };
@@ -4974,7 +4990,7 @@ mod tests {
             },
             multi_processor_count: Some(48),
         };
-        // Without --prefix-cache-memory, 69 GiB resident fits on 128 GiB DGX Spark.
+        // Without --prefix-cache-memory, 69 GiB resident fits with greedy sizing.
         let sel_plain = select_deployment(
             &[res.clone(), pooled.clone()],
             Some(1),
@@ -4982,7 +4998,10 @@ mod tests {
             &CapabilitySelection {
                 devices: vec![spark_128g],
                 host_ram: Some(ram(112 * GIB, 128 * GIB)),
-                options: LoadOptions::default(),
+                options: LoadOptions {
+                    memory_limit: Some(MemoryLimit::Greedy),
+                    ..Default::default()
+                },
             },
         )
         .unwrap();
@@ -4991,6 +5010,7 @@ mod tests {
         // With --prefix-cache-memory 48G on 128 GiB DGX Spark, 69 GiB resident + 48 GiB warm
         // prefix cache exceeds unified DRAM -> automatically selects pooled (12 GiB + 48 GiB fits).
         let offload_48g = LoadOptions {
+            memory_limit: Some(MemoryLimit::Greedy),
             prefix_cache: crate::offload::PrefixCacheOffload {
                 memory_bytes: Some(48 * GIB),
                 ..Default::default()
