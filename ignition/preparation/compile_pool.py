@@ -6,7 +6,7 @@
 
 import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -25,6 +25,9 @@ _WORKER_DEVICE_BYTES = 2 << 30
 _DISCRETE_WORKER_DEVICE_BYTES = 1 << 30
 _WORKER_DEVICE_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
     "flare_worker_device_bytes_override", default=None
+)
+_IN_PROCESS_COMPILE_OVERRIDE: ContextVar[bool | None] = ContextVar(
+    "flare_in_process_compile_override", default=None
 )
 # Linux integrated SoCs with <= 16 GiB DRAM: measured 120 MiB CUDA context and 930 MiB MemAvailable
 # delta (1000 MiB VmHWM) for one spawned Inductor worker on 8 GiB Orin Nano. Concurrent workers
@@ -61,6 +64,21 @@ def worker_device_bytes_override(nbytes: int | None):
         yield
     finally:
         _WORKER_DEVICE_BYTES_OVERRIDE.reset(token)
+
+
+@contextmanager
+def in_process_compile_override(enabled: bool | None):
+    """Temporarily run forward compilation in-process to avoid spawning a second CUDA context."""
+    if enabled is not None and type(enabled) is not bool:
+        raise ValueError("in_process_compile_override must be None or a boolean")
+    if enabled is None:
+        yield
+        return
+    token = _IN_PROCESS_COMPILE_OVERRIDE.set(enabled)
+    try:
+        yield
+    finally:
+        _IN_PROCESS_COMPILE_OVERRIDE.reset(token)
 
 
 @dataclass(frozen=True)
@@ -100,16 +118,25 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
         device_bytes = _SMALL_INTEGRATED_WORKER_DEVICE_BYTES
         worker_bytes = _SMALL_INTEGRATED_FORWARD_WORKER_BYTES
         min_worker_bytes = _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES
-        headroom = max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes)
+        os_headroom = host_memory._INTEGRATED_HEADROOM_BYTES_OVERRIDE.get()
+        headroom = max(
+            host_memory._SMALL_INTEGRATED_HEADROOM_BYTES if os_headroom is None else os_headroom,
+            headroom_bytes,
+        )
     else:
         device_bytes = _default_worker_device_bytes(shared=shared)
         worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
         min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
-        headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
+        default_headroom = host_memory._integrated_headroom_bytes() if shared else host_memory._HEADROOM_BYTES
+        headroom = max(default_headroom, headroom_bytes if shared else 0)
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
     available = host_memory.available_bytes()
     if shared:
         available = min(available, free)
+    if _IN_PROCESS_COMPILE_OVERRIDE.get():
+        # In-process compilation reuses the parent's CUDA primary context and Python process.
+        in_process_bytes = _SMALL_INTEGRATED_WORKER_DEVICE_BYTES
+        return CompilerResources(1, available, 1, in_process_bytes, headroom, in_process_bytes)
     if (available - headroom < max_workers * worker_bytes if shared
             else free - headroom_bytes < max_workers * device_bytes):
         torch.cuda.empty_cache()
@@ -206,7 +233,8 @@ class CompilePool:
             workers = allocate_workers([resources], [resources.limit], ["local"])[0]
         if type(workers) is not int or workers < 1:
             raise ValueError("forward compiler pool requires a positive admitted worker count")
-        self.workers = workers
+        self._in_process = bool(_IN_PROCESS_COMPILE_OVERRIDE.get())
+        self.workers = 1 if self._in_process else workers
         # Nested Inductor pools would escape the host's admitted process budget.
         self.options = dict(options, compile_threads=1)
 
@@ -236,14 +264,37 @@ class CompilePool:
         from .kv_codec import snapshot_active_sm_budget
         from .source_identity import current_source_roots
 
+        extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
+        sm_budget = snapshot_active_sm_budget(self.device)
+        if self._in_process:
+            future = Future()
+            try:
+                _compile_forward(
+                    payload,
+                    self.device,
+                    self.options,
+                    str(path),
+                    torch.get_num_threads(),
+                    torch.is_grad_enabled(),
+                    extra_roots,
+                    sm_budget,
+                )
+            except Exception as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(None)
+            finally:
+                torch._dynamo.reset()
+                host_memory.release_unused()
+                if self.device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            return future
         if self.pool is None:
             runtime_patches.apply()
             if os.name == "nt":
                 self.pool = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context("spawn"))
             else:
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
-        extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
-        sm_budget = snapshot_active_sm_budget(self.device)
         return self.pool.submit(_compile_forward, payload, self.device, self.options, str(path),
                                 torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
                                 sm_budget)

@@ -448,6 +448,55 @@ def test_worker_device_bytes_override_and_tuning_growth_bytes_override(monkeypat
     assert compile_pool._default_worker_device_bytes(shared=True) == compile_pool._WORKER_DEVICE_BYTES
 
 
+def test_integrated_headroom_bytes_override(monkeypatch):
+    with pytest.raises(ValueError):
+        with host_memory.integrated_headroom_bytes_override(-1):
+            pass
+    with pytest.raises(ValueError):
+        with host_memory.integrated_headroom_bytes_override(True):  # type: ignore[arg-type]
+            pass
+
+    # None is a no-op and preserves defaults.
+    with host_memory.integrated_headroom_bytes_override(None):
+        assert host_memory._integrated_headroom_bytes() == host_memory._HEADROOM_BYTES
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    # Integrated > 16 GiB (e.g. 121 GiB DGX Spark GB10): default 8 GiB headroom clamps 7 GiB free to 0.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda dev: (7 << 30, 121 << 30))
+    monkeypatch.setattr(compile_pool, "device_memory_info", lambda dev: (7 << 30, 121 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 7 << 30)
+
+    assert host_memory.candidate_scratch_limit("cuda:0", headroom_bytes=1 << 30) == 0
+    with host_memory.integrated_headroom_bytes_override(2 << 30), host_memory.tuning_growth_bytes_override(0):
+        assert host_memory.candidate_scratch_limit("cuda:0", headroom_bytes=1 << 30) == (5 << 30)
+        workers, race = host_memory.tuning_limits("cuda:0", 4, headroom_bytes=1 << 30)
+        assert workers >= 1 and race == (5 << 30) // 4
+        with compile_pool.worker_device_bytes_override(256 << 20):
+            res = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30, compile_workers=4)
+            assert res.headroom == (2 << 30)
+            assert compile_pool.allocate_workers([res], [10], ["spark"]) == [1]
+    assert host_memory._integrated_headroom_bytes() == host_memory._HEADROOM_BYTES
+
+    # Small integrated SoC (<= 16 GiB) preserves default 128 MiB unless overridden.
+    os_hd_small_default, _, _ = host_memory._integrated_tuning_budget(8 << 30)
+    assert os_hd_small_default == host_memory._SMALL_INTEGRATED_HEADROOM_BYTES
+    with host_memory.integrated_headroom_bytes_override(512 << 20):
+        os_hd_small_override, _, _ = host_memory._integrated_tuning_budget(8 << 30)
+        assert os_hd_small_override == (512 << 20)
+
+    # Discrete GPU ignores integrated_headroom_bytes_override.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda dev: (12 << 30, 96 << 30))
+    monkeypatch.setattr(compile_pool, "device_memory_info", lambda dev: (12 << 30, 96 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 128 << 30)
+    with host_memory.integrated_headroom_bytes_override(2 << 30):
+        assert host_memory.candidate_scratch_limit("cuda:0", headroom_bytes=1 << 30) == (10 << 30)
+        res_disc = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30, compile_workers=4)
+        assert res_disc.headroom == host_memory._HEADROOM_BYTES
+
+
 def test_graph_instantiation_flags_validation_merge_and_roundtrip(monkeypatch):
     class _FakeGraph:
         def __init__(self, template=1234, executable=5678):
@@ -1006,3 +1055,69 @@ def test_trial_graph_pool_cuda_blocks_and_resumes_cublas_workspace_clear():
 )
 def test_export_model_cuda_marks_warmup_pool_zero_ranges(tmp_path):
     _run_isolated_cuda_helper("_check_export_model_warmup_pool_cuda", str(tmp_path))
+
+
+def test_in_process_compile_override_validation_and_execution(monkeypatch, tmp_path):
+    assert compile_pool._IN_PROCESS_COMPILE_OVERRIDE.get() is None
+    for bad in (1, 0, "true"):
+        with pytest.raises(ValueError, match="None or a boolean"):
+            with compile_pool.in_process_compile_override(bad):  # type: ignore[arg-type]
+                pass
+    with compile_pool.in_process_compile_override(None):
+        assert compile_pool._IN_PROCESS_COMPILE_OVERRIDE.get() is None
+    with compile_pool.in_process_compile_override(True):
+        assert compile_pool._IN_PROCESS_COMPILE_OVERRIDE.get() is True
+        with compile_pool.in_process_compile_override(False):
+            assert compile_pool._IN_PROCESS_COMPILE_OVERRIDE.get() is False
+        assert compile_pool._IN_PROCESS_COMPILE_OVERRIDE.get() is True
+    assert compile_pool._IN_PROCESS_COMPILE_OVERRIDE.get() is None
+
+    import torch._inductor.compile_worker.subproc_pool as subproc_mod
+
+    monkeypatch.setattr(
+        subproc_mod,
+        "SubprocPool",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("SubprocPool must not be created")),
+    )
+    monkeypatch.setattr(
+        compile_pool,
+        "ProcessPoolExecutor",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ProcessPoolExecutor must not be created")),
+    )
+    calls = []
+
+    def fake_compile(payload, device, options, path, num_threads, grad_enabled, extra_roots, sm_budget):
+        calls.append((payload, device, options, path))
+
+    monkeypatch.setattr(compile_pool, "_compile_forward", fake_compile)
+    out = tmp_path / "artifact.pt"
+    with compile_pool.in_process_compile_override(True):
+        with compile_pool.CompilePool("cpu", workers=4) as pool:
+            assert pool.workers == 1
+            fut = pool.submit_payload(b"ok", out)
+            assert fut.done()
+            assert fut.result() is None
+            assert pool.pool is None
+    assert calls == [(b"ok", torch.device("cpu"), calls[0][2], str(out))]
+
+    def failing_compile(*args):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(compile_pool, "_compile_forward", failing_compile)
+    with compile_pool.in_process_compile_override(True):
+        with compile_pool.CompilePool("cpu", workers=2) as pool:
+            fut = pool.submit_payload(b"bad", out)
+            assert fut.done()
+            with pytest.raises(RuntimeError, match="boom"):
+                fut.result()
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (3294 << 20, 123 << 30))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(compile_pool.host_memory, "available_bytes", lambda: 3294 << 20)
+    with (
+        host_memory.integrated_headroom_bytes_override(1024 << 20),
+        compile_pool.in_process_compile_override(True),
+    ):
+        res = compile_pool.compiler_resources(torch.device("cuda:0"), headroom_bytes=1024 << 20, compile_workers=1)
+        assert (res.capacity, res.limit, res.min_worker_bytes) == (1, 1, 256 << 20)
+        assert compile_pool.allocate_workers([res], [8], ["spark0"]) == [1]
