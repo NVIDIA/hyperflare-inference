@@ -1003,7 +1003,7 @@ fn collect_tuning_exclusive_stateless_modules(
             early_modules.contains(module.name.as_str())
                 && !retained_modules.contains(module.name.as_str())
                 && module.globals.is_empty()
-                && module.name != crate::queued_copy::MODULE_NAME
+                && !crate::queued_copy::is_module_name(&module.name)
                 && codec_gpu_module != Some(module.name.as_str())
         })
         .map(|module| module.name.clone())
@@ -2572,7 +2572,7 @@ impl NativeResources {
                 if self.unloaded_early_modules.contains(&module.name) {
                     let still_needed = active_surviving_modules.contains(module.name.as_str())
                         || !module.globals.is_empty()
-                        || module.name == crate::queued_copy::MODULE_NAME;
+                        || crate::queued_copy::is_module_name(&module.name);
                     if !still_needed {
                         phase.advance(1);
                         continue;

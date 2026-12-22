@@ -44,15 +44,24 @@ def test_rank_bundle_keeps_its_recipe_architectures_after_capture():
 
     with capture_capabilities(SUPPORTED_CAPABILITIES):
         ordinary = bundle()
+        with capture_capabilities(((8, 0), (8, 6))):
+            ampere = bundle()
         with capture_capabilities(((8, 9),)):
             ada = bundle()
         another = bundle()
     for prepared in (ordinary, another):
-        with pytest.raises(ValueError, match="CUDA device 0 is SM89"):
-            prepared._validate_device((8, 9))
+        for capability, label in (((8, 0), "SM80"), ((8, 6), "SM86"), ((8, 9), "SM89")):
+            with pytest.raises(ValueError, match=f"CUDA device 0 is {label}"):
+                prepared._validate_device(capability)
+    ampere._validate_device((8, 0))
+    ampere._validate_device((8, 6))
+    for capability, label in (((8, 9), "SM89"), ((12, 0), "SM120")):
+        with pytest.raises(ValueError, match=f"CUDA device 0 is {label}"):
+            ampere._validate_device(capability)
     ada._validate_device((8, 9))
-    with pytest.raises(ValueError, match="CUDA device 0 is SM120"):
-        ada._validate_device((12, 0))
+    for capability, label in (((8, 0), "SM80"), ((8, 6), "SM86"), ((12, 0), "SM120")):
+        with pytest.raises(ValueError, match=f"CUDA device 0 is {label}"):
+            ada._validate_device(capability)
 
 
 def test_registration_metadata_is_copied_and_read_only():

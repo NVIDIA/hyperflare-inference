@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 .version 8.0
-.target sm_89
+.target sm_80
 .address_size 64
 
 // The host publishes mapped staging bytes before submitting this grid-stride copy.

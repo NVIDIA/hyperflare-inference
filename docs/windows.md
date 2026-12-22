@@ -13,9 +13,10 @@ host-architecture Microsoft Visual C++ Redistributable; release `flare.exe`
 binaries link the static C runtime (`+crt-static`), and the desktop client
 bundles its runtime files.
 
-On WDDM SM89 devices with one copy engine, expert offload uses two queued-frame
-kernels from the signed model core. Export the SM89 offload deployment with
-Ignition on a CUDA preparation host. The same core can serve on Linux and Windows.
+On WDDM discrete Ampere and Ada devices (`SM80`, `SM86`, and `SM89`) with one
+copy engine, expert offload uses two queued-frame kernels from the signed model
+core. Export the offload deployment with Ignition on a CUDA preparation host.
+The same core can serve on Linux and Windows.
 
 ## Build from Linux
 
@@ -140,15 +141,17 @@ the pool size to the core. A zero-byte host pool serves from disk.
 An explicit `--pool-ram` uses the configured limit and surfaces a registration
 failure at the attempted size.
 
-### Queued uploads on discrete Ada GPUs
+### Queued uploads on discrete Ampere and Ada GPUs
 
-When an SM89 WDDM adapter reports one asynchronous copy engine and the rank has
-expert offload enabled, a queued frame uploads request inputs and embedding rows
-from mapped host staging with CUDA kernels. One GPU thread waits for the host
-reader to publish the exact staging generation before the row copy runs. This
-keeps the copy engine available for the preceding frame's expert transfers
-while both model graphs are queued. On these ranks Flare reads completion
-records in mapped host memory after the frame's return event completes.
+When an `SM80`, `SM86`, or `SM89` WDDM adapter reports one asynchronous copy
+engine and the rank has expert offload enabled, a queued frame uploads request
+inputs and embedding rows from mapped host staging with CUDA kernels from the
+`queued_upload` module (cores exported with the `queued_upload_sm89` module
+name remain supported). One GPU thread waits for the host reader to publish the
+exact staging generation before the row copy runs. This keeps the copy engine
+available for the preceding frame's expert transfers while both model graphs
+are queued. On these ranks Flare reads completion records in mapped host memory
+after the frame's return event completes.
 
 ### Unified memory, WDDM commit limit, and virtual addresses
 

@@ -1342,7 +1342,7 @@ impl GraphExecutor {
         #[cfg(windows)]
         let queued_copy = match manifest.queued_upload_module {
             Some(module) if manifest.async_transfer_channels != 0
-                && model.is_single_engine_wddm_sm89(manifest.device)? =>
+                && model.is_single_engine_wddm_sm8x(manifest.device)? =>
             {
                 // The signed rank owns the module until the executor drains both frames.
                 Some(crate::queued_copy::QueuedCopy::resolve(|name| unsafe {
