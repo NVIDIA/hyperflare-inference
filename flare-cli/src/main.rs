@@ -209,10 +209,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 Some(cli::AgentCommand::Pair {
                     hosts,
                     code,
+                    accept_mdns,
                     agents_file,
                     controller_key,
                 }) => agent_client::Client::open(agents_file.as_deref(), controller_key.as_deref())
-                    .and_then(|mut client| client.pair(&hosts, code.as_deref())),
+                    .and_then(|mut client| {
+                        client.pair_with_options(&hosts, code.as_deref(), accept_mdns)
+                    }),
                 Some(cli::AgentCommand::Reset) => orbit::agent::reset(),
             }
             .map_err(|e| e.to_string())?;
@@ -915,7 +918,11 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
     let mut controller =
         orbit::controller::Controller::open(args.orbit_file.as_deref(), args.key_file.as_deref())?;
     match args.command {
-        cli::OrbitCommand::Pair { hosts, code } => controller.pair(&hosts, code.as_deref()),
+        cli::OrbitCommand::Pair {
+            hosts,
+            code,
+            accept_mdns,
+        } => controller.pair_with_options(&hosts, code.as_deref(), accept_mdns),
         cli::OrbitCommand::Controllers {
             command: cli::ControllersCommand::Add { name, key },
         } => controller.controllers_add(&name, &key),

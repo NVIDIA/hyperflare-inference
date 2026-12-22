@@ -512,6 +512,9 @@ pub enum AgentCommand {
         hosts: Vec<String>,
         #[arg(long, value_name = "CODE")]
         code: Option<String>,
+        /// Allow pairing an mDNS-discovered host without a join code or interactive confirmation.
+        #[arg(long)]
+        accept_mdns: bool,
         #[arg(long, value_name = "PATH")]
         agents_file: Option<PathBuf>,
         #[arg(long, value_name = "PATH")]
@@ -520,7 +523,7 @@ pub enum AgentCommand {
     /// Install and restart this host's agent service, and prepare controller pairing.
     Install {
         /// One-time code a controller presents to pair.
-        #[arg(long, value_name = "CODE")]
+        #[arg(long, value_name = "CODE", conflicts_with = "accept_first")]
         join_code: Option<String>,
         /// Pair the first controller that connects, without a code.
         #[arg(long)]
@@ -567,6 +570,9 @@ pub enum OrbitCommand {
         /// The join code shown when the agent was installed.
         #[arg(long, value_name = "CODE")]
         code: Option<String>,
+        /// Allow pairing an mDNS-discovered host without a join code or interactive confirmation.
+        #[arg(long)]
+        accept_mdns: bool,
     },
     /// Manage the controllers a paired agent trusts.
     Controllers {
@@ -4127,5 +4133,67 @@ mod cache_cli_tests {
         };
         let strings: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(strings, vec!["--url", "http://127.0.0.1:8000"]);
+    }
+
+    #[test]
+    fn pair_accept_mdns_parses_on_agent_and_orbit_subcommands() {
+        let Command::Agent(AgentArgs {
+            command:
+                Some(AgentCommand::Pair {
+                    hosts,
+                    code,
+                    accept_mdns,
+                    ..
+                }),
+            ..
+        }) = Cli::try_parse_from(["flare", "agent", "pair", "spark-1", "--accept-mdns"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected agent pair command");
+        };
+        assert_eq!(hosts, ["spark-1"]);
+        assert_eq!(code, None);
+        assert!(accept_mdns);
+
+        let Command::Agent(AgentArgs {
+            command: Some(AgentCommand::Pair { accept_mdns, .. }),
+            ..
+        }) = Cli::try_parse_from(["flare", "agent", "pair", "spark-1"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected agent pair command");
+        };
+        assert!(!accept_mdns);
+
+        let Command::Orbit(OrbitArgs {
+            command:
+                OrbitCommand::Pair {
+                    hosts,
+                    code,
+                    accept_mdns,
+                },
+            ..
+        }) = Cli::try_parse_from(["flare", "orbit", "pair", "spark-2", "--accept-mdns"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected orbit pair command");
+        };
+        assert_eq!(hosts, ["spark-2"]);
+        assert_eq!(code, None);
+        assert!(accept_mdns);
+
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Pair { accept_mdns, .. },
+            ..
+        }) = Cli::try_parse_from(["flare", "orbit", "pair", "spark-2"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected orbit pair command");
+        };
+        assert!(!accept_mdns);
     }
 }

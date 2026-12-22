@@ -825,6 +825,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "if-addrs",
  "libc",
  "libloading",
  "log",

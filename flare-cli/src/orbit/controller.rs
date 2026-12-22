@@ -8463,7 +8463,7 @@ mod tests {
             rails: String::new(),
         };
         let err = controller
-            .pair_with_discovered(&["spark-alpha".to_owned()], None, &[spoofed])
+            .pair_with_discovered_options(&["spark-alpha".to_owned()], None, &[spoofed], true)
             .unwrap_err()
             .to_string();
         assert!(
@@ -8483,7 +8483,7 @@ mod tests {
             rails: String::new(),
         };
         controller
-            .pair_with_discovered(&["spark-alpha".to_owned()], None, &[legitimate])
+            .pair_with_discovered_options(&["spark-alpha".to_owned()], None, &[legitimate], true)
             .unwrap();
         let saved = Orbit::load(&orbit_path).unwrap();
         assert_eq!(saved.node.len(), 1);

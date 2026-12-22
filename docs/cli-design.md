@@ -79,9 +79,10 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 - Trust & model cache: `trust revoke`, `models` (`list`, `inspect`, `download`
   aliasing `flare download`, `downloads`, `select`, `remove`, `gc`);
   `--core-cache` accepts aliases `--model-cache` and `--package-cache`.
-- Multi-host (Unix only; Windows rejects them): `agent` (`install`, `pair`,
+- Multi-host (Unix only; Windows rejects them): `agent` (`install` with
+  mutually exclusive `--join-code` / `--accept-first`, `pair [--accept-mdns]`,
   `reset`; `--no-mdns` suppresses `_flare-agent._tcp.local.` broadcast), `orbit`
-  (`discover`, `pair`, `controllers`, `check`, `prepare`, `apply`, `status`,
+  (`discover`, `pair [--accept-mdns]`, `controllers`, `check`, `prepare`, `apply`, `status`,
   `run`, `attach`, `stop`, `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`,
   `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
   [Orbit](orbit.md).

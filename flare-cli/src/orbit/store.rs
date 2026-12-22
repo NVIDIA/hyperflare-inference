@@ -81,6 +81,14 @@ pub(crate) fn atomic_write_private(
     write_result
 }
 
+fn remove_if_exists(path: &Path) -> Result<(), Failure> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl AgentDir {
     pub fn default_root() -> PathBuf {
         home().join(".config/flare/agent")
@@ -128,11 +136,7 @@ impl AgentDir {
 
     pub fn reset(&self) -> Result<(), Failure> {
         for name in ["controllers.toml", "join-code", "accept-first"] {
-            match fs::remove_file(self.root.join(name)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            remove_if_exists(&self.root.join(name))?;
         }
         Ok(())
     }
@@ -162,15 +166,15 @@ impl AgentDir {
             expires: expires.parse()?,
         };
         if now() > code.expires {
-            let _ = fs::remove_file(&path);
+            remove_if_exists(&path)?;
+            self.clear_accept_first()?;
             return Ok(None);
         }
         Ok(Some(code))
     }
 
     pub fn consume_join_code(&self) -> Result<(), Failure> {
-        let _ = fs::remove_file(self.root.join("join-code"));
-        Ok(())
+        remove_if_exists(&self.root.join("join-code"))
     }
 
     pub fn set_accept_first(&self) -> Result<(), Failure> {
@@ -181,8 +185,8 @@ impl AgentDir {
         self.root.join("accept-first").is_file()
     }
 
-    pub fn clear_accept_first(&self) {
-        let _ = fs::remove_file(self.root.join("accept-first"));
+    pub fn clear_accept_first(&self) -> Result<(), Failure> {
+        remove_if_exists(&self.root.join("accept-first"))
     }
 }
 

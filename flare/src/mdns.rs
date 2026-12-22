@@ -18,7 +18,7 @@ use mdns_sd::{
     ServiceEvent, ServiceInfo, UnregisterStatus,
 };
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -587,29 +587,414 @@ impl Drop for AgentAdvertisement {
     }
 }
 
-fn preferred_address(service: &ResolvedService) -> Option<IpAddr> {
-    let mut fallback = None;
-    for addr in &service.addresses {
-        let ip = addr.to_ip_addr();
-        if ip.is_loopback() {
-            continue;
+/// Local non-loopback interface subnet derived from interface address and netmask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalSubnet {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl LocalSubnet {
+    #[cfg(any(unix, windows, test))]
+    fn from_v4_netmask(addr: Ipv4Addr, netmask: Ipv4Addr) -> Option<Self> {
+        if addr.is_loopback() || addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast()
+        {
+            return None;
         }
-        if ip.is_ipv4() {
-            return Some(ip);
+        let mask = u32::from(netmask);
+        if mask == 0 || mask.leading_ones() + mask.trailing_zeros() != 32 {
+            return None;
         }
-        if fallback.is_none() {
-            fallback = Some(ip);
+        Some(Self::V4 {
+            network: u32::from(addr) & mask,
+            mask,
+        })
+    }
+
+    #[cfg(any(unix, windows, test))]
+    fn from_v6_netmask(addr: Ipv6Addr, netmask: Ipv6Addr) -> Option<Self> {
+        if addr.to_ipv4_mapped().is_some()
+            || addr.is_loopback()
+            || addr.is_unspecified()
+            || addr.is_multicast()
+            || addr.is_unicast_link_local()
+        {
+            return None;
+        }
+        let mask = u128::from(netmask);
+        if mask == 0 || mask.leading_ones() + mask.trailing_zeros() != 128 {
+            return None;
+        }
+        Some(Self::V6 {
+            network: u128::from(addr) & mask,
+            mask,
+        })
+    }
+
+    #[cfg(any(windows, test))]
+    fn mask_from_v4_prefix(prefix: u8) -> Option<Ipv4Addr> {
+        if prefix == 0 || prefix > 32 {
+            return None;
+        }
+        Some(Ipv4Addr::from(u32::MAX << (32 - u32::from(prefix))))
+    }
+
+    #[cfg(any(windows, test))]
+    fn mask_from_v6_prefix(prefix: u8) -> Option<Ipv6Addr> {
+        if prefix == 0 || prefix > 128 {
+            return None;
+        }
+        Some(Ipv6Addr::from(u128::MAX << (128 - u32::from(prefix))))
+    }
+
+    #[cfg(test)]
+    fn v4_cidr(addr: Ipv4Addr, prefix: u32) -> Self {
+        let mask = u8::try_from(prefix)
+            .ok()
+            .and_then(Self::mask_from_v4_prefix)
+            .map(u32::from)
+            .unwrap_or(0);
+        Self::V4 {
+            network: u32::from(addr) & mask,
+            mask,
         }
     }
-    fallback
+
+    #[cfg(test)]
+    fn v6_cidr(addr: Ipv6Addr, prefix: u32) -> Self {
+        let mask = u8::try_from(prefix)
+            .ok()
+            .and_then(Self::mask_from_v6_prefix)
+            .map(u128::from)
+            .unwrap_or(0);
+        Self::V6 {
+            network: u128::from(addr) & mask,
+            mask,
+        }
+    }
+}
+
+/// Returns whether `ip` is a valid non-loopback, non-unspecified, non-multicast,
+/// non-unscoped-IPv6-link-local address belonging to at least one local subnet in `subnets`.
+pub(crate) fn is_local_subnet_address(ip: IpAddr, subnets: &[LocalSubnet]) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_broadcast() {
+                return false;
+            }
+            let addr = u32::from(v4);
+            subnets.iter().any(|subnet| match subnet {
+                LocalSubnet::V4 { network, mask } => {
+                    if *mask == 0 || (addr & *mask) != *network {
+                        return false;
+                    }
+                    let host_mask = !*mask;
+                    if host_mask > 1 && (addr == *network || addr == (*network | host_mask)) {
+                        return false;
+                    }
+                    true
+                }
+                LocalSubnet::V6 { .. } => false,
+            })
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unicast_link_local() {
+                return false;
+            }
+            let addr = u128::from(v6);
+            subnets.iter().any(|subnet| match subnet {
+                LocalSubnet::V6 { network, mask } => *mask != 0 && (addr & *mask) == *network,
+                LocalSubnet::V4 { .. } => false,
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+struct IfAddrs(*mut libc::ifaddrs);
+
+#[cfg(unix)]
+impl Drop for IfAddrs {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `libc::getifaddrs` and is freed once on drop.
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+unsafe fn read_interface_v4(
+    addr: *const libc::sockaddr,
+    netmask: *const libc::sockaddr,
+) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    // SAFETY: Caller guarantees `addr` and `netmask` are non-null `sockaddr` pointers.
+    let mask_family = unsafe { std::ptr::addr_of!((*netmask).sa_family).read_unaligned() } as i32;
+    if mask_family != libc::AF_INET {
+        return None;
+    }
+    // SAFETY: Both pointers have `sa_family == AF_INET`, so each holds a `libc::sockaddr_in`.
+    let addr_in = unsafe { std::ptr::read_unaligned(addr.cast::<libc::sockaddr_in>()) };
+    let mask_in = unsafe { std::ptr::read_unaligned(netmask.cast::<libc::sockaddr_in>()) };
+    Some((
+        Ipv4Addr::from(u32::from_be(addr_in.sin_addr.s_addr)),
+        Ipv4Addr::from(u32::from_be(mask_in.sin_addr.s_addr)),
+    ))
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+unsafe fn read_interface_v6(
+    addr: *const libc::sockaddr,
+    netmask: *const libc::sockaddr,
+) -> Option<(Ipv6Addr, Ipv6Addr)> {
+    // SAFETY: Caller guarantees `addr` and `netmask` are non-null `sockaddr` pointers.
+    let mask_family = unsafe { std::ptr::addr_of!((*netmask).sa_family).read_unaligned() } as i32;
+    if mask_family != libc::AF_INET6 {
+        return None;
+    }
+    // SAFETY: Both pointers have `sa_family == AF_INET6`, so each holds a `libc::sockaddr_in6`.
+    let addr_in6 = unsafe { std::ptr::read_unaligned(addr.cast::<libc::sockaddr_in6>()) };
+    let mask_in6 = unsafe { std::ptr::read_unaligned(netmask.cast::<libc::sockaddr_in6>()) };
+    Some((
+        Ipv6Addr::from(addr_in6.sin6_addr.s6_addr),
+        Ipv6Addr::from(mask_in6.sin6_addr.s6_addr),
+    ))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+unsafe fn read_bsd_netmask_bytes<const N: usize>(
+    netmask: *const libc::sockaddr,
+    expected_family: i32,
+    addr_offset: usize,
+) -> Option<[u8; N]> {
+    // SAFETY: Caller guarantees `netmask` is non-null and points to a BSD `sockaddr` header.
+    let sa_len = unsafe { std::ptr::addr_of!((*netmask).sa_len).read_unaligned() } as usize;
+    if sa_len <= addr_offset {
+        return None;
+    }
+    let sa_family = unsafe { std::ptr::addr_of!((*netmask).sa_family).read_unaligned() } as i32;
+    if sa_family != 0 && sa_family != expected_family {
+        return None;
+    }
+    let available = (sa_len - addr_offset).min(N);
+    let mut bytes = [0u8; N];
+    // SAFETY: `sa_len > addr_offset` ensures `available` bytes exist at `netmask + addr_offset`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            netmask.cast::<u8>().add(addr_offset),
+            bytes.as_mut_ptr(),
+            available,
+        );
+    }
+    Some(bytes)
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+unsafe fn read_interface_v4(
+    addr: *const libc::sockaddr,
+    netmask: *const libc::sockaddr,
+) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    // SAFETY: Caller guarantees `addr` is non-null and points to an `AF_INET` BSD `sockaddr`.
+    let addr_len = unsafe { std::ptr::addr_of!((*addr).sa_len).read_unaligned() } as usize;
+    if addr_len < std::mem::size_of::<libc::sockaddr_in>() {
+        return None;
+    }
+    let mask_bytes = unsafe {
+        read_bsd_netmask_bytes::<4>(
+            netmask,
+            libc::AF_INET,
+            std::mem::offset_of!(libc::sockaddr_in, sin_addr),
+        )?
+    };
+    // SAFETY: `addr_len >= size_of::<sockaddr_in>()` and `sa_family == AF_INET`.
+    let addr_in = unsafe { std::ptr::read_unaligned(addr.cast::<libc::sockaddr_in>()) };
+    Some((
+        Ipv4Addr::from(u32::from_be(addr_in.sin_addr.s_addr)),
+        Ipv4Addr::from(mask_bytes),
+    ))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+unsafe fn read_interface_v6(
+    addr: *const libc::sockaddr,
+    netmask: *const libc::sockaddr,
+) -> Option<(Ipv6Addr, Ipv6Addr)> {
+    // SAFETY: Caller guarantees `addr` is non-null and points to an `AF_INET6` BSD `sockaddr`.
+    let addr_len = unsafe { std::ptr::addr_of!((*addr).sa_len).read_unaligned() } as usize;
+    if addr_len < std::mem::size_of::<libc::sockaddr_in6>() {
+        return None;
+    }
+    let mask_bytes = unsafe {
+        read_bsd_netmask_bytes::<16>(
+            netmask,
+            libc::AF_INET6,
+            std::mem::offset_of!(libc::sockaddr_in6, sin6_addr),
+        )?
+    };
+    // SAFETY: `addr_len >= size_of::<sockaddr_in6>()` and `sa_family == AF_INET6`.
+    let addr_in6 = unsafe { std::ptr::read_unaligned(addr.cast::<libc::sockaddr_in6>()) };
+    Some((
+        Ipv6Addr::from(addr_in6.sin6_addr.s6_addr),
+        Ipv6Addr::from(mask_bytes),
+    ))
+}
+
+#[cfg(unix)]
+fn local_interface_subnets() -> Vec<LocalSubnet> {
+    let mut raw: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` allocates a linked list of interface addresses and stores its head in `raw`.
+    if unsafe { libc::getifaddrs(&mut raw) } != 0 || raw.is_null() {
+        return Vec::new();
+    }
+    let guard = IfAddrs(raw);
+    let mut subnets = Vec::new();
+    let mut cursor = guard.0;
+    while !cursor.is_null() {
+        // SAFETY: `cursor` traverses the null-terminated list allocated by `getifaddrs`.
+        let ifa = unsafe { &*cursor };
+        cursor = ifa.ifa_next;
+        let flags = ifa.ifa_flags as u32;
+        if (flags & libc::IFF_UP as u32) == 0 || (flags & libc::IFF_LOOPBACK as u32) != 0 {
+            continue;
+        }
+        if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_addr` is non-null and begins with `sa_family`.
+        let family = unsafe { std::ptr::addr_of!((*ifa.ifa_addr).sa_family).read_unaligned() } as i32;
+        match family {
+            libc::AF_INET => {
+                // SAFETY: `ifa_addr` and `ifa_netmask` are non-null and `family == AF_INET`.
+                if let Some((ip, netmask)) =
+                    unsafe { read_interface_v4(ifa.ifa_addr, ifa.ifa_netmask) }
+                    && let Some(subnet) = LocalSubnet::from_v4_netmask(ip, netmask)
+                {
+                    subnets.push(subnet);
+                }
+            }
+            libc::AF_INET6 => {
+                // SAFETY: `ifa_addr` and `ifa_netmask` are non-null and `family == AF_INET6`.
+                if let Some((ip, netmask)) =
+                    unsafe { read_interface_v6(ifa.ifa_addr, ifa.ifa_netmask) }
+                    && let Some(subnet) = LocalSubnet::from_v6_netmask(ip, netmask)
+                {
+                    subnets.push(subnet);
+                }
+            }
+            _ => {}
+        }
+    }
+    subnets
+}
+
+#[cfg(windows)]
+fn local_interface_subnets() -> Vec<LocalSubnet> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut subnets = Vec::new();
+    for iface in interfaces {
+        if !iface.is_oper_up() || iface.is_loopback() {
+            continue;
+        }
+        match iface.addr {
+            if_addrs::IfAddr::V4(v4) => {
+                let subnet = LocalSubnet::mask_from_v4_prefix(v4.prefixlen)
+                    .and_then(|mask| LocalSubnet::from_v4_netmask(v4.ip, mask))
+                    .or_else(|| LocalSubnet::from_v4_netmask(v4.ip, v4.netmask));
+                if let Some(subnet) = subnet {
+                    subnets.push(subnet);
+                }
+            }
+            if_addrs::IfAddr::V6(v6) => {
+                let subnet = LocalSubnet::mask_from_v6_prefix(v6.prefixlen)
+                    .and_then(|mask| LocalSubnet::from_v6_netmask(v6.ip, mask))
+                    .or_else(|| LocalSubnet::from_v6_netmask(v6.ip, v6.netmask));
+                if let Some(subnet) = subnet {
+                    subnets.push(subnet);
+                }
+            }
+        }
+    }
+    subnets
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_interface_subnets() -> Vec<LocalSubnet> {
+    Vec::new()
+}
+
+fn preferred_address_for_subnets(
+    addresses: impl IntoIterator<Item = IpAddr>,
+    subnets: &[LocalSubnet],
+) -> Option<IpAddr> {
+    let mut candidates: Vec<IpAddr> = addresses
+        .into_iter()
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| is_local_subnet_address(*ip, subnets))
+        .collect();
+    candidates.sort();
+    candidates
+        .iter()
+        .copied()
+        .find(IpAddr::is_ipv4)
+        .or_else(|| candidates.first().copied())
+}
+
+fn preferred_address(service: &ResolvedService, subnets: &[LocalSubnet]) -> Option<IpAddr> {
+    preferred_address_for_subnets(
+        service.addresses.iter().map(|addr| addr.to_ip_addr()),
+        subnets,
+    )
 }
 
 /// Browse `_flare-agent._tcp.local.` for `timeout` and return resolved agents sorted by name and
-/// address.
+/// address. Discovered addresses are filtered to local interface subnets.
 pub fn discover_agents(timeout: Duration) -> Result<Vec<DiscoveredAgent>, String> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| "discovery timeout exceeds maximum representable duration".to_owned())?;
+    let subnets = local_interface_subnets();
     let daemon = ServiceDaemon::new().map_err(|error| error.to_string())?;
     let receiver = daemon
         .browse(AGENT_SERVICE_TYPE)
@@ -621,7 +1006,7 @@ pub fn discover_agents(timeout: Duration) -> Result<Vec<DiscoveredAgent>, String
         }
         match receiver.recv_timeout(remaining) {
             Ok(ServiceEvent::ServiceResolved(service)) => {
-                let Some(ip) = preferred_address(&service) else {
+                let Some(ip) = preferred_address(&service, &subnets) else {
                     continue;
                 };
                 let socket = SocketAddr::new(ip, service.port);
@@ -1159,5 +1544,237 @@ mod tests {
             audio: None,
         });
         assert_eq!(protocols_for_capabilities(&nv12).as_deref(), Some("videos"));
+    }
+
+    #[test]
+    fn subnet_filter_accepts_local_cidrs_and_rejects_off_subnet_or_special_addresses() {
+        let subnets = vec![
+            LocalSubnet::v4_cidr(Ipv4Addr::new(192, 168, 10, 5), 24),
+            LocalSubnet::v6_cidr(Ipv6Addr::new(0xfd00, 0x1, 0, 0, 0, 0, 0, 0x10), 64),
+        ];
+
+        // On-subnet IPv4 and IPv6 addresses match.
+        assert!(is_local_subnet_address(
+            "192.168.10.42".parse().unwrap(),
+            &subnets
+        ));
+        assert!(is_local_subnet_address(
+            "fd00:1::99".parse().unwrap(),
+            &subnets
+        ));
+        // IPv4-mapped IPv6 canonicalizes to IPv4 before matching.
+        assert!(is_local_subnet_address(
+            "::ffff:192.168.10.42".parse().unwrap(),
+            &subnets
+        ));
+
+        // IPv4 network and subnet-directed broadcast addresses are rejected on /24,
+        // while off-subnet, link-local, loopback, unspecified, multicast, and broadcast fail.
+        for rejected in [
+            "192.168.10.0",
+            "192.168.10.255",
+            "::ffff:192.168.10.0",
+            "::ffff:192.168.10.255",
+            "8.8.8.8",
+            "192.168.11.1",
+            "10.0.0.1",
+            "2001:db8::1",
+            "fd00:2::1",
+            "fe80::1",
+            "fe80::1234",
+            "::ffff:8.8.8.8",
+            "::ffff:192.168.11.1",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.251",
+            "ff02::fb",
+            "255.255.255.255",
+        ] {
+            assert!(
+                !is_local_subnet_address(rejected.parse().unwrap(), &subnets),
+                "expected rejection for {rejected}"
+            );
+        }
+
+        // Unscoped IPv6 link-local is rejected even if present in synthetic subnets.
+        let link_local_subnet = vec![LocalSubnet::v6_cidr("fe80::1".parse().unwrap(), 64)];
+        assert!(!is_local_subnet_address(
+            "fe80::1".parse().unwrap(),
+            &link_local_subnet
+        ));
+        assert!(
+            LocalSubnet::from_v6_netmask(
+                "fe80::1".parse().unwrap(),
+                "ffff:ffff:ffff:ffff::".parse().unwrap(),
+            )
+            .is_none()
+        );
+
+        // Point-to-point /31 and host /32 routes remain accepted.
+        let p2p_and_host = vec![
+            LocalSubnet::v4_cidr(Ipv4Addr::new(10, 0, 0, 0), 31),
+            LocalSubnet::v4_cidr(Ipv4Addr::new(10, 0, 1, 7), 32),
+        ];
+        assert!(is_local_subnet_address(
+            "10.0.0.0".parse().unwrap(),
+            &p2p_and_host
+        ));
+        assert!(is_local_subnet_address(
+            "10.0.0.1".parse().unwrap(),
+            &p2p_and_host
+        ));
+        assert!(!is_local_subnet_address(
+            "10.0.0.2".parse().unwrap(),
+            &p2p_and_host
+        ));
+        assert!(is_local_subnet_address(
+            "10.0.1.7".parse().unwrap(),
+            &p2p_and_host
+        ));
+        assert!(!is_local_subnet_address(
+            "10.0.1.8".parse().unwrap(),
+            &p2p_and_host
+        ));
+
+        // Empty subnet list fails closed on all addresses.
+        assert!(!is_local_subnet_address(
+            "192.168.10.42".parse().unwrap(),
+            &[]
+        ));
+        assert!(!is_local_subnet_address("fe80::1".parse().unwrap(), &[]));
+
+        // Valid contiguous netmasks succeed while zero and non-contiguous netmasks are rejected.
+        assert!(
+            LocalSubnet::from_v4_netmask(
+                Ipv4Addr::new(192, 168, 10, 5),
+                Ipv4Addr::new(255, 255, 255, 0)
+            )
+            .is_some()
+        );
+        assert!(
+            LocalSubnet::from_v4_netmask(
+                Ipv4Addr::new(192, 168, 10, 5),
+                Ipv4Addr::new(255, 255, 128, 0)
+            )
+            .is_some()
+        );
+        assert!(
+            LocalSubnet::from_v6_netmask(
+                Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1),
+                Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0)
+            )
+            .is_some()
+        );
+        for bad_v4_mask in [
+            Ipv4Addr::new(0, 0, 0, 0),
+            Ipv4Addr::new(0, 0, 0, 1),
+            Ipv4Addr::new(255, 0, 255, 0),
+            Ipv4Addr::new(255, 255, 1, 0),
+        ] {
+            assert!(
+                LocalSubnet::from_v4_netmask(Ipv4Addr::new(192, 168, 10, 5), bad_v4_mask).is_none(),
+                "expected non-contiguous/zero IPv4 mask rejection for {bad_v4_mask}"
+            );
+        }
+        for bad_v6_mask in [
+            Ipv6Addr::UNSPECIFIED,
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0xffff, 0, 0xffff, 0, 0, 0, 0, 0),
+        ] {
+            assert!(
+                LocalSubnet::from_v6_netmask(
+                    Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1),
+                    bad_v6_mask
+                )
+                .is_none(),
+                "expected non-contiguous/zero IPv6 mask rejection for {bad_v6_mask}"
+            );
+        }
+
+        // Prefix-length to netmask conversion handles boundary prefixes and rejects 0 or overflow.
+        assert_eq!(LocalSubnet::mask_from_v4_prefix(0), None);
+        assert_eq!(LocalSubnet::mask_from_v4_prefix(33), None);
+        assert_eq!(
+            LocalSubnet::mask_from_v4_prefix(1),
+            Some(Ipv4Addr::new(128, 0, 0, 0))
+        );
+        assert_eq!(
+            LocalSubnet::mask_from_v4_prefix(24),
+            Some(Ipv4Addr::new(255, 255, 255, 0))
+        );
+        assert_eq!(
+            LocalSubnet::mask_from_v4_prefix(31),
+            Some(Ipv4Addr::new(255, 255, 255, 254))
+        );
+        assert_eq!(
+            LocalSubnet::mask_from_v4_prefix(32),
+            Some(Ipv4Addr::new(255, 255, 255, 255))
+        );
+        assert_eq!(LocalSubnet::mask_from_v6_prefix(0), None);
+        assert_eq!(LocalSubnet::mask_from_v6_prefix(129), None);
+        assert_eq!(
+            LocalSubnet::mask_from_v6_prefix(64),
+            Some(Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0))
+        );
+        assert_eq!(
+            LocalSubnet::mask_from_v6_prefix(128),
+            Some(Ipv6Addr::from(u128::MAX))
+        );
+    }
+
+    #[test]
+    fn preferred_address_rejects_off_subnet_spoofed_addresses_and_keeps_deterministic_selection() {
+        let subnets = vec![
+            LocalSubnet::v4_cidr(Ipv4Addr::new(10, 20, 0, 1), 24),
+            LocalSubnet::v6_cidr(Ipv6Addr::new(0xfd12, 0, 0, 0, 0, 0, 0, 1), 64),
+        ];
+        let mut service = ServiceInfo::new(
+            AGENT_SERVICE_TYPE,
+            "spoof:29900",
+            "spoof.local.",
+            (),
+            29900,
+            &[] as &[(&str, &str)],
+        )
+        .unwrap()
+        .as_resolved_service();
+        service.addresses = [
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            IpAddr::V4(Ipv4Addr::new(10, 20, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(10, 20, 0, 255)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            "fe80::1".parse().unwrap(),
+        ]
+        .into_iter()
+        .map(mdns_sd::ScopedIp::from)
+        .collect();
+        assert_eq!(preferred_address(&service, &subnets), None);
+
+        // Routable on-subnet IPv6 is selected deterministically over link-local and off-subnet IPs.
+        let local_v6_high: IpAddr = "fd12::99".parse().unwrap();
+        let local_v6_low: IpAddr = "fd12::11".parse().unwrap();
+        service
+            .addresses
+            .insert(mdns_sd::ScopedIp::from(local_v6_high));
+        service
+            .addresses
+            .insert(mdns_sd::ScopedIp::from(local_v6_low));
+        assert_eq!(preferred_address(&service, &subnets), Some(local_v6_low));
+
+        // On-subnet IPv4 takes precedence over on-subnet IPv6 and sorts deterministically.
+        let local_v4_high: IpAddr = "10.20.0.88".parse().unwrap();
+        let local_v4_low: IpAddr = "10.20.0.22".parse().unwrap();
+        service
+            .addresses
+            .insert(mdns_sd::ScopedIp::from(local_v4_high));
+        service
+            .addresses
+            .insert(mdns_sd::ScopedIp::from(local_v4_low));
+        assert_eq!(preferred_address(&service, &subnets), Some(local_v4_low));
     }
 }

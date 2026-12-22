@@ -44,16 +44,21 @@ Pairing authorizes a controller on an unpaired node and records the node in `orb
 
 - **Join code (default):** `agent install` generates 20 random bytes (eight 4-char base32
   groups) and keeps its SHA-256 digest for 24 hours or one pairing (`--join-code CODE` shares
-  one code across hosts). `flare orbit pair HOST... --code CODE` sends
+  one code across hosts). `flare orbit pair HOST... [--code CODE] [--accept-mdns]` sends
   `HMAC-SHA256(key, "controller" || handshake_hash)` in `PAIR`; the node replies with
   `HMAC-SHA256(key, "node" || handshake_hash)` in `OK`, binding proofs to session static keys
   so on-path relays cannot impersonate either side.
 - **Accept first:** `agent install --accept-first` authorizes the first connecting controller
   without a code on trusted networks; it is never default and never clears existing pairings.
+  `--join-code` and `--accept-first` are mutually exclusive, and re-running `agent install`
+  removes any marker from the alternate pairing mode.
 - **Delegation:** An authorized controller adds another via `flare orbit controllers add NAME PUBLIC_KEY`.
 
-`flare agent pair HOST... [--code CODE]` shares the node registry and controller key with
-Orbit for `flare run --hosts` (`--agents-file` and `--controller-key` override defaults).
+`flare agent pair HOST... [--code CODE] [--accept-mdns]` shares the node registry and controller
+key with Orbit for `flare run --hosts` (`--agents-file` and `--controller-key` override defaults).
+Uncoded bare-name pairings resolved over mDNS prompt on stderr for confirmation before connecting
+or writing `orbit.toml`, unless `--accept-mdns` is passed, and fail closed when stdin or stderr is
+not a terminal. Explicit `IP:PORT`, DNS, and `--code` pairings proceed without an mDNS prompt.
 Compare printed fingerprints with host output before trusting a node. APT upgrades replace
 `/usr/bin/flare` only; to upgrade a resident agent and its default serving binary, stop
 running groups and re-run `flare agent install` (re-passing custom `--listen` or
@@ -316,8 +321,12 @@ fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
   binds a non-loopback address (including its default `0.0.0.0:29900`), it multicasts
   `_flare-agent._tcp.local.` on the local link with live TXT fields (`v`, `fp`, `paired`,
   `gpu`, `rails`) unless `--no-mdns` is passed. `flare orbit discover [--timeout N]` browses
-  LAN agents, and `flare orbit pair` verifies advertised fingerprints when resolving mDNS
-  targets.
+  LAN agents and filters discovered addresses to attached local interface subnets (rejecting
+  off-subnet, loopback, unspecified, multicast, broadcast, unscoped `fe80::/10`, and IPv4
+  network/directed-broadcast addresses while preserving `/31` and `/32`). `flare orbit pair`
+  and `flare agent pair` verify advertised fingerprints when resolving mDNS targets and require
+  interactive confirmation or `--accept-mdns` for uncoded bare-name mDNS pairings, failing
+  closed in non-interactive mode.
 - **Fabric check (`flare orbit check`, `FABRIC_CHECK` frame 26):** Plans RoCE routes via
   the same shape and rail count as serving. Ring and chain default to hardware hairpinning
   (2 to 4 ranks); `--roce-proxy` selects CPU relaying (2 to 16 ranks). The check validates the

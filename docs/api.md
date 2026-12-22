@@ -501,8 +501,14 @@ keys:
 
 The agent refreshes the live TXT record after `PAIR` and `CONTROLLERS` updates
 and sends an mDNS goodbye when it exits cleanly. `flare orbit discover` browses
-`_flare-agent._tcp.local.` (default 3 seconds) and `flare orbit pair` resolves
-bare advertised names against discovered fingerprints.
+`_flare-agent._tcp.local.` (default 3 seconds) and filters discovered addresses
+to attached local interface subnets (rejecting off-subnet, loopback,
+unspecified, multicast, broadcast, unscoped `fe80::/10`, and IPv4
+network/directed-broadcast addresses while preserving `/31` and `/32`,
+preferring IPv4 deterministically). `flare orbit pair` and `flare agent pair`
+resolve bare advertised names against discovered fingerprints and require
+interactive terminal confirmation or `--accept-mdns` when pairing an uncoded
+bare name over mDNS, failing closed in non-interactive mode.
 
 ## Conversation and tool semantics
 
