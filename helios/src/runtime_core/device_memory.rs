@@ -21,6 +21,9 @@ const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub struct DeviceCapability {
     pub architecture: [i32; 2],
     pub integrated: bool,
+    /// Whether the device belongs to a Windows host.
+    #[serde(default)]
+    pub windows: bool,
     pub memory: MemorySnapshot,
     /// Multiprocessor count when queried through the CUDA driver; `None` on the pre-context NVML
     /// fast path where NVML does not expose SM count without initializing CUDA.
@@ -186,6 +189,7 @@ impl NativeResources {
             Ok(DeviceCapability {
                 architecture: [major, minor],
                 integrated: integrated != 0,
+                windows: cfg!(windows),
                 memory: MemorySnapshot {
                     free,
                     total: total as u64,
@@ -375,6 +379,7 @@ fn nvml_device_capability(
     let capability = DeviceCapability {
         architecture: [major, minor],
         integrated: false,
+        windows: cfg!(windows),
         memory: MemorySnapshot {
             free: memory.free.min(memory.total),
             total: memory.total,

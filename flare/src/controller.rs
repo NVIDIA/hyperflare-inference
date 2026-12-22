@@ -4052,6 +4052,7 @@ mod download_root_workflow_tests {
         let target = DeviceCapability {
             architecture: [12, 0],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: 31 << 30,
                 total: 32 << 30,

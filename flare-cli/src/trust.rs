@@ -936,6 +936,7 @@ mod tests {
         let single_spark = flare_helios::runtime_core::DeviceCapability {
             architecture: [12, 1],
             integrated: true,
+            windows: false,
             memory: flare_helios::runtime_core::MemorySnapshot {
                 free: 112 << 30,
                 total: 128 << 30,

@@ -377,6 +377,7 @@ pub struct NativeResources {
     execution: Option<protobuf::wire::Execution>,
     // An integrated GPU (GB10) registers host memory without pinning it.
     integrated: bool,
+    rtx_spark: bool,
     // Windows WDDM and devices lacking identity-addressed host registration back MappedHost via CUDA VMM.
     host_vmm: bool,
     events: HashMap<String, Handle>,
@@ -1648,6 +1649,7 @@ impl NativeResources {
                 reservations: vec![],
                 execution: core.execution.clone(),
                 integrated: integrated != 0,
+                rtx_spark: policy::is_rtx_spark(cfg!(windows), integrated != 0, core.architecture),
                 host_vmm,
                 events: HashMap::new(),
                 cache: None,

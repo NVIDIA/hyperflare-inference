@@ -4653,6 +4653,7 @@ fn gpu_device_capability(gpu: &GpuStatus, architecture: [i32; 2]) -> runtime_cor
     runtime_core::DeviceCapability {
         architecture,
         integrated: gpu.is_integrated(),
+        windows: false, // Orbit agents run on Unix.
         memory: runtime_core::MemorySnapshot {
             free: gpu.memory_free,
             total: gpu.memory_total,

@@ -45,6 +45,8 @@ pub struct VisibleGpu {
     pub platform: Option<&'static str>,
     /// True on unified-memory SoCs where CPU and GPU share one physical DRAM pool.
     pub integrated: bool,
+    /// Whether the device belongs to a Windows host.
+    pub windows: bool,
     pub total_bytes: u64,
     pub free_bytes: u64,
 }
@@ -146,6 +148,10 @@ impl std::fmt::Display for PlacementError {
 /// RTX Spark on Windows shares the SM121 architecture with DGX Spark on Linux.
 pub(super) const SPARK_ARCHITECTURE: [i32; 2] = [12, 1];
 
+pub(super) fn is_rtx_spark(windows: bool, integrated: bool, architecture: [i32; 2]) -> bool {
+    windows && integrated && architecture == SPARK_ARCHITECTURE
+}
+
 /// Only numeric overrides replace the core, driver and unified host reserves.
 /// The workstation ceiling and the available memory after reserves are independent bounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -156,23 +162,9 @@ pub(super) struct ServingMemoryBudget {
 }
 
 impl ServingMemoryBudget {
-    /// Discrete GPUs have no unified-memory architecture.
-    pub(super) fn for_device(
-        limit: Option<MemoryLimit>,
-        unified_architecture: Option<[i32; 2]>,
-        total: u64,
-    ) -> Self {
-        Self::resolve(limit, cfg!(windows), unified_architecture, total)
-    }
-
-    pub(super) fn resolve(
-        limit: Option<MemoryLimit>,
-        windows: bool,
-        unified_architecture: Option<[i32; 2]>,
-        total: u64,
-    ) -> Self {
+    pub(super) fn for_device(limit: Option<MemoryLimit>, rtx_spark: bool, total: u64) -> Self {
         let occupied = match limit {
-            None if windows && unified_architecture == Some(SPARK_ARCHITECTURE) => Some(total / 2),
+            None if rtx_spark => Some(total / 2),
             None => None,
             Some(limit) => limit.occupied_bytes(total),
         };
@@ -206,7 +198,7 @@ impl VisibleGpu {
     fn serving_budget(&self, limit: Option<MemoryLimit>) -> ServingMemoryBudget {
         ServingMemoryBudget::for_device(
             limit,
-            self.integrated.then_some(self.architecture),
+            is_rtx_spark(self.windows, self.integrated, self.architecture),
             self.total_bytes,
         )
     }
@@ -1076,7 +1068,8 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
 /// Inputs to the unified-memory DRAM waterfall (DGX Spark / RTX Spark N1X).
 #[derive(Clone, Copy, Debug)]
 pub struct UnifiedMemoryRequest {
-    pub architecture: [i32; 2],
+    /// True when the integrated devices share DRAM with a Windows RTX Spark desktop.
+    pub rtx_spark: bool,
     /// Pre-allocation unified DRAM snapshot (`free` still includes `fixed_model_bytes`).
     pub memory: MemorySnapshot,
     pub memory_limit: Option<MemoryLimit>,
@@ -1111,9 +1104,9 @@ pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPla
     let budget_after_fixed = limited_budget(
         req.memory,
         0,
-        req.memory_limit,
+        ServingMemoryBudget::for_device(req.memory_limit, req.rtx_spark, req.memory.total),
         req.default_headroom,
-        Some(req.architecture),
+        true,
         req.fixed_model_bytes,
     )
     .map_err(|e| e.to_string())?;
@@ -1454,15 +1447,18 @@ mod tests {
     #[test]
     fn workstation_ceiling_only_applies_to_automatic_rtx_spark_on_windows() {
         for windows in [false, true] {
-            for (arch, spark) in [
-                (None, false),
-                (Some([8, 7]), false),
-                (Some([11, 0]), false),
-                (Some([12, 1]), true),
+            for (arch, integrated, spark) in [
+                ([12, 1], false, false),
+                ([8, 7], true, false),
+                ([11, 0], true, false),
+                ([12, 1], true, true),
             ] {
                 for gib in [32, 48, 64, 128] {
-                    let total = gib * GIB;
-                    let resolve = |limit| ServingMemoryBudget::resolve(limit, windows, arch, total);
+                    let mut device = gpu(0, arch, None, gib, gib - 1);
+                    device.integrated = integrated;
+                    device.windows = windows;
+                    let total = device.total_bytes;
+                    let resolve = |limit| device.serving_budget(limit);
                     let auto = resolve(None);
                     let capped = windows && spark;
                     assert_eq!(auto.workstation(), capped);
@@ -1494,6 +1490,7 @@ mod tests {
             architecture: arch,
             platform,
             integrated: false,
+            windows: false,
             total_bytes: total_gib * GIB,
             free_bytes: free_gib * GIB,
         }
@@ -1505,6 +1502,7 @@ mod tests {
             architecture: [12, 1],
             platform: Some("gb10"),
             integrated: true,
+            windows: false,
             total_bytes: total_gib * GIB,
             free_bytes: free_gib * GIB,
         }
@@ -1529,6 +1527,7 @@ mod tests {
         for (arch, integrated) in [([12, 1], false), ([12, 0], false), ([11, 0], true)] {
             let mut device = gpu(0, arch, None, 64, 56);
             device.integrated = integrated;
+            device.windows = true;
             let topology = GpuTopology {
                 gpus: vec![device],
                 ..Default::default()
@@ -1545,24 +1544,26 @@ mod tests {
 
     #[test]
     fn workstation_placement_explains_the_ceiling_and_honors_greedy() {
-        let topology = GpuTopology {
-            gpus: vec![spark(0, 64, 56)],
-            ..Default::default()
-        };
         let candidates = [cand("resident", 1, [12, 1], true, 36)];
-        for devices in [None, Some(&[0][..])] {
-            let select = |limit| {
-                select_deployment_and_gpus(&topology, &candidates, devices, None, None, limit)
+        for windows in [false, true] {
+            let topology = GpuTopology {
+                gpus: vec![VisibleGpu { windows, ..spark(0, 64, 56) }],
+                ..Default::default()
             };
-            if cfg!(windows) {
-                let error = select(None).unwrap_err();
-                assert!(error.to_string().contains("--memory-limit greedy"));
-            } else {
-                assert_eq!(select(None).unwrap().gpus, [0]);
+            for devices in [None, Some(&[0][..])] {
+                let select = |limit| {
+                    select_deployment_and_gpus(&topology, &candidates, devices, None, None, limit)
+                };
+                if windows {
+                    let error = select(None).unwrap_err();
+                    assert!(error.to_string().contains("--memory-limit greedy"));
+                } else {
+                    assert_eq!(select(None).unwrap().gpus, [0]);
+                }
+                assert_eq!(select(Some(MemoryLimit::Greedy)).unwrap().gpus, [0]);
+                let error = select(Some(MemoryLimit::Fraction(0.5))).unwrap_err();
+                assert!(!error.to_string().contains("greedy"));
             }
-            assert_eq!(select(Some(MemoryLimit::Greedy)).unwrap().gpus, [0]);
-            let error = select(Some(MemoryLimit::Fraction(0.5))).unwrap_err();
-            assert!(!error.to_string().contains("greedy"));
         }
     }
 
@@ -1982,10 +1983,10 @@ mod tests {
         };
 
         // Case 1: Ample surplus above concurrency*context KV -> promotes full Ram.
-        let ample = plan_unified_memory(UnifiedMemoryRequest {
-            architecture: [12, 1],
+        let request = UnifiedMemoryRequest {
+            rtx_spark: false,
             memory: spark_mem,
-            memory_limit: Some(MemoryLimit::Greedy),
+            memory_limit: None,
             default_headroom: 64 * MIB,
             fixed_model_bytes: 30 * GIB,
             min_device_pool_bytes: 0,
@@ -1995,17 +1996,28 @@ mod tests {
             explicit_embedding_cache_bytes: None,
             explicit_resident_scales: None,
             no_embedding_prefetch: false,
-        })
-        .unwrap();
+        };
+        let ample = plan_unified_memory(request).unwrap();
         assert_eq!(ample.embedding.storage, Storage::Ram);
-        // Greedy sizing still charges fixed weights before promotion.
+        let windows = UnifiedMemoryRequest { rtx_spark: true, ..request };
+        let capped = plan_unified_memory(windows).unwrap();
+        assert_eq!(capped.budget_after_fixed, 34 * GIB);
+        assert_eq!(capped.embedding.storage, Storage::Disk);
+        let greedy = plan_unified_memory(UnifiedMemoryRequest {
+            memory_limit: Some(MemoryLimit::Greedy),
+            ..windows
+        }).unwrap();
+        assert_eq!(greedy.budget_after_fixed, ample.budget_after_fixed);
+        assert_eq!(greedy.embedding.storage, Storage::Ram);
+
+        // The automatic budget charges fixed weights before promotion.
         let tight_unlimited = plan_unified_memory(UnifiedMemoryRequest {
-            architecture: [12, 1],
+            rtx_spark: false,
             memory: MemorySnapshot {
                 free: 60 * GIB,
                 total: 64 * GIB,
             },
-            memory_limit: Some(MemoryLimit::Greedy),
+            memory_limit: None,
             default_headroom: 64 * MIB,
             fixed_model_bytes: 40 * GIB,
             min_device_pool_bytes: 0,
@@ -2021,7 +2033,7 @@ mod tests {
 
         // Case 2: Tight --memory-limit 80G leaves 8 GiB above 40 GiB weights + 32 GiB KV -> Disk with promotion budget!
         let promoted = plan_unified_memory(UnifiedMemoryRequest {
-            architecture: [12, 1],
+            rtx_spark: false,
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(80 * GIB)),
             default_headroom: 64 * MIB,
@@ -2041,7 +2053,7 @@ mod tests {
 
         // Case 3: Tight --memory-limit 74G leaves only 2 GiB (< 3 GiB table) -> Disk (capped, scales on disk)!
         let disk = plan_unified_memory(UnifiedMemoryRequest {
-            architecture: [12, 1],
+            rtx_spark: false,
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(74 * GIB)),
             default_headroom: 64 * MIB,

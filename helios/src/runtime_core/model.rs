@@ -1627,7 +1627,7 @@ impl NativeModel {
                     draft_page_offset,
                 );
                 match super::policy::plan_unified_memory(super::policy::UnifiedMemoryRequest {
-                    architecture: cores[0].architecture,
+                    rtx_spark: model.ranks.iter().any(|rank| rank.rtx_spark),
                     memory: super::memory::MemorySnapshot {
                         free: min_free,
                         total: min_total,
@@ -1793,9 +1793,11 @@ impl NativeModel {
                         super::memory::limited_budget(
                             *snap,
                             0,
-                            options.memory_limit,
+                            super::policy::ServingMemoryBudget::for_device(
+                                options.memory_limit, false, snap.total,
+                            ),
                             default_headroom,
-                            None,
+                            false,
                             fixed,
                         )
                         .unwrap_or(0)
@@ -5039,9 +5041,9 @@ mod identity_tests {
                 total: total_ram,
             };
             let loaded = fixed_model.max(initial_free.saturating_sub(memory.free));
-            let budget =
-                super::super::memory::limited_budget(memory, loaded, limit, headroom, Some([12, 1]), 0)
-                    .unwrap();
+            let policy = super::super::policy::ServingMemoryBudget::for_device(limit, false, memory.total);
+            let budget = super::super::memory::limited_budget(memory, loaded, policy, headroom, true, 0)
+                .unwrap();
             budget / page_bytes
         };
 
@@ -5744,7 +5746,7 @@ mod identity_tests {
             staging_and_queue_bytes: 64 * mib,
         };
         let mem_plan = plan_unified_memory(UnifiedMemoryRequest {
-            architecture: [12, 1],
+            rtx_spark: false,
             memory: MemorySnapshot {
                 free: 50 * gib,
                 total: 128 * gib,
@@ -5810,7 +5812,7 @@ mod identity_tests {
         );
         assert_eq!(mtp_doomed, u64::MAX);
         let doomed_plan = plan_unified_memory(UnifiedMemoryRequest {
-            architecture: [12, 1],
+            rtx_spark: false,
             memory: MemorySnapshot {
                 free: 50 * gib,
                 total: 128 * gib,

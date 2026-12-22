@@ -21,6 +21,9 @@ pub struct ProbedVisibleGpu {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     pub integrated: bool,
+    /// Whether the device belongs to a Windows host.
+    #[serde(default)]
+    pub windows: bool,
     pub total_bytes: u64,
     pub free_bytes: u64,
 }
@@ -44,6 +47,7 @@ impl ProbedTopology {
                     architecture: g.architecture,
                     platform: g.platform.map(str::to_owned),
                     integrated: g.integrated,
+                    windows: g.windows,
                     total_bytes: g.total_bytes,
                     free_bytes: g.free_bytes,
                 })
@@ -68,6 +72,7 @@ impl ProbedTopology {
                             .find(|&p| p == slug)
                     }),
                     integrated: g.integrated,
+                    windows: g.windows,
                     total_bytes: g.total_bytes,
                     free_bytes: g.free_bytes,
                 })
@@ -109,6 +114,7 @@ fn overlay_device_capabilities(
         {
             let was_integrated = gpu.integrated;
             gpu.integrated = cap.integrated;
+            gpu.windows = cap.windows;
             if cap.integrated || was_integrated || gpu.total_bytes == 0 {
                 gpu.total_bytes = cap.memory.total;
                 gpu.free_bytes = cap.memory.free;
@@ -285,6 +291,7 @@ mod tests {
             devices: vec![DeviceCapability {
                 architecture: [12, 1],
                 integrated: true,
+                windows: true,
                 memory: MemorySnapshot {
                     free: 112 << 30,
                     total: 128 << 30,
@@ -303,6 +310,10 @@ mod tests {
         assert!(value.get("probe_error").is_none());
         let decoded: ProbedCapabilities = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, sample);
+        let mut legacy = value;
+        legacy["devices"][0].as_object_mut().unwrap().remove("windows");
+        let legacy: ProbedCapabilities = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.devices[0].windows);
 
         let with_err = ProbedCapabilities {
             devices: Vec::new(),
@@ -371,6 +382,7 @@ mod tests {
                     architecture: [12, 0],
                     platform: Some("gb202"),
                     integrated: false,
+                    windows: false,
                     total_bytes: 32 << 30,
                     free_bytes: 31 << 30,
                 },
@@ -379,6 +391,7 @@ mod tests {
                     architecture: [12, 1],
                     platform: Some("gb10"),
                     integrated: false,
+                    windows: false,
                     total_bytes: 0,
                     free_bytes: 0,
                 },
@@ -389,6 +402,7 @@ mod tests {
             DeviceCapability {
                 architecture: [12, 0],
                 integrated: false,
+                windows: false,
                 memory: MemorySnapshot {
                     free: 31 << 30,
                     total: 32 << 30,
@@ -398,6 +412,7 @@ mod tests {
             DeviceCapability {
                 architecture: [12, 1],
                 integrated: true,
+                windows: true,
                 memory: MemorySnapshot {
                     free: 112 << 30,
                     total: 128 << 30,
@@ -409,6 +424,10 @@ mod tests {
         assert!(!topo.gpus[0].integrated);
         assert_eq!(topo.gpus[0].total_bytes, 32 << 30);
         assert!(topo.gpus[1].integrated);
+        assert!(topo.gpus[1].windows);
+        let bytes = serde_json::to_vec(&ProbedTopology::from_policy(&topo)).unwrap();
+        let round_trip: ProbedTopology = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(round_trip.to_policy(), topo);
         assert_eq!(topo.gpus[1].total_bytes, 128 << 30);
         assert_eq!(topo.gpus[1].free_bytes, 112 << 30);
 
@@ -421,6 +440,7 @@ mod tests {
                 architecture: [8, 6],
                 platform: None,
                 integrated: false,
+                windows: false,
                 total_bytes: 12 << 30,
                 free_bytes: 10 << 30,
             }],
@@ -440,6 +460,7 @@ mod tests {
                     architecture: [12, 0],
                     platform: Some("gb202"),
                     integrated: true,
+                    windows: false,
                     total_bytes: 256 << 30,
                     free_bytes: 240 << 30,
                 },
@@ -448,6 +469,7 @@ mod tests {
                     architecture: [12, 0],
                     platform: Some("gb202"),
                     integrated: false,
+                    windows: false,
                     total_bytes: 0,
                     free_bytes: 0,
                 },
@@ -456,6 +478,7 @@ mod tests {
                     architecture: [12, 0],
                     platform: Some("gb202"),
                     integrated: false,
+                    windows: false,
                     total_bytes: 32 << 30,
                     free_bytes: 18 << 30,
                 },
@@ -466,6 +489,7 @@ mod tests {
             DeviceCapability {
                 architecture: [12, 0],
                 integrated: false,
+                windows: false,
                 memory: MemorySnapshot {
                     free: 23 << 30,
                     total: 24 << 30,
@@ -475,6 +499,7 @@ mod tests {
             DeviceCapability {
                 architecture: [12, 0],
                 integrated: false,
+                windows: false,
                 memory: MemorySnapshot {
                     free: 24 << 30,
                     total: 24 << 30,
@@ -484,6 +509,7 @@ mod tests {
             DeviceCapability {
                 architecture: [12, 0],
                 integrated: false,
+                windows: false,
                 memory: MemorySnapshot {
                     free: 32 << 30,
                     total: 32 << 30,

@@ -1545,6 +1545,7 @@ mod tests {
                 architecture: [8, 6],
                 platform: None,
                 integrated: false,
+                windows: false,
                 total_bytes: 12 * gib,
                 free_bytes: 11 * gib,
             }],
@@ -1557,6 +1558,7 @@ mod tests {
                     architecture: [8, 6],
                     platform: None,
                     integrated: false,
+                    windows: false,
                     total_bytes: 12 * gib,
                     free_bytes: 11 * gib,
                 },
@@ -1565,6 +1567,7 @@ mod tests {
                     architecture: [12, 0],
                     platform: Some("gb202"),
                     integrated: false,
+                    windows: false,
                     total_bytes: 32 * gib,
                     free_bytes: 30 * gib,
                 },
@@ -1699,6 +1702,7 @@ mod tests {
                 architecture: [12, 1],
                 platform: Some("gb10"),
                 integrated: true,
+                windows: false,
                 total_bytes: 64 * gib,
                 free_bytes: 60 * gib,
             }],
@@ -1717,20 +1721,17 @@ mod tests {
             resident: true,
             min_per_gpu_bytes: auto_min,
         };
-        // The single-request floor exceeds half of unified memory even with 60 GiB free.
-        let default = super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1);
-        if cfg!(windows) {
-            let err = default.unwrap_err().to_string();
-            assert!(err.contains("--memory-limit greedy"), "{err}");
-        } else {
-            assert_eq!(default.unwrap(), vec![0]);
-        }
-
-        let greedy = Some(MemoryLimit::Greedy);
         assert_eq!(
-            super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), greedy, 1).unwrap(),
+            super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1).unwrap(),
             vec![0]
         );
+        // The same single-request floor exceeds the Windows workstation ceiling.
+        let mut workstation = topo.clone();
+        workstation.gpus[0].windows = true;
+        let select = |limit| super::resolve_core_gpus(Some(&workstation), Some(auto_cand.clone()), limit, 1);
+        let err = select(None).unwrap_err().to_string();
+        assert!(err.contains("--memory-limit greedy"), "{err}");
+        assert_eq!(select(Some(MemoryLimit::Greedy)).unwrap(), vec![0]);
 
         // Explicit `--max-concurrency 16` requires the full 16-slot floor and fails closed.
         let explicit_opts = LoadOptions {
@@ -1745,7 +1746,7 @@ mod tests {
             min_per_gpu_bytes: explicit_min,
             ..auto_cand.clone()
         };
-        let err = super::resolve_core_gpus(Some(&topo), Some(explicit_cand), greedy, 1)
+        let err = super::resolve_core_gpus(Some(&topo), Some(explicit_cand), None, 1)
             .unwrap_err()
             .to_string();
         assert!(err.contains("busy"), "{err}");
@@ -1758,7 +1759,7 @@ mod tests {
             }],
             nvlink_pairs: Vec::new(),
         };
-        let busy_err = super::resolve_core_gpus(Some(&busy_topo), Some(auto_cand), greedy, 1)
+        let busy_err = super::resolve_core_gpus(Some(&busy_topo), Some(auto_cand), None, 1)
             .unwrap_err()
             .to_string();
         assert!(busy_err.contains("busy"), "{busy_err}");
@@ -1815,6 +1816,7 @@ mod tests {
                     architecture: [12, 0],
                     platform: Some("gb202"),
                     integrated: false,
+                    windows: false,
                     total_bytes: 8 * gib,
                     free_bytes: 8 * gib,
                 },
@@ -1823,6 +1825,7 @@ mod tests {
                     architecture: [12, 0],
                     platform: Some("gb202"),
                     integrated: false,
+                    windows: false,
                     total_bytes: 0,
                     free_bytes: 0,
                 },
@@ -1831,6 +1834,7 @@ mod tests {
                     architecture: [12, 0],
                     platform: Some("gb202"),
                     integrated: false,
+                    windows: false,
                     total_bytes: 48 * gib,
                     free_bytes: 46 * gib,
                 },
@@ -1839,6 +1843,7 @@ mod tests {
                     architecture: [12, 0],
                     platform: Some("gb202"),
                     integrated: false,
+                    windows: false,
                     total_bytes: 0,
                     free_bytes: 0,
                 },

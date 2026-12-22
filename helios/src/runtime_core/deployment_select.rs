@@ -1791,6 +1791,7 @@ fn check_deployment_feasibility(
         let mut shared_fixed = engram_plan.total_bytes;
         let mut shared_min_total = engram_plan.total_bytes;
         let mut shared_memory: Option<MemorySnapshot> = None;
+        let mut rtx_spark = false;
         let mut integrated_ranks = Vec::with_capacity(integrated_count);
         let mut integrated_execution_rows = 1u64;
         let mut integrated_minimum_pages = 1u64;
@@ -1799,6 +1800,7 @@ fn check_deployment_feasibility(
             if !dev.integrated {
                 continue;
             }
+            rtx_spark |= super::policy::is_rtx_spark(dev.windows, dev.integrated, dev.architecture);
             shared_memory = Some(match shared_memory {
                 None => dev.memory,
                 Some(prev) => MemorySnapshot {
@@ -1839,7 +1841,7 @@ fn check_deployment_feasibility(
             total: memory.total,
         };
         let policy = super::policy::ServingMemoryBudget::for_device(
-            options.memory_limit, Some(cap.architecture), memory.total,
+            options.memory_limit, rtx_spark, memory.total,
         );
         let offload_plan = match cap.plan_prefix_cache_for_ranks(
             &selected_ranks,
@@ -1870,8 +1872,7 @@ fn check_deployment_feasibility(
             .saturating_mul(integrated_count as u64)
             .saturating_add(offload_plan.host_future);
         shared_min_total = shared_min_total.saturating_add(future);
-        let ceiling_hint = policy.ceiling_hint(shared_min_total);
-        let avail_after_fixed = match super::memory::remaining_budget(
+        let avail_after_fixed = match limited_budget(
             post_load_memory,
             shared_fixed,
             policy,
@@ -1882,6 +1883,7 @@ fn check_deployment_feasibility(
             Ok(avail) => avail,
             Err(_) => {
                 let budget_cap = policy.occupied.unwrap_or(memory.free);
+                let ceiling_hint = policy.ceiling_hint(shared_min_total);
                 return Ok(Feasibility::Infeasible {
                     scope: InfeasibilityScope::Host,
                     reason: format!(
@@ -1913,17 +1915,15 @@ fn check_deployment_feasibility(
                 .saturating_add(min_cache)
                 .saturating_add(async_budget.device_reserve);
             if post_fixed_needed > per_rank_avail {
+                let required = shared_fixed
+                    .saturating_add(future)
+                    .saturating_add(post_fixed_needed.saturating_mul(integrated_count as u64));
+                let ceiling_hint = policy.ceiling_hint(required);
                 return Ok(Feasibility::Infeasible {
                     scope: InfeasibilityScope::Host,
                     reason: format!(
                         "{host_prefix}needs {} > {} available unified memory{ceiling_hint}",
-                        format_gib(
-                            shared_fixed
-                                .saturating_add(future)
-                                .saturating_add(
-                                    post_fixed_needed.saturating_mul(integrated_count as u64)
-                                )
-                        ),
+                        format_gib(required),
                         format_gib(
                             shared_fixed
                                 .saturating_add(future)
@@ -2114,20 +2114,20 @@ fn check_deployment_feasibility(
             free: post_load_free,
             total: dev.memory.total,
         };
+        let policy = super::policy::ServingMemoryBudget::for_device(
+            options.memory_limit, false, dev.memory.total,
+        );
         let avail_after_fixed = match limited_budget(
             post_load_memory,
             mins.fixed,
-            options.memory_limit,
+            policy,
             headroom,
-            None,
+            false,
             offload_plan.device_bytes,
         ) {
             Ok(avail) => avail,
             Err(_) => {
-                let budget_cap = options
-                    .memory_limit
-                    .and_then(|l| l.occupied_bytes(dev.memory.total))
-                    .unwrap_or(dev.memory.free);
+                let budget_cap = policy.occupied.unwrap_or(dev.memory.free);
                 return Ok(Feasibility::Infeasible {
                     scope: InfeasibilityScope::Device,
                     reason: format!(
@@ -2738,6 +2738,7 @@ mod tests {
         DeviceCapability {
             architecture: [12, 0],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: free_gib * GIB,
                 total: total_gib * GIB,
@@ -3003,6 +3004,7 @@ mod tests {
         let gpu = DeviceCapability {
             architecture: [12, 0],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: 30 * GIB,
                 total: 32 * GIB,
@@ -3189,6 +3191,7 @@ mod tests {
         let spark_128g = DeviceCapability {
             architecture: [12, 1],
             integrated: true,
+            windows: false,
             memory: MemorySnapshot {
                 free: 112 * GIB,
                 total: 128 * GIB,
@@ -3212,27 +3215,24 @@ mod tests {
         // A 69 GiB model fits physical DRAM but exceeds the Windows workstation ceiling.
         res.ranks[0].fixed_device_bytes = 69 * GIB;
         let candidates = [res, pooled];
-        let choose = |memory_limit| {
+        let choose = |windows, memory_limit| {
             select_deployment(
                 &candidates,
                 Some(1),
                 None,
                 &CapabilitySelection {
-                    devices: vec![spark_128g],
+                    devices: vec![DeviceCapability { windows, ..spark_128g }],
                     host_ram: Some(ram(112 * GIB, 128 * GIB)),
                     options: LoadOptions { memory_limit, ..Default::default() },
                 },
             ).unwrap()
         };
-        let auto = choose(None);
-        if cfg!(windows) {
-            assert_eq!(auto.deployment_id, "gb202-tp1-pooled");
-            assert!(auto.summary.contains("--memory-limit greedy"), "{}", auto.summary);
-        } else {
-            assert_eq!(auto.deployment_id, "gb202-tp1-fixed");
-        }
-        assert_eq!(choose(Some(MemoryLimit::Greedy)).deployment_id, "gb202-tp1-fixed");
-        assert_eq!(choose(Some(MemoryLimit::Fraction(0.5))).deployment_id, "gb202-tp1-pooled");
+        assert_eq!(choose(false, None).deployment_id, "gb202-tp1-fixed");
+        let auto = choose(true, None);
+        assert_eq!(auto.deployment_id, "gb202-tp1-pooled");
+        assert!(auto.summary.contains("--memory-limit greedy"), "{}", auto.summary);
+        assert_eq!(choose(true, Some(MemoryLimit::Greedy)).deployment_id, "gb202-tp1-fixed");
+        assert_eq!(choose(true, Some(MemoryLimit::Fraction(0.5))).deployment_id, "gb202-tp1-pooled");
     }
 
     #[test]
@@ -3529,6 +3529,7 @@ mod tests {
         let spark_128g = DeviceCapability {
             architecture: [12, 1],
             integrated: true,
+            windows: false,
             memory: MemorySnapshot {
                 free: 112 * GIB,
                 total: 128 * GIB,
@@ -3592,6 +3593,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chosen.deployment_id, "gb10-tp1-pooled");
+    }
+
+    #[test]
+    fn workstation_hint_includes_the_larger_rank_transfer_reserve() {
+        let mut cap = qwen38_pooled(0);
+        cap.architecture = [12, 1];
+        cap.tensor_parallel = 2;
+        let mut peer = cap.ranks[0].clone();
+        peer.rank = 1;
+        peer.async_channels.clear();
+        cap.ranks.push(peer);
+        let options = LoadOptions {
+            max_concurrency: Some(1),
+            pool_ram_limit: Some(PoolMemoryLimit(MemoryLimit::Bytes(GIB))),
+            ..Default::default()
+        };
+        // The two minima fit in aggregate. Splitting the remaining DRAM equally leaves
+        // rank zero short of the bounce buffers that only its transfer channel needs.
+        let ceiling = cap.ranks.iter().map(|rank| {
+            cap.min_rank_device_bytes(rank, &options, true, 2, 0, MemorySnapshot::default()).unwrap()
+        }).sum::<u64>();
+        let memory = ram(2 * ceiling, 2 * ceiling);
+        let device = DeviceCapability {
+            architecture: [12, 1],
+            integrated: true,
+            windows: true,
+            memory,
+            multi_processor_count: Some(48),
+        };
+        let check = |memory_limit| {
+            cap.check_feasibility(
+                &[device; 2], memory, None, &LoadOptions { memory_limit, ..options.clone() },
+            ).unwrap()
+        };
+        let Feasibility::Infeasible { reason, .. } = check(None) else {
+            panic!("the transfer reserve must exceed the per-rank share");
+        };
+        assert!(reason.contains("--memory-limit greedy"), "{reason}");
+        assert_eq!(check(Some(MemoryLimit::Greedy)), Feasibility::Feasible);
+        let Feasibility::Infeasible { reason, .. } = check(Some(MemoryLimit::Fraction(0.5))) else {
+            panic!("an explicit half-memory limit must also reject the deployment");
+        };
+        assert!(!reason.contains("greedy"), "{reason}");
     }
 
     #[test]
@@ -3694,15 +3738,12 @@ mod tests {
         let spark = |free_gib: u64| DeviceCapability {
             architecture: [12, 1],
             integrated: true,
+            windows: false,
             memory: MemorySnapshot {
                 free: free_gib * GIB,
                 total: 128 * GIB,
             },
             multi_processor_count: Some(48),
-        };
-        let greedy = LoadOptions {
-            memory_limit: Some(MemoryLimit::Greedy),
-            ..Default::default()
         };
         let spark_res = select_cluster_deployment(
             &[res_spark.clone(), pool_spark.clone()],
@@ -3717,10 +3758,29 @@ mod tests {
                     host_ram: Some(ram(112 * GIB, 128 * GIB)),
                 },
             ],
-            &greedy,
+            &LoadOptions::default(),
         )
         .unwrap();
         assert_eq!(spark_res.deployment_id, "gb10-tp2-fixed");
+
+        // Only the second host runs Windows. Its ceiling must constrain the shared deployment.
+        let ranks = [false, true].map(|windows| RankCapability {
+            device: Some(DeviceCapability { windows, ..spark(112) }),
+            host_ram: Some(ram(112 * GIB, 128 * GIB)),
+        });
+        let select = |memory_limit| {
+            select_cluster_deployment(
+                &[res_spark.clone(), pool_spark.clone()],
+                Some(2),
+                &ranks,
+                &LoadOptions { memory_limit, ..Default::default() },
+            ).unwrap()
+        };
+        let capped = select(None);
+        assert_eq!(capped.deployment_id, "gb10-tp2-pooled");
+        assert!(capped.summary.contains("rank 1"), "{}", capped.summary);
+        assert!(capped.summary.contains("--memory-limit greedy"), "{}", capped.summary);
+        assert_eq!(select(Some(MemoryLimit::Greedy)).deployment_id, "gb10-tp2-fixed");
 
         // When rank 1 has only 60 GiB free unified DRAM, cluster falls back to pooled.
         let spark_pool = select_cluster_deployment(
@@ -3736,7 +3796,7 @@ mod tests {
                     host_ram: Some(ram(60 * GIB, 128 * GIB)),
                 },
             ],
-            &greedy,
+            &LoadOptions::default(),
         )
         .unwrap();
         assert_eq!(spark_pool.deployment_id, "gb10-tp2-pooled");
@@ -3797,6 +3857,7 @@ mod tests {
         let spark = |free_gib: u64| DeviceCapability {
             architecture: [12, 1],
             integrated: true,
+            windows: false,
             memory: MemorySnapshot {
                 free: free_gib * GIB,
                 total: 128 * GIB,
@@ -3806,6 +3867,7 @@ mod tests {
         let display_gpu = DeviceCapability {
             architecture: [8, 6],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: 10 * GIB,
                 total: 12 * GIB,
@@ -3816,7 +3878,7 @@ mod tests {
         // Single TP2 multi-host deployment on a 1-GPU Spark succeeds without --tensor-parallel
         // for both `--rank 0 --rendezvous` (cluster_rank = Some(0)) and zero-arg auto-Orbit
         // (cluster_rank = None).
-        let spark_tp2 = make_dep(0, "gb10-tp2-cluster", [12, 1], 2, Some(2), 55, false);
+        let spark_tp2 = make_dep(0, "gb10-tp2-cluster", [12, 1], 2, Some(2), 75, false);
         for cluster_rank in [Some(0), None] {
             let sel = select_deployment(
                 std::slice::from_ref(&spark_tp2),
@@ -4034,6 +4096,7 @@ mod tests {
         let sm103_gpu = DeviceCapability {
             architecture: [10, 3],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: 94 * GIB,
                 total: 96 * GIB,
@@ -4145,6 +4208,7 @@ mod tests {
         let spark_128g = DeviceCapability {
             architecture: [12, 1],
             integrated: true,
+            windows: false,
             memory: MemorySnapshot {
                 free: 112 * GIB,
                 total: 128 * GIB,
@@ -4562,6 +4626,7 @@ mod tests {
             let exact_dev = DeviceCapability {
                 architecture: [12, 0],
                 integrated: false,
+                windows: false,
                 memory: MemorySnapshot {
                     free: exact_free,
                     total: 96 * GIB,
@@ -4798,7 +4863,6 @@ mod tests {
         let mut unpart_single_host = unpart.clone();
         unpart_single_host.cluster_world = None;
         let ram_opts = LoadOptions {
-            memory_limit: Some(MemoryLimit::Greedy),
             embedding_table_storage: Some(crate::engram::Storage::Ram),
             ..Default::default()
         };
@@ -4821,6 +4885,7 @@ mod tests {
         let spark_128g = DeviceCapability {
             architecture: [12, 1],
             integrated: true,
+            windows: false,
             memory: MemorySnapshot {
                 free: 112 * GIB,
                 total: 128 * GIB,
@@ -4984,13 +5049,14 @@ mod tests {
         let spark_128g = DeviceCapability {
             architecture: [12, 1],
             integrated: true,
+            windows: false,
             memory: MemorySnapshot {
                 free: 112 * GIB,
                 total: 128 * GIB,
             },
             multi_processor_count: Some(48),
         };
-        // Without --prefix-cache-memory, 69 GiB resident fits with greedy sizing.
+        // Without --prefix-cache-memory, 69 GiB resident fits on 128 GiB DGX Spark.
         let sel_plain = select_deployment(
             &[res.clone(), pooled.clone()],
             Some(1),
@@ -4998,10 +5064,7 @@ mod tests {
             &CapabilitySelection {
                 devices: vec![spark_128g],
                 host_ram: Some(ram(112 * GIB, 128 * GIB)),
-                options: LoadOptions {
-                    memory_limit: Some(MemoryLimit::Greedy),
-                    ..Default::default()
-                },
+                options: LoadOptions::default(),
             },
         )
         .unwrap();
@@ -5010,7 +5073,6 @@ mod tests {
         // With --prefix-cache-memory 48G on 128 GiB DGX Spark, 69 GiB resident + 48 GiB warm
         // prefix cache exceeds unified DRAM -> automatically selects pooled (12 GiB + 48 GiB fits).
         let offload_48g = LoadOptions {
-            memory_limit: Some(MemoryLimit::Greedy),
             prefix_cache: crate::offload::PrefixCacheOffload {
                 memory_bytes: Some(48 * GIB),
                 ..Default::default()
@@ -5265,6 +5327,7 @@ mod tests {
         let tight_sm120 = DeviceCapability {
             architecture: [12, 0],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: base_need + 2 * GIB,
                 total: 96 * GIB,
@@ -5400,6 +5463,7 @@ mod tests {
         let unified_dev = DeviceCapability {
             architecture: [12, 1],
             integrated: true,
+            windows: false,
             memory: MemorySnapshot {
                 free: 40 * GIB,
                 total: 128 * GIB,
@@ -5449,6 +5513,7 @@ mod tests {
         let discrete_dev = DeviceCapability {
             architecture: [12, 0],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: 30 * GIB,
                 total: 32 * GIB,
@@ -5709,6 +5774,7 @@ mod tests {
         let small_dev = DeviceCapability {
             architecture: [12, 0],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: 8 * GIB,
                 total: 8 * GIB,
@@ -5742,6 +5808,7 @@ mod tests {
         let big_dev = DeviceCapability {
             architecture: [12, 0],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: 16 * GIB,
                 total: 16 * GIB,
@@ -5773,6 +5840,7 @@ mod tests {
         let tight_dev = DeviceCapability {
             architecture: [12, 0],
             integrated: false,
+            windows: false,
             memory: MemorySnapshot {
                 free: 13 * GIB,
                 total: 13 * GIB,

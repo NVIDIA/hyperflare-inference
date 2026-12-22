@@ -579,6 +579,7 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
         device: Some(runtime_core::DeviceCapability {
             architecture: [12, 0],
             integrated: false,
+            windows: false,
             memory: runtime_core::MemorySnapshot {
                 free: free_gib * GIB,
                 total: total_gib * GIB,

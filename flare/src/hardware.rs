@@ -111,6 +111,7 @@ fn build_visible_gpu_topology(
                 architecture: [major as i32, minor as i32],
                 platform: platform_slug,
                 integrated,
+                windows: cfg!(windows),
                 total_bytes,
                 free_bytes,
             },
