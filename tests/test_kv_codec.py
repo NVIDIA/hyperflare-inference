@@ -62,6 +62,9 @@ def test_queued_upload_ptx_source_packaged():
         f"missing packaged PTX source: {runtime_core._QUEUED_UPLOAD_SOURCE}"
     )
     assert runtime_core.QUEUED_UPLOAD_CAPABILITIES == ((8, 0), (8, 6), (8, 9))
+    assert runtime_core.queued_upload_module_name((8, 9)) == "queued_upload_sm89"
+    assert runtime_core.queued_upload_module_name((8, 6)) == "queued_upload"
+    assert runtime_core.queued_upload_module_name((8, 0)) == "queued_upload"
 
 
 def test_compiled_gpu_codec_cubin_declares_no_elf_globals(tmp_path):

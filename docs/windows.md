@@ -1,8 +1,9 @@
 # Native Windows serving
 
 Flare builds on Windows 11 x64 and ARM64 (`x86_64-pc-windows-msvc`,
-`aarch64-pc-windows-msvc`) to serve prepared `.safetensors` cores matching an
-SM120 or SM121 GPU. The loader accepts payload format version 2 cores and
+`aarch64-pc-windows-msvc`) to serve prepared `.safetensors` cores matching a
+supported GPU (`SM120` or `SM121` by default, or recipe-declared `SM80`, `SM86`,
+or `SM89`). The loader accepts payload format version 2 cores and
 signed format-4/format-6 logical-resource containers
 ([runtime core design](runtime-core-design.md)); loading logical-resource
 containers on Windows is not qualified.
@@ -146,8 +147,9 @@ failure at the attempted size.
 When an `SM80`, `SM86`, or `SM89` WDDM adapter reports one asynchronous copy
 engine and the rank has expert offload enabled, a queued frame uploads request
 inputs and embedding rows from mapped host staging with CUDA kernels from the
-`queued_upload` module (cores exported with the `queued_upload_sm89` module
-name remain supported). One GPU thread waits for the host reader to publish the
+`queued_upload` module on Ampere (`SM80`/`SM86`) or the `queued_upload_sm89`
+module on Ada (`SM89`, preserving two-way compatibility with existing Helios
+builds). One GPU thread waits for the host reader to publish the
 exact staging generation before the row copy runs. This keeps the copy engine
 available for the preceding frame's expert transfers while both model graphs
 are queued. On these ranks Flare reads completion records in mapped host memory

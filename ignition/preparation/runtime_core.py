@@ -17,6 +17,16 @@ import weakref
 
 QUEUED_UPLOAD_CAPABILITIES = ((8, 0), (8, 6), (8, 9))
 _QUEUED_UPLOAD_SOURCE = Path(__file__).with_name("queued_upload.ptx")
+_QUEUED_UPLOAD_SM89_MODULE_NAME = "queued_upload_sm89"
+
+
+def queued_upload_module_name(capability: tuple[int, int]) -> str:
+    """Return the exported queued-upload module name for ``capability``.
+
+    SM89 keeps ``queued_upload_sm89`` so newly exported Ada cores remain
+    loadable by older Helios builds; Ampere targets emit ``queued_upload``.
+    """
+    return _QUEUED_UPLOAD_SM89_MODULE_NAME if capability == (8, 9) else _QUEUED_UPLOAD_SOURCE.stem
 
 
 @dataclass(frozen=True)
@@ -551,7 +561,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             from .cubin import compile_cubin
 
             kernel_cache = None if cache is None else cache.kernel_cache
-            extra_modules[_QUEUED_UPLOAD_SOURCE.stem] = str(
+            extra_modules[queued_upload_module_name(capability)] = str(
                 compile_cubin(_QUEUED_UPLOAD_SOURCE, capability, kernel_cache, "queued_upload")
             )
     server = None if bundle_only else {**prepared.server_config, **options}
