@@ -43,7 +43,6 @@ fn resolve_layout_envelope(
         .transpose()
 }
 
-#[cfg(test)]
 pub(crate) fn prepare_input(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
@@ -51,21 +50,6 @@ pub(crate) fn prepare_input(
     images: &[ImageDescription],
     image_tokens: Option<&ImageTokenLayout>,
 ) -> Result<PreparedInput> {
-    prepare_input_with_positions(frontend, processor, rendered, images, image_tokens, 0, 0)
-}
-
-pub(crate) fn prepare_input_with_positions(
-    frontend: &Frontend,
-    processor: Option<&ImageProcessor>,
-    rendered: &RenderedPrompt,
-    images: &[ImageDescription],
-    image_tokens: Option<&ImageTokenLayout>,
-    position_dimensions: usize,
-    patches_per_feature: usize,
-) -> Result<PreparedInput> {
-    if !matches!(position_dimensions, 0 | 3) {
-        return Err("unsupported position_dimensions for bracketed image layout".into());
-    }
     let resolved = resolve_layout_envelope(frontend, processor, image_tokens)?;
     if images.is_empty() {
         if let Some((envelope, _)) = resolved
@@ -73,17 +57,9 @@ pub(crate) fn prepare_input_with_positions(
         {
             return Err("image placeholder count does not match input images".into());
         }
-        let positions = if position_dimensions == 3 {
-            (0..rendered.token_ids.len())
-                .map(|pos| [pos as i64; 3])
-                .collect()
-        } else {
-            Vec::new()
-        };
         return Ok(PreparedInput {
             tokens: rendered.token_ids.clone(),
             data: PromptData {
-                positions,
                 vision_token_indices: vec![-1; rendered.token_ids.len()],
                 ..Default::default()
             },
@@ -92,18 +68,6 @@ pub(crate) fn prepare_input_with_positions(
             conditioned_inputs: vec![],
         });
     }
-    let merge_side = if position_dimensions == 3 {
-        let side = patches_per_feature.isqrt();
-        if side == 0 || side * side != patches_per_feature {
-            return Err(
-                "3D mRoPE bracketed image layout requires a positive square patches_per_feature"
-                    .into(),
-            );
-        }
-        side as i64
-    } else {
-        0
-    };
     let processor = processor.ok_or("image processing is unavailable")?;
     let (envelope, atomic_spans) = resolved.expect("some processor yields resolved envelope");
     let processed = processor.describe_inputs(images)?;
@@ -119,8 +83,6 @@ pub(crate) fn prepare_input_with_positions(
     let total = rendered.token_ids.len() + extra;
     let mut tokens = Vec::with_capacity(total);
     let mut indices = Vec::with_capacity(total);
-    let mut positions = Vec::with_capacity(if position_dimensions == 3 { total } else { 0 });
-    let mut current_pos: i64 = 0;
     let mut conditioning = Vec::with_capacity(images.len());
     let mut token_expansions = Vec::with_capacity(images.len());
     let mut spans = Vec::with_capacity(if atomic_spans { images.len() } else { 0 });
@@ -130,47 +92,19 @@ pub(crate) fn prepare_input_with_positions(
         if id != envelope.image_id {
             tokens.push(id);
             indices.push(-1);
-            if position_dimensions == 3 {
-                positions.push([current_pos, current_pos, current_pos]);
-                current_pos += 1;
-            }
             continue;
         }
-        let geom = processed.geometry[image];
-        let count = geom.tokens;
+        let count = processed.geometry[image].tokens;
         if count == 0 {
             return Err("processed image has no prompt features".into());
         }
         let start_pos = tokens.len();
         tokens.push(envelope.start_id);
         indices.push(-1);
-        if position_dimensions == 3 {
-            positions.push([current_pos, current_pos, current_pos]);
-            current_pos += 1;
-            let [t, h, w] = geom.grid_thw;
-            if t != 1 || h <= 0 || w <= 0 || h % merge_side != 0 || w % merge_side != 0 {
-                return Err("3D mRoPE bracketed image grid does not match merge factor".into());
-            }
-            let llm_h = h / merge_side;
-            let llm_w = w / merge_side;
-            if (llm_h as usize).checked_mul(llm_w as usize) != Some(count) {
-                return Err("3D mRoPE bracketed image grid does not match feature count".into());
-            }
-            for y in 0..llm_h {
-                for x in 0..llm_w {
-                    positions.push([current_pos, current_pos + y, current_pos + x]);
-                }
-            }
-            current_pos += llm_h.max(llm_w);
-        }
         tokens.extend(std::iter::repeat_n(envelope.image_id, count));
         indices.extend(feature..feature + count as i32);
         tokens.push(envelope.end_id);
         indices.push(-1);
-        if position_dimensions == 3 {
-            positions.push([current_pos, current_pos, current_pos]);
-            current_pos += 1;
-        }
         if atomic_spans {
             spans.push(start_pos..start_pos + count + 2);
         }
@@ -186,7 +120,6 @@ pub(crate) fn prepare_input_with_positions(
         token_expansions,
         tokens,
         data: PromptData {
-            positions,
             vision_token_indices: indices,
             spans,
             ..Default::default()

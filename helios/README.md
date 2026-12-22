@@ -268,10 +268,8 @@ The `images` feature provides `frontend::images::ImageProcessor` (enabling
 remote URLs are unsupported). Typed core metadata selects preparation profile
 and layout independently across Qwen, MiMo, patch-merge, DeepSeek, DeepSeek
 row-major, MoonViT, Step, RADIO, GLM, padded-grid
-(`ImagePreparationKind::PaddedGrid`), area-budget
-(`ImagePreparationKind::AreaBudget`), max-side patch-merge
-(`ImagePreparationKind::MaxSidePatchMerge`), and Nemotron Parse
-(`ImagePreparationKind::NemotronParse`).
+(`ImagePreparationKind::PaddedGrid`), and area-budget
+(`ImagePreparationKind::AreaBudget`).
 
 Decoding enforces encoded-byte and pixel limits before allocation and matches
 Pillow parity without running Pillow at serving time: baseline/progressive
@@ -300,10 +298,7 @@ patch coordinates. `ImageLayoutKind::Bracketed` expands the start/feature/end
 token envelope, reading distinct token IDs directly from
 `FrontendContract.image_tokens` when `span` is declared (and emitting atomic
 spans) while falling back to string-configured envelope tokens on span-less
-profiles such as `PatchMerge`; when `FrontendContract.position_dimensions == 3`,
-it populates 3D mRoPE positions (`[pos, pos, pos]` for text and envelope tokens
-and `[pos, pos + y, pos + x]` across the merged `(grid_h / merge_side,
-grid_w / merge_side)` image grid, advancing `pos` by `max(llm_h, llm_w)`).
+profiles such as `PatchMerge`.
 
 Resize coefficient generation and integer convolution follow PyTorch's
 [`UpSampleKernel.cpp`](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/aten/src/ATen/native/cpu/UpSampleKernel.cpp)

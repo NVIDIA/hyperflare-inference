@@ -355,7 +355,6 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
         vocabulary: config.contract.vocabulary,
         page_tokens: config.contract.cache.page_tokens,
         vision: config.contract.vision.clone(),
-        extra_features_per_image: config.contract.frontend.extra_features_per_image(),
         draft_pages_per_request: config
             .contract
             .cache

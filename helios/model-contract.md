@@ -430,10 +430,6 @@ require `image_tokens.span` whenever graphs bind `ImageLeftContext` or
 `ImageRightContext`, bound the maximum image envelope (`max_image_tokens + 2`)
 against `prefill_chunk_size` and `span.max_tokens`, and verify/cache any
 processor-declared envelope token strings against the loaded tokenizer IDs.
-When a `Bracketed` core declares `position_dimensions = 3`, prompt preparation
-populates 3D mRoPE positions (`[pos, pos, pos]` for text and envelope tokens and
-`[pos, pos + y, pos + x]` over the `(grid_h / merge_side, grid_w / merge_side)`
-feature grid, advancing `pos` by `max(llm_h, llm_w)`).
 For `RowBroken` vision cores, `MAX_SIDE_PATCH_MERGE` preparation resizes images
 within `max_image_size` on merge-block boundaries and packs CHW patches in
 spatial merge-block order (`patch_features` defaults to `588`), while
@@ -444,16 +440,6 @@ terminated by row-break and end tokens; load-time validation requires a
 max_rows`) against `prefill_chunk_size` and declared `span.max_tokens`, and
 binds/verifies the feature, row-break, and end token IDs against
 `frontend.image_tokens`.
-For `NemotronParse` vision cores, `NEMOTRON_PARSE_IMAGE_PREPARATION` resizes
-images with aspect-preserving Pillow bilinear resampling within `2048x1664`,
-pads bottom/right with white to `16x64` boundaries, applies OpenAI CLIP
-normalization, and unfolds `16x16` CHW patches (`768` floats per patch,
-`patches_per_feature = 4`, `(H_pad / 16) * (W_pad / 64) + 1` output features
-including one summary token), staging `[[H_pad, W_pad], [content_h, content_w]]`
-in `vision_position_ids` (4 `int64` elements) and `[0, patches + 10]` in
-`vision_cu_seqlens`; `NEMOTRON_PARSE_IMAGE_LAYOUT` expands each placeholder into
-its feature tokens using `frontend.image_tokens.feature_token` and validates
-matching `NemotronParse` preparation and `patches_per_feature = 4` at load time.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool

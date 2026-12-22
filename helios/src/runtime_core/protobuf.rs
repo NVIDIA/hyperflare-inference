@@ -255,7 +255,6 @@ pub(super) fn frontend_settings_for(
                 Profile::Radio(_) => serde_json::json!({"radio": {}}),
                 Profile::Glm(_) => serde_json::json!({"glm": {}}),
                 Profile::PaddedGrid(_) => serde_json::json!({"padded_grid": {}}),
-                Profile::NemotronParse(_) => serde_json::json!({"nemotron_parse": {}}),
             })
         })
         .transpose()?;
@@ -1209,40 +1208,6 @@ mod tests {
                 crate::frontend::images::ImageProcessor::load(settings, Default::default())
                     .unwrap();
             assert_eq!(processor.geometry(81, 40).unwrap().tokens, 3);
-        }
-    }
-
-    #[test]
-    fn serialized_nemotron_parse_profile_selects_only_image_preparation() {
-        // Field 13 adds the nemotron-parse profile without changing any preceding profile tag.
-        let encoded = wire::FrontendSettings {
-            tokenizer: Some(wire::TokenizerSettings::default()),
-            image: Some(wire::ImageSettings {
-                profile: Some(wire::image_settings::Profile::NemotronParse(
-                    wire::Empty {},
-                )),
-            }),
-            eos_token_ids: vec![1],
-            ..Default::default()
-        }
-        .encode_to_vec();
-        let decoded = wire::FrontendSettings::decode(encoded.as_slice()).unwrap();
-        let json = frontend_settings(decoded).unwrap();
-        assert_eq!(json["image"], serde_json::json!({"nemotron_parse": {}}));
-        #[cfg(feature = "server")]
-        {
-            let frontend: crate::frontend::FrontendSettings = serde_json::from_value(json).unwrap();
-            let settings = frontend.image.unwrap();
-            assert_eq!(
-                settings.preparation_kind(),
-                crate::model::contract::ImagePreparationKind::NemotronParse
-            );
-            let processor =
-                crate::frontend::images::ImageProcessor::load(settings, Default::default())
-                    .unwrap();
-            let geometry = processor.geometry(64, 16).unwrap();
-            assert_eq!(geometry.patches, 4);
-            assert_eq!(geometry.tokens, 2);
         }
     }
 

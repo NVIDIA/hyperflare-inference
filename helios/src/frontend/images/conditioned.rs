@@ -215,19 +215,12 @@ impl PreparedImageInput {
             ]
         } else if matches!(self.processor.profile, Profile::PaddedGrid) {
             vec![0, patches as i32 + 1]
-        } else if matches!(self.processor.profile, Profile::NemotronParse) {
-            vec![0, patches as i32 + super::nemotron_parse::CLS_TOKENS as i32]
         } else {
             vec![0, patches as i32]
         };
-        let expected_positions = if matches!(self.processor.profile, Profile::NemotronParse) {
-            2
-        } else {
-            patches
-        };
         images.geometry.as_slice() == [self.geometry]
             && images.pixel_values.len() == patches * pixel_width
-            && images.position_ids.len() == expected_positions
+            && images.position_ids.len() == patches
             && images.interpolation_indices.len() == if interpolation { patches } else { 0 }
             && images.interpolation_weights.len() == if interpolation { patches } else { 0 }
             && images.cu_seqlens == sequences
@@ -383,18 +376,15 @@ mod tests {
                 pooling_kernel_size: 3,
                 max_soft_tokens: 280,
             }),
-            ImageSettings::NemotronParse {},
         ]
     }
 
     fn processor(settings: ImageSettings) -> Arc<ImageProcessor> {
-        let (patches_per_feature, extra_features_per_image) = match &settings {
-            ImageSettings::AreaBudget(area_budget) => (
-                area_budget.pooling_kernel_size * area_budget.pooling_kernel_size,
-                0,
-            ),
-            ImageSettings::NemotronParse {} => (super::super::nemotron_parse::PATCHES_PER_FEATURE, 1),
-            _ => (1, 0),
+        let patches_per_feature = match &settings {
+            ImageSettings::AreaBudget(area_budget) => {
+                area_budget.pooling_kernel_size * area_budget.pooling_kernel_size
+            }
+            _ => 1,
         };
         Arc::new(
             ImageProcessor::load(
@@ -403,7 +393,6 @@ mod tests {
                     max_patches_per_image: 65536,
                     max_total_patches: 65536,
                     patches_per_feature,
-                    extra_features_per_image,
                     ..Default::default()
                 },
             )

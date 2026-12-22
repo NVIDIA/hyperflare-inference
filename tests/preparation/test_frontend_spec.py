@@ -93,7 +93,6 @@ def test_image_processor_spec_rejects_unknown_profile_and_invalid_mimo_payload()
     assert {
         "padded_grid", "glm", "radio", "moonvit", "deepseek_row_major",
         "deepseek4", "qwen", "mimo", "area_budget", "max_side_patch_merge",
-        "nemotron_parse",
     } == IMAGE_PROFILES
     bad_mimo = ImageProcessorSpec(
         profile="mimo",
@@ -106,100 +105,3 @@ def test_image_processor_spec_rejects_unknown_profile_and_invalid_mimo_payload()
     )
     with pytest.raises(ValueError, match="resize area"):
         image_settings({}, {}, bad_mimo)
-
-
-def test_nemotron_parse_profile_and_protobuf_roundtrip():
-    from google.protobuf import json_format
-    from ignition.preparation import runtime_core_pb2 as p
-
-    assert p.NEMOTRON_PARSE_IMAGE_PREPARATION == 13
-    assert p.NEMOTRON_PARSE_IMAGE_LAYOUT == 12
-
-    spec = ImageProcessorSpec(profile="nemotron_parse", requires_preprocessor=False)
-    resolved = image_settings({}, {}, spec)
-    assert resolved == {"nemotron_parse": {}}
-
-    wire = json_format.ParseDict(resolved, p.ImageSettings())
-    decoded = p.ImageSettings()
-    decoded.ParseFromString(wire.SerializeToString())
-    assert decoded.WhichOneof("profile") == "nemotron_parse"
-
-    bad_payload = ImageProcessorSpec(profile="nemotron_parse", extract=lambda i, m: {"extra": 1})
-    with pytest.raises(ValueError, match="takes no payload fields"):
-        image_settings({}, {}, bad_payload)
-
-
-def test_prepare_frontend_falls_back_to_unified_processor_config(tmp_path):
-    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<eos>"}))
-    (tmp_path / "config.json").write_text(
-        json.dumps({"model_type": "example_v1", "image_token_id": 100, "video_token_id": 101})
-    )
-    (tmp_path / "processor_config.json").write_text(
-        json.dumps(
-            {
-                "processor_class": "ExampleProcessor",
-                "image_processor": {
-                    "patch_size": 16,
-                    "size": {"shortest_edge": 65536, "longest_edge": 16777216},
-                },
-            }
-        )
-    )
-    spec = ImageProcessorSpec(
-        profile="qwen",
-        processor_fields={"processor_class": "ExampleProcessor"},
-        image_processor_fields={"patch_size": 16},
-        size_fields={"shortest_edge": 65536, "longest_edge": 16777216},
-        model_types=("example_v1",),
-        extract=lambda image, model: {
-            "min_pixels": image["size"]["shortest_edge"],
-            "max_pixels": image["size"]["longest_edge"],
-            "position_side": 48,
-            "image_token_id": model["image_token_id"],
-            "video_token_id": model["video_token_id"],
-        },
-    )
-
-    # Falls back to processor_config.json["image_processor"] when preprocessor_config.json is absent.
-    prepared = prepare_frontend(tmp_path, eos_token_ids=[1], image_spec=spec)
-    assert prepared["image"] == {
-        "qwen": {
-            "min_pixels": 65536,
-            "max_pixels": 16777216,
-            "position_side": 48,
-            "image_token_id": 100,
-            "video_token_id": 101,
-        }
-    }
-
-    # Explicit preprocessor argument never silently falls back to processor_config.json.
-    with pytest.raises(FileNotFoundError):
-        prepare_frontend(
-            tmp_path,
-            eos_token_ids=[1],
-            image_spec=spec,
-            preprocessor=tmp_path / "missing_preprocessor.json",
-        )
-
-    # Prefers preprocessor_config.json when both files are present.
-    (tmp_path / "preprocessor_config.json").write_text(
-        json.dumps(
-            {
-                "processor_class": "ExampleProcessor",
-                "patch_size": 16,
-                "size": {"shortest_edge": 65536, "longest_edge": 16777216},
-            }
-        )
-    )
-    (tmp_path / "processor_config.json").write_text(json.dumps({"processor_class": "WrongProcessor"}))
-    assert prepare_frontend(tmp_path, eos_token_ids=[1], image_spec=spec)["image"]["qwen"]["position_side"] == 48
-
-    # Missing image_processor in processor_config.json raises FileNotFoundError when fallback triggers.
-    (tmp_path / "preprocessor_config.json").unlink()
-    with pytest.raises(FileNotFoundError, match="no image_processor"):
-        prepare_frontend(tmp_path, eos_token_ids=[1], image_spec=spec)
-
-    # Non-object processor_config.json raises ValueError.
-    (tmp_path / "processor_config.json").write_text("[]")
-    with pytest.raises(ValueError, match="JSON object"):
-        prepare_frontend(tmp_path, eos_token_ids=[1], image_spec=spec)

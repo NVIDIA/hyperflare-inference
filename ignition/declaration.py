@@ -270,20 +270,6 @@ class Recipe:
     checkpoint root for plain checkpoints, `metadata/` for MXFP4-CSF containers,
     and `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
-    `matches_config`, when provided, is called as `matches_config(config)` with
-    a fresh deep copy (`dict`) of the parsed `config.json` during
-    architecture-based checkpoint resolution whenever a checkpoint in this
-    recipe matches the checkpoint architecture and overlay packaging. Recipes
-    that declare `matches_config` are evaluated before fallback recipes without
-    `matches_config` (preserving declaration order within each group), allowing
-    multiple recipes that share an architecture string to disambiguate on
-    checkpoint configuration fields without leaking mutations across recipes.
-    Predicates sharing an architecture with a fallback recipe should guard
-    optional or nested keys defensively (for example via `.get()`).
-    Lookup or type exceptions raised by `matches_config` are reported as typed
-    `UsageError` failures naming the checkpoint source and recipe. Checkpoints
-    described only by `model_index.json` do not match recipes with
-    `matches_config`.
     """
 
     name: str
@@ -312,8 +298,6 @@ class Recipe:
     # Whether standalone benchmark preparation prepares text-only graphs without a vision encoder.
     benchmark_language_model_only: bool = False
     inspect_replacement: Callable[[Path, Checkpoint], Checkpoint | None] | None = None
-    # Optional config.json predicate disambiguating multiple recipes that share an architecture.
-    matches_config: Callable[[Mapping[str, object]], bool] | None = None
     # Bytes per rank that the recipe parks in device-visible host memory instead of VRAM,
     # subtracted from the planner's resident-weight estimate. Called with the world size.
     host_offload_bytes: Callable[[int], int] | None = None
@@ -327,8 +311,6 @@ class Recipe:
             raise TypeError("recipe parameters must be a RecipeParameters instance")
         if self.inspect_replacement is not None and not callable(self.inspect_replacement):
             raise TypeError("recipe inspect_replacement must be callable")
-        if self.matches_config is not None and not callable(self.matches_config):
-            raise TypeError("recipe matches_config must be callable")
         if self.host_offload_bytes is not None and not callable(self.host_offload_bytes):
             raise TypeError("recipe host_offload_bytes must be callable")
         if self.export_repository:

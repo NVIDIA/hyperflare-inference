@@ -68,8 +68,8 @@ impl ModelCatalog {
             .vision
             .enabled()
             .then(|| {
-                super::config::image_limits_for_contract(
-                    &model.contract,
+                super::config::image_limits(
+                    &model.contract.vision,
                     model.limits.max_sequence_tokens,
                 )
                 .ok()
@@ -379,11 +379,6 @@ impl ModelCatalog {
 
     pub(super) fn accepts(&self, name: &str) -> bool {
         self.names.contains(name)
-    }
-
-    #[cfg(test)]
-    pub(super) fn card(&self) -> &Value {
-        &self.card
     }
 }
 

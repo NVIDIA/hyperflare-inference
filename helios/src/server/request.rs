@@ -1777,11 +1777,7 @@ fn describe_images(
         image_patches = image_patches
             .checked_add(geometry.patches)
             .ok_or_else(|| Error::admission(AdmissionError::Image, "image patch count overflow"))?;
-        if overrun.is_none()
-            && (image_patches > processor.limits().max_total_patches
-                || processor.limits().batch_tokens(index + 1, image_patches)
-                    > processor.limits().max_image_tokens_per_prompt())
-        {
+        if overrun.is_none() && image_patches > processor.limits().max_total_patches {
             overrun = Some(crate::frontend::images::ImageOverrun {
                 ordinal: index + 1,
                 width: description.width,

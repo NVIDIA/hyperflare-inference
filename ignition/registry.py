@@ -12,7 +12,6 @@ repository replaces them for one invocation.
 from collections.abc import Sequence
 from contextlib import contextmanager
 import contextvars
-import copy
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
 import hashlib
@@ -332,45 +331,19 @@ def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
         and config_path.with_name("model_index.json").exists()
     ):
         metadata_name = "model_index.json"
-    raw_config: dict[str, object] | None = None
     try:
-        if metadata_name == "config.json":
-            parsed = json.loads(config_path.read_text())
-            if not isinstance(parsed, dict):
-                raise TypeError("config.json must contain a JSON object")
-            architectures = parsed["architectures"]
-            raw_config = parsed
-        else:
-            architectures = _checkpoint_architectures(config_path, allow_model_index=allow_model_index)
+        architectures = _checkpoint_architectures(config_path, allow_model_index=allow_model_index)
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise _unsupported(f"{source} has no readable {metadata_name} architecture", recipes) from error
-    ordered_recipes = (
-        *(recipe for recipe in recipes if recipe.matches_config is not None),
-        *(recipe for recipe in recipes if recipe.matches_config is None),
-    )
-    for recipe in ordered_recipes:
+    for recipe in recipes:
         for checkpoint in recipe.checkpoints:
             if not (isinstance(architectures, list) and checkpoint.architecture in architectures):
                 continue
             if overlays:
-                if checkpoint.overlay not in overlays:
-                    continue
-            elif checkpoint.overlay is not None:
-                continue
-            if recipe.matches_config is not None:
-                if raw_config is None:
-                    break
-                try:
-                    matched = bool(recipe.matches_config(copy.deepcopy(raw_config)))
-                except UsageError:
-                    raise
-                except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-                    raise UsageError(
-                        f"{source}: recipe {recipe.name!r} matches_config failed: {error}"
-                    ) from error
-                if not matched:
-                    break
-            return recipe, checkpoint
+                if checkpoint.overlay in overlays:
+                    return recipe, checkpoint
+            elif checkpoint.overlay is None:
+                return recipe, checkpoint
     if overlays:
         schemas = ", ".join(dict.fromkeys(overlay.schema for overlay in overlays))
         packaging = f" packaged as {schemas}"
