@@ -86,7 +86,7 @@ UID with mode `0700`. Replica sharing is local to each host.
 | Serving rendezvous | Rank zero (reachable by peers) | TCP 29800 for Orbit/agent-assisted launches |
 | Host prefix record and pool links | Rank zero on rendezvous interface | Dynamic TCP per launch, plaintext (trusted fabric required) |
 | HTTP API and mDNS | Rank zero (`127.0.0.1` default bind) | Operator HTTP port; UDP 5353 (`224.0.0.251`, `ff02::fb`) if non-loopback |
-| Preparation rendezvous and coordination | Preparation rank zero / peers | Operator port (e.g., TCP 29630) + dynamic TCPStore/Gloo ports |
+| Preparation rendezvous and coordination | Preparation rank zero / peers | Operator port (e.g., TCP 29630), shared-token HMAC auth without encryption + dynamic TCPStore/Gloo ports |
 | Preparation checkpoint and export payloads | Preparation hosts' CX7 interfaces | Dynamic TCP per rank, shared-token HMAC auth without encryption |
 
 Bulk core, checkpoint, and export transfers bind local CX7 IPv4 interfaces and fail without

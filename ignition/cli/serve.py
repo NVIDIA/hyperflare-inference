@@ -474,11 +474,17 @@ def _export_unified(
         return merged
 
     if multi_host:
+        token_file = (
+            str(args.checkpoint_token_file)
+            if getattr(args, "checkpoint_token_file", None) is not None
+            else configuration.get("preparation.checkpoint_token_file").value
+        )
         session = factory(
             args.rendezvous,
             args.ranks,
             identity=source_identity(),
             topology=local_topology(host.gpus[local_gpu_index]),
+            checkpoint_token_file=token_file,
         )
 
     terminated_signal = [None]
@@ -1402,14 +1408,22 @@ def join(args) -> int:
         raise UsageError(f"--gpu {args.gpu} names a GPU this host does not have")
     gpu = host.gpus[args.gpu]
     identity = source_identity()
+    token_file = (
+        str(args.checkpoint_token_file)
+        if getattr(args, "checkpoint_token_file", None) is not None
+        else configuration.get("preparation.checkpoint_token_file").value
+    )
     control, executor, b12x_environment = knock(
         args.rendezvous, args.rank, args.ranks, identity=identity,
-        topology=local_topology(gpu), report=progress)
+        topology=local_topology(gpu),
+        checkpoint_token_file=token_file,
+        report=progress)
     if executor is None:
         return serve_peer_session(
             control,
             rank=args.rank,
             gpu=args.gpu,
+            world=args.ranks,
             config=args.config,
             checkpoint_token_file=getattr(args, "checkpoint_token_file", None),
             progress=progress,
@@ -1424,5 +1438,5 @@ def join(args) -> int:
                export_staging=configuration.directory("export_staging"), identity=identity,
                core_cache=configuration.directory("core_cache"),
                kernel_cache=configuration.directory("kernel_cache"),
-               checkpoint_token_file=(str(args.checkpoint_token_file) if getattr(args, "checkpoint_token_file", None) is not None else configuration.get("preparation.checkpoint_token_file").value))
+               checkpoint_token_file=token_file)
     return 0
