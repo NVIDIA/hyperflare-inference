@@ -28,6 +28,11 @@ def test_absent_default_file_yields_built_in_values(tmp_path, monkeypatch):
     assert configuration.get("server.port") == Setting(8000, "default")
     assert configuration.get("server.thinking_token_budget") == Setting(None, "default")
     assert configuration.get("server.advertise") == Setting(True, "default")
+    assert configuration.get("server.otlp_traces_endpoint") == Setting("", "default")
+    assert configuration.get("server.otlp_traces_protocol") == Setting("", "default")
+    assert configuration.get("server.otlp_service_name") == Setting("flare", "default")
+    assert configuration.get("server.otlp_traces_capture_content") == Setting(False, "default")
+    assert configuration.get("server.otlp_traces_headers") == Setting({}, "default")
     assert configuration.reserve_bytes == 0 and configuration.model is None
     assert configuration.directory("hub_cache") == tmp_path / ".cache/huggingface/hub"
     assert configuration.directory("kernel_cache") == tmp_path / ".cache/flare/kernels"
@@ -204,6 +209,132 @@ def test_export_recipe_parameter_keys_are_rejected_in_config_toml(tmp_path, text
 def test_invalid_files_are_usage_errors(tmp_path, text, message):
     with pytest.raises(UsageError, match=message):
         load(tmp_path, text)
+
+
+def test_otlp_trace_settings_defaults_and_validation(tmp_path):
+    configuration = load(tmp_path, "")
+    assert configuration.get("server.otlp_traces_endpoint") == Setting("", "default")
+    assert configuration.get("server.otlp_traces_protocol") == Setting("", "default")
+    assert configuration.get("server.otlp_service_name") == Setting("flare", "default")
+    assert configuration.get("server.otlp_traces_capture_content") == Setting(False, "default")
+    assert configuration.get("server.otlp_traces_headers") == Setting({}, "default")
+
+    for value in (True, False):
+        config = load(tmp_path, f"[server]\notlp_traces_capture_content = {str(value).lower()}\n")
+        assert config.get("server.otlp_traces_capture_content").value is value
+    for literal in ('"true"', '"false"', "1", "0"):
+        with pytest.raises(UsageError, match="otlp_traces_capture_content in .* must be bool"):
+            load(tmp_path, f"[server]\notlp_traces_capture_content = {literal}\n")
+
+    for protocol in ("", "http/protobuf", "http", "grpc", "HTTP/PROTOBUF", " GRPC "):
+        config = load(tmp_path, f'[server]\notlp_traces_protocol = "{protocol}"\n')
+        assert config.get("server.otlp_traces_protocol").value == protocol
+    for protocol in ("bogus", "http/grpc", "grpcs", "https"):
+        with pytest.raises(UsageError, match="otlp_traces_protocol"):
+            load(tmp_path, f'[server]\notlp_traces_protocol = "{protocol}"\n')
+
+    for name in ("flare", "flare-test"):
+        config = load(tmp_path, f'[server]\notlp_service_name = "{name}"\n')
+        assert config.get("server.otlp_service_name").value == name
+    for name in ("", "   "):
+        with pytest.raises(UsageError, match="otlp_service_name"):
+            load(tmp_path, f'[server]\notlp_service_name = "{name}"\n')
+
+    config = load(
+        tmp_path,
+        '[server]\notlp_traces_headers = { Authorization = "Bearer token", "X-Tenant" = "acme", "X-Empty" = "" }\n',
+    )
+    assert config.get("server.otlp_traces_headers").value == {
+        "Authorization": "Bearer token",
+        "X-Tenant": "acme",
+        "X-Empty": "",
+    }
+    for text in (
+        '[server]\notlp_traces_headers = { "" = "token" }\n',
+        '[server]\notlp_traces_headers = { "   " = "token" }\n',
+        '[server]\notlp_traces_headers = { Authorization = 123 }\n',
+        '[server]\notlp_traces_headers = { "Bad\\nKey" = "token" }\n',
+        '[server]\notlp_traces_headers = { "Bad Name" = "token" }\n',
+        '[server]\notlp_traces_headers = { "Bad=Key" = "token" }\n',
+        '[server]\notlp_traces_headers = { Authorization = "Bad\\nValue" }\n',
+    ):
+        with pytest.raises(UsageError, match="otlp_traces_headers"):
+            load(tmp_path, text)
+    with pytest.raises(UsageError, match="must be dict"):
+        load(tmp_path, '[server]\notlp_traces_headers = "Authorization=Bearer"\n')
+
+    for endpoint in (
+        "",
+        "http://collector.test:4318",
+        "https://collector.test:4318",
+        "grpc://collector.test:4317",
+        "grpcs://collector.test:4317",
+    ):
+        config = load(tmp_path, f'[server]\notlp_traces_endpoint = "{endpoint}"\n')
+        assert config.get("server.otlp_traces_endpoint").value == endpoint
+    for endpoint in (
+        "ftp://collector.test:4318",
+        "notaurl",
+        "http://",
+        "http:///path",
+        "http://collector.test:abc",
+        "http://collector.test:99999",
+        "http://collector.test:",
+        "http://collector.test:4318 /x",
+        "http://user@collector.test:4318",
+        "http://collector.test:4318#frag",
+        "http://collector.test:4318#",
+    ):
+        with pytest.raises(UsageError, match="otlp_traces_endpoint"):
+            load(tmp_path, f'[server]\notlp_traces_endpoint = "{endpoint}"\n')
+    for protocol in ("http/protobuf", "http"):
+        with pytest.raises(UsageError, match="otlp_traces_endpoint"):
+            load(
+                tmp_path,
+                '[server]\notlp_traces_endpoint = "grpc://collector.test:4317"\n'
+                f'otlp_traces_protocol = "{protocol}"\n',
+            )
+    load(
+        tmp_path,
+        '[server]\notlp_traces_endpoint = "grpc://collector.test:4317"\n'
+        'otlp_traces_protocol = "grpc"\n',
+    )
+    load(
+        tmp_path,
+        '[server]\notlp_traces_endpoint = "grpc://collector.test:4317/opentelemetry.proto.collector.trace.v1.TraceService/Export"\n',
+    )
+    for bad_grpc_toml in (
+        '[server]\notlp_traces_endpoint = "grpc://collector.test:4317/custom"\n',
+        '[server]\notlp_traces_endpoint = "grpcs://collector.test:4317/v1/traces"\n',
+        '[server]\notlp_traces_endpoint = "http://collector.test:4318/v1/traces"\notlp_traces_protocol = "grpc"\n',
+    ):
+        with pytest.raises(UsageError, match="otlp_traces_endpoint"):
+            load(tmp_path, bad_grpc_toml)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Connection",
+        "Content-Type",
+        "content-length",
+        "Host",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "transfer-encoding",
+        "Upgrade",
+    ],
+)
+def test_otlp_trace_reserved_headers_are_rejected(tmp_path, header):
+    with pytest.raises(UsageError, match="otlp_traces_headers"):
+        load(tmp_path, f'[server]\notlp_traces_headers = {{ "{header}" = "x" }}\n')
+
+
+@pytest.mark.parametrize("escape", ["\\u0000", "\\u001f", "\\u007f", "\\u00e9"])
+def test_otlp_trace_header_values_reject_control_characters(tmp_path, escape):
+    with pytest.raises(UsageError, match="otlp_traces_headers"):
+        load(tmp_path, f'[server]\notlp_traces_headers = {{ Authorization = "bad{escape}value" }}\n')
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -453,6 +584,11 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
+        ("server", "otlp_traces_endpoint"): '"http://127.0.0.1:4318"',
+        ("server", "otlp_traces_protocol"): '"http/protobuf"',
+        ("server", "otlp_service_name"): '"flare-test"',
+        ("server", "otlp_traces_capture_content"): "true",
+        ("server", "otlp_traces_headers"): '{"Authorization" = "Bearer token"}',
         ("defaults", "max_concurrency"): "4",
         ("defaults", "embedding_table_storage"): '"auto"',
         ("models", "max_concurrency"): "2",

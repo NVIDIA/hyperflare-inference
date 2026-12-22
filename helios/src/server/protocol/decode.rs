@@ -958,6 +958,7 @@ pub(crate) fn decode_with_compaction(
     compaction_codec: Option<&crate::server::responses::CompactionCodec>,
 ) -> Result<Decoded> {
     body.as_object().ok_or("request must be a JSON object")?;
+    let requested_model = body.get("model").and_then(Value::as_str).map(str::to_owned);
     reject(
         &body,
         &["logit_bias", "guided_json"],
@@ -1195,6 +1196,7 @@ pub(crate) fn decode_with_compaction(
     }
     Ok(Decoded {
         request,
+        requested_model,
         stream: flag(&body, "stream", false)?,
         echo: flag(&body, "echo", false)?,
         observation,

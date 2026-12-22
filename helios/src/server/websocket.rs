@@ -8,7 +8,8 @@
 //! continuation state (`previous_response_id`) dropped on disconnect.
 
 use super::{
-    HttpState, admit_generation_with_wake, check_browser_origin_headers, http, protocol::Protocol,
+    HttpState, admit_generation_with_wake, check_browser_origin_headers, http, otlp,
+    protocol::Protocol,
     responses::CachedResponse,
 };
 use axum::{
@@ -217,6 +218,10 @@ pub(super) async fn responses_websocket_with_limits(
         return non_websocket_error();
     };
     let cache_write_policy = http::parse_cache_control_write_policy(headers);
+    let trace_context = state
+        .tracer
+        .as_ref()
+        .and_then(|_| otlp::extract_from_headers(headers));
     if let Err(failure) = state.text_runtime() {
         let (status, body) = http::failure_body(&state, Protocol::Responses, failure);
         return (status, axum::Json(body)).into_response();
@@ -239,7 +244,15 @@ pub(super) async fn responses_websocket_with_limits(
     ws.max_message_size(limit)
         .max_frame_size(limit)
         .on_upgrade(move |socket| {
-            serve_socket(state, socket, ws_permit, local_max_bytes, timeouts, cache_write_policy)
+            serve_socket(
+                state,
+                socket,
+                ws_permit,
+                local_max_bytes,
+                timeouts,
+                cache_write_policy,
+                trace_context,
+            )
         })
 }
 
@@ -271,6 +284,7 @@ async fn serve_socket(
     local_max_bytes: usize,
     timeouts: WebSocketTimeouts,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    trace_context: Option<otlp::IncomingTraceContext>,
 ) {
     let mut shutdown = state.shutdown_tx.subscribe();
     let mut local_cache = LocalCacheSlot::new(state.websockets.clone(), local_max_bytes);
@@ -320,6 +334,7 @@ async fn serve_socket(
                     &mut local_cache,
                     cache_write_policy,
                     text.into(),
+                    trace_context.as_ref(),
                 )
                 .await
                 {
@@ -360,6 +375,7 @@ async fn handle_text_frame(
     local_cache: &mut LocalCacheSlot,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     raw_bytes: axum::body::Bytes,
+    trace_context: Option<&otlp::IncomingTraceContext>,
 ) -> bool {
     let parsed: Value = match serde_json::from_slice(&raw_bytes) {
         Ok(value) => value,
@@ -442,6 +458,19 @@ async fn handle_text_frame(
         .first_response
         .observe(admitted_at, state.runtime.metrics_handle());
     let ingress_ns = super::observation::monotonic_ns();
+    let trace = state.tracer.as_ref().map(|tracer| {
+        otlp::ActiveRequestTrace::new(
+            tracer.clone(),
+            Protocol::Responses,
+            true,
+            "/v1/responses",
+            "GET",
+            Some(true),
+            ingress_ns,
+            state.response_model.clone(),
+            trace_context,
+        )
+    });
     let started = match http::start_generation(
         state.clone(),
         Protocol::Responses,
@@ -454,6 +483,7 @@ async fn handle_text_frame(
             ws_local_cache: local_cache.get(),
             admitted_at,
             ingress_ns,
+            trace,
         },
     )
     .await

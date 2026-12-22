@@ -1934,6 +1934,9 @@ fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json:
         config["wake_on_request"] = settings.wake_on_request.into();
         config["wake_on_request_from_config"] = true.into();
     }
+    if let Some(otlp) = &settings.otlp_traces {
+        otlp.apply_to_server_config(config);
+    }
 }
 
 #[cfg(test)]
