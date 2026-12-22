@@ -214,13 +214,18 @@ impl ServingProfile<'_> {
                 cache_bytes: resolved.cache_bytes,
             })
         };
+        let budget = policy::ServingMemoryBudget::for_device(
+            options.memory_limit,
+            unified,
+            budgets.unified.as_ref().map_or(totals[0], |shared| shared.memory.total),
+        );
         let mut detail = MemoryEstimate {
             device_headroom_bytes: memory::device_headroom(
-                options.memory_limit,
+                budget.numeric,
                 cap.serving_headroom_bytes(),
             ),
             host_reserve_bytes: budgets.unified.as_ref().map_or(0, |shared| {
-                memory::unified_reserve(shared.memory.total, true, options.memory_limit.is_some())
+                memory::unified_reserve(shared.memory.total, true, budget.numeric.is_some())
             }),
             prefix_device_bytes_per_rank: budgets.prefix.device_bytes,
             prefix_host_bytes: budgets.prefix.offload_host,

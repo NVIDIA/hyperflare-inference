@@ -233,9 +233,12 @@ fn resolve(
                 c.ranks[i].fixed_device_bytes
             }),
             fixed_mapped_host_bytes: cap.map(|c| c.ranks[i].fixed_mapped_host_bytes),
-            occupied_limit_bytes: options
-                .memory_limit
-                .and_then(|m| m.occupied_bytes(d.memory.total)),
+            occupied_limit_bytes: policy::ServingMemoryBudget::for_device(
+                options.memory_limit,
+                d.integrated,
+                d.memory.total,
+            )
+            .occupied,
             estimated_cache_and_pool_bytes: estimate.as_ref().map(|e| e.cache_and_pool_bytes[i]),
         })
         .collect();
@@ -529,6 +532,8 @@ mod tests {
         );
         assert_eq!(value["estimates"]["memory"]["host_kv_bytes"], 0);
         assert_eq!(value["ranks"][0]["gpu"], 1);
+        assert_eq!(value["ranks"][0]["occupied_limit_bytes"], 10u64 << 30);
+        assert_eq!(value["estimates"]["memory"]["device_headroom_bytes"], 0);
         assert_eq!(value["requested_concurrency"], 3);
         assert_eq!(value["estimates"]["concurrency"], 3);
         assert_eq!(value["estimates"]["device_kv_tokens"], 32768);
@@ -713,12 +718,23 @@ mod tests {
         };
         let report = preview(&["--gpus", "3", "--sleep-on-idle", "60s"]).unwrap();
         assert_eq!(report.ranks[0].gpu, 3);
+        assert_eq!(report.memory_limit, None);
+        assert_eq!(
+            report.ranks[0].occupied_limit_bytes,
+            policy::ServingMemoryBudget::for_device(None, true, 16 << 30).occupied
+        );
         assert_eq!(report.placement, "explicit GPU order");
         assert_eq!(report.effective_sleep_level, Some(2));
         let estimates = report.estimates.unwrap();
         assert_eq!(estimates.concurrency, 4);
         assert!(estimates.concurrency_reason.is_some());
         assert!(estimates.memory.host_reserve_bytes > 0);
+        assert!(estimates.memory.device_headroom_bytes > 0);
+        let reserved = preview(&["--memory-limit=-1G"]).unwrap();
+        assert_eq!(reserved.ranks[0].occupied_limit_bytes, None);
+        let memory = reserved.estimates.unwrap().memory;
+        assert_eq!(memory.device_headroom_bytes, 1 << 30);
+        assert_eq!(memory.host_reserve_bytes, 0);
         assert_eq!(estimates.effective_kv_extension, "off (unified memory)");
         assert_eq!(estimates.effective_kv_limit.as_deref(), Some("concurrency"));
         assert_eq!(estimates.device_kv_tokens, Some(4 * 32768));

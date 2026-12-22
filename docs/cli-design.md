@@ -673,8 +673,12 @@ speculative verification widths, embedding storage and cache capacity. Use
 
 - `deployment_candidates` gives the selector's outcome and reason for each
   candidate it evaluated.
-- `ranks` gives the memory snapshot, fixed weights and remaining cache and
-  pool budget for each GPU. `estimates.memory` gives the reserves, host
+- `memory_limit` records the requested setting or `null` for automatic sizing.
+  Each entry in `ranks` gives the memory snapshot, fixed weights, effective
+  `occupied_limit_bytes` and remaining cache and pool budget for that GPU.
+  Integrated ranks share the occupied limit. A free-memory reserve appears
+  as headroom and leaves `occupied_limit_bytes` null.
+  `estimates.memory` gives the reserves, host
   allocations and embedding budget used in the calculation. Its
   `embedding_promotion` field gives the number of complete tables in RAM and
   the next cache budget that would allow another table to fit.

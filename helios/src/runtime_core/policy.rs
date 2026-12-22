@@ -143,30 +143,40 @@ impl std::fmt::Display for PlacementError {
     }
 }
 
+/// Per-device serving limits for placement and memory estimates. A free-memory
+/// reserve reduces available capacity without setting a ceiling on occupied bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ServingMemoryBudget {
+    pub(super) numeric: Option<MemoryLimit>,
+    /// Maximum occupied bytes, shared across local ranks on integrated GPUs.
+    pub occupied: Option<u64>,
+}
+
+impl ServingMemoryBudget {
+    pub fn for_device(limit: Option<MemoryLimit>, _integrated: bool, total: u64) -> Self {
+        Self {
+            numeric: limit,
+            occupied: limit.and_then(|limit| limit.occupied_bytes(total)),
+        }
+    }
+
+    fn bound(self, bytes: u64) -> u64 {
+        match self.numeric {
+            Some(MemoryLimit::Reserve(reserve)) => bytes.saturating_sub(reserve),
+            _ => bytes.min(self.occupied.unwrap_or(bytes)),
+        }
+    }
+}
+
 /// Effective per-GPU upper ceiling from total memory and optional `--memory-limit`.
 fn effective_gpu_capacity(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    match limit {
-        None => gpu.total_bytes,
-        Some(MemoryLimit::Bytes(bytes)) => gpu.total_bytes.min(bytes),
-        Some(MemoryLimit::Fraction(frac)) => {
-            gpu.total_bytes
-                .min((gpu.total_bytes as f64 * frac).floor() as u64)
-        }
-        Some(MemoryLimit::Reserve(reserve)) => gpu.total_bytes.saturating_sub(reserve),
-    }
+    ServingMemoryBudget::for_device(limit, gpu.integrated, gpu.total_bytes).bound(gpu.total_bytes)
 }
 
 /// Effective available memory on `gpu` right now under optional `--memory-limit`.
 fn effective_gpu_free(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    let free = gpu.free_bytes.min(gpu.total_bytes);
-    match limit {
-        None => free,
-        Some(MemoryLimit::Bytes(bytes)) => free.min(bytes),
-        Some(MemoryLimit::Fraction(frac)) => {
-            free.min((gpu.total_bytes as f64 * frac).floor() as u64)
-        }
-        Some(MemoryLimit::Reserve(reserve)) => free.saturating_sub(reserve),
-    }
+    ServingMemoryBudget::for_device(limit, gpu.integrated, gpu.total_bytes)
+        .bound(gpu.free_bytes.min(gpu.total_bytes))
 }
 
 /// Enumerate all `k`-combinations of `items` in ascending lexicographical order.
