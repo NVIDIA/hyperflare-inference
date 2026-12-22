@@ -1446,18 +1446,19 @@ impl NativeModel {
                 },
                 None,
             );
-            let before_contexts = if matches!(
-                options.memory_limit,
-                Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_))
-            ) {
-                Some(
-                    devices
-                        .iter()
-                        .map(|&device| NativeResources::memory_before_context(device))
+            // Only occupied limits charge context creation. Discover the integrated
+            // attribute before taking the baseline for an automatic Windows budget.
+            let before_contexts = match options.memory_limit {
+                Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_)) => Some(
+                    devices.iter().map(|&device| NativeResources::memory_before_context(device))
                         .collect::<Result<Vec<_>>>()?,
-                )
-            } else {
-                None
+                ),
+                None if cfg!(windows) => {
+                    let caps = NativeResources::visible_device_capabilities(devices)?;
+                    caps.iter().any(|cap| cap.integrated)
+                        .then(|| caps.into_iter().map(|cap| cap.memory).collect())
+                }
+                _ => None,
             };
             let reserve_codec_partition = options.prefix_cache.enabled()
                 && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;

@@ -143,8 +143,8 @@ impl std::fmt::Display for PlacementError {
     }
 }
 
-/// Per-device serving limits for placement and memory estimates. A free-memory
-/// reserve reduces available capacity without setting a ceiling on occupied bytes.
+/// Only numeric overrides replace the core, driver and unified host reserves.
+/// The workstation ceiling and the available memory after reserves are independent bounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServingMemoryBudget {
     pub(super) numeric: Option<MemoryLimit>,
@@ -153,10 +153,31 @@ pub struct ServingMemoryBudget {
 }
 
 impl ServingMemoryBudget {
-    pub fn for_device(limit: Option<MemoryLimit>, _integrated: bool, total: u64) -> Self {
+    pub fn for_device(limit: Option<MemoryLimit>, integrated: bool, total: u64) -> Self {
+        Self::resolve(limit, cfg!(windows), integrated, total)
+    }
+
+    pub(super) fn resolve(limit: Option<MemoryLimit>, windows: bool, integrated: bool, total: u64) -> Self {
+        let occupied = match limit {
+            None if windows && integrated => Some(total / 2),
+            None => None,
+            Some(limit) => limit.occupied_bytes(total),
+        };
         Self {
-            numeric: limit,
-            occupied: limit.and_then(|limit| limit.occupied_bytes(total)),
+            numeric: limit.filter(|&l| l != MemoryLimit::Greedy),
+            occupied,
+        }
+    }
+
+    pub(super) fn workstation(self) -> bool {
+        self.numeric.is_none() && self.occupied.is_some()
+    }
+
+    pub(super) fn ceiling_hint(self, required: u64) -> &'static str {
+        if self.workstation() && self.occupied.is_some_and(|cap| required > cap) {
+            ". Use --memory-limit greedy to remove the Windows workstation ceiling"
+        } else {
+            ""
         }
     }
 
@@ -240,6 +261,15 @@ pub fn select_deployment_and_gpus(
         });
     }
 
+    let ceiling_hint = |indices: &[usize], required: u64| {
+        indices.iter().find_map(|&index| {
+            let gpu = &topology.gpus[index];
+            let policy = ServingMemoryBudget::for_device(memory_limit, gpu.integrated, gpu.total_bytes);
+            let hint = policy.ceiling_hint(required);
+            (required <= gpu.total_bytes && !hint.is_empty()).then_some(hint)
+        }).unwrap_or("")
+    };
+
     // If `--gpus` is explicit, restrict candidate TPs to that exact GPU count and evaluate those GPUs.
     if let Some(requested_ordinals) = explicit_gpus {
         if requested_ordinals.is_empty() {
@@ -289,9 +319,10 @@ pub fn select_deployment_and_gpus(
                 });
             }
             last_reason = format!(
-                "deployment {} needs {:.2} GiB per GPU",
+                "deployment {} needs {:.2} GiB per GPU{}",
                 cand.id,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
+                ceiling_hint(&selected_indices, cand.min_per_gpu_bytes),
             );
         }
         return Err(PlacementError::Infeasible {
@@ -354,10 +385,11 @@ pub fn select_deployment_and_gpus(
             .collect();
         if cap_fitting.is_empty() {
             last_infeasible = format!(
-                "deployment {} (TP{}) needs {:.2} GiB per GPU, exceeding device capacity/limit",
+                "deployment {} (TP{}) needs {:.2} GiB per GPU, exceeding device capacity/limit{}",
                 cand.id,
                 cand.tensor_parallel,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
+                ceiling_hint(&compatible, cand.min_per_gpu_bytes),
             );
             continue;
         }
@@ -1395,6 +1427,37 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
 
+    #[test]
+    fn workstation_ceiling_only_applies_to_automatic_windows_integrated_memory() {
+        for windows in [false, true] {
+            for integrated in [false, true] {
+                for gib in [32, 48, 64, 128] {
+                    let total = gib * GIB;
+                    let resolve = |limit| ServingMemoryBudget::resolve(limit, windows, integrated, total);
+                    let auto = resolve(None);
+                    let capped = windows && integrated;
+                    assert_eq!(auto.workstation(), capped);
+                    assert_eq!(auto.occupied, capped.then_some(total / 2));
+                    assert_eq!(auto.bound(total - GIB), if capped { total / 2 } else { total - GIB });
+                    assert_eq!(auto.bound(10 * GIB), 10 * GIB);
+                    let greedy = resolve(Some(MemoryLimit::Greedy));
+                    assert_eq!(greedy.numeric, None);
+                    assert_eq!(greedy.bound(total - GIB), total - GIB);
+                    for (limit, expected) in [
+                        (MemoryLimit::Bytes(24 * GIB), 24 * GIB),
+                        (MemoryLimit::Fraction(0.75), total * 3 / 4),
+                        (MemoryLimit::Reserve(4 * GIB), total - 5 * GIB),
+                    ] {
+                        let policy = resolve(Some(limit));
+                        assert_eq!(policy.numeric, Some(limit));
+                        assert_eq!(policy.bound(total - GIB), expected);
+                        assert!(!policy.workstation());
+                    }
+                }
+            }
+        }
+    }
+
     fn gpu(ord: i32, arch: [i32; 2], platform: Option<&'static str>, total_gib: u64, free_gib: u64) -> VisibleGpu {
         VisibleGpu {
             ordinal: ord,
@@ -1430,6 +1493,29 @@ mod tests {
     // -------------------------------------------------------------------------
     // 1. GPU, Deployment & TP Placement Matrix
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn workstation_placement_explains_the_ceiling_and_honors_greedy() {
+        let topology = GpuTopology {
+            gpus: vec![spark(0, 64, 56)],
+            ..Default::default()
+        };
+        let candidates = [cand("resident", 1, [12, 1], true, 36)];
+        for devices in [None, Some(&[0][..])] {
+            let select = |limit| {
+                select_deployment_and_gpus(&topology, &candidates, devices, None, None, limit)
+            };
+            if cfg!(windows) {
+                let error = select(None).unwrap_err();
+                assert!(error.to_string().contains("--memory-limit greedy"));
+            } else {
+                assert_eq!(select(None).unwrap().gpus, [0]);
+            }
+            assert_eq!(select(Some(MemoryLimit::Greedy)).unwrap().gpus, [0]);
+            let error = select(Some(MemoryLimit::Fraction(0.5))).unwrap_err();
+            assert!(!error.to_string().contains("greedy"));
+        }
+    }
 
     #[test]
     fn skips_incompatible_display_gpu_at_ordinal_zero() {
@@ -1849,7 +1935,7 @@ mod tests {
         // Case 1: Ample surplus above concurrency*context KV -> promotes full Ram.
         let ample = plan_unified_memory(UnifiedMemoryRequest {
             memory: spark_mem,
-            memory_limit: None,
+            memory_limit: Some(MemoryLimit::Greedy),
             default_headroom: 64 * MIB,
             fixed_model_bytes: 30 * GIB,
             min_device_pool_bytes: 0,
@@ -1862,13 +1948,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ample.embedding.storage, Storage::Ram);
-        // Verify pre-allocation fixed weights are deducted even when `memory_limit` is `None`.
+        // Greedy sizing still charges fixed weights before promotion.
         let tight_unlimited = plan_unified_memory(UnifiedMemoryRequest {
             memory: MemorySnapshot {
                 free: 60 * GIB,
                 total: 64 * GIB,
             },
-            memory_limit: None,
+            memory_limit: Some(MemoryLimit::Greedy),
             default_headroom: 64 * MIB,
             fixed_model_bytes: 40 * GIB,
             min_device_pool_bytes: 0,

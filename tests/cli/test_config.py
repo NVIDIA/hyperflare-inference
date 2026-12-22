@@ -274,7 +274,7 @@ def test_pool_memory_limits_accept_valid_values(tmp_path, key, value):
 
 
 @pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
-@pytest.mark.parametrize("value", ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "--2G", "2P", "18446744073709551616T", "lots"])
+@pytest.mark.parametrize("value", ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "--2G", "2P", "18446744073709551616T", "lots", "greedy"])
 def test_pool_memory_limits_reject_invalid_values(tmp_path, key, value):
     with pytest.raises(UsageError, match=f"memory {key}"):
         load(tmp_path, f'[memory]\n{key} = "{value}"\n')
@@ -425,6 +425,11 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     )
     assert overlay.get("server.api_key_file") == Setting("/tmp/flare-api.key", "[server]")
     assert overlay.get("memory.limit") == Setting("48G", "[memory]")
+
+    greedy = load(tmp_path, '[memory]\nlimit = "greedy"\n')
+    assert greedy.get("memory.limit") == Setting("greedy", "[memory]")
+    with pytest.raises(UsageError, match="limit and reserve"):
+        load(tmp_path, '[memory]\nlimit = "greedy"\nreserve = "8G"\n')
 
     empty_limit = load(tmp_path, '[memory]\nlimit = ""\nreserve = "0"\n')
     assert empty_limit.get("memory.limit") == Setting("", "[memory]")

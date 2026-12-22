@@ -296,6 +296,7 @@ mod tests {
     #[test]
     fn memory_and_kv_modes_reuse_engine_semantics() {
         for (text, expected) in [
+            ("greedy", MemoryLimit::Greedy),
             ("30G", MemoryLimit::Bytes(30 << 30)),
             ("-8G", MemoryLimit::Reserve(8 << 30)),
             ("0.8", MemoryLimit::Fraction(0.8)),

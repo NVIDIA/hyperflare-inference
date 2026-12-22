@@ -71,9 +71,10 @@ impl NativeResources {
     /// `cuInit(0)` (which adds ~0.6-1.3 s and prematurely latches `CUDA_VISIBLE_DEVICES` before
     /// core-driven device selection completes). Falls back to CUDA driver queries for integrated
     /// GPUs, MIG slices, heterogeneous multi-GPU hosts under default `FASTEST_FIRST` ordering,
-    /// or environments without NVML.
+    /// or environments without NVML. On Windows only CUDA can distinguish an integrated GPU
+    /// with a nonzero dedicated carveout from a discrete GPU reporting the same NVML total.
     pub fn visible_device_capabilities(ordinals: &[i32]) -> Result<Vec<DeviceCapability>> {
-        if let Some(devices) = visible_device_capabilities_nvml(ordinals) {
+        if !cfg!(windows) && let Some(devices) = visible_device_capabilities_nvml(ordinals) {
             return Ok(devices);
         }
         let driver = Driver::load()?;

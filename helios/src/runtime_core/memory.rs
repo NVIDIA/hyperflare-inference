@@ -14,6 +14,7 @@ use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
 use super::{
     KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, NativeModel, NativeResources,
     format::{Core, Memory, invalid},
+    policy::ServingMemoryBudget,
 };
 use crate::{
     Result,
@@ -141,8 +142,7 @@ pub fn host_ram_bytes() -> Option<MemorySnapshot> {
         .map(|(free, total)| MemorySnapshot { free, total })
 }
 
-/// Implicit host service and system reserve subtracted from an integrated GPU's unified DRAM when
-/// no explicit `--memory-limit` is configured.
+/// Host service and system reserve for automatic and greedy sizing on integrated GPUs.
 pub fn integrated_host_reserve_bytes(total: u64) -> u64 {
     host_reserve_bytes(total)
 }
@@ -692,7 +692,7 @@ pub(super) fn headroom(
 
 /// Memory caches may use on one rank: free memory less the headroom, and on an integrated GPU
 /// also the server's later host allocations and a twentieth of memory for the system when using
-/// the default reserve. An explicit memory limit removes those implicit reserves.
+/// the default reserve. A numeric memory limit removes those implicit reserves.
 fn budget(free: u64, total: u64, headroom: u64, integrated: bool, explicit_limit: bool) -> u64 {
     let host = if integrated && !explicit_limit {
         host_reserve_bytes(total)
@@ -703,15 +703,15 @@ fn budget(free: u64, total: u64, headroom: u64, integrated: bool, explicit_limit
 }
 
 /// Host memory available for prefix-cache offload on an integrated (unified-memory) GPU.
-/// Honors an explicit `--memory-limit` directly without subtracting implicit service or
-/// system reserves; otherwise applies the same scaled host reserve as [`budget`].
+/// Numeric overrides replace the host reserve. Automatic and greedy sizing retain it.
 pub(super) fn integrated_offload_host_budget(
     memory: MemorySnapshot,
     loaded: u64,
     limit: Option<MemoryLimit>,
     future: u64,
 ) -> u64 {
-    match limit {
+    let policy = ServingMemoryBudget::for_device(limit, true, memory.total);
+    let available = match policy.numeric {
         None => flare_selene::offload::host_pool_budget_from(
             memory.free,
             memory.total,
@@ -723,14 +723,11 @@ pub(super) fn integrated_offload_host_budget(
             .min(memory.total)
             .saturating_sub(reserve)
             .saturating_sub(future),
-        Some(limit) => {
-            let physical = memory.free.min(memory.total).saturating_sub(future);
-            match limit.occupied_bytes(memory.total) {
-                Some(cap) => physical.min(cap.saturating_sub(loaded.saturating_add(future))),
-                None => physical,
-            }
-        }
-    }
+        Some(_) => memory.free.min(memory.total).saturating_sub(future),
+    };
+    policy.occupied.map_or(available, |cap| {
+        available.min(cap.saturating_sub(loaded.saturating_add(future)))
+    })
 }
 
 /// Account for loaded storage and observed module/graph growth. The device observation is
@@ -777,10 +774,10 @@ pub(super) fn fixed_bytes(core: &Core, integrated: bool) -> Result<u64> {
         })
 }
 
-pub(super) fn limited_budget(
+fn remaining_budget(
     memory: MemorySnapshot,
     loaded: u64,
-    limit: Option<MemoryLimit>,
+    policy @ ServingMemoryBudget { numeric: limit, .. }: ServingMemoryBudget,
     default_headroom: u64,
     integrated: bool,
     future: u64,
@@ -798,16 +795,31 @@ pub(super) fn limited_budget(
         limit.is_some(),
     )
     .saturating_sub(future);
-    let Some(cap) = limit.and_then(|limit| limit.occupied_bytes(memory.total)) else {
+    let Some(cap) = policy.occupied else {
         return Ok(available);
     };
     let required = loaded
         .checked_add(future)
         .ok_or_else(|| invalid("loaded memory footprint overflows the device budget"))?;
-    let remaining = cap.checked_sub(required).ok_or_else(|| invalid(format!(
-        "memory limit is {cap} bytes, but loaded model resources require {required} bytes"
-    )))?;
+    let remaining = cap.checked_sub(required).ok_or_else(|| {
+        let hint = policy.ceiling_hint(required);
+        invalid(format!(
+            "memory limit is {cap} bytes, but loaded model resources require {required} bytes{hint}"
+        ))
+    })?;
     Ok(available.min(remaining))
+}
+
+pub(super) fn limited_budget(
+    memory: MemorySnapshot,
+    loaded: u64,
+    limit: Option<MemoryLimit>,
+    default_headroom: u64,
+    integrated: bool,
+    future: u64,
+) -> Result<u64> {
+    let policy = ServingMemoryBudget::for_device(limit, integrated, memory.total);
+    remaining_budget(memory, loaded, policy, default_headroom, integrated, future)
 }
 
 /// Token limits describe useful history. Draft-page offsets are storage required in addition
@@ -3485,13 +3497,12 @@ impl NativeModel {
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
     ) -> Result<()> {
-        if !matches!(
-            options.memory_limit,
-            Some(MemoryLimit::Bytes(_) | MemoryLimit::Fraction(_))
-        ) {
-            return Ok(());
-        }
         for ((rank, core), &memory) in self.ranks.iter().zip(cores).zip(initial) {
+            if ServingMemoryBudget::for_device(options.memory_limit, rank.integrated, memory.total)
+                .occupied.is_none()
+            {
+                continue;
+            }
             let fixed = if rank.integrated {
                 cores
                     .iter()
@@ -3878,9 +3889,8 @@ impl NativeModel {
                 )
             };
             if can_decline_locally
-                && options
-                    .memory_limit
-                    .and_then(|limit| limit.occupied_bytes(memory.total))
+                && ServingMemoryBudget::for_device(options.memory_limit, rank.integrated, memory.total)
+                    .occupied
                     .is_some_and(|limit| loaded.saturating_add(future) > limit)
             {
                 return Ok(CacheSizing::CandidateFits(false));
@@ -4551,11 +4561,16 @@ impl NativeModel {
             gib(&loaded_bytes),
             gib(&available),
         );
-        match options
-            .memory_limit
-            .unwrap_or(MemoryLimit::Reserve(reserve - HEADROOM_BYTES))
-        {
-            MemoryLimit::Reserve(0) => {}
+        let policy = ServingMemoryBudget::for_device(
+            options.memory_limit, integrated > 0, observations[0].total,
+        );
+        if policy.workstation() {
+            summary.push_str(" · Windows workstation limit 50% of unified memory");
+        } else if options.memory_limit == Some(MemoryLimit::Greedy) {
+            summary.push_str(" · greedy");
+        }
+        match policy.numeric.unwrap_or(MemoryLimit::Reserve(reserve - HEADROOM_BYTES)) {
+            MemoryLimit::Greedy | MemoryLimit::Reserve(0) => {}
             MemoryLimit::Reserve(bytes) => {
                 summary.push_str(&format!(" · reserve {}", MemoryLimit::Bytes(bytes)));
             }
@@ -5230,6 +5245,32 @@ mod tests {
     }
 
     #[test]
+    fn workstation_budget_charges_fixed_and_future_bytes_and_preserves_reserves() {
+        let gib = 1u64 << 30;
+        let total = 64 * gib;
+        let auto = ServingMemoryBudget::resolve(None, true, true, total);
+        let greedy = ServingMemoryBudget::resolve(Some(MemoryLimit::Greedy), true, true, total);
+        let fraction = ServingMemoryBudget::resolve(Some(MemoryLimit::Fraction(0.5)), true, true, total);
+        let remaining = |policy, free, loaded| {
+            remaining_budget(MemorySnapshot { free, total }, loaded, policy, gib, true, 2 * gib)
+        };
+        // With 10 GiB loaded and 2 GiB pending, the same 20 GiB remains in either launch order.
+        for free in [50 * gib, 32 * gib] {
+            assert_eq!(remaining(auto, free, 10 * gib).unwrap(), 20 * gib);
+        }
+        let safe = 16 * gib - gib - host_reserve_bytes(total) - 2 * gib;
+        assert_eq!(remaining(auto, 16 * gib, 10 * gib).unwrap(), safe);
+        assert_eq!(remaining(greedy, 16 * gib, 10 * gib).unwrap(), safe);
+        assert_eq!(remaining(fraction, 16 * gib, 10 * gib).unwrap(), 14 * gib);
+        assert_eq!(remaining(auto, 32 * gib, 30 * gib).unwrap(), 0);
+        let err = remaining(auto, 32 * gib, 30 * gib + 1).unwrap_err();
+        assert!(err.to_string().contains("--memory-limit greedy"));
+        assert!(remaining(greedy, 32 * gib, 30 * gib + 1).unwrap() > 0);
+        assert!(!remaining(fraction, 32 * gib, 30 * gib + 1).unwrap_err()
+            .to_string().contains("greedy"));
+    }
+
+    #[test]
     fn integrated_offload_host_budget_matches_small_soc_scaling_and_explicit_limits() {
         let mib = 1u64 << 20;
         let gib = 1u64 << 30;
@@ -5239,8 +5280,12 @@ mod tests {
         };
         // Default uses scaled 64 MiB + total/20 reserve.
         assert_eq!(
-            integrated_offload_host_budget(orin8, 4 * gib, None, 512 * mib),
+            integrated_offload_host_budget(orin8, 4 * gib, Some(MemoryLimit::Greedy), 512 * mib),
             3 * gib - 512 * mib - (64 * mib + (8 * gib) / 20)
+        );
+        assert_eq!(
+            integrated_offload_host_budget(orin8, 4 * gib, None, 512 * mib),
+            if cfg!(windows) { 0 } else { 3 * gib - 512 * mib - (64 * mib + (8 * gib) / 20) }
         );
         // Explicit reserve replaces implicit host/system reserve.
         assert_eq!(
@@ -5264,7 +5309,7 @@ mod tests {
         );
 
         // Disk-only offload on integrated GPUs stays bounded at two streaming windows
-        // (`intake_slots(layout, 1)`) even when an explicit `--memory-limit` unlocks
+        // (`intake_slots(layout, 1)`) even when a numeric `--memory-limit` unlocks
         // extra unified memory, leaving the difference for GPU KV pages, while warm+disk
         // retains concurrency-scaled intake under the same explicit/SoC budget.
         let geometry = vec![flare_selene::testing::geometry(64, &[("kv", 1 << 20)], 8 << 20)];
@@ -5309,7 +5354,8 @@ mod tests {
             memory_bytes: Some(warm_bytes),
             ..disk_only
         };
-        let orin_warm_budget = integrated_offload_host_budget(orin8, 4 * gib, None, warm_bytes);
+        let orin_warm_budget =
+            integrated_offload_host_budget(orin8, 4 * gib, Some(MemoryLimit::Greedy), warm_bytes);
         let (_, warm_host) = warm_and_disk
             .headroom_with_inputs_for_budget(1, &layout, inputs, None, orin_warm_budget)
             .unwrap();
@@ -5449,7 +5495,7 @@ mod tests {
         // Without an explicit limit, retain default headroom, host allowance, and the 5% system share.
         assert_eq!(
             limited_budget(memory, 20 * gib, None, HEADROOM_BYTES, true, 8 * gib).unwrap(),
-            45 * gib - HEADROOM_BYTES
+            if cfg!(windows) { 22 * gib } else { 45 * gib - HEADROOM_BYTES }
         );
         let plentiful = MemorySnapshot {
             free: 120 * gib,
@@ -5457,7 +5503,7 @@ mod tests {
         };
         assert_eq!(
             limited_budget(plentiful, 0, None, HEADROOM_BYTES, true, 0).unwrap(),
-            93 * gib - HEADROOM_BYTES
+            if cfg!(windows) { 50 * gib } else { 93 * gib - HEADROOM_BYTES }
         );
     }
 
@@ -6693,6 +6739,7 @@ SwapTotal:              0 kB
             };
             for limit in [
                 None,
+                Some(MemoryLimit::Greedy),
                 Some(MemoryLimit::Reserve(6 << 30)),
                 Some(MemoryLimit::Bytes(108 << 30)),
                 Some(MemoryLimit::Bytes(90 << 30)),

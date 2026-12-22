@@ -107,7 +107,7 @@ four desktop-specific rules:
 | Setting (`RuntimeSettings`) | Runtime behavior |
 | --- | --- |
 | Serving GPU (`gpu`) | Visible NVIDIA GPU index (default `0`), single-GPU cores only |
-| Serving memory (`memory_limit`) | Per-GPU occupied size (`30G`), free reserve (`-8G`), or total fraction (`0.8`); blank inherits config/core reserve |
+| Serving memory (`memory_limit`) | Automatic inherits configuration, then caps integrated GPUs at 50% of CUDA-visible total memory. Greedy (`greedy`) removes the ceiling and retains reserves. An occupied size (`30G`), free reserve (`-8G`), or total fraction (`0.8`) replaces both. |
 | Pool budgets (`pool_vram`, `pool_ram`) | Per-GPU `Capacity::DEVICE_POOL` and per-host pinned `AsyncTransfer` ceilings (`0`, `12G`, `-8G`, `0.25`); blank inherits config/automatic budget |
 | KV capacity (`kv_cache_limit`) | `context` (default), `memory`, `concurrency`, or a positive shared token count |
 | Concurrency (`max_concurrency`) | `1..=64` within prepared capacity; blank inherits config/core default |
