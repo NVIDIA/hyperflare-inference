@@ -181,14 +181,18 @@ class _GpuHardwareProfile:
     is_integrated: bool | None
     cuda_cores: int | None = None
     uuid: str | None = None
+    shared_memory_per_multiprocessor: int | None = None
 
-    def worker_fingerprint(self) -> tuple[str, int, int, int | None, int | None, bool | None]:
+    def worker_fingerprint(
+        self,
+    ) -> tuple[str, int, int, int | None, int | None, int | None, bool | None]:
         return (
             self.name.strip(),
             self.major,
             self.minor,
             self.multi_processor_count,
             self.shared_memory_per_block_optin,
+            self.shared_memory_per_multiprocessor,
             self.is_integrated,
         )
 
@@ -223,6 +227,9 @@ def _hardware_from_torch_props(props, *, label: str) -> _GpuHardwareProfile:
     shared_optin = getattr(props, "shared_memory_per_block_optin", None)
     if shared_optin is not None and (type(shared_optin) is not int or shared_optin <= 0):
         raise ValueError(f"{label} device properties have invalid shared_memory_per_block_optin")
+    shared_mp = getattr(props, "shared_memory_per_multiprocessor", None)
+    if shared_mp is not None and (type(shared_mp) is not int or shared_mp <= 0):
+        raise ValueError(f"{label} device properties have invalid shared_memory_per_multiprocessor")
     is_integrated = bool(getattr(props, "is_integrated", False))
     uuid = _normalize_uuid(getattr(props, "uuid", None))
     return _GpuHardwareProfile(
@@ -232,7 +239,9 @@ def _hardware_from_torch_props(props, *, label: str) -> _GpuHardwareProfile:
         multi_processor_count=sm_count,
         shared_memory_per_block_optin=shared_optin,
         is_integrated=is_integrated,
+        cuda_cores=None,
         uuid=uuid,
+        shared_memory_per_multiprocessor=shared_mp,
     )
 
 
@@ -500,6 +509,20 @@ def _validate_hardware_parity(
                 f"compile GPU {helper_label} shared_memory_per_block_optin={helper.shared_memory_per_block_optin} "
                 f"does not match target device shared_memory_per_block_optin={target.shared_memory_per_block_optin}"
             )
+    if target.shared_memory_per_multiprocessor is not None:
+        if helper.shared_memory_per_multiprocessor is None:
+            if require_optin_shared_mem:
+                raise ValueError(
+                    f"compile GPU {helper_label} is missing shared_memory_per_multiprocessor "
+                    f"(target requires {target.shared_memory_per_multiprocessor})"
+                )
+        elif helper.shared_memory_per_multiprocessor != target.shared_memory_per_multiprocessor:
+            raise ValueError(
+                f"compile GPU {helper_label} shared_memory_per_multiprocessor="
+                f"{helper.shared_memory_per_multiprocessor} "
+                f"does not match target device shared_memory_per_multiprocessor="
+                f"{target.shared_memory_per_multiprocessor}"
+            )
     if (
         target.cuda_cores is not None
         and helper.cuda_cores is not None
@@ -513,7 +536,7 @@ def _validate_hardware_parity(
 
 def _verify_worker_hardware(device, expected_hardware) -> None:
     """Fail closed inside a worker subprocess if the bound GPU differs from the target export GPU."""
-    exp_name, exp_major, exp_minor, exp_sms, exp_optin, exp_integrated = expected_hardware
+    exp_name, exp_major, exp_minor, exp_sms, exp_optin, exp_mp, exp_integrated = expected_hardware
     actual = _hardware_from_torch_props(
         torch.cuda.get_device_properties(device),
         label=f"worker device {device}",
@@ -525,6 +548,7 @@ def _verify_worker_hardware(device, expected_hardware) -> None:
         multi_processor_count=exp_sms,
         shared_memory_per_block_optin=exp_optin,
         is_integrated=exp_integrated,
+        shared_memory_per_multiprocessor=exp_mp,
     )
     _validate_hardware_parity(
         expected,
@@ -1070,7 +1094,7 @@ def compiler_resources(
     return resources
 
 
-def allocate_workers(resources, counts, hosts):
+def allocate_workers(resources, counts, hosts, *, allow_lending=True):
     """Admit forward compiler workers once per host, including zero-worker owners."""
     workers = [0] * len(resources)
     for host in dict.fromkeys(hosts):
@@ -1083,8 +1107,15 @@ def allocate_workers(resources, counts, hosts):
         limit = min(jobs, min(resources[rank].limit for rank in members))
         remaining = available - headroom
         for _ in range(limit):
-            able = [rank for rank in members if workers[rank] < resources[rank].capacity
-                    and resources[rank].worker_bytes <= remaining]
+            able = [
+                rank for rank in members
+                if workers[rank] < (
+                    resources[rank].capacity
+                    if allow_lending
+                    else min(counts[rank], resources[rank].capacity)
+                )
+                and resources[rank].worker_bytes <= remaining
+            ]
             if not able:
                 break
             rank = min(able, key=lambda rank: (workers[rank], rank))
@@ -1093,8 +1124,12 @@ def allocate_workers(resources, counts, hosts):
         if not any(workers[rank] for rank in members):
             # Small forwards can fit below the concurrency estimate. Preserve one worker per host
             # under the minimum allowance without multiplying that allowance by the rank count.
-            able = [rank for rank in members if resources[rank].capacity
-                    and resources[rank].min_worker_bytes <= remaining]
+            able = [
+                rank for rank in members
+                if resources[rank].capacity
+                and (allow_lending or counts[rank] > 0)
+                and resources[rank].min_worker_bytes <= remaining
+            ]
             if able:
                 workers[able[0]] = 1
             else:

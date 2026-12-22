@@ -138,7 +138,8 @@ so b12x tuning entries stay shared across export modes (`trial_session`
 propagates `forward_namespace` extras). Forwards or stages independent of
 forward-only keys declare `compilation_namespace_exclude` or
 `CompiledStage.namespace_exclude` to share filtered cache roots;
-`ForwardCache._publication_lock` locks touched roots in sorted path order.
+`ForwardCache._publication_lock` locks the sorted union of touched roots across
+same-host ranks on the host lock holder.
 
 ### Runtime patches
 
@@ -352,23 +353,40 @@ For tight-VRAM exports where resident weights approach GPU capacity:
 
 PCIe collective declarations tune alongside local kernels in b12x.
 `CollectivePreparation` relays collective tuning in TP rank order (scored by
-slowest rank). When ranks hold unequal local catalogs on identical devices with
-matching scratch limits, `RecordedPreparationSession._mixed_tuning_batches`
-exchanges dependency-closed local keys and candidate materialization
-fingerprints via `CollectivePreparation.gather_tuning_metadata`, running shared
-local groups first as a sharded batch before remainder batches (non-local ranks
-still join completion and failure relays). `ReplicaPreparation` scopes
-exchanges within each serving TP replica while sharding independent candidates
-across corresponding ranks of replicas.
+slowest rank). Full and partial candidate sharding, multi-host selection-cache
+seeding, post-tuning selection reconciliation, and cross-rank scratch-layout
+finalization require every rank to match on device identity, effective compute
+SM count (`effective_device_sm_count`), block and multiprocessor shared-memory
+limits, and post-reservation `scratch_limit`; ranks that differ fall back to
+independent per-rank tuning and local scratch finalization. On unsharded
+multi-rank runs, ranks align job splitting (splitting whenever any rank is
+integrated) and job counts, and every rank—including local-only nonmembers—enters
+`CollectivePreparation.prepare` for any job in which a peer declares a
+collective. When ranks hold
+unequal local catalogs on matching hardware and scratch limits,
+`RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed
+local keys and candidate materialization fingerprints via
+`CollectivePreparation.gather_tuning_metadata`, running shared local groups
+first as a sharded batch before remainder batches (non-local ranks still join
+completion and failure relays). `ReplicaPreparation` scopes exchanges within
+each serving TP replica while sharding independent candidates across
+corresponding ranks of replicas.
 
 Pass the preparation coordinator to `capture_forwards` so each variant compiles
-once across ranks (borrowing idle host workers before closing compiler pools and
-exchanging missing artifacts across hosts). Local preparation may also supply
+once across ranks when every rank matches on device identity, effective SM
+count, shared-memory limits, and tuning scratch parity (borrowing idle host
+workers before closing compiler pools and exchanging missing artifacts across
+hosts). When ranks differ in hardware geometry or tuning parity,
+`ForwardCache._prepare_ranks` isolates compilation ownership, cache artifacts,
+and `InductorSelections` kernel winners per rank (skipping cross-rank lending
+and cross-host artifact transfers) while preserving lockstep allocation order,
+warmup barriers, and failure propagation. Local preparation may also supply
 homogeneous helper GPUs via `--compile-gpus` (propagated through `Plan`,
 `BasePreparationConfig`, `RecordedPreparationSession`, `bind_compile_gpus`, and
 `rank_group.prepare_group` to `ForwardCache` and `CompilePool`), which shards
-helper GPUs disjointly across local ranks, validates hardware parity
-fail-closed before and inside worker subprocesses, preserves each rank's
+helper GPUs disjointly across local ranks, validates hardware parity (including
+block and multiprocessor shared-memory limits) fail-closed before and inside
+worker subprocesses, preserves each rank's
 logical CUDA ordinal through distinct `CUDA_VISIBLE_DEVICES` padding when
 enough distinct helper GPUs exist (falling back to ordinal 0 with standard
 device relocation on load otherwise), and bounds workers by per-GPU free VRAM,
@@ -378,8 +396,9 @@ Gloo control group well below its timeout so multi-forward compilations do not
 expire waiting peers while preserving stall bounds, failure propagation, and
 dead-peer detection. All ranks bind local tensors and
 handles and warm/capture in the agreed descending order. At each
-complete-forward boundary, ranks adopt the first canonical Inductor selection
-per generated source and candidate contract (normalizing only CUDA ordinal).
+complete-forward boundary on matching hardware, ranks adopt the first canonical
+Inductor selection per generated source and candidate contract (normalizing
+only CUDA ordinal).
 When a bound forward or stage is unfrozen or reconciled selections change on
 any rank, a second warmup verifies frozen selections and persists the frozen
 artifact; matching frozen cache hits skip replay and rewrites. Keep shard

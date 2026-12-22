@@ -536,9 +536,8 @@ class CollectivePreparation:
     def reconcile_selections(self, requests):
         """Choose one actual configuration for matching requests or declarations across ranks.
 
-        Unsharded remainder components in unequal catalogs (or catalogs on
-        heterogeneous hardware) still need matching scratch layouts before
-        compiled forwards are shared. Requests whose ranks share a single
+        Unsharded remainder components in unequal catalogs on matching hardware
+        still need matching scratch layouts before compiled forwards are shared. Requests whose ranks share a single
         declaration—or whose declarations include any rank-unique entry absent
         from other ranks—reconcile by request name so every rank adopts rank
         zero's configuration. When a request name maps to multiple rotated

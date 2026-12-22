@@ -672,6 +672,27 @@ def test_minimum_worker_allowance_preserves_one_worker_per_host(shared_bytes, av
         allocate_workers(resources, [10] * 2, ["a"] * 2)
 
 
+def test_allocate_workers_without_lending_skips_idle_ranks_and_assigns_missing_owners():
+    from ignition.preparation.compile_pool import CompilerResources, allocate_workers
+
+    # One worker fits on the host: with lending disabled, idle rank 0 (counts[0]=0) must not
+    # steal the worker from rank 1 (counts[1]=1).
+    one_worker = [CompilerResources(4, 40 << 30, 16, 32 << 30, 8 << 30)] * 2
+    assert allocate_workers(one_worker, [0, 1], ["host", "host"], allow_lending=True) == [1, 0]
+    assert allocate_workers(one_worker, [0, 1], ["host", "host"], allow_lending=False) == [0, 1]
+
+    # Minimum-worker fallback must also target a rank with missing forwards when lending is off.
+    tight_min = [CompilerResources(4, 10 << 30, 16, 32 << 30, 8 << 30)] * 2
+    assert allocate_workers(tight_min, [0, 1], ["host", "host"], allow_lending=False) == [0, 1]
+
+    # Two workers fit on the host and only rank 1 has missing work: rank 0 stays at 0.
+    two_workers = [CompilerResources(4, 72 << 30, 16, 32 << 30, 8 << 30)] * 2
+    assert allocate_workers(two_workers, [0, 2], ["host", "host"], allow_lending=False) == [0, 2]
+
+    # Genuine starvation: both ranks have missing work, only one worker fits.
+    assert allocate_workers(one_worker, [1, 1], ["host", "host"], allow_lending=False) == [1, 0]
+
+
 def test_explicit_forward_workers_are_bounded_by_cpu_affinity(monkeypatch):
     from ignition.preparation import compile_pool, host_memory
 
@@ -965,6 +986,7 @@ def _gpu_props(
     minor=0,
     multi_processor_count=188,
     shared_memory_per_block_optin=101376,
+    shared_memory_per_multiprocessor=232448,
     is_integrated=False,
     uuid=None,
 ):
@@ -974,6 +996,7 @@ def _gpu_props(
         minor=minor,
         multi_processor_count=multi_processor_count,
         shared_memory_per_block_optin=shared_memory_per_block_optin,
+        shared_memory_per_multiprocessor=shared_memory_per_multiprocessor,
         is_integrated=is_integrated,
         uuid=uuid,
     )
@@ -1054,6 +1077,7 @@ def test_resolve_compile_gpus_handles_cuda_visible_devices_and_rejects_invalid_o
         ({"multi_processor_count": 144}, "multi_processor_count"),
         ({"name": "NVIDIA GeForce RTX 5090"}, "model"),
         ({"shared_memory_per_block_optin": 65536}, "shared_memory_per_block_optin"),
+        ({"shared_memory_per_multiprocessor": 101376}, "shared_memory_per_multiprocessor"),
         ({"is_integrated": True}, "memory topology"),
     ],
 )
@@ -1110,9 +1134,16 @@ def test_external_helper_gpu_parity_and_worker_side_hardware_guard(monkeypatch):
         compile_pool.CompilePool("cuda:0", compile_gpus=("GPU-aaaa", "GPU-bbbb"), workers=2)
 
     # Worker-side guard fails closed before compilation if bound worker GPU differs.
-    expected = _gpu_props().name, 12, 0, 188, 101376, False
+    expected = compile_pool._hardware_from_torch_props(_gpu_props(), label="target").worker_fingerprint()
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: _gpu_props(multi_processor_count=170))
     with pytest.raises(ValueError, match="multi_processor_count"):
+        compile_pool._verify_worker_hardware(torch.device("cuda:0"), expected)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: _gpu_props(shared_memory_per_multiprocessor=101376),
+    )
+    with pytest.raises(ValueError, match="shared_memory_per_multiprocessor"):
         compile_pool._verify_worker_hardware(torch.device("cuda:0"), expected)
 
 
@@ -1283,7 +1314,7 @@ def test_multi_gpu_compile_pool_posix_dispatch_env_isolation_and_shutdown(monkey
             assert fn is compile_pool._compile_forward
             assert args[1] == torch.device("cuda:1")
             assert args[8] == (
-                "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 12, 0, 188, 101376, False,
+                "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 12, 0, 188, 101376, 232448, False,
             )
 
     # Shutdown still closes every remaining sub-pool if one sub-pool raises during shutdown.
@@ -1679,14 +1710,21 @@ def test_external_integrated_gpu_memory_rules_and_worker_optin_shared_mem_guard(
     assert res.available == 96 << 30
     assert res.capacity > 0
 
-    # 3. Fail-closed opt-in shared memory check on visible helpers AND inside _verify_worker_hardware.
-    expected = _gpu_props().name, 12, 0, 188, 101376, False
+    # 3. Fail-closed opt-in and per-SM shared memory checks on visible helpers AND inside _verify_worker_hardware.
+    expected = compile_pool._hardware_from_torch_props(_gpu_props(), label="target").worker_fingerprint()
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
         lambda _dev: _gpu_props(shared_memory_per_block_optin=None),
     )
     with pytest.raises(ValueError, match="missing shared_memory_per_block_optin"):
+        compile_pool._verify_worker_hardware(torch.device("cuda:0"), expected)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: _gpu_props(shared_memory_per_multiprocessor=None),
+    )
+    with pytest.raises(ValueError, match="missing shared_memory_per_multiprocessor"):
         compile_pool._verify_worker_hardware(torch.device("cuda:0"), expected)
 
     compile_pool.os.environ["CUDA_VISIBLE_DEVICES"] = "8,9"
