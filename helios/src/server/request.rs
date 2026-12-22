@@ -778,22 +778,22 @@ pub(super) fn template_inputs<'a>(
     if let Some(choice) = tool_choice {
         options.insert("tool_choice".into(), choice.into());
     }
-    if !options.contains_key("reasoning_effort") {
+    if options.get("reasoning_effort").is_none_or(Value::is_null) {
+        options.remove("reasoning_effort");
         if let Some(effort) = opts.effort {
-            use super::inference::Effort;
-            let candidates: &[&str] = match effort {
-                Effort::Minimal => &["minimal", "low"],
-                Effort::Low => &["low"],
-                Effort::Medium => &["medium", "high"],
-                Effort::High => &["high", "medium"],
-                Effort::Max => &["max", "xhigh", "high", "medium"],
-            };
             options.insert(
                 "reasoning_effort".into(),
-                frontend.resolve_effort(candidates)?.into(),
+                frontend
+                    .resolve_effort(effort_candidates(effort))?
+                    .into(),
             );
+        } else if raw.is_none() {
+            // The declared default is what a request that names no effort is served, which is
+            // what `GetCapabilities` reports as `default_reasoning_effort`.
+            insert_default_reasoning_effort(frontend, &mut options);
         }
     }
+    frontend.check_reasoning_effort(&options)?;
 
     if request.tool_choice == ToolChoice::None {
         options.insert("tools".into(), Value::Array(vec![]));
@@ -831,6 +831,81 @@ pub(super) fn template_inputs<'a>(
         options.insert("add_generation_prompt".into(), Value::Bool(false));
     }
     Ok((normalized, raw, options))
+}
+
+/// Levels, best first, that satisfy an abstract [`super::inference::Effort`].
+pub(super) fn effort_candidates(effort: super::inference::Effort) -> &'static [&'static str] {
+    use super::inference::Effort;
+    match effort {
+        Effort::Minimal => &["minimal", "low", "medium", "high", "xhigh", "max"],
+        Effort::Low => &["low", "minimal", "medium", "high", "xhigh", "max"],
+        Effort::Medium => &["medium", "high", "low", "xhigh", "max", "minimal"],
+        Effort::High => &["high", "medium", "max", "xhigh", "low", "minimal"],
+        Effort::Max => &["max", "xhigh", "high", "medium", "low", "minimal"],
+    }
+}
+
+/// Applies a requested `reasoning_effort` name to a turn's template options.
+///
+/// Standard levels resolve to the first level the loaded core accepts, and `none` disables
+/// thinking through `enable_thinking`. Other names pass through for the encoder or the
+/// core-declared vocabulary to accept or reject.
+pub(super) fn apply_reasoning_effort(
+    frontend: &Frontend,
+    template: &mut Map<String, Value>,
+    requested: &str,
+) -> Result<()> {
+    use super::inference::Effort;
+    let candidates: &[&str] = match requested {
+        "none" => {
+            insert_effort_level(template, "none");
+            return Ok(());
+        }
+        "minimal" => effort_candidates(Effort::Minimal),
+        "low" => effort_candidates(Effort::Low),
+        "medium" => effort_candidates(Effort::Medium),
+        "high" => effort_candidates(Effort::High),
+        "xhigh" => &["xhigh", "max", "high", "medium", "low", "minimal"],
+        "max" => effort_candidates(Effort::Max),
+        other => {
+            insert_effort_level(template, other);
+            return Ok(());
+        }
+    };
+    let level = frontend.resolve_effort(candidates)?;
+    insert_effort_level(template, level);
+    Ok(())
+}
+
+/// Writes the resolved `reasoning_effort` a request is served: `none` disables thinking, and
+/// every other level names the option.
+fn insert_effort_level(template: &mut Map<String, Value>, level: &str) {
+    if level == "none" {
+        template.insert("enable_thinking".into(), false.into());
+    } else {
+        template.insert("reasoning_effort".into(), level.into());
+    }
+}
+
+/// Adds the core-declared default `reasoning_effort` to a turn's template options.
+///
+/// A request that names no effort is served the level `GetCapabilities` reports as
+/// `default_reasoning_effort`. A request that already disabled thinking names `none`, which no
+/// level expresses, so the default is left out rather than restoring the effort it turned off.
+pub(in crate::server) fn insert_default_reasoning_effort(
+    frontend: &Frontend,
+    template: &mut Map<String, Value>,
+) {
+    if template.get("enable_thinking") == Some(&Value::Bool(false)) {
+        return;
+    }
+    if let Some(default) = frontend
+        .declared_reasoning_effort()
+        .map(|declared| declared.default_value.as_str())
+        .filter(|default| !default.is_empty())
+    {
+        insert_effort_level(template, default);
+    }
 }
 
 pub(super) fn thinking_budget_close(

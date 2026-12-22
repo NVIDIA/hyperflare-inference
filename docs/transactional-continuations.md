@@ -25,11 +25,11 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 
 | RPC | Purpose |
 | --- | --- |
-| `GetCapabilities` | Reports loaded `model_id`, aliases, `max_model_len`, `vocab_size`, `max_concurrency`, `strict_tools`, `speculative_grammar_delivery`, `tool_parser_kind`, `allow_logprobs`, `core_parameters`, `default_max_tokens`, `prefill_chunk_size`, sleep state, and vision capabilities (`supports_vision`, `max_image_bytes`, `max_images_per_prompt`). |
-| `CreateContinuation` | Creates an in-memory continuation record from initial messages, static tool schemas, `core_parameters`, and `cache_salt`, with optional zero-decode prompt prefill (`prefill: true`). |
+| `GetCapabilities` | Reports loaded `model_id`, aliases, `max_model_len`, `vocab_size`, `max_concurrency`, `strict_tools`, `speculative_grammar_delivery`, `tool_parser_kind`, `allow_logprobs`, `core_parameters`, `default_max_tokens`, `prefill_chunk_size`, sleep state, vision capabilities (`supports_vision`, `max_image_bytes`, `max_images_per_prompt`), and the `reasoning_effort` vocabulary (`reasoning_efforts`, `default_reasoning_effort`): the core's declared list or, when the contract declares none, the levels its prompt encoder or prepared chat template implements, with the level a turn that names none is served. Both are empty when that frontend implements no level; a derived list is advisory and does not reject a turn. |
+| `CreateContinuation` | Creates an in-memory continuation record from initial messages, static tool schemas, `core_parameters`, `cache_salt`, and optional `reasoning_effort`, with optional zero-decode prompt prefill (`prefill: true`). |
 | `GetContinuation` / `DeleteContinuation` | Looks up or removes an in-memory continuation record. |
-| `Append` | Client-streaming zero-decode background prefill (`max_new_tokens = 0`, zero age price) publishing an `Anchor` checkpoint. Clients stream incremental chunks (`flush_prefill: true`) so post-tool prefill overlaps with local command execution. |
-| `Session` | Bidirectional single-branch turn stream handling `StartTurn` (immutable inherited headers, grammar-only `TOOL_CHOICE_ALLOWED` subsetting, `require_exact_prefix` verification, structured `AnswerConstraint`, sampling, `continue_final_message`) and `CancelTurn`. |
+| `Append` | Client-streaming zero-decode background prefill (`max_new_tokens = 0`, zero age price) publishing an `Anchor` checkpoint. Clients stream incremental chunks (`flush_prefill: true`) so post-tool prefill overlaps with local command execution. `Append` inherits the parent continuation's resolved `reasoning_effort` template options so subsequent `require_exact_prefix` turns match the prefilled prefix. |
+| `Session` | Bidirectional single-branch turn stream handling `StartTurn` (immutable inherited headers, grammar-only `TOOL_CHOICE_ALLOWED` subsetting, `require_exact_prefix` verification, structured `AnswerConstraint`, sampling, `continue_final_message`, `reasoning_effort`) and `CancelTurn`. `StartTurn.reasoning_effort` resolves standard level names through the same ladders as the HTTP routes and fails with `invalid_argument` outside a core-declared vocabulary; a turn that names none is served the core-declared `default_reasoning_effort`, or the encoder default when the core declares none. |
 
 ## Runtime execution invariants
 
@@ -270,7 +270,10 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   continuation as active workers and pinning it against ephemeral cleanup until
   the side question finishes without mutating session history), atomic
   `/rewind` and `/fork` (using a private `GIT_INDEX_FILE`), `/clear`,
-  `/status`, interactive `/sessions` and bare `/resume` (with live substring
+  `/status`, `/effort` (listing the reasoning-effort levels the connected server
+  reports with the served level marked, or selecting another level for the rest
+  of the session, shown beside the model name in the footer), interactive
+  `/sessions` and bare `/resume` (with live substring
   filtering, relative timestamps, turn counts, and scrollback restoration),
   interactive `/servers` (browsing all `_ai-gateway._tcp.local.` mDNS and
   localhost Flare servers with live `GetCapabilities` probing, `Ctrl-R` rescan,

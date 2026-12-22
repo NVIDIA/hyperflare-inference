@@ -33,8 +33,23 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::{Code, Request, metadata::MetadataValue, transport::Endpoint};
 
-/// Byte-level ChatML fixture with `<think>...</think>` reasoning and Qwen tool calls.
-fn grpc_tool_fixture() -> Fixture {
+/// ChatML template with `<think>...</think>` reasoning and Qwen tool calls.
+const GRPC_TOOL_TEMPLATE: &str = concat!(
+    "{% if tools %}<|im_start|>tools\n{{ tools | tojson }}<|im_end|>\n{% endif %}",
+    "{% for m in messages %}<|im_start|>{{ m.role }}\n",
+    "{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}",
+    "{% if m.content is string %}{{ m.content }}{% endif %}",
+    "{% if m.tool_calls %}{% for tc in m.tool_calls %}",
+    "<tool_call><function={{ tc.function.name }}>",
+    "{% for k, v in tc.function.arguments|items %}<parameter={{ k }}>{{ v }}</parameter>{% endfor %}",
+    "</function></tool_call>",
+    "{% endfor %}{% endif %}",
+    "{% if not (loop.last and continue_final_message) %}<|im_end|>\n{% mark %}{% endif %}",
+    "{% endfor %}{% if not continue_final_message %}<|im_start|>assistant{{ '\n' }}{% endif %}"
+);
+
+/// Byte-level ChatML tokenizer over `template`, with the id of its end-of-turn token.
+fn chatml_frontend(template: &str) -> (Frontend, u32) {
     static SERIAL: AtomicUsize = AtomicUsize::new(0);
     let directory = std::env::temp_dir().join(format!(
         "flare-grpc-test-{}-{}",
@@ -75,19 +90,6 @@ fn grpc_tool_fixture() -> Fixture {
         )
         .unwrap();
     let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
-    let template = concat!(
-        "{% if tools %}<|im_start|>tools\n{{ tools | tojson }}<|im_end|>\n{% endif %}",
-        "{% for m in messages %}<|im_start|>{{ m.role }}\n",
-        "{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}",
-        "{% if m.content is string %}{{ m.content }}{% endif %}",
-        "{% if m.tool_calls %}{% for tc in m.tool_calls %}",
-        "<tool_call><function={{ tc.function.name }}>",
-        "{% for k, v in tc.function.arguments|items %}<parameter={{ k }}>{{ v }}</parameter>{% endfor %}",
-        "</function></tool_call>",
-        "{% endfor %}{% endif %}",
-        "{% if not (loop.last and continue_final_message) %}<|im_end|>\n{% mark %}{% endif %}",
-        "{% endfor %}{% if not continue_final_message %}<|im_start|>assistant{{ '\n' }}{% endif %}"
-    );
     let tok_bytes = tokenizer.to_string(false).unwrap();
     let tok_path = directory.join("tokenizer.json");
     let tpl_path = directory.join("chat_template.jinja");
@@ -111,7 +113,12 @@ fn grpc_tool_fixture() -> Fixture {
     )
     .unwrap();
     let _ = std::fs::remove_dir_all(&directory);
+    (frontend, eos)
+}
 
+/// Byte-level ChatML fixture with `<think>...</think>` reasoning and Qwen tool calls.
+fn grpc_tool_fixture() -> Fixture {
+    let (frontend, eos) = chatml_frontend(GRPC_TOOL_TEMPLATE);
     let mut fixture = Fixture::new();
     fixture.frontend = frontend;
     fixture.config.eos_token_ids = vec![eos];
@@ -151,17 +158,41 @@ async fn spawn_grpc_http_server(
     api_key: Option<String>,
     served_names: Vec<String>,
     has_grammar_delivery: bool,
+    reasoning_effort: Option<crate::model::contract::EnumValues>,
 ) -> (
     SocketAddr,
     Arc<Frontend>,
     mpsc::Receiver<WorkerMessage>,
     tokio::task::JoinHandle<()>,
 ) {
-    let mut fixture = grpc_tool_fixture();
+    spawn_grpc_http_server_from(
+        grpc_tool_fixture(),
+        api_key,
+        served_names,
+        has_grammar_delivery,
+        reasoning_effort,
+    )
+    .await
+}
+
+async fn spawn_grpc_http_server_from(
+    mut fixture: Fixture,
+    api_key: Option<String>,
+    served_names: Vec<String>,
+    has_grammar_delivery: bool,
+    reasoning_effort: Option<crate::model::contract::EnumValues>,
+) -> (
+    SocketAddr,
+    Arc<Frontend>,
+    mpsc::Receiver<WorkerMessage>,
+    tokio::task::JoinHandle<()>,
+) {
     let vocabulary = fixture.frontend.tokenizer().get_vocab_size(true);
     fixture.config.contract.vocabulary = vocabulary;
     fixture.config.contract.input_vocabulary = vocabulary;
     fixture.config.sampling_defaults.top_k = -1;
+    fixture.config.contract.frontend.reasoning_effort = reasoning_effort;
+    let declared_effort = fixture.config.contract.frontend.reasoning_effort.clone();
     let delimiters =
         crate::model::reasoning_delimiter_tokens(&fixture.frontend, &fixture.config.contract.frontend)
             .unwrap();
@@ -201,7 +232,8 @@ async fn spawn_grpc_http_server(
         crate::model::CoreCapabilities::from_contract(&model.config().contract, &manifest)
             .unwrap(),
     );
-    let frontend = Arc::new(fixture.frontend);
+    // Serving loads the declared vocabulary into the frontend, so the fixture does too.
+    let frontend = Arc::new(fixture.frontend.with_reasoning_effort(declared_effort));
     let continuations = Arc::new(ContinuationStore::default());
     let response_model =
         crate::server::models::response_name(model.config(), &served_names).to_owned();
@@ -316,7 +348,7 @@ fn user_msg(text: &str) -> ConversationMessage {
 #[tokio::test]
 async fn single_port_http_and_grpc_capabilities_continuations_append_and_session() {
     let (addr, frontend, receiver, server_task) =
-        spawn_grpc_http_server(None, vec!["flare-code-alias".into()], true).await;
+        spawn_grpc_http_server(None, vec!["flare-code-alias".into()], true, None).await;
 
     // 1. Verify HTTP/1.1 endpoints continue working on the exact same port.
     let (health_status, health_json) = http_get_json(addr, "/health", None).await;
@@ -357,6 +389,8 @@ async fn single_port_http_and_grpc_capabilities_continuations_append_and_session
     assert!(caps.allow_logprobs);
     assert!(!caps.is_sleeping);
     assert_eq!(caps.sleep_level, 0);
+    assert!(caps.reasoning_efforts.is_empty());
+    assert!(caps.default_reasoning_effort.is_empty());
 
     // Spawn mock worker thread handling incoming text/prefill requests.
     let worker_frontend = frontend.clone();
@@ -458,6 +492,7 @@ async fn single_port_http_and_grpc_capabilities_continuations_append_and_session
             core_parameters: HashMap::new(),
             cache_salt: "session-1".into(),
             prefill: true,
+            reasoning_effort: None,
         })
         .await
         .unwrap()
@@ -547,6 +582,7 @@ async fn single_port_http_and_grpc_capabilities_continuations_append_and_session
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: false,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -611,6 +647,7 @@ async fn single_port_http_and_grpc_capabilities_continuations_append_and_session
             max_output_tokens: Some(16),
             thinking_token_budget: None,
             require_exact_prefix: false,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -662,11 +699,548 @@ async fn single_port_http_and_grpc_capabilities_continuations_append_and_session
     worker_thread.join().unwrap();
 }
 
+#[test]
+fn turn_template_options_carry_the_declared_default_reasoning_effort() {
+    let fixture = grpc_tool_fixture();
+    let mut template = serde_json::Map::new();
+    crate::server::request::insert_default_reasoning_effort(&fixture.frontend, &mut template);
+    assert!(template.is_empty());
+    let declared = fixture
+        .frontend
+        .with_reasoning_effort(Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "max".into()],
+            default_value: "max".into(),
+        }));
+    crate::server::request::insert_default_reasoning_effort(&declared, &mut template);
+    assert_eq!(template["reasoning_effort"], json!("max"));
+}
+
+#[tokio::test]
+async fn get_capabilities_reports_the_declared_reasoning_effort_vocabulary() {
+    let (addr, _frontend, _receiver, server_task) = spawn_grpc_http_server(
+        None,
+        vec!["effort-alias".into()],
+        true,
+        Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "high".into(), "max".into()],
+            default_value: "high".into(),
+        }),
+    )
+    .await;
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ContinuationServiceClient::new(channel);
+    let caps = client
+        .get_capabilities(GetCapabilitiesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(caps.reasoning_efforts, ["low", "high", "max"]);
+    assert_eq!(caps.default_reasoning_effort, "high");
+    let (models_status, models_json) = http_get_json(addr, "/v1/models", None).await;
+    assert_eq!(models_status, StatusCode::OK);
+    assert!(models_json["data"][0]["flare"]
+        .get("reasoning_effort")
+        .is_none());
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn get_capabilities_reports_the_vocabulary_a_template_implements_without_a_declaration() {
+    let mut fixture = grpc_tool_fixture();
+    let (frontend, _eos) = chatml_frontend(&format!(
+        "{GRPC_TOOL_TEMPLATE}{}",
+        concat!(
+            "{% if reasoning_effort is defined and reasoning_effort %}",
+            "effort={{ reasoning_effort }}{% else %}effort=high{% endif %}"
+        )
+    ));
+    fixture.frontend = frontend;
+    let (addr, _frontend, _receiver, server_task) = spawn_grpc_http_server_from(
+        fixture,
+        None,
+        vec!["effort-inferred".into()],
+        true,
+        None,
+    )
+    .await;
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ContinuationServiceClient::new(channel);
+    let caps = client
+        .get_capabilities(GetCapabilitiesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        caps.reasoning_efforts,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(caps.default_reasoning_effort, "high");
+    server_task.abort();
+}
+
+#[test]
+fn session_turn_reasoning_effort_overrides_the_declared_default() {
+    let declared = grpc_tool_fixture()
+        .frontend
+        .with_reasoning_effort(Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "high".into(), "max".into()],
+            default_value: "high".into(),
+        }));
+    let turn = |requested: Option<&str>| {
+        let mut template = serde_json::Map::new();
+        let resolved =
+            crate::server::grpc::set_turn_reasoning_effort(&declared, &mut template, requested);
+        (template, resolved)
+    };
+
+    let (template, resolved) = turn(None);
+    resolved.unwrap();
+    assert_eq!(template["reasoning_effort"], json!("high"));
+
+    let (template, resolved) = turn(Some("max"));
+    resolved.unwrap();
+    assert_eq!(template["reasoning_effort"], json!("max"));
+
+    // Abstract levels select the first declared level of their preference ladder.
+    let (template, resolved) = turn(Some("xhigh"));
+    resolved.unwrap();
+    assert_eq!(template["reasoning_effort"], json!("max"));
+    let (template, resolved) = turn(Some("medium"));
+    resolved.unwrap();
+    assert_eq!(template["reasoning_effort"], json!("high"));
+
+    let (template, resolved) = turn(Some("none"));
+    resolved.unwrap();
+    assert_eq!(template["enable_thinking"], json!(false));
+    assert!(template.get("reasoning_effort").is_none());
+
+    // A declared default of `none` is served the same way a request for `none` is, and a turn
+    // that disabled thinking keeps it disabled instead of collecting the default level.
+    let none_default = grpc_tool_fixture()
+        .frontend
+        .with_reasoning_effort(Some(crate::model::contract::EnumValues {
+            values: vec!["none".into(), "high".into()],
+            default_value: "none".into(),
+        }));
+    let mut template = serde_json::Map::new();
+    crate::server::grpc::set_turn_reasoning_effort(&none_default, &mut template, None).unwrap();
+    assert_eq!(template["enable_thinking"], json!(false));
+    assert!(template.get("reasoning_effort").is_none());
+
+    let mut template = serde_json::Map::new();
+    template.insert("enable_thinking".into(), json!(false));
+    crate::server::grpc::set_turn_reasoning_effort(&declared, &mut template, None).unwrap();
+    assert_eq!(template["enable_thinking"], json!(false));
+    assert!(template.get("reasoning_effort").is_none());
+
+    let (_template, resolved) = turn(Some("turbo"));
+    assert!(
+        resolved
+            .unwrap_err()
+            .to_string()
+            .contains("reasoning_effort must be one of low, high, max"),
+    );
+
+    // A core without a declared vocabulary accepts any name at this stage, and its encoder
+    // rejects the values it does not implement.
+    let undeclared = grpc_tool_fixture();
+    let mut template = serde_json::Map::new();
+    crate::server::grpc::set_turn_reasoning_effort(&undeclared.frontend, &mut template, Some("turbo"))
+        .unwrap();
+    assert_eq!(template["reasoning_effort"], json!("turbo"));
+
+    // When both `xhigh` and `max` are supported, `xhigh` stays `xhigh` rather than
+    // silently upgrading to `max` (on declared vocabularies and native DeepSeek encoders).
+    let with_xhigh = grpc_tool_fixture()
+        .frontend
+        .with_reasoning_effort(Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "high".into(), "xhigh".into(), "max".into()],
+            default_value: "high".into(),
+        }));
+    let mut template = serde_json::Map::new();
+    crate::server::grpc::set_turn_reasoning_effort(&with_xhigh, &mut template, Some("xhigh"))
+        .unwrap();
+    assert_eq!(template["reasoning_effort"], json!("xhigh"));
+
+    for encoder in [
+        crate::frontend::PromptEncoder::DeepseekV4,
+        crate::frontend::PromptEncoder::DeepseekV41,
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-grpc-ds-effort-{}-{:?}",
+            std::process::id(),
+            encoder
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let tok_bytes = grpc_tool_fixture().frontend.tokenizer().to_string(false).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let settings = crate::frontend::FrontendSettings {
+            prompt_encoder: encoder,
+            image_placeholder_token_id: None,
+            tokenizer: crate::frontend::TokenizerSettings::default(),
+            eos_token_ids: Vec::new(),
+            template_encoding: crate::frontend::TemplateEncoding::Text,
+            #[cfg(feature = "images")]
+            image: None,
+        };
+        let ds_frontend = Frontend::load_with_settings_unmarked(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: tok_path,
+                    sha256: format!("{:x}", Sha256::digest(tok_bytes.as_bytes())),
+                    range: None,
+                },
+                tokens: settings.tokenizer.clone(),
+                chat_template: None,
+            },
+            serde_json::Map::new(),
+            &settings,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut template = serde_json::Map::new();
+        crate::server::grpc::set_turn_reasoning_effort(&ds_frontend, &mut template, Some("xhigh"))
+            .unwrap();
+        assert_eq!(template["reasoning_effort"], json!("xhigh"), "{encoder:?}");
+    }
+}
+
+#[tokio::test]
+async fn append_inherits_non_default_reasoning_effort_preserving_require_exact_prefix() {
+    let mut fixture = grpc_tool_fixture();
+    let effort_template = format!(
+        "{{% if reasoning_effort is defined and reasoning_effort %}}effort={{{{ reasoning_effort }}}};{{% else %}}effort=high;{{% endif %}}{GRPC_TOOL_TEMPLATE}"
+    );
+    let (frontend, _eos) = chatml_frontend(&effort_template);
+    fixture.frontend = frontend;
+    let (addr, frontend, receiver, server_task) = spawn_grpc_http_server_from(
+        fixture,
+        None,
+        vec!["effort-append".into()],
+        true,
+        Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "high".into(), "max".into()],
+            default_value: "high".into(),
+        }),
+    )
+    .await;
+
+    let worker_stop = Arc::new(AtomicBool::new(false));
+    let worker_stop_bg = worker_stop.clone();
+    let worker_frontend = frontend.clone();
+    let captured_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_prompts_bg = captured_prompts.clone();
+
+    let worker_thread = std::thread::spawn(move || {
+        let mut generation_idx = 0usize;
+        while !worker_stop_bg.load(Ordering::Acquire) {
+            let msg = match receiver.recv_timeout(std::time::Duration::from_millis(5)) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let WorkerMessage::Text(mut group) = msg else {
+                continue;
+            };
+            let incoming = group.remove(0);
+            let prompt_tokens = incoming.prompt.tokens.clone();
+            let prompt_len = prompt_tokens.len();
+            captured_prompts_bg
+                .lock()
+                .unwrap()
+                .push(worker_frontend.decode(&prompt_tokens, false).unwrap());
+
+            if incoming.prompt.prefill_only {
+                if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                    let _ = adm.send(Ok(()));
+                }
+                let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                    prompt_tokens: prompt_len,
+                    generated_tokens: 0,
+                    reused_prompt_tokens: prompt_len as u64,
+                    reason: "stop",
+                    termination: crate::output::Termination::Eos,
+                    stop_sequence: None,
+                });
+                continue;
+            }
+
+            generation_idx += 1;
+            let reply_text = match generation_idx {
+                1 => "<tool_call><function=shell><parameter=cmd>echo ok</parameter></function></tool_call>",
+                _ => "Done after shell.",
+            };
+            let tokens = worker_frontend.encode(reply_text, false).unwrap();
+            let generated = tokens.len() as u32;
+            if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                let _ = adm.send(Ok(()));
+            }
+            if let Some(ft) = incoming.first_token.take() {
+                let _ = ft.send(Ok(prompt_len as u64));
+            }
+            for tok in tokens {
+                let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+            }
+            let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                prompt_tokens: prompt_len,
+                generated_tokens: generated,
+                reused_prompt_tokens: prompt_len as u64,
+                reason: "stop",
+                termination: crate::output::Termination::Eos,
+                stop_sequence: None,
+            });
+        }
+    });
+
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ContinuationServiceClient::new(channel);
+
+    let shell_tool = ToolDefinition {
+        name: "shell".into(),
+        description: "Run shell command".into(),
+        parameters_json: json!({
+            "type": "object",
+            "properties": { "cmd": { "type": "string" } },
+            "required": ["cmd"],
+            "additionalProperties": false
+        })
+        .to_string(),
+        strict: true,
+    };
+
+    // 1. Create root continuation with non-default effort `low` and prefill=true.
+    let root = client
+        .create_continuation(CreateContinuationRequest {
+            messages: vec![ConversationMessage {
+                role: Role::System as i32,
+                parts: vec![MessagePart {
+                    part: Some(message_part::Part::Text("System header.".into())),
+                }],
+                phase: String::new(),
+            }],
+            tools: vec![shell_tool],
+            core_parameters: HashMap::new(),
+            cache_salt: "effort-append-session".into(),
+            prefill: true,
+            reasoning_effort: Some("low".into()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let run_one =
+        |mut c: ContinuationServiceClient<tonic::transport::Channel>, start: StartTurn| async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionClientEvent>(4);
+            let outbound = async_stream::stream! {
+                while let Some(ev) = rx.recv().await {
+                    yield ev;
+                }
+            };
+            let mut stream = c.session(outbound).await.unwrap().into_inner();
+            tx.send(SessionClientEvent {
+                event: Some(session_client_event::Event::Start(start)),
+            })
+            .await
+            .unwrap();
+            let mut parent_prefix = 0u64;
+            let mut call_id = String::new();
+            let mut cont_id = String::new();
+            while let Some(msg) = stream.message().await.unwrap() {
+                match msg.event.unwrap() {
+                    session_server_event::Event::Started(s) => {
+                        parent_prefix = s.parent_prefix_tokens;
+                    }
+                    session_server_event::Event::ToolCallDelta(tc) if tc.completed => {
+                        call_id = tc.id;
+                    }
+                    session_server_event::Event::Completed(done) => {
+                        cont_id = done.continuation.unwrap().continuation_id;
+                        break;
+                    }
+                    session_server_event::Event::Error(err) => {
+                        panic!("unexpected turn error: {} - {}", err.code, err.message);
+                    }
+                    _ => {}
+                }
+            }
+            (cont_id, call_id, parent_prefix)
+        };
+
+    // 2. Round 1 with non-default effort `low` and require_exact_prefix=true matches root prefill.
+    let (turn1_cont, shell_call_id, _) = run_one(
+        client.clone(),
+        StartTurn {
+            parent_continuation_id: root.continuation_id.clone(),
+            delta_messages: vec![user_msg("Run echo ok")],
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: true,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            continue_final_message: String::new(),
+            max_output_tokens: Some(64),
+            thinking_token_budget: None,
+            require_exact_prefix: true,
+            reasoning_effort: Some("low".into()),
+        },
+    )
+    .await;
+
+    // 3. Stream tool output via Append; Append must inherit effort `low` from turn1_cont.
+    let append_stream = futures_util::stream::iter(vec![
+        AppendRequest {
+            payload: Some(append_request::Payload::Header(AppendHeader {
+                parent_continuation_id: turn1_cont,
+                role: Role::Tool as i32,
+                tool_call_id: shell_call_id,
+                tool_name: "shell".into(),
+                is_error: false,
+                tools: Vec::new(),
+                core_parameters: HashMap::new(),
+                cache_salt: String::new(),
+            })),
+        },
+        AppendRequest {
+            payload: Some(append_request::Payload::Chunk(AppendChunk {
+                text: "ok\n".into(),
+                flush_prefill: true,
+            })),
+        },
+    ]);
+    let appended = client.append(append_stream).await.unwrap().into_inner();
+    let app_cont = appended.continuation.unwrap().continuation_id;
+
+    // 4. Resume directly from Append with empty delta_messages + require_exact_prefix=true + `low`.
+    let (_, _, post_append_prefix) = run_one(
+        client.clone(),
+        StartTurn {
+            parent_continuation_id: app_cont,
+            delta_messages: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: true,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            continue_final_message: String::new(),
+            max_output_tokens: Some(64),
+            thinking_token_budget: None,
+            require_exact_prefix: true,
+            reasoning_effort: Some("low".into()),
+        },
+    )
+    .await;
+    assert_eq!(post_append_prefix, appended.prompt_tokens);
+
+    // Every prefill and turn prompt must render `effort=low;`, never reverting to `effort=high;`.
+    let prompts = captured_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    for (idx, prompt) in prompts.iter().enumerate() {
+        assert!(
+            prompt.starts_with("effort=low;"),
+            "prompt {idx} reverted effort: {prompt:?}"
+        );
+    }
+
+    worker_stop.store(true, Ordering::Release);
+    server_task.abort();
+    let _ = server_task.await;
+    worker_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn session_turn_rejects_reasoning_effort_outside_the_declared_vocabulary() {
+    let (addr, _frontend, _receiver, server_task) = spawn_grpc_http_server(
+        None,
+        vec!["effort-reject".into()],
+        true,
+        Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "high".into()],
+            default_value: "high".into(),
+        }),
+    )
+    .await;
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ContinuationServiceClient::new(channel);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionClientEvent>(16);
+    let outbound = async_stream::stream! {
+        while let Some(ev) = rx.recv().await {
+            yield ev;
+        }
+    };
+    let mut stream = client.session(outbound).await.unwrap().into_inner();
+    tx.send(SessionClientEvent {
+        event: Some(session_client_event::Event::Start(StartTurn {
+            parent_continuation_id: String::new(),
+            delta_messages: vec![user_msg("Reject an undeclared effort")],
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: false,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            continue_final_message: String::new(),
+            max_output_tokens: Some(16),
+            thinking_token_budget: None,
+            require_exact_prefix: false,
+            reasoning_effort: Some("turbo".into()),
+        })),
+    })
+    .await
+    .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(10), stream.message())
+        .await
+        .expect("a rejected turn must report the error instead of holding the turn open")
+        .unwrap()
+        .unwrap()
+        .event
+        .unwrap();
+    match event {
+        session_server_event::Event::Error(err) => {
+            assert_eq!(err.code, "invalid_argument");
+            assert!(
+                err.message
+                    .contains("reasoning_effort must be one of low, high"),
+                "unexpected message: {}",
+                err.message,
+            );
+        }
+        other => panic!("expected a rejected turn, got {other:?}"),
+    }
+    server_task.abort();
+}
+
 #[tokio::test]
 async fn grpc_bearer_auth_returns_unauthenticated_and_accepts_valid_key() {
     let (addr, _frontend, _receiver, server_task) =
-        spawn_grpc_http_server(Some("flare-secret-key".into()), vec!["auth-alias".into()], false)
-            .await;
+        spawn_grpc_http_server(
+            Some("flare-secret-key".into()),
+            vec!["auth-alias".into()],
+            false,
+            None,
+        )
+        .await;
 
     let (health_status, _) = http_get_json(addr, "/health", None).await;
     assert_eq!(health_status, StatusCode::OK);
@@ -712,7 +1286,7 @@ async fn grpc_bearer_auth_returns_unauthenticated_and_accepts_valid_key() {
 #[tokio::test]
 async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutability() {
     let (addr, frontend, receiver, server_task) =
-        spawn_grpc_http_server(None, vec!["prefix-test".into()], true).await;
+        spawn_grpc_http_server(None, vec!["prefix-test".into()], true, None).await;
 
     let worker_frontend = frontend.clone();
     let captured_prompts: Arc<std::sync::Mutex<Vec<Vec<u32>>>> =
@@ -884,6 +1458,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             core_parameters: HashMap::new(),
             cache_salt: "zero-dup-session".into(),
             prefill: true,
+            reasoning_effort: None,
         })
         .await
         .unwrap()
@@ -918,6 +1493,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -976,6 +1552,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -1043,6 +1620,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -1086,6 +1664,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             max_output_tokens: Some(16),
             thinking_token_budget: None,
             require_exact_prefix: false,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -1119,6 +1698,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             max_output_tokens: Some(16),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -1142,7 +1722,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
 #[tokio::test]
 async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefix() {
     let (addr, frontend, receiver, server_task) =
-        spawn_grpc_http_server(None, vec!["grpc-fork-test".into()], true).await;
+        spawn_grpc_http_server(None, vec!["grpc-fork-test".into()], true, None).await;
 
     let worker_stop = Arc::new(AtomicBool::new(false));
     let worker_stop_bg = worker_stop.clone();
@@ -1261,6 +1841,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             core_parameters: HashMap::new(),
             cache_salt: "think-fork-session".into(),
             prefill: true,
+            reasoning_effort: None,
         })
         .await
         .unwrap()
@@ -1325,6 +1906,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         },
     )
     .await;
@@ -1364,6 +1946,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         },
     )
     .await;
@@ -1437,6 +2020,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         },
     )
     .await;
@@ -1489,6 +2073,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         },
     )
     .await;
@@ -1540,6 +2125,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         },
     )
     .await;
@@ -1565,7 +2151,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
 #[tokio::test]
 async fn grpc_cancel_turn_preserves_parent_continuation_and_allows_exact_prefix_retry() {
     let (addr, frontend, receiver, server_task) =
-        spawn_grpc_http_server(None, vec!["grpc-cancel-test".into()], true).await;
+        spawn_grpc_http_server(None, vec!["grpc-cancel-test".into()], true, None).await;
 
     let worker_stop = Arc::new(AtomicBool::new(false));
     let worker_stop_bg = worker_stop.clone();
@@ -1651,6 +2237,7 @@ async fn grpc_cancel_turn_preserves_parent_continuation_and_allows_exact_prefix_
             core_parameters: HashMap::new(),
             cache_salt: "cancel-session".into(),
             prefill: true,
+            reasoning_effort: None,
         })
         .await
         .unwrap()
@@ -1680,6 +2267,7 @@ async fn grpc_cancel_turn_preserves_parent_continuation_and_allows_exact_prefix_
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -1723,6 +2311,7 @@ async fn grpc_cancel_turn_preserves_parent_continuation_and_allows_exact_prefix_
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -1750,7 +2339,7 @@ async fn grpc_cancel_turn_preserves_parent_continuation_and_allows_exact_prefix_
 #[tokio::test]
 async fn grpc_continue_final_message_merges_assistant_parts_and_preserves_exact_prefix() {
     let (addr, frontend, receiver, server_task) =
-        spawn_grpc_http_server(None, vec!["grpc-continue-test".into()], true).await;
+        spawn_grpc_http_server(None, vec!["grpc-continue-test".into()], true, None).await;
 
     let worker_stop = Arc::new(AtomicBool::new(false));
     let worker_stop_bg = worker_stop.clone();
@@ -1837,6 +2426,7 @@ async fn grpc_continue_final_message_merges_assistant_parts_and_preserves_exact_
             core_parameters: HashMap::new(),
             cache_salt: "continue-final-session".into(),
             prefill: true,
+            reasoning_effort: None,
         })
         .await
         .unwrap()
@@ -1875,6 +2465,7 @@ async fn grpc_continue_final_message_merges_assistant_parts_and_preserves_exact_
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         })),
     })
     .await
@@ -1912,6 +2503,7 @@ async fn grpc_continue_final_message_merges_assistant_parts_and_preserves_exact_
             max_output_tokens: Some(64),
             thinking_token_budget: None,
             require_exact_prefix: true,
+            reasoning_effort: None,
         })),
     })
     .await

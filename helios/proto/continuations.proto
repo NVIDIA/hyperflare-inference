@@ -55,6 +55,13 @@ message CapabilitiesResponse {
   bool supports_vision = 15;
   uint64 max_image_bytes = 16;
   uint32 max_images_per_prompt = 17;
+  // `reasoning_effort` strings the loaded core accepts (from the core's declared
+  // vocabulary, or derived from its prompt encoder or prepared chat template when
+  // undeclared), and the level a turn that names none is served. Both are empty
+  // when the loaded core's frontend implements no level; `default_reasoning_effort`
+  // is empty when neither a declaration nor the frontend establishes a unique default.
+  repeated string reasoning_efforts = 18;
+  string default_reasoning_effort = 19;
 }
 
 enum Role {
@@ -160,6 +167,11 @@ message CreateContinuationRequest {
   string cache_salt = 4;
   // When true, prefill and publish an Anchor checkpoint immediately.
   bool prefill = 5;
+  // Requested `reasoning_effort` applied when rendering this continuation's
+  // prefill anchor and inherited by subsequent `Append` calls on it. Absent or
+  // empty uses the core-declared default, or the encoder default when the core
+  // declares none.
+  optional string reasoning_effort = 6;
 }
 
 message GetContinuationRequest {
@@ -230,6 +242,11 @@ message StartTurn {
   // rendered prompt starts with the parent continuation's exact token prefix and fails closed
   // with `failed_precondition` if any token diverges.
   bool require_exact_prefix = 13;
+  // Requested `reasoning_effort` for this turn. Standard names resolve against the loaded
+  // core's accepted levels; a name outside a core-declared vocabulary fails with
+  // `invalid_argument`. Absent or empty serves the level `GetCapabilities` reports as
+  // `default_reasoning_effort`, or the encoder default when the core declares none.
+  optional string reasoning_effort = 14;
 }
 
 message CancelTurn {}

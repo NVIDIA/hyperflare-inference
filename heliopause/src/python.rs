@@ -1152,6 +1152,7 @@ mod binding_tests {
                     prefix_boundary: None,
                     image_tokens: None,
                     speech: None,
+                    reasoning_effort: None,
                 },
                 core_parameters: vec![],
                 iteration_bounds: None,

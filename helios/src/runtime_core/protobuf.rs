@@ -860,6 +860,49 @@ mod tests {
     }
 
     #[test]
+    fn declared_reasoning_effort_survives_core_loading_and_absent_declarations_stay_legacy() {
+        use crate::model::contract::{EnumValues, FrontendContract};
+
+        let legacy = serde_json::json!({
+            "tools": null, "reasoning": null, "image_preparation": null, "image_layout": null,
+            "rejected_tokens": [], "position_dimensions": 0, "assistant_marker": "assistant",
+            "message_end_markers": [], "prefix_boundary": null, "image_tokens": null,
+        });
+        let prepared: FrontendContract = serde_json::from_value(legacy).unwrap();
+        assert_eq!(prepared.reasoning_effort, None);
+
+        let contract = wire::ServingContract {
+            model_contract: Some(wire::ModelContract {
+                version: 3,
+                frontend: Some(wire::FrontendContract {
+                    assistant_marker: "assistant".into(),
+                    reasoning_effort: Some(wire::EnumValues {
+                        values: vec!["low".into(), "high".into()],
+                        default_value: "high".into(),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let decoded = wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+        let config = serving_contract(decoded, 1).unwrap();
+        let declared: EnumValues = serde_json::from_value(
+            config["model_contract"]["frontend"]["reasoning_effort"].clone(),
+        )
+        .unwrap();
+        declared.validate("reasoning_effort").unwrap();
+        assert_eq!(
+            declared,
+            EnumValues {
+                values: vec!["low".into(), "high".into()],
+                default_value: "high".into(),
+            }
+        );
+    }
+
+    #[test]
     fn history_region_replicated_reaches_prepared_contract_and_defaults_false() {
         let region = |replicated| wire::HistoryRegion {
             kind: wire::HistoryKind::PagedLatent as i32,

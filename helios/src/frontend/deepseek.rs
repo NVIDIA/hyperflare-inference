@@ -389,6 +389,19 @@ fn conversation(
     ))
 }
 
+/// Named reasoning efforts a request may pass to either DeepSeek prompt encoder.
+pub(super) fn effort_levels() -> &'static [&'static str] {
+    &["low", "high", "xhigh", "max"]
+}
+
+/// Level a request that names none is served under `frontend.defaults`.
+pub(super) fn default_effort_level(frontend: &Frontend) -> String {
+    match frontend.defaults.get("reasoning_effort").and_then(Json::as_str) {
+        Some(level) if effort_levels().contains(&level) => level.to_owned(),
+        _ => "high".to_owned(),
+    }
+}
+
 pub(super) fn validate_defaults(frontend: &Frontend) -> Result<()> {
     conversation(
         frontend,

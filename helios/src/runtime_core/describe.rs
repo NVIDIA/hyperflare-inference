@@ -589,6 +589,10 @@ pub(super) fn frontend_json(
             "wrapping_newlines": r.wrapping_newlines,
             "terminal_markers": r.terminal_markers,
         })),
+        "reasoning_effort": contract.and_then(|c| c.reasoning_effort.as_ref()).map(|e| json!({
+            "values": e.values,
+            "default_value": e.default_value,
+        })),
         "speech": contract.and_then(|c| c.speech.as_ref()),
         "assistant_marker": contract.map(|c| c.assistant_marker.clone()),
         "message_end_markers": contract.map(|c| c.message_end_markers.clone()),
@@ -1569,6 +1573,25 @@ mod tests {
         let frontend = frontend_json(&Default::default(), Some(&contract));
         assert_eq!(frontend["speech"]["default_max_tokens_per_input_token"], 10);
         assert_eq!(frontend["speech"]["default_max_tokens_offset"], 128);
+    }
+
+    #[test]
+    fn frontend_description_reports_declared_reasoning_effort_values() {
+        let contract = wire::FrontendContract {
+            reasoning_effort: Some(wire::EnumValues {
+                values: vec!["low".into(), "high".into()],
+                default_value: "high".into(),
+            }),
+            ..Default::default()
+        };
+        let frontend = frontend_json(&Default::default(), Some(&contract));
+        assert_eq!(
+            frontend["reasoning_effort"],
+            serde_json::json!({"values": ["low", "high"], "default_value": "high"})
+        );
+        assert!(frontend_json(&Default::default(), Some(&wire::FrontendContract::default()))
+            ["reasoning_effort"]
+            .is_null());
     }
 
     #[test]

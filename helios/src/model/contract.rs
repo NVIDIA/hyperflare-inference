@@ -769,6 +769,44 @@ pub struct FrontendContract {
     pub image_tokens: Option<ImageTokenLayout>,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub speech: Option<SpeechFrontendContract>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub reasoning_effort: Option<EnumValues>,
+}
+
+/// Accepted string values and the served default for an enumerated request option.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct EnumValues {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub values: Vec<String>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_value: String,
+}
+
+impl EnumValues {
+    /// Rejects an empty, duplicated, or undefined vocabulary under the option's request name.
+    pub fn validate(&self, option: &str) -> Result<()> {
+        if self.values.is_empty() {
+            return Err(format!("{option} values must be nonempty and unique").into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for value in &self.values {
+            if value.is_empty() || !seen.insert(value.as_str()) {
+                return Err(format!("{option} values must be nonempty and unique").into());
+            }
+        }
+        if !self.default_value.is_empty() && !seen.contains(self.default_value.as_str()) {
+            return Err(format!("{option} default_value must appear in values").into());
+        }
+        Ok(())
+    }
 }
 
 /// Speech conditioning and default output limits for the spoken input.
@@ -1642,6 +1680,9 @@ impl FrontendContract {
         if let Some(speech) = &self.speech {
             speech.validate()?;
         }
+        if let Some(effort) = &self.reasoning_effort {
+            effort.validate("reasoning_effort")?;
+        }
         if let Some(tool) = &self.tools {
             let delimiters_ok = match tool.kind {
                 ToolParserKind::TaggedJson => {
@@ -1787,6 +1828,36 @@ mod tests {
             contract.version = version;
             assert!(contract.validate(&manifest).is_err());
         }
+    }
+
+    #[test]
+    fn declared_request_vocabulary_requires_unique_values_and_a_listed_default() {
+        let declared = |values: &[&str], default: &str| EnumValues {
+            values: values.iter().map(|value| value.to_string()).collect(),
+            default_value: default.into(),
+        };
+        declared(&["low", "high"], "high")
+            .validate("reasoning_effort")
+            .unwrap();
+        declared(&["low", "high"], "")
+            .validate("reasoning_effort")
+            .unwrap();
+        for values in [&[][..], &["low", ""][..], &["low", "low"][..]] {
+            assert_eq!(
+                declared(values, "low")
+                    .validate("reasoning_effort")
+                    .unwrap_err()
+                    .to_string(),
+                "reasoning_effort values must be nonempty and unique"
+            );
+        }
+        assert_eq!(
+            declared(&["low"], "high")
+                .validate("reasoning_effort")
+                .unwrap_err()
+                .to_string(),
+            "reasoning_effort default_value must appear in values"
+        );
     }
 
     #[test]
@@ -2405,6 +2476,7 @@ mod tests {
                 assistant_marker: String::new(),
                 message_end_markers: vec![], prefix_boundary: None, image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![CoreParameter {
                 name: "guidance_scale".into(),

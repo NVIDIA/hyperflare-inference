@@ -6986,3 +6986,181 @@ async fn second_loop_break_truncates_prior_recovery_and_preserves_kept_reasoning
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn reasoning_effort_flag_reaches_start_turn_and_rejects_undeclared_levels() {
+    #[derive(Default)]
+    struct State {
+        created: Vec<CreateContinuationRequest>,
+        starts: Vec<StartTurn>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-effort".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                reasoning_efforts: vec!["low".into(), "high".into(), "max".into()],
+                default_reasoning_effort: "high".into(),
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            self.0.lock().unwrap().created.push(req.into_inner());
+            Ok(Response::new(cont_info("root", "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    state.lock().unwrap().starts.push(start);
+                    send_text_turn(&tx, "turn-done", "Effort recorded.", 120);
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let config = |effort: Option<&str>| {
+        let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+        cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+        cfg.allow_unsafe = true;
+        cfg.reasoning_effort = effort.map(str::to_owned);
+        cfg
+    };
+
+    let mut session = AgentSession::connect_with_client(config(Some("max")), client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    session
+        .run_turn(
+            "Record the requested effort",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().created[0].reasoning_effort.as_deref(),
+        Some("max")
+    );
+    assert_eq!(
+        state.lock().unwrap().starts[0].reasoning_effort.as_deref(),
+        Some("max")
+    );
+
+    // A level the server does not declare fails before any continuation is created.
+    let (_addr, client, _server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+    let err = AgentSession::connect_with_client(config(Some("turbo")), client)
+        .await
+        .err()
+        .expect("an undeclared effort must fail to connect");
+    assert!(
+        err.to_string()
+            .contains("server levels: low, high, max"),
+        "unexpected error: {err}"
+    );
+
+    // Without the flag no effort is sent, leaving the server default in force.
+    let (_addr, client, _server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+    let mut session = AgentSession::connect_with_client(config(None), client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    session
+        .run_turn(
+            "Use the server default",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().starts[1].reasoning_effort.as_deref(),
+        None
+    );
+
+    // `/effort` changes the level for later turns of the connected session.
+    session.set_reasoning_effort(Some("low".into()));
+    assert_eq!(session.reasoning_effort(), Some("low"));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    session
+        .run_turn(
+            "Record the updated effort",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().starts[2].reasoning_effort.as_deref(),
+        Some("low")
+    );
+
+    server_task.abort();
+}

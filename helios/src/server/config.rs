@@ -111,8 +111,12 @@ fn load_frontend_inner(
         Frontend::load_with_settings_unmarked(assets, defaults, frontend_settings)?
     };
     let declared = crate::model::declared_control_tokens(&frontend, contract_frontend)?;
-    let frontend = frontend.with_controls(declared);
+    let frontend = frontend
+        .with_controls(declared)
+        .with_reasoning_effort(contract_frontend.reasoning_effort.clone());
+    frontend.validate_declared_reasoning_effort()?;
     frontend.prepare_token_bytes()?;
+    let _ = frontend.reasoning_effort_vocabulary();
     Ok(frontend)
 }
 

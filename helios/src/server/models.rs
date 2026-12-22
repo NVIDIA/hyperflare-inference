@@ -552,6 +552,7 @@ mod tests {
         assert_eq!(text["flare"]["vocab_size"], 1024);
         assert_eq!(text["flare"]["default_max_tokens"], 2048);
         assert_eq!(text["flare"]["thinking_token_budget"], Value::Null);
+        assert!(text["flare"].get("reasoning_effort").is_none());
         assert_eq!(
             text["flare"]["sampling_defaults"],
             json!(model.sampling_defaults)
@@ -561,6 +562,17 @@ mod tests {
             json!(model.sampling_ranges)
         );
         assert_eq!(text["flare"]["core_parameters"], json!([]));
+        // A declared reasoning-effort vocabulary is a continuation-service capability; the
+        // OpenAI model card carries no entry for it.
+        let mut declared = config();
+        declared.contract.frontend.reasoning_effort =
+            Some(crate::model::contract::EnumValues {
+                values: vec!["low".into(), "high".into()],
+                default_value: "high".into(),
+            });
+        let declared_card =
+            ModelCatalog::new(&declared, &capabilities_for(&declared), &[], None).card;
+        assert!(declared_card["flare"].get("reasoning_effort").is_none());
         model.contract.core_parameters = vec![
             crate::model::contract::CoreParameter {
                 name: "gain".into(),

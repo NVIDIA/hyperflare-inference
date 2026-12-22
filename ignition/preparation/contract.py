@@ -357,7 +357,7 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
              tag_separator="", tool_open="", tool_close="", args_marker="", call_id_marker="",
              reasoning_open="<think>", reasoning_close="</think>", terminal_markers=(),
              image_preparation=None, image_layout=None, position_dimensions=0, rejected_tokens=(),
-             image_tokens=None, speech=None):
+             image_tokens=None, speech=None, reasoning_effort=(), default_reasoning_effort=""):
     tools_kind = _tool_parser_kind(tools)
     if not reasoning_open or not reasoning_close or reasoning_open == reasoning_close:
         raise ValueError("reasoning_open and reasoning_close must be nonempty and distinct")
@@ -391,13 +391,31 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
             tool_spec["args_marker"] = args_marker
         if call_id_marker:
             tool_spec["call_id_marker"] = call_id_marker
-    return dict(tools=tool_spec,
+    result = dict(tools=tool_spec,
         reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),
         image_preparation=image_preparation, image_layout=image_layout, position_dimensions=position_dimensions,
         rejected_tokens=list(rejected_tokens), assistant_marker=assistant_marker,
-        message_end_markers=list(message_end_markers), prefix_boundary=prefix_boundary, image_tokens=image_tokens,
-        **({"speech": speech} if speech is not None else {}))
+        message_end_markers=list(message_end_markers), prefix_boundary=prefix_boundary, image_tokens=image_tokens)
+    if speech is not None:
+        result["speech"] = speech
+    if reasoning_effort or default_reasoning_effort:
+        result["reasoning_effort"] = enum_values(
+            "reasoning_effort", reasoning_effort, default_reasoning_effort)
+    return result
+
+
+def enum_values(option, values, default_value=""):
+    """Declare the accepted values and served default for an enumerated request option."""
+    values = list(values)
+    for value in values:
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{option} values must be nonempty strings")
+    if not values or len(set(values)) != len(values):
+        raise ValueError(f"{option} values must be nonempty and unique")
+    if default_value and default_value not in values:
+        raise ValueError(f"{option} default must appear in its values")
+    return dict(values=values, default_value=default_value)
 
 
 def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_start="", required_end="", required_marker=""):

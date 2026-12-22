@@ -34,6 +34,37 @@ pub(super) fn effort_level(name: &str) -> bool {
     EFFORTS.iter().any(|(level, _)| *level == name)
 }
 
+/// Named efforts a request may pass, in increasing order.
+pub(super) fn effort_names() -> impl Iterator<Item = &'static str> {
+    EFFORTS.iter().map(|(level, _)| *level)
+}
+
+/// Name of the effort a request that names none is served under `frontend.defaults`.
+pub(super) fn default_effort_name(frontend: &Frontend) -> &'static str {
+    let Ok(options) = merged_options(frontend, &Map::new()) else {
+        return "high";
+    };
+    if matches!(
+        options.get("enable_thinking").filter(|v| !v.is_null()),
+        Some(Json::Bool(false))
+    ) {
+        return "none";
+    }
+    if let Some(name) = options
+        .get("reasoning_effort")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        && let Some((canonical, _)) = EFFORTS.iter().find(|(level, _)| *level == name)
+    {
+        return canonical;
+    }
+    let value = effort(&options).unwrap_or(DEFAULT_EFFORT);
+    EFFORTS
+        .iter()
+        .find(|(_, level)| *level == value)
+        .map_or("", |(name, _)| *name)
+}
+
 /// The effort as TMLv0 displays it: thousandths, then hundredths, both rounded
 /// half to even in binary floating point, without trailing zeros.
 pub(crate) fn effort_text(effort: f64) -> String {

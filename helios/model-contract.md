@@ -413,6 +413,48 @@ only when emitted as that token (the first close token ends reasoning, later
 close tokens drop as protocol markup, plain-text spellings stay text, and
 structured answers stay opaque).
 
+`FrontendContract.reasoning_effort` (`EnumValues`) declares the strings the core
+accepts for the request `reasoning_effort` option and, through `default_value`,
+the level a request that names none is served. `values` must be nonempty and
+unique, and a nonempty `default_value` must appear in `values`. A declared
+vocabulary is the accepted set: requests outside it fail admission, abstract
+levels select from it, and the continuation service's `GetCapabilities` RPC
+reports it as `reasoning_efforts` and `default_reasoning_effort`. A request that
+disables thinking, whether it names `none` or sets `enable_thinking` false, is
+served no default level, and a declared `default_value` of `none` disables
+thinking rather than naming the option.
+
+A core that declares no vocabulary takes the levels its frontend implements, and
+`GetCapabilities` derives the same list from that frontend rather than reading a
+declaration. DeepSeek encoders accept `low`, `high`, `xhigh`, `max` (V4.1 also
+accepts the integer form no string list covers), TMLv0 accepts the levels in
+`src/frontend/tml.rs`, and a raw-text core accepts none. A Jinja core is probed
+by rendering its prepared template with `enable_thinking: true` and each of
+`low`, `medium`, `high`, `xhigh`, `max`, and once more with
+`enable_thinking: false` and no `reasoning_effort`. `none` is reported when
+disabling thinking changes the render, because a request for `none` disables
+thinking rather than naming a level; a template that renders both alike
+implements no `none`. A rendered level is reported when the template renders it
+differently from a `reasoning_effort` value it does not recognize, or when the
+template rejects such a value, which makes every level it renders evidence; a
+template that renders an unrecognized value and no level differently reports no
+level. A reported level whose rendering equals the render with no
+`reasoning_effort` and thinking enabled is the reported default, and is left
+empty when no reported level or more than one reproduces it. A template that
+renders `medium` exactly as it renders an unrecognized value is taken not to
+implement `medium`, so a request for `medium` selects the next level of its
+ladder (`high`); `minimal` is omitted from the undeclared Jinja probe so
+already-exported templates keep lowering `minimal` to `low` unless a core
+declares `minimal`. For every encoder, a `reasoning_effort` in the frontend's
+template defaults replaces the encoder's own default.
+
+A derived vocabulary is advisory: it is reported to clients, and a request whose
+level the encoder accepts is not rejected for falling outside it. A client that
+pre-validates against the reported list, as `flare code` does with
+`--reasoning-effort`, therefore rejects a level the probe leaves unreported even
+where the template renders it. Deployments of one core must declare equal
+frontend contracts because every rank renders prompts with the same syntax.
+
 Initial reasoning derives from an open assistant envelope excluding completed
 messages (after an embedded tool response, only text past the last message end
 marker opens reasoning). Jinja prompts skip spellings inside

@@ -502,6 +502,7 @@ async fn run_prefill_anchor(
     tools: Vec<inference::Tool>,
     core_parameters: crate::model::CoreParameters,
     cache_salt: Option<String>,
+    template_options: serde_json::Map<String, Value>,
     previous_prefix: Option<Arc<RenderedPrefix>>,
 ) -> std::result::Result<PrefillAnchorOutcome, Status> {
     if messages.is_empty() {
@@ -529,6 +530,7 @@ async fn run_prefill_anchor(
         options: inference::Options {
             core_parameters,
             cache_salt,
+            template: template_options,
             ..Default::default()
         },
         tools,
@@ -627,6 +629,7 @@ impl ContinuationService for ContinuationsGrpc {
                 max_value: p.range.map_or(p.default_value, |r| r.max),
             })
             .collect();
+        let efforts = self.state.frontend.reasoning_effort_vocabulary();
 
         Ok(Response::new(CapabilitiesResponse {
             model_id: config.model_id.clone(),
@@ -658,6 +661,8 @@ impl ContinuationService for ContinuationsGrpc {
                 .images
                 .as_ref()
                 .map_or(0, |p| p.limits().max_images.min(u32::MAX as usize) as u32),
+            reasoning_efforts: efforts.values,
+            default_reasoning_effort: efforts.default_value,
         }))
     }
 
@@ -685,6 +690,14 @@ impl ContinuationService for ContinuationsGrpc {
             .resolve_core_parameters(&core_parameters)
             .map_err(|e| map_error_to_status(&e))?;
 
+        let mut template_options = serde_json::Map::new();
+        set_turn_reasoning_effort(
+            &self.state.frontend,
+            &mut template_options,
+            req.reasoning_effort.as_deref(),
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
         let (consumed_tokens, prefix, prompt_tokens, prefix_boundary_tokens) = if req.prefill {
             let outcome = run_prefill_anchor(
                 &self.state,
@@ -692,6 +705,7 @@ impl ContinuationService for ContinuationsGrpc {
                 tools.clone(),
                 core_parameters.clone(),
                 cache_salt.clone(),
+                template_options.clone(),
                 None,
             )
             .await?;
@@ -709,6 +723,7 @@ impl ContinuationService for ContinuationsGrpc {
                 options: inference::Options {
                     core_parameters: core_parameters.clone(),
                     cache_salt: cache_salt.clone(),
+                    template: template_options.clone(),
                     ..Default::default()
                 },
                 tools: tools.clone(),
@@ -733,6 +748,7 @@ impl ContinuationService for ContinuationsGrpc {
                 tools,
                 core_parameters,
                 cache_salt,
+                template_options,
                 consumed_tokens,
                 model_id: model.config().model_id.clone(),
                 prefix,
@@ -842,6 +858,13 @@ impl ContinuationService for ContinuationsGrpc {
         let tool_name = (!header.tool_name.is_empty()).then_some(header.tool_name);
         let is_error = header.is_error;
         let parent_prefix = parent.as_ref().and_then(|p| p.prefix.clone());
+        let template_options = if let Some(parent_rec) = parent.as_ref() {
+            parent_rec.template_options.clone()
+        } else {
+            let mut options = serde_json::Map::new();
+            request::insert_default_reasoning_effort(&self.state.frontend, &mut options);
+            options
+        };
 
         let build_messages = |text: &str| {
             let mut msgs = base_messages.clone();
@@ -897,6 +920,7 @@ impl ContinuationService for ContinuationsGrpc {
                             tools.clone(),
                             core_parameters.clone(),
                             cache_salt.clone(),
+                            template_options.clone(),
                             last_prefix.clone(),
                         )
                         .await?;
@@ -929,6 +953,7 @@ impl ContinuationService for ContinuationsGrpc {
                 tools.clone(),
                 core_parameters.clone(),
                 cache_salt.clone(),
+                template_options.clone(),
                 last_prefix.clone(),
             )
             .await?;
@@ -954,6 +979,7 @@ impl ContinuationService for ContinuationsGrpc {
                 tools,
                 core_parameters,
                 cache_salt,
+                template_options,
                 consumed_tokens,
                 model_id,
                 prefix: last_prefix,
@@ -1487,6 +1513,22 @@ async fn apply_parsed_events(
     Ok(true)
 }
 
+/// Sets the template options a turn's `reasoning_effort` resolves to.
+///
+/// A requested value replaces the core-declared default; the result must satisfy the declared
+/// vocabulary when the core carries one.
+pub(super) fn set_turn_reasoning_effort(
+    frontend: &crate::frontend::Frontend,
+    template: &mut serde_json::Map<String, Value>,
+    requested: Option<&str>,
+) -> crate::Result<()> {
+    match requested.filter(|value| !value.is_empty()) {
+        Some(requested) => request::apply_reasoning_effort(frontend, template, requested)?,
+        None => request::insert_default_reasoning_effort(frontend, template),
+    }
+    frontend.check_reasoning_effort(template)
+}
+
 async fn run_session_turn(
     state: Arc<HttpState>,
     start: StartTurn,
@@ -1622,6 +1664,19 @@ async fn run_session_turn(
             .await;
             return;
         }
+    }
+
+    let mut effort_template = serde_json::Map::new();
+    if let Err(err) = set_turn_reasoning_effort(
+        &state.frontend,
+        &mut effort_template,
+        start.reasoning_effort.as_deref(),
+    ) {
+        let _ = emit_turn_error(&tx, "invalid_argument", err.to_string(), true).await;
+        return;
+    }
+    for (key, value) in &effort_template {
+        template.insert(key.clone(), value.clone());
     }
 
     let thinking_budget = match start.thinking_token_budget {
@@ -2051,6 +2106,7 @@ async fn run_session_turn(
                     tools: stored_tools,
                     core_parameters,
                     cache_salt,
+                    template_options: effort_template,
                     consumed_tokens: final_prompt_tokens as u64 + u64::from(generated_tokens),
                     model_id: model.config().model_id.clone(),
                     prefix: next_prefix,

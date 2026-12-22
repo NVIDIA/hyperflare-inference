@@ -56,6 +56,9 @@ pub(crate) struct ContinuationRecord {
     pub tools: Vec<inference::Tool>,
     pub core_parameters: crate::model::CoreParameters,
     pub cache_salt: Option<String>,
+    /// Resolved prompt-template options (such as `reasoning_effort` or `enable_thinking`)
+    /// carried by this continuation so `Append` prefills under the same prefix header.
+    pub template_options: serde_json::Map<String, Value>,
     pub consumed_tokens: u64,
     pub created_unix_ms: u64,
     pub model_id: String,
@@ -77,6 +80,7 @@ pub(crate) struct NewContinuation {
     pub tools: Vec<inference::Tool>,
     pub core_parameters: crate::model::CoreParameters,
     pub cache_salt: Option<String>,
+    pub template_options: serde_json::Map<String, Value>,
     pub consumed_tokens: u64,
     pub model_id: String,
     pub prefix: Option<Arc<RenderedPrefix>>,
@@ -155,6 +159,7 @@ impl ContinuationStore {
             tools: input.tools,
             core_parameters: input.core_parameters,
             cache_salt: input.cache_salt,
+            template_options: input.template_options,
             consumed_tokens: input.consumed_tokens,
             created_unix_ms: now_unix_ms(),
             model_id: input.model_id,
@@ -256,6 +261,11 @@ fn estimate_record_bytes(record: &ContinuationRecord) -> usize {
         + record.continuation_id.len()
         + record.parent_continuation_id.as_ref().map_or(0, String::len)
         + record.cache_salt.as_ref().map_or(0, String::len)
+        + record
+            .template_options
+            .iter()
+            .map(|(k, v)| k.len() + estimate_json_bytes(v))
+            .sum::<usize>()
         + record.model_id.len()
         + record.prefix.as_ref().map_or(0, |p| p.estimated_bytes())
         + record.prompt_tokens.len() * std::mem::size_of::<u32>()
@@ -342,6 +352,7 @@ mod tests {
             tools: Vec::new(),
             core_parameters: Default::default(),
             cache_salt: None,
+            template_options: Default::default(),
             consumed_tokens: 16,
             model_id: "test-model".to_owned(),
             prefix: None,
@@ -405,6 +416,7 @@ mod tests {
             tools: Vec::new(),
             core_parameters: Default::default(),
             cache_salt: None,
+            template_options: Default::default(),
             consumed_tokens: 16,
             created_unix_ms: 0,
             model_id: "test-model".into(),

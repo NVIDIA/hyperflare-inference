@@ -885,7 +885,18 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `drop_thinking`, continuation, `add_generation_prompt=false`). Chat assistant
   messages accept prior reasoning via `reasoning_content`, `thinking`, or
   `reasoning` (in precedence order) and nested `reasoning.effort` when top-level
-  `reasoning_effort` is absent/null.
+  `reasoning_effort` is absent/null. A core that declares a reasoning-effort
+  vocabulary replaces the encoder-level defaults above: its `values` are the
+  accepted names, its `default_value` is what a request that names no effort is
+  served, an explicit `reasoning_effort` outside `values` fails admission, and
+  abstract levels (`minimal` through `max`, and Messages `thinking.budget_tokens`)
+  select the first name of their preference ladder that appears in `values`, so
+  `max` takes the highest declared level. The continuation service's
+  `GetCapabilities` RPC reports the vocabulary as `reasoning_efforts` and
+  `default_reasoning_effort`; a core that declares none reports the levels its
+  prompt encoder or prepared chat template implements, and both fields are empty
+  when it implements no level. A turn names its own level through
+  `StartTurn.reasoning_effort`. No OpenAI route carries the vocabulary.
 - **Multiple chat choices (`n`).** `POST /v1/chat/completions` accepts positive
   integer `n` (`best_of`, when present, must equal `n`), returning `choices[0..n]`
   with advancing seed (`seed + choice_index`, wrapping on `u64` overflow),

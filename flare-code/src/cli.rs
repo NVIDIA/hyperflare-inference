@@ -53,6 +53,11 @@ struct Cli {
     #[arg(long, global = true)]
     repo: Option<PathBuf>,
 
+    /// Reasoning effort for every turn, named from the levels the server reports; the server
+    /// default applies when omitted.
+    #[arg(long, global = true)]
+    reasoning_effort: Option<String>,
+
     /// Resume a saved session ID for this repository.
     #[arg(long)]
     resume: Option<String>,
@@ -118,6 +123,7 @@ fn build_harness_config(
     config.resume_session_id = resume_override.or_else(|| cli.resume.clone());
     config.allow_unsafe = cli.allow_unsafe;
     config.load_agents_md = !cli.no_agents_md;
+    config.reasoning_effort = cli.reasoning_effort.clone();
     Ok(config)
 }
 

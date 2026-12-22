@@ -1821,6 +1821,7 @@ mod tests {
             prefix_boundary: None,
             image_tokens: None,
             speech: None,
+            reasoning_effort: None,
         };
         let config = OutputConfig {
             syntax,
@@ -1898,6 +1899,7 @@ mod tests {
             prefix_boundary: None,
             image_tokens: None,
             speech: None,
+            reasoning_effort: None,
         };
         // Neither `<multi_think>` nor `</multi_think>` is a single-token control.
         let config = OutputConfig {

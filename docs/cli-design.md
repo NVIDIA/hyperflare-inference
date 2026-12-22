@@ -65,8 +65,12 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 - Coding agent (Linux only; non-Linux platforms reject it): `code` (interactive
   TUI) and `code exec` (single non-interactive turn). Requires unprivileged
   user namespaces and `overlayfs`. Accepts `--url`, `--api-key`,
-  `--allow-unsafe`, `--no-agents-md`, `--repo`, `--resume`, and on `exec`
-  `--json`, `--output-schema`, `--output-lark`. Inherits `[server]` connection
+  `--allow-unsafe`, `--no-agents-md`, `--repo`, `--resume`,
+  `--reasoning-effort` (a level the connected server reports; the server default
+  applies when omitted), and on `exec` `--json`, `--output-schema`,
+  `--output-lark`. The TUI footer names the effort each turn is served and the
+  `/effort` command lists the reported levels or selects another for the rest of
+  the session, which is not written to `config.toml`. Inherits `[server]` connection
   defaults (`host`, `port`, `api_key`, `api_key_file`) from
   `~/.config/flare/config.toml` or `--config` through the shared Flare
   configuration loader, stores interactive TUI preferences in
@@ -593,8 +597,9 @@ other ranks ([RoCE devices and traffic class](multi-host.md#roce-devices-and-tra
 filename or `--served-model-name` (conflicts error unless `--max-concurrency`
 overrides). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
 when neither flags nor a saved group set `--memory-limit` and never persists
-into saved group definitions. Sampling defaults and bounds come from core
-metadata (only `[server] thinking_token_budget` is configurable).
+into saved group definitions. Sampling defaults and bounds, and any declared
+reasoning-effort vocabulary with its served default, come from core metadata
+(only `[server] thinking_token_budget` is configurable).
 
 ### 3.4 Configuration boundaries
 

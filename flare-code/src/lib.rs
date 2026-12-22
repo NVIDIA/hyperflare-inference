@@ -122,6 +122,8 @@ pub enum HarnessError {
     Session { code: String, message: String },
     #[error("server session stream ended before TurnCompleted")]
     StreamClosedEarly,
+    #[error("reasoning effort {value:?} is not one the server accepts; server levels: {accepted}")]
+    ReasoningEffort { value: String, accepted: String },
     #[error("checkpoint for turn {0} not found")]
     CheckpointNotFound(usize),
     #[error("no checkpoints available to rewind")]
@@ -136,6 +138,9 @@ pub struct HarnessConfig {
     pub repo_root: PathBuf,
     pub resume_session_id: Option<String>,
     pub allow_unsafe: bool,
+    /// Requested `reasoning_effort` for every turn. Must be one of the levels the connected
+    /// server reports; the server default applies when unset.
+    pub reasoning_effort: Option<String>,
     pub system_prompt: Option<String>,
     /// Appends the repository's `AGENTS.md` guidance to the trunk system prompt.
     pub load_agents_md: bool,
@@ -155,6 +160,7 @@ impl HarnessConfig {
             repo_root,
             resume_session_id: None,
             allow_unsafe: false,
+            reasoning_effort: None,
             system_prompt: None,
             load_agents_md: true,
             home_dir: None,
@@ -162,6 +168,27 @@ impl HarnessConfig {
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
         }
     }
+}
+
+/// Rejects a requested `reasoning_effort` outside the levels the connected server reports.
+///
+/// The `--reasoning-effort` flag and the TUI `/effort` command both validate against the
+/// levels `GetCapabilities` reports. A server that reports no level accepts any name, leaving
+/// the encoder's own rejection in place.
+pub(crate) fn check_reasoning_effort(
+    requested: Option<&str>,
+    levels: &[String],
+) -> Result<(), HarnessError> {
+    let Some(value) = requested else {
+        return Ok(());
+    };
+    if levels.is_empty() || levels.iter().any(|level| level == value) {
+        return Ok(());
+    }
+    Err(HarnessError::ReasoningEffort {
+        value: value.to_owned(),
+        accepted: levels.join(", "),
+    })
 }
 
 /// Optional structured grammar constraint applied to the assistant's final answer.
@@ -642,6 +669,7 @@ pub struct BtwHandle {
     approval_lock: Arc<AsyncMutex<()>>,
     workspace_backend: Arc<dyn WorkspaceBackend>,
     live_trunk: Arc<StdMutex<LiveTrunkState>>,
+    reasoning_effort: Option<String>,
 }
 
 impl BtwHandle {
@@ -802,6 +830,7 @@ impl BtwHandle {
             require_exact_prefix_first_turn,
             supports_continue_final_message: supports_continue,
             sampling: None,
+            reasoning_effort: self.reasoning_effort.clone(),
             client: self.client.clone(),
             cancel_rx: cancel_rx.clone(),
             steer,
@@ -956,6 +985,10 @@ impl AgentSession {
             let _ = client.wake_up().await;
             capabilities = client.get_capabilities().await?;
         }
+        check_reasoning_effort(
+            self.config.reasoning_effort.as_deref(),
+            &capabilities.reasoning_efforts,
+        )?;
         let screener = SafetyScreener::from_client(&client);
         self.client = client;
         self.capabilities = capabilities.clone();
@@ -998,6 +1031,10 @@ impl AgentSession {
             capabilities = client.get_capabilities().await?;
         }
 
+        check_reasoning_effort(
+            config.reasoning_effort.as_deref(),
+            &capabilities.reasoning_efforts,
+        )?;
         let store = match &config.session_store_dir {
             Some(base) => SessionStore::with_base_dir(base.clone(), &config.repo_root),
             None => SessionStore::for_repo(&config.repo_root, config.home_dir.as_deref()),
@@ -1068,6 +1105,16 @@ impl AgentSession {
         }
     }
 
+    /// Returns the reasoning effort requested for this session's turns, if any.
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.config.reasoning_effort.as_deref()
+    }
+
+    /// Sets the reasoning effort for subsequent turns, or clears it to serve the server default.
+    pub fn set_reasoning_effort(&mut self, effort: Option<String>) {
+        self.config.reasoning_effort = effort;
+    }
+
     /// Returns whether repository `AGENTS.md` guidance is loaded into new continuations.
     pub fn load_agents_md(&self) -> bool {
         self.config.load_agents_md
@@ -1091,6 +1138,7 @@ impl AgentSession {
             approval_lock: self.approval_lock.clone(),
             workspace_backend: self.workspace_backend.clone(),
             live_trunk: self.live_trunk.clone(),
+            reasoning_effort: self.config.reasoning_effort.clone(),
         }
     }
 
@@ -1184,6 +1232,7 @@ impl AgentSession {
                 core_parameters: BTreeMap::new().into_iter().collect(),
                 cache_salt: session_id.clone(),
                 prefill: true,
+                reasoning_effort: config.reasoning_effort.clone(),
             })
             .await?;
 
@@ -1236,6 +1285,7 @@ impl AgentSession {
                 core_parameters: BTreeMap::new().into_iter().collect(),
                 cache_salt: record.session_id.clone(),
                 prefill: true,
+                reasoning_effort: config.reasoning_effort.clone(),
             })
             .await?;
         record.continuation_id = rebuilt.continuation_id;
@@ -1378,6 +1428,7 @@ impl AgentSession {
                     core_parameters: BTreeMap::new().into_iter().collect(),
                     cache_salt: self.record.session_id.clone(),
                     prefill: true,
+                    reasoning_effort: self.config.reasoning_effort.clone(),
                 })
                 .await?;
             self.record.model_id = self.capabilities.model_id.clone();
@@ -1453,6 +1504,7 @@ impl AgentSession {
                 core_parameters: BTreeMap::new().into_iter().collect(),
                 cache_salt: self.record.session_id.clone(),
                 prefill: true,
+                reasoning_effort: self.config.reasoning_effort.clone(),
             })
             .await?;
         self.record.continuation_id = rebuilt.continuation_id.clone();
@@ -2541,6 +2593,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                     require_exact_prefix_first_turn,
                     supports_continue_final_message: supports_continue,
                     sampling: None,
+                    reasoning_effort: self.config.reasoning_effort.clone(),
                     client: self.client.clone(),
                     cancel_rx: cancel_rx.clone(),
                     steer: steer.cloned(),
@@ -2764,6 +2817,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     require_exact_prefix_first_turn: true,
                     supports_continue_final_message: supports_continue,
                     sampling: None,
+                    reasoning_effort: self.config.reasoning_effort.clone(),
                     client: self.client.clone(),
                     cancel_rx: cancel_rx.clone(),
                     steer: steer.cloned(),
@@ -3061,6 +3115,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 core_parameters: BTreeMap::new().into_iter().collect(),
                 cache_salt: self.record.session_id.clone(),
                 prefill: true,
+                reasoning_effort: self.config.reasoning_effort.clone(),
             })
             .await?;
 
@@ -3126,6 +3181,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             max_output_tokens: None,
             thinking_token_budget: None,
             require_exact_prefix,
+            reasoning_effort: self.config.reasoning_effort.clone(),
         };
         tx.send(SessionClientEvent {
             event: Some(session_client_event::Event::Start(start)),
@@ -3373,6 +3429,7 @@ struct WorkerExecContext {
     require_exact_prefix_first_turn: bool,
     supports_continue_final_message: bool,
     sampling: Option<SamplingConfig>,
+    reasoning_effort: Option<String>,
     client: FlareClient,
     cancel_rx: watch::Receiver<bool>,
     steer: Option<SteerChannel>,
@@ -3804,6 +3861,7 @@ async fn run_single_worker(
             ctx.sampling,
             continue_final_message.clone(),
             require_exact_prefix,
+            ctx.reasoning_effort.clone(),
             &ctx.cancel_rx,
             ctx.steer.as_ref().map(|s| (s, worker_steer_cursor)),
         )
@@ -4586,6 +4644,7 @@ async fn stream_worker_turn(
     sampling: Option<SamplingConfig>,
     continue_final_message: String,
     require_exact_prefix: bool,
+    reasoning_effort: Option<String>,
     cancel_rx: &watch::Receiver<bool>,
     steer: Option<(&SteerChannel, u64)>,
 ) -> Result<WorkerTurnOutcome, HarnessError> {
@@ -4604,6 +4663,7 @@ async fn stream_worker_turn(
         max_output_tokens: None,
         thinking_token_budget: None,
         require_exact_prefix,
+        reasoning_effort,
     };
     tx.send(SessionClientEvent {
         event: Some(session_client_event::Event::Start(start)),

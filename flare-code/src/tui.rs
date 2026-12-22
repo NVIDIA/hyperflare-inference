@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::{
     AgentEvent, AgentSession, AnswerFormat, ApprovalDecision, ApprovalHandler, ApprovalRequest,
     BoxFuture, ForkKind, HarnessError, PendingSteer, ScoutResult, SteerChannel, ToolCard,
-    TurnCheckpoint, TurnResult,
+    TurnCheckpoint, TurnResult, check_reasoning_effort,
     client::{
         DEFAULT_MDNS_DISCOVERY_TIMEOUT, DiscoveredServer, MetricsSnapshot, discover_servers,
     },
@@ -141,6 +141,11 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/status",
         usage: "/status",
         description: "Show model, continuation, durability, and cache telemetry",
+    },
+    SlashCommandSpec {
+        name: "/effort",
+        usage: "/effort [level]",
+        description: "Show the reasoning effort and the server's levels, or set it for later turns",
     },
     SlashCommandSpec {
         name: "/sessions",
@@ -622,6 +627,12 @@ pub struct TuiState {
     pub continuation_id: String,
     pub spec_grammar_badge: bool,
     pub vision_enabled: bool,
+    /// Reasoning-effort levels the connected server reports; empty when it reports none.
+    pub reasoning_efforts: Vec<String>,
+    /// Level a turn that names none is served, empty when the server reports none.
+    pub default_reasoning_effort: String,
+    /// Level this session requests for its turns; `None` serves the server default.
+    pub reasoning_effort: Option<String>,
     pub palette: Palette,
     pub show_telemetry: bool,
     pub allow_session: bool,
@@ -684,6 +695,9 @@ impl TuiState {
             spec_grammar_badge: capabilities.speculative_grammar_delivery
                 && capabilities.strict_tools,
             vision_enabled: capabilities.supports_vision,
+            reasoning_efforts: capabilities.reasoning_efforts.clone(),
+            default_reasoning_effort: capabilities.default_reasoning_effort.clone(),
+            reasoning_effort: None,
             palette: FLARE_DARK,
             show_telemetry: true,
             allow_session: false,
@@ -749,6 +763,27 @@ impl TuiState {
             return Ok(());
         };
         self.snapshot_preferences().save_to(path)
+    }
+
+    /// Adopts the capabilities of the server this TUI is now connected to.
+    pub fn apply_capabilities(&mut self, capabilities: &CapabilitiesResponse) {
+        if !capabilities.model_id.is_empty() {
+            self.model_id = capabilities.model_id.clone();
+        }
+        self.spec_grammar_badge =
+            capabilities.speculative_grammar_delivery && capabilities.strict_tools;
+        self.vision_enabled = capabilities.supports_vision;
+        self.reasoning_efforts = capabilities.reasoning_efforts.clone();
+        self.default_reasoning_effort = capabilities.default_reasoning_effort.clone();
+    }
+
+    /// Level the next turn is served: the requested one, or the server default, when known.
+    pub fn active_reasoning_effort(&self) -> Option<&str> {
+        if let Some(requested) = &self.reasoning_effort {
+            return Some(requested);
+        }
+        let default = self.default_reasoning_effort.as_str();
+        (!default.is_empty()).then_some(default)
     }
 
     pub fn push_user_message(&mut self, text: String) {
@@ -2455,6 +2490,12 @@ impl TuiState {
                 Style::default().fg(p.text),
             ),
         ];
+        if let Some(effort) = self.active_reasoning_effort() {
+            left_spans.push(Span::styled(
+                format!(" · effort {effort}"),
+                Style::default().fg(p.cyan),
+            ));
+        }
         if self.spec_grammar_badge && area.width >= 92 {
             left_spans.push(Span::styled(
                 " [SPEC+GRAMMAR]",
@@ -3992,6 +4033,8 @@ enum WorkerCommand {
         compaction_threshold: f64,
         load_agents_md: bool,
     },
+    /// Sets the reasoning effort for subsequent turns, or clears it to serve the server default.
+    SetReasoningEffort(Option<String>),
 }
 
 struct BtwCommand {
@@ -4268,6 +4311,7 @@ pub async fn run_tui(
     state.allow_session = session.allow_session();
     state.compaction_threshold = session.compaction_threshold();
     state.load_agents_md = session.load_agents_md();
+    state.reasoning_effort = session.reasoning_effort().map(str::to_owned);
     state.preferences_path = Some(default_tui_config_path(home_dir.as_deref()));
     // Pre-seed the baseline transcript window before frame 1 so `take_commit` never eagerly
     // flushes rows that still fit inside the live region on startup.
@@ -4448,6 +4492,12 @@ pub async fn run_tui(
                     session.set_compaction_threshold(compaction_threshold);
                     session.set_load_agents_md(load_agents_md);
                 }
+                WorkerCommand::SetReasoningEffort(effort) => {
+                    session.set_reasoning_effort(effort);
+                    // `/btw` workers copy the handle when they start, so the change must reach
+                    // the handle they read.
+                    let _ = btw_handle_tx.send(session.btw_handle());
+                }
             }
         }
     });
@@ -4467,14 +4517,7 @@ pub async fn run_tui(
         while let Ok(update) = ui_rx.try_recv() {
             match update {
                 UiUpdate::Agent(ev) => state.apply_agent_event(ev),
-                UiUpdate::Capabilities(caps) => {
-                    if !caps.model_id.is_empty() {
-                        state.model_id = caps.model_id;
-                    }
-                    state.spec_grammar_badge =
-                        caps.speculative_grammar_delivery && caps.strict_tools;
-                    state.vision_enabled = caps.supports_vision;
-                }
+                UiUpdate::Capabilities(caps) => state.apply_capabilities(&caps),
                 UiUpdate::Approval(request, responder) => {
                     state.pending_approval = Some(PendingApproval {
                         request,
@@ -4639,12 +4682,7 @@ pub async fn run_tui(
                     state.server_url = url.clone();
                     state.session_id = session_id;
                     state.continuation_id = continuation_id;
-                    if !caps.model_id.is_empty() {
-                        state.model_id = caps.model_id.clone();
-                    }
-                    state.spec_grammar_badge =
-                        caps.speculative_grammar_delivery && caps.strict_tools;
-                    state.vision_enabled = caps.supports_vision;
+                    state.apply_capabilities(&caps);
                     state.telemetry = TelemetryView::default();
                     state.last_server_url = Some(url.clone());
                     state.last_server_name = (!name.is_empty()).then_some(name.clone());
@@ -5010,6 +5048,67 @@ fn execute_slash_command(
                 let _ = cmd_tx.send(WorkerCommand::Clear);
             }
         }
+        "/effort" => {
+            let current = state.active_reasoning_effort().map(str::to_owned);
+            if rest.is_empty() {
+                let note = if state.reasoning_efforts.is_empty() {
+                    match &current {
+                        Some(level) => format!(
+                            "Server reports no reasoning-effort levels; any name is passed through. Current: {level}."
+                        ),
+                        None => "Server reports no reasoning-effort levels; any name is passed through.".into(),
+                    }
+                } else {
+                    let levels: Vec<String> = state
+                        .reasoning_efforts
+                        .iter()
+                        .map(|level| {
+                            if current.as_deref() == Some(level.as_str()) {
+                                format!("*{level}*")
+                            } else {
+                                level.clone()
+                            }
+                        })
+                        .collect();
+                    let source = if state.reasoning_effort.is_some() {
+                        "requested"
+                    } else {
+                        "server default"
+                    };
+                    format!(
+                        "Reasoning effort: {} ({source}). Levels: {}. Usage: /effort <level|default>",
+                        current.as_deref().unwrap_or("(none)"),
+                        levels.join(", ")
+                    )
+                };
+                state.push_system_note(note, false);
+            } else if rest.eq_ignore_ascii_case("default") {
+                state.reasoning_effort = None;
+                let _ = cmd_tx.send(WorkerCommand::SetReasoningEffort(None));
+                let note = if state.default_reasoning_effort.is_empty() {
+                    "Reasoning effort cleared; turns name none and the server applies its own default.".to_owned()
+                } else {
+                    format!(
+                        "Reasoning effort cleared; turns use the server default ({}).",
+                        state.default_reasoning_effort
+                    )
+                };
+                state.push_system_note(note, false);
+            } else {
+                match check_reasoning_effort(Some(rest), &state.reasoning_efforts) {
+                    Ok(()) => {
+                        state.reasoning_effort = Some(rest.to_owned());
+                        let _ = cmd_tx
+                            .send(WorkerCommand::SetReasoningEffort(Some(rest.to_owned())));
+                        state.push_system_note(
+                            format!("Reasoning effort set to {rest} for subsequent turns."),
+                            false,
+                        );
+                    }
+                    Err(err) => state.push_system_note(err.to_string(), true),
+                }
+            }
+        }
         "/status" => {
             let grammar = if state.spec_grammar_badge {
                 "speculative grammar delivery active"
@@ -5022,8 +5121,11 @@ fn execute_slash_command(
                 "text-only"
             };
             let metrics = state.telemetry.compact_label();
+            let effort = state
+                .active_reasoning_effort()
+                .unwrap_or("(server encoder default)");
             let detail = format!(
-                "Server: {}  |  Model: {}\nSession: {}  |  Continuation: {}\nTheme: {} ({})  |  Vision: {}  |  Grammar: {}{}",
+                "Server: {}  |  Model: {}\nSession: {}  |  Continuation: {}\nTheme: {} ({})  |  Vision: {}  |  Grammar: {}  |  Effort: {}{}",
                 if state.server_url.is_empty() {
                     "(connected)"
                 } else {
@@ -5036,6 +5138,7 @@ fn execute_slash_command(
                 state.palette.id,
                 vision,
                 grammar,
+                effort,
                 if metrics.is_empty() {
                     String::new()
                 } else {
@@ -5088,7 +5191,7 @@ fn execute_slash_command(
         other => {
             state.push_system_note(
                 format!(
-                    "Unknown command {other:?}. Available: /btw, /rewind, /fork, /clear, /status, /sessions, /servers, /resume, /config, /quit"
+                    "Unknown command {other:?}. Available: /btw, /rewind, /fork, /clear, /status, /effort, /sessions, /servers, /resume, /config, /quit"
                 ),
                 true,
             );
@@ -7787,6 +7890,144 @@ mod tests {
             Ok(WorkerCommand::SwitchServer { ref url, ref name })
                 if url == "http://192.168.1.20:8000" && name == "orion:8000"
         ));
+    }
+
+    /// State connected to a server that reports `levels` to name for `reasoning_effort`.
+    fn effort_state(levels: &[&str], default_level: &str) -> TuiState {
+        let caps = CapabilitiesResponse {
+            model_id: "DeepSeek-V4.1-Flash".into(),
+            reasoning_efforts: levels.iter().map(|level| (*level).to_owned()).collect(),
+            default_reasoning_effort: default_level.to_owned(),
+            ..Default::default()
+        };
+        TuiState::new(
+            &caps,
+            Path::new("/data/workspace/flare"),
+            "s-001".into(),
+            "cont-1".into(),
+        )
+    }
+
+    fn last_note(state: &TuiState) -> (String, bool) {
+        match state.transcript.last() {
+            Some(TranscriptItem::SystemNote { text, is_warning }) => (text.clone(), *is_warning),
+            other => panic!("expected a system note, found {other:?}"),
+        }
+    }
+
+    #[test]
+    fn effort_command_reports_the_server_levels_and_sets_later_turns() {
+        let mut state = effort_state(&["low", "high", "max"], "high");
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut should_quit = false;
+
+        // The footer names the level the next turn is served before anything is requested.
+        let rendered = render_screen(&mut state, 100, 24);
+        assert!(
+            rendered.contains("DeepSeek-V4.1-Flash · effort high"),
+            "footer missing the served effort: {rendered}"
+        );
+
+        execute_slash_command(&mut state, "/effort", &cmd_tx, &mut btw, &mut should_quit);
+        let (note, is_warning) = last_note(&state);
+        assert!(!is_warning);
+        assert!(
+            note.contains("low, *high*, max") && note.contains("server default"),
+            "unexpected level listing: {note}"
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "listing must not change the effort"
+        );
+
+        execute_slash_command(
+            &mut state,
+            "/effort max",
+            &cmd_tx,
+            &mut btw,
+            &mut should_quit,
+        );
+        assert_eq!(state.reasoning_effort.as_deref(), Some("max"));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCommand::SetReasoningEffort(Some(ref level))) if level == "max"
+        ));
+        let rendered = render_screen(&mut state, 100, 24);
+        assert!(
+            rendered.contains("· effort max"),
+            "footer keeps the previous effort: {rendered}"
+        );
+
+        // A level the server does not report leaves the session on the level it already had.
+        execute_slash_command(
+            &mut state,
+            "/effort turbo",
+            &cmd_tx,
+            &mut btw,
+            &mut should_quit,
+        );
+        let (note, is_warning) = last_note(&state);
+        assert!(is_warning, "an unreported level must warn: {note}");
+        assert!(
+            note.contains("server levels: low, high, max"),
+            "unexpected note: {note}"
+        );
+        assert_eq!(state.reasoning_effort.as_deref(), Some("max"));
+        assert!(cmd_rx.try_recv().is_err());
+
+        execute_slash_command(
+            &mut state,
+            "/effort default",
+            &cmd_tx,
+            &mut btw,
+            &mut should_quit,
+        );
+        assert_eq!(state.reasoning_effort, None);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCommand::SetReasoningEffort(None))
+        ));
+        assert_eq!(state.active_reasoning_effort(), Some("high"));
+    }
+
+    #[test]
+    fn effort_command_accepts_any_name_when_the_server_reports_no_levels() {
+        let mut state = effort_state(&[], "");
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut should_quit = false;
+
+        let rendered = render_screen(&mut state, 100, 24);
+        assert!(
+            !rendered.contains("· effort "),
+            "footer names an effort the server never reported: {rendered}"
+        );
+
+        execute_slash_command(&mut state, "/effort", &cmd_tx, &mut btw, &mut should_quit);
+        let (note, is_warning) = last_note(&state);
+        assert!(!is_warning);
+        assert!(
+            note.contains("Server reports no reasoning-effort levels"),
+            "unexpected listing: {note}"
+        );
+
+        execute_slash_command(
+            &mut state,
+            "/effort turbo",
+            &cmd_tx,
+            &mut btw,
+            &mut should_quit,
+        );
+        assert_eq!(state.reasoning_effort.as_deref(), Some("turbo"));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCommand::SetReasoningEffort(Some(ref level))) if level == "turbo"
+        ));
+        let rendered = render_screen(&mut state, 100, 24);
+        assert!(rendered.contains("· effort turbo"), "footer: {rendered}");
     }
 
     #[test]
