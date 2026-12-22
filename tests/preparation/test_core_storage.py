@@ -651,7 +651,7 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
         hca_names=("roceP2p1s0f0",),
         peer_hosts=("host0", "host1"),
         topology="roce_rdma",
-        setup=FrozenMapping({"threads": 512, "slots": 2, "flag_stride": 128, "hca_count": 1}),
+        setup=FrozenMapping({"threads": 512, "slots": 2, "flag_stride": 128}),
         call=FrozenMapping({"dtypes": ("bfloat16",)}),
     )
 

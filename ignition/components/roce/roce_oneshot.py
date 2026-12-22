@@ -1112,7 +1112,6 @@ class RoceOneshotAllReduce:
             self._threads,
             self._layout.slots,
             self._layout.flag_stride,
-            self.rail_count,
             self.device.index,
         )
 
@@ -1124,7 +1123,6 @@ class RoceOneshotAllReduce:
             self.rank,
             self._threads,
             self._layout.flag_stride,
-            self.rail_count,
             self._layout.max_chunks,
             self.device.index,
         )
@@ -1136,7 +1134,6 @@ class RoceOneshotAllReduce:
             self.rank,
             self._threads,
             self._layout.flag_stride,
-            self.rail_count,
             self._layout.varlen_max_chunks,
             self.device.index,
         )
@@ -1149,7 +1146,6 @@ class RoceOneshotAllReduce:
             self._threads,
             self._layout.slots,
             self._layout.flag_stride,
-            self.rail_count,
             self.device.index,
         )
 

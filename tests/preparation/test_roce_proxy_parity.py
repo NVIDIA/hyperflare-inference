@@ -26,9 +26,9 @@ def test_native_rust_roce_proxy_abi_and_layout_match_ignition_roce():
     import flare_heliopause
     from ignition.components.roce._proxy import ABI_VERSION, Layout, load
 
-    assert int(flare_heliopause.roce_abi_version()) == ABI_VERSION == 15
+    assert int(flare_heliopause.roce_abi_version()) == ABI_VERSION == 16
     assert int(flare_heliopause.roce_blob_bytes()) == 1176
-    assert load().roce_abi_version() == 15
+    assert load().roce_abi_version() == 16
     assert load().roce_blob_bytes() == 1176
 
     for world, slot_bytes, pipe_bytes, varlen_bytes in (

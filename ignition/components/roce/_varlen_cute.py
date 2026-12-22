@@ -49,22 +49,22 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
+    CTRL16_ACTIVE_RAILS,
     atomic_add_relaxed_gpu_u32,
     fence_sc_gpu,
     fence_sc_sys,
+    ld_global_u32,
     ld_global_v4_u32,
     ld_relaxed_gpu_u32,
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_u64,
     ld_relaxed_sys_v4_u32,
-    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
     st_release_gpu_u64,
     st_relaxed_sys_u32,
     st_relaxed_sys_u64,
 )
-
-PACK_BYTES = 16
+from ._oneshot_cute import MAX_RAILS, PACK_BYTES, wait_flag_and_poison
 # Control-record byte offsets (see helios/src/execution/roce_proxy/abi.rs).
 _CTRL_SLOT_KIND = 0x0018
 _CTRL_SLOT_CHUNK_PACKS = 0x0020
@@ -83,21 +83,19 @@ class _RoceVarlenLaunch:
         rank: int,
         threads: int,
         flag_stride: int,
-        hca_count: int,
         max_chunks: int,
     ) -> None:
         """Bind one specialization: world size, rank, and layout constants."""
-        if int(threads) < int(world_size) * int(hca_count):
+        if int(threads) < int(world_size) * MAX_RAILS:
             raise ValueError(
-                "RoCE kernels need threads >= world_size * hca_count "
+                "RoCE kernels need threads >= world_size * MAX_RAILS "
                 f"(one thread per stripe flag), got threads={threads} "
-                f"world_size={world_size} hca_count={hca_count}"
+                f"world_size={world_size} max_rails={MAX_RAILS}"
             )
         self._world_size = int(world_size)
         self._rank = int(rank)
         self._threads = int(threads)
         self._flag_stride = int(flag_stride)
-        self._hca_count = int(hca_count)
         self._max_chunks = int(max_chunks)
 
     @cute.jit
@@ -297,7 +295,8 @@ class _RoceVarlenLaunch:
                         ctrl_base,
                     )
 
-                # 4. receive every peer's chunks as their flags arrive
+                # 4. receive every peer's chunks as their active stripe flags arrive
+                active_rails = ld_global_u32(ctrl_base + Int64(CTRL16_ACTIVE_RAILS))
                 longest = Int32(1)
                 for peer in cutlass.range_constexpr(self._world_size):
                     if cutlass.const_expr(peer != self._rank):
@@ -309,10 +308,12 @@ class _RoceVarlenLaunch:
                         )
                 for chunk in cutlass.range(longest, unroll=1):
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
-                        if Int32(tidx) < Int32(self._world_size * self._hca_count):
-                            peer = Int32(tidx) // Int32(self._hca_count)
-                            hca = Int32(tidx) - peer * Int32(self._hca_count)
-                            if peer != Int32(self._rank):
+                        if Int32(tidx) < Int32(self._world_size * MAX_RAILS):
+                            peer = Int32(tidx) // Int32(MAX_RAILS)
+                            hca = Int32(tidx) - peer * Int32(MAX_RAILS)
+                            if peer != Int32(self._rank) and Int32(hca) < Int32(
+                                active_rails
+                            ):
                                 if chunk < self._chunks(
                                     self._packs(counts_base, peer), chunk_packs
                                 ):
@@ -325,27 +326,18 @@ class _RoceVarlenLaunch:
                                             * Int64(self._max_chunks)
                                             + Int64(chunk)
                                         )
-                                        * Int64(self._hca_count)
+                                        * Int64(MAX_RAILS)
                                         + Int64(hca)
                                     ) * Int64(self._flag_stride)
-                                    timed_out = spin_until_eq_acquire_sys_u64(
-                                        flag_addr, seq, spin_limit
+                                    wait_flag_and_poison(
+                                        flag_addr,
+                                        seq,
+                                        spin_limit,
+                                        peer,
+                                        hca,
+                                        ctrl_base,
+                                        poison_ptr,
                                     )
-                                    if timed_out != Uint32(0):
-                                        st_relaxed_sys_u32(
-                                            ctrl_base + Int64(0x0030), Uint32(peer)
-                                        )
-                                        st_relaxed_sys_u32(
-                                            ctrl_base + Int64(0x0034), Uint32(hca)
-                                        )
-                                        st_relaxed_sys_u32(
-                                            ctrl_base + Int64(0x0038), Uint32(0)
-                                        )
-                                        fence_sc_sys()
-                                        st_relaxed_sys_u64(
-                                            ctrl_base + Int64(0x0008), seq
-                                        )
-                                        st_release_gpu_u64(poison_ptr, seq)
                     cute.arch.sync_threads()
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                         for peer in cutlass.range_constexpr(self._world_size):
@@ -405,7 +397,6 @@ def get_launcher(
     rank: int,
     threads: int,
     flag_stride: int,
-    hca_count: int,
     max_chunks: int,
     device_index: int,
 ) -> Callable[..., None]:
@@ -415,13 +406,10 @@ def get_launcher(
         int(rank),
         int(threads),
         int(flag_stride),
-        int(hca_count),
         int(max_chunks),
         int(device_index),
     )
-    launch = _RoceVarlenLaunch(
-        world_size, rank, threads, flag_stride, hca_count, max_chunks
-    )
+    launch = _RoceVarlenLaunch(world_size, rank, threads, flag_stride, max_chunks)
     cache_key = process_key[:-1]
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -445,7 +433,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.varlen", 2, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.varlen", 3, cache_key),
     )
 
     def run(

@@ -17,7 +17,10 @@
 
 use crate::{
     engram::Storage,
-    execution::roce_fabric::Shape,
+    execution::{
+        roce_fabric::Shape,
+        roce_proxy::{RoceSeqAbi, abi::ROCE_MAX_RAILS},
+    },
     runtime_core::{
         KvCacheExtend, KvCacheLimit, MemoryLimit,
         memory::{DEFAULT_KV_TARGET, MemorySnapshot, limited_budget},
@@ -1200,6 +1203,69 @@ pub fn infer_roce_shape(
     ))
 }
 
+/// Resolved RoCE rail plan derived from the core's proxy ABI, optional detected legacy rail count
+/// (ABI <= 15), and the serving cluster's discovered physical topology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoceRailPlan {
+    /// Logical rail count passed to `RoceProxy::connect()` (`1..=ROCE_MAX_RAILS`).
+    pub core_rails: usize,
+    /// Physical rail count discovered on the serving fabric (`1..=ROCE_MAX_RAILS`).
+    pub physical_rails: usize,
+    /// True when a legacy ABI <= 15 two-rail mesh core folds onto one physical rail via
+    /// single-write chained dual-flag posting on the shared queue pair.
+    pub folded_shared_hca: bool,
+}
+
+/// Resolve the serving RoCE rail plan from the core's shared-memory ABI, optional detected legacy
+/// captured rail count (for ABI <= 15 cores), and discovered physical topology.
+///
+/// - ABI 16 (`RoceSeqAbi::V16U64`) cores are natively rail-agnostic: `core_rails` always matches
+///   `physical_rails` across every topology (`Mesh`, `Ring`, `Chain`, `HairpinRing`,
+///   `HairpinChain`).
+/// - Legacy ABI <= 15 (`V14U32`, `V15U64`) cores bake their preparation rail count into captured
+///   kernels. When `detected_legacy_rails` is `Some(n)`:
+///   - `n <= physical_rails`: serves natively over `n` rails (leaving extra physical rails unused
+///     when `n < physical_rails`).
+///   - `n > physical_rails` on `Shape::Mesh`: folds `n` logical rails onto the single physical
+///     route (`folded_shared_hca = true`).
+///   - `n > physical_rails` on non-mesh topologies: rejected at startup.
+pub fn resolve_roce_rails(
+    seq_abi: RoceSeqAbi,
+    detected_legacy_rails: Option<usize>,
+    shape: Shape,
+    physical_rails: usize,
+) -> Result<RoceRailPlan, String> {
+    if !(1..=ROCE_MAX_RAILS).contains(&physical_rails) {
+        return Err(format!(
+            "invalid discovered physical RoCE rail count {physical_rails} (expected 1..={ROCE_MAX_RAILS})"
+        ));
+    }
+    if seq_abi == RoceSeqAbi::V16U64 {
+        return Ok(RoceRailPlan {
+            core_rails: physical_rails,
+            physical_rails,
+            folded_shared_hca: false,
+        });
+    }
+    let core_rails = detected_legacy_rails.unwrap_or(physical_rails);
+    if !(1..=ROCE_MAX_RAILS).contains(&core_rails) {
+        return Err(format!(
+            "invalid detected legacy RoCE core rail count {core_rails} (expected 1..={ROCE_MAX_RAILS})"
+        ));
+    }
+    if core_rails > physical_rails && shape != Shape::Mesh {
+        return Err(format!(
+            "legacy ABI <= 15 core requires {core_rails} RoCE rails, but serving fabric discovered {physical_rails} physical rail on {} topology; folding onto a single physical rail is supported only for mesh topology (re-export with ABI 16 for rail-agnostic ring/chain/hairpin serving)",
+            shape.name()
+        ));
+    }
+    Ok(RoceRailPlan {
+        core_rails,
+        physical_rails,
+        folded_shared_hca: core_rails > physical_rails,
+    })
+}
+
 /// Saved Orbit cluster summary for zero-flag `flare run <MULTI_HOST_CORE>` targeting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedCluster {
@@ -2056,6 +2122,91 @@ mod tests {
             infer_roce_shape(4, false, None, &chain4, true, false).unwrap(),
             Shape::Chain
         );
+    }
+
+    #[test]
+    fn roce_rail_policy_adapts_abi16_natively_and_folds_legacy_mesh_only() {
+        let all_shapes = [
+            Shape::Mesh,
+            Shape::Ring,
+            Shape::Chain,
+            Shape::HairpinRing,
+            Shape::HairpinChain,
+        ];
+        // ABI 16 adapts natively to 1 or 2 physical rails on every topology, ignoring any legacy hint.
+        for shape in all_shapes {
+            for physical in [1usize, 2usize] {
+                for detected in [None, Some(1), Some(2)] {
+                    let plan = resolve_roce_rails(RoceSeqAbi::V16U64, detected, shape, physical)
+                        .expect("ABI 16 must adapt to any valid physical rail count and shape");
+                    assert_eq!(
+                        plan,
+                        RoceRailPlan {
+                            core_rails: physical,
+                            physical_rails: physical,
+                            folded_shared_hca: false,
+                        }
+                    );
+                }
+            }
+        }
+
+        // Legacy ABI 14 and 15: 2-rail core on 1-rail mesh folds onto shared HCA; non-mesh fails.
+        for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
+            assert_eq!(
+                resolve_roce_rails(seq_abi, Some(2), Shape::Mesh, 1).unwrap(),
+                RoceRailPlan {
+                    core_rails: 2,
+                    physical_rails: 1,
+                    folded_shared_hca: true,
+                }
+            );
+            for non_mesh in [
+                Shape::Ring,
+                Shape::Chain,
+                Shape::HairpinRing,
+                Shape::HairpinChain,
+            ] {
+                let err = resolve_roce_rails(seq_abi, Some(2), non_mesh, 1)
+                    .expect_err("legacy 2-rail core on 1-rail non-mesh must fail");
+                assert!(err.contains("mesh topology"), "{non_mesh:?}: {err}");
+            }
+            // Legacy 1-rail core on 2-rail fabric uses 1 rail without folding on every shape.
+            for shape in all_shapes {
+                assert_eq!(
+                    resolve_roce_rails(seq_abi, Some(1), shape, 2).unwrap(),
+                    RoceRailPlan {
+                        core_rails: 1,
+                        physical_rails: 2,
+                        folded_shared_hca: false,
+                    }
+                );
+                // Matching counts and undetected legacy cores use physical rails without folding.
+                for physical in [1usize, 2usize] {
+                    assert_eq!(
+                        resolve_roce_rails(seq_abi, Some(physical), shape, physical).unwrap(),
+                        RoceRailPlan {
+                            core_rails: physical,
+                            physical_rails: physical,
+                            folded_shared_hca: false,
+                        }
+                    );
+                    assert_eq!(
+                        resolve_roce_rails(seq_abi, None, shape, physical).unwrap(),
+                        RoceRailPlan {
+                            core_rails: physical,
+                            physical_rails: physical,
+                            folded_shared_hca: false,
+                        }
+                    );
+                }
+            }
+            // Out-of-range counts are rejected.
+            assert!(resolve_roce_rails(seq_abi, Some(0), Shape::Mesh, 1).is_err());
+            assert!(resolve_roce_rails(seq_abi, Some(3), Shape::Mesh, 2).is_err());
+            assert!(resolve_roce_rails(seq_abi, None, Shape::Mesh, 0).is_err());
+            assert!(resolve_roce_rails(seq_abi, None, Shape::Mesh, 3).is_err());
+        }
     }
 
     #[test]

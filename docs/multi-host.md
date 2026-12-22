@@ -114,8 +114,25 @@ is independent of the preparation fabric:
 - `--roce-switch-only` restricts routing to all-rank non-LLDP subnets (on 2 ranks, excluding
   cables only when LLDP identifies them); peers follow rank zero for distribution and abort
   on disagreement during transport connect.
-- `Connect RoCE transport` logs local rail devices and an inferred `direct` marker per peer
-  based on subnet/LLDP evidence, not verified reachability.
+- **Automatic rail adaptation (ABI 16) and legacy core detection (ABI <= 15):**
+  - Cores using proxy ABI 16 adapt automatically to the discovered physical rail count (`1` or
+    `2`) across mesh, ring, chain, and hairpin topologies with no flags. Every ABI 16 kernel
+    indexes flags with a fixed stride of `2` and reads the active rail count from the control
+    page word written by `RoceProxy::connect()` before launch.
+  - Legacy cores using proxy ABI <= 15 bake their preparation rail count into captured kernels.
+    Helios detects that rail count automatically during model load via a single-CTA parity-timeout
+    probe on a captured two-slot collective kernel (`spin_limit = 1`) and resolves serving rails
+    through `helios/src/runtime_core/policy.rs`:
+    - A legacy two-rail mesh core running over one physical route automatically folds both
+      logical rails onto the shared queue pair, posting one unsplit payload RDMA write chained
+      with both rail flags and a single completion.
+    - A legacy one-rail core running over a two-port fabric automatically uses one rail and
+      leaves the second route unused.
+    - A legacy two-rail core on a single-rail ring, chain, or hairpin topology is rejected at
+      startup (re-export with ABI 16 for rail-agnostic ring, chain, and hairpin serving).
+- `Connect RoCE transport` logs discovered physical route devices and an inferred `direct`
+  marker per peer based on subnet/LLDP evidence, not verified reachability. A listed device
+  may remain unused when a legacy core uses fewer logical rails than physical routes.
 
 ### RoCE devices and traffic class
 
@@ -143,7 +160,9 @@ traffic_class = 106
   section; each rank's `flare run` reads its own host's file. Ranks exchange traffic classes
   during `Connect RoCE transport` and stop, naming the rank, when they differ, since mismatched
   ranks would carry each link's two directions in different switch priorities. The startup
-  line reports a nonzero class, e.g. `2 rails per peer, traffic class 106: rank 1 ...`.
+  line reports the active rail count (distinguishing logical and physical counts when they
+  differ) and any nonzero class, e.g. `2 rails per peer, traffic class 106: rank 1 ...` or
+  `2 core rails over 1 physical rail per peer, traffic class 106: rank 1 ...`.
 - **Distribution and preparation:** the same devices carry core distribution and Orbit
   prestaging (an agent reads the section at start; restart it after a change). Ignition
   preparation opens only the listed devices for RoCEnante collectives and checkpoint and export

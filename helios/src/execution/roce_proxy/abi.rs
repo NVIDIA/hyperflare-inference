@@ -6,9 +6,11 @@
 
 //! Kernel-visible shared-memory ABIs (`ROCE_ABI_VERSION_V14 = 14` for legacy
 //! 32-bit sequence cores at ABIs 9, 10, 11, and 14 over a 4 KiB control page;
-//! `ROCE_ABI_VERSION = 15` for 64-bit sequence cores over an 8 KiB control
-//! page), layout geometry, and wire blob types shared between Helios's RoCE
-//! proxy and captured GPU kernels.
+//! `ROCE_ABI_VERSION_V15 = 15` for 64-bit sequence cores with compile-time rail
+//! stride over an 8 KiB control page; `ROCE_ABI_VERSION = 16` for rail-agnostic
+//! 64-bit sequence cores using fixed `ROCE_MAX_RAILS` flag stride and runtime
+//! `CTRL16_ACTIVE_RAILS`), layout geometry, and wire blob types shared between
+//! Helios's RoCE proxy and captured GPU kernels.
 
 pub const ROCE_MAX_PEERS: usize = 16;
 pub const ROCE_MAX_HCAS: usize = 4;
@@ -28,7 +30,8 @@ pub const ROCE_RELAY_OPS: u32 = ROCE_SEND_DEPTH / 8;
 pub const ROCE_RESERVE_OPS: u32 = 48;
 
 pub const ROCE_ABI_VERSION_V14: u32 = 14;
-pub const ROCE_ABI_VERSION: u32 = 15;
+pub const ROCE_ABI_VERSION_V15: u32 = 15;
+pub const ROCE_ABI_VERSION: u32 = 16;
 pub const ROCE_DEFAULT_LANES: usize = 4;
 pub const ROCE_MAX_CHUNKS: usize = 64;
 pub const ROCE_VARLEN_MAX_CHUNKS: usize = 512;
@@ -42,8 +45,11 @@ pub const ROCE_CTRL_BYTES: u64 = ROCE_CTRL_BYTES_V15;
 pub enum RoceSeqAbi {
     /// Legacy 32-bit sequences over a 4 KiB control page (core proxy ABIs 9, 10, 11, and 14).
     V14U32,
-    /// 64-bit sequences over an 8 KiB control page (core proxy ABI 15).
+    /// Legacy 64-bit sequences over an 8 KiB control page with baked rail stride (core proxy ABI 15).
     V15U64,
+    /// Rail-agnostic 64-bit sequences over an 8 KiB control page with fixed `ROCE_MAX_RAILS`
+    /// flag stride and runtime `CTRL16_ACTIVE_RAILS` (core proxy ABI 16).
+    V16U64,
 }
 
 impl RoceSeqAbi {
@@ -51,12 +57,15 @@ impl RoceSeqAbi {
     ///
     /// ABI 9, 10, 11, and 14 share the 32-bit sequence and 4 KiB control-page layout.
     /// ABI 15 widens sequences, readiness flags, and credits to 64-bit over an 8 KiB
-    /// control page. ABI 12, 13, and versions above 15 are unsupported.
+    /// control page. ABI 16 preserves the 8 KiB layout while decoupling flag stride
+    /// from active rail count via `CTRL16_ACTIVE_RAILS`. ABI 12, 13, and versions above
+    /// 16 are unsupported.
     #[inline]
     pub const fn from_core_abi(abi: u32) -> Option<Self> {
         match abi {
             9 | 10 | 11 | 14 => Some(Self::V14U32),
             15 => Some(Self::V15U64),
+            16 => Some(Self::V16U64),
             _ => None,
         }
     }
@@ -66,7 +75,8 @@ impl RoceSeqAbi {
     pub const fn wire_abi(self) -> u32 {
         match self {
             Self::V14U32 => ROCE_ABI_VERSION_V14,
-            Self::V15U64 => ROCE_ABI_VERSION,
+            Self::V15U64 => ROCE_ABI_VERSION_V15,
+            Self::V16U64 => ROCE_ABI_VERSION,
         }
     }
 
@@ -75,25 +85,25 @@ impl RoceSeqAbi {
     pub const fn ctrl_bytes(self) -> u64 {
         match self {
             Self::V14U32 => ROCE_CTRL_BYTES_V14,
-            Self::V15U64 => ROCE_CTRL_BYTES_V15,
+            Self::V15U64 | Self::V16U64 => ROCE_CTRL_BYTES_V15,
         }
     }
 
-    /// Byte width of inline RDMA readiness and credit writes (`4` for V14, `8` for V15).
+    /// Byte width of inline RDMA readiness and credit writes (`4` for V14, `8` for V15/V16).
     #[inline]
     pub const fn flag_bytes(self) -> u32 {
         match self {
             Self::V14U32 => 4,
-            Self::V15U64 => 8,
+            Self::V15U64 | Self::V16U64 => 8,
         }
     }
 
-    /// Highest valid collective sequence before exhaustion (`i32::MAX` for V14, `i64::MAX` for V15).
+    /// Highest valid collective sequence before exhaustion (`i32::MAX` for V14, `i64::MAX` for V15/V16).
     #[inline]
     pub const fn max_seq(self) -> u64 {
         match self {
             Self::V14U32 => i32::MAX as u64,
-            Self::V15U64 => i64::MAX as u64,
+            Self::V15U64 | Self::V16U64 => i64::MAX as u64,
         }
     }
 
@@ -102,7 +112,7 @@ impl RoceSeqAbi {
     pub(crate) const fn ctrl_offsets(self) -> &'static RoceCtrlOffsets {
         match self {
             Self::V14U32 => &CTRL_OFFSETS_V14,
-            Self::V15U64 => &CTRL_OFFSETS_V15,
+            Self::V15U64 | Self::V16U64 => &CTRL_OFFSETS_V15,
         }
     }
 }
@@ -167,8 +177,9 @@ pub const CTRL_READY_AG: usize = 128;
 pub const CTRL_READY_VL: usize = 256;
 pub const CTRL_CREDIT: usize = 768;
 
-// ABI 15 control-page byte offsets (`ROCE_CTRL_BYTES_V15 = 8192`).
-// Sequence words are u64; per-slot descriptors and error diagnostics are u32.
+// ABI 15/16 control-page byte offsets (`ROCE_CTRL_BYTES_V15 = 8192`).
+// Sequence words are u64; per-slot descriptors, error diagnostics, and ABI 16 active rail count
+// are u32.
 pub const CTRL15_SEQ: usize = 0x0000;
 pub const CTRL15_ERROR: usize = 0x0008;
 pub const CTRL15_SLOT_NBYTES: usize = 0x0010;
@@ -178,7 +189,9 @@ pub const CTRL15_SLOT_CHUNKS: usize = 0x0028;
 pub const CTRL15_ERROR_PEER: usize = 0x0030;
 pub const CTRL15_ERROR_HCA: usize = 0x0034;
 pub const CTRL15_ERROR_KIND: usize = 0x0038;
-pub const CTRL15_RESERVED: usize = 0x003C;
+/// Immutable `u32` active rail count (`1..=ROCE_MAX_RAILS`) written by `RoceProxy::connect()`
+/// before `start()` for ABI 16 (`RoceSeqAbi::V16U64`) transports.
+pub const CTRL16_ACTIVE_RAILS: usize = 0x003C;
 pub const CTRL15_PIPE_DONE: usize = 0x0080;
 pub const CTRL15_READY_RS: usize = 0x0100;
 pub const CTRL15_READY_AG: usize = 0x0300;
@@ -222,11 +235,13 @@ pub const ROCE_WFE_IDLE_PARKS: u64 = 8192;
 
 // While parking, the proxy drains completions every 8 parks instead of every 64 polls. Every post
 // on a parking (non-ring) transport waits in reserve(), so each (HCA, peer, lane) queue pair owes
-// at most ROCE_RESERVE_OPS signaled ops of at most two work requests each; an error flushes each of
-// them with its own completion. Each HCA's CQ holds ROCE_SEND_DEPTH * ROCE_MAX_PEERS completions
-// per lane, so it cannot overrun between drains.
+// at most ROCE_RESERVE_OPS signaled ops of at most three work requests each (shared-QP legacy
+// dual-flag folding chains `[data, flag_0, flag_1]`); an error flushes each work request with its
+// own completion. Each QP's send queue holds ROCE_SEND_DEPTH WRs and each HCA's CQ holds
+// ROCE_SEND_DEPTH * ROCE_MAX_PEERS completions per lane, so neither can overrun between drains.
+const _: () = assert!(3 * ROCE_RESERVE_OPS <= ROCE_SEND_DEPTH);
 const _: () = assert!(
-    2 * ROCE_RESERVE_OPS * (ROCE_MAX_PEERS as u32 - 1) <= ROCE_SEND_DEPTH * ROCE_MAX_PEERS as u32
+    3 * ROCE_RESERVE_OPS * (ROCE_MAX_PEERS as u32 - 1) <= ROCE_SEND_DEPTH * ROCE_MAX_PEERS as u32
 );
 
 // Experimental CPU ring relay mailbox geometry.
@@ -251,8 +266,10 @@ const _: () =
 const _: () = assert!(CTRL15_SLOT_CHUNKS % 4 == 0 && CTRL15_SLOT_CHUNKS + 8 <= CTRL15_ERROR_PEER);
 const _: () = assert!(CTRL15_ERROR_PEER % 4 == 0 && CTRL15_ERROR_PEER + 4 <= CTRL15_ERROR_HCA);
 const _: () = assert!(CTRL15_ERROR_HCA % 4 == 0 && CTRL15_ERROR_HCA + 4 <= CTRL15_ERROR_KIND);
-const _: () = assert!(CTRL15_ERROR_KIND % 4 == 0 && CTRL15_ERROR_KIND + 4 <= CTRL15_RESERVED);
-const _: () = assert!(CTRL15_RESERVED % 4 == 0 && CTRL15_RESERVED + 4 <= CTRL15_PIPE_DONE);
+const _: () =
+    assert!(CTRL15_ERROR_KIND % 4 == 0 && CTRL15_ERROR_KIND + 4 <= CTRL16_ACTIVE_RAILS);
+const _: () =
+    assert!(CTRL16_ACTIVE_RAILS % 4 == 0 && CTRL16_ACTIVE_RAILS + 4 <= CTRL15_PIPE_DONE);
 const _: () = assert!(
     CTRL15_PIPE_DONE % (ROCE_FLAG_STRIDE as usize) == 0
         && CTRL15_PIPE_DONE + (ROCE_FLAG_STRIDE as usize) <= CTRL15_READY_RS

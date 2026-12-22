@@ -93,11 +93,24 @@ fn open(
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn connected(transport: &RoceTransport) -> String {
-    let topology = transport.topology();
+fn format_connected(topology: &flare_helios::execution::roce_fabric::Topology, core_rails: usize) -> String {
+    let rails_desc = if core_rails != topology.rails {
+        format!(
+            "{} core rail{} over {} physical rail{}",
+            core_rails,
+            if core_rails == 1 { "" } else { "s" },
+            topology.rails,
+            if topology.rails == 1 { "" } else { "s" },
+        )
+    } else {
+        format!(
+            "{} rail{}",
+            topology.rails,
+            if topology.rails == 1 { "" } else { "s" },
+        )
+    };
     format!(
-        "{} rails per {}{}{}: {}",
-        topology.rails,
+        "{rails_desc} per {}{}{}: {}",
         match topology.shape {
             Shape::Mesh => "peer",
             Shape::Ring => "neighbor (experimental CPU relay ring)",
@@ -115,6 +128,11 @@ fn connected(transport: &RoceTransport) -> String {
         },
         topology.peer_routes().join("; ")
     )
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+fn connected(transport: &RoceTransport) -> String {
+    format_connected(transport.topology(), transport.core_rails())
 }
 
 /// The transport shape a rank was started with, the links it may route over, and the traffic class
@@ -452,6 +470,29 @@ mod routing_tests {
         assert!(
             error.contains("rank 1 selected RoCE transport shape ring switch-only where this rank selected ring switch-only traffic-class 106"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn connected_log_distinguishes_logical_and_physical_rails_when_they_differ() {
+        let topology = flare_helios::execution::roce_fabric::Topology {
+            hcas: vec!["rocep1s0f0".into()],
+            gid_indices: vec![3],
+            traffic_class: 106,
+            rails: 1,
+            routes: vec![vec![], vec![(0, 0)]],
+            direct: vec![false, true],
+            hairpin_transit: vec![false, false],
+            shape: Shape::Mesh,
+            links: Links::All,
+        };
+        assert_eq!(
+            format_connected(&topology, 1),
+            "1 rail per peer, traffic class 106: rank 1 direct rocep1s0f0"
+        );
+        assert_eq!(
+            format_connected(&topology, 2),
+            "2 core rails over 1 physical rail per peer, traffic class 106: rank 1 direct rocep1s0f0"
         );
     }
 }

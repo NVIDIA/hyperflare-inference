@@ -100,14 +100,13 @@ class _RoceScatterGatherLaunch(_RoceTwoshotLaunch):
         rank: int,
         threads: int,
         flag_stride: int,
-        hca_count: int,
         max_chunks: int,
     ) -> None:
         """Bind one specialization: operation, dtype, world size, rank, and layout constants."""
         if operation not in OPERATIONS:
             raise ValueError(f"unsupported RoCE pipelined operation {operation!r}")
         super().__init__(
-            dtype_name, world_size, rank, threads, flag_stride, hca_count, max_chunks
+            dtype_name, world_size, rank, threads, flag_stride, max_chunks
         )
         self._operation = operation
 
@@ -445,7 +444,6 @@ def get_launcher(
     rank: int,
     threads: int,
     flag_stride: int,
-    hca_count: int,
     max_chunks: int,
     device_index: int,
 ) -> Callable[..., None]:
@@ -464,7 +462,6 @@ def get_launcher(
         int(rank),
         int(threads),
         int(flag_stride),
-        int(hca_count),
         int(max_chunks),
         int(device_index),
     )
@@ -475,7 +472,6 @@ def get_launcher(
         rank,
         threads,
         flag_stride,
-        hca_count,
         max_chunks,
     )
     cache_key = process_key[:-1]
@@ -504,7 +500,7 @@ def get_launcher(
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.roce.scatter_gather", 4, cache_key
+            "comm.roce.scatter_gather", 5, cache_key
         ),
     )
 

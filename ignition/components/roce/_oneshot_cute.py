@@ -70,10 +70,13 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
+    CTRL16_ACTIVE_RAILS,
+    ROCE_MAX_RAILS,
     atomic_add_relaxed_gpu_u32,
     f32_as_u32,
     fence_sc_gpu,
     fence_sc_sys,
+    ld_global_u32,
     ld_global_v4_u32,
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_v4_u32,
@@ -91,6 +94,7 @@ from ._cute_intrinsics import (
 )
 
 PACK_BYTES = 16
+MAX_RAILS = ROCE_MAX_RAILS
 # Recommended PTX nanosleep backoff constants for fused collectives that overlap
 # RDMA wait with concurrent GPU work (via spin_until_eq_acquire_*_u64).  Plain
 # one-shot all-reduce polls with sleep_ns=0 so unoverlapped collectives on
@@ -107,6 +111,66 @@ _PREPARED_LAUNCHERS: dict[tuple[object, ...], object] = {}
 register_program_cache(_PREPARED_LAUNCHERS)
 
 
+@cute.jit
+def wait_flag_and_poison(
+    flag_addr: Int64,
+    seq: Uint64,
+    spin_limit: Uint32,
+    peer: Int32,
+    hca: Int32,
+    ctrl_base: Int64,
+    poison_ptr: Int64,
+    sleep_ns: cutlass.Constexpr[int] = 0,
+) -> None:
+    """Spin on one peer/rail flag word and record control-page + GPU poison on timeout."""
+    timed_out = spin_until_eq_acquire_sys_u64(
+        flag_addr, seq, spin_limit, sleep_ns=sleep_ns
+    )
+    if timed_out != Uint32(0):
+        st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
+        st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
+        st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+        fence_sc_sys()
+        st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+        st_release_gpu_u64(poison_ptr, seq)
+
+
+@cute.jit
+def wait_slot_flags(
+    tidx: Int32,
+    world_size: cutlass.Constexpr[int],
+    rank: cutlass.Constexpr[int],
+    slots: cutlass.Constexpr[int],
+    flag_stride: cutlass.Constexpr[int],
+    flag_base: Int64,
+    slot: Int64,
+    seq: Uint64,
+    ctrl_base: Int64,
+    poison_ptr: Int64,
+    spin_limit: Uint32,
+    sleep_ns: cutlass.Constexpr[int] = 0,
+) -> None:
+    """Wait for every active rail's stripe flag for every peer using ABI-16 fixed MAX_RAILS stride."""
+    active_rails = ld_global_u32(ctrl_base + Int64(CTRL16_ACTIVE_RAILS))
+    if tidx < Int32(world_size * MAX_RAILS):
+        peer = tidx // Int32(MAX_RAILS)
+        hca = tidx - peer * Int32(MAX_RAILS)
+        if peer != Int32(rank) and Int32(hca) < Int32(active_rails):
+            flag_addr = flag_base + (
+                (Int64(peer) * Int64(slots) + slot) * Int64(MAX_RAILS) + Int64(hca)
+            ) * Int64(flag_stride)
+            wait_flag_and_poison(
+                flag_addr,
+                seq,
+                spin_limit,
+                peer,
+                hca,
+                ctrl_base,
+                poison_ptr,
+                sleep_ns=sleep_ns,
+            )
+
+
 class _RoceOneshotLaunch:
     def __init__(
         self,
@@ -116,16 +180,15 @@ class _RoceOneshotLaunch:
         threads: int,
         slots: int,
         flag_stride: int,
-        hca_count: int,
     ) -> None:
         """Bind one kernel specialization: dtype, world size, rank, and layout constants."""
         if dtype_name not in _DTYPE_PACK_ELEMS:
             raise ValueError(f"unsupported RoCE one-shot dtype {dtype_name!r}")
-        if int(threads) < int(world_size) * int(hca_count):
+        if int(threads) < int(world_size) * MAX_RAILS:
             raise ValueError(
-                "RoCE kernels need threads >= world_size * hca_count "
+                "RoCE kernels need threads >= world_size * MAX_RAILS "
                 f"(one thread per stripe flag), got threads={threads} "
-                f"world_size={world_size} hca_count={hca_count}"
+                f"world_size={world_size} max_rails={MAX_RAILS}"
             )
         self._dtype_name = dtype_name
         self._pack_elems = _DTYPE_PACK_ELEMS[dtype_name]
@@ -134,7 +197,6 @@ class _RoceOneshotLaunch:
         self._threads = int(threads)
         self._slots = int(slots)
         self._flag_stride = int(flag_stride)
-        self._hca_count = int(hca_count)
 
     @cute.jit
     def _add_packed_words(
@@ -365,28 +427,22 @@ class _RoceOneshotLaunch:
                     fence_sc_sys()
                     st_relaxed_sys_u64(ctrl_base, seq)
 
-            # 3. block 0 waits for every peer's payload-stripe flags in host memory,
+            # 3. block 0 waits for every peer's active payload-stripe flags in host memory,
             #    then wakes peer blocks through GPU-resident ready_ptr.
             if Int32(bidx) == Int32(0):
-                if Int32(tidx) < Int32(self._world_size * self._hca_count):
-                    peer = Int32(tidx) // Int32(self._hca_count)
-                    hca = Int32(tidx) - peer * Int32(self._hca_count)
-                    if peer != Int32(self._rank):
-                        flag_addr = flag_base + (
-                            (Int64(peer) * Int64(self._slots) + slot)
-                            * Int64(self._hca_count)
-                            + Int64(hca)
-                        ) * Int64(self._flag_stride)
-                        timed_out = spin_until_eq_acquire_sys_u64(
-                            flag_addr, seq, spin_limit
-                        )
-                        if timed_out != Uint32(0):
-                            st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                            st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                            st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                            fence_sc_sys()
-                            st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                            st_release_gpu_u64(poison_ptr, seq)
+                wait_slot_flags(
+                    Int32(tidx),
+                    self._world_size,
+                    self._rank,
+                    self._slots,
+                    self._flag_stride,
+                    flag_base,
+                    slot,
+                    seq,
+                    ctrl_base,
+                    poison_ptr,
+                    spin_limit,
+                )
                 cute.arch.sync_threads()
                 if Int32(gdim) != Int32(1):
                     if Int32(tidx) == Int32(0):
@@ -464,7 +520,6 @@ def _process_key(
     threads: int,
     slots: int,
     flag_stride: int,
-    hca_count: int,
     device_index: int,
 ) -> tuple[object, ...]:
     """Cache key of one compiled launcher specialization."""
@@ -482,7 +537,6 @@ def _process_key(
         int(threads),
         int(slots),
         int(flag_stride),
-        int(hca_count),
         int(device_index),
     )
 
@@ -501,7 +555,6 @@ def get_launcher(
     threads: int,
     slots: int,
     flag_stride: int,
-    hca_count: int,
     device_index: int,
 ) -> Callable[..., None]:
     """Compile the launcher for ``key`` once and return it."""
@@ -512,13 +565,12 @@ def get_launcher(
         threads,
         slots,
         flag_stride,
-        hca_count,
         device_index,
     )
     dtype_str = str(process_key[0])
     del device_index  # retained in the functools and preparation keys only
     launch = _RoceOneshotLaunch(
-        dtype_str, world_size, rank, threads, slots, flag_stride, hca_count
+        dtype_str, world_size, rank, threads, slots, flag_stride
     )
     cache_key = process_key[:-1]
     raise_if_kernel_resolution_frozen(
@@ -544,7 +596,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 10, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 11, cache_key),
     )
 
     def run(

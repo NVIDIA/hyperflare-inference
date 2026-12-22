@@ -24,6 +24,11 @@ from cutlass import Float32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+# ABI 16 control-page byte offset holding the immutable active rail count (u32, 1..=ROCE_MAX_RAILS)
+# written by `RoceProxy::connect()` before kernel launches.
+CTRL16_ACTIVE_RAILS = 0x003C
+ROCE_MAX_RAILS = 2
+
 
 def _asm(
     result_type, operands, text, constraints, *, side_effects=True, loc=None, ip=None
@@ -39,6 +44,21 @@ def _asm(
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def ld_global_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Cached global 32-bit load (used for immutable ABI-16 control-page constants)."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u32 $0, [$1];",
+            "=r,l",
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
