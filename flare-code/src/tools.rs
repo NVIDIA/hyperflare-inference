@@ -441,6 +441,12 @@ pub struct ShellStreamHooks {
     pub append_tx: Option<mpsc::Sender<AppendChunk>>,
     pub display_tx: Option<mpsc::UnboundedSender<String>>,
     pub cancel: Option<watch::Receiver<bool>>,
+    /// Generation counter + baseline for interrupting a running shell command on a
+    /// steer-pending `Esc` press without terminating the enclosing worker.
+    pub tool_interrupt: Option<(watch::Receiver<u64>, u64)>,
+    /// Generation counter + baseline for terminating the enclosing worker on a
+    /// second `Esc` press without aborting the entire trunk turn.
+    pub worker_terminate: Option<(watch::Receiver<u64>, u64)>,
 }
 
 impl ToolExecutor {
@@ -1140,6 +1146,10 @@ impl ToolExecutor {
                 }
                 let status_label = if result.timed_out {
                     format!("timed out after {timeout_secs}s")
+                } else if result.interrupted_by_steer {
+                    "interrupted by user steer".to_owned()
+                } else if result.terminated_by_user {
+                    "terminated by user".to_owned()
                 } else if result.cancelled {
                     "cancelled".to_owned()
                 } else {
@@ -1148,7 +1158,11 @@ impl ToolExecutor {
                 ToolOutcome {
                     content: result.content,
                     image_urls: Vec::new(),
-                    is_error: result.exit_code != 0 || result.timed_out || result.cancelled,
+                    is_error: result.exit_code != 0
+                        || result.timed_out
+                        || result.cancelled
+                        || result.interrupted_by_steer
+                        || result.terminated_by_user,
                     summary: format!("{} ({status_label})", clamp_chars(cmd_trimmed, 60)),
                     diff: None,
                     spill_log_path: result.spill_log_path,
@@ -1170,6 +1184,8 @@ struct PtyRunOutput {
     exit_code: i32,
     timed_out: bool,
     cancelled: bool,
+    interrupted_by_steer: bool,
+    terminated_by_user: bool,
     spill_log_path: Option<String>,
 }
 
@@ -1588,20 +1604,27 @@ fn run_pty_command(
         let shell_bin = "/bin/sh";
 
         // Retry transient `EBUSY` (exit 32) from asynchronous kernel `ovl_put_super` teardown on
-        // back-to-back overlay mounts, and synchronously `umount` before leaving the namespace so
-        // `upperdir`/`workdir` locks are released before the next tool call starts.
+        // back-to-back overlay mounts, synchronously `umount` before leaving the namespace, and
+        // isolate each command in its own PID namespace (`--pid --fork --kill-child=SIGKILL`) so
+        // detached/backgrounded or timed-out descendants can never outlive the `shell` call and
+        // pin the `upperdir`/`workdir` overlay lock. Use a dedicated mount source name
+        // (`flare-code-ov`) so `mount(8)` never blames an unrelated host `overlay` mount on EBUSY.
         let ov_mount_fn = "ov_mount() { \
 _i=0; while :; do \
-_err=$(mount -t overlay overlay -o \"$1\" \"$2\" 2>&1) && return 0; \
+_err=$(mount -t overlay flare-code-ov -o \"$1\" \"$2\" 2>&1) && return 0; \
 _rc=$?; _i=$((_i + 1)); \
 if [ \"$_rc\" -ne 32 ] || [ \"$_i\" -ge 40 ]; then printf '%s\\n' \"$_err\" >&2; return \"$_rc\"; fi; \
 sleep 0.05; \
-done; }; ";
+done; }; \
+mount -t proc proc /proc 2>/dev/null || true; ";
 
         let mut c = CommandBuilder::new("unshare");
         c.arg("--user");
         c.arg("--map-root-user");
         c.arg("--mount");
+        c.arg("--pid");
+        c.arg("--fork");
+        c.arg("--kill-child=SIGKILL");
         c.arg("/bin/sh");
         c.arg("-c");
         if ov.read_only {
@@ -1704,6 +1727,8 @@ exit \"$_rc\""
     let mut exit_code: Option<i32> = None;
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut interrupted_by_steer = false;
+    let mut terminated_by_user = false;
     let mut child_exit_at: Option<Instant> = None;
 
     let mut raw_all_before_spill: Vec<u8> = Vec::new();
@@ -1734,6 +1759,24 @@ exit \"$_rc\""
     loop {
         if hooks.cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             cancelled = true;
+            kill_pty_process_group(&mut *child);
+            break;
+        }
+        if hooks
+            .worker_terminate
+            .as_ref()
+            .is_some_and(|(rx, baseline)| *rx.borrow() > *baseline)
+        {
+            terminated_by_user = true;
+            kill_pty_process_group(&mut *child);
+            break;
+        }
+        if hooks
+            .tool_interrupt
+            .as_ref()
+            .is_some_and(|(rx, baseline)| *rx.borrow() > *baseline)
+        {
+            interrupted_by_steer = true;
             kill_pty_process_group(&mut *child);
             break;
         }
@@ -1872,7 +1915,7 @@ exit \"$_rc\""
         exit_code = child.try_wait().ok().flatten().map(|s| s.exit_code() as i32);
     }
     drop(pair.master);
-    if !timed_out && !cancelled {
+    if !timed_out && !cancelled && !interrupted_by_steer && !terminated_by_user {
         let _ = reader_handle.join();
     }
 
@@ -1882,6 +1925,10 @@ exit \"$_rc\""
             "\n[timed out after {}s; exit code: {final_exit}]",
             timeout.as_secs()
         )
+    } else if interrupted_by_steer {
+        format!("\n[interrupted by user steering; exit code: {final_exit}]")
+    } else if terminated_by_user {
+        format!("\n[worker terminated by user; exit code: {final_exit}]")
     } else if cancelled {
         format!("\n[cancelled; exit code: {final_exit}]")
     } else {
@@ -1919,6 +1966,8 @@ exit \"$_rc\""
         exit_code: final_exit,
         timed_out,
         cancelled,
+        interrupted_by_steer,
+        terminated_by_user,
         spill_log_path,
     })
 }
@@ -2709,8 +2758,7 @@ mod tests {
                 &AllowAllAuthorizer,
                 ShellStreamHooks {
                     append_tx: Some(append_tx),
-                    display_tx: None,
-                    cancel: None,
+                    ..Default::default()
                 },
             )
             .await;

@@ -109,13 +109,11 @@ pub fn parse_audit_args(arguments_json: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-/// Parses `{"task": "...", "persist_all": true | false | null}` arguments for `modify`.
-pub fn parse_modify_args(arguments_json: &str) -> Result<(String, bool), String> {
+/// Parses `{"task": "..."}` arguments for `modify`.
+pub fn parse_modify_args(arguments_json: &str) -> Result<String, String> {
     #[derive(Deserialize)]
     struct ModifyArgs {
         task: String,
-        #[serde(default)]
-        persist_all: Option<bool>,
     }
     let parsed: ModifyArgs = serde_json::from_str(arguments_json)
         .map_err(|err| format!("invalid modify arguments: {err}"))?;
@@ -123,7 +121,7 @@ pub fn parse_modify_args(arguments_json: &str) -> Result<(String, bool), String>
     if trimmed.is_empty() {
         return Err("modify task must not be empty".into());
     }
-    Ok((trimmed.to_owned(), parsed.persist_all.unwrap_or(false)))
+    Ok(trimmed.to_owned())
 }
 
 /// Parses a worker's final `{success, summary, pins}` JSON response.
@@ -454,19 +452,7 @@ mod tests {
         );
         assert_eq!(
             parse_modify_args(r#"{"task":"Fix parser"}"#).unwrap(),
-            ("Fix parser".to_owned(), false)
-        );
-        assert_eq!(
-            parse_modify_args(r#"{"task":"Fix parser","persist_all":null}"#).unwrap(),
-            ("Fix parser".to_owned(), false)
-        );
-        assert_eq!(
-            parse_modify_args(r#"{"task":"Fix parser","persist_all":false}"#).unwrap(),
-            ("Fix parser".to_owned(), false)
-        );
-        assert_eq!(
-            parse_modify_args(r#"{"task":"Init git repo","persist_all":true}"#).unwrap(),
-            ("Init git repo".to_owned(), true)
+            "Fix parser"
         );
 
         let ret = parse_worker_return_json(

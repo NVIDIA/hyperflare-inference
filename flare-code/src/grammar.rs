@@ -106,24 +106,15 @@ fn static_audit_schema() -> Value {
 }
 
 fn static_modify_schema() -> Value {
-    object_schema(vec![
-        (
-            "task",
-            json!({
-                "type": "string",
-                "minLength": 1,
-                "maxLength": MAX_FORK_PROMPT_CHARS,
-                "description": "Concise 1-2 sentence objective (max 600 chars). The builder inherits your entire live conversation (the user's full request and every prior scout brief/pin), so never overexplain, repeat context, or prescribe line-by-line fixes—trust it to read all needed files, diagnose details, implement, and verify."
-            }),
-        ),
-        (
-            "persist_all",
-            json!({
-                "type": ["boolean", "null"],
-                "description": "Optional (default false/null). When false or null, only eligible non-ignored source files are committed (or 3-way merged across parallel modify calls) while gitignored files, `.git/`, and build caches are discarded. Set `true` ONLY on a single `modify` call when you intentionally need the entire accepted worktree persisted as-is — for example: running git operations (`git init`, `git commit`, `git tag`, branch switches), writing gitignored config files (`.env`, `.env.local`), or producing final build/bundle artifacts in ignored directories (`dist/`, `build/`) for the user (plus symlinks, empty directories, and file modes). Combining `persist_all: true` with multiple `modify` calls in one turn is rejected with an error."
-            }),
-        ),
-    ])
+    object_schema(vec![(
+        "task",
+        json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_FORK_PROMPT_CHARS,
+            "description": "Concise 1-2 sentence objective (max 600 chars). The builder inherits your entire live conversation (the user's full request and every prior scout brief/pin), so never overexplain, repeat context, or prescribe line-by-line fixes—trust it to read all needed files, diagnose details, implement, and verify."
+        }),
+    )])
 }
 
 fn static_read_schema() -> Value {
@@ -338,9 +329,9 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
         ToolDefinition {
             name: "modify".into(),
             description: if vision {
-                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `view_image`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, inspects artifacts visually, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. By default (`persist_all` false/null), commits only eligible non-ignored source files (3-way merged across parallel `modify` calls; gitignored files, `.git/`, and build caches are discarded; overlapping edits emit conflict markers). Set `persist_all: true` ONLY on a single `modify` call (combining it with multiple `modify` calls in one turn returns an error) to apply the accepted worktree as-is — e.g., for git operations (`git init`/`commit`), writing gitignored files (`.env`), or producing final build/bundle artifacts (`dist/`, `build/`) for the user. Optional `image_pins` expand final artifacts visually.".into()
+                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `view_image`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, inspects artifacts visually, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written. Optional `image_pins` expand final artifacts visually.".into()
             } else {
-                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. By default (`persist_all` false/null), commits only eligible non-ignored source files (3-way merged across parallel `modify` calls; gitignored files, `.git/`, and build caches are discarded; overlapping edits emit conflict markers). Set `persist_all: true` ONLY on a single `modify` call (combining it with multiple `modify` calls in one turn returns an error) to apply the accepted worktree as-is — e.g., for git operations (`git init`/`commit`), writing gitignored files (`.env`), or producing final build/bundle artifacts (`dist/`, `build/`) for the user.".into()
+                "Delegate an edit task to an autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`) with your full live context. Hand it the high-level objective and acceptance criteria (not line-by-line recipes); it reads every full file it needs, runs diagnostics/experiments, implements directly in the workspace, and verifies its changes. Treat its returned summary, diff, and verification results as authoritative—do not dispatch follow-up `scout` calls to re-read or re-verify its edits. On `success: true`, a single `modify` applies its accepted worktree as-is (including build caches, gitignored outputs, `.git/`, symlinks, and permissions); parallel `modify` calls in one turn 3-way merge eligible non-ignored source files only (discarding gitignored files, `.git/`, and build caches; overlapping edits emit conflict markers). Failed or cancelled workers roll back atomically with 0 bytes written.".into()
             },
             parameters_json: serde_json::to_string(&static_modify_schema())
                 .expect("serialize modify schema"),
