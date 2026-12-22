@@ -189,8 +189,36 @@ cores that declare any `GraphContract.outputs` entry derive every output
 capability solely from those bindings. Discovery endpoints (`/v1/models`,
 `/v1/model/info`, `/api/show`), mDNS `protocols` advertisement, and HTTP route
 admission consume `CoreCapabilities` directly. Serving routes for
-`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and standalone `AUDIO_PCM_F32` (without
-a co-emitted `VIDEO_NV12_U8` track) are designed, not implemented.
+`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and standalone diffusion `AUDIO_PCM_F32`
+(without a co-emitted `VIDEO_NV12_U8` track) are designed, not implemented.
+
+### Autoregressive speech and voice cloning
+
+Autoregressive text-to-speech cores declare `AUDIO_PCM_F32` (`float32 [B, C, S]`,
+where the leading batch axis `B` is indexed by submission lane row `row` rather
+than physical request slot, with positive `rate_hz`) on `DECODE` (or
+`TERMINAL_PREFILL`/`MIXED`) graphs and write each lane's emitted sample count
+per step (`0..=S`) into `CompletionRecord` word 7 (`reserved`). Helios validates
+`0 <= output_samples <= S` on every completed step and streams non-empty chunks
+directly to `/v1/audio/speech` (`wav`, `pcm`, and RFC 9639 verbatim `flac` in
+one-shot, chunked binary, or SSE mode).
+`FrontendContract.speech` (`SpeechFrontend`) declares optional `languages`,
+`default_language`, and `supports_instructions`; autoregressive graphs may bind
+`LANGUAGE_INDEX` (`49`). When a speech request omits `max_tokens`, the default
+is the remaining context after the full prompt, clamped to 1 through 4096.
+If either `default_max_tokens_per_input_token` or `default_max_tokens_offset`
+is nonzero, the default is also capped at the token count of `input` alone
+multiplied by the first value plus the second, with a minimum of one token.
+Instructions and reference transcripts consume context but do not increase
+this cap. Both fields default to zero. An explicit positive `max_tokens`
+replaces the default and remains subject to normal context validation.
+
+Voice conditioning uses reference audio via
+`ModelContract.audio_input` (`AudioInputCapacity`) and an exclusive
+`AUDIO_ENCODE` (`18`) graph binding `AUDIO_TENSOR` (`50`), `AUDIO_LENGTH`
+(`52`), and `AUDIO_FEATURE_SLOT` (`51`), which `PREFILL` reads via
+`AUDIO_FEATURE_SLOT` (`51`). Reference voices are passed inline via `ref_audio`
+or managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
 
 ### Iterative diffusion and omni graphs
 
@@ -325,6 +353,30 @@ storage (naming cache planes, tokens per record, or window extent); each
 without model-family branching. Shared allocation, prefix reuse, eviction,
 preemption, readmission, and offload consume this storage contract.
 
+`HistoryRegion.replicated` (default `false`) declares that a paged KV or paged
+latent region holds byte-identical contents on every local tensor-parallel rank
+rather than a per-rank shard. Helios then may back the host-VMM tier of the
+region's `KV_PAGES` allocation with one shared physical host allocation: local
+rank 0 writes the shared host chunks, and peer ranks map them read-only
+(`PROT_READ`) and skip their own device-to-host writes. Helios applies sharing
+to an allocation only when all of these hold, and otherwise keeps per-rank host
+backing without rejecting the core:
+
+- more than one local rank serves the deployment;
+- the allocation is device memory sized by `KV_PAGES` with
+  `pin_in_device == false` on every rank (pinned planes never reach host);
+- every buffer bound to the allocation is the storage of `replicated` paged KV
+  or latent regions whose page stride equals the allocation's `unit_bytes`, and
+  together those regions cover the whole page with no rank-private bytes;
+- every peer declares an allocation of the same name with identical alignment,
+  `unit_bytes`, and `maximum`, and identical buffer bindings (name, offset,
+  size, dtype, shape, strides) onto it.
+
+Host chunks that alias a prefix snapshot stay per-rank even on a shared plane.
+Producers must set `replicated` only when every rank writes the same bytes;
+Helios cannot verify the contents, and a wrong declaration serves peer ranks
+rank 0's data.
+
 `CompletionCursor` declares committed state and lag behind target consumption:
 successful speculative lanes report draft cursor `max(consumed_tokens -
 lag_tokens, 0)` (or `-1` without a draft cache), sampled IDs must fit
@@ -344,16 +396,64 @@ and readmission, and packing verifies bit-exact agreement on every upload.
 
 ## Frontend implementations
 
-Independent enums in `proto/runtime_core.proto` (lines 455–501) select tool
+Independent enums in `proto/runtime_core.proto` (lines 515–565) select tool
 parsers, reasoning parsers, image preparation, and image layouts as reusable
-algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
-`close` delimiters; `DSML` pairs only with fixed `<think>`/`</think>` or no
-reasoning; `XTML` and `XTML_THINK` require each other; and `RECIPIENT_HEADERS`
-pairs with `ATEM`. Wrapping newlines, tag separators, assistant boundaries, and
-reasoning terminal markers (matching the declared tool opener) are explicit
-data. Single-token reasoning delimiters act only when emitted as that token (the
-first close token ends reasoning, later close tokens drop as protocol markup,
-plain-text spellings stay text, and structured answers stay opaque).
+algorithms. Omitting `FrontendContract.tools` declares no tool-call parser;
+custom tool delimiters and `tag_separator` require a declared tool parser.
+`TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
+`close` delimiters; `DELIMITED_ARGS_JSON` requires nonempty `open` and
+`args_marker`, empty `close`, optional `call_id_marker`, pairwise-distinct tool
+and reasoning markers, and either `THINK_TAGS` (activated only when both `open`
+and `close` resolve as single-token controls) or no reasoning; `DSML` pairs only
+with fixed `<think>`/`</think>` or no reasoning; `XTML` and `XTML_THINK` require
+each other; and `RECIPIENT_HEADERS` pairs with `ATEM`. Wrapping newlines, tag
+separators, assistant boundaries, and reasoning terminal markers (matching the
+declared tool opener) are explicit data. Single-token reasoning delimiters act
+only when emitted as that token (the first close token ends reasoning, later
+close tokens drop as protocol markup, plain-text spellings stay text, and
+structured answers stay opaque).
+
+`FrontendContract.reasoning_effort` (`EnumValues`) declares the strings the core
+accepts for the request `reasoning_effort` option and, through `default_value`,
+the level a request that names none is served. `values` must be nonempty and
+unique, and a nonempty `default_value` must appear in `values`. A declared
+vocabulary is the accepted set: requests outside it fail admission, abstract
+levels select from it, and the continuation service's `GetCapabilities` RPC
+reports it as `reasoning_efforts` and `default_reasoning_effort`. A request that
+disables thinking, whether it names `none` or sets `enable_thinking` false, is
+served no default level, and a declared `default_value` of `none` disables
+thinking rather than naming the option.
+
+A core that declares no vocabulary takes the levels its frontend implements, and
+`GetCapabilities` derives the same list from that frontend rather than reading a
+declaration. DeepSeek encoders accept `low`, `high`, `xhigh`, `max` (V4.1 also
+accepts the integer form no string list covers), TMLv0 accepts the levels in
+`src/frontend/tml.rs`, and a raw-text core accepts none. A Jinja core is probed
+by rendering its prepared template with `enable_thinking: true` and each of
+`low`, `medium`, `high`, `xhigh`, `max`, and once more with
+`enable_thinking: false` and no `reasoning_effort`. `none` is reported when
+disabling thinking changes the render, because a request for `none` disables
+thinking rather than naming a level; a template that renders both alike
+implements no `none`. A rendered level is reported when the template renders it
+differently from a `reasoning_effort` value it does not recognize, or when the
+template rejects such a value, which makes every level it renders evidence; a
+template that renders an unrecognized value and no level differently reports no
+level. A reported level whose rendering equals the render with no
+`reasoning_effort` and thinking enabled is the reported default, and is left
+empty when no reported level or more than one reproduces it. A template that
+renders `medium` exactly as it renders an unrecognized value is taken not to
+implement `medium`, so a request for `medium` selects the next level of its
+ladder (`high`); `minimal` is omitted from the undeclared Jinja probe so
+already-exported templates keep lowering `minimal` to `low` unless a core
+declares `minimal`. For every encoder, a `reasoning_effort` in the frontend's
+template defaults replaces the encoder's own default.
+
+A derived vocabulary is advisory: it is reported to clients, and a request whose
+level the encoder accepts is not rejected for falling outside it. A client that
+pre-validates against the reported list, as `flare code` does with
+`--reasoning-effort`, therefore rejects a level the probe leaves unreported even
+where the template renders it. Deployments of one core must declare equal
+frontend contracts because every rank renders prompts with the same syntax.
 
 Initial reasoning derives from an open assistant envelope excluding completed
 messages (after an embedded tool response, only text past the last message end
@@ -372,16 +472,58 @@ require `image_tokens.span` whenever graphs bind `ImageLeftContext` or
 `ImageRightContext`, bound the maximum image envelope (`max_image_tokens + 2`)
 against `prefill_chunk_size` and `span.max_tokens`, and verify/cache any
 processor-declared envelope token strings against the loaded tokenizer IDs.
+For `RowBroken` vision cores, `MAX_SIDE_PATCH_MERGE` preparation resizes images
+within `max_image_size` on merge-block boundaries and packs CHW patches in
+spatial merge-block order (`patch_features` defaults to `588`), while
+`RowBroken` expands each image into `merged_h` rows of `merged_w` feature tokens
+terminated by row-break and end tokens; load-time validation requires a
+`MAX_SIDE_PATCH_MERGE` processor, checks `patch_features`,
+`patches_per_feature`, maximum expanded envelope (`max_feature_tokens +
+max_rows`) against `prefill_chunk_size` and declared `span.max_tokens`, and
+binds/verifies the feature, row-break, and end token IDs against
+`frontend.image_tokens`.
+For video-capable vision cores, `ImageTokenLayout.video_feature_token` (field
+`3`) declares the optional video feature placeholder token ID (validated within
+`input_vocabulary`, and permitted to equal `feature_token` for models that
+share one visual placeholder token across images and video);
+`CoreCapabilities::from_contract` derives input `Modality::Video` declaratively
+when `has_image_input`, `has_text_output`, and
+`image_tokens.video_feature_token` are present. Video preprocessing parameters
+live on `FrontendSettings.video` (field `7`, message `VideoInputSettings`:
+`fps`, `min_frames`, `max_frames`, `min_pixels`, `max_pixels`,
+`temporal_patch_size`, `chunk_frames`, and `framing`) rather than on a
+model-specific image profile. Load-time `validate_loaded_image_processor`
+enforces that `image_tokens.video_feature_token` and `FrontendSettings.video`
+are declared together (with `video_token_id` parity on profiles that carry one),
+and fails closed for image preparation profiles and layouts whose video
+preprocessing or multi-chunk layout expansion is not implemented (currently
+accepting `ImagePreparationKind::Qwen` paired with `ImageLayoutKind::Qwen` at
+`temporal_patch_size == 2` and `chunk_frames == 2`). Cores declaring
+`image_tokens.video_feature_token` reserve 256 MiB of
+transient device VRAM headroom for per-clip NVDEC sessions (matching the
+4096×2160 NVDEC decode cap) in both `memory::headroom` and
+`DeploymentCapabilities::serving_headroom_bytes`. Admission demuxes MP4
+container metadata without GPU decode, computes content-addressed per-chunk
+identities, and splits each clip into per-chunk conditioned vision inputs whose
+frames are decoded lazily on demand through a bounded sliding window during
+`ImagePreparation` (so prefix-cache hits and over-budget rejections invoke zero
+NVDEC work). `Server::start` fails closed by dropping `Modality::Video` when
+hardware NVDEC probing on the live rank-0 CUDA context fails or no CUDA context
+is available.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool
 recipients hold one ATEM `<atem:function_calls>` invocation per frame with
 parallel calls in consecutive frames; `tool` accepts any registered name, named
-tools require exact match; `<|eom|>` closes an internal message while generation
-stops only on core EOS IDs). Header controls delimit only as tokenizer tokens;
-open `<|start|>assistant` accepts the recipient suffix, continuation begins
-inside the prepared body, and structured-output grammars preserve frames while
-constraining user answers and allowing registered tool recipients.
+tools require matching canonical registered names—both `to=` headers and
+`<atem:invoke name="...">` normalize independently by accepting exact matches
+or collapsing an unregistered doubled `name.name` spelling to registered bare
+tool `name` before parameter-schema lookup and recipient binding; `<|eom|>`
+closes an internal message while generation stops only on core EOS IDs). Header
+controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
+the recipient suffix, continuation begins inside the prepared body, and
+structured-output grammars preserve frames while constraining user answers and
+allowing registered tool recipients.
 
 `OutputPipeline` drives JSON/SSE emission (preserving streamed tool IDs and
 argument fragments) and llguidance constraints with distinct termination

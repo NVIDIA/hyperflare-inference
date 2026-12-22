@@ -24,7 +24,8 @@ use crate::{
 };
 pub use admission::{Admission, AdmissionGrammar};
 pub use capabilities::{
-    AudioOutputSpec, CoreCapabilities, ImageOutputVariant, Modality, VideoOutputVariant,
+    AudioOutputSpec, AudioOutputVariant, CoreCapabilities, ImageOutputVariant, Modality,
+    SpeechCapabilities, VideoOutputVariant,
 };
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
@@ -33,7 +34,7 @@ pub use packing::Inputs;
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;
 #[cfg(feature = "server")]
 pub use prompt::{
-    declared_control_tokens, prepare_image_inputs, prepare_input, prepare_output, reasoning_delimiter_tokens,
+    declared_control_tokens, prepare_image_inputs, prepare_input, prepare_output, prepare_output_state, reasoning_delimiter_tokens,
 };
 #[cfg(feature = "server")]
 pub(crate) use prompt::validate_conditioned_inputs;
@@ -82,6 +83,16 @@ impl VisionCapabilities {
             self.patch_features
         } else {
             1176
+        }
+    }
+
+    /// Per-patch float width for `ImageLayoutKind::RowBroken`; `0` inherits the default
+    /// single-frame patch width (`3 * 14² = 588`).
+    pub fn row_broken_patch_features(&self) -> usize {
+        if self.patch_features != 0 {
+            self.patch_features
+        } else {
+            3 * 14 * 14
         }
     }
 
@@ -304,11 +315,21 @@ impl ModelConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedAudioInput {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub planar: Vec<f32>,
+    pub samples_per_channel: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PromptData {
     pub positions: Vec<[i64; 3]>,
     pub vision_token_indices: Vec<i32>,
     pub spans: Vec<std::ops::Range<usize>>,
+    pub language_index: Option<i32>,
+    pub audio_reference: Option<PreparedAudioInput>,
 }
 
 impl PromptData {
@@ -497,7 +518,7 @@ pub fn validate_continuation_prompt_data(
                 .enumerate()
                 .any(|(position, (token, index))| {
                     if position < initial_prompt_tokens {
-                        (*token == layout.feature_token) != (*index >= 0)
+                        layout.is_feature_token(*token) != (*index >= 0)
                     } else {
                         *index != -1
                     }
@@ -515,7 +536,7 @@ pub fn validate_continuation_prompt_data(
             }
             let mut span_cursor = 0usize;
             for (position, token) in tokens[..initial_prompt_tokens].iter().enumerate() {
-                let scoped = *token == layout.feature_token
+                let scoped = layout.is_feature_token(*token)
                     || *token == span.start_token
                     || *token == span.end_token
                     || span.interior_tokens.contains(token);
@@ -535,6 +556,32 @@ pub fn validate_continuation_prompt_data(
             }
         } else if !data.spans.is_empty() {
             return Err("image layout does not declare atomic spans".into());
+        }
+    }
+    if let Some(audio) = &data.audio_reference {
+        let cap = &config.contract.audio_input;
+        if !cap.enabled()
+            || audio.sample_rate != cap.sample_rate
+            || audio.channels != cap.channels
+            || audio.samples_per_channel == 0
+            || audio.samples_per_channel > cap.max_samples
+            || usize::from(audio.channels)
+                .checked_mul(audio.samples_per_channel)
+                .is_none_or(|expected| expected != audio.planar.len())
+        {
+            return Err("prompt reference audio violates prepared audio_input geometry".into());
+        }
+    }
+    if let Some(language_index) = data.language_index {
+        let valid = language_index >= 0
+            && config
+                .contract
+                .frontend
+                .speech
+                .as_ref()
+                .is_some_and(|s| (language_index as usize) < s.languages.len());
+        if !valid {
+            return Err("prompt language_index violates prepared speech contract".into());
         }
     }
     Ok(())

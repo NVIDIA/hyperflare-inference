@@ -1,6 +1,9 @@
 name: Formal verification
 
 on:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - main
@@ -16,6 +19,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  SCCACHE_VERSION: v0.22.0
 
 jobs:
   changes:
@@ -35,7 +39,7 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
+          if [[ "${{ github.event_name }}" == "pull_request" || "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
             git fetch --no-tags origin main
             changed="$(git diff --name-only origin/main...HEAD)"
           else
@@ -55,13 +59,19 @@ jobs:
   lifecycle:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    timeout-minutes: 45
-    runs-on: linux-amd64-cpu16
+    timeout-minutes: 60
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'linux-amd64-cpu16' }}
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ (!startsWith(github.ref, 'refs/heads/pull-request/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Set up NVIDIA proxy cache
+        if: github.event_name != 'pull_request'
         uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
         continue-on-error: true
       - uses: actions/setup-python@v5
@@ -91,6 +101,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server
+        run: sccache --stop-server >/dev/null 2>&1 || true
       - name: Install build dependencies
         run: |
           sudo apt-get -o Acquire::Languages=none update
@@ -103,13 +119,14 @@ jobs:
   kani:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    timeout-minutes: 45
-    runs-on: linux-amd64-cpu16
+    timeout-minutes: 90
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'linux-amd64-cpu16' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Set up NVIDIA proxy cache
+        if: github.event_name != 'pull_request'
         uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
         continue-on-error: true
       - name: Install Rust toolchain

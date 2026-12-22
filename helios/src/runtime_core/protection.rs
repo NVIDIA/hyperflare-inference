@@ -243,13 +243,27 @@ impl AuthorizedCore {
 
     /// Canonical model ID followed by serving aliases from the signed serving contract.
     pub fn model_names(&self) -> Result<Vec<&str>> {
-        let contract = match &self.kind {
+        let contract = self.serving_contract()?;
+        Ok(std::iter::once(contract.model_id.as_str())
+            .chain(contract.served_names.iter().map(String::as_str)).collect())
+    }
+
+    /// Validated core parameters declared by the signed serving contract.
+    pub fn core_parameters(&self) -> Result<Vec<crate::model::contract::CoreParameter>> {
+        let contract = self.serving_contract()?;
+        let model_contract = contract.model_contract.as_ref().ok_or_else(|| {
+            invalid("unsupported prepared model contract version; re-export the model core")
+        })?;
+        super::protobuf::parse_core_parameter_declarations(model_contract)
+    }
+
+    fn serving_contract(&self) -> Result<&wire::ServingContract> {
+        match &self.kind {
             AuthorizedKind::Legacy { index, .. } => index.contract.as_ref(),
             AuthorizedKind::Payload(core) => core.source.authorized.verified()
                 .deployment().and_then(|deployment| deployment.contract.as_ref()),
-        }.ok_or_else(|| invalid("core has no serving contract"))?;
-        Ok(std::iter::once(contract.model_id.as_str())
-            .chain(contract.served_names.iter().map(String::as_str)).collect())
+        }
+        .ok_or_else(|| invalid("core has no serving contract"))
     }
 
     /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
@@ -797,11 +811,11 @@ impl LegacyVerified {
     }
     /// Digest the stored data of every verified rank against the signed index.
     pub fn verify_stored_data(&self) -> Result<()> {
-        self.archive.protection.verify_data(&self.archive)
+        self.archive.protection.verify_data(&self.archive, None)
     }
     /// Require explicit acceptance of the authenticated publisher namespace.
     pub fn authorize(self, accepted: &str, verify_weights: bool) -> Result<AuthorizedCore> {
-        self.authorize_with_loadable(accepted, verify_weights, true)
+        self.authorize_with_loadable(accepted, verify_weights, true, None)
     }
 
     fn authorize_with_loadable(
@@ -809,12 +823,13 @@ impl LegacyVerified {
         accepted: &str,
         verify_weights: bool,
         loadable: bool,
+        phase: Option<&crate::startup::Phase>,
     ) -> Result<AuthorizedCore> {
         if accepted != self.archive.protection.publisher.namespace {
             return Err(invalid("publisher namespace acceptance does not match"));
         }
         if verify_weights {
-            self.archive.protection.verify_data(&self.archive)?;
+            self.archive.protection.verify_data(&self.archive, phase)?;
         }
         self.archive.protection.accepted = Some(accepted.to_owned());
         Ok(AuthorizedCore {
@@ -1226,13 +1241,16 @@ impl VerifiedCore {
         verify_payloads: bool,
         progress: Option<&crate::startup::StartupProgress>,
     ) -> Result<AuthorizedCore> {
+        if let Some(progress) = progress {
+            progress.check_cancelled()?;
+        }
         match self {
             Self::Legacy(core) => {
                 let verify = verify_weights && verify_payloads;
                 let phase = progress
                     .filter(|_| verify)
                     .map(|progress| progress.phase("Verify stored data", None));
-                let authorized = core.authorize_with_loadable(accepted, verify, verify_payloads)?;
+                let authorized = core.authorize_with_loadable(accepted, verify, verify_payloads, phase.as_ref())?;
                 if let Some(phase) = phase {
                     phase.finish("stored-data contents");
                 }
@@ -1689,7 +1707,7 @@ impl Protection {
     pub fn data_parts(&self) -> impl Iterator<Item = &wire::Span> {
         self.data.iter().flat_map(|data| &data.parts)
     }
-    fn verify_data(&self, archive: &Archive) -> Result<()> {
+    fn verify_data(&self, archive: &Archive, phase: Option<&crate::startup::Phase>) -> Result<()> {
         // Scope guard: releases page cache on function exit (success or error).
         struct ReleaseOnDrop<'a>(&'a Archive);
         impl<'a> Drop for ReleaseOnDrop<'a> {
@@ -1711,6 +1729,9 @@ impl Protection {
             for part in &range.parts {
                 let mut pos = 0;
                 while pos < part.nbytes {
+                    if let Some(phase) = phase {
+                        phase.check_cancelled()?;
+                    }
                     let count = (part.nbytes - pos).min(block.len() as u64) as usize;
                     archive.read_logical(part, pos, &mut block[..count])?;
                     hash.update(&block[..count]);
@@ -3254,7 +3275,9 @@ impl PayloadVerifiedCore {
             payloads.verify_with_progress(&|bytes| {
                 if let Some(phase) = &phase {
                     phase.advance_bytes(bytes);
+                    phase.check_cancelled()?;
                 }
+                Ok(())
             })?;
             if let Some(phase) = phase {
                 phase.finish(crate::core::progress::format_bytes(total));
@@ -5161,6 +5184,34 @@ mod payload_core_tests {
             );
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cancelled_startup_rejects_authorization_and_gpu_load() {
+        use crate::{Error, ExecutionError, startup::StartupProgress};
+
+        let (root, publishers) = two_initializer_core();
+        let _guard = TempDirGuard(root.clone());
+        let open = || VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let namespace = &publishers[0].namespace;
+        let (progress, _) = StartupProgress::observed_with_cancel(Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        assert!(matches!(
+            open().authorize_with_progress(namespace, true, true, Some(&progress)),
+            Err(Error::Execution(ExecutionError::LoadCancelled))
+        ));
+        let authorized = open().authorize(namespace, true).unwrap();
+        // Cancellation must precede device selection, even on a host without CUDA.
+        let result = unsafe {
+            super::super::NativeModel::load(
+                authorized,
+                &[],
+                &super::super::LoadOptions::default(),
+                &progress,
+            )
+        };
+        assert!(matches!(result, Err(Error::Execution(ExecutionError::LoadCancelled))));
     }
 
     #[test]

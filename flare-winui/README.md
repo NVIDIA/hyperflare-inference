@@ -58,6 +58,25 @@ revocation, and first-use consent follow [production signing](../docs/signing.md
 and [downloading published cores](../docs/cli-design.md#downloading-published-cores)
 (profiles stored in `desktop-state.json` remain readable).
 
+**For this PC** defaults on in Discover and off in On this PC. Each tab keeps
+its own selection while the app is open. Discover checks the selected GPU's
+platform revision and the same `-tp1` fallback and primary-file rules used by
+downloads. With the filter checked, Discover shows downloads only when the
+repository lists a single-GPU build for the selected GPU. This includes
+the Recommended section. Clear the filter to see builds with unknown or
+unavailable GPU support and the reason on each card.
+
+With an empty library, Home checks the recommended repository in the
+background. Home shows the recommendation only when the repository lists
+a single-GPU build for the selected GPU, even if **For this PC** is off in
+Discover. Otherwise Home offers **Discover models** and **Add model**.
+
+Discover groups published rank graphs by deployment. A single-GPU deployment
+keeps the core visible even when it shares a revision with multi-GPU builds.
+Repository size includes files that may stay on disk or in host memory with
+offload. Only loading checks memory fit. For an installed core, the filter
+uses the local compatibility result from Details, independent of Hub changes.
+
 For cached cores with a recorded Hugging Face branch/tag origin, startup,
 Models refresh, and Run model check the tracked revision and offer
 update-and-run when another commit contains the core file (failed checks still
@@ -96,7 +115,7 @@ four desktop-specific rules:
 | Weight verification (`verify_weights`) | Off by default; scans stored weights before GPU load (signature/executable checks stay on) |
 | Host prefix cache | Disk defaults off unless `paths.prefix_cache` or saved desktop preference enables it (fallback `prefix-cache` beside model cache, automatic 10% free-space limit, transfer-staging RAM reserved even with RAM retention off); configures RAM budget, `max_age`, `drain_on_shutdown` |
 | Speculation (`mtp_draft_tokens`, `adaptive_verification`) | Draft count and tri-state verification policy (`default`, adaptive, fixed) within prepared graphs |
-| Embedding tables (`embedding_table_storage`, `embedding_table_cache_size`) | `auto`/`disk`/`ram`/`hybrid` storage and disk row-cache budget |
+| Embedding tables (`embedding_table_storage`, `embedding_table_cache_size`) | `auto`/`disk`/`ram` storage and disk RAM-promotion / row-cache budget |
 
 ### Snapshot limits, lifecycle, and qualification
 
@@ -104,8 +123,12 @@ UI snapshots cap visible lists at 200 models, 100 transfers, and 32 in-memory
 Chat exchanges (never written to disk; cleared when serving ends). Telemetry
 uses a 2-second rate window, 120-second dashboard history, and a 60-second /
 4,096-request rolling median for first-response latency. Switching pauses
-admission and drains accepted work; closing cancels downloads cooperatively and
-drains serving. Unconfirmed GPU drain requires restarting the application.
+admission and drains accepted work. **Cancel switch** resumes admission while
+the previous model is still running. **Cancel loading** stops verification,
+weight transfer, and CUDA graph setup at safe points. The app waits for
+in-flight reads and GPU work to finish before enabling another load. Closing
+cancels downloads and loading cooperatively and drains serving. Unconfirmed GPU
+drain requires restarting the application.
 
 Qualified on Windows 11 ARM64: standalone `flare-app.exe` launch from an empty
 folder with spaces/Unicode paths (extraction, cache reuse, missing-file repair,

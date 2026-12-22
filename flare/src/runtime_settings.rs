@@ -41,8 +41,8 @@ impl Default for RuntimeSettings {
             memory_limit: String::new(),
             pool_vram: String::new(),
             pool_ram: String::new(),
-            kv_cache_limit: "context".into(),
-            kv_cache_extend: "off".into(),
+            kv_cache_limit: "auto".into(),
+            kv_cache_extend: "auto".into(),
             host: "127.0.0.1".into(),
             port: 8000,
             max_concurrency: None,
@@ -133,8 +133,7 @@ impl RuntimeSettings {
             "" | "auto" => None,
             "disk" => Some(Storage::Disk),
             "ram" => Some(Storage::Ram),
-            "hybrid" => Some(Storage::Hybrid),
-            _ => return Err("Embedding storage must be auto, disk, ram, or hybrid".into()),
+            _ => return Err("Embedding storage must be auto, disk, or ram".into()),
         };
         base.embedding_table_cache_bytes =
             budget(&self.embedding_table_cache_size, "Embedding row cache")?;
@@ -142,6 +141,12 @@ impl RuntimeSettings {
             && base.embedding_table_cache_bytes.is_some_and(|n| n != 0)
         {
             return Err("Embedding row cache requires disk table storage".into());
+        }
+        if base.embedding_table_storage != Some(Storage::Ram) {
+            // The host `[paths] embedding_table_share` only shares RAM-backed tables: with the
+            // dropdown on any other mode the key is inert instead of failing the load.
+            base.embedding_table_share_directory = None;
+            base.embedding_table_share_from_config = false;
         }
         if let Some(bytes) = budget(&self.prefix_cache_memory, "Prefix memory")? {
             base.prefix_cache.memory_bytes = Some(bytes);
@@ -192,6 +197,7 @@ pub(crate) struct RuntimeIdentity {
     mtp_draft_tokens: Option<usize>,
     adaptive_verification: Option<bool>,
     embedding_table_storage: Option<Storage>,
+    embedding_table_share_directory: Option<std::path::PathBuf>,
     embedding_table_cache_bytes: Option<u64>,
     prefix_cache: flare_helios::offload::PrefixCacheOffload,
     prefix_cache_background_batch_bytes: usize,
@@ -210,7 +216,8 @@ impl RuntimeIdentity {
             max_concurrency: options.max_concurrency,
             mtp_draft_tokens: options.mtp_draft_tokens,
             adaptive_verification: options.adaptive_verification,
-            embedding_table_storage: Some(options.embedding_table_storage.unwrap_or_default()),
+            embedding_table_storage: options.embedding_table_storage,
+            embedding_table_share_directory: options.embedding_table_share_directory.clone(),
             embedding_table_cache_bytes: options.embedding_table_cache_bytes,
             prefix_cache: options.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: options
@@ -236,7 +243,44 @@ mod tests {
         assert!(runtime.validate().is_err());
     }
     #[test]
-    fn desktop_defaults_apply_one_context_and_disable_disk_and_weight_verification() {
+    fn share_directory_is_advisory_under_the_dropdown_and_changes_runtime_identity() {
+        let runtime: RuntimeSettings = serde_json::from_str("{}").unwrap();
+        let base = LoadOptions {
+            embedding_table_share_directory: Some(PathBuf::from("/run/flare-tables")),
+            embedding_table_share_from_config: true,
+            ..Default::default()
+        };
+        // The default dropdown (`auto`) drops the advisory host key instead of failing the load.
+        let applied = runtime
+            .apply(base.clone(), PathBuf::from("prefix-cache"))
+            .unwrap();
+        assert_eq!(applied.embedding_table_share_directory, None);
+        assert!(!applied.embedding_table_share_from_config);
+        // A `ram` dropdown keeps it, and the runtime identity tracks the directory so a
+        // share-directory change prompts a restart instead of loading the wrong tables.
+        let ram: RuntimeSettings =
+            serde_json::from_str(r#"{"embedding_table_storage":"ram"}"#).unwrap();
+        let applied = ram.apply(base, PathBuf::from("prefix-cache")).unwrap();
+        assert_eq!(
+            applied.embedding_table_share_directory.as_deref(),
+            Some(std::path::Path::new("/run/flare-tables"))
+        );
+        assert!(applied.embedding_table_share_from_config);
+        let initial = RuntimeIdentity::new(&ram, &applied).unwrap();
+        let other = ram
+            .apply(
+                LoadOptions {
+                    embedding_table_share_directory: Some(PathBuf::from("/run/other-tables")),
+                    embedding_table_share_from_config: true,
+                    ..Default::default()
+                },
+                PathBuf::from("prefix-cache"),
+            )
+            .unwrap();
+        assert_ne!(initial, RuntimeIdentity::new(&ram, &other).unwrap());
+    }
+    #[test]
+    fn desktop_defaults_apply_auto_kv_and_disable_disk_and_weight_verification() {
         let runtime = RuntimeSettings::default();
         let options = runtime
             .apply(LoadOptions::default(), PathBuf::from("cache/prefix-cache"))
@@ -244,7 +288,9 @@ mod tests {
         assert!(!runtime.verify_weights);
         assert_eq!(options.prefix_cache.disk, None);
         assert_eq!(options.prefix_cache.disk_limit, None);
-        assert_eq!(options.kv_cache_limit, KvCacheLimit::Context);
+        assert_eq!(options.kv_cache_limit, KvCacheLimit::Auto);
+        assert_eq!(options.kv_cache_extend, KvCacheExtend::Auto);
+        assert_eq!(options.embedding_table_storage, None);
         assert_eq!(options.memory_limit, None);
     }
     #[test]
@@ -373,16 +419,26 @@ mod tests {
             .validate()
             .is_ok()
         );
-        let hybrid = RuntimeSettings {
-            embedding_table_storage: "hybrid".into(),
+        let disk = RuntimeSettings {
+            embedding_table_storage: "disk".into(),
             embedding_table_cache_size: "23G".into(),
             ..Default::default()
         };
-        assert!(hybrid.validate().is_ok());
-        let options = hybrid
+        assert!(disk.validate().is_ok());
+        let options = disk
             .apply(LoadOptions::default(), PathBuf::from("prefix"))
             .unwrap();
-        assert_eq!(options.embedding_table_storage, Some(Storage::Hybrid));
+        assert_eq!(options.embedding_table_storage, Some(Storage::Disk));
         assert_eq!(options.embedding_table_cache_bytes, Some(23 << 30));
+        let rejected = RuntimeSettings {
+            embedding_table_storage: "hybrid".into(),
+            ..Default::default()
+        };
+        assert!(rejected.validate().is_err());
+        assert!(
+            rejected
+                .apply(LoadOptions::default(), PathBuf::from("prefix"))
+                .is_err()
+        );
     }
 }

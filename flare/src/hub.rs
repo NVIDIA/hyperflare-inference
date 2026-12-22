@@ -185,7 +185,10 @@ fn is_companion(filename: &str) -> bool {
         && bytes[..2].iter().chain(&bytes[6..]).all(u8::is_ascii_digit)
 }
 
-fn choose_file(files: impl IntoIterator<Item = String>, requested: Option<&str>) -> Result<String> {
+pub(crate) fn choose_file(
+    files: impl IntoIterator<Item = String>,
+    requested: Option<&str>,
+) -> Result<String> {
     if let Some(filename) = requested {
         validate_relative(filename)?;
         if !filename.ends_with(".safetensors") || is_companion(filename) {
@@ -326,9 +329,32 @@ fn download_for_model_at(
     let select_default = select_default && options.rank.is_none();
     check_cancel(counters.as_ref())?;
     let (id, given_revision) = repository(source)?;
+    let detected_plan =
+        if options.revision.is_none()
+            && given_revision.is_none()
+            && gpu_count == 0
+            && options.auto_gpu_count.is_none()
+        {
+            crate::hardware::detect_hub_plan(None).ok()
+        } else {
+            None
+        };
+    let mut effective_options = options.clone();
+    if gpu_count == 0 && effective_options.auto_gpu_count.is_none() {
+        effective_options.auto_gpu_count = detected_plan
+            .as_ref()
+            .map(|plan| plan.compatible_gpu_count)
+            .filter(|&count| count > 0);
+    }
+    let options = &effective_options;
+    let local_gpu_count = effective_local_gpu_count(gpu_count, options);
+    let fallback_max_tp = fallback_max_tp(local_gpu_count, &options.tensor_parallel);
     let revision = match options.revision.as_deref().or(given_revision) {
         Some(revision) => revision.to_owned(),
-        None => crate::hardware::detect(gpu_count.max(1))?.to_owned(),
+        None => match detected_plan.as_ref() {
+            Some(plan) => plan.platform.to_owned(),
+            None => crate::hardware::detect(local_gpu_count)?.to_owned(),
+        },
     };
     validate_relative(&revision)?;
     if let Some(filename) = &options.filename {
@@ -337,7 +363,7 @@ fn download_for_model_at(
     let model_root = crate::cache_support::model_root(options.core_cache.as_deref())
         .map_err(|error| error.to_string())?;
     log::info!("Prepared-model cache: {}", model_root.display());
-    if options.offline {
+    let load_verified_offline_entry = || -> Result<flare_helios::core::cache::Entry> {
         let (entry, expected_envelope) =
             offline_entry_with_expected(&model_root, id, &revision, options, gpu_count)?;
         let primary = entry_primary(&entry)?;
@@ -361,17 +387,13 @@ fn download_for_model_at(
                 )
                 .into());
             }
-            let sizes =
-                crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
-                    .map_err(|error| error.to_string())?;
-            let source = crate::cache_support::select_bound_core_source_with_rank(
+            let source = select_core_source_for_options(
                 metadata,
-                expected_envelope,
+                Some(expected_envelope),
                 &resolved.profiles,
-                &sizes,
-                options.rank,
-            )
-            .map_err(|error| error.to_string())?;
+                options,
+                gpu_count,
+            )?;
             let store = flare_helios::core::cache::Root::open(&model_root)?;
             store.check_ready_installed(&entry, &source)?;
             if select_default {
@@ -394,7 +416,10 @@ fn download_for_model_at(
         if select_default {
             flare_helios::core::cache::Root::open(&model_root)?.publish_entry(&entry)?;
         }
-        return Ok(entry);
+        Ok(entry)
+    };
+    if options.offline {
+        return load_verified_offline_entry();
     }
     // Prepared core payloads are fetched into the durable transport shared by
     // every acquisition under `--cache-dir`, or under the prepared-model cache
@@ -425,12 +450,34 @@ fn download_for_model_at(
         let target = update_commit.map(|commit| {
             Repo::with_revision(id.to_owned(), RepoType::Model, commit.to_owned())
         });
-        let (pinned, filename) = resolve_primary_target(
+        let (pinned, filename) = match resolve_primary_target(
             &api,
             target.as_ref().unwrap_or(&repo),
             options.filename.as_deref(),
+            fallback_max_tp,
             Some(&report.progress),
-        )?;
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if update_commit.is_none()
+                    && flare_helios::runtime_core::policy::classify_hub_refresh_failure(
+                        classify_refresh_error(error.as_ref()),
+                    )
+                        == flare_helios::runtime_core::policy::HubRefreshDisposition::ServeCachedWithWarning
+                {
+                    if let Ok(entry) = load_verified_offline_entry() {
+                        log::warn!(
+                            "Cannot reach Hugging Face for {id}@{revision} ({error}); serving cached local version"
+                        );
+                        eprintln!(
+                            "warning: cannot reach Hugging Face for {id}@{revision}; serving cached local version"
+                        );
+                        return Ok(entry);
+                    }
+                }
+                return Err(error);
+            }
+        };
         if update_commit.is_some_and(|commit| commit != pinned.revision()) {
             return Err("Hugging Face did not resolve the requested update commit".into());
         }
@@ -1507,17 +1554,22 @@ fn pending_network_from_spec_identities(
         {
             saved = info.len().min(size);
         }
+        let cache_identity = identity
+            .sha256()
+            .map(CachedIdentity::Sha256)
+            .or_else(|| cached_identity(identity.etag()));
         if saved < size
-            && (identity.sha256().is_some() || cached_identity(identity.etag()).is_some())
+            && let Some(cache_identity) = cache_identity
             && transport.hub_cache.as_ref().is_some_and(|hub_cache| {
-                std::fs::metadata(
-                    hub_cache
-                        .join(&source_folder)
-                        .join("snapshots")
-                        .join(item.source_repo.revision())
-                        .join(&item.remote_relative),
+                hub_cache_source(
+                    hub_cache,
+                    &source_folder,
+                    item.source_repo.revision(),
+                    &item.remote_relative,
+                    size,
+                    cache_identity,
                 )
-                .is_ok_and(|info| info.is_file() && info.len() == size)
+                .is_some()
             })
         {
             settled = false;
@@ -2287,7 +2339,7 @@ impl RevisionClient {
             request.call()?.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string()
         };
         let body = match get(revision) {
-            Err(ureq::Error::StatusCode(404)) if tp1_revision_alias(revision) => {
+            Err(ureq::Error::StatusCode(404)) if tp_revision_alias(revision) => {
                 get(&format!("{revision}-tp1"))?
             }
             result => result?,
@@ -2434,8 +2486,34 @@ fn refresh_model_at(
     let revision = requested.revision.as_deref().unwrap();
     log::info!("Checking model origin: {}@{revision}", origin.repository);
     let repo = Repo::with_revision(origin.repository.clone(), RepoType::Model, revision.into());
-    let info = resolve_revision(&api, &repo, None)
-        .map_err(|error| format!("cannot check {}@{revision} for updates: {error}; the local version is unchanged (use --offline to skip the check)", origin.repository))?;
+    let fallback_max_tp = fallback_max_tp(
+        effective_local_gpu_count(gpu_count, &requested),
+        &requested.tensor_parallel,
+    );
+    let info = match resolve_revision(&api, &repo, fallback_max_tp, None) {
+        Ok(info) => info,
+        Err(error) => {
+            let kind = classify_refresh_error(error.as_ref());
+            if flare_helios::runtime_core::policy::classify_hub_refresh_failure(kind)
+                == flare_helios::runtime_core::policy::HubRefreshDisposition::ServeCachedWithWarning
+            {
+                log::warn!(
+                    "Cannot reach Hugging Face for {}@{revision} ({error}); serving cached local version",
+                    origin.repository
+                );
+                eprintln!(
+                    "warning: cannot reach Hugging Face for {}@{revision}; serving cached local version",
+                    origin.repository
+                );
+                return Ok(entry);
+            }
+            return Err(format!(
+                "cannot check {}@{revision} for updates: {error}; the local version is unchanged (use --offline to skip the check)",
+                origin.repository
+            )
+            .into());
+        }
+    };
     if info.sha == origin.commit
         && revision == origin.revision
         && requested.filename == origin.filename
@@ -2484,17 +2562,60 @@ fn authenticated_source(
         return Ok((verified.envelope_digest(), vec![ranks]));
     }
     let metadata = reader::Metadata::open(primary)?;
-    let sizes =
-        crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
-            .map_err(|error| error.to_string())?;
-    let source = crate::cache_support::select_core_source_with_rank(
-        metadata,
-        publishers,
-        &sizes,
-        options.rank,
-    )
-    .map_err(|error| error.to_string())?;
+    let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
     source_envelope_and_sizes(&source)
+}
+
+fn select_core_source_for_options(
+    metadata: flare_helios::core::reader::Metadata,
+    expected_envelope: Option<[u8; 32]>,
+    publishers: &[flare_helios::runtime_core::Publisher],
+    options: &HubOptions,
+    gpu_count: usize,
+) -> Result<flare_helios::core::cache::CoreSource<'static>> {
+    if gpu_count == 0
+        && options.tensor_parallel.is_empty()
+        && let Some(auto_gpu_count) = options.auto_gpu_count.filter(|&n| n > 0)
+    {
+        match expected_envelope {
+            Some(expected) => crate::cache_support::select_bound_core_source_for_host(
+                metadata,
+                expected,
+                publishers,
+                &[],
+                auto_gpu_count,
+                options.rank,
+            ),
+            None => crate::cache_support::select_core_source_for_host(
+                metadata,
+                publishers,
+                &[],
+                auto_gpu_count,
+                options.rank,
+            ),
+        }
+        .map_err(|error| error.to_string().into())
+    } else {
+        let sizes =
+            crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
+                .map_err(|error| error.to_string())?;
+        match expected_envelope {
+            Some(expected) => crate::cache_support::select_bound_core_source_with_rank(
+                metadata,
+                expected,
+                publishers,
+                &sizes,
+                options.rank,
+            ),
+            None => crate::cache_support::select_core_source_with_rank(
+                metadata,
+                publishers,
+                &sizes,
+                options.rank,
+            ),
+        }
+        .map_err(|error| error.to_string().into())
+    }
 }
 
 fn source_envelope_and_sizes(
@@ -2780,13 +2901,7 @@ fn verify_offline_entry(
         }
     } else {
         let metadata = reader::Metadata::open(&primary)?;
-        let source = crate::cache_support::select_core_source_with_rank(
-            metadata,
-            publishers,
-            &sizes,
-            options.rank,
-        )
-        .map_err(|error| error.to_string())?;
+        let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
         let model_root = crate::cache_support::model_root(options.core_cache.as_deref())
             .map_err(|error| error.to_string())?;
         cache::Root::open(&model_root)?.check_ready_installed(entry, &source)?;
@@ -3111,12 +3226,12 @@ fn warm_entry_for_commit(
             }) {
                 continue;
             }
-            let Ok(source) = crate::cache_support::select_bound_core_source_with_rank(
+            let Ok(source) = select_core_source_for_options(
                 metadata,
-                expected_envelope,
+                Some(expected_envelope),
                 &publishers,
-                &sizes,
-                options.rank,
+                options,
+                gpu_count,
             ) else {
                 continue;
             };
@@ -3204,17 +3319,11 @@ fn plan_payload_acquisition<'a>(
     let (resolved, cleanup) = resolve_transport(primary, &[], model_root)?;
     let result = (|| {
         let metadata = reader::Metadata::open(&resolved)?;
-        let source = crate::cache_support::select_core_source_with_rank(
-            metadata,
-            publishers,
-            &sizes,
-            options.rank,
-        )
-        .map_err(|error| error.to_string())?;
+        let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
         let model_key = acquisition_model_key(&source, repository)?;
         let store = cache::Root::open(model_root)?;
         let (platform, signed_sizes) = signed_hardware(&source)?;
-        let lookup_sizes = if sizes.is_empty() {
+        let lookup_sizes = if options.tensor_parallel.is_empty() {
             signed_sizes.as_slice()
         } else {
             sizes.as_slice()
@@ -3595,11 +3704,49 @@ fn fetch_primary(
     fetch_primary_with_progress(api, transport, repo, requested, None, None)
 }
 
-fn tp1_revision_alias(revision: &str) -> bool {
-    revision.starts_with("gb") && flare_helios::core::naming::PLATFORMS.contains(&revision)
+fn classify_refresh_error(
+    error: &(dyn std::error::Error + 'static),
+) -> flare_helios::runtime_core::policy::HubRefreshFailureKind {
+    use flare_helios::runtime_core::policy::HubRefreshFailureKind;
+    let classify_ureq = |req_err: &ureq::Error| match req_err {
+        ureq::Error::Timeout(_)
+        | ureq::Error::Io(_)
+        | ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed => HubRefreshFailureKind::NetworkUnreachable,
+        ureq::Error::StatusCode(code) => HubRefreshFailureKind::HttpStatus(*code),
+        _ => HubRefreshFailureKind::Other,
+    };
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(ApiError::RequestError(req_err)) = err.downcast_ref::<ApiError>() {
+            return classify_ureq(req_err.as_ref());
+        }
+        if let Some(req_err) = err.downcast_ref::<ureq::Error>() {
+            return classify_ureq(req_err);
+        }
+        current = err.source();
+    }
+    HubRefreshFailureKind::Other
 }
 
-fn validate_commit(commit: &str) -> Result<()> {
+pub(crate) fn tp_revision_alias(revision: &str) -> bool {
+    flare_helios::core::naming::PLATFORMS.contains(&revision)
+}
+
+fn effective_local_gpu_count(gpu_count: usize, options: &HubOptions) -> usize {
+    gpu_count
+        .max(options.auto_gpu_count.unwrap_or(0))
+        .max(1)
+}
+
+fn fallback_max_tp(local_gpu_count: usize, tensor_parallel: &[u32]) -> usize {
+    if let Some(requested_max) = tensor_parallel.iter().copied().max() {
+        return (requested_max as usize).max(1);
+    }
+    local_gpu_count.max(1)
+}
+
+pub(crate) fn validate_commit(commit: &str) -> Result<()> {
     if commit.len() != 40 || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("Hugging Face returned an invalid commit ID".into());
     }
@@ -3609,6 +3756,7 @@ fn validate_commit(commit: &str) -> Result<()> {
 fn resolve_revision(
     api: &Api,
     repo: &Repo,
+    fallback_max_tp: usize,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<RepoInfo> {
     check_cancel(progress)?;
@@ -3616,13 +3764,38 @@ fn resolve_revision(
     let info = match with_transient_retry(|| api.repo(repo.clone()).info()) {
         Err(ApiError::RequestError(error))
             if matches!(error.as_ref(), ureq::Error::StatusCode(404))
-                && tp1_revision_alias(revision) =>
+                && tp_revision_alias(revision) =>
         {
-            check_cancel(progress)?;
-            let alias = format!("{revision}-tp1");
-            log::info!("Hugging Face revision {revision} returned 404, trying {alias}");
-            let repo = Repo::with_revision(repo.url(), RepoType::Model, alias);
-            with_transient_retry(|| api.repo(repo.clone()).info())?
+            let mut last_err: Option<ApiError> = None;
+            let mut found = None;
+            for alias in flare_helios::runtime_core::policy::hub_revision_fallbacks(
+                revision,
+                fallback_max_tp,
+            ) {
+                check_cancel(progress)?;
+                log::info!("Hugging Face revision {revision} returned 404, trying {alias}");
+                let candidate = Repo::with_revision(repo.url(), RepoType::Model, alias);
+                match with_transient_retry(|| api.repo(candidate.clone()).info()) {
+                    Ok(info) => {
+                        found = Some(info);
+                        break;
+                    }
+                    Err(err @ ApiError::RequestError(_))
+                        if matches!(
+                            &err,
+                            ApiError::RequestError(inner)
+                                if matches!(inner.as_ref(), ureq::Error::StatusCode(404))
+                        ) =>
+                    {
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            match found {
+                Some(info) => info,
+                None => return Err(last_err.map(Into::into).unwrap_or_else(|| error.into())),
+            }
         }
         result => result?,
     };
@@ -3657,9 +3830,10 @@ fn resolve_primary_target(
     api: &Api,
     repo: &Repo,
     requested: Option<&str>,
+    fallback_max_tp: usize,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<(Repo, String)> {
-    let info = resolve_revision(api, repo, progress).map_err(|source| {
+    let info = resolve_revision(api, repo, fallback_max_tp, progress).map_err(|source| {
         if matches!(
             source.downcast_ref::<ApiError>(),
             Some(ApiError::RequestError(error))
@@ -3712,7 +3886,7 @@ fn fetch_primary_with_progress(
     token: Option<&str>,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<(PathBuf, Repo)> {
-    let (pinned, filename) = resolve_primary_target(api, repo, requested, progress)?;
+    let (pinned, filename) = resolve_primary_target(api, repo, requested, 1, progress)?;
     let path = fetch_resolved_primary(api, transport, repo, &pinned, &filename, token, progress)?;
     Ok((path, pinned))
 }
@@ -4093,16 +4267,7 @@ fn dependency_files(
         }
         return Ok(flare_helios::runtime_core::core_companions(primary)?);
     };
-    let sizes =
-        crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
-            .map_err(|error| error.to_string())?;
-    let source = crate::cache_support::select_core_source_with_rank(
-        metadata,
-        publishers,
-        &sizes,
-        options.rank,
-    )
-    .map_err(|error| error.to_string())?;
+    let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
     let placed: std::collections::BTreeMap<Vec<u8>, String> = source
         .metadata()
         .locations
@@ -4302,6 +4467,92 @@ enum CachedIdentity {
     GitBlob([u8; 20]),
 }
 
+impl CachedIdentity {
+    fn blob_name(&self) -> String {
+        let bytes: &[u8] = match self {
+            Self::Sha256(digest) => digest,
+            Self::GitBlob(digest) => digest,
+        };
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+}
+
+/// Locate a candidate file of exact length `size` in the user's Hugging Face cache.
+///
+/// Checks the pinned commit's snapshot entry first, then falls back to the
+/// repository's content-addressed `blobs/<identity>` entry so identical files
+/// are reused across commits, branches, tags, or truncated snapshot entries
+/// without a network transfer.
+fn hub_cache_source(
+    hub_cache: &Path,
+    folder: &str,
+    commit: &str,
+    filename: &str,
+    size: u64,
+    identity: CachedIdentity,
+) -> Option<PathBuf> {
+    let snapshot = hub_cache
+        .join(folder)
+        .join("snapshots")
+        .join(commit)
+        .join(filename);
+    if std::fs::metadata(&snapshot)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+    {
+        return Some(snapshot);
+    }
+    let blob = hub_cache
+        .join(folder)
+        .join("blobs")
+        .join(identity.blob_name());
+    std::fs::metadata(&blob)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+        .then_some(blob)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn try_reflink(source: &std::fs::File, destination: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // Linux `FICLONE` ioctl (`_IOW(0x94, 9, int)`): clones file extents into an
+    // independent copy-on-write inode without modifying the source file or its
+    // metadata.
+    const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
+    loop {
+        // SAFETY: `destination` and `source` are open file descriptors owned by
+        // the caller for the duration of the syscall, and `FICLONE` takes a
+        // single `c_int` source file descriptor with no pointer arguments.
+        let rc = unsafe {
+            libc::ioctl(
+                destination.as_raw_fd(),
+                FICLONE,
+                source.as_raw_fd() as libc::c_int,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn try_reflink(_source: &std::fs::File, _destination: &std::fs::File) -> bool {
+    false
+}
+
 /// Identity a Hub ETag states for one file, when it states one Flare can check.
 fn cached_identity(etag: &str) -> Option<CachedIdentity> {
     let etag = etag.trim().trim_matches('"');
@@ -4385,11 +4636,15 @@ impl ReuseHasher {
 /// Borrow one complete prepared-core file from the user's Hugging Face cache.
 ///
 /// The cache is a read-only source: this opens the pinned commit's snapshot entry
-/// for reading and never creates, renames, links, locks, or changes permissions
-/// under the cache directory. The file must have the size the Hub reports and
-/// hash to the identity its ETag states. Verified bytes are copied beside the
-/// transport blob and renamed into place, so snapshot linking and every
-/// signature check treat them exactly like a downloaded body.
+/// (or the repository's content-addressed `blobs/<identity>` entry when another
+/// commit is cached) for reading and never creates, renames, links, locks, or
+/// changes permissions under the cache directory. The file must have the size
+/// the Hub reports and hash to the identity its ETag states. On Linux
+/// copy-on-write filesystems, extents are cloned via `FICLONE` into an
+/// independent transport inode and verified from that clone; otherwise bytes are
+/// streamed and hashed into the transport copy. Verified files are renamed into
+/// place so snapshot linking and every signature check treat them like a
+/// downloaded body.
 fn adopt_hub_file(
     hub_cache: &Path,
     folder: &str,
@@ -4402,28 +4657,34 @@ fn adopt_hub_file(
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<bool> {
     check_cancel(progress)?;
-    let source = hub_cache
-        .join(folder)
-        .join("snapshots")
-        .join(commit)
-        .join(filename);
-    match std::fs::metadata(&source) {
-        Ok(metadata) if metadata.is_file() && metadata.len() == size => {}
-        _ => return Ok(false),
-    }
-    let mut input = match std::fs::File::open(&source) {
+    let Some(source) = hub_cache_source(hub_cache, folder, commit, filename, size, identity) else {
+        return Ok(false);
+    };
+    let input = match std::fs::File::open(&source) {
         Ok(input) => input,
         Err(_) => return Ok(false),
     };
     // Never `<key>.part`: that partial preserves a failed transfer of this same
     // content and resumes from it in a later invocation.
     let mut copy = AdoptedCopy::create(blob, key)?;
+    let cloned = try_reflink(&input, &copy.file);
+    let mut reader_source = if cloned {
+        // Release the external cache handle and verify the cloned inode so
+        // concurrent external changes cannot invalidate the digest check.
+        drop(input);
+        None
+    } else {
+        // Clear any partial extents left by an interrupted clone before streaming.
+        let _ = copy.file.set_len(0);
+        Some(input)
+    };
     let mut hasher = ReuseHasher::new(identity, size);
     let mut buffer = vec![0u8; TRANSFER_BUFFER];
     let mut written = 0u64;
     loop {
         check_cancel(progress)?;
-        let count = match input.read(&mut buffer) {
+        let reader = reader_source.as_mut().unwrap_or(&mut copy.file);
+        let count = match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -4433,9 +4694,12 @@ fn adopt_hub_file(
             return Ok(false);
         }
         hasher.update(&buffer[..count]);
-        copy.file.write_all(&buffer[..count])?;
+        if !cloned {
+            copy.file.write_all(&buffer[..count])?;
+        }
         written += count as u64;
         if let Some(progress) = progress {
+            progress.record_local_cache_reused_bytes(count as u64);
             progress.record_local_source_bytes(count as u64);
             progress.record_verification_bytes(count as u64);
         }
@@ -4477,6 +4741,7 @@ impl AdoptedCopy {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             match std::fs::OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&path)
@@ -6670,6 +6935,261 @@ pub(crate) mod tests {
             .to_string()
             .contains("pinned")
         );
+    }
+
+    #[test]
+    fn model_refresh_falls_back_to_cached_entry_when_unreachable_but_fails_on_http_404() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, entry, publisher, mut options) = origin_fixture(temp.path());
+        let model = entry.model().to_owned();
+        let version = entry.id().to_owned();
+        options.offline = false;
+
+        // Port 1 on loopback is never allocated as an ephemeral port and fails fast with ECONNREFUSED.
+        let unreachable = "http://127.0.0.1:1";
+        let cached = refresh_model_at(
+            unreachable,
+            &store,
+            store.entry(&model, &version).unwrap(),
+            false,
+            &options,
+            1,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+        )
+        .unwrap();
+        assert_eq!(cached.id(), version);
+
+        // HTTP 404 from a reachable Hub must fail closed instead of silently serving the cached copy.
+        let routes = HubRoutes(Default::default()).document(
+            "/api/models/publisher/prepared/revision/gb10",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ).document(
+            "/api/models/publisher/prepared/revision/gb10-tp1",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let (endpoint, worker, _) = mock_hub_counted(routes);
+        let err = refresh_model_at(
+            &endpoint,
+            &store,
+            entry,
+            false,
+            &options,
+            1,
+            &[],
+            None,
+            &[publisher],
+        )
+        .err()
+        .expect("HTTP 404 must not fall back to cached entry")
+        .to_string();
+        worker.join().unwrap();
+        assert!(err.contains("cannot check"), "{err}");
+    }
+
+    #[test]
+    fn auto_gpu_count_selects_widest_fitting_deployment_and_tp_revision_fallback() {
+        let (_scratch, primary, publishers) = selected_tp_core();
+        let source_root = primary.parent().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("models");
+        // 4 compatible local GPUs on a core exporting [1, 2] should pick widest fitting TP=2
+        // and fall back from `gb202` (404) -> `gb202-tp4` (404) -> `gb202-tp3` (404) -> `gb202-tp2` (200).
+        let options = HubOptions {
+            revision: Some("gb202".into()),
+            core_cache: Some(model_root),
+            auto_gpu_count: Some(4),
+            ..Default::default()
+        };
+        let mut routes = core_routes(source_root, "sel/auto", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp4", "gb202-tp3"] {
+            routes = routes.document(
+                format!("/api/models/sel/auto/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let entry = download_with_token_at(
+            &endpoint,
+            "sel/auto",
+            &options,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let requested = log.lock().unwrap();
+        assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202"), Some(&1));
+        assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202-tp4"), Some(&1));
+        assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202-tp3"), Some(&1));
+        assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202-tp2"), Some(&1));
+        let origin = entry_origin(
+            &flare_helios::core::cache::Root::open(options.core_cache.as_deref().unwrap()).unwrap(),
+            &entry,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(origin.sizes, vec![2]);
+
+        // Repeat acquisition with the same `auto_gpu_count` must hit `warm_entry_for_commit`
+        // without re-downloading primary or companion files.
+        let mut warm_routes = core_routes(source_root, "sel/auto", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp4", "gb202-tp3"] {
+            warm_routes = warm_routes.document(
+                format!("/api/models/sel/auto/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (warm_endpoint, warm_worker, warm_log) = mock_hub_counted(warm_routes);
+        let warm_entry = download_with_token_at(
+            &warm_endpoint,
+            "sel/auto",
+            &options,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        warm_worker.join().unwrap();
+        assert_eq!(warm_entry.id(), entry.id());
+        let warm_seen = warm_log.lock().unwrap();
+        assert!(
+            warm_seen.files.is_empty(),
+            "warm multi-TP auto_gpu_count hit should not re-download core files: {:?}",
+            warm_seen.files
+        );
+    }
+
+    #[test]
+    fn repeat_zero_arg_refresh_succeeds_for_cached_tp_fallback_core() {
+        let (_scratch, primary, publishers) = selected_tp_core();
+        let source_root = primary.parent().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("models");
+        let download_opts = HubOptions {
+            revision: Some("gb202".into()),
+            core_cache: Some(model_root.clone()),
+            auto_gpu_count: Some(4),
+            ..Default::default()
+        };
+        let mut initial_routes = core_routes(source_root, "sel/repeat", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp4", "gb202-tp3"] {
+            initial_routes = initial_routes.document(
+                format!("/api/models/sel/repeat/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (endpoint, worker, _) = mock_hub_counted(initial_routes);
+        let entry = download_with_token_at(
+            &endpoint,
+            "sel/repeat",
+            &download_opts,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+
+        // Repeat zero-arg `flare run` hits the cached entry with `gpu_count = 0` and
+        // `auto_gpu_count = None`; refresh must derive fallback_max_tp from `origin.sizes` ([2])
+        // so it checks `gb202` (404) -> `gb202-tp2` (200) instead of failing on `gb202-tp1`.
+        let store = flare_helios::core::cache::Root::open(&model_root).unwrap();
+        let refresh_opts = HubOptions {
+            core_cache: Some(model_root),
+            ..Default::default()
+        };
+        let mut refresh_routes = core_routes(source_root, "sel/repeat", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp1"] {
+            refresh_routes = refresh_routes.document(
+                format!("/api/models/sel/repeat/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (refresh_endpoint, refresh_worker, refresh_log) = mock_hub_counted(refresh_routes);
+        let entry_id = entry.id().to_owned();
+        let refreshed = refresh_model_at(
+            &refresh_endpoint,
+            &store,
+            entry,
+            false,
+            &refresh_opts,
+            0,
+            &[],
+            None,
+            &publishers,
+        )
+        .unwrap();
+        refresh_worker.join().unwrap();
+        assert_eq!(refreshed.id(), entry_id);
+        let seen = refresh_log.lock().unwrap();
+        assert_eq!(seen.documents.get("/api/models/sel/repeat/revision/gb202"), Some(&1));
+        assert_eq!(seen.documents.get("/api/models/sel/repeat/revision/gb202-tp2"), Some(&1));
+        assert_eq!(seen.documents.get("/api/models/sel/repeat/revision/gb202-tp1"), None);
+    }
+
+    #[test]
+    fn explicit_tensor_parallel_without_gpus_uses_tp_revision_fallback() {
+        let (_scratch, primary, publishers) = selected_tp_core();
+        let source_root = primary.parent().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("models");
+        let options = HubOptions {
+            revision: Some("gb202".into()),
+            core_cache: Some(model_root),
+            tensor_parallel: vec![2],
+            auto_gpu_count: None,
+            ..Default::default()
+        };
+        let routes = core_routes(source_root, "sel/explicit-tp", "gb202-tp2").document(
+            "/api/models/sel/explicit-tp/revision/gb202",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let entry = download_with_token_at(
+            &endpoint,
+            "sel/explicit-tp",
+            &options,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let requested = log.lock().unwrap();
+        assert_eq!(
+            requested.documents.get("/api/models/sel/explicit-tp/revision/gb202"),
+            Some(&1)
+        );
+        assert_eq!(
+            requested.documents.get("/api/models/sel/explicit-tp/revision/gb202-tp2"),
+            Some(&1)
+        );
+        let origin = entry_origin(
+            &flare_helios::core::cache::Root::open(options.core_cache.as_deref().unwrap()).unwrap(),
+            &entry,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(origin.sizes, vec![2]);
     }
 
     #[test]
@@ -11329,6 +11849,443 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn hugging_face_cache_blobs_are_reused_across_commits_without_a_transfer() {
+        const OLDER_COMMIT: &str = "1111111111111111111111111111111111111111";
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let model_root = temp.path().join("models");
+        let options = HubOptions {
+            revision: Some("gb10".into()),
+            tensor_parallel: vec![1],
+            core_cache: Some(model_root.clone()),
+            ..Default::default()
+        };
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let hub_cache = temp.path().join("hf");
+        // Seed the user HF cache under a different commit so `snapshots/<COMMIT>` is absent.
+        write_hub_cache(&hub_cache, &repo.folder_name(), OLDER_COMMIT, &core);
+        let cached = tree_contents(&hub_cache);
+        let routes = routes_with(&core, repository, COMMIT, lfs_etag);
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let api = transport_api(endpoint);
+        let transport = Transport::open(temp.path(), None, "http://mock")
+            .unwrap()
+            .with_hub_cache(Some(hub_cache.clone()));
+        let (primary, _pinned) = fetch_primary(&api, &transport, &repo, None).unwrap();
+        let deps = dependency_files(&primary, &options, 1, std::slice::from_ref(&publisher)).unwrap();
+        let planned =
+            plan_dependency_download(&api, &transport, &repo, &primary, &deps, None, None).unwrap();
+        assert_eq!(
+            planned.pending.as_ref().and_then(|pending| pending.total),
+            None,
+            "planning must treat matching HF cache blobs as unsettled local reuse"
+        );
+        for name in &deps {
+            fetch_dependency(&api, &transport, &repo, &primary, name).unwrap();
+        }
+        worker.join().unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.bytes, 0, "reused blobs transferred {:?}", log.files);
+            assert!(log.files.is_empty(), "content requests: {:?}", log.files);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let primary_bytes = std::fs::read(core.join("model.safetensors")).unwrap();
+            let digest = format!("{:x}", sha2::Sha256::digest(&primary_bytes));
+            let source_blob = hub_cache
+                .join(repo.folder_name())
+                .join("blobs")
+                .join(&digest);
+            let source_meta = std::fs::metadata(&source_blob).unwrap();
+            let adopted_meta = std::fs::metadata(&primary).unwrap();
+            assert_ne!(
+                (source_meta.dev(), source_meta.ino()),
+                (adopted_meta.dev(), adopted_meta.ino()),
+                "adopted transport files must stay on an independent inode from hub_cache"
+            );
+        }
+        let entry = install_ready(
+            repository,
+            &primary,
+            &options,
+            &model_root,
+            1,
+            std::slice::from_ref(&publisher),
+        )
+        .unwrap();
+        assert!(entry.directory().join("model.safetensors").is_file());
+        assert_eq!(
+            tree_contents(&hub_cache),
+            cached,
+            "the Hugging Face cache must stay unchanged"
+        );
+    }
+
+    #[test]
+    fn hugging_face_cache_git_blob_is_reused_across_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, _publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let hub_cache = temp.path().join("hf");
+        let blobs = hub_cache.join(repo.folder_name()).join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let body = std::fs::read(core.join("model.safetensors")).unwrap();
+        let git_oid = git_blob_etag(&body);
+        std::fs::write(blobs.join(&git_oid), &body).unwrap();
+        let cached = tree_contents(&hub_cache);
+        let routes = routes_with(&core, repository, COMMIT, git_blob_etag);
+        let (primary, _transport, bytes) =
+            fetch_with_hub_cache(&core, repository, hub_cache.clone(), routes);
+        assert_eq!(bytes, Some(0), "a matching Git blob in blobs/ must be reused");
+        assert_eq!(std::fs::read(&primary).unwrap(), body);
+        assert_eq!(tree_contents(&hub_cache), cached);
+    }
+
+    #[test]
+    fn corrupt_hugging_face_cache_blob_is_ignored_when_snapshot_is_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, _publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let hub_cache = temp.path().join("hf");
+        let blobs = hub_cache.join(repo.folder_name()).join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let body = std::fs::read(core.join("model.safetensors")).unwrap();
+        let digest = format!("{:x}", sha2::Sha256::digest(&body));
+        let mut corrupt = body.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        std::fs::write(blobs.join(&digest), &corrupt).unwrap();
+        let cached = tree_contents(&hub_cache);
+        let routes = routes_with(&core, repository, COMMIT, lfs_etag);
+        let (primary, _transport, transferred) =
+            fetch_with_hub_cache(&core, repository, hub_cache.clone(), routes);
+        assert!(
+            transferred.unwrap_or_default() > 0,
+            "a corrupt blob in blobs/ must be ignored and downloaded"
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), body);
+        assert_eq!(tree_contents(&hub_cache), cached);
+    }
+
+    #[test]
+    fn truncated_hugging_face_snapshot_falls_back_to_matching_blob() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let folder = repo.folder_name();
+        let hub_cache = temp.path().join("hf");
+        // Seed both snapshots/<COMMIT> and blobs/<digest>, then truncate the
+        // snapshot entry and replace a companion entry (when present) with a
+        // directory so snapshot lookup fails the size/file check and must fall
+        // back to blobs/<digest>.
+        write_hub_cache(&hub_cache, &folder, COMMIT, &core);
+        let snapshot_dir = hub_cache.join(&folder).join("snapshots").join(COMMIT);
+        let primary_snapshot = snapshot_dir.join("model.safetensors");
+        std::fs::write(&primary_snapshot, b"truncated").unwrap();
+        for file in core_files(&core) {
+            if file != "model.safetensors" {
+                let entry = snapshot_dir.join(&file);
+                std::fs::remove_file(&entry).unwrap();
+                std::fs::create_dir_all(&entry).unwrap();
+            }
+        }
+        let cached = tree_contents(&hub_cache);
+        let routes = routes_with(&core, repository, COMMIT, lfs_etag);
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let api = transport_api(endpoint);
+        let model_root = temp.path().join("models");
+        let options = HubOptions {
+            revision: Some("gb10".into()),
+            tensor_parallel: vec![1],
+            core_cache: Some(model_root.clone()),
+            ..Default::default()
+        };
+        let transport = Transport::open(&model_root, None, "http://mock")
+            .unwrap()
+            .with_hub_cache(Some(hub_cache.clone()));
+        let (primary, _pinned) = fetch_primary(&api, &transport, &repo, None).unwrap();
+        let deps =
+            dependency_files(&primary, &options, 1, std::slice::from_ref(&publisher)).unwrap();
+        let planned =
+            plan_dependency_download(&api, &transport, &repo, &primary, &deps, None, None).unwrap();
+        assert_eq!(
+            planned.pending.as_ref().and_then(|pending| pending.total),
+            None,
+            "planning must fall back to blobs/ when snapshot entries are truncated or non-files"
+        );
+        for name in &deps {
+            fetch_dependency(&api, &transport, &repo, &primary, name).unwrap();
+        }
+        worker.join().unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(
+                log.bytes, 0,
+                "valid blobs/ entries must be reused without transfer: {:?}",
+                log.files
+            );
+            assert!(log.files.is_empty(), "content requests: {:?}", log.files);
+        }
+        assert_eq!(
+            std::fs::read(&primary).unwrap(),
+            std::fs::read(core.join("model.safetensors")).unwrap()
+        );
+        assert_eq!(tree_contents(&hub_cache), cached);
+
+        // When blobs/<identity> is also truncated, hub_cache_source rejects it
+        // rather than accepting any existing regular file regardless of length.
+        let body = std::fs::read(core.join("model.safetensors")).unwrap();
+        let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
+        let identity = CachedIdentity::Sha256(digest);
+        let blob_path = hub_cache
+            .join(&folder)
+            .join("blobs")
+            .join(identity.blob_name());
+        std::fs::write(&blob_path, b"short").unwrap();
+        assert_eq!(
+            hub_cache_source(
+                &hub_cache,
+                &folder,
+                COMMIT,
+                "model.safetensors",
+                body.len() as u64,
+                identity,
+            ),
+            None,
+            "truncated snapshot and truncated blob must both be rejected by size"
+        );
+    }
+
+    #[test]
+    fn payload_hub_cache_reuse_progress_is_not_double_counted_during_install() {
+        const OLDER_COMMIT: &str = "1111111111111111111111111111111111111111";
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let folder = repo.folder_name();
+        let hub_cache = temp.path().join("hf");
+        write_hub_cache(&hub_cache, &folder, OLDER_COMMIT, &core);
+        let routes = routes_with(&core, repository, "gb10", lfs_etag);
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let model_root = temp.path().join("models");
+        let cache_dir = temp.path().join("downloads");
+        let options = HubOptions {
+            revision: Some("gb10".into()),
+            tensor_parallel: vec![1],
+            core_cache: Some(model_root.clone()),
+            cache_dir: Some(cache_dir.clone()),
+            hub_cache: Some(hub_cache.clone()),
+            ..Default::default()
+        };
+        let (startup, observation) = flare_helios::startup::StartupProgress::observed();
+        let counters = flare_helios::core::progress::AcquisitionProgress::new();
+        let display = flare_helios::core::progress::AcquisitionDisplay::new(&startup, &counters);
+        display.stage(
+            "Acquire core",
+            flare_helios::core::progress::Counter::Network,
+            None,
+        );
+        let entry = download_with_token_at(
+            &endpoint,
+            "owner/offline@gb10",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            Some(counters.clone()),
+        )
+        .unwrap();
+        display.finish();
+        worker.join().unwrap();
+        assert!(entry.directory().join("model.safetensors").is_file());
+        assert_eq!(log.lock().unwrap().bytes, 0);
+
+        let expected_reused: u64 = core_files(&core)
+            .iter()
+            .map(|name| std::fs::metadata(core.join(name)).unwrap().len())
+            .sum();
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.network_bytes, 0);
+        assert_eq!(
+            snapshot.local_cache_reused_bytes, expected_reused,
+            "reused bytes must equal the adopted core files once, without install double-counting"
+        );
+        assert!(
+            snapshot.local_source_bytes > snapshot.local_cache_reused_bytes,
+            "install must still record its own local_source_bytes ({} vs {})",
+            snapshot.local_source_bytes,
+            snapshot.local_cache_reused_bytes
+        );
+        let finished = observation.snapshot().expect("finished progress snapshot");
+        assert_eq!(
+            finished.detail,
+            format!(
+                "reused {} from local cache",
+                flare_helios::core::progress::format_bytes(expected_reused)
+            )
+        );
+    }
+
+    #[test]
+    fn adopt_hub_file_verifies_valid_and_rejects_corrupt_blobs_across_reflink_or_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let hub_cache = temp.path().join("hf");
+        let folder = "models--owner--reflink-test";
+        let blobs = hub_cache.join(folder).join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let transport_blobs = temp.path().join("transport").join("blobs");
+        std::fs::create_dir_all(&transport_blobs).unwrap();
+
+        // Use a multi-block payload (128 KiB) so CoW filesystems such as XFS
+        // allocate real extents rather than inline inode data.
+        let body: Vec<u8> = (0usize..(128 * 1024))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
+        let identity = CachedIdentity::Sha256(digest);
+        let blob_path = blobs.join(identity.blob_name());
+        std::fs::write(&blob_path, &body).unwrap();
+
+        // Check whether the active test filesystem supports FICLONE.
+        let probe_dst_path = transport_blobs.join(".reflink-probe");
+        let probe_src = std::fs::File::open(&blob_path).unwrap();
+        let probe_dst = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&probe_dst_path)
+            .unwrap();
+        let reflink_supported = try_reflink(&probe_src, &probe_dst);
+        drop(probe_src);
+        drop(probe_dst);
+        let _ = std::fs::remove_file(&probe_dst_path);
+
+        // Valid blob adoption succeeds and publishes an independent verified inode.
+        let dest = transport_blobs.join("valid-key");
+        let progress = flare_helios::core::progress::AcquisitionProgress::new();
+        let adopted = adopt_hub_file(
+            &hub_cache,
+            folder,
+            COMMIT,
+            "weights.safetensors",
+            body.len() as u64,
+            identity,
+            "valid-key",
+            &dest,
+            Some(&progress),
+        )
+        .unwrap();
+        assert!(adopted, "valid blob must be adopted (reflink={reflink_supported})");
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let snap = progress.snapshot();
+        assert_eq!(snap.local_cache_reused_bytes, body.len() as u64);
+        assert_eq!(snap.local_source_bytes, body.len() as u64);
+        assert_eq!(snap.verification_bytes, body.len() as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_meta = std::fs::metadata(&blob_path).unwrap();
+            let dst_meta = std::fs::metadata(&dest).unwrap();
+            assert_ne!(
+                (src_meta.dev(), src_meta.ino()),
+                (dst_meta.dev(), dst_meta.ino()),
+                "adopted file must stay on an independent inode"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if reflink_supported
+            && let (Ok(src_frag), Ok(dst_frag)) = (
+                std::process::Command::new("filefrag")
+                    .args(["-v", &blob_path.to_string_lossy()])
+                    .output(),
+                std::process::Command::new("filefrag")
+                    .args(["-v", &dest.to_string_lossy()])
+                    .output(),
+            )
+            && src_frag.status.success()
+            && dst_frag.status.success()
+        {
+            let first_extent = |output: &[u8]| -> (String, bool) {
+                let text = String::from_utf8_lossy(output);
+                let line = text
+                    .lines()
+                    .find(|line| line.trim_start().starts_with("0:"))
+                    .unwrap_or_else(|| panic!("missing extent 0 in filefrag output:\n{text}"));
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                let physical = cols.get(2).copied().unwrap_or_default().to_owned();
+                let shared = line.contains("shared");
+                (physical, shared)
+            };
+            let (src_phys, src_shared) = first_extent(&src_frag.stdout);
+            let (dst_phys, dst_shared) = first_extent(&dst_frag.stdout);
+            assert!(
+                src_shared && dst_shared,
+                "FICLONE adoption must share physical extents:\nsrc={}\ndst={}",
+                String::from_utf8_lossy(&src_frag.stdout),
+                String::from_utf8_lossy(&dst_frag.stdout),
+            );
+            assert_eq!(
+                src_phys, dst_phys,
+                "FICLONE adoption must point to the same physical extent"
+            );
+        }
+
+        // Corrupt blob of matching length must be rejected (including through the
+        // cloned-inode verification loop when reflink_supported is true) and leave
+        // no published file or stray `.adopt-*` temporary file behind.
+        let mut corrupt = body.clone();
+        corrupt[body.len() - 1] ^= 0xff;
+        std::fs::write(&blob_path, &corrupt).unwrap();
+        let corrupt_dest = transport_blobs.join("corrupt-key");
+        let adopted_corrupt = adopt_hub_file(
+            &hub_cache,
+            folder,
+            COMMIT,
+            "weights.safetensors",
+            body.len() as u64,
+            identity,
+            "corrupt-key",
+            &corrupt_dest,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !adopted_corrupt,
+            "corrupt blob must be rejected (reflink={reflink_supported})"
+        );
+        assert!(!corrupt_dest.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&transport_blobs)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".corrupt-key.adopt-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "rejected adoption left temporary files: {leftovers:?}"
+        );
+        assert_eq!(std::fs::read(&blob_path).unwrap(), corrupt);
+    }
+
     /// Seed one transport blob with corrupt bytes of the expected length.
     fn seed_corrupt_blob(
         root: &Path,
@@ -13915,7 +14872,7 @@ pub(crate) mod tests {
     }
 
     /// Parse HTTP request line and selected headers (`range`, `authorization`) from one connection.
-    fn read_http_request(
+    pub(crate) fn read_http_request(
         socket: &mut std::net::TcpStream,
     ) -> Option<(String, Option<String>, Option<String>)> {
         socket.set_nonblocking(false).ok()?;

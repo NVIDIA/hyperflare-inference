@@ -574,6 +574,12 @@ pub(super) fn frontend_json(
                 obj.insert("open".into(), json!(t.open));
                 obj.insert("close".into(), json!(t.close));
             }
+            if !t.args_marker.is_empty() {
+                obj.insert("args_marker".into(), json!(t.args_marker));
+            }
+            if !t.call_id_marker.is_empty() {
+                obj.insert("call_id_marker".into(), json!(t.call_id_marker));
+            }
             serde_json::Value::Object(obj)
         }),
         "reasoning": contract.and_then(|c| c.reasoning.as_ref()).map(|r| json!({
@@ -583,6 +589,11 @@ pub(super) fn frontend_json(
             "wrapping_newlines": r.wrapping_newlines,
             "terminal_markers": r.terminal_markers,
         })),
+        "reasoning_effort": contract.and_then(|c| c.reasoning_effort.as_ref()).map(|e| json!({
+            "values": e.values,
+            "default_value": e.default_value,
+        })),
+        "speech": contract.and_then(|c| c.speech.as_ref()),
         "assistant_marker": contract.map(|c| c.assistant_marker.clone()),
         "message_end_markers": contract.map(|c| c.message_end_markers.clone()),
         "rejected_tokens": contract.map_or(0, |c| c.rejected_tokens.len()),
@@ -620,6 +631,8 @@ pub(super) fn vision_json(
                 "min_pixels": c.min_pixels, "max_pixels": c.max_pixels}),
             Profile::AreaBudget(c) => json!({"profile": "area_budget", "patch_size": c.patch_size,
                 "pooling_kernel_size": c.pooling_kernel_size, "max_soft_tokens": c.max_soft_tokens}),
+            Profile::MaxSidePatchMerge(c) => json!({"profile": "max_side_patch_merge", "patch_size": c.patch_size,
+                "spatial_merge_size": c.spatial_merge_size, "max_image_size": c.max_image_size}),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
         }
@@ -635,6 +648,22 @@ pub(super) fn vision_json(
     });
     if vision.patch_features != 0 {
         value["patch_features"] = json!(vision.patch_features);
+    }
+    if let Some(video) = settings.video.as_ref() {
+        value["video"] = json!({
+            "temporal_patch_size": video.temporal_patch_size,
+            "chunk_frames": video.chunk_frames,
+            "fps": video.fps,
+            "min_frames": video.min_frames,
+            "max_frames": video.max_frames,
+            "min_pixels": video.min_pixels,
+            "max_pixels": video.max_pixels,
+            "framing": match wire::VideoFramingKind::try_from(video.framing).ok() {
+                Some(wire::VideoFramingKind::ContiguousVideoFraming) => "contiguous",
+                Some(wire::VideoFramingKind::TimestampedBracketedVideoFraming) => "timestamped_bracketed",
+                _ => "unspecified",
+            },
+        });
     }
     value
 }
@@ -1487,6 +1516,7 @@ mod tests {
             template_encoding: 0,
             prompt_encoder: wire::PromptEncoder::DeepseekV41 as i32,
             image_placeholder_token_id: Some(7),
+            video: None,
         };
         let disabled = wire::VisionCapacity {
             feature_slots: 0,
@@ -1545,6 +1575,40 @@ mod tests {
         assert_eq!(frontend["prompt_encoder"], "DEEPSEEK_V41");
         assert_eq!(frontend["image_placeholder_token_id"], 7);
         assert!(frontend["tools"].is_null());
+    }
+
+    #[test]
+    fn frontend_description_reports_speech_output_limits() {
+        let contract = wire::FrontendContract {
+            speech: Some(wire::SpeechFrontend {
+                default_max_tokens_per_input_token: 10,
+                default_max_tokens_offset: 128,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let frontend = frontend_json(&Default::default(), Some(&contract));
+        assert_eq!(frontend["speech"]["default_max_tokens_per_input_token"], 10);
+        assert_eq!(frontend["speech"]["default_max_tokens_offset"], 128);
+    }
+
+    #[test]
+    fn frontend_description_reports_declared_reasoning_effort_values() {
+        let contract = wire::FrontendContract {
+            reasoning_effort: Some(wire::EnumValues {
+                values: vec!["low".into(), "high".into()],
+                default_value: "high".into(),
+            }),
+            ..Default::default()
+        };
+        let frontend = frontend_json(&Default::default(), Some(&contract));
+        assert_eq!(
+            frontend["reasoning_effort"],
+            serde_json::json!({"values": ["low", "high"], "default_value": "high"})
+        );
+        assert!(frontend_json(&Default::default(), Some(&wire::FrontendContract::default()))
+            ["reasoning_effort"]
+            .is_null());
     }
 
     #[test]

@@ -28,6 +28,13 @@ mod windows;
 const BLOCK: usize = 4096;
 const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
+#[cfg(not(test))]
+const DEFAULT_DISK_DEPTH: usize = DEPTH;
+// Unit tests execute concurrently in one process under a 64 MiB RLIMIT_MEMLOCK ceiling in CI;
+// bound each test DiskReader's io_uring registered staging to 512 KiB without changing
+// production queue depth.
+#[cfg(test)]
+const DEFAULT_DISK_DEPTH: usize = 8;
 const LOAD_CHUNK: usize = 8 << 20;
 pub(crate) const MAX_LOAD_READERS: usize = 16;
 /// Upper bound on preallocated uncached coalesced disk gather scratch bytes per table.
@@ -35,6 +42,7 @@ const DISK_BATCH_SCRATCH_MAX_BYTES: usize = 8 << 20;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 36;
 const PREFETCH_DISTANCE: usize = 8;
+const LOOKUP_PREFETCH_DISTANCE: usize = 16;
 const GATHER_BYTES_PER_THREAD: usize = 128 << 10;
 
 /// Aggregate concurrency limiter shared across all Engram startup loader groups, tables, and
@@ -296,6 +304,9 @@ pub(crate) struct Resident {
     file: Option<File>,
     skip: usize,
     nbytes: usize,
+    // Release the table mapping and file before withdrawing its publication.
+    #[cfg(target_os = "linux")]
+    publication: Option<super::shared_resident::Publication>,
 }
 
 #[cfg(unix)]
@@ -367,9 +378,10 @@ impl ResidentMapping {
             format!("map resident embedding table: {error}")
         })?;
         let mapping = Self { address, nbytes };
-        if writable {
-            mapping.apply_thp_advice(thp)?;
-        }
+        // The advice has to reach the read-only remap too: `MADV_POPULATE_READ`
+        // below builds that remap's page tables, and without the hint here the
+        // population is served by 4 KiB PTEs and the 2 MiB pages are never used.
+        mapping.apply_thp_advice(thp)?;
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
         if !writable
@@ -522,6 +534,47 @@ fn has_resident_seals(seals: i32) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn has_strict_resident_seals(seals: i32) -> bool {
+    seals & RESIDENT_SEALS == RESIDENT_SEALS
+}
+
+/// The one text every Engram loader uses for a cancellation propagated
+/// between workers. Producers and `is_load_cancelled` share this constant so
+/// rewording the message can never silently degrade the originating-error
+/// guarantee that `preferred_load_error` relies on.
+pub(crate) const LOAD_CANCELLED: &str = "resident Engram load cancelled";
+
+fn is_load_cancelled(error: &crate::Error) -> bool {
+    error.to_string().contains(LOAD_CANCELLED)
+}
+
+/// Record the most informative load failure: keep the first error, but let a
+/// real failure replace a propagated cancellation regardless of arrival order.
+pub(crate) fn preferred_load_error(
+    current: &mut Option<crate::Error>,
+    candidate: crate::Error,
+) {
+    if current.as_ref().is_none_or(|existing| {
+        is_load_cancelled(existing) && !is_load_cancelled(&candidate)
+    }) {
+        *current = Some(candidate);
+    }
+}
+
+/// The write-seal strength a descriptor receiver requires from a shared plane.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SealPolicy {
+    /// Strict `F_SEAL_WRITE`. Receivers in independent processes must never
+    /// obtain a writable alias of the memory backing their immutable slice;
+    /// `F_SEAL_FUTURE_WRITE` would leave pre-existing writable aliases live.
+    StrictWriteSealed,
+    /// `F_SEAL_WRITE` or `F_SEAL_FUTURE_WRITE`. In-process receivers share
+    /// planes whose writable mappings were already unmapped before sealing.
+    ResidentSealed,
+}
+
 impl Resident {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_plane_cancel(
@@ -533,6 +586,7 @@ impl Resident {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
     ) -> Result<Self> {
         let readers = readers.clamp(1, MAX_LOAD_READERS);
         let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
@@ -562,6 +616,12 @@ impl Resident {
                 )
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(sharing) = sharing {
+            return Self::load_shared(
+                files, plane, thp, progress_phase, progress_bytes, cancel, sharing, fill,
+            );
+        }
         Self::initialize_private(plane, thp, fill)
     }
 
@@ -591,7 +651,7 @@ impl Resident {
             let run_worker = |reader: usize| -> Result<()> {
                 let _permit = budget.map(LoaderBudget::acquire);
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err("resident Engram load cancelled".into());
+                    return Err(LOAD_CANCELLED.into());
                 }
                 // Direct I/O requires BLOCK-aligned buffers, offsets, and read lengths.
                 let bounce = Aligned::new(LOAD_CHUNK + 2 * BLOCK)?;
@@ -599,7 +659,7 @@ impl Resident {
                     (reader * LOAD_CHUNK..seg_nbytes).step_by(worker_count * LOAD_CHUNK)
                 {
                     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                        return Err("resident Engram load cancelled".into());
+                        return Err(LOAD_CANCELLED.into());
                     }
                     let needed = LOAD_CHUNK.min(seg_nbytes - begin);
                     let raw_start = seg_offset
@@ -653,8 +713,35 @@ impl Resident {
                         workers.push(
                             std::thread::Builder::new()
                                 .name(format!("flare-table-loader-{reader}"))
-                                .spawn_scoped(scope, move || run_worker(reader))
-                                .map_err(|e| format!("start resident Engram loader: {e}"))?,
+                                .spawn_scoped(scope, move || {
+                                    // Store cancellation the moment a worker fails or
+                                    // panics so neither the sibling workers nor the
+                                    // other plane wait for an in-order join to learn
+                                    // about it.
+                                    let result = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| run_worker(reader)),
+                                    )
+                                    .unwrap_or_else(|_| {
+                                        if let Some(flag) = cancel {
+                                            flag.store(true, Ordering::Release);
+                                        }
+                                        Err("resident Engram loader panicked".into())
+                                    });
+                                    if result.is_err() {
+                                        if let Some(flag) = cancel {
+                                            flag.store(true, Ordering::Release);
+                                        }
+                                    }
+                                    result
+                                })
+                                .map_err(|e| {
+                                    // A spawn failure must cancel the workers already
+                                    // started before the scope joins them.
+                                    if let Some(flag) = cancel {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                    format!("start resident Engram loader: {e}")
+                                })?,
                         );
                     }
                     let mut first_err: Option<crate::Error> = None;
@@ -665,17 +752,16 @@ impl Resident {
                                 if let Some(c) = cancel {
                                     c.store(true, Ordering::Release);
                                 }
-                                if first_err.is_none() {
-                                    first_err = Some(err);
-                                }
+                                preferred_load_error(&mut first_err, err);
                             }
                             Err(_) => {
                                 if let Some(c) = cancel {
                                     c.store(true, Ordering::Release);
                                 }
-                                if first_err.is_none() {
-                                    first_err = Some("resident Engram loader panicked".into());
-                                }
+                                preferred_load_error(
+                                    &mut first_err,
+                                    "resident Engram loader panicked".into(),
+                                );
                             }
                         }
                     }
@@ -737,7 +823,7 @@ impl Resident {
             let _permit = budget.map(LoaderBudget::acquire);
             for begin in (reader * LOAD_CHUNK..extent).step_by(worker_count * LOAD_CHUNK) {
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err("resident Engram load cancelled".into());
+                    return Err(LOAD_CANCELLED.into());
                 }
                 let nbytes = LOAD_CHUNK.min(extent - begin);
                 let source = offset
@@ -773,8 +859,34 @@ impl Resident {
                 workers.push(
                     std::thread::Builder::new()
                         .name(format!("flare-table-loader-{reader}"))
-                        .spawn_scoped(scope, move || run_worker(reader))
-                        .map_err(|e| format!("start resident Engram loader: {e}"))?,
+                        .spawn_scoped(scope, move || {
+                            // Store cancellation the moment a worker fails or panics
+                            // so neither the sibling workers nor the other plane wait
+                            // for an in-order join to learn about it.
+                            let result = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| run_worker(reader)),
+                            )
+                            .unwrap_or_else(|_| {
+                                if let Some(flag) = cancel {
+                                    flag.store(true, Ordering::Release);
+                                }
+                                Err("resident Engram loader panicked".into())
+                            });
+                            if result.is_err() {
+                                if let Some(flag) = cancel {
+                                    flag.store(true, Ordering::Release);
+                                }
+                            }
+                            result
+                        })
+                        .map_err(|e| {
+                            // A spawn failure must cancel the workers already
+                            // started before the scope joins them.
+                            if let Some(flag) = cancel {
+                                flag.store(true, Ordering::Release);
+                            }
+                            format!("start resident Engram loader: {e}")
+                        })?,
                 );
             }
             let mut first_err: Option<crate::Error> = None;
@@ -785,17 +897,16 @@ impl Resident {
                         if let Some(c) = cancel {
                             c.store(true, Ordering::Release);
                         }
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
+                        preferred_load_error(&mut first_err, err);
                     }
                     Err(_) => {
                         if let Some(c) = cancel {
                             c.store(true, Ordering::Release);
                         }
-                        if first_err.is_none() {
-                            first_err = Some("resident Engram loader panicked".into());
-                        }
+                        preferred_load_error(
+                            &mut first_err,
+                            "resident Engram loader panicked".into(),
+                        );
                     }
                 }
             }
@@ -848,6 +959,60 @@ impl Resident {
         })
     }
 
+    /// Create the exclusive memfd backing for a resident plane.
+    #[cfg(unix)]
+    fn create_backing(extent: usize) -> Result<File> {
+        let descriptor = unsafe {
+            libc::memfd_create(
+                c"flare-embedding-table".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if descriptor < 0 {
+            return Err(format!(
+                "create resident embedding table: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        // The descriptor is newly created and owned exclusively until published.
+        let backing = unsafe { File::from_raw_fd(descriptor) };
+        backing
+            .set_len(extent as u64)
+            .map_err(|e| format!("size resident embedding table: {e}"))?;
+        Ok(backing)
+    }
+
+    /// Fill, unmap and strictly seal a shared plane's memfd under the caller's
+    /// population lock, returning the sealed descriptor before any read-only
+    /// mapping. Publication and the publisher's own page-table populate happen
+    /// in the caller after the lock is released, mirroring the attach path.
+    #[cfg(target_os = "linux")]
+    fn seal_shared_plane(
+        plane: &Plane,
+        thp: ThpAdvice,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<File> {
+        let skip = plane.resident_skip();
+        let required = skip
+            .checked_add(plane.nbytes)
+            .ok_or("resident Engram plane exceeds host range")?;
+        let extent = plane.resident_bytes()?;
+        let backing = Self::create_backing(extent)?;
+        let storage = ResidentMapping::new(&backing, extent, true, thp)?;
+        fill(storage.address, extent, required)?;
+        // F_SEAL_WRITE excludes writable aliases in every process. Unmap
+        // before sealing; the sealed read-only remap below rebuilds the
+        // publisher's own page tables once the population lock is released.
+        drop(storage);
+        seal_resident_seals(&backing, RESIDENT_SEALS)?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(LOAD_CANCELLED.into());
+        }
+        Ok(backing)
+    }
+
     fn initialize(
         plane: &Plane,
         thp: ThpAdvice,
@@ -882,24 +1047,7 @@ impl Resident {
         let (storage, backing) = if private {
             (ResidentMapping::anonymous(extent, thp)?, None)
         } else {
-            let descriptor = unsafe {
-                libc::memfd_create(
-                    c"flare-embedding-table".as_ptr(),
-                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-                )
-            };
-            if descriptor < 0 {
-                return Err(format!(
-                    "create resident embedding table: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into());
-            }
-            // The descriptor is newly created and owned exclusively until published.
-            let backing = unsafe { File::from_raw_fd(descriptor) };
-            backing
-                .set_len(extent as u64)
-                .map_err(|e| format!("size resident embedding table: {e}"))?;
+            let backing = Self::create_backing(extent)?;
             let storage = ResidentMapping::new(&backing, extent, true, thp)?;
             (storage, Some(backing))
         };
@@ -915,6 +1063,8 @@ impl Resident {
             None => {
                 storage.make_read_only()?;
                 Ok(Self {
+                    #[cfg(target_os = "linux")]
+                    publication: None,
                     storage,
                     file: None,
                     skip,
@@ -930,6 +1080,7 @@ impl Resident {
                     storage.make_read_only()?;
                     seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
                     Ok(Self {
+                        publication: None,
                         storage,
                         file: Some(backing),
                         skip,
@@ -956,11 +1107,34 @@ impl Resident {
 
     #[cfg(unix)]
     pub(super) fn from_shared(file: File, plane: &Plane) -> Result<Self> {
+        Self::map_resident_descriptor(
+            file,
+            plane,
+            ThpAdvice::Default,
+            SealPolicy::ResidentSealed,
+        )
+    }
+
+    /// Verify a received descriptor's seal policy and extent without mapping
+    /// it. Callers that release the population lock before mapping run this
+    /// first: the kernel-held seals keep the attached bytes immutable for the
+    /// remaining lifetime of the descriptor, so the check stays valid outside
+    /// the lock.
+    #[cfg(unix)]
+    fn verify_resident_descriptor(
+        file: &File,
+        plane: &Plane,
+        policy: SealPolicy,
+    ) -> Result<usize> {
+        // SAFETY: File owns the live descriptor and F_GET_SEALS takes no third argument.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals < 0 || !has_resident_seals(seals) {
+        let sealed = match policy {
+            SealPolicy::StrictWriteSealed => has_strict_resident_seals(seals),
+            SealPolicy::ResidentSealed => has_resident_seals(seals),
+        };
+        if seals < 0 || !sealed {
             return Err("resident embedding table must have immutable size and contents".into());
         }
-        let skip = plane.resident_skip();
         let extent = plane.resident_bytes()?;
         if file
             .metadata()
@@ -970,12 +1144,90 @@ impl Resident {
         {
             return Err("shared resident embedding table extent differs from its plane".into());
         }
+        Ok(extent)
+    }
+
+    #[cfg(unix)]
+    fn map_resident_descriptor(
+        file: File,
+        plane: &Plane,
+        thp: ThpAdvice,
+        policy: SealPolicy,
+    ) -> Result<Self> {
+        let extent = Self::verify_resident_descriptor(&file, plane, policy)?;
+        let skip = plane.resident_skip();
         Ok(Self {
-            storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
+            #[cfg(target_os = "linux")]
+            publication: None,
+            storage: ResidentMapping::new(&file, extent, false, thp)?,
             file: Some(file),
             skip,
             nbytes: plane.nbytes,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn load_shared(
+        files: &[Arc<File>],
+        plane: &Plane,
+        thp: ThpAdvice,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        sharing: &super::SharedResident,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
+        let directory = sharing
+            .plane(files, plane, cancel)
+            .map_err(|error| format!("lock shared embedding plane: {error}"))?;
+        let shared = directory
+            .discover(cancel)
+            .map_err(|error| format!("find shared embedding plane: {error}"))?;
+        // Any live mapping can serve the descriptor to a later replica.
+        let resident = if let Some(file) = shared {
+            // The kernel-held seals survive the descriptor transfer, so only
+            // the identity check and endpoint publication need the lock.
+            // Releasing it before mapping lets concurrent attaching replicas
+            // populate their page tables in parallel.
+            Self::verify_resident_descriptor(&file, plane, SealPolicy::StrictWriteSealed)?;
+            let publication = directory
+                .publish(&file)
+                .map_err(|error| format!("publish shared embedding plane: {error}"))?;
+            drop(directory);
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(LOAD_CANCELLED.into());
+            }
+            let mut resident =
+                Self::map_resident_descriptor(file, plane, thp, SealPolicy::StrictWriteSealed)?;
+            let extent = plane.resident_bytes()? as u64;
+            if let Some(phase) = progress_phase {
+                phase.advance_bytes(extent);
+            }
+            if let Some(bytes) = progress_bytes {
+                bytes.fetch_add(extent, Ordering::Relaxed);
+            }
+            resident.publication = Some(publication);
+            resident
+        } else {
+            // Same lock discipline as the attach branch: fill, unmap and seal
+            // under the exclusive lock, publish, release the lock, and only
+            // then populate the publisher's own page tables, so a sibling's
+            // failure never waits on a populate held behind the flock.
+            let file = Self::seal_shared_plane(plane, thp, cancel, fill)?;
+            let publication = directory
+                .publish(&file)
+                .map_err(|error| format!("publish shared embedding plane: {error}"))?;
+            drop(directory);
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(LOAD_CANCELLED.into());
+            }
+            let mut resident =
+                Self::map_resident_descriptor(file, plane, thp, SealPolicy::StrictWriteSealed)?;
+            resident.publication = Some(publication);
+            resident
+        };
+        Ok(resident)
     }
 
     /// The shareable memfd of this plane, or `None` for a process-private plane.
@@ -1308,6 +1560,27 @@ impl Drop for DiskTimings<'_> {
 }
 
 impl DiskReader {
+    #[cfg(test)]
+    fn test_stub(stats: Arc<Stats>) -> Self {
+        Self {
+            #[cfg(unix)]
+            lanes: Vec::new(),
+            #[cfg(windows)]
+            windows: windows::Readers::empty(),
+            #[cfg(unix)]
+            _files: Vec::new(),
+            fragments: Vec::new(),
+            reads: Vec::new(),
+            resident_scales: None,
+            max_batch_rows: 0,
+            batch_reqs: Vec::new(),
+            batch_unique_ids: Vec::new(),
+            batch_groups: Vec::new(),
+            batch_scratch: Vec::new(),
+            stats,
+        }
+    }
+
     fn from_files_with_depth(
         files: &[Arc<File>],
         stats: Arc<Stats>,
@@ -1345,6 +1618,17 @@ impl DiskReader {
             batch_scratch: Vec::new(),
             stats,
         })
+    }
+
+    pub(super) fn workers(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.lanes.len()
+        }
+        #[cfg(windows)]
+        {
+            self.windows.workers()
+        }
     }
 
     /// Preallocate bounded scratch buffers for uncached coalesced multi-lane disk gathers
@@ -1518,7 +1802,7 @@ impl DiskReader {
 }
 
 #[inline]
-fn prefetch_read(ptr: *const u8) {
+pub(super) fn prefetch_read(ptr: *const u8) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         std::arch::asm!(
@@ -1533,6 +1817,15 @@ fn prefetch_read(ptr: *const u8) {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = ptr;
+}
+
+#[inline]
+fn prefetch_row(ptr: *const u8, bytes: usize) {
+    let mut offset = 0usize;
+    while offset < bytes {
+        prefetch_read(ptr.wrapping_add(offset));
+        offset += 64;
+    }
 }
 
 fn gather_thread_count(work_items: usize) -> usize {
@@ -1613,40 +1906,53 @@ pub(super) struct CachedReader {
     max_rows: usize,
 }
 
-fn copy_cached_hits_slice(
+#[inline]
+fn for_each_prefetched_hit(
     hits: &[(usize, usize, usize)],
-    requests: &[(i64, usize)],
-    output_base: usize,
-    scale_base: usize,
-    weights: usize,
-    scales: usize,
+    row_bytes: usize,
+    mut copy: impl FnMut(&[u8], usize, usize),
 ) {
+    for &(source, _, _) in hits.iter().take(PREFETCH_DISTANCE) {
+        prefetch_row(source as *const u8, row_bytes);
+    }
     for (index, &(source, begin, end)) in hits.iter().enumerate() {
         if let Some(&(next_source, _, _)) = hits.get(index + PREFETCH_DISTANCE) {
-            prefetch_read(next_source as *const u8);
+            prefetch_row(next_source as *const u8, row_bytes);
         }
-        // SAFETY: `source` addresses one immutable cached row of `weights + scales`
+        // SAFETY: `source` addresses one immutable cached row of `row_bytes`
         // bytes while no thread mutates `RowCache`.
-        let row = unsafe { std::slice::from_raw_parts(source as *const u8, weights + scales) };
-        for &(_, target) in &requests[begin..end] {
-            // SAFETY: Request groups partition `requests` by unique row ID, so each
-            // `target` output row is written by at most one thread.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    row.as_ptr(),
-                    (output_base + target * weights) as *mut u8,
-                    weights,
-                );
-                if scales > 0 {
-                    std::ptr::copy_nonoverlapping(
-                        row.as_ptr().add(weights),
-                        (output_base + scale_base + target * scales) as *mut u8,
-                        scales,
-                    );
-                }
+        let row = unsafe { std::slice::from_raw_parts(source as *const u8, row_bytes) };
+        copy(row, begin, end);
+    }
+}
+
+fn run_parallel_hit_copy<F>(hits: &[(usize, usize, usize)], copy_slice: F)
+where
+    F: Fn(&[(usize, usize, usize)]) + Sync,
+{
+    let threads = gather_thread_count(hits.len());
+    if threads <= 1 {
+        copy_slice(hits);
+        return;
+    }
+    let chunk = hits.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let copy_slice = &copy_slice;
+        let mut parts = hits.chunks(chunk);
+        let first = parts.next().unwrap_or(&[]);
+        for part in parts {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    crate::os::unpin_current_thread();
+                    copy_slice(part);
+                })
+                .is_err()
+            {
+                copy_slice(part);
             }
         }
-    }
+        copy_slice(first);
+    });
 }
 
 fn copy_cached_hits(
@@ -1659,22 +1965,76 @@ fn copy_cached_hits(
 ) {
     let scale_base = total_rows * weights;
     let output_base = output.as_mut_ptr() as usize;
-    let threads = gather_thread_count(hits.len());
-    if threads <= 1 {
-        copy_cached_hits_slice(hits, requests, output_base, scale_base, weights, scales);
-        return;
-    }
-    let chunk = hits.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let mut parts = hits.chunks(chunk);
-        let first = parts.next().unwrap_or(&[]);
-        for part in parts {
-            scope.spawn(move || {
-                crate::os::unpin_current_thread();
-                copy_cached_hits_slice(part, requests, output_base, scale_base, weights, scales);
-            });
-        }
-        copy_cached_hits_slice(first, requests, output_base, scale_base, weights, scales);
+    let row_bytes = weights + scales;
+    run_parallel_hit_copy(hits, |slice| {
+        for_each_prefetched_hit(slice, row_bytes, |row, begin, end| {
+            for &(_, target) in &requests[begin..end] {
+                // SAFETY: Request groups partition `requests` by unique row ID, so each
+                // `target` output row is written by at most one thread.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr(),
+                        (output_base + target * weights) as *mut u8,
+                        weights,
+                    );
+                    if scales > 0 {
+                        std::ptr::copy_nonoverlapping(
+                            row.as_ptr().add(weights),
+                            (output_base + scale_base + target * scales) as *mut u8,
+                            scales,
+                        );
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Stage cached hits into coalesced per-lane destination buffers.
+///
+/// # Safety
+/// Every active lane in `lane_offsets` must have a valid `destinations[lane].0` weights buffer
+/// sized for `(lane_offsets[lane + 1] - lane_offsets[lane]) * weights` bytes, and when
+/// `scales > 0`, a valid `destinations[lane].1 == Some(ptr)` scales buffer sized for
+/// `(lane_offsets[lane + 1] - lane_offsets[lane]) * scales` bytes. Each `hits` source pointer
+/// must remain valid and immutable for `weights + scales` bytes while this call runs, and request
+/// groups must partition `requests` by unique row ID so destination rows are pairwise disjoint.
+unsafe fn copy_cached_hits_lanes(
+    hits: &[(usize, usize, usize)],
+    requests: &[(i64, usize)],
+    lane_offsets: &[usize],
+    destinations: [(usize, Option<usize>); MAX_COALESCED_LANES],
+    weights: usize,
+    scales: usize,
+) {
+    let row_bytes = weights + scales;
+    run_parallel_hit_copy(hits, |slice| {
+        for_each_prefetched_hit(slice, row_bytes, |cached_row, begin, end| {
+            let weights_row = &cached_row[..weights];
+            let scales_row = &cached_row[weights..];
+            for &(_, flat_row) in &requests[begin..end] {
+                let (lane, row_index) = locate_lane_row(lane_offsets, flat_row);
+                let (weights_base, scales_base) = destinations[lane];
+                // SAFETY: Caller guarantees each lane slice covers its row count and request
+                // groups partition `requests` by unique row ID, so every `(lane, row_index)`
+                // destination row is written by at most one thread.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        weights_row.as_ptr(),
+                        (weights_base + row_index * weights) as *mut u8,
+                        weights,
+                    );
+                    if scales > 0 {
+                        let scales_base = scales_base.expect("validated scale lane destination");
+                        std::ptr::copy_nonoverlapping(
+                            scales_row.as_ptr(),
+                            (scales_base + row_index * scales) as *mut u8,
+                            scales,
+                        );
+                    }
+                }
+            }
+        });
     });
 }
 
@@ -1766,6 +2126,55 @@ impl CachedReader {
         self.miss_ids.clear();
     }
 
+    fn record_lookup(&mut self, id: i64, hash: u64, begin: usize, end: usize) -> u64 {
+        if let Some(payload) = self.cache.get_hashed(id, hash) {
+            self.hit_groups
+                .push((payload.as_ptr() as usize, begin, end));
+            1
+        } else {
+            self.miss_ids.push(id);
+            self.miss_groups.push((begin, end));
+            0
+        }
+    }
+
+    /// Resolve unique runs in sorted `requests` into hit and miss groups while prefetching
+    /// candidate cache sets and updating cache usage counters in ascending ID order.
+    fn lookup_sorted_requests(&mut self) -> u64 {
+        let len = self.requests.len();
+        let mut ring = [(0i64, 0u64, 0usize, 0usize); LOOKUP_PREFETCH_DISTANCE];
+        let mut head = 0usize;
+        let mut pending = 0usize;
+        let mut hits = 0u64;
+        let mut begin = 0usize;
+        while begin < len {
+            let id = self.requests[begin].0;
+            let mut end = begin + 1;
+            while end < len && self.requests[end].0 == id {
+                end += 1;
+            }
+            let hash = RowCache::hash(id);
+            self.cache.prefetch_lookup(hash);
+            if pending == LOOKUP_PREFETCH_DISTANCE {
+                let (old_id, old_hash, old_begin, old_end) = ring[head];
+                head = (head + 1) % LOOKUP_PREFETCH_DISTANCE;
+                pending -= 1;
+                hits += self.record_lookup(old_id, old_hash, old_begin, old_end);
+            }
+            let tail = (head + pending) % LOOKUP_PREFETCH_DISTANCE;
+            ring[tail] = (id, hash, begin, end);
+            pending += 1;
+            begin = end;
+        }
+        while pending > 0 {
+            let (old_id, old_hash, old_begin, old_end) = ring[head];
+            head = (head + 1) % LOOKUP_PREFETCH_DISTANCE;
+            pending -= 1;
+            hits += self.record_lookup(old_id, old_hash, old_begin, old_end);
+        }
+        hits
+    }
+
     /// Populate `output` from cached hits and direct-I/O misses without inserting
     /// misses into the row cache yet. Returns `true` when [`Self::commit_misses`]
     /// must insert the fetched misses after the caller signals the consumer.
@@ -1799,21 +2208,7 @@ impl CachedReader {
             }
         }
         self.requests.sort_unstable_by_key(|&(id, _)| id);
-        let mut begin = 0;
-        let mut hits = 0;
-        while begin < self.requests.len() {
-            let id = self.requests[begin].0;
-            let end = begin + self.requests[begin..].partition_point(|&(next, _)| next == id);
-            if let Some(payload) = self.cache.get(id) {
-                hits += 1;
-                self.hit_groups
-                    .push((payload.as_ptr() as usize, begin, end));
-            } else {
-                self.miss_ids.push(id);
-                self.miss_groups.push((begin, end));
-            }
-            begin = end;
-        }
+        let hits = self.lookup_sorted_requests();
         copy_cached_hits(
             &self.hit_groups,
             &self.requests,
@@ -1930,40 +2325,27 @@ impl CachedReader {
             }
         }
         self.requests.sort_unstable_by_key(|&(id, _)| id);
-        let mut begin = 0;
-        let mut hits = 0u64;
-        while begin < self.requests.len() {
-            let id = self.requests[begin].0;
-            let end = begin + self.requests[begin..].partition_point(|&(next, _)| next == id);
-            if let Some(payload) = self.cache.get(id) {
-                hits += 1;
-                self.hit_groups
-                    .push((payload.as_ptr() as usize, begin, end));
-            } else {
-                self.miss_ids.push(id);
-                self.miss_groups.push((begin, end));
-            }
-            begin = end;
+        let hits = self.lookup_sorted_requests();
+        let mut destinations = [(0usize, None); MAX_COALESCED_LANES];
+        for (lane, output) in lane_outputs.iter_mut().enumerate() {
+            destinations[lane].0 = output.weights.as_mut_ptr() as usize;
+            destinations[lane].1 = output
+                .scales
+                .as_deref_mut()
+                .map(|scales| scales.as_mut_ptr() as usize);
         }
-        for (index, &(source, begin, end)) in self.hit_groups.iter().enumerate() {
-            if let Some(&(next_source, _, _)) = self.hit_groups.get(index + PREFETCH_DISTANCE) {
-                prefetch_read(next_source as *const u8);
-            }
-            // SAFETY: `source` addresses one immutable cached row of `weights + scales` bytes
-            // while no thread mutates `RowCache`.
-            let row_bytes =
-                unsafe { std::slice::from_raw_parts(source as *const u8, weights + scales) };
-            let w = &row_bytes[..weights];
-            let s = &row_bytes[weights..];
-            for &(_, flat_row) in &self.requests[begin..end] {
-                let (lane, row) = locate_lane_row(lane_offsets, flat_row);
-                lane_outputs[lane].weights[row * weights..(row + 1) * weights].copy_from_slice(w);
-                if scales > 0
-                    && let Some(dst_s) = lane_outputs[lane].scales.as_deref_mut()
-                {
-                    dst_s[row * scales..(row + 1) * scales].copy_from_slice(s);
-                }
-            }
+        // SAFETY: Validation above confirmed `lane_outputs` lengths match `lane_offsets` row
+        // counts and `scales.is_some()` whenever `scales > 0`; `RowCache` is not mutated during
+        // the copy and sorted `requests` groups partition destination `(lane, row)` slots.
+        unsafe {
+            copy_cached_hits_lanes(
+                &self.hit_groups,
+                &self.requests,
+                lane_offsets,
+                destinations,
+                weights,
+                scales,
+            );
         }
         self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
         self.disk
@@ -2016,12 +2398,28 @@ impl CachedReader {
         }
         let mut added = 0u64;
         let mut evicted = 0u64;
-        for (index, &id) in self.miss_ids.iter().enumerate() {
+        let mut upcoming = [(0i64, 0u64); LOOKUP_PREFETCH_DISTANCE];
+        for index in 0..count.min(LOOKUP_PREFETCH_DISTANCE) {
+            let id = self.miss_ids[index];
+            let hash = RowCache::hash(id);
+            self.cache.prefetch_sets(hash);
+            upcoming[index] = (id, hash);
+        }
+        for index in 0..count {
+            let slot = index % LOOKUP_PREFETCH_DISTANCE;
+            let (id, hash) = upcoming[slot];
+            let next_index = index + LOOKUP_PREFETCH_DISTANCE;
+            if next_index < count {
+                let next_id = self.miss_ids[next_index];
+                let next_hash = RowCache::hash(next_id);
+                self.cache.prefetch_sets(next_hash);
+                upcoming[slot] = (next_id, next_hash);
+            }
             let w = &self.miss_output[index * weights..(index + 1) * weights];
             let s = &self.miss_output
                 [count * weights + index * scales..count * weights + (index + 1) * scales];
             // Only complete successful disk gathers enter the immutable cache.
-            let inserted = self.cache.insert(id, w, s);
+            let inserted = self.cache.insert_hashed(id, hash, w, s);
             added += u64::from(inserted.added);
             evicted += u64::from(inserted.evicted);
         }
@@ -2625,7 +3023,7 @@ impl GatherPool {
 }
 
 #[inline(always)]
-unsafe fn prefetch_row(base: *const u8, row_bytes: usize, id: i64) {
+unsafe fn prefetch_id_row(base: *const u8, row_bytes: usize, id: i64) {
     if id >= 0 {
         let ptr = unsafe { base.add(id as usize * row_bytes) };
         if row_bytes == 256 {
@@ -2634,11 +3032,7 @@ unsafe fn prefetch_row(base: *const u8, row_bytes: usize, id: i64) {
             prefetch_read(unsafe { ptr.add(128) });
             prefetch_read(unsafe { ptr.add(192) });
         } else {
-            let mut offset = 0;
-            while offset < row_bytes {
-                prefetch_read(unsafe { ptr.add(offset) });
-                offset += 64;
-            }
+            prefetch_row(ptr, row_bytes);
         }
     }
 }
@@ -2648,12 +3042,12 @@ fn copy_rows(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
     let prefetch_init = ids.len().min(PREFETCH_DISTANCE);
     for &id in &ids[..prefetch_init] {
         // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
-        unsafe { prefetch_row(base, row_bytes, id) };
+        unsafe { prefetch_id_row(base, row_bytes, id) };
     }
     for (row, &id) in ids.iter().enumerate() {
         if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
             // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
-            unsafe { prefetch_row(base, row_bytes, next_id) };
+            unsafe { prefetch_id_row(base, row_bytes, next_id) };
         }
         let target = &mut output[row * row_bytes..(row + 1) * row_bytes];
         if id < 0 {
@@ -2680,16 +3074,16 @@ fn copy_rows_fused(
     for &id in &ids[..prefetch_init] {
         // SAFETY: Every nonnegative ID in `ids` was validated against both plane extents.
         unsafe {
-            prefetch_row(w_base, weight_row_bytes, id);
-            prefetch_row(s_base, scale_row_bytes, id);
+            prefetch_id_row(w_base, weight_row_bytes, id);
+            prefetch_id_row(s_base, scale_row_bytes, id);
         }
     }
     for (row, &id) in ids.iter().enumerate() {
         if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
             // SAFETY: Every nonnegative ID in `ids` was validated against both plane extents.
             unsafe {
-                prefetch_row(w_base, weight_row_bytes, next_id);
-                prefetch_row(s_base, scale_row_bytes, next_id);
+                prefetch_id_row(w_base, weight_row_bytes, next_id);
+                prefetch_id_row(s_base, scale_row_bytes, next_id);
             }
         }
         let w_target = &mut out_weights[row * weight_row_bytes..(row + 1) * weight_row_bytes];
@@ -2881,12 +3275,14 @@ impl Reader {
             stats,
             workers,
             resident_scales,
-            DEPTH,
+            DEFAULT_DISK_DEPTH,
             ThpAdvice::Default,
             MAX_LOAD_READERS,
             None,
             None,
             None,
+            None,
+            #[cfg(target_os = "linux")]
             None,
         )
     }
@@ -2920,6 +3316,8 @@ impl Reader {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
     }
 
@@ -2939,6 +3337,7 @@ impl Reader {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
     ) -> Result<Self> {
         Self::from_files_impl(
             files,
@@ -2949,13 +3348,15 @@ impl Reader {
             stats,
             workers,
             resident_scales,
-            DEPTH,
+            DEFAULT_DISK_DEPTH,
             thp,
             load_readers,
             budget,
             progress_phase,
             progress_bytes,
             cancel,
+            #[cfg(target_os = "linux")]
+            sharing,
         )
     }
 
@@ -2976,6 +3377,7 @@ impl Reader {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
     ) -> Result<Self> {
         if resident && !matches!(row_cache, RowCacheInit::Disabled) {
             return Err("embedding row cache requires disk table storage".into());
@@ -2993,38 +3395,69 @@ impl Reader {
                 // Load weights and scales planes concurrently while respecting the shared
                 // aggregate loader concurrency budget.
                 let plane_readers = (load_readers / 2).max(1);
-                let (weights, scales) =
-                    std::thread::scope(|scope| -> Result<(Resident, Resident)> {
-                        let scale_handle = std::thread::Builder::new()
-                            .name("flare-table-scales".into())
-                            .spawn_scoped(scope, move || {
-                                Resident::load_plane_cancel(
-                                    files,
-                                    scale_plane,
-                                    thp,
-                                    plane_readers,
-                                    budget,
-                                    progress_phase,
-                                    progress_bytes,
-                                    cancel,
-                                )
-                            })
-                            .map_err(|e| format!("start resident Engram scales loader: {e}"))?;
-                        let weights = Resident::load_plane_cancel(
+                let local_cancel = std::sync::atomic::AtomicBool::new(false);
+                let cancel = cancel.unwrap_or(&local_cancel);
+                let first_failure = std::sync::OnceLock::new();
+                let load_plane = |plane: &Plane, name| {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Resident::load_plane_cancel(
                             files,
-                            &planes.weights,
+                            plane,
                             thp,
                             plane_readers,
                             budget,
                             progress_phase,
                             progress_bytes,
-                            cancel,
-                        );
-                        let scales = scale_handle
-                            .join()
-                            .map_err(|_| "resident Engram scales loader panicked")?;
+                            Some(cancel),
+                            #[cfg(target_os = "linux")]
+                            sharing,
+                        )
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(format!("resident Engram {name} loader panicked").into())
+                    });
+                    if result.is_err() {
+                        first_failure.get_or_init(|| name);
+                        cancel.store(true, Ordering::Release);
+                    }
+                    result
+                };
+                let (weights, scales) = std::thread::scope(|scope| -> Result<_> {
+                    let scale_handle = std::thread::Builder::new()
+                        .name("flare-table-scales".into())
+                        .spawn_scoped(scope, || load_plane(scale_plane, "scales"))
+                        .map_err(|e| {
+                            // A spawn failure must cancel the weights plane
+                            // and every sibling loader before the scope joins.
+                            cancel.store(true, Ordering::Release);
+                            format!("start resident Engram scales loader: {e}")
+                        })?;
+                    let weights = load_plane(&planes.weights, "weights");
+                    let scales = scale_handle
+                        .join()
+                        .map_err(|_| "resident Engram scales loader panicked")?;
+                    // Report the originating failure rather than a sibling
+                    // interrupted by its cancellation; the plane that failed on
+                    // its own merits is the origin, with first registration as
+                    // the tie-breaker when both failed independently.
+                    let self_failed = |result: &Result<Resident>| {
+                        result
+                            .as_ref()
+                            .err()
+                            .is_some_and(|error| !is_load_cancelled(error))
+                    };
+                    let report_scales = if self_failed(&scales) != self_failed(&weights) {
+                        self_failed(&scales)
+                    } else {
+                        first_failure.get() == Some(&"scales")
+                    };
+                    if report_scales {
+                        let scales = scales?;
+                        Ok((weights?, scales))
+                    } else {
                         Ok((weights?, scales?))
-                    })?;
+                    }
+                })?;
                 Data::Ram(Arc::new(weights), Some(Arc::new(scales)))
             } else {
                 let weights = Resident::load_plane_cancel(
@@ -3036,7 +3469,18 @@ impl Reader {
                     progress_phase,
                     progress_bytes,
                     cancel,
-                )?;
+                    #[cfg(target_os = "linux")]
+                    sharing,
+                )
+                .map_err(|error| {
+                    // A weights-only table must cancel sibling tables and rank
+                    // groups as soon as it fails, not only when its handle is
+                    // joined by the coordinator.
+                    if let Some(flag) = cancel {
+                        flag.store(true, Ordering::Release);
+                    }
+                    error
+                })?;
                 Data::Ram(Arc::new(weights), None)
             }
         } else {
@@ -3053,6 +3497,8 @@ impl Reader {
                         progress_phase,
                         progress_bytes,
                         cancel,
+                        #[cfg(target_os = "linux")]
+                        None,
                     )?);
                     stats.resident_scale_bytes.fetch_add(
                         scale_plane.resident_bytes()? as u64,
@@ -3140,6 +3586,29 @@ impl Reader {
 
     pub(super) fn has_row_cache(&self) -> bool {
         matches!(self.data, Data::Cached(_))
+    }
+
+    pub(super) fn row_cache_bytes(&self) -> u64 {
+        match &self.data {
+            Data::Cached(cached) => cached.cache.bytes() as u64,
+            Data::Ram(_, _) | Data::Disk(_) => 0,
+        }
+    }
+
+    pub(super) fn has_resident_disk_scales(&self) -> bool {
+        match &self.data {
+            Data::Disk(disk) => disk.resident_scales.is_some(),
+            Data::Cached(cached) => cached.disk.resident_scales.is_some(),
+            Data::Ram(_, _) => false,
+        }
+    }
+
+    pub(super) fn disk_workers(&self) -> usize {
+        match &self.data {
+            Data::Disk(disk) => disk.workers(),
+            Data::Cached(cached) => cached.disk.workers(),
+            Data::Ram(_, _) => 0,
+        }
     }
 
     pub(super) fn resident(
@@ -3595,6 +4064,497 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preferred_load_error_prefers_real_failures_over_cancellation() {
+        use super::preferred_load_error;
+        let cancelled: crate::Error = LOAD_CANCELLED.into();
+        let disk: crate::Error = "resident Engram read at 0: Input/output error".into();
+        let mut first: Option<crate::Error> = None;
+        preferred_load_error(&mut first, cancelled);
+        preferred_load_error(&mut first, disk.clone());
+        assert_eq!(
+            first.unwrap().to_string(),
+            "resident Engram read at 0: Input/output error"
+        );
+        let mut first: Option<crate::Error> = None;
+        preferred_load_error(&mut first, disk);
+        preferred_load_error(&mut first, LOAD_CANCELLED.into());
+        assert_eq!(
+            first.unwrap().to_string(),
+            "resident Engram read at 0: Input/output error"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod shared_process {
+        use super::*;
+        use std::{
+            io::Read,
+            os::unix::{
+                fs::{DirBuilderExt, MetadataExt},
+                net::UnixListener,
+            },
+            process::{Child, Command, Stdio},
+            time::{Duration, Instant, SystemTime},
+        };
+
+        // These variables select a child test harness role. Serving never reads them.
+        const CHILD_DIRECTORY: &str = "FLARE_TEST_SHARED_EMBEDDING_DIRECTORY";
+        const CHILD_ID: &str = "FLARE_TEST_SHARED_EMBEDDING_CHILD";
+        const TIMEOUT: Duration = Duration::from_secs(15);
+
+        struct Fixture {
+            path: std::path::PathBuf,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let timestamp = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let path =
+                    Path::new("/tmp").join(format!("fl-{:x}-{timestamp:x}", std::process::id()));
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .unwrap();
+                let mut bytes = vec![42; 2 * BLOCK];
+                bytes[BLOCK..].fill(17);
+                std::fs::write(path.join("core"), bytes).unwrap();
+                Self { path }
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn inputs(path: &Path) -> (Vec<Arc<File>>, Planes, super::super::super::SharedResident) {
+            let files = vec![Arc::new(File::open(path.join("core")).unwrap())];
+            let planes = Planes::two(
+                Plane::single(0, 0, 32, 8),
+                Plane::single(0, BLOCK as u64, 16, 4),
+            );
+            let sharing = super::super::super::SharedResident::new(path, [37; 32]).unwrap();
+            (files, planes, sharing)
+        }
+
+        fn load(path: &Path) -> (Reader, String) {
+            let (files, planes, sharing) = inputs(path);
+            let mut reader = Reader::from_files_with_progress_cancel(
+                &files,
+                &planes,
+                true,
+                RowCacheInit::Disabled,
+                3,
+                Arc::default(),
+                1,
+                false,
+                ThpAdvice::Default,
+                2,
+                None,
+                None,
+                None,
+                None,
+                Some(&sharing),
+            )
+            .unwrap();
+            let mut bytes = [0; 24];
+            reader.gather(&planes, &[0, 2], &mut bytes).unwrap();
+            assert_eq!(&bytes[..16], &[42; 16]);
+            assert_eq!(&bytes[16..], &[17; 8]);
+            let Data::Ram(weights, Some(scales)) = &reader.data else {
+                panic!("expected resident weight and scale planes");
+            };
+            let identity = [weights, scales].map(|plane| {
+                let metadata = plane
+                    .file
+                    .as_ref()
+                    .expect("memfd-backed plane")
+                    .metadata()
+                    .unwrap();
+                (metadata.dev(), metadata.ino())
+            });
+            assert_ne!(identity[0], identity[1]);
+            (reader, format!("{identity:?}"))
+        }
+
+        fn start(path: &Path, id: &str) -> Child {
+            let name = concat!(
+                module_path!(),
+                "::independent_replicas_share_after_publisher_exit"
+            )
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .unwrap();
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD_DIRECTORY, path)
+                .env(CHILD_ID, id)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        }
+
+        fn ready(path: &Path, id: &str, child: &mut Child) -> String {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                match std::fs::read_to_string(path.join(id)) {
+                    Ok(identity) => return identity,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("read replica result: {error}"),
+                }
+                assert!(child.try_wait().unwrap().is_none(), "replica {id} exited");
+                assert!(Instant::now() < deadline, "replica {id} did not attach");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[derive(Default)]
+        struct ObservedReplicas {
+            generations: Vec<String>,
+            mapped: [usize; 3],
+        }
+
+        impl ObservedReplicas {
+            fn transition(&mut self, replica: usize, identity: Option<&str>) {
+                let before = self.projection();
+                let action = if let Some(identity) = identity {
+                    let generation = self.generations.iter().position(|known| known == identity);
+                    self.mapped[replica] = if let Some(index) = generation {
+                        index + 1
+                    } else {
+                        self.generations.push(identity.to_owned());
+                        self.generations.len()
+                    };
+                    1
+                } else {
+                    self.mapped[replica] = 0;
+                    2
+                };
+                println!(
+                    "SHARED_RESIDENT_EDGE [{before:?}, [{action}, {}, 0], {:?}]",
+                    replica + 1,
+                    self.projection()
+                );
+            }
+
+            fn projection(&self) -> [usize; 4] {
+                let [first, second, replacement] = self.mapped;
+                [self.generations.len(), first, second, replacement]
+            }
+        }
+
+        #[test]
+        fn independent_replicas_share_after_publisher_exit() {
+            if let Some(path) = std::env::var_os(CHILD_DIRECTORY) {
+                let path = Path::new(&path);
+                let id = std::env::var(CHILD_ID).unwrap();
+                let deadline = Instant::now() + TIMEOUT;
+                while !path.join("start").exists() {
+                    assert!(Instant::now() < deadline, "missing replica start signal");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let (reader, identity) = load(path);
+                let result = path.join(format!("{id}.tmp"));
+                std::fs::write(&result, identity).unwrap();
+                std::fs::rename(result, path.join(id)).unwrap();
+                let _ = std::io::stdin().read(&mut [0]);
+                drop(reader);
+                return;
+            }
+
+            let fixture = Fixture::new();
+            let mut observed = ObservedReplicas::default();
+            let mut first = start(&fixture.path, "first");
+            std::fs::write(fixture.path.join("start"), []).unwrap();
+            let identity = ready(&fixture.path, "first", &mut first);
+            observed.transition(0, Some(&identity));
+            let mut second = start(&fixture.path, "second");
+            let second_identity = ready(&fixture.path, "second", &mut second);
+            observed.transition(1, Some(&second_identity));
+            assert_eq!(identity, second_identity);
+
+            first.kill().unwrap();
+            assert!(!first.wait().unwrap().success());
+            observed.transition(0, None);
+            let mut replacement = start(&fixture.path, "replacement");
+            let replacement_identity = ready(&fixture.path, "replacement", &mut replacement);
+            observed.transition(2, Some(&replacement_identity));
+            assert_eq!(identity, replacement_identity);
+            assert!(second.try_wait().unwrap().is_none());
+            drop(replacement.stdin.take());
+            assert!(replacement.wait().unwrap().success());
+            observed.transition(2, None);
+            drop(second.stdin.take());
+            assert!(second.wait().unwrap().success());
+            observed.transition(1, None);
+        }
+
+        #[test]
+        fn concurrent_cold_replicas_share_both_planes() {
+            let fixture = Fixture::new();
+            let mut first = start(&fixture.path, "first");
+            let mut second = start(&fixture.path, "second");
+            std::fs::write(fixture.path.join("start"), []).unwrap();
+            let identity = ready(&fixture.path, "first", &mut first);
+            assert_eq!(identity, ready(&fixture.path, "second", &mut second));
+
+            drop(first.stdin.take());
+            drop(second.stdin.take());
+            assert!(first.wait().unwrap().success());
+            assert!(second.wait().unwrap().success());
+        }
+
+        #[test]
+        fn stalled_peer_allows_reuse_but_never_a_duplicate_table() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            // The unresponsive socket sorts before real publishers.
+            let stalled = UnixListener::bind(directory.path().join("0.sock")).unwrap();
+            assert!(matches!(directory.discover(None), Err(error) if
+                matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)));
+            drop(directory);
+            drop(stalled);
+
+            let (owner, identity) = load(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            let stalled = UnixListener::bind(directory.path().join("0.sock")).unwrap();
+            drop(directory);
+            let (_follower, follower_identity) = load(&fixture.path);
+            assert_eq!(follower_identity, identity);
+            drop((stalled, owner));
+        }
+
+        #[test]
+        fn peer_exit_during_descriptor_exchange_allows_population() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            let path = directory.path().join("departing.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    drop(listener);
+                    drop(stream);
+                });
+                assert!(directory.discover(None).unwrap().is_none());
+            });
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn unsealed_published_plane_is_rejected() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            // Publish an unsealed file of exactly the plane's resident extent
+            // so the seal check is the only rejection reason: a mutation that
+            // bypasses the guard must be caught by the guard itself, not by
+            // the extent validation that follows it.
+            let unsealed = File::create(fixture.path.join("unsealed-plane")).unwrap();
+            unsealed
+                .set_len(planes.weights.resident_bytes().unwrap() as u64)
+                .unwrap();
+            let _bad_publication = directory.publish(&unsealed).unwrap();
+            drop(directory);
+            let result = Reader::from_files_with_progress_cancel(
+                &files,
+                &planes,
+                true,
+                RowCacheInit::Disabled,
+                3,
+                Arc::default(),
+                1,
+                false,
+                ThpAdvice::Default,
+                2,
+                None,
+                None,
+                None,
+                None,
+                Some(&sharing),
+            );
+            assert!(
+                matches!(result, Err(error) if error.to_string().contains("immutable size and contents")),
+                "shared descriptor must be rejected by the immutable seal check"
+            );
+        }
+
+        #[test]
+        fn partially_sealed_published_plane_is_rejected() {
+            use std::os::fd::FromRawFd;
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let directory = sharing.plane(&files, &planes.weights, None).unwrap();
+            // A memfd sealed with everything except F_SEAL_WRITE: fcntl
+            // F_GET_SEALS succeeds, so this rejection can only come from the
+            // seal-bit arm rather than the fcntl-error arm that the unsealed
+            // publication exercises.
+            let descriptor = unsafe {
+                libc::memfd_create(
+                    c"helios-partial-seal-test".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            assert!(descriptor >= 0);
+            let partial = unsafe { File::from_raw_fd(descriptor) };
+            partial
+                .set_len(planes.weights.resident_bytes().unwrap() as u64)
+                .unwrap();
+            const PARTIAL_SEALS: i32 = libc::F_SEAL_FUTURE_WRITE
+                | libc::F_SEAL_GROW
+                | libc::F_SEAL_SHRINK
+                | libc::F_SEAL_SEAL;
+            assert_eq!(
+                unsafe { libc::fcntl(partial.as_raw_fd(), libc::F_ADD_SEALS, PARTIAL_SEALS) },
+                0
+            );
+            let seals = unsafe { libc::fcntl(partial.as_raw_fd(), libc::F_GET_SEALS) };
+            assert!(
+                seals >= 0 && seals & RESIDENT_SEALS != RESIDENT_SEALS,
+                "partial seals: {seals:#b}"
+            );
+            let _bad_publication = directory.publish(&partial).unwrap();
+            drop(directory);
+            let result = Reader::from_files_with_progress_cancel(
+                &files,
+                &planes,
+                true,
+                RowCacheInit::Disabled,
+                3,
+                Arc::default(),
+                1,
+                false,
+                ThpAdvice::Default,
+                2,
+                None,
+                None,
+                None,
+                None,
+                Some(&sharing),
+            );
+            assert!(
+                matches!(result, Err(error) if error.to_string().contains("immutable size and contents")),
+                "partially sealed descriptor must be rejected by the seal-bit check"
+            );
+        }
+
+        #[test]
+        fn plane_failure_cancels_the_sibling_population_lock() {
+            for fail_weights in [true, false] {
+                let fixture = Fixture::new();
+                let (files, planes, sharing) = inputs(&fixture.path);
+                let mut table_planes = [&planes.weights, planes.scales.as_ref().unwrap()];
+                if !fail_weights {
+                    table_planes.swap(0, 1);
+                }
+                let [failing, waiting] = table_planes;
+                let directory = sharing.plane(&files, failing, None).unwrap();
+                let _unsealed = directory.publish(&files[0]).unwrap();
+                drop(directory);
+                let waiting_lock = sharing.plane(&files, waiting, None).unwrap();
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let expired = std::sync::atomic::AtomicBool::new(false);
+                let (done, completion) = std::sync::mpsc::channel();
+                std::thread::scope(|scope| {
+                    let expired = &expired;
+                    let cancel = &cancel;
+                    scope.spawn(move || {
+                        if completion.recv_timeout(TIMEOUT).is_err() {
+                            expired.store(true, Ordering::Release);
+                            cancel.store(true, Ordering::Release);
+                        }
+                    });
+                    let result = Reader::from_files_with_progress_cancel(
+                        &files,
+                        &planes,
+                        true,
+                        RowCacheInit::Disabled,
+                        3,
+                        Arc::default(),
+                        1,
+                        false,
+                        ThpAdvice::Default,
+                        2,
+                        None,
+                        None,
+                        None,
+                        Some(cancel),
+                        Some(&sharing),
+                    );
+                    done.send(()).unwrap();
+                    assert!(matches!(result, Err(error) if
+                        error.to_string().contains("immutable size and contents")));
+                });
+                assert!(
+                    !expired.load(Ordering::Acquire),
+                    "sibling did not release promptly"
+                );
+                drop(waiting_lock);
+            }
+        }
+
+        #[test]
+        fn shared_read_only_mappings_preserve_thp_advice() {
+            let fixture = Fixture::new();
+            let (files, planes, sharing) = inputs(&fixture.path);
+            let load = |advice| {
+                Resident::load_plane_cancel(
+                    &files,
+                    &planes.weights,
+                    advice,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&sharing),
+                )
+                .unwrap()
+            };
+            let publisher = load(ThpAdvice::Huge);
+            let follower = load(ThpAdvice::NoHuge);
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            for (resident, flag) in [(&publisher, "hg"), (&follower, "nh")] {
+                let address = resident.storage.address;
+                let flags = smaps
+                    .lines()
+                    .skip_while(|line| {
+                        line.split_once('-')
+                            .and_then(|(start, _)| usize::from_str_radix(start, 16).ok())
+                            != Some(address)
+                    })
+                    .find_map(|line| line.strip_prefix("VmFlags:"))
+                    .unwrap();
+                assert!(
+                    flags.split_whitespace().any(|entry| entry == flag),
+                    "{flags}"
+                );
+            }
+            assert_eq!(
+                publisher
+                    .file
+                    .as_ref()
+                    .expect("memfd-backed plane")
+                    .metadata()
+                    .unwrap()
+                    .ino(),
+                follower
+                    .file
+                    .as_ref()
+                    .expect("memfd-backed plane")
+                    .metadata()
+                    .unwrap()
+                    .ino()
+            );
+        }
+    }
+
     use super::*;
     use std::fs::OpenOptions;
 
@@ -4227,7 +5187,7 @@ mod tests {
         let files = [Arc::new(open_file(&path).unwrap())];
         for workers in [1, 2, 4, 8] {
             let stats = Arc::new(Stats::default());
-            let mut reader = Reader::from_files(
+            let mut reader = Reader::from_files_with_depth(
                 &files,
                 &planes,
                 false,
@@ -4236,6 +5196,7 @@ mod tests {
                 stats.clone(),
                 workers,
                 false,
+                16,
             )
             .unwrap();
             let mut actual = vec![0xA5u8; expected.len()];
@@ -4872,6 +5833,8 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap();
         assert!(
@@ -4935,6 +5898,8 @@ mod tests {
                 None,
                 None,
                 None,
+                #[cfg(target_os = "linux")]
+                None,
             )
             .unwrap();
             assert!(private.descriptor().is_none());
@@ -4993,5 +5958,432 @@ mod tests {
     fn anonymous_resident_mapping_rejects_zero_and_overflow_lengths() {
         assert!(ResidentMapping::anonymous(0, ThpAdvice::Default).is_err());
         assert!(ResidentMapping::anonymous(usize::MAX, ThpAdvice::Default).is_err());
+    }
+
+    fn cached_reader_without_disk(
+        planes: &Planes,
+        cache_budget: usize,
+        max_rows: usize,
+    ) -> CachedReader {
+        CachedReader::new(
+            DiskReader::test_stub(Arc::<Stats>::default()),
+            planes,
+            cache_budget,
+            max_rows,
+        )
+        .unwrap()
+    }
+
+    fn staged_row_bytes(planes: &Planes, id: i64) -> (Vec<u8>, Vec<u8>) {
+        let weights: Vec<u8> = (0..planes.weights.row_bytes)
+            .map(|index| (id as u8).wrapping_add((index * 31) as u8))
+            .collect();
+        let scales: Vec<u8> = planes
+            .scales
+            .as_ref()
+            .map(|plane| {
+                (0..plane.row_bytes)
+                    .map(|index| (id as u8).wrapping_add((index * 17 + 5) as u8))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (weights, scales)
+    }
+
+    fn expected_lookup_groups(
+        requests: &[(i64, usize)],
+        is_hit: impl Fn(i64) -> bool,
+    ) -> (Vec<(usize, usize)>, Vec<i64>, Vec<(usize, usize)>) {
+        let mut hit_groups = Vec::new();
+        let mut miss_ids = Vec::new();
+        let mut miss_groups = Vec::new();
+        let mut begin = 0usize;
+        while begin < requests.len() {
+            let id = requests[begin].0;
+            let mut end = begin + 1;
+            while end < requests.len() && requests[end].0 == id {
+                end += 1;
+            }
+            if is_hit(id) {
+                hit_groups.push((begin, end));
+            } else {
+                miss_ids.push(id);
+                miss_groups.push((begin, end));
+            }
+            begin = end;
+        }
+        (hit_groups, miss_ids, miss_groups)
+    }
+
+    #[test]
+    fn lookup_sorted_requests_preserves_ring_grouping_and_staging() {
+        let weights_row_bytes = 8usize;
+        let scales_row_bytes = 4usize;
+        let rows = 1024usize;
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * weights_row_bytes, weights_row_bytes),
+            Plane::single(1, 0, rows * scales_row_bytes, scales_row_bytes),
+        );
+        let weights = planes.weights.row_bytes;
+        let scales = planes.scale_row_bytes();
+        let mut cached = cached_reader_without_disk(&planes, 4 << 20, 1024);
+        for id in (0i64..512).step_by(2) {
+            let (w, s) = staged_row_bytes(&planes, id);
+            let inserted = cached.cache.insert_advisory(id, &w, &s);
+            assert!(inserted.added && !inserted.evicted);
+        }
+        for unique_count in [0usize, 1, 15, 16, 17, 100] {
+            cached.requests.clear();
+            cached.miss_ids.clear();
+            cached.miss_groups.clear();
+            cached.hit_groups.clear();
+            let mut next_row = 0usize;
+            for id in 0..unique_count as i64 {
+                for _ in 0..1 + (id as usize % 3) {
+                    cached.requests.push((id, next_row));
+                    next_row += 1;
+                }
+            }
+            cached.requests.sort_unstable_by_key(|&(id, _)| id);
+            let (expected_hits, expected_miss_ids, expected_miss_groups) =
+                expected_lookup_groups(&cached.requests, |id| id % 2 == 0);
+            let hits = cached.lookup_sorted_requests();
+            assert_eq!(hits, expected_hits.len() as u64);
+            assert_eq!(cached.hit_groups.len(), expected_hits.len());
+            assert_eq!(cached.miss_ids, expected_miss_ids);
+            assert_eq!(cached.miss_groups, expected_miss_groups);
+            for (actual, expected) in cached.hit_groups.iter().zip(&expected_hits) {
+                assert_eq!((actual.1, actual.2), *expected);
+                assert_ne!(actual.0, 0);
+            }
+            let total_rows = cached.requests.len();
+            let mut output = vec![0xA5u8; total_rows * (weights + scales)];
+            copy_cached_hits(
+                &cached.hit_groups,
+                &cached.requests,
+                &mut output,
+                weights,
+                scales,
+                total_rows,
+            );
+            let scale_base = total_rows * weights;
+            let mut expected_output = vec![0xA5u8; output.len()];
+            for &(id, row) in &cached.requests {
+                if id % 2 == 0 {
+                    let (w, s) = staged_row_bytes(&planes, id);
+                    expected_output[row * weights..(row + 1) * weights].copy_from_slice(&w);
+                    expected_output[scale_base + row * scales..scale_base + (row + 1) * scales]
+                        .copy_from_slice(&s);
+                }
+            }
+            assert_eq!(
+                output, expected_output,
+                "single-lane staging mismatch for {unique_count} unique IDs"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_misses_prefetches_and_inserts_hashed_rows_in_order() {
+        let weights_row_bytes = 8usize;
+        let scales_row_bytes = 4usize;
+        let rows = 4300usize;
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * weights_row_bytes, weights_row_bytes),
+            Plane::single(1, 0, rows * scales_row_bytes, scales_row_bytes),
+        );
+        let weights = planes.weights.row_bytes;
+        let scales = planes.scale_row_bytes();
+        let mut cached = cached_reader_without_disk(&planes, 4 << 20, 512);
+        for count in [1usize, 15, 16, 17, 40] {
+            cached.requests.clear();
+            cached.miss_ids.clear();
+            cached.miss_groups.clear();
+            cached.hit_groups.clear();
+            let ids: Vec<i64> = (0..count as i64)
+                .map(|id| id * 7 + count as i64 * 100)
+                .collect();
+            cached.miss_ids.extend_from_slice(&ids);
+            for (index, &id) in ids.iter().enumerate() {
+                let (w, s) = staged_row_bytes(&planes, id);
+                cached.miss_output[index * weights..(index + 1) * weights].copy_from_slice(&w);
+                cached.miss_output
+                    [count * weights + index * scales..count * weights + (index + 1) * scales]
+                    .copy_from_slice(&s);
+            }
+            cached.pending_commit = Some([weights, scales]);
+            cached.commit_misses();
+            assert!(cached.miss_ids.is_empty());
+            for &id in &ids {
+                let (w, s) = staged_row_bytes(&planes, id);
+                let mut expected = w;
+                expected.extend_from_slice(&s);
+                assert_eq!(cached.cache.get(id), Some(expected.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn cached_reader_parallel_multi_lane_hits_cover_scales_padding_empty_lane_and_single_plane() {
+        // 1. Two-plane (weights + scales) gather above PARALLEL_GATHER_MIN_ROWS across three
+        //    lanes, including an empty lane, cross-lane duplicates, and `-1` padding rows.
+        let weights = 64usize;
+        let scales = 8usize;
+        let plane_rows = 16_384usize;
+        let planes = Planes::two(
+            Plane::single(0, 0, plane_rows * weights, weights),
+            Plane::single(1, 0, plane_rows * scales, scales),
+        );
+        let unique_rows = PARALLEL_GATHER_MIN_ROWS + 512;
+        let mut reader = Reader {
+            data: Data::Cached(Box::new(cached_reader_without_disk(
+                &planes,
+                4 << 20,
+                unique_rows * 2,
+            ))),
+            stats: Arc::default(),
+            gather_threads: 4,
+            priority_layer: 0,
+            preemptible: false,
+        };
+        if let Data::Cached(cached) = &mut reader.data {
+            for id in 0..unique_rows as i64 {
+                let (w, s) = staged_row_bytes(&planes, id);
+                let inserted = cached.cache.insert_advisory(id, &w, &s);
+                assert!(inserted.added && !inserted.evicted);
+            }
+        }
+        let mut lane0_ids: Vec<i64> = (0..unique_rows as i64).step_by(2).collect();
+        lane0_ids.push(-1);
+        lane0_ids.push(0);
+        let lane1_ids: Vec<i64> = Vec::new();
+        let mut lane2_ids: Vec<i64> = (1..unique_rows as i64).step_by(2).collect();
+        lane2_ids.push(0);
+        lane2_ids.push(-1);
+        let mut lane0_w = vec![0xA5u8; lane0_ids.len() * weights];
+        let mut lane0_s = vec![0xA5u8; lane0_ids.len() * scales];
+        let mut lane1_w = Vec::new();
+        let mut lane1_s = Vec::new();
+        let mut lane2_w = vec![0xA5u8; lane2_ids.len() * weights];
+        let mut lane2_s = vec![0xA5u8; lane2_ids.len() * scales];
+        let pending = {
+            let lane_ids: [&[i64]; 3] = [&lane0_ids, &lane1_ids, &lane2_ids];
+            let mut lane_outputs = [
+                LaneOutput {
+                    weights: &mut lane0_w,
+                    scales: Some(&mut lane0_s),
+                },
+                LaneOutput {
+                    weights: &mut lane1_w,
+                    scales: Some(&mut lane1_s),
+                },
+                LaneOutput {
+                    weights: &mut lane2_w,
+                    scales: Some(&mut lane2_s),
+                },
+            ];
+            reader
+                .gather_batch_into_lanes(&planes, &lane_ids, &mut lane_outputs, 1)
+                .unwrap()
+        };
+        assert!(!pending);
+        for (ids, got_w, got_s) in [
+            (&lane0_ids, &lane0_w, &lane0_s),
+            (&lane1_ids, &lane1_w, &lane1_s),
+            (&lane2_ids, &lane2_w, &lane2_s),
+        ] {
+            for (row_idx, &id) in ids.iter().enumerate() {
+                let got_w_row = &got_w[row_idx * weights..(row_idx + 1) * weights];
+                let got_s_row = &got_s[row_idx * scales..(row_idx + 1) * scales];
+                if id < 0 {
+                    assert!(got_w_row.iter().all(|&b| b == 0));
+                    assert!(got_s_row.iter().all(|&b| b == 0));
+                } else {
+                    let (exp_w, exp_s) = staged_row_bytes(&planes, id);
+                    assert_eq!(got_w_row, exp_w.as_slice());
+                    assert_eq!(got_s_row, exp_s.as_slice());
+                }
+            }
+        }
+
+        // 2. Single-plane (`scales: None`) gather above PARALLEL_GATHER_MIN_ROWS.
+        let single_planes = Planes::single(Plane::single(0, 0, plane_rows * weights, weights));
+        let mut single_reader = Reader {
+            data: Data::Cached(Box::new(cached_reader_without_disk(
+                &single_planes,
+                4 << 20,
+                unique_rows * 2,
+            ))),
+            stats: Arc::default(),
+            gather_threads: 4,
+            priority_layer: 0,
+            preemptible: false,
+        };
+        if let Data::Cached(cached) = &mut single_reader.data {
+            for id in 0..unique_rows as i64 {
+                let (w, s) = staged_row_bytes(&single_planes, id);
+                assert!(s.is_empty());
+                let inserted = cached.cache.insert_advisory(id, &w, &[]);
+                assert!(inserted.added && !inserted.evicted);
+            }
+        }
+        let mut s_lane0_w = vec![0xA5u8; lane0_ids.len() * weights];
+        let mut s_lane2_w = vec![0xA5u8; lane2_ids.len() * weights];
+        let pending = {
+            let lane_ids: [&[i64]; 2] = [&lane0_ids, &lane2_ids];
+            let mut lane_outputs = [
+                LaneOutput {
+                    weights: &mut s_lane0_w,
+                    scales: None,
+                },
+                LaneOutput {
+                    weights: &mut s_lane2_w,
+                    scales: None,
+                },
+            ];
+            single_reader
+                .gather_batch_into_lanes(&single_planes, &lane_ids, &mut lane_outputs, 2)
+                .unwrap()
+        };
+        assert!(!pending);
+        for (ids, got_w) in [(&lane0_ids, &s_lane0_w), (&lane2_ids, &s_lane2_w)] {
+            for (row_idx, &id) in ids.iter().enumerate() {
+                let got_w_row = &got_w[row_idx * weights..(row_idx + 1) * weights];
+                if id < 0 {
+                    assert!(got_w_row.iter().all(|&b| b == 0));
+                } else {
+                    let (exp_w, _) = staged_row_bytes(&single_planes, id);
+                    assert_eq!(got_w_row, exp_w.as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn benchmark_sorted_row_cache_lookup_and_hit_copy() {
+        const ITERATIONS: usize = 16;
+        const POPULATED_ROWS: usize = 1_500_000;
+        const ROWS: usize = 65_536;
+        const WEIGHT_BYTES: usize = 256;
+        const SCALE_BYTES: usize = 8;
+        const ROW_BYTES: usize = WEIGHT_BYTES + SCALE_BYTES;
+        const CACHE_BUDGET: usize = 768 << 20;
+        let plane_rows = 2_000_000usize;
+        let planes = Planes::two(
+            Plane::single(0, 0, plane_rows * WEIGHT_BYTES, WEIGHT_BYTES),
+            Plane::single(0, 0, plane_rows * SCALE_BYTES, SCALE_BYTES),
+        );
+        let max_rows = ROWS;
+        let cache_bytes = CACHE_BUDGET + CachedReader::workspace_bytes(&planes, max_rows).unwrap();
+        let mut reader = Reader {
+            data: Data::Cached(Box::new(
+                CachedReader::new(
+                    DiskReader::test_stub(Arc::<Stats>::default()),
+                    &planes,
+                    cache_bytes,
+                    max_rows,
+                )
+                .unwrap(),
+            )),
+            stats: Arc::default(),
+            gather_threads: default_gather_threads(),
+            priority_layer: 0,
+            preemptible: false,
+        };
+        let weights_row = vec![0x5Au8; WEIGHT_BYTES];
+        let scales_row = vec![0x3Cu8; SCALE_BYTES];
+        let resident_ids: Vec<i64> = if let Data::Cached(cached) = &mut reader.data {
+            assert!(
+                cached.cache.capacity() >= POPULATED_ROWS,
+                "RowCache capacity {} is below {POPULATED_ROWS}",
+                cached.cache.capacity()
+            );
+            assert!(cached.cache.bytes() <= CACHE_BUDGET);
+            for id in 0..POPULATED_ROWS as i64 {
+                cached.cache.insert(id, &weights_row, &scales_row);
+            }
+            (0..POPULATED_ROWS as i64)
+                .filter(|&id| cached.cache.get(id).is_some())
+                .collect()
+        } else {
+            unreachable!()
+        };
+        assert!(
+            resident_ids.len() >= 1_400_000,
+            "expected DRAM-resident working set, got {} rows",
+            resident_ids.len()
+        );
+        // Generate independent pseudo-random unsorted draws with replacement across the
+        // DRAM-resident working set.
+        let batches: Vec<Vec<i64>> = (0..ITERATIONS)
+            .map(|iter| {
+                let mut x = (iter as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                (0..ROWS)
+                    .map(|_| {
+                        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        let mut z = x;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        z ^= z >> 31;
+                        resident_ids[(z as usize) % resident_ids.len()]
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut output = vec![0xA5u8; ROWS * ROW_BYTES];
+        let mut single_durations = Vec::with_capacity(ITERATIONS);
+        for ids in &batches {
+            let start = Instant::now();
+            let pending = reader
+                .gather_into_output(&planes, ids, &mut output)
+                .unwrap();
+            assert!(!pending);
+            single_durations.push(start.elapsed().as_nanos());
+        }
+        single_durations.sort_unstable();
+        let single_median = single_durations[single_durations.len() / 2];
+
+        let half = ROWS / 2;
+        let mut lane0_w = vec![0xA5u8; half * WEIGHT_BYTES];
+        let mut lane0_s = vec![0xA5u8; half * SCALE_BYTES];
+        let mut lane1_w = vec![0xA5u8; half * WEIGHT_BYTES];
+        let mut lane1_s = vec![0xA5u8; half * SCALE_BYTES];
+        let mut lane_durations = Vec::with_capacity(ITERATIONS);
+        for (seq, ids) in batches.iter().enumerate() {
+            let lane_ids: [&[i64]; 2] = [&ids[..half], &ids[half..]];
+            let start = Instant::now();
+            let pending = {
+                let mut lane_outputs = [
+                    LaneOutput {
+                        weights: &mut lane0_w,
+                        scales: Some(&mut lane0_s),
+                    },
+                    LaneOutput {
+                        weights: &mut lane1_w,
+                        scales: Some(&mut lane1_s),
+                    },
+                ];
+                reader
+                    .gather_batch_into_lanes(&planes, &lane_ids, &mut lane_outputs, seq as u64 + 1)
+                    .unwrap()
+            };
+            assert!(!pending);
+            lane_durations.push(start.elapsed().as_nanos());
+        }
+        lane_durations.sort_unstable();
+        let lane_median = lane_durations[lane_durations.len() / 2];
+
+        println!(
+            "engram row cache microbenchmark (resident={}, query={ROWS}, row_bytes={ROW_BYTES}, iters={ITERATIONS}):\n  \
+             single-lane: median={:.3} ms ({:.2} ns/row)\n  \
+             2-lane coalesced: median={:.3} ms ({:.2} ns/row)",
+            resident_ids.len(),
+            single_median as f64 / 1e6,
+            single_median as f64 / ROWS as f64,
+            lane_median as f64 / 1e6,
+            lane_median as f64 / ROWS as f64,
+        );
     }
 }

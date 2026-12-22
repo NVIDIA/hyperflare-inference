@@ -2156,6 +2156,20 @@ mod tests {
         );
     }
     #[test]
+    fn serving_contract_parser_preserves_speech_output_limits() {
+        let input = serde_json::json!({
+            "model_contract": {"frontend": {"speech": {
+                "default_max_tokens_per_input_token": 10,
+                "default_max_tokens_offset": 128
+            }}}
+        });
+        let parsed: super::super::wire::ServingContract = message("ServingContract", &input).unwrap();
+        let speech = parsed.model_contract.unwrap().frontend.unwrap().speech.unwrap();
+        assert_eq!(speech.default_max_tokens_per_input_token, 10);
+        assert_eq!(speech.default_max_tokens_offset, 128);
+    }
+
+    #[test]
     fn export_rejects_unsupported_history_and_copy_proposal_settings() {
         for enabled in [false, true] {
             let mut index = super::super::wire::ModelIndex::default();

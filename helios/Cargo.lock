@@ -879,6 +879,9 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-tungstenite",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "turbojpeg",
  "twox-hash",
  "windows-sys 0.61.2",
@@ -2865,7 +2868,7 @@ dependencies = [
 [[package]]
 name = "tinymp4"
 version = "0.1.0"
-source = "git+https://github.com/lukealonso/tinymp4?rev=216edeaed38ee8c8bf9ac291fc5c529779eb1acf#216edeaed38ee8c8bf9ac291fc5c529779eb1acf"
+source = "git+https://github.com/lukealonso/tinymp4?rev=6dbff307077e8b5d7dc09078ab6a5c6670c0adbc#6dbff307077e8b5d7dc09078ab6a5c6670c0adbc"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",

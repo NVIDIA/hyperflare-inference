@@ -4,13 +4,10 @@
 
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
 
-Hyperflare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs, built for
-long conversations, coding agents, and repeated tool use. Its goal is to make
+NVIDIA Hyperflare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs,
+built for long conversations, coding agents, and repeated tool use. Its goal is to make
 the memory, bandwidth, and compute in workstations and compact systems such
 as DGX Spark go further, while keeping generation responsive.
-
-This is a research prototype, and is made available via open-source to enable
-technical collaboration and collect early feedback.
 
 **Run a prepared model:** follow the [serving quickstart](QUICKSTART.md) for a
 single machine or a cluster managed through Orbit. Serving requires no Python

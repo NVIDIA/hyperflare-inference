@@ -5,23 +5,126 @@
 
 use axum::serve::Listener;
 use std::{
-    io,
+    future::Future,
+    io::{self, IoSlice},
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
+    time::Sleep,
 };
 
 #[cfg(test)]
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
+/// Bounds how long a socket write or shutdown may remain `Poll::Pending`
+/// without making forward progress before aborting the connection.
+pub(super) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[cfg(target_os = "linux")]
+const TCP_KEEPALIVE_IDLE_SECS: libc::c_int = 30;
+#[cfg(target_os = "linux")]
+const TCP_KEEPALIVE_INTERVAL_SECS: libc::c_int = 10;
+#[cfg(target_os = "linux")]
+const TCP_KEEPALIVE_PROBES: libc::c_int = 3;
+
+#[cfg(unix)]
+fn set_sockopt<T>(
+    fd: libc::c_int,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: T,
+) -> io::Result<()> {
+    // SAFETY: `fd` is an open socket descriptor and `value` has the exact C
+    // option type and size expected by `setsockopt` for `(level, name)`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            std::ptr::from_ref(&value).cast(),
+            size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn configure_tcp_timeouts(stream: &TcpStream, write_timeout: Duration) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut first_error = None;
+        let mut apply = |result: io::Result<()>| {
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        };
+        apply(set_sockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            1 as libc::c_int,
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            apply(set_sockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                TCP_KEEPALIVE_IDLE_SECS,
+            ));
+            apply(set_sockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                TCP_KEEPALIVE_INTERVAL_SECS,
+            ));
+            apply(set_sockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                TCP_KEEPALIVE_PROBES,
+            ));
+            // Zero disables `TCP_USER_TIMEOUT`; clamp sub-millisecond durations to 1 ms.
+            let timeout_ms = write_timeout.as_millis().clamp(1, u32::MAX as u128) as libc::c_uint;
+            apply(set_sockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                timeout_ms,
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = write_timeout;
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stream, write_timeout);
+    }
+    Ok(())
+}
+
 pub(super) struct TrackedStream {
     inner: TcpStream,
+    peer: SocketAddr,
+    log_to_stderr: bool,
+    write_timeout: Duration,
+    write_deadline: Option<Pin<Box<Sleep>>>,
+    timed_out: bool,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -29,6 +132,56 @@ impl TrackedStream {
     #[cfg(test)]
     pub(super) fn nodelay(&self) -> io::Result<bool> {
         self.inner.nodelay()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn raw_fd(&self) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        self.inner.as_raw_fd()
+    }
+
+    fn write_timeout_error() -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, "HTTP response write timed out")
+    }
+
+    fn finish_write_poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<T>>,
+        made_progress: bool,
+    ) -> Poll<io::Result<T>> {
+        match result {
+            Poll::Ready(Ok(value)) => {
+                if made_progress {
+                    self.write_deadline = None;
+                }
+                Poll::Ready(Ok(value))
+            }
+            Poll::Ready(Err(error)) => {
+                self.write_deadline = None;
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => {
+                let deadline = self
+                    .write_deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    self.write_deadline = None;
+                    if !self.timed_out {
+                        self.timed_out = true;
+                        if self.log_to_stderr {
+                            eprintln!(
+                                "closing stalled HTTP connection to {}: response write made no progress for {}s",
+                                self.peer,
+                                self.write_timeout.as_secs()
+                            );
+                        }
+                    }
+                    return Poll::Ready(Err(Self::write_timeout_error()));
+                }
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -48,15 +201,45 @@ impl AsyncWrite for TrackedStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        if self.timed_out {
+            return Poll::Ready(Err(Self::write_timeout_error()));
+        }
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        let made_progress = matches!(&result, Poll::Ready(Ok(n)) if *n > 0);
+        self.finish_write_poll(cx, result, made_progress)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.timed_out {
+            return Poll::Ready(Err(Self::write_timeout_error()));
+        }
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        let made_progress = matches!(&result, Poll::Ready(Ok(n)) if *n > 0);
+        self.finish_write_poll(cx, result, made_progress)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        if self.timed_out {
+            return Poll::Ready(Err(Self::write_timeout_error()));
+        }
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        self.finish_write_poll(cx, result, false)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        if self.timed_out {
+            return Poll::Ready(Err(Self::write_timeout_error()));
+        }
+        let result = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.finish_write_poll(cx, result, true)
     }
 }
 
@@ -64,6 +247,7 @@ pub(super) struct HttpListener {
     listener: TcpListener,
     log_to_stderr: bool,
     connections: Arc<Semaphore>,
+    write_timeout: Duration,
 }
 
 impl HttpListener {
@@ -81,7 +265,14 @@ impl HttpListener {
             listener,
             log_to_stderr,
             connections: Arc::new(Semaphore::new(max_connections.max(1))),
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
+        self.write_timeout = write_timeout;
+        self
     }
 }
 
@@ -100,9 +291,21 @@ impl Listener for HttpListener {
             let (stream, peer) = Listener::accept(&mut self.listener).await;
             match stream.set_nodelay(true) {
                 Ok(()) => {
+                    if let Err(error) = configure_tcp_timeouts(&stream, self.write_timeout)
+                        && self.log_to_stderr
+                    {
+                        eprintln!(
+                            "warning: HTTP connection from {peer}: cannot configure TCP timeouts: {error}"
+                        );
+                    }
                     return (
                         TrackedStream {
                             inner: stream,
+                            peer,
+                            log_to_stderr: self.log_to_stderr,
+                            write_timeout: self.write_timeout,
+                            write_deadline: None,
+                            timed_out: false,
                             _permit: permit,
                         },
                         peer,
@@ -127,7 +330,39 @@ impl Listener for HttpListener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use axum::{
+        Router,
+        response::{
+            IntoResponse,
+            sse::{Event, Sse},
+        },
+        routing::post,
+    };
+    use std::convert::Infallible;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(unix)]
+    fn get_sockopt<T: Default>(fd: libc::c_int, level: libc::c_int, name: libc::c_int) -> T {
+        let mut value = T::default();
+        let mut len = size_of::<T>() as libc::socklen_t;
+        // SAFETY: `fd` is an open socket descriptor and `value` matches `(level, name)`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                name,
+                std::ptr::from_mut(&mut value).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "getsockopt({level}, {name}) failed: {}",
+            io::Error::last_os_error()
+        );
+        value
+    }
 
     #[tokio::test]
     async fn every_accepted_socket_disables_nagle() {
@@ -149,6 +384,32 @@ mod tests {
         .expect("loopback socket acceptance timed out");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accepted_socket_configures_keepalive_and_linux_user_timeout() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener =
+            HttpListener::with_limits(tcp, false, 4).with_write_timeout(Duration::from_secs(45));
+        let _client = TcpStream::connect(address).await.unwrap();
+        let (accepted, _) = listener.accept().await;
+        let fd = accepted.raw_fd();
+        let keepalive: libc::c_int = get_sockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE);
+        assert_ne!(keepalive, 0, "SO_KEEPALIVE must be enabled");
+        #[cfg(target_os = "linux")]
+        {
+            let idle: libc::c_int = get_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE);
+            let interval: libc::c_int = get_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL);
+            let probes: libc::c_int = get_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT);
+            let user_timeout: libc::c_uint =
+                get_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT);
+            assert_eq!(idle, TCP_KEEPALIVE_IDLE_SECS);
+            assert_eq!(interval, TCP_KEEPALIVE_INTERVAL_SECS);
+            assert_eq!(probes, TCP_KEEPALIVE_PROBES);
+            assert_eq!(user_timeout, 45_000);
+        }
+    }
+
     #[tokio::test]
     async fn connection_limit_blocks_excess_accept_until_release() {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -167,5 +428,164 @@ mod tests {
         let (_accepted2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
             .await
             .expect("second accept should proceed once the first stream drops");
+    }
+
+    #[tokio::test]
+    async fn stalled_write_times_out_and_releases_connection_permit() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener =
+            HttpListener::with_limits(tcp, false, 1).with_write_timeout(Duration::from_millis(80));
+        let _unread_client = TcpStream::connect(address).await.unwrap();
+        let (mut accepted, _) = listener.accept().await;
+
+        let chunk = vec![b'x'; 64 * 1024];
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Err(err) = accepted.write_all(&chunk).await {
+                    return err;
+                }
+            }
+        })
+        .await
+        .expect("stalled socket write should hit write_timeout instead of hanging");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            accepted.shutdown().await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut,
+            "subsequent shutdown on an already timed-out stream should fail immediately"
+        );
+        drop(accepted);
+
+        let _client2 = TcpStream::connect(address).await.unwrap();
+        let (_accepted2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("connection permit should be released after timed-out stream drops");
+    }
+
+    #[tokio::test]
+    async fn slow_draining_peer_resets_write_timeout_on_progress() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener = HttpListener::with_limits(tcp, false, 2)
+            .with_write_timeout(Duration::from_millis(180));
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (mut accepted, _) = listener.accept().await;
+
+        let total_bytes = 8 * 1024 * 1024usize;
+        let writer = tokio::spawn(async move {
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut remaining = total_bytes;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                accepted.write_all(&chunk[..n]).await?;
+                remaining -= n;
+            }
+            accepted.shutdown().await
+        });
+
+        let mut read = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut pauses = 0usize;
+        while read < total_bytes {
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            read += n;
+            if pauses < 6 && read >= (pauses + 1) * (total_bytes / 7) {
+                pauses += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        writer
+            .await
+            .unwrap()
+            .expect("slow reader making periodic progress must not time out");
+    }
+
+    #[tokio::test]
+    async fn stalled_sse_client_releases_ingress_slot_after_write_timeout() {
+        let ingress_slots = Arc::new(Semaphore::new(1));
+        let slots = ingress_slots.clone();
+        let app = Router::new().route(
+            "/stream",
+            post(move || {
+                let slots = slots.clone();
+                async move {
+                    let Ok(permit) = slots.try_acquire_owned() else {
+                        return (axum::http::StatusCode::TOO_MANY_REQUESTS, "full").into_response();
+                    };
+                    let payload = "x".repeat(16 * 1024);
+                    let stream = async_stream::stream! {
+                        let _ingress = permit;
+                        for _ in 0..4096 {
+                            yield Ok::<_, Infallible>(Event::default().data(payload.clone()));
+                        }
+                    };
+                    Sse::new(stream).into_response()
+                }
+            }),
+        );
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener =
+            HttpListener::with_limits(tcp, false, 4).with_write_timeout(Duration::from_millis(120));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await
+        });
+
+        let mut stalled = TcpStream::connect(address).await.unwrap();
+        stalled
+            .write_all(b"POST /stream HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        // Keep `stalled` open without reading a single response byte.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ingress_slots.available_permits() == 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stalled stream should acquire the single ingress permit");
+
+        // While the unread peer remains connected, the write timeout must abort the
+        // stalled response and return the ingress permit.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ingress_slots.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("stalled SSE client should release ingress permit after write timeout");
+        assert_eq!(ingress_slots.available_permits(), 1);
+
+        // Verify a new healthy client is immediately admitted instead of receiving 429.
+        let mut healthy = TcpStream::connect(address).await.unwrap();
+        healthy
+            .write_all(b"POST /stream HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut header = vec![0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), healthy.read(&mut header))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&header[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK after stalled slot reclamation, got {:?}",
+            String::from_utf8_lossy(&header[..n])
+        );
+
+        drop(healthy);
+        drop(stalled);
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }

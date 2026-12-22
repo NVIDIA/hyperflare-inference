@@ -250,6 +250,8 @@ impl ModelCatalog {
             "image_generation"
         } else if produces_video {
             "video_generation"
+        } else if capabilities.serves_audio_speech() {
+            "audio_speech"
         } else {
             "chat"
         };
@@ -270,6 +272,10 @@ impl ModelCatalog {
         }
         if produces_video {
             supported_endpoints.push("/v1/videos");
+        }
+        if capabilities.serves_audio_speech() {
+            supported_endpoints.push("/v1/audio/speech");
+            supported_endpoints.push("/v1/audio/voices");
         }
         let mut info_fields = serde_json::Map::new();
         info_fields.insert("mode".into(), json!(mode));
@@ -329,6 +335,9 @@ impl ModelCatalog {
         }
         if produces_video {
             ollama_capabilities.push("video_generation");
+        }
+        if capabilities.serves_audio_speech() {
+            ollama_capabilities.push("audio_speech");
         }
         let details = json!({
             "parent_model": "",
@@ -543,6 +552,7 @@ mod tests {
         assert_eq!(text["flare"]["vocab_size"], 1024);
         assert_eq!(text["flare"]["default_max_tokens"], 2048);
         assert_eq!(text["flare"]["thinking_token_budget"], Value::Null);
+        assert!(text["flare"].get("reasoning_effort").is_none());
         assert_eq!(
             text["flare"]["sampling_defaults"],
             json!(model.sampling_defaults)
@@ -552,6 +562,17 @@ mod tests {
             json!(model.sampling_ranges)
         );
         assert_eq!(text["flare"]["core_parameters"], json!([]));
+        // A declared reasoning-effort vocabulary is a continuation-service capability; the
+        // OpenAI model card carries no entry for it.
+        let mut declared = config();
+        declared.contract.frontend.reasoning_effort =
+            Some(crate::model::contract::EnumValues {
+                values: vec!["low".into(), "high".into()],
+                default_value: "high".into(),
+            });
+        let declared_card =
+            ModelCatalog::new(&declared, &capabilities_for(&declared), &[], None).card;
+        assert!(declared_card["flare"].get("reasoning_effort").is_none());
         model.contract.core_parameters = vec![
             crate::model::contract::CoreParameter {
                 name: "gain".into(),
@@ -682,12 +703,11 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        write!(
-            stream,
+        let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
-        )
-        .unwrap();
+        );
+        stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -721,6 +741,8 @@ mod tests {
                         tag_separator: String::new(),
                         open: String::new(),
                         close: String::new(),
+                        args_marker: String::new(),
+                        call_id_marker: String::new(),
                     });
                     model.contract.frontend.reasoning = thinking.then(|| ReasoningParser {
                         kind: ReasoningParserKind::ThinkTags,
@@ -919,6 +941,8 @@ mod tests {
             image_editing: true,
             preview_images: false,
             image_outputs: vec![],
+            audio_outputs: vec![],
+            speech: None,
             video_outputs: vec![crate::model::VideoOutputVariant {
                 graph_name: "decode_720p".into(),
                 graph_index: 2,

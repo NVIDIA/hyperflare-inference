@@ -5,7 +5,7 @@
  */
 
 use super::protocol::{Encoder, Frame, PromptUsage, Protocol};
-use super::websocket::CachedResponse;
+use super::responses::CachedResponse;
 use super::*;
 use futures_util::{Stream, StreamExt};
 use std::{borrow::Cow, io::Read, pin::Pin, task::Poll};
@@ -277,6 +277,7 @@ fn splice_responses_conversation(
 fn finalize_cached_response(
     id: &str,
     capture_state: bool,
+    store_response: bool,
     encoder: &Encoder,
     canonical_conversation: &mut Vec<inference::Message>,
     prefix: Option<Arc<crate::frontend::RenderedPrefix>>,
@@ -287,10 +288,12 @@ fn finalize_cached_response(
     if let Some(assistant) = encoder.assistant_message() {
         push_or_merge_message(canonical_conversation, assistant);
     }
+    let response = store_response.then(|| encoder.response());
     Some(Arc::new(CachedResponse::new(
         id.to_owned(),
         std::mem::take(canonical_conversation),
         prefix,
+        response,
     )))
 }
 
@@ -311,16 +314,95 @@ fn abort_choices(
     }
 }
 
+/// Parse RFC 9111 `Cache-Control` request headers (§5.2.1 / §5.2.3) into a
+/// per-request prefix-cache write policy.
+///
+/// Recognizes the standard argument-less `no-store` directive (case-insensitive,
+/// quote/escape-aware over raw header bytes, combining multiple header values).
+/// Non-ASCII `obs-text` bytes and other directives (including `no-cache`,
+/// `max-age`, argument-bearing forms such as `no-store=false`, and unknown
+/// extension tokens) are ignored so reverse proxies do not reject requests or
+/// disable prefix-cache reads. If a header contains an unterminated quoted
+/// string, the trailing slice after the opening quote is re-scanned for comma-
+/// separated `no-store` tokens so malformed quoting cannot silently suppress
+/// `no-store`.
+pub(super) fn parse_cache_control_write_policy(
+    headers: &axum::http::HeaderMap,
+) -> crate::cache::PrefixCacheWritePolicy {
+    use crate::cache::PrefixCacheWritePolicy;
+    for value in headers.get_all(axum::http::header::CACHE_CONTROL) {
+        let bytes = value.as_bytes();
+        let mut start = 0usize;
+        let mut in_quotes = false;
+        let mut quote_open = 0usize;
+        let mut escaped = false;
+        for i in 0..=bytes.len() {
+            let at_end = i == bytes.len();
+            if !at_end {
+                let b = bytes[i];
+                if in_quotes {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_quotes = false;
+                    }
+                    continue;
+                }
+                if b == b'"' {
+                    in_quotes = true;
+                    quote_open = i;
+                    continue;
+                }
+                if b != b',' {
+                    continue;
+                }
+            }
+            let part = bytes[start..i].trim_ascii();
+            start = i + 1;
+            if part.eq_ignore_ascii_case(b"no-store") {
+                return PrefixCacheWritePolicy::NoStore;
+            }
+        }
+        // Fail-safe on unterminated quoted-string: scan trailing comma-separated
+        // tokens after the unmatched quote so a malformed quote cannot hide `no-store`.
+        if in_quotes {
+            for part in bytes[quote_open + 1..].split(|&b| b == b',') {
+                if part.trim_ascii().eq_ignore_ascii_case(b"no-store") {
+                    return PrefixCacheWritePolicy::NoStore;
+                }
+            }
+        }
+    }
+    PrefixCacheWritePolicy::Default
+}
+
+pub(super) struct GenerationIngress {
+    pub(super) bytes: axum::body::Bytes,
+    pub(super) encoding: String,
+    pub(super) cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    pub(super) ingress: Arc<OwnedSemaphorePermit>,
+    pub(super) ws_local_cache: Option<Arc<CachedResponse>>,
+    pub(super) admitted_at: Instant,
+    pub(super) ingress_ns: u64,
+}
+
 pub(super) async fn start_generation(
     state: Arc<HttpState>,
     protocol: Protocol,
     mode: StartMode,
-    bytes: axum::body::Bytes,
-    encoding: String,
-    ingress: Arc<OwnedSemaphorePermit>,
-    ws_local_cache: Option<Arc<CachedResponse>>,
-    ingress_ns: u64,
+    request_ingress: GenerationIngress,
 ) -> StartGenerationResult {
+    let GenerationIngress {
+        bytes,
+        encoding,
+        cache_write_policy,
+        ingress,
+        ws_local_cache,
+        admitted_at,
+        ingress_ns,
+    } = request_ingress;
     let count = mode.is_count();
     let is_websocket = mode.is_websocket();
     let permit = match state.frontend_slots.clone().acquire_owned().await {
@@ -343,22 +425,20 @@ pub(super) async fn start_generation(
         let _ingress = preparation_ingress;
         let mut decoded =
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        decoded.request.options.cache_write_policy = cache_write_policy;
         if is_websocket {
             decoded.stream = true;
         }
         let mut canonical_conversation = Vec::new();
         let mut previous_prefix = None;
+        let capture_state = protocol == Protocol::Responses && (is_websocket || decoded.store);
         if protocol == Protocol::Responses {
             if let Some(prev_id) = decoded.previous_response_id.as_deref() {
-                if !is_websocket {
-                    return Err(PreparationError::Failure(inference::unsupported(
-                        "previous_response_id is only supported over WebSocket GET /v1/responses",
-                    )));
-                }
                 let found = ws_local_cache
                     .as_ref()
                     .filter(|entry| entry.id == prev_id)
                     .cloned()
+                    .or_else(|| prepare_state.responses.get(prev_id))
                     .ok_or_else(|| PreparationError::PreviousResponseNotFound(prev_id.to_owned()))?;
                 let delta = match std::mem::replace(
                     &mut decoded.request.input,
@@ -375,7 +455,7 @@ pub(super) async fn start_generation(
                 canonical_conversation = canonical;
                 decoded.request.input = inference::Input::Conversation(full);
                 previous_prefix = found.prefix.clone();
-            } else if is_websocket {
+            } else if capture_state {
                 if let inference::Input::Conversation(messages) = &decoded.request.input {
                     let skip = usize::from(decoded.instructions.is_some());
                     canonical_conversation = messages.get(skip..).unwrap_or(&[]).to_vec();
@@ -422,6 +502,10 @@ pub(super) async fn start_generation(
                     .clone()
                     .try_acquire_many_owned((size - 1) as u32)
                     .map_err(|_| {
+                        prepare_state
+                            .runtime
+                            .metrics()
+                            .admission_rejected(super::metrics::AdmissionLimit::HttpSlots);
                         PreparationError::Http(
                             StatusCode::TOO_MANY_REQUESTS,
                             "native generation admission is full".into(),
@@ -436,14 +520,23 @@ pub(super) async fn start_generation(
             &decoded.request,
         )
         .map_err(preparation_error)?;
-        let capture_prefix = protocol == Protocol::Responses && is_websocket;
+        let capture_prefix = capture_state;
+        let chat_prefix_keys = (protocol == Protocol::Chat && !count)
+            .then(|| chat_prefix_cache_keys(&decoded.request))
+            .flatten();
+        if previous_prefix.is_none()
+            && let Some((full_key, head_key)) = chat_prefix_keys
+            && let Ok(mut cache) = prepare_state.chat_prefixes.lock()
+        {
+            previous_prefix = cache.lookup(full_key, head_key);
+        }
         let warmup_only = protocol == Protocol::Responses && !decoded.generate;
         let choices = decoded.request.choices;
         let prompt_count = size / choices;
         let mut prepared = Vec::with_capacity(size);
         for prompt_index in 0..prompt_count {
             let base_index = prompt_index * choices;
-            let first = request::prepare_validated_inference_with_prefix(
+            let mut first = request::prepare_validated_inference_with_prefix(
                 &prepare_state.frontend,
                 prepare_state.images.as_deref(),
                 grammar,
@@ -457,9 +550,21 @@ pub(super) async fn start_generation(
                 } else {
                     None
                 },
-                capture_prefix && base_index == 0,
+                (capture_prefix
+                    || (chat_prefix_keys.is_some()
+                        && cache_write_policy.allows_gpu_checkpoints()))
+                    && base_index == 0,
             )
             .map_err(preparation_error)?;
+            if !capture_prefix
+                && cache_write_policy.allows_gpu_checkpoints()
+                && base_index == 0
+                && let Some((full_key, head_key)) = chat_prefix_keys
+                && let Some(prefix) = first.prefix.take()
+                && let Ok(mut cache) = prepare_state.chat_prefixes.lock()
+            {
+                cache.store(full_key, head_key, Arc::new(prefix));
+            }
             let base_seed = first.prompt.sampling.seed;
             let clones: Vec<_> = (1..choices)
                 .map(|choice_offset| {
@@ -651,7 +756,9 @@ pub(super) async fn start_generation(
         observation.include_usage,
         decoded.metadata,
     );
+    let store_response = protocol == Protocol::Responses && decoded.store;
     encoder.set_previous_response_id(decoded.previous_response_id);
+    encoder.set_store(store_response);
     encoder.set_text_format(decoded.text_format);
     encoder.set_logprobs(
         decoded.request.options.logprobs.clone(),
@@ -768,6 +875,7 @@ pub(super) async fn start_generation(
                         && let Some(cached) = finalize_cached_response(
                             &id,
                             capture_state,
+                            store_response,
                             &encoder,
                             &mut canonical_conversation,
                             captured_prefix.take(),
@@ -947,6 +1055,7 @@ pub(super) async fn start_generation(
                         cached_ready = finalize_cached_response(
                             &id,
                             capture_state,
+                            store_response,
                             &encoder,
                             &mut canonical_conversation,
                             captured_prefix.take(),
@@ -954,6 +1063,7 @@ pub(super) async fn start_generation(
                     }
                     result
                 }
+                GenerationEvent::AudioChunk { .. } => Ok(Vec::new()),
                 GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => Err(e),
             };
             if encoder.tool_limit_reached(index) {
@@ -1007,6 +1117,16 @@ pub(super) async fn start_generation(
                 false,
             );
         }
+        // Choices the runtime cancelled when a choice reaches the parallel-tool-call
+        // limit are counted as cancelled there, so they enter no response histogram.
+        // Warmup requests (`generate: false`) run no generation.
+        if !warmup_only {
+            state.runtime.metrics().response_completed(
+                admitted_at.elapsed().as_nanos() as u64,
+                decoded.request.choices,
+                &encoder.choice_generated_tokens(),
+            );
+        }
         yield Delivery::Complete(response);
     };
     StartGenerationResult::Started(StartedGeneration {
@@ -1022,7 +1142,7 @@ pub(super) async fn generate(
     request: Request,
 ) -> Response {
     let admitted_at = request.extensions().get::<super::AdmittedAt>().map(|at| at.0).unwrap_or_else(Instant::now);
-    let mut first_response = state.first_response.observe(admitted_at);
+    let mut first_response = state.first_response.observe(admitted_at, state.runtime.metrics_handle());
     let ingress_ns = observation::monotonic_ns();
     let protocol = Protocol::from_path(request.uri().path());
     let count = request.uri().path() == "/v1/messages/count_tokens";
@@ -1056,6 +1176,11 @@ pub(super) async fn generate(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("identity")
         .to_owned();
+    let cache_write_policy = if count {
+        crate::cache::PrefixCacheWritePolicy::Default
+    } else {
+        parse_cache_control_write_policy(request.headers())
+    };
     let bytes = match tokio::time::timeout(
         std::time::Duration::from_secs(60),
         axum::body::to_bytes(request.into_body(), state.max_body_bytes),
@@ -1084,11 +1209,15 @@ pub(super) async fn generate(
         } else {
             StartMode::Http
         },
-        bytes,
-        encoding,
-        ingress,
-        None,
-        ingress_ns,
+        GenerationIngress {
+            bytes,
+            encoding,
+            cache_write_policy,
+            ingress,
+            ws_local_cache: None,
+            admitted_at,
+            ingress_ns,
+        },
     )
     .await
     {
@@ -1111,17 +1240,32 @@ pub(super) async fn generate(
     if streaming {
         let request_id = id.clone();
         let log_to_stderr = state.log_to_stderr;
+        let responses = state.responses.clone();
+        let mut pending_cache: Option<Arc<CachedResponse>> = None;
         let events = delivery.filter_map(move |event| {
             let event = match event {
+                Delivery::Cached(cached) => {
+                    pending_cache = Some(cached);
+                    None
+                }
                 Delivery::Frame(frame) => {
                     if super::latency::stream_text(&frame.data) { first_response.output(); }
+                    if matches!(
+                        frame.data.get("type").and_then(Value::as_str),
+                        Some("response.completed" | "response.incomplete")
+                    ) && let Some(cached) = pending_cache.take()
+                        && cached.response.is_some()
+                    {
+                        responses.insert(cached);
+                    }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
                 Delivery::Failed(error, frame) => {
+                    pending_cache = None;
                     if log_to_stderr { log_failure(&request_id, "stream", &error); }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
-                Delivery::Cached(_) | Delivery::Complete(_) => None,
+                Delivery::Complete(_) => None,
             };
             std::future::ready(event)
         });
@@ -1132,9 +1276,18 @@ pub(super) async fn generate(
             &id,
         )
     } else {
+        let mut pending_cache: Option<Arc<CachedResponse>> = None;
         while let Some(event) = delivery.next().await {
             match event {
+                Delivery::Cached(cached) => {
+                    pending_cache = Some(cached);
+                }
                 Delivery::Complete(body) => {
+                    if let Some(cached) = pending_cache.take()
+                        && cached.response.is_some()
+                    {
+                        state.responses.insert(cached);
+                    }
                     let visible = super::latency::response_text(&body);
                     let response = with_request_id(Json(body).into_response(), &id);
                     if !visible { return response; }
@@ -1146,7 +1299,7 @@ pub(super) async fn generate(
                     return Response::from_parts(parts, axum::body::Body::from_stream(body));
                 }
                 Delivery::Failed(e, _) => return rejection(&state, protocol, &id, "generation", e),
-                Delivery::Frame(_) | Delivery::Cached(_) => {}
+                Delivery::Frame(_) => {}
             }
         }
         error(
@@ -1495,5 +1648,425 @@ mod tests {
                 panic!("unexpected previous_response_not_found: {id}");
             }
         }
+    }
+
+    #[test]
+    fn parse_cache_control_write_policy_handles_rfc9111_directives_and_precedence() {
+        use crate::cache::PrefixCacheWritePolicy;
+        use axum::http::{HeaderMap, HeaderValue, header::CACHE_CONTROL};
+
+        let parse = |values: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(CACHE_CONTROL, HeaderValue::from_bytes(value).unwrap());
+            }
+            parse_cache_control_write_policy(&headers)
+        };
+
+        assert_eq!(parse(&[]), PrefixCacheWritePolicy::Default);
+        assert_eq!(
+            parse(&[b"no-cache, max-age=0, private, must-revalidate"]),
+            PrefixCacheWritePolicy::Default
+        );
+        assert_eq!(
+            parse(&[b"extension=\"no-store\", foo=\"a\\\"b, no-store\""]),
+            PrefixCacheWritePolicy::Default
+        );
+        // Non-standard extension directives and argument-bearing `no-store=...` are ignored.
+        assert_eq!(parse(&[b"vram-only"]), PrefixCacheWritePolicy::Default);
+        assert_eq!(parse(&[b"no-store=false"]), PrefixCacheWritePolicy::Default);
+        assert_eq!(parse(&[b"no-store=0"]), PrefixCacheWritePolicy::Default);
+        assert_eq!(parse(&[b"no-store"]), PrefixCacheWritePolicy::NoStore);
+        assert_eq!(
+            parse(&[b"no-cache, NO-STORE, max-age=60"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(
+            parse(&[b"no-cache", b"no-store"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(
+            parse(&[b"no-store", b"no-cache"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        // Unterminated quoted string fails safe instead of swallowing `, no-store`.
+        assert_eq!(
+            parse(&[b"x=\"foo, no-store"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(parse(&[b"x=\"foo, bar"]), PrefixCacheWritePolicy::Default);
+        // RFC 9110 obs-text in unrelated extension values must not fail the request.
+        assert_eq!(
+            parse(&[b"no-cache, note=\"caf\xc3\xa9\", no-store"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(parse(&[b"\xff"]), PrefixCacheWritePolicy::Default);
+    }
+}
+
+/// Bounded LRU cache of verified [`RenderedPrefix`] handles for multi-turn HTTP
+/// `/v1/chat/completions` tokenization reuse.
+#[derive(Default)]
+pub(super) struct ChatPrefixCache {
+    entries: std::collections::VecDeque<ChatPrefixEntry>,
+    total_bytes: usize,
+}
+
+struct ChatPrefixEntry {
+    full_key: u64,
+    head_key: u64,
+    bytes: usize,
+    prefix: Arc<crate::frontend::RenderedPrefix>,
+}
+
+const CHAT_PREFIX_CACHE_CAPACITY: usize = 16;
+const CHAT_PREFIX_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+impl ChatPrefixCache {
+    pub(super) fn lookup(&mut self, full_key: u64, head_key: u64) -> Option<Arc<crate::frontend::RenderedPrefix>> {
+        let pos = self
+            .entries
+            .iter()
+            .rposition(|e| e.full_key == full_key)
+            .or_else(|| self.entries.iter().rposition(|e| e.head_key == head_key))?;
+        let entry = self.entries.remove(pos)?;
+        let prefix = Arc::clone(&entry.prefix);
+        self.entries.push_back(entry);
+        Some(prefix)
+    }
+
+    pub(super) fn store(&mut self, full_key: u64, head_key: u64, prefix: Arc<crate::frontend::RenderedPrefix>) {
+        let bytes = prefix.estimated_bytes();
+        if bytes > CHAT_PREFIX_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.full_key == full_key)
+            && let Some(old) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while self.entries.len() >= CHAT_PREFIX_CACHE_CAPACITY
+            || self.total_bytes.saturating_add(bytes) > CHAT_PREFIX_CACHE_MAX_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back(ChatPrefixEntry {
+            full_key,
+            head_key,
+            bytes,
+            prefix,
+        });
+    }
+}
+
+fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::Part) {
+    use std::hash::Hash;
+    match part {
+        inference::Part::Text(t) => {
+            0u8.hash(hasher);
+            t.hash(hasher);
+        }
+        inference::Part::Image(u) => {
+            1u8.hash(hasher);
+            u.hash(hasher);
+        }
+        inference::Part::Video(u) => {
+            6u8.hash(hasher);
+            u.hash(hasher);
+        }
+        inference::Part::Reasoning(r) => {
+            2u8.hash(hasher);
+            r.hash(hasher);
+        }
+        inference::Part::ToolCall {
+            id,
+            name,
+            arguments,
+            arguments_source,
+        } => {
+            3u8.hash(hasher);
+            id.hash(hasher);
+            name.hash(hasher);
+            match arguments_source {
+                Some(raw) => {
+                    1u8.hash(hasher);
+                    raw.hash(hasher);
+                }
+                None => {
+                    0u8.hash(hasher);
+                    arguments.to_string().hash(hasher);
+                }
+            }
+        }
+        inference::Part::ToolResult {
+            id,
+            name,
+            is_error,
+            content,
+        } => {
+            4u8.hash(hasher);
+            id.hash(hasher);
+            name.hash(hasher);
+            is_error.hash(hasher);
+            content.len().hash(hasher);
+            for nested in content {
+                hash_part_for_prefix(hasher, nested);
+            }
+        }
+    }
+}
+
+fn hash_message_for_prefix(hasher: &mut impl std::hash::Hasher, message: &inference::Message) {
+    use std::hash::Hash;
+    (message.role as u8).hash(hasher);
+    message.phase.hash(hasher);
+    message.parts.len().hash(hasher);
+    for part in &message.parts {
+        hash_part_for_prefix(hasher, part);
+    }
+}
+
+fn hash_json_for_prefix(hasher: &mut impl std::hash::Hasher, value: &serde_json::Value) {
+    use std::hash::Hash;
+    match value {
+        serde_json::Value::Null => 0u8.hash(hasher),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(hasher);
+            n.hash(hasher);
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(hasher);
+            s.hash(hasher);
+        }
+        serde_json::Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_json_for_prefix(hasher, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.hash(hasher);
+                hash_json_for_prefix(hasher, v);
+            }
+        }
+    }
+}
+
+fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
+    use std::hash::{Hash, Hasher};
+    let inference::Input::Conversation(messages) = &request.input else {
+        return None;
+    };
+    let first = messages.first()?;
+    let mut head = std::collections::hash_map::DefaultHasher::new();
+    request.options.cache_salt.hash(&mut head);
+    request.options.template.len().hash(&mut head);
+    if !request.options.template.is_empty() {
+        let mut entries: Vec<_> = request.options.template.iter().collect();
+        entries.sort_unstable_by_key(|(k, _)| k.as_str());
+        for (k, v) in entries {
+            k.hash(&mut head);
+            hash_json_for_prefix(&mut head, v);
+        }
+    }
+    match &request.tool_choice {
+        inference::ToolChoice::Auto => 0u8.hash(&mut head),
+        inference::ToolChoice::None => 1u8.hash(&mut head),
+        inference::ToolChoice::Required => 2u8.hash(&mut head),
+        inference::ToolChoice::Named(name) => {
+            3u8.hash(&mut head);
+            name.hash(&mut head);
+        }
+        inference::ToolChoice::Allowed { .. } => 0u8.hash(&mut head),
+    }
+    request.tools.len().hash(&mut head);
+    for tool in &request.tools {
+        tool.name.hash(&mut head);
+        tool.namespace.hash(&mut head);
+        tool.description.hash(&mut head);
+        tool.strict.hash(&mut head);
+        match &tool.raw_parameters {
+            Some(raw) => {
+                1u8.hash(&mut head);
+                raw.hash(&mut head);
+            }
+            None => {
+                0u8.hash(&mut head);
+                hash_json_for_prefix(&mut head, &tool.parameters);
+            }
+        }
+    }
+    hash_message_for_prefix(&mut head, first);
+    let head_key = head.finish();
+    let mut full = head;
+    if let Some(second) = messages.get(1) {
+        hash_message_for_prefix(&mut full, second);
+    }
+    Some((full.finish(), head_key))
+}
+
+#[cfg(test)]
+mod chat_prefix_cache_tests {
+    use super::*;
+
+    fn sample_request(salt: Option<&str>, message: inference::Message) -> inference::Request {
+        inference::Request {
+            input: inference::Input::Conversation(vec![message]),
+            checkpoint_hints: Vec::new(),
+            options: inference::Options {
+                cache_salt: salt.map(str::to_owned),
+                ..Default::default()
+            },
+            tools: Vec::new(),
+            tool_choice: inference::ToolChoice::Auto,
+            parallel_tool_calls: true,
+            choices: 1,
+        }
+    }
+
+    #[test]
+    fn chat_prefix_cache_keys_isolate_cache_salt_and_hash_tool_payloads() {
+        let user_msg = inference::Message {
+            role: inference::Role::User,
+            parts: vec![inference::Part::Text("hello".into())],
+            phase: None,
+        };
+        let k_none = chat_prefix_cache_keys(&sample_request(None, user_msg.clone())).unwrap();
+        let k_a = chat_prefix_cache_keys(&sample_request(Some("a"), user_msg.clone())).unwrap();
+        let k_b = chat_prefix_cache_keys(&sample_request(Some("b"), user_msg)).unwrap();
+        assert_ne!(k_none.1, k_a.1);
+        assert_ne!(k_a.1, k_b.1);
+        assert_ne!(k_a.0, k_b.0);
+
+        let tr1 = inference::Message {
+            role: inference::Role::Tool,
+            parts: vec![inference::Part::ToolResult {
+                id: Some("1".into()),
+                name: Some("f".into()),
+                is_error: false,
+                content: vec![inference::Part::Text("alpha".into())],
+            }],
+            phase: None,
+        };
+        let tr2 = inference::Message {
+            role: inference::Role::Tool,
+            parts: vec![inference::Part::ToolResult {
+                id: Some("1".into()),
+                name: Some("f".into()),
+                is_error: false,
+                content: vec![inference::Part::Text("beta".into())],
+            }],
+            phase: None,
+        };
+        assert_ne!(
+            chat_prefix_cache_keys(&sample_request(None, tr1)).unwrap(),
+            chat_prefix_cache_keys(&sample_request(None, tr2)).unwrap()
+        );
+
+        let tc1 = inference::Message {
+            role: inference::Role::Assistant,
+            parts: vec![inference::Part::ToolCall {
+                id: Some("1".into()),
+                name: "f".into(),
+                arguments: serde_json::json!({"x": 1}),
+                arguments_source: None,
+            }],
+            phase: None,
+        };
+        let tc2 = inference::Message {
+            role: inference::Role::Assistant,
+            parts: vec![inference::Part::ToolCall {
+                id: Some("1".into()),
+                name: "f".into(),
+                arguments: serde_json::json!({"x": 2}),
+                arguments_source: None,
+            }],
+            phase: None,
+        };
+        assert_ne!(
+            chat_prefix_cache_keys(&sample_request(None, tc1)).unwrap(),
+            chat_prefix_cache_keys(&sample_request(None, tc2)).unwrap()
+        );
+
+        let base_msg = inference::Message {
+            role: inference::Role::User,
+            parts: vec![inference::Part::Text("hello".into())],
+            phase: None,
+        };
+        let mut tool_a = sample_request(None, base_msg.clone());
+        tool_a.tools.push(inference::Tool {
+            name: "f".into(),
+            namespace: None,
+            namespace_description: None,
+            description: "desc".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            grammar: None,
+        });
+        let mut tool_b = tool_a.clone();
+        tool_b.tools[0].parameters =
+            serde_json::json!({"type": "object", "properties": {"b": {"type": "integer"}}});
+        assert_ne!(
+            chat_prefix_cache_keys(&tool_a).unwrap(),
+            chat_prefix_cache_keys(&tool_b).unwrap()
+        );
+        let mut tool_strict = tool_a.clone();
+        tool_strict.tools[0].strict = true;
+        assert_ne!(
+            chat_prefix_cache_keys(&tool_a).unwrap(),
+            chat_prefix_cache_keys(&tool_strict).unwrap()
+        );
+        let mut choice_req = tool_a.clone();
+        choice_req.tool_choice = inference::ToolChoice::Required;
+        assert_ne!(
+            chat_prefix_cache_keys(&tool_a).unwrap(),
+            chat_prefix_cache_keys(&choice_req).unwrap()
+        );
+        let mut tmpl_a = sample_request(None, base_msg.clone());
+        tmpl_a
+            .options
+            .template
+            .insert("reasoning_effort".into(), serde_json::json!("high"));
+        tmpl_a
+            .options
+            .template
+            .insert("clear_thinking".into(), serde_json::json!(true));
+        let mut tmpl_reordered = sample_request(None, base_msg.clone());
+        tmpl_reordered
+            .options
+            .template
+            .insert("clear_thinking".into(), serde_json::json!(true));
+        tmpl_reordered
+            .options
+            .template
+            .insert("reasoning_effort".into(), serde_json::json!("high"));
+        assert_eq!(
+            chat_prefix_cache_keys(&tmpl_a).unwrap(),
+            chat_prefix_cache_keys(&tmpl_reordered).unwrap()
+        );
+        let mut tmpl_diff = sample_request(None, base_msg);
+        tmpl_diff
+            .options
+            .template
+            .insert("reasoning_effort".into(), serde_json::json!("low"));
+        assert_ne!(
+            chat_prefix_cache_keys(&tmpl_a).unwrap(),
+            chat_prefix_cache_keys(&tmpl_diff).unwrap()
+        );
     }
 }

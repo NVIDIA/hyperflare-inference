@@ -796,3 +796,269 @@ def test_tuner_matches_winner_and_installed_updates_cleared_after_warm(tmp_path,
     assert len(calls) == 3
 
 
+def test_composite_single_segment_bytes_and_deferred_propagation(tmp_path, monkeypatch):
+    from types import MappingProxyType
+    from ignition.preparation.aot import _composite_carry_bytes, _composite_single_segment_bytes
+
+    mib = 1 << 20
+    kib = 1 << 10
+
+    class _MockBound:
+        def __init__(self, allocs):
+            self.capture_allocation_sizes = allocs
+
+    # Stage 0 (`begin`): <= 1 MiB small-pool outputs only -> 0 large-pool prefix.
+    # Stage 1 (`stem`): 280 MiB work + 2x 25 MiB carry -> advances prefix by 330 MiB.
+    # Stage 2..N (`body`, writes=()): 300 MiB work -> needs 330 + 300 = 630 MiB, leaves prefix at 330 MiB.
+    # Stage `boundary` (writes suffix): 320 MiB work + 2x 2 MiB carry -> advances prefix to 654 MiB.
+    # Stage `suffix` (writes=()): 30 MiB work -> needs 654 + 30 = 684 MiB.
+    # Stage `tail` (last): 40 MiB work -> needs 654 + 40 = 694 MiB.
+    s_begin = CompiledStage("begin", object(), None, writes=(("meta", 2),))
+    s_stem = CompiledStage("stem", object(), None, writes=(("carry", 2),))
+    s_body = CompiledStage("body", object(), None, writes=())
+    s_bndry = CompiledStage("bndry", object(), None, writes=(("suffix", 2),), drop_slots=("carry",))
+    s_suf = CompiledStage("suf", object(), None, writes=())
+    s_tail = CompiledStage("tail", object(), None, writes=None)
+    templates = {
+        s_begin.template_key: _MockBound((mib, 64 * 1024)),
+        s_stem.template_key: _MockBound((280 * mib, 25 * mib, 25 * mib)),
+        s_body.template_key: _MockBound((300 * mib,)),
+        s_bndry.template_key: _MockBound((320 * mib, 2 * mib, 2 * mib)),
+        s_suf.template_key: _MockBound((30 * mib,)),
+        s_tail.template_key: _MockBound((40 * mib,)),
+    }
+    stages = (s_begin, s_stem, s_body, s_body, s_bndry, s_suf, s_suf, s_tail)
+    assert _composite_single_segment_bytes(stages, templates) == 694 * mib
+    # large_only=True excludes small-pool begin outputs (<= 1 MiB) from large carry total.
+    assert _composite_carry_bytes(stages, templates, large_only=True) == (50 + 4 + 2) * mib
+
+    # Multi-small-carry stage: two 768 KiB carries sum to 1.5 MiB aggregate, 0 B large-pool carry.
+    s_multi_small = CompiledStage("multi_small", object(), None, writes=(("carry", 2),))
+    multi_small_templates = {
+        s_multi_small.template_key: _MockBound((300 * mib, 768 * kib, 768 * kib)),
+        s_tail.template_key: _MockBound((100 * mib,)),
+    }
+    assert _composite_carry_bytes((s_multi_small, s_tail), multi_small_templates) == 1536 * kib
+    assert _composite_carry_bytes((s_multi_small, s_tail), multi_small_templates, large_only=True) == 0
+
+    # large_only drops one max(allocs) before filtering > 1 MiB:
+    # - (20 MiB, 640 KiB) -> 0 (not 20 MiB)
+    # - (400 MiB, 400 MiB) tie -> 400 MiB (+ 2 MiB slack)
+    # - len == 1: (768 KiB,) -> 0, (4 MiB,) -> 4 MiB
+    assert _composite_carry_bytes(
+        (s_multi_small, s_tail),
+        {s_multi_small.template_key: _MockBound((20 * mib, 640 * kib)), s_tail.template_key: _MockBound((40 * mib,))},
+        large_only=True,
+    ) == 0
+    assert _composite_carry_bytes(
+        (s_multi_small, s_tail),
+        {s_multi_small.template_key: _MockBound((400 * mib, 400 * mib)), s_tail.template_key: _MockBound((40 * mib,))},
+        large_only=True,
+    ) == 402 * mib
+    assert _composite_carry_bytes(
+        (s_multi_small, s_tail),
+        {s_multi_small.template_key: _MockBound((768 * kib,)), s_tail.template_key: _MockBound((40 * mib,))},
+        large_only=True,
+    ) == 0
+    assert _composite_carry_bytes(
+        (s_multi_small, s_tail),
+        {s_multi_small.template_key: _MockBound((4 * mib,)), s_tail.template_key: _MockBound((40 * mib,))},
+        large_only=True,
+    ) == 4 * mib
+
+    # Monolithic encoder + small suffix carry exceeds its own 794 MiB work segment.
+    s_mono = CompiledStage("mono", object(), None, writes=(("suffix", 2),))
+    mono_templates = {
+        s_mono.template_key: _MockBound((794 * mib, 2 * mib, 2 * mib)),
+        s_suf.template_key: _MockBound((30 * mib,)),
+        s_tail.template_key: _MockBound((40 * mib,)),
+    }
+    assert _composite_single_segment_bytes((s_mono, s_suf, s_tail), mono_templates) == 838 * mib
+
+    # Multi-producer adversarial case: Stage 0 (250 + 2) + Stage 1 (350 + 50) + Stage 2 (360) = 1012 MiB > 794 MiB.
+    s_p0 = CompiledStage("p0", object(), None, writes="c0")
+    s_p1 = CompiledStage("p1", object(), None, writes="c1")
+    s_p2 = CompiledStage("p2", object(), None, writes=None)
+    adv_templates = {
+        s_p0.template_key: _MockBound((250 * mib, 2 * mib)),
+        s_p1.template_key: _MockBound((350 * mib, 50 * mib)),
+        s_p2.template_key: _MockBound((360 * mib,)),
+    }
+    assert _composite_single_segment_bytes((s_p0, s_p1, s_p2), adv_templates) == 1012 * mib
+
+    # Repeated non-in-place carry body accumulates every stage's prefix conservatively.
+    s_loop = CompiledStage("loop", object(), None, writes="carry")
+    loop_templates = {
+        s_loop.template_key: _MockBound((100 * mib, 20 * mib)),
+        s_tail.template_key: _MockBound((100 * mib,)),
+    }
+    assert _composite_single_segment_bytes((s_loop, s_loop, s_loop, s_tail), loop_templates) == 460 * mib
+
+    # Exact 1 MiB boundary goes to small pool (0 bytes), while 1 MiB + 1 rounds up to 512 B alignment.
+    s_small = CompiledStage("small", object(), None, writes="c")
+    s_edge = CompiledStage("edge", object(), None, writes=None)
+    assert _composite_single_segment_bytes(
+        (s_small, s_edge),
+        {s_small.template_key: _MockBound((mib,)), s_edge.template_key: _MockBound((mib,))},
+    ) == 0
+    assert _composite_single_segment_bytes(
+        (s_small, s_edge),
+        {s_small.template_key: _MockBound((mib + 1,)), s_edge.template_key: _MockBound((2 * mib + 1,))},
+    ) == (mib + 512) + (2 * mib + 512)
+
+    # DeferredCompositeForward preserves large_carry_allocation_bytes and single_segment_allocation_bytes.
+    cache = ForwardCache.__new__(ForwardCache)
+    cache.root = tmp_path
+    cache.device = "cpu"
+    cache.options = MappingProxyType({"memory_pool": "combined"})
+    owner = SimpleNamespace(compiled_stages=lambda: (s_begin, s_tail))
+
+    class _FakeLoadedBound:
+        def __init__(self, key):
+            self.key = key
+            self.capture_allocation_sizes = (mib,)
+
+        def prepare_capture(self):
+            return 0
+
+    monkeypatch.setattr(
+        ForwardCache,
+        "_load_stage",
+        lambda self, group_stages, path, **kw: _FakeLoadedBound(group_stages[0].key),
+    )
+    deferred = DeferredCompositeForward(
+        cache=cache,
+        owner=owner,
+        template_paths=((s_begin.template_key, tmp_path / "b.bin"), (s_tail.template_key, tmp_path / "t.bin")),
+        cache_hit=True,
+        capture_allocation_sizes=(mib, 40 * mib),
+        carry_allocation_bytes=mib,
+        large_carry_allocation_bytes=0,
+        single_segment_allocation_bytes=40 * mib,
+    )
+    materialized = deferred.materialize_for_capture()
+    assert materialized.large_carry_allocation_bytes == 0
+    assert materialized.single_segment_allocation_bytes == 40 * mib
+
+
+def test_composite_single_segment_bytes_tightens_hoisted_isolated_outputs():
+    from ignition.preparation.aot import (
+        BoundForward,
+        StorageBackend,
+        _composite_carry_bytes,
+        _composite_single_segment_bytes,
+    )
+    from ignition.preparation.capture import _staged_pool_prime_sizes
+
+    mib = 1 << 20
+    kib = 1 << 10
+
+    class _MockBound:
+        def __init__(self, allocs, carry_prefix=None):
+            self.capture_allocation_sizes = allocs
+            self.capture_carry_prefix_bytes = carry_prefix
+
+    # Multi-stage pipeline: stem (560 MiB work + 52 MiB carry), body (560 MiB work, writes=()), tail (120 MiB).
+    s_stem = CompiledStage("stem", object(), None, writes=(("rs_carry", 4),))
+    s_body = CompiledStage("body", object(), None, writes=())
+    s_tail = CompiledStage("tail", object(), None, writes=None)
+    stages = (s_stem, s_body, s_body, s_tail)
+
+    legacy_templates = {
+        s_stem.template_key: _MockBound((560 * mib, 52 * mib)),
+        s_body.template_key: _MockBound((560 * mib,)),
+        s_tail.template_key: _MockBound((120 * mib,)),
+    }
+    hoisted_templates = {
+        s_stem.template_key: _MockBound((560 * mib, 52 * mib), carry_prefix=52 * mib),
+        s_body.template_key: _MockBound((560 * mib,)),
+        s_tail.template_key: _MockBound((120 * mib,)),
+    }
+    # Legacy (carry_prefix=None) stays conservative; hoisted advances prefix by 52 MiB only.
+    assert _composite_single_segment_bytes(stages, legacy_templates) == 1172 * mib
+    assert _composite_single_segment_bytes(stages, hoisted_templates) == 612 * mib
+
+    # Verify _staged_pool_prime_sizes elides the separate 54 MiB carry segment when trim_cublas=True.
+    large_carry = _composite_carry_bytes(stages, hoisted_templates, large_only=True)
+    assert large_carry == 54 * mib
+    mono = SimpleNamespace(capture_allocation_sizes=(908 * mib,))
+    staged_legacy = SimpleNamespace(
+        capture_allocation_sizes=(560 * mib, 52 * mib),
+        carry_allocation_bytes=large_carry,
+        large_carry_allocation_bytes=large_carry,
+        single_segment_allocation_bytes=_composite_single_segment_bytes(stages, legacy_templates),
+    )
+    staged_hoisted = SimpleNamespace(
+        capture_allocation_sizes=(560 * mib, 52 * mib),
+        carry_allocation_bytes=large_carry,
+        large_carry_allocation_bytes=large_carry,
+        single_segment_allocation_bytes=_composite_single_segment_bytes(stages, hoisted_templates),
+    )
+    assert _staged_pool_prime_sizes({"mono": mono, "staged": staged_legacy}, trim_cublas=True) == (908 * mib, 54 * mib)
+    assert _staged_pool_prime_sizes({"mono": mono, "staged": staged_hoisted}, trim_cublas=True) == (908 * mib,)
+
+    # Body larger than stem work (350 MiB stem work + 150 MiB carry, 400 MiB body) inside 803 MiB prime_work:
+    # conservative=900 MiB > 803 MiB; hoisted=550 MiB <= 803 MiB.
+    t_tp4_legacy = {
+        s_stem.template_key: _MockBound((350 * mib, 150 * mib)),
+        s_body.template_key: _MockBound((400 * mib,)),
+        s_tail.template_key: _MockBound((40 * mib,)),
+    }
+    t_tp4_hoisted = {
+        s_stem.template_key: _MockBound((350 * mib, 150 * mib), carry_prefix=150 * mib),
+        s_body.template_key: _MockBound((400 * mib,)),
+        s_tail.template_key: _MockBound((40 * mib,)),
+    }
+    assert _composite_single_segment_bytes((s_stem, s_body, s_tail), t_tp4_legacy) == 900 * mib
+    assert _composite_single_segment_bytes((s_stem, s_body, s_tail), t_tp4_hoisted) == 550 * mib
+
+    # Multi-producer pipeline with hoisted outputs accumulates carry prefixes only (142 MiB vs 332 MiB).
+    s_p0 = CompiledStage("p0", object(), None, writes="c0")
+    s_p1 = CompiledStage("p1", object(), None, writes="c1")
+    s_p2 = CompiledStage("p2", object(), None, writes=None)
+    assert _composite_single_segment_bytes(
+        (s_p0, s_p1, s_p2),
+        {
+            s_p0.template_key: _MockBound((80 * mib, 2 * mib), carry_prefix=2 * mib),
+            s_p1.template_key: _MockBound((110 * mib, 20 * mib), carry_prefix=20 * mib),
+            s_p2.template_key: _MockBound((120 * mib,)),
+        },
+    ) == 142 * mib
+
+    # Small-pool-only carry (carry_prefix=0) does not pin a large transient work pool into prefix.
+    s_begin = CompiledStage("begin", object(), None, writes=(("meta", 2),))
+    assert _composite_single_segment_bytes(
+        (s_begin, s_body),
+        {
+            s_begin.template_key: _MockBound((300 * mib, 512 * kib), carry_prefix=0),
+            s_body.template_key: _MockBound((400 * mib,)),
+        },
+    ) == 400 * mib
+
+    # Monolithic encoder + small suffix still reflects its own live peak (794 + 4 = 798 MiB > 794 MiB).
+    s_mono = CompiledStage("mono", object(), None, writes=(("suffix", 2),))
+    assert _composite_single_segment_bytes(
+        (s_mono, s_tail),
+        {
+            s_mono.template_key: _MockBound((794 * mib, 2 * mib, 2 * mib), carry_prefix=4 * mib),
+            s_tail.template_key: _MockBound((40 * mib,)),
+        },
+    ) == 798 * mib
+
+    # BoundForward.capture_carry_prefix_bytes reads graph metadata and survives retire_after_capture().
+    backend = StorageBackend.__new__(StorageBackend)
+    backend.artifact = SimpleNamespace(
+        _flare_graph=SimpleNamespace(
+            _flare_pool_sizes=(("cuda", 560 * mib), ("cuda", 52 * mib)),
+            _flare_carry_prefix_bytes=52 * mib,
+            current_callable=None,
+        ),
+    )
+    bound = BoundForward.__new__(BoundForward)
+    bound.artifact = SimpleNamespace(_artifacts=SimpleNamespace(compiled_fn=backend))
+    assert bound.capture_carry_prefix_bytes == 52 * mib
+    backend.retire_after_capture()
+    assert bound.capture_carry_prefix_bytes == 52 * mib
+
+
+

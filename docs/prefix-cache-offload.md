@@ -49,7 +49,14 @@ Ignition export into a cubin stored in the signed core as
 `CodecLayout.gpu_module`, loaded lazily via `cuModuleLoadData` only in `gpu`
 mode (no CUDA compiler needed for `cargo` builds; `CUDA_DISABLE_JIT=1` honored;
 cores lacking `gpu_module` support `off`/`cpu` and fail `gpu` at startup
-suggesting `cpu` or re-export).
+suggesting `cpu` or re-export). During export of paged-KV recipes, Ignition
+queries the device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and
+caps the active preparation SM budget to the compute SMs remaining after
+reserving the aligned GPU KV codec partition (matching Helios's
+`plan_sm_split` geometry) so captured spin-barrier and cooperative kernels fit
+within the serve-time compute Green Context. At export time, Ignition warns if
+any non-worker graph's recorded `min_compute_sms` still exceeds the compute
+partition remaining for the bundled GPU KV codec.
 
 Both modes compress at the VRAM-to-DRAM boundary and keep compressed bytes
 verbatim across `MemoryStore`, `DiskStore`, `CompositeStore`, `selene-manager`
@@ -205,7 +212,11 @@ the worker return without waiting; `poll` drains completions and failures.
 **Copy-at-publish and retry gating.** The worker calls `store` on each offered
 GPU checkpoint without waiting for GPU pressure: message and prompt checkpoints
 at publication, terminal checkpoints on exact resume (including preemption), and
-compaction heirs with refreshed descendant offers. A `PublishedCheckpoint`
+compaction heirs with refreshed descendant offers. Requests carrying HTTP
+`Cache-Control: no-store` ([API](api.md)) read existing GPU VRAM prefixes
+without initiating host/pool inbound restores, publishing new GPU checkpoints,
+promoting shared checkpoint roles, or emitting host-offload offers or reuse
+notifications. A `PublishedCheckpoint`
 carries up to 256 offered ancestors (nearest first, strictly decreasing tokens),
 complete page chain, tail count, bucket digest, and row slot.
 
@@ -303,11 +314,20 @@ in `CompositeStore`.
 - **`DiskStore`** rebuilds its index on startup and moves records via
   `DiskTransport` (`Staged`, or `shard::Sharded` in
   [Section 2.14](#214-ranks-on-separate-hosts)). `Staged` shares the slab pool
-  with `MemoryStore` and owns an independent transfer handle and disk thread.
-  For raw device restores, `Staged` reads and verifies replicated shares at
-  stored width. Multiple pages can share one staging slot. A replicated row
-  spans the full width of separate slots. The mapped copier reads each share
-  for every rank, while `read_into` expands replicas for host promotion.
+  with `MemoryStore` and owns an independent transfer handle and a split disk
+  pool (`DiskPool`: one write/maintenance lane and up to 4 dedicated read lanes
+  scaled to host CPUs, sharing one completion channel). Single-window reads
+  execute as one worker job without separate `Open`/`Close` round-trips: raw
+  `ReadWindow` opens the file for direct I/O, validates its header and
+  checksums in scratch memory, reads its payload, verifies xxh3 checksums, and
+  closes the handle, while packed `ReadPackedWindow` reads and validates v4
+  metadata via buffered `File::open`, returns the packed payload for
+  copier-side CRC verification and decode, and closes the handle. For raw
+  device restores, `Staged` reads and verifies replicated
+  shares at stored width. Multiple pages can share one staging slot. A
+  replicated row spans the full width of separate slots. The mapped copier reads
+  each share for every rank, while `read_into` expands replicas for host
+  promotion.
   Concurrent device `fetch` jobs targeting the same immutable segment share one
   open file handle and coalesce `WINDOW_PAGES`-aligned (64-page) windows across
   both raw v1–v3 staging slots and v4 packed `ReadPacked` buffers; windows free
@@ -375,9 +395,10 @@ contiguous VMA before CUDA registration.
   where
   `headroom = clamp(5% of retention_slots, 2 × max(row_slots, 1), 10% of retention_slots)`
   and clean ancestors blocked behind unpersisted descendants are excluded from
-  `reclaimable_clean`. Pool-only capture buffers drop moved records immediately
-  once unpinned. Undrained copiers leak their mapping at close rather than
-  freeing memory under active DMA.
+  `reclaimable_clean`. Compressed pool-only capture buffers drop moved records
+  immediately once unpinned; uncompressed pool-only serving copies directly from
+  GPU VRAM into pool windows. Undrained copiers leak their mapping at close rather
+  than freeing memory under active DMA.
 - **NUMA split pool vs registered pool.** Because `cuMemHostRegister` maps host
   memory into every GPU's page tables (1:512 device memory cost), standalone
   memory-only stores without disk or pool split slabs per rank via `cuMemCreate`
@@ -406,15 +427,20 @@ contiguous VMA before CUDA registration.
   `mode`, `uid`, `gid`); matching readable entries skip opening `.ckpt` at
   startup while mismatches/unreadable entries fall back to disk (silent media
   errors with unchanged inode metadata surface at read time).
-  `selene/src/disk.rs` drives `io_uring`/IOCP `O_DIRECT` chunked at 8 MiB
-  (whole-record v4 writes use `O_DIRECT` via 4 KiB-aligned zero-padded tail
-  buffers truncated to exact v4 length before `fdatasync`/rename, falling back
-  to buffered I/O only on `EINVAL`; partial streaming writes stay buffered). Raw
-  opens coalesce the 4 KiB header and page checksums within a 1 MiB scratch
-  buffer (`MAX_TAIL_PAGES`), retrying header-only on failure; raw xxh3 hashing
-  fans out across up to 4 scoped threads (`std::thread::scope`) for `>= 4` pages
-  and `>= 4` CPUs. Failed ring submissions drain all kernel-owned buffers before
-  reporting; undrained shutdown retains worker and buffers.
+  `selene/src/disk.rs` drives worker-local `io_uring` (enabling
+  `IORING_SETUP_SINGLE_ISSUER` and `IORING_SETUP_DEFER_TASKRUN` or
+  `IORING_SETUP_COOP_TASKRUN` when supported, falling back to plain `io_uring`)
+  and Windows IOCP `O_DIRECT`, coalescing contiguous spans up to 8 MiB per
+  transfer (whole-record v4 writes use `O_DIRECT` via 4 KiB-aligned zero-padded
+  tail buffers truncated to exact v4 length before `fdatasync`/rename, falling
+  back to buffered I/O only on `EINVAL`; partial streaming writes stay
+  buffered). Raw opens and single-window `ReadWindow` jobs coalesce the 4 KiB
+  header and page checksums within a 1 MiB scratch buffer (`MAX_TAIL_PAGES`),
+  validating the header before touching caller buffers and retrying header-only
+  on failure; raw xxh3 hashing fans out across up to 4 scoped threads
+  (`std::thread::scope`) for `>= 4` pages and `>= 4` CPUs. Failed ring
+  submissions drain all kernel-owned buffers before reporting; undrained
+  shutdown retains worker and buffers.
 
 ### 2.6 Durability, shutdown drain, and expiry
 
@@ -429,7 +455,8 @@ contiguous VMA before CUDA registration.
   open until republished.
 - **Shutdown drain (`--prefix-cache-drain-on-shutdown[=DURATION]`).** Off by
   default. Saves parked DRAM records to local disk (recent endpoints first after
-  required ancestors) or to the pool when DRAM feeds the manager directly,
+  required ancestors) or to the pool when DRAM feeds the manager directly, and
+  drains in-flight direct GPU-to-pool puts in uncompressed pool-only mode,
   accepting bare flag (unlimited), positive duration, or `=off`. When the local
   disk tier is full, the drain may thin redundant rows and evict committed disk
   leaves strictly colder than the incoming DRAM record (never evicting warmer
@@ -596,8 +623,10 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   polling runs at `50 µs` (`2 ms` otherwise); idle multi-host disk peers sleep
   on `poll(POLLIN)` on Unix (`1 ms` otherwise). Direct I/O isolates the OS page
   cache from normal record writes; all queues and slab pools are fixed and
-  bounded at startup. Manager write-back workers and 270 s shutdown budgeting are
-  specified in
+  bounded at startup. Manager write-back workers, load-adaptive NVMe admission
+  (absorbing DRAM overflow below 80% of `--nvme` and shedding unpromoted
+  zero-hit leaves in RAM at `>= 80%`), `--memory` sizing guidance, and 270 s
+  shutdown budgeting are specified in
   [`selene-manager/README.md#sizing-lifecycle-and-recovery`](../selene-manager/README.md#sizing-lifecycle-and-recovery).
 
 ### 2.11 Configuration and defaults
@@ -820,24 +849,29 @@ worker hooks:
   equivalent local copy after drain, never replanning other pool sources.
 - **Remote staging and multi-host pools:** against a remote manager, the
   instance registers private staging of
-  `(claim_slots + max_open_puts + export_slots) × window_credits` slots (16
-  default), each `max(4 MiB, page_record, row_record)` (`>= 64 MiB`). Copy
+  `(claim_slots + max_open_puts + export_slots) × window_credits` slots (28
+  default with 8 claim slots, 4 open puts, 2 export slots, and 2 window
+  credits), each `max(4 MiB, page_record, row_record)` (`>= 112 MiB`). Copy
   priority is fixed (neighbour GPU, host DRAM, host NVMe, remote NVMe) with no
   synthetic startup transfers; failed and row-only restores do not update rates.
   For multi-host pooled instances, rank 0 owns the session and peers run rank
   agents (all ranks must approve and register before cache sizing; local
   retention is disk-only; internal pool links carry secrets and tokens in
   plaintext on the cluster fabric).
-- **Pool-only capture buffer and shutdown drain:** with only a pool and all
-  ranks in one process, Flare registers a CPU-readable capture buffer of
+- **Pool-only direct GPU puts, capture buffer, and shutdown drain:** with only
+  a pool and all ranks in one process, uncompressed serving uses direct GPU
+  puts (`PutSource::Gpu`), sending `PutBegin(ancestors)` before any D2H copy
+  and copying only unheld tail pages straight into manager pool windows with no
+  private capture buffer. When `--lossless-kv-compression` is enabled in
+  pool-only mode, Flare registers a CPU-readable capture buffer of
   `max(automatic_intake, min(gpu_pages, ceil(max_seq / page_tokens)) + row_slots)`
-  bounded by host budget, capping GPU page capacity so one full chain plus one
+  bounded by host budget so records can be encoded before announcing
+  `PackedOffer` lengths, capping GPU page capacity so one full chain plus one
   row fits (failing `host budget cannot hold a full pool capture` if even the
-  minimum cannot fit). Up to 4 completed leaves retire concurrently while the
-  manager accepts puts; multi-host pool-only instances only restore.
-  DRAM-to-pool shutdown drain skips clean handed-over records, stops early when
-  the manager cannot accept, and cancels unfinished puts before closing the
-  copier.
+  minimum cannot fit). Up to 4 puts run concurrently while the manager accepts
+  puts; multi-host pool-only instances only restore. DRAM-to-pool shutdown
+  drain skips clean handed-over records, stops early when the manager cannot
+  accept, and cancels unfinished puts before closing the copier.
 
 ## 3. Crate boundaries
 
@@ -902,8 +936,8 @@ gauges (`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`) report
 **wall-clock** end-to-end transfer throughput so operators see live contention,
 while restore admission pricing (`HostHit::estimated_seconds`, `worth_restore`,
 `RestoreWait`), GDSF offload-cost hints (`StoreStats.active_inbound_rate`),
-pool-vs-local degradation ranking, and write-side spill profitability use
-**active** transfer time (`Reply::active_elapsed`, slowest participating rank
+pool-vs-local degradation ranking, and local disk write-side spill profitability
+use **active** transfer time (`Reply::active_elapsed`, slowest participating rank
 from worker dequeue to reply—including codec and stream sync, excluding copier
 queue wait, `CopyEngineGate` wait, and host poll delay). On `DiskStore`,
 `bytes_in` credits restored payload bytes per completed fetch (raw for v1–v3,
@@ -928,7 +962,7 @@ reported waits, and independent data-channel peers use per-rank
 copier wait overlapping upstream source/storage/network readiness across
 pipelined windows remains in estimated excluded wait). Genuine storage,
 decode, or uncontended network slowdowns stay in active time and still
-suppress unprofitable restores and spills.
+suppress unprofitable restores and local disk spills.
 
 ## 5. Known limitations
 

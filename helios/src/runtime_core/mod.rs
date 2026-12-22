@@ -24,7 +24,7 @@ pub use deployment_select::{
     SelectedDeployment, select_cluster_deployment,
 };
 mod device_memory;
-pub use device_memory::DeviceCapability;
+pub use device_memory::{DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order};
 pub mod driver;
 mod engram;
 #[cfg(test)]
@@ -35,8 +35,8 @@ pub use format::{
     CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES, CU_STREAM_MEM_OP_WAIT_VALUE_32,
     CU_STREAM_MEM_OP_WAIT_VALUE_64, CU_STREAM_MEM_OP_WRITE_VALUE_32,
     CU_STREAM_MEM_OP_WRITE_VALUE_64, CU_STREAM_WAIT_VALUE_FLUSH, ValidatedBatchMemOp,
-    kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment, validate_batch_mem_op_entry,
-    validate_batch_mem_op_header,
+    is_valid_edge_annotation, kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment,
+    validate_batch_mem_op_entry, validate_batch_mem_op_header,
 };
 pub mod host;
 mod limits;
@@ -55,7 +55,7 @@ mod payload;
 mod peer_access;
 mod persistent_worker;
 pub use persistent_worker::WorkerState;
-pub mod plan;
+pub mod policy;
 pub mod preparation;
 mod protection;
 mod protobuf;
@@ -87,6 +87,10 @@ use std::path::Path;
 mod selection;
 mod sleep;
 mod stack_limit;
+pub use stack_limit::{
+    SHT_CUDA_GLOBAL, SHT_CUDA_LOCAL, SHT_CUDA_RESERVED_SHARED, SHT_CUDA_SHARED, SHT_NOBITS,
+    is_cubin_nobits_kind,
+};
 mod serving;
 #[cfg(test)]
 mod shared_memory_tests;
@@ -111,9 +115,9 @@ use crate::{
     startup::{Phase, StartupProgress},
 };
 use driver::{
-    AllocationProperties, BatchMemOpNodeParams, BatchMemOpParam, CopyEndpoint, CopyParams, Driver,
-    Handle, KernelParams, Location, MemsetParams, StreamMemOpBarrierParams, StreamMemOpValueParams,
-    TensorMap,
+    AllocationProperties, BatchMemOpNodeParams, BatchMemOpParam, CU_STREAM_NON_BLOCKING,
+    CopyEndpoint, CopyParams, Driver, Handle, KernelParams, Location, MemsetParams,
+    StreamMemOpBarrierParams, StreamMemOpValueParams, TensorMap,
 };
 use format::{
     BatchMemOpKind, Blob, CU_LAUNCH_ATTRIBUTE_COOPERATIVE, CooperativeGridPolicy, Core, Memory,
@@ -241,6 +245,71 @@ unsafe fn apply_driver_context_limits(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedAllocation {
+    address: u64,
+    nbytes: usize,
+    memory: Memory,
+}
+
+fn copy_endpoint(
+    storage: ResolvedAllocation,
+    offset: usize,
+    nbytes: usize,
+    host_vmm: bool,
+) -> Result<CopyEndpoint> {
+    let address = storage
+        .address
+        .checked_add(offset as u64)
+        .ok_or_else(|| invalid("copy node reference offset overflow"))?;
+    let mut endpoint = CopyEndpoint {
+        pitch: nbytes,
+        height: 1,
+        ..CopyEndpoint::default()
+    };
+    if matches!(storage.memory, Memory::MappedHost) && !host_vmm {
+        endpoint.memory_type = driver::CU_MEMORYTYPE_HOST as i32;
+        endpoint.host = address as Handle;
+    } else {
+        endpoint.memory_type = driver::CU_MEMORYTYPE_DEVICE as i32;
+        endpoint.device = address;
+    }
+    Ok(endpoint)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_copy_node_status_with(
+    graph_name: &str,
+    node_index: usize,
+    source: &Reference,
+    src: ResolvedAllocation,
+    destination: &Reference,
+    dst: ResolvedAllocation,
+    nbytes: usize,
+    host_vmm: bool,
+    status: i32,
+    check: impl FnOnce(&str, i32) -> Result<()>,
+) -> Result<()> {
+    if status == 0 {
+        return Ok(());
+    }
+    let operation = format!(
+        "cuGraphAddMemcpyNode for graph {graph_name} node {node_index} (src={}+{:#x}[{:?} base={:#x} len={:#x}] dst={}+{:#x}[{:?} base={:#x} len={:#x}] nbytes={:#x} host_vmm={host_vmm})",
+        source.allocation,
+        source.offset,
+        src.memory,
+        src.address,
+        src.nbytes,
+        destination.allocation,
+        destination.offset,
+        dst.memory,
+        dst.address,
+        dst.nbytes,
+        nbytes,
+    );
+    check(&operation, status)
+}
+
 struct Storage {
     base: u64,
     address: u64,
@@ -276,13 +345,34 @@ pub struct NativeResources {
     /// True on single-host PCIe multi-rank deployments where all peer-access graphs must
     /// serialize against host prefix-cache Copy Engine batches.
     gate_peer_access: bool,
-    /// Allocations whose stored payload bytes contain an address inside a `Memory::Peer` range.
-    peer_table_allocations: HashSet<String>,
-    /// Transitive closure of `Memory::Peer` and peer-pointer-table allocations, computed in
+    /// Virtual-address spans of initialized non-weight payload tables whose stored bytes contain
+    /// an address inside a `Memory::Peer` range.
+    peer_table_spans: Vec<(u64, u64)>,
+    /// Transitive closure of `Memory::Peer` allocations and peer-pointer-table spans, computed in
     /// `prepare_kernels` and consumed in `prepare_graphs`.
-    peer_refs: Option<(HashSet<String>, Vec<(u64, u64)>)>,
+    peer_refs: Option<PeerAccessSet>,
     /// Loaded CUDA modules whose globals reference `Memory::Peer` storage.
     peer_modules: HashSet<String>,
+    /// Virtual-address spans of initialized non-weight payload tables whose stored bytes contain
+    /// an address inside an unready runtime-sized or `memory_capacity` interval.
+    unready_table_spans: Vec<(u64, u64)>,
+    /// Transitive closure of runtime-sized, `memory_capacity`, and pointer-table allocations
+    /// not yet ready before `prepare_caches`, computed in `prepare_kernels` and consumed in
+    /// `prepare_graphs`.
+    unready_refs: Option<UnreadyAccessSet>,
+    /// Loaded CUDA modules whose globals reference unready storage.
+    unready_modules: HashSet<String>,
+    /// Referenced startup tuning graphs that passed this rank's local fail-closed eligibility
+    /// checks during `prepare_graphs`.
+    eligible_early_tuning_graphs: HashSet<String>,
+    /// Startup tuning graphs already executed and torn down before `prepare_graphs`.
+    completed_early_tuning_graphs: HashSet<String>,
+    /// Stateless tuning-exclusive CUDA modules unloaded after early startup tuning completed
+    /// (skipped if `prepare_kernels_with_codec` is invoked again during progressive batch fitting).
+    unloaded_early_modules: HashSet<String>,
+    /// Host-only cold-wake replay metadata captured before tearing down early tuning graphs,
+    /// moved into `DeviceReloadPlan` during VMM sleep initialization.
+    cold_wake_tuning_graphs: Vec<sleep::ColdWakeTuningGraph>,
     reservations: Vec<(u64, usize)>,
     execution: Option<protobuf::wire::Execution>,
     // An integrated GPU (GB10) registers host memory without pinning it.
@@ -357,6 +447,18 @@ fn address_in_intervals(value: u64, intervals: &[(u64, u64)], floor: u64, ceilin
     idx > 0 && value < intervals[idx - 1].1
 }
 
+#[inline]
+fn intervals_overlap(start: u64, nbytes: u64, intervals: &[(u64, u64)]) -> bool {
+    if nbytes == 0 || intervals.is_empty() {
+        return false;
+    }
+    let Some(end) = start.checked_add(nbytes) else {
+        return true;
+    };
+    let idx = intervals.partition_point(|&(_, interval_end)| interval_end <= start);
+    idx < intervals.len() && intervals[idx].0 < end
+}
+
 /// Returns true if any little-endian 64-bit value in `bytes` falls inside a sorted, disjoint
 /// address interval in `intervals`.
 ///
@@ -396,42 +498,516 @@ pub(super) fn contains_interval_address(
     }
 }
 
-/// Computes the set of allocation names that are `Memory::Peer` or hold pointers to `Memory::Peer`
-/// (either via explicit `Allocation.relocations` or scanned payload tables), together with their
-/// sorted address intervals for matching inline fixed-address kernel parameters.
+fn relocation_targets_intervals(
+    relocation: &Relocation,
+    allocations: &HashMap<String, Storage>,
+    direct_allocs: &HashSet<String>,
+    intervals: &[(u64, u64)],
+    fail_on_missing: bool,
+) -> bool {
+    if direct_allocs.contains(&relocation.target.allocation) {
+        return true;
+    }
+    let Some(storage) = allocations.get(&relocation.target.allocation) else {
+        return fail_on_missing;
+    };
+    let Some(target_address) = storage.address.checked_add(relocation.target.offset as u64) else {
+        return true;
+    };
+    if intervals.is_empty() {
+        return false;
+    }
+    if matches!(relocation.kind, RelocationKind::TensorMap) {
+        return intervals_overlap(storage.address, storage.nbytes as u64, intervals);
+    }
+    let floor = intervals[0].0;
+    let ceiling = intervals.last().unwrap().1;
+    address_in_intervals(target_address, intervals, floor, ceiling)
+}
+
+fn reference_targets_intervals(
+    reference: &Reference,
+    width: Option<u64>,
+    allocations: &HashMap<String, Storage>,
+    direct_allocs: &HashSet<String>,
+    intervals: &[(u64, u64)],
+    fail_on_missing: bool,
+) -> bool {
+    if direct_allocs.contains(&reference.allocation) {
+        return true;
+    }
+    let Some(storage) = allocations.get(&reference.allocation) else {
+        return fail_on_missing;
+    };
+    let Some(address) = storage.address.checked_add(reference.offset as u64) else {
+        return true;
+    };
+    if intervals.is_empty() {
+        return false;
+    }
+    match width {
+        Some(bytes) => intervals_overlap(address, bytes, intervals),
+        None => address_in_intervals(
+            address,
+            intervals,
+            intervals[0].0,
+            intervals.last().unwrap().1,
+        ),
+    }
+}
+
+/// Computes the set of allocation names that are `Memory::Peer` or hold explicit relocations to
+/// `Memory::Peer` / scanned peer-pointer-table spans, together with the merged sorted address
+/// intervals covering both whole peer/relocated allocations and scanned peer-pointer-table spans.
 fn collect_peer_referencing_allocations(
     core: &Core,
     allocations: &HashMap<String, Storage>,
-    payload_peer_tables: &HashSet<String>,
+    payload_peer_spans: &[(u64, u64)],
 ) -> (HashSet<String>, Vec<(u64, u64)>) {
     let mut peer_refs: HashSet<String> = allocations
         .iter()
         .filter(|(_, storage)| matches!(storage.memory, Memory::Peer))
         .map(|(name, _)| name.clone())
         .collect();
-    for name in payload_peer_tables {
-        if allocations.contains_key(name) {
-            peer_refs.insert(name.clone());
-        }
-    }
-    loop {
+    let build_intervals = |names: &HashSet<String>| -> Vec<(u64, u64)> {
+        let mut intervals =
+            storage_intervals(names.iter().filter_map(|name| allocations.get(name)));
+        intervals.extend_from_slice(payload_peer_spans);
+        merge_sorted_intervals(intervals)
+    };
+    let intervals = loop {
+        let intervals = build_intervals(&peer_refs);
         let before = peer_refs.len();
         for allocation in &core.allocations {
             if !peer_refs.contains(&allocation.name)
-                && allocation
-                    .relocations
-                    .iter()
-                    .any(|rel| peer_refs.contains(&rel.target.allocation))
+                && allocation.relocations.iter().any(|rel| {
+                    relocation_targets_intervals(rel, allocations, &peer_refs, &intervals, false)
+                })
             {
                 peer_refs.insert(allocation.name.clone());
             }
         }
         if peer_refs.len() == before {
+            break intervals;
+        }
+    };
+    (peer_refs, intervals)
+}
+
+/// Referenced startup tuning graph names in manifest declaration order.
+fn referenced_tuning_graph_names(execution: &protobuf::wire::Execution) -> Vec<String> {
+    let referenced: HashSet<&str> = execution
+        .graphs
+        .iter()
+        .flat_map(|graph| {
+            graph
+                .tuned_bindings
+                .iter()
+                .map(|binding| binding.tuning_graph.as_str())
+        })
+        .collect();
+    execution
+        .tuning_graphs
+        .iter()
+        .filter(|graph| referenced.contains(graph.name.as_str()))
+        .map(|graph| graph.name.clone())
+        .collect()
+}
+
+/// True when a core declares referenced startup tuning graphs without `Execution.async_transfers`,
+/// making it a candidate for early pre-cache tuning execution and teardown.
+fn core_has_early_tuning_candidates(core: &Core) -> bool {
+    core.execution.as_ref().is_some_and(|execution| {
+        execution.async_transfers.is_empty() && !referenced_tuning_graph_names(execution).is_empty()
+    })
+}
+
+/// Transitive closure of storage not yet backed or published before `prepare_caches`:
+/// runtime-sized allocations (`sizing.is_some()`), the `memory_capacity` buffer span,
+/// payload-scanned pointer tables, and allocations with relocations targeting any of those.
+type PeerAccessSet = (HashSet<String>, Vec<(u64, u64)>);
+
+#[derive(Clone, Debug, Default)]
+struct UnreadyAccessSet {
+    allocations: HashSet<String>,
+    intervals: Vec<(u64, u64)>,
+    fail_closed: bool,
+}
+
+fn allocation_address_and_extent(
+    allocation: &format::Allocation,
+    allocations: &HashMap<String, Storage>,
+) -> Option<(u64, u64)> {
+    let storage = allocations.get(&allocation.name);
+    let address = storage.map(|s| s.address).or(allocation.address)?;
+    let extent = allocation
+        .extent()
+        .max(storage.map_or(0, |s| s.nbytes)) as u64;
+    Some((address, extent))
+}
+
+fn resolve_memory_capacity_span(
+    core: &Core,
+    allocations: &HashMap<String, Storage>,
+) -> std::result::Result<Option<(String, u64, u64)>, ()> {
+    let Some(execution) = core.execution.as_ref() else {
+        return Ok(None);
+    };
+    let Some(buffer) = execution
+        .buffers
+        .iter()
+        .find(|buffer| buffer.name == "memory_capacity")
+    else {
+        return Ok(None);
+    };
+    let reference = buffer.reference.as_ref().ok_or(())?;
+    let alloc = core
+        .allocations
+        .iter()
+        .find(|allocation| allocation.name == reference.allocation)
+        .ok_or(())?;
+    let (base, extent) = allocation_address_and_extent(alloc, allocations).ok_or(())?;
+    let end_offset = reference.offset.checked_add(buffer.nbytes).ok_or(())?;
+    if buffer.nbytes == 0 || end_offset > extent {
+        return Err(());
+    }
+    let start = base.checked_add(reference.offset).ok_or(())?;
+    let end = start.checked_add(buffer.nbytes).ok_or(())?;
+    Ok(Some((reference.allocation.clone(), start, end)))
+}
+
+fn seed_unready_intervals(
+    core: &Core,
+    allocations: &HashMap<String, Storage>,
+) -> Option<Vec<(u64, u64)>> {
+    let memory_capacity = resolve_memory_capacity_span(core, allocations).ok()?;
+    let mut intervals = Vec::new();
+    for allocation in &core.allocations {
+        if allocation.sizing.is_none() {
+            continue;
+        }
+        let (base, extent) = allocation_address_and_extent(allocation, allocations)?;
+        if extent > 0 {
+            let end = base.checked_add(extent)?;
+            intervals.push((base, end));
+        }
+    }
+    if let Some((_, start, end)) = memory_capacity
+        && start < end
+    {
+        intervals.push((start, end));
+    }
+    Some(merge_sorted_intervals(intervals))
+}
+
+fn collect_unready_referencing_allocations(
+    core: &Core,
+    allocations: &HashMap<String, Storage>,
+    payload_unready_spans: &[(u64, u64)],
+) -> UnreadyAccessSet {
+    let Some(mut base_intervals) = seed_unready_intervals(core, allocations) else {
+        return UnreadyAccessSet {
+            fail_closed: true,
+            ..Default::default()
+        };
+    };
+    base_intervals.extend_from_slice(payload_unready_spans);
+    let base_intervals = merge_sorted_intervals(base_intervals);
+    let mut unready_allocs: HashSet<String> = core
+        .allocations
+        .iter()
+        .filter(|allocation| allocation.sizing.is_some())
+        .map(|allocation| allocation.name.clone())
+        .collect();
+    let build_intervals = |names: &HashSet<String>| -> Option<Vec<(u64, u64)>> {
+        let mut intervals = base_intervals.clone();
+        for name in names {
+            let Some(storage) = allocations.get(name) else {
+                continue;
+            };
+            if storage.nbytes > 0 {
+                let end = storage.address.checked_add(storage.nbytes as u64)?;
+                intervals.push((storage.address, end));
+            }
+        }
+        Some(merge_sorted_intervals(intervals))
+    };
+    let intervals = loop {
+        let Some(intervals) = build_intervals(&unready_allocs) else {
+            return UnreadyAccessSet {
+                fail_closed: true,
+                ..Default::default()
+            };
+        };
+        let before = unready_allocs.len();
+        for allocation in &core.allocations {
+            if !unready_allocs.contains(&allocation.name)
+                && allocation.relocations.iter().any(|rel| {
+                    relocation_targets_intervals(rel, allocations, &unready_allocs, &intervals, true)
+                })
+            {
+                unready_allocs.insert(allocation.name.clone());
+            }
+        }
+        if unready_allocs.len() == before {
+            break intervals;
+        }
+    };
+    UnreadyAccessSet {
+        allocations: unready_allocs,
+        intervals,
+        fail_closed: false,
+    }
+}
+
+fn memset_byte_span(pitch: usize, element_size: u32, width: usize, height: usize) -> Option<u64> {
+    let row_bytes = (width as u64).checked_mul(u64::from(element_size))?;
+    if height <= 1 {
+        Some(row_bytes)
+    } else {
+        let rows = (height - 1) as u64;
+        rows.checked_mul(pitch as u64)?.checked_add(row_bytes)
+    }
+}
+
+/// Inspect one graph node and return `true` if it may access storage not yet ready before
+/// `prepare_caches` (runtime-sized allocations, `memory_capacity`, transitive pointer tables,
+/// or modules whose globals reference unready storage).
+fn node_unready_usage(
+    node: &Node,
+    function_modules: &HashMap<usize, &str>,
+    allocations: &HashMap<String, Storage>,
+    unready: &UnreadyAccessSet,
+    unready_modules: &HashSet<String>,
+) -> bool {
+    if unready.fail_closed {
+        return true;
+    }
+    let ref_is_unready = |reference: &Reference, width: Option<u64>| -> bool {
+        reference_targets_intervals(
+            reference,
+            width,
+            allocations,
+            &unready.allocations,
+            &unready.intervals,
+            true,
+        )
+    };
+    let blob_is_unready = |blob: &Blob| -> bool {
+        blob.relocations.iter().any(|rel| {
+            relocation_targets_intervals(
+                rel,
+                allocations,
+                &unready.allocations,
+                &unready.intervals,
+                true,
+            )
+        }) || contains_interval_address(&blob.data, &unready.intervals, None)
+    };
+    match node {
+        Node::Copy {
+            source,
+            destination,
+            nbytes,
+        } => {
+            ref_is_unready(source, Some(*nbytes as u64))
+                || ref_is_unready(destination, Some(*nbytes as u64))
+        }
+        Node::Memset {
+            destination,
+            pitch,
+            element_size,
+            width,
+            height,
+            ..
+        } => match memset_byte_span(*pitch, *element_size, *width, *height) {
+            Some(span) => ref_is_unready(destination, Some(span)),
+            None => true,
+        },
+        Node::Kernel {
+            function,
+            arguments,
+            attributes,
+            ..
+        } => {
+            let module_unready = function_modules
+                .get(function)
+                .is_some_and(|module| unready_modules.contains(*module));
+            let arg_unready = arguments.iter().any(blob_is_unready)
+                || attributes
+                    .iter()
+                    .any(|attr| blob_is_unready(&attr.value));
+            module_unready || arg_unready
+        }
+        Node::Empty | Node::EventWait { .. } => false,
+        Node::BatchMemOp { ops, .. } => ops.iter().any(|op| {
+            op.address()
+                .is_some_and(|target| ref_is_unready(target, op.access_width().map(|w| w as u64)))
+        }),
+    }
+}
+
+/// Validate that a tuning graph's `status_buffer` and every declared `output` live in fixed
+/// `Memory::Device | Memory::MappedHost` storage disjoint from unready intervals, returning
+/// `status_address` when valid.
+fn validate_early_tuning_buffers(
+    core: &Core,
+    allocations: &HashMap<String, Storage>,
+    tuner: &protobuf::wire::TuningGraph,
+    unready: &UnreadyAccessSet,
+) -> Option<u64> {
+    if unready.fail_closed || tuner.outputs.is_empty() {
+        return None;
+    }
+    let execution = core.execution.as_ref()?;
+    let alloc_is_fixed = |name: &str| {
+        core.allocations
+            .iter()
+            .find(|a| a.name == name)
+            .is_some_and(|a| a.sizing.is_none())
+    };
+    let resolve_buf = |buffer_name: &str| -> Option<(&protobuf::wire::Buffer, &Storage, u64, usize)> {
+        if buffer_name == "memory_capacity" {
+            return None;
+        }
+        let buffer = execution.buffers.iter().find(|b| b.name == buffer_name)?;
+        let reference = buffer.reference.as_ref()?;
+        if !alloc_is_fixed(&reference.allocation)
+            || unready.allocations.contains(&reference.allocation)
+        {
+            return None;
+        }
+        let storage = allocations.get(&reference.allocation)?;
+        if !matches!(storage.memory, Memory::Device | Memory::MappedHost) {
+            return None;
+        }
+        let nbytes = usize::try_from(buffer.nbytes).ok()?;
+        let offset = usize::try_from(reference.offset).ok()?;
+        if offset.checked_add(nbytes).is_none_or(|end| end > storage.nbytes) {
+            return None;
+        }
+        let address = storage.address.checked_add(offset as u64)?;
+        if intervals_overlap(address, nbytes as u64, &unready.intervals) {
+            return None;
+        }
+        Some((buffer, storage, address, nbytes))
+    };
+    let (status_buf, _, status_address, status_nbytes) = resolve_buf(&tuner.status_buffer)?;
+    if status_buf.dtype != "int32"
+        || status_buf.shape != [1]
+        || status_buf.strides != [1]
+        || status_nbytes != 4
+    {
+        return None;
+    }
+    for output_name in &tuner.outputs {
+        resolve_buf(output_name)?;
+    }
+    Some(status_address)
+}
+
+/// Read-only view over either an active [`Core`] or an unpruned [`selection::BatchCatalog`]
+/// used to evaluate early startup tuning declaration order and tuning-exclusive modules without
+/// cloning catalog vectors.
+#[derive(Clone, Copy)]
+struct CatalogView<'a> {
+    modules: &'a [format::Module],
+    functions: &'a [format::Function],
+    graphs: &'a [format::Graph],
+    execution: Option<&'a protobuf::wire::Execution>,
+}
+
+impl<'a> CatalogView<'a> {
+    fn from_core(core: &'a Core) -> Self {
+        Self {
+            modules: &core.modules,
+            functions: &core.functions,
+            graphs: &core.graphs,
+            execution: core.execution.as_ref(),
+        }
+    }
+}
+
+/// Select the longest uncompleted prefix of startup tuning graphs in declaration order
+/// (`full_tuning_order`, or `execution`'s referenced tuning graphs when non-progressive) that is
+/// unanimously eligible across all local ranks. Stopping at the first uncompleted producer that
+/// is absent from the active catalog or ineligible on any rank preserves manifest declaration
+/// order across both cross-rank execution and progressive single-GPU batch fitting.
+fn select_unanimous_early_tuning_prefix(
+    execution: &protobuf::wire::Execution,
+    full_tuning_order: Option<&[String]>,
+    already_completed: &HashSet<String>,
+    per_rank_eligible: &[&HashSet<String>],
+    multi_host_cluster: bool,
+    has_roce: bool,
+) -> Vec<String> {
+    if multi_host_cluster
+        || has_roce
+        || !execution.async_transfers.is_empty()
+        || per_rank_eligible.is_empty()
+    {
+        return Vec::new();
+    }
+    let active_order = referenced_tuning_graph_names(execution);
+    let order = full_tuning_order.unwrap_or(&active_order);
+    let mut selected = Vec::new();
+    for name in order {
+        if already_completed.contains(name) {
+            continue;
+        }
+        if per_rank_eligible.iter().all(|eligible| eligible.contains(name)) {
+            selected.push(name.clone());
+        } else {
             break;
         }
     }
-    let intervals = storage_intervals(peer_refs.iter().filter_map(|name| allocations.get(name)));
-    (peer_refs, intervals)
+    selected
+}
+
+/// Identify stateless CUDA modules referenced exclusively by `completed_early` tuning graphs
+/// across `catalog` (never by any surviving serving graph, non-early tuning graph, persistent
+/// worker, queued copy helper, or GPU KV codec module, and carrying no module globals).
+fn collect_tuning_exclusive_stateless_modules(
+    catalog: CatalogView<'_>,
+    completed_early: &HashSet<String>,
+    codec_gpu_module: Option<&str>,
+) -> HashSet<String> {
+    if completed_early.is_empty() {
+        return HashSet::new();
+    }
+    let mut early_fn_ids = HashSet::new();
+    let mut retained_fn_ids = HashSet::new();
+    for graph in catalog.graphs {
+        if completed_early.contains(&graph.name) {
+            early_fn_ids.extend(graph.functions.iter().copied());
+        } else {
+            retained_fn_ids.extend(graph.functions.iter().copied());
+        }
+    }
+    let early_modules: HashSet<&str> = catalog
+        .functions
+        .iter()
+        .filter(|func| early_fn_ids.contains(&func.id))
+        .map(|func| func.module.as_str())
+        .collect();
+    let retained_modules: HashSet<&str> = catalog
+        .functions
+        .iter()
+        .filter(|func| retained_fn_ids.contains(&func.id))
+        .map(|func| func.module.as_str())
+        .collect();
+    catalog
+        .modules
+        .iter()
+        .filter(|module| {
+            early_modules.contains(module.name.as_str())
+                && !retained_modules.contains(module.name.as_str())
+                && module.globals.is_empty()
+                && module.name != crate::queued_copy::MODULE_NAME
+                && codec_gpu_module != Some(module.name.as_str())
+        })
+        .map(|module| module.name.clone())
+        .collect()
 }
 
 /// Inspect one graph node and return `(has_peer_copy_node, has_peer_access)`.
@@ -454,25 +1030,47 @@ fn node_peer_usage(
             .get(&reference.allocation)
             .is_some_and(|storage| matches!(storage.memory, Memory::Peer))
     };
+    let ref_is_peer = |reference: &Reference, width: Option<u64>| {
+        reference_targets_intervals(
+            reference,
+            width,
+            allocations,
+            peer_refs,
+            peer_ref_intervals,
+            false,
+        )
+    };
     let blob_references_peer = |blob: &Blob| {
-        blob.relocations
-            .iter()
-            .any(|rel| peer_refs.contains(&rel.target.allocation))
-            || contains_interval_address(&blob.data, peer_ref_intervals, None)
+        blob.relocations.iter().any(|rel| {
+            relocation_targets_intervals(rel, allocations, peer_refs, peer_ref_intervals, false)
+        }) || contains_interval_address(&blob.data, peer_ref_intervals, None)
     };
     match node {
         Node::Copy {
             source,
             destination,
-            ..
+            nbytes,
         } => {
             let copy_peer = is_direct_peer(source) || is_direct_peer(destination);
             let access_peer = copy_peer
-                || peer_refs.contains(&source.allocation)
-                || peer_refs.contains(&destination.allocation);
+                || ref_is_peer(source, Some(*nbytes as u64))
+                || ref_is_peer(destination, Some(*nbytes as u64));
             (copy_peer, access_peer)
         }
-        Node::Memset { destination, .. } => (false, peer_refs.contains(&destination.allocation)),
+        Node::Memset {
+            destination,
+            pitch,
+            element_size,
+            width,
+            height,
+            ..
+        } => (
+            false,
+            match memset_byte_span(*pitch, *element_size, *width, *height) {
+                Some(span) => ref_is_peer(destination, Some(span)),
+                None => true,
+            },
+        ),
         Node::Kernel {
             function,
             arguments,
@@ -493,7 +1091,7 @@ fn node_peer_usage(
             false,
             ops.iter().any(|op| {
                 op.address()
-                    .is_some_and(|target| peer_refs.contains(&target.allocation))
+                    .is_some_and(|target| ref_is_peer(target, op.access_width().map(|w| w as u64)))
             }),
         ),
     }
@@ -511,6 +1109,39 @@ unsafe fn device_sm_count(driver: &Driver, device: i32) -> Result<u32> {
         .ok()
         .filter(|&sms| sms > 0)
         .ok_or_else(|| invalid("device reported non-positive SM count"))
+}
+
+fn validate_retained_dependencies(
+    graph_name: &str,
+    mut declared: Vec<(usize, usize, [u8; 8])>,
+    sources: &[Handle],
+    destinations: &[Handle],
+    data: &[[u8; 8]],
+) -> Result<()> {
+    if sources.len() != declared.len()
+        || destinations.len() != declared.len()
+        || data.len() != declared.len()
+    {
+        return Err(invalid(format!(
+            "graph {graph_name}: driver retains {} dependencies, core declares {}",
+            sources.len(),
+            declared.len()
+        )));
+    }
+    let mut observed: Vec<(usize, usize, [u8; 8])> = sources
+        .iter()
+        .zip(destinations.iter())
+        .zip(data.iter())
+        .map(|((&s, &d), &a)| (s as usize, d as usize, a))
+        .collect();
+    declared.sort_unstable();
+    observed.sort_unstable();
+    if declared != observed {
+        return Err(invalid(format!(
+            "graph {graph_name}: driver retained dependency annotations do not match declared edges"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_graph_sm_bounds(
@@ -593,6 +1224,15 @@ fn plan_cooperative_grid_for_cluster(
     regular_dims: Option<[u32; 3]>,
     preferred_dims: Option<[u32; 3]>,
 ) -> Result<Option<[u32; 3]>> {
+    if let Some(reg_dims) = regular_dims {
+        validate_recorded_cluster_grid_divisibility(
+            graph_name,
+            grid,
+            reg_dims,
+            preferred_dims,
+            codec_hint,
+        )?;
+    }
     let capacity = active_cluster_cta_cap.map_or(sm_capacity, |cap| sm_capacity.min(cap));
     let total_ctas = u64::from(grid[0])
         .checked_mul(u64::from(grid[1]))
@@ -601,13 +1241,15 @@ fn plan_cooperative_grid_for_cluster(
     if !launch_too_large && total_ctas <= capacity {
         return Ok(None);
     }
+    let cap_detail = match active_cluster_cta_cap {
+        Some(cluster_cap) if cluster_cap < sm_capacity => {
+            format!(
+                "{cluster_cap} active-cluster CTAs, capped below {blocks_per_sm} blocks/SM * {avail_sms} SMs"
+            )
+        }
+        _ => format!("{blocks_per_sm} blocks/SM * {avail_sms} SMs"),
+    };
     if policy == CooperativeGridPolicy::Fixed {
-        let cap_detail = match active_cluster_cta_cap {
-            Some(cluster_cap) if cluster_cap < sm_capacity => {
-                format!("{cluster_cap} active-cluster CTAs, capped below {blocks_per_sm} blocks/SM * {avail_sms} SMs")
-            }
-            _ => format!("{blocks_per_sm} blocks/SM * {avail_sms} SMs"),
-        };
         if total_ctas > capacity {
             return Err(invalid(format!(
                 "graph {graph_name} fixed-grid cooperative kernel {symbol} requires grid {grid:?} ({total_ctas} CTAs), exceeding resident capacity {capacity} ({cap_detail}){codec_hint}",
@@ -617,7 +1259,14 @@ fn plan_cooperative_grid_for_cluster(
             "graph {graph_name} fixed-grid cooperative kernel {symbol} with grid {grid:?} ({total_ctas} CTAs) was rejected by CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE (estimated resident capacity {capacity} = {cap_detail}){codec_hint}",
         )));
     }
-    clamp_cooperative_grid_for_cluster(grid, capacity, regular_dims, preferred_dims).map(Some)
+    let clamped = clamp_cooperative_grid_for_cluster(grid, capacity, regular_dims, preferred_dims)?;
+    if clamped == grid {
+        debug_assert!(launch_too_large);
+        return Err(invalid(format!(
+            "graph {graph_name} cooperative kernel {symbol} with grid {grid:?} ({total_ctas} CTAs) was rejected by CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE despite estimated resident capacity {capacity} ({cap_detail}){codec_hint}",
+        )));
+    }
+    Ok(Some(clamped))
 }
 
 /// Clamp a cooperative clustered grid strictly along its largest dimension (preserving the other
@@ -986,9 +1635,16 @@ impl NativeResources {
                 peer_copy_graphs: vec![],
                 peer_access_graphs: vec![],
                 gate_peer_access: false,
-                peer_table_allocations: HashSet::new(),
+                peer_table_spans: Vec::new(),
                 peer_refs: None,
                 peer_modules: HashSet::new(),
+                unready_table_spans: Vec::new(),
+                unready_refs: None,
+                unready_modules: HashSet::new(),
+                eligible_early_tuning_graphs: HashSet::new(),
+                completed_early_tuning_graphs: HashSet::new(),
+                unloaded_early_modules: HashSet::new(),
+                cold_wake_tuning_graphs: Vec::new(),
                 reservations: vec![],
                 execution: core.execution.clone(),
                 integrated: integrated != 0,
@@ -1068,30 +1724,13 @@ impl NativeResources {
     }
 
     fn relocate(&self, data: &mut [u8], relocation: &Relocation, offset: usize) -> Result<()> {
-        let address = self.address(&relocation.target);
-        match relocation.kind {
-            RelocationKind::Pointer => {
-                data[offset..offset + 8].copy_from_slice(&address.to_le_bytes())
-            }
-            RelocationKind::TensorMap => {
-                let mut descriptor = TensorMap(data[offset..offset + 128].try_into().unwrap());
-                // SAFETY: TensorMap has CUDA's required 64-byte alignment. The
-                // descriptor and replacement allocation were validated before use.
-                self.driver.check("cuTensorMapReplaceAddress", unsafe {
-                    (self.driver.tensor_map_replace)(&mut descriptor, address as Handle)
-                })?;
-                data[offset..offset + 128].copy_from_slice(&descriptor.0);
-            }
-        }
-        Ok(())
-    }
-
-    fn bind(&self, blob: &Blob) -> Result<Vec<u8>> {
-        let mut data = blob.data.clone();
-        for relocation in &blob.relocations {
-            self.relocate(&mut data, relocation, relocation.offset)?;
-        }
-        Ok(data)
+        relocate_with_address(
+            &self.driver,
+            self.address(&relocation.target),
+            data,
+            relocation,
+            offset,
+        )
     }
 
     unsafe fn reserve(&mut self, core: &Core) -> Result<()> {
@@ -1153,6 +1792,7 @@ impl NativeResources {
                 )));
             }
             for allocation in &core.allocations {
+                phase.check_cancelled()?;
                 if matches!(allocation.memory, Memory::MappedHost)
                     || self
                         .allocations
@@ -1253,9 +1893,10 @@ impl NativeResources {
 
     unsafe fn allocate_mapped_host_vmm(&mut self, core: &Core, phase: &Phase) -> Result<()> {
         if self.host_mappings.is_empty() {
-            unsafe { self.allocate_host(core)? };
+            unsafe { self.allocate_host(core, phase)? };
         }
         for allocation in &core.allocations {
+            phase.check_cancelled()?;
             if allocation.sizing.is_some()
                 || !matches!(allocation.memory, Memory::MappedHost)
                 || self
@@ -1294,8 +1935,6 @@ impl NativeResources {
         Ok(())
     }
 
-    /// Map and pre-fault fixed `MappedHost` VMAs (without CUDA context locks) while concurrently
-    /// streaming `Device` payload bytes into GPU memory. Returns the `512 MiB` registration chunks
     /// Reserve fixed `Memory::MappedHost` virtual address spans ahead of background
     /// `mmap(NULL, ...)` callers (such as the overlapped Engram table loader) without
     /// pre-faulting physical pages yet. On `host_vmm` ranks, performs the VMM mapped-host
@@ -1339,8 +1978,9 @@ impl NativeResources {
         if self.host_vmm {
             let _ = reserved;
             unsafe {
-                let peer_tables = self.load_device_plan(path, core, phase, device_plan)?;
-                self.peer_table_allocations.extend(peer_tables);
+                let tables = self.load_device_plan(path, core, phase, device_plan)?;
+                self.record_peer_tables(tables.peer_spans);
+                self.record_unready_tables(tables.unready_spans);
             }
             return Ok(PendingHostRegistration::default());
         }
@@ -1380,13 +2020,15 @@ impl NativeResources {
             match host_result {
                 Ok((allocation, pending)) => {
                     self.attach_mapped_host(allocation, &silent);
-                    let peer_tables = device_result?;
-                    self.peer_table_allocations.extend(peer_tables);
+                    let tables = device_result?;
+                    self.record_peer_tables(tables.peer_spans);
+                    self.record_unready_tables(tables.unready_spans);
                     Ok(pending)
                 }
                 Err(host_error) => {
-                    let peer_tables = device_result?;
-                    self.peer_table_allocations.extend(peer_tables);
+                    let tables = device_result?;
+                    self.record_peer_tables(tables.peer_spans);
+                    self.record_unready_tables(tables.unready_spans);
                     Err(host_error)
                 }
             }
@@ -1398,9 +2040,9 @@ impl NativeResources {
         }
     }
 
-    /// Pin and GPU-map previously `mmap`-prepared `MappedHost` chunks in `512 MiB` windows,
-    /// signaling `gate` after each chunk so concurrent `O_DIRECT` readers can stream into
-    /// registered pages immediately.
+    /// Pin and GPU-map previously `mmap`-prepared `MappedHost` chunks (`512 MiB`-aligned except
+    /// where extended to the page-aligned end of a straddling allocation), signaling `gate` after
+    /// each chunk so concurrent `O_DIRECT` readers can stream into registered pages immediately.
     unsafe fn register_pending_mapped_host(
         &mut self,
         core: &Core,
@@ -1510,8 +2152,62 @@ impl NativeResources {
         peer_address_intervals(&self.allocations)
     }
 
-    fn record_peer_tables(&mut self, tables: impl IntoIterator<Item = String>) {
-        self.peer_table_allocations.extend(tables);
+    fn unready_intervals(&self, core: &Core) -> Vec<(u64, u64)> {
+        if !core_has_early_tuning_candidates(core) {
+            return Vec::new();
+        }
+        seed_unready_intervals(core, &self.allocations).unwrap_or_default()
+    }
+
+    fn record_peer_tables(&mut self, spans: impl IntoIterator<Item = (u64, u64)>) {
+        self.peer_table_spans.extend(spans);
+    }
+
+    fn record_unready_tables(&mut self, spans: impl IntoIterator<Item = (u64, u64)>) {
+        self.unready_table_spans.extend(spans);
+    }
+
+    fn eligible_early_tuning_graphs(&self) -> &HashSet<String> {
+        &self.eligible_early_tuning_graphs
+    }
+
+    fn fixed_reference_allocations(&self) -> HashMap<String, ResolvedAllocation> {
+        self.allocations
+            .iter()
+            .filter(|(_, storage)| {
+                storage.nbytes > 0
+                    && matches!(storage.memory, Memory::Device | Memory::MappedHost)
+            })
+            .map(|(name, storage)| {
+                (
+                    name.clone(),
+                    ResolvedAllocation {
+                        address: storage.address,
+                        nbytes: storage.nbytes,
+                        memory: storage.memory,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn compute_partition_cluster(&self) -> Option<PartitionClusterContext> {
+        let partition = self.green_partition.as_ref()?;
+        let codec_hint = if !partition.codec_context.is_null() {
+            persistent_worker::CPU_CODEC_HINT
+        } else {
+            ""
+        };
+        Some(PartitionClusterContext {
+            avail_sms: partition.compute_sm_count,
+            compute_coscheduled: Some(partition.compute_coscheduled_alignment),
+            structured_split: partition.structured_split,
+            codec_hint,
+        })
+    }
+
+    fn device_sm_count(&self) -> Result<u32> {
+        unsafe { device_sm_count(&self.driver, self.device) }
     }
 
     fn collect_device_payload_plan<F: payload::Files>(
@@ -1529,12 +2225,20 @@ impl NativeResources {
         core: &Core,
         phase: &Phase,
         device_plan: &payload::DeviceLoadPlan,
-    ) -> Result<HashSet<String>> {
+    ) -> Result<payload::ScannedTables> {
         let peer_intervals = peer_address_intervals(&self.allocations);
+        let unready_intervals = self.unready_intervals(core);
         unsafe {
             self.driver
                 .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
-            payload::load_device_plan(self, path, core, phase, device_plan, &peer_intervals)
+            payload::load_device_plan(
+                self,
+                path,
+                phase,
+                device_plan,
+                &peer_intervals,
+                &unready_intervals,
+            )
         }
     }
 
@@ -1571,11 +2275,21 @@ impl NativeResources {
         ranks: usize,
     ) -> Result<()> {
         let peer_intervals = peer_address_intervals(&self.allocations);
+        let unready_intervals = self.unready_intervals(core);
         unsafe {
             self.driver
                 .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
-            let peer_tables = payload::load(self, files, core, phase, ranks, &peer_intervals)?;
-            self.peer_table_allocations.extend(peer_tables);
+            let tables = payload::load(
+                self,
+                files,
+                core,
+                phase,
+                ranks,
+                &peer_intervals,
+                &unready_intervals,
+            )?;
+            self.record_peer_tables(tables.peer_spans);
+            self.record_unready_tables(tables.unready_spans);
             self.apply_payload_relocations(core)
         }
     }
@@ -1662,6 +2376,7 @@ impl NativeResources {
             let mut loaded_images: Vec<(&format::Module, Vec<u8>)> =
                 Vec::with_capacity(core.modules.len());
             for module in &core.modules {
+                phase.check_cancelled()?;
                 if skip_module == Some(module.name.as_str()) {
                     phase.advance(1);
                     continue;
@@ -1828,13 +2543,41 @@ impl NativeResources {
             let (peer_refs, peer_ref_intervals) = collect_peer_referencing_allocations(
                 core,
                 &self.allocations,
-                &self.peer_table_allocations,
+                &self.peer_table_spans,
             );
+            let unready_refs = collect_unready_referencing_allocations(
+                core,
+                &self.allocations,
+                &self.unready_table_spans,
+            );
+            let active_surviving_fn_ids: HashSet<usize> = core
+                .graphs
+                .iter()
+                .filter(|graph| !self.completed_early_tuning_graphs.contains(&graph.name))
+                .flat_map(|graph| graph.functions.iter().copied())
+                .collect();
+            let active_surviving_modules: HashSet<&str> = core
+                .functions
+                .iter()
+                .filter(|func| active_surviving_fn_ids.contains(&func.id))
+                .map(|func| func.module.as_str())
+                .collect();
             let mut modules: HashMap<String, Handle> = self.modules.iter().cloned().collect();
             for (module, image) in loaded_images {
+                phase.check_cancelled()?;
                 if modules.contains_key(&module.name) {
                     phase.advance(1);
                     continue;
+                }
+                if self.unloaded_early_modules.contains(&module.name) {
+                    let still_needed = active_surviving_modules.contains(module.name.as_str())
+                        || !module.globals.is_empty()
+                        || module.name == crate::queued_copy::MODULE_NAME;
+                    if !still_needed {
+                        phase.advance(1);
+                        continue;
+                    }
+                    self.unloaded_early_modules.remove(&module.name);
                 }
                 let mut handle = null_mut();
                 driver.check(
@@ -1844,6 +2587,7 @@ impl NativeResources {
                 self.modules.push((module.name.clone(), handle));
                 modules.insert(module.name.clone(), handle);
                 let mut module_uses_peer = false;
+                let mut module_uses_unready = unready_refs.fail_closed && !module.globals.is_empty();
                 for global in &module.globals {
                     let symbol = CString::new(global.symbol.as_str()).unwrap();
                     let (mut address, mut size) = (0, 0);
@@ -1858,14 +2602,41 @@ impl NativeResources {
                             global.symbol
                         )));
                     }
-                    if !peer_ref_intervals.is_empty()
-                        && (global
-                            .relocations
-                            .iter()
-                            .any(|rel| peer_refs.contains(&rel.target.allocation))
-                            || contains_interval_address(&contents, &peer_ref_intervals, Some(0)))
+                    if (!peer_refs.is_empty() || !peer_ref_intervals.is_empty())
+                        && (global.relocations.iter().any(|rel| {
+                            relocation_targets_intervals(
+                                rel,
+                                &self.allocations,
+                                &peer_refs,
+                                &peer_ref_intervals,
+                                false,
+                            )
+                        }) || contains_interval_address(
+                            &contents,
+                            &peer_ref_intervals,
+                            Some(0),
+                        ))
                     {
                         module_uses_peer = true;
+                    }
+                    if !module_uses_unready
+                        && (!unready_refs.allocations.is_empty()
+                            || !unready_refs.intervals.is_empty())
+                        && (global.relocations.iter().any(|rel| {
+                            relocation_targets_intervals(
+                                rel,
+                                &self.allocations,
+                                &unready_refs.allocations,
+                                &unready_refs.intervals,
+                                true,
+                            )
+                        }) || contains_interval_address(
+                            &contents,
+                            &unready_refs.intervals,
+                            Some(0),
+                        ))
+                    {
+                        module_uses_unready = true;
                     }
                     for relocation in &global.relocations {
                         self.relocate(&mut contents, relocation, relocation.offset)?;
@@ -1878,10 +2649,16 @@ impl NativeResources {
                 if module_uses_peer {
                     self.peer_modules.insert(module.name.clone());
                 }
+                if module_uses_unready {
+                    self.unready_modules.insert(module.name.clone());
+                }
                 phase.advance(1);
             }
             for function in &core.functions {
-                if self.functions.contains_key(&function.id) {
+                phase.check_cancelled()?;
+                if self.functions.contains_key(&function.id)
+                    || self.unloaded_early_modules.contains(&function.module)
+                {
                     phase.advance(1);
                     continue;
                 }
@@ -1922,6 +2699,7 @@ impl NativeResources {
                 phase.advance(1);
             }
             self.peer_refs = Some((peer_refs, peer_ref_intervals));
+            self.unready_refs = Some(unready_refs);
         }
         Ok(())
     }
@@ -1956,9 +2734,10 @@ impl NativeResources {
                 collect_peer_referencing_allocations(
                     core,
                     &self.allocations,
-                    &self.peer_table_allocations,
+                    &self.peer_table_spans,
                 )
             });
+            self.unready_refs.take();
             let function_modules: HashMap<usize, &str> = core
                 .functions
                 .iter()
@@ -1976,7 +2755,11 @@ impl NativeResources {
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
-            for graph in &core.graphs {
+            for (graph_index, graph) in core.graphs.iter().enumerate() {
+                phase.check_cancelled()?;
+                if self.completed_early_tuning_graphs.contains(&graph.name) {
+                    continue;
+                }
                 if uploaded.contains(&graph.name) {
                     phase.advance(graph.node_count as u64 + 1);
                     continue;
@@ -2061,8 +2844,26 @@ impl NativeResources {
                 let mut confirmed_max_cluster = 0u32;
                 let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
                     HashMap::new();
+                let node_build_ctx = GraphNodeBuildContext {
+                    driver: &driver,
+                    rank: self.rank,
+                    graph_index,
+                    graph_name: &graph.name,
+                    graph_context,
+                    upload_stream,
+                    avail_sms,
+                    partition_sms,
+                    partition_cluster,
+                    scope,
+                    effective_hint,
+                    functions: &self.functions,
+                    function_symbols: &function_symbols,
+                    events: Some(&self.events),
+                    host_vmm: self.host_vmm,
+                };
                 let mut records = files.records(core, &graph.resource)?;
-                for _ in 0..graph.node_count {
+                for node_index in 0..graph.node_count {
+                    phase.check_cancelled()?;
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
                     if let Node::Kernel { function, .. } = &node {
@@ -2082,511 +2883,33 @@ impl NativeResources {
                     );
                     has_peer_copies |= node_copy_peer;
                     has_peer_access |= node_access_peer;
-                    let node = &node;
-                    let mut result = null_mut();
-                    match node {
-                        Node::Kernel {
-                            function,
-                            grid,
-                            block,
-                            shared,
-                            arguments,
-                            attributes,
-                            cooperative_grid_policy,
-                        } => {
-                            let function_handle = self.functions[function];
-                            let allowance =
-                                dynamic_shared.get_mut(&(function_handle as usize)).unwrap();
-                            // Captured nodes retain their launch requirements even if later
-                            // preparation lowers the function's dynamic shared-memory allowance.
-                            if *shared > *allowance {
-                                let bytes = i32::try_from(*shared).map_err(|_| {
-                                    invalid(
-                                        "kernel shared-memory size exceeds CUDA's attribute range",
-                                    )
-                                })?;
-                                driver.check(
-                                    "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
-                                    (driver.function_attribute)(function_handle, 8, bytes),
-                                )?;
-                                *allowance = *shared;
-                            }
-                            let mut storage = arguments
-                                .iter()
-                                .map(|a| self.bind(a))
-                                .collect::<Result<Vec<_>>>()?;
-                            let mut pointers: Vec<_> =
-                                storage.iter_mut().map(|a| a.as_mut_ptr().cast()).collect();
-                            let mut params = KernelParams {
-                                function: function_handle,
-                                grid: *grid,
-                                block: *block,
-                                shared: *shared,
-                                arguments: pointers.as_mut_ptr(),
-                                extra: null_mut(),
-                                kernel: null_mut(),
-                                context: null_mut(),
-                            };
-                            let status =
-                                (driver.graph_kernel)(&mut result, handle, null(), 0, &params);
-                            if status != 0 {
-                                let symbol = function_symbols
-                                    .get(function)
-                                    .copied()
-                                    .unwrap_or("unknown");
-                                driver.check(
-                                    &format!(
-                                        "cuGraphAddKernelNode_v2 for graph {} node {} kernel {symbol} (grid {grid:?}, block {block:?}, shared {shared})",
-                                        graph.name, nodes.len()
-                                    ),
-                                    status,
-                                )?;
-                            }
-                            let symbol = function_symbols
-                                .get(function)
-                                .copied()
-                                .unwrap_or("unknown");
-                            let count_compute_partition = partition_cluster
-                                .filter(|p| !p.structured_split && p.compute_coscheduled.is_some());
-                            if let Some(count_partition) = count_compute_partition {
-                                let mut bound_attributes = Vec::with_capacity(attributes.len());
-                                for attribute in attributes {
-                                    let bytes = self.bind(&attribute.value)?;
-                                    let mut value = [0u64; 8];
-                                    std::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        value.as_mut_ptr().cast(),
-                                        64,
-                                    );
-                                    let cluster = match attribute.id {
-                                        CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION => {
-                                            // Per-node check also covers legacy cores whose
-                                            // manifest leaves max_cluster_size at 0.
-                                            cluster_dims_from_bytes(&bytes)?
-                                        }
-                                        CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION => {
-                                            preferred_cluster_dims_from_bytes(&bytes)?
-                                        }
-                                        _ => None,
-                                    };
-                                    bound_attributes.push(BoundKernelAttribute {
-                                        id: attribute.id,
-                                        value,
-                                        cluster,
-                                    });
-                                }
-                                let compile_time_cluster = resolve_cached_required_cluster_dims(
-                                    &mut required_cluster_cache,
-                                    function_handle as usize,
-                                    &bound_attributes,
-                                    || {
-                                        query_function_required_cluster_dims(
-                                            &driver,
-                                            function_handle,
-                                        )
-                                    },
-                                )?;
-                                let attr_ctx = KernelNodeAttributeContext {
-                                    graph_name: &graph.name,
-                                    partition_sms,
-                                    partition: count_partition,
-                                    compile_time_cluster,
-                                };
-                                let node_confirmed = apply_count_split_kernel_node_attributes(
-                                    attr_ctx,
-                                    &bound_attributes,
-                                    &mut params,
-                                    |id, value| {
-                                        (driver.graph_attribute)(result, id, value.as_ptr().cast())
-                                    },
-                                    |kernel_params,
-                                     launch_too_large,
-                                     regular_dims,
-                                     preferred_dims,
-                                     active_cluster_cta_cap| {
-                                        if self.resolve_cooperative_launch(
-                                            kernel_params,
-                                            avail_sms,
-                                            *cooperative_grid_policy,
-                                            launch_too_large,
-                                            &graph.name,
-                                            symbol,
-                                            effective_hint,
-                                            regular_dims,
-                                            preferred_dims,
-                                            active_cluster_cta_cap,
-                                        )? {
-                                            driver.check(
-                                                "cuGraphKernelNodeSetParams_v2",
-                                                (driver.graph_kernel_params)(result, kernel_params),
-                                            )?;
-                                            Ok(true)
-                                        } else {
-                                            Ok(false)
-                                        }
-                                    },
-                                    |status| {
-                                        check_partition_cluster_status(
-                                            &driver,
-                                            "cuGraphKernelNodeSetAttribute",
-                                            &graph.name,
-                                            status,
-                                            partition_cluster,
-                                        )
-                                    },
-                                    |final_grid, cluster_attr, extra_attrs, query_potential| {
-                                        query_cluster_support_with(
-                                            driver.occupancy_max_potential_cluster_size,
-                                            driver.occupancy_max_active_clusters,
-                                            function_handle,
-                                            ClusterLaunchShape {
-                                                grid: final_grid,
-                                                block: *block,
-                                                shared: *shared,
-                                                stream: upload_stream,
-                                                cluster_attr,
-                                                extra_attrs,
-                                                query_potential,
-                                            },
-                                        )
-                                    },
-                                )?;
-                                confirmed_max_cluster = confirmed_max_cluster.max(node_confirmed);
-                            } else {
-                                // Unpartitioned loads, worker graphs, and structured-split
-                                // partitions preserve recorded attribute order and existing
-                                // cooperative clamping without count-split probes.
-                                for attribute in attributes {
-                                    let bytes = self.bind(&attribute.value)?;
-                                    let mut value = [0u64; 8];
-                                    std::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        value.as_mut_ptr().cast(),
-                                        64,
-                                    );
-                                    if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
-                                        let cluster_size = kernel_cluster_size_from_bytes(&bytes)?;
-                                        if let Some(partition) = partition_cluster {
-                                            debug_assert!(
-                                                partition.compute_coscheduled.is_none()
-                                                    || partition.structured_split,
-                                                "count-based compute partitions must use apply_count_split_kernel_node_attributes"
-                                            );
-                                            validate_static_cluster_bounds(
-                                                &graph.name,
-                                                "kernel cluster size",
-                                                " exceeds",
-                                                cluster_size,
-                                                partition,
-                                            )?;
-                                        } else if cluster_size > avail_sms {
-                                            return Err(invalid(format!(
-                                                "graph {} kernel cluster size {cluster_size} exceeds {scope} SM count {avail_sms}{effective_hint}",
-                                                graph.name
-                                            )));
-                                        }
-                                    }
-                                    let mut status = (driver.graph_attribute)(
-                                        result,
-                                        attribute.id,
-                                        value.as_ptr().cast(),
-                                    );
-                                    if attribute.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE
-                                        && value[0] as u32 != 0
-                                        && (status == 720
-                                            || (status == 0 && partition_sms.is_some()))
-                                    {
-                                        if self.resolve_cooperative_launch(
-                                            &mut params,
-                                            avail_sms,
-                                            *cooperative_grid_policy,
-                                            status == 720,
-                                            &graph.name,
-                                            symbol,
-                                            effective_hint,
-                                            None,
-                                            None,
-                                            None,
-                                        )? {
-                                            driver.check(
-                                                "cuGraphKernelNodeSetParams_v2",
-                                                (driver.graph_kernel_params)(result, &params),
-                                            )?;
-                                            status = (driver.graph_attribute)(
-                                                result,
-                                                attribute.id,
-                                                value.as_ptr().cast(),
-                                            );
-                                        }
-                                    }
-                                    check_partition_cluster_status(
-                                        &driver,
-                                        "cuGraphKernelNodeSetAttribute",
-                                        &graph.name,
-                                        status,
-                                        partition_cluster,
-                                    )?;
-                                }
-                            }
-                        }
-                        Node::Memset {
-                            destination,
-                            pitch,
-                            value,
-                            element_size,
-                            width,
-                            height,
-                        } => {
-                            let params = MemsetParams {
-                                destination: self.address(destination),
-                                pitch: *pitch,
-                                value: *value,
-                                element_size: *element_size,
-                                width: *width,
-                                height: *height,
-                            };
-                            let status = (driver.graph_memset)(
-                                &mut result,
-                                handle,
-                                null(),
-                                0,
-                                &params,
-                                graph_context,
-                            );
-                            if status == 1 {
-                                // Tegra CUDA 12.6 rejects VMM addresses in cuGraphAddMemsetNode
-                                // directly, but accepts the same memset captured as a child graph.
-                                let mut stream = null_mut();
-                                driver.check("cuStreamCreate", (driver.stream_create)(&mut stream, 1))?;
-                                let mut child = null_mut();
-                                let captured = (|| -> Result<()> {
-                                    driver.check(
-                                        "cuStreamBeginCapture_v2",
-                                        (driver.stream_begin_capture)(stream, 2),
-                                    )?;
-                                    let memset_status = if params.height <= 1 {
-                                        match params.element_size {
-                                            1 => (driver.memset_d8_async)(
-                                                params.destination,
-                                                params.value as u8,
-                                                params.width,
-                                                stream,
-                                            ),
-                                            2 => (driver.memset_d16_async)(
-                                                params.destination,
-                                                params.value as u16,
-                                                params.width,
-                                                stream,
-                                            ),
-                                            4 => (driver.memset_d32_async)(
-                                                params.destination,
-                                                params.value,
-                                                params.width,
-                                                stream,
-                                            ),
-                                            _ => 1,
-                                        }
-                                    } else {
-                                        match params.element_size {
-                                            1 => (driver.memset_d2d8_async)(
-                                                params.destination,
-                                                params.pitch,
-                                                params.value as u8,
-                                                params.width,
-                                                params.height,
-                                                stream,
-                                            ),
-                                            2 => (driver.memset_d2d16_async)(
-                                                params.destination,
-                                                params.pitch,
-                                                params.value as u16,
-                                                params.width,
-                                                params.height,
-                                                stream,
-                                            ),
-                                            4 => (driver.memset_d2d32_async)(
-                                                params.destination,
-                                                params.pitch,
-                                                params.value,
-                                                params.width,
-                                                params.height,
-                                                stream,
-                                            ),
-                                            _ => 1,
-                                        }
-                                    };
-                                    let end_status = (driver.stream_end_capture)(stream, &mut child);
-                                    driver.check("cuMemsetAsync(graph capture)", memset_status)?;
-                                    driver.check("cuStreamEndCapture", end_status)?;
-                                    driver.check(
-                                        "cuGraphAddChildGraphNode",
-                                        (driver.graph_child)(&mut result, handle, null(), 0, child),
-                                    )
-                                })();
-                                if !child.is_null() {
-                                    let _ = (driver.graph_destroy)(child);
-                                }
-                                let _ = (driver.stream_destroy)(stream);
-                                captured?;
-                            } else {
-                                driver.check("cuGraphAddMemsetNode", status)?;
-                            }
-                        }
-                        Node::Empty => {
-                            driver.check(
-                                "cuGraphAddEmptyNode",
-                                (driver.graph_empty)(&mut result, handle, null(), 0),
-                            )?;
-                        }
-                        Node::EventWait { event } => {
-                            if grammar_event_name == Some(event.as_str()) {
-                                has_grammar_wait = true;
-                            }
-                            driver.check(
-                                "cuGraphAddEventWaitNode",
-                                (driver.graph_event_wait)(
-                                    &mut result,
-                                    handle,
-                                    null(),
-                                    0,
-                                    self.events[event],
-                                ),
-                            )?;
-                        }
-                        Node::BatchMemOp { ops, flags } => {
-                            let mut params_vec: Vec<BatchMemOpParam> = ops
-                                .iter()
-                                .map(|op| {
-                                    let mut raw = BatchMemOpParam { pad: [0; 6] };
-                                    match op {
-                                        BatchMemOpKind::Wait32 {
-                                            address,
-                                            value,
-                                            flags,
-                                        } => {
-                                            raw.value_op = StreamMemOpValueParams {
-                                                operation: CU_STREAM_MEM_OP_WAIT_VALUE_32 as i32,
-                                                _pad0: 0,
-                                                address: self.address(address),
-                                                value: u64::from(*value),
-                                                flags: *flags,
-                                                _pad1: 0,
-                                                alias: 0,
-                                            };
-                                        }
-                                        BatchMemOpKind::Write32 {
-                                            address,
-                                            value,
-                                            flags,
-                                        } => {
-                                            raw.value_op = StreamMemOpValueParams {
-                                                operation: CU_STREAM_MEM_OP_WRITE_VALUE_32 as i32,
-                                                _pad0: 0,
-                                                address: self.address(address),
-                                                value: u64::from(*value),
-                                                flags: *flags,
-                                                _pad1: 0,
-                                                alias: 0,
-                                            };
-                                        }
-                                        BatchMemOpKind::FlushRemoteWrites { flags } => {
-                                            raw.barrier = StreamMemOpBarrierParams {
-                                                operation: CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES
-                                                    as i32,
-                                                flags: *flags,
-                                            };
-                                        }
-                                        BatchMemOpKind::Wait64 {
-                                            address,
-                                            value,
-                                            flags,
-                                        } => {
-                                            raw.value_op = StreamMemOpValueParams {
-                                                operation: CU_STREAM_MEM_OP_WAIT_VALUE_64 as i32,
-                                                _pad0: 0,
-                                                address: self.address(address),
-                                                value: *value,
-                                                flags: *flags,
-                                                _pad1: 0,
-                                                alias: 0,
-                                            };
-                                        }
-                                        BatchMemOpKind::Write64 {
-                                            address,
-                                            value,
-                                            flags,
-                                        } => {
-                                            raw.value_op = StreamMemOpValueParams {
-                                                operation: CU_STREAM_MEM_OP_WRITE_VALUE_64 as i32,
-                                                _pad0: 0,
-                                                address: self.address(address),
-                                                value: *value,
-                                                flags: *flags,
-                                                _pad1: 0,
-                                                alias: 0,
-                                            };
-                                        }
-                                        BatchMemOpKind::Barrier { flags } => {
-                                            raw.barrier = StreamMemOpBarrierParams {
-                                                operation: CU_STREAM_MEM_OP_BARRIER as i32,
-                                                flags: *flags,
-                                            };
-                                        }
-                                    }
-                                    raw
-                                })
-                                .collect();
-                            let count = c_uint::try_from(params_vec.len())
-                                .map_err(|_| invalid("batch mem op count overflows u32"))?;
-                            let node_params = BatchMemOpNodeParams {
-                                ctx: graph_context,
-                                count,
-                                param_array: params_vec.as_mut_ptr(),
-                                flags: *flags,
-                            };
-                            driver.check(
-                                "cuGraphAddBatchMemOpNode",
-                                (driver.graph_batch_mem_op)(
-                                    &mut result,
-                                    handle,
-                                    null(),
-                                    0,
-                                    &node_params,
-                                ),
-                            )?;
-                        }
-                        Node::Copy {
-                            source,
-                            destination,
-                            nbytes,
-                        } => {
-                            let endpoint = |reference| CopyEndpoint {
-                                memory_type: 2,
-                                device: self.address(reference),
-                                pitch: *nbytes,
-                                height: 1,
-                                ..CopyEndpoint::default()
-                            };
-                            let params = CopyParams {
-                                source: endpoint(source),
-                                destination: endpoint(destination),
-                                width: *nbytes,
-                                height: 1,
-                                depth: 1,
-                            };
-                            driver.check(
-                                "cuGraphAddMemcpyNode",
-                                (driver.graph_copy)(
-                                    &mut result,
-                                    handle,
-                                    null(),
-                                    0,
-                                    &params,
-                                    graph_context,
-                                ),
-                            )?;
-                        }
+                    if let Node::EventWait { event } = &node
+                        && grammar_event_name == Some(event.as_str())
+                    {
+                        has_grammar_wait = true;
                     }
+                    let result = add_graph_node(
+                        &node_build_ctx,
+                        handle,
+                        node_index,
+                        &node,
+                        &mut dynamic_shared,
+                        &mut confirmed_max_cluster,
+                        &mut required_cluster_cache,
+                        &|name| {
+                            let storage = self.allocations.get(name).ok_or_else(|| {
+                                invalid(format!(
+                                    "graph {:?} references unknown allocation {:?}",
+                                    graph.name, name
+                                ))
+                            })?;
+                            Ok(ResolvedAllocation {
+                                address: storage.address,
+                                nbytes: storage.nbytes,
+                                memory: storage.memory,
+                            })
+                        },
+                    )?;
                     nodes.push(result);
                     phase.advance(1);
                 }
@@ -2598,49 +2921,14 @@ impl NativeResources {
                         partition,
                     )?;
                 }
-                let mut dependencies = format::Dependencies::new(graph.node_count);
-                let add_dependencies = |sources: &mut Vec<Handle>,
-                                        destinations: &mut Vec<Handle>,
-                                        data: &mut Vec<[u8; 8]>|
-                 -> Result<()> {
-                    if sources.is_empty() {
-                        return Ok(());
-                    }
-                    driver.check(
-                        "cuGraphAddDependencies_v2",
-                        (driver.graph_edges)(
-                            handle,
-                            sources.as_ptr(),
-                            destinations.as_ptr(),
-                            data.as_ptr(),
-                            data.len(),
-                        ),
-                    )?;
-                    sources.clear();
-                    destinations.clear();
-                    data.clear();
-                    Ok(())
-                };
-                for begin in (0..graph.edge_count).step_by(4096) {
-                    let mut sources = Vec::new();
-                    let mut destinations = Vec::new();
-                    let mut data = Vec::new();
-                    for _ in begin..(begin + 4096).min(graph.edge_count) {
-                        let edge = protobuf::edge(records.read()?)?;
-                        dependencies.add(&edge)?;
-                        if data.last().is_some_and(|previous| previous != &edge.data) {
-                            // A mixed batch can apply its first annotation to every
-                            // edge. Flush at each change so programmatic ports and
-                            // types survive without changing captured edge order.
-                            add_dependencies(&mut sources, &mut destinations, &mut data)?;
-                        }
-                        sources.push(nodes[edge.source]);
-                        destinations.push(nodes[edge.destination]);
-                        data.push(edge.data);
-                    }
-                    add_dependencies(&mut sources, &mut destinations, &mut data)?;
-                }
-                dependencies.finish()?;
+                let declared = add_graph_edges(
+                    &driver,
+                    handle,
+                    graph.node_count,
+                    graph.edge_count,
+                    &nodes,
+                    &mut records,
+                )?;
                 records.finish()?;
                 if grammar_event_name.is_some() {
                     let declared = core
@@ -2655,7 +2943,58 @@ impl NativeResources {
                         )));
                     }
                 }
+                // PDL is an edge annotation, not a node attribute, so a dropped
+                // or overwritten annotation removes the programmatic overlap
+                // without failing any later call. Read the built graph back and
+                // require the full dependency multiset and 8-byte annotations to match.
+                let mut retained = 0usize;
+                driver.check(
+                    "cuGraphGetEdges_v2",
+                    (driver.graph_get_edges)(
+                        handle,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        &mut retained,
+                    ),
+                )?;
+                if retained != graph.edge_count {
+                    return Err(invalid(format!(
+                        "graph {}: driver retains {retained} dependencies, core declares {}",
+                        graph.name, graph.edge_count
+                    )));
+                }
+                let mut sources = vec![null_mut(); retained];
+                let mut destinations = sources.clone();
+                let mut data = vec![[0u8; 8]; retained];
+                if retained > 0 {
+                    driver.check(
+                        "cuGraphGetEdges_v2",
+                        (driver.graph_get_edges)(
+                            handle,
+                            sources.as_mut_ptr(),
+                            destinations.as_mut_ptr(),
+                            data.as_mut_ptr(),
+                            &mut retained,
+                        ),
+                    )?;
+                }
+                if retained > sources.len() {
+                    return Err(invalid(format!(
+                        "graph {}: driver retained {retained} dependencies but only {} were read back",
+                        graph.name,
+                        sources.len()
+                    )));
+                }
+                validate_retained_dependencies(
+                    &graph.name,
+                    declared,
+                    &sources[..retained],
+                    &destinations[..retained],
+                    &data[..retained],
+                )?;
                 let mut executable = null_mut();
+                phase.check_cancelled()?;
                 let instantiate_status =
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags);
                 check_partition_cluster_status(
@@ -2837,61 +3176,353 @@ impl NativeResources {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn resolve_cooperative_launch(
-        &self,
-        params: &mut KernelParams,
-        avail_sms: u32,
-        policy: CooperativeGridPolicy,
-        launch_too_large: bool,
-        graph_name: &str,
-        symbol: &str,
-        codec_hint: &str,
-        regular_cluster_dims: Option<[u32; 3]>,
-        preferred_cluster_dims: Option<[u32; 3]>,
-        active_cluster_cta_cap: Option<u64>,
-    ) -> Result<bool> {
-        let threads = params
-            .block
+    /// Evaluate candidate startup tuning graphs on this rank using a CPU-only protobuf scan
+    /// right after `prepare_kernels_with_codec`, before `prepare_graphs` instantiates any serving
+    /// graphs. Records locally eligible tuning graphs in `self.eligible_early_tuning_graphs`.
+    fn evaluate_early_tuning_candidates<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+    ) -> Result<()> {
+        self.eligible_early_tuning_graphs.clear();
+        if !core_has_early_tuning_candidates(core) {
+            return Ok(());
+        }
+        let Some(execution) = core.execution.as_ref() else {
+            return Ok(());
+        };
+        let (peer_refs, peer_ref_intervals) = match self.peer_refs.as_ref() {
+            Some(cached) => cached.clone(),
+            None => collect_peer_referencing_allocations(
+                core,
+                &self.allocations,
+                &self.peer_table_spans,
+            ),
+        };
+        let unready_refs = match self.unready_refs.as_ref() {
+            Some(cached) => cached.clone(),
+            None => collect_unready_referencing_allocations(
+                core,
+                &self.allocations,
+                &self.unready_table_spans,
+            ),
+        };
+        let function_modules: HashMap<usize, &str> = core
+            .functions
             .iter()
-            .try_fold(1i32, |n, &dim| n.checked_mul(i32::try_from(dim).ok()?))
-            .ok_or_else(|| invalid("cooperative kernel block size overflow"))?;
-        let mut blocks_per_sm = 0;
-        unsafe {
-            self.driver.check(
-                "cuOccupancyMaxActiveBlocksPerMultiprocessor",
-                (self.driver.occupancy)(
-                    &mut blocks_per_sm,
-                    params.function,
-                    threads,
-                    params.shared as usize,
-                ),
-            )?;
-        }
-        if blocks_per_sm <= 0 || avail_sms == 0 {
-            return Err(invalid("cooperative kernel has no resident CTA capacity"));
-        }
-        let sm_capacity = blocks_per_sm as u64 * u64::from(avail_sms);
-        match plan_cooperative_grid_for_cluster(
-            params.grid,
-            sm_capacity,
-            active_cluster_cta_cap,
-            policy,
-            launch_too_large,
-            graph_name,
-            symbol,
-            blocks_per_sm,
-            avail_sms,
-            codec_hint,
-            regular_cluster_dims,
-            preferred_cluster_dims,
-        )? {
-            Some(clamped) => {
-                params.grid = clamped;
-                Ok(true)
+            .map(|entry| (entry.id, entry.module.as_str()))
+            .collect();
+        for name in referenced_tuning_graph_names(execution) {
+            if self.completed_early_tuning_graphs.contains(&name)
+                || self.names.contains(&name)
+            {
+                continue;
             }
-            None => Ok(false),
+            let Some(tuner) = execution.tuning_graphs.iter().find(|t| t.name == name) else {
+                continue;
+            };
+            if validate_early_tuning_buffers(core, &self.allocations, tuner, &unready_refs)
+                .is_none()
+            {
+                continue;
+            }
+            let Some(graph) = core.graphs.iter().find(|g| g.name == name) else {
+                continue;
+            };
+            let mut records = files.records(core, &graph.resource)?;
+            let mut eligible = true;
+            for _ in 0..graph.node_count {
+                let node = protobuf::node(records.read()?)?;
+                core.validate_node(&node)?;
+                if let Node::Kernel { function, .. } = &node
+                    && !graph.functions.contains(function)
+                {
+                    return Err(invalid("graph kernel is absent from its dependency index"));
+                }
+                let (copy_peer, access_peer) = node_peer_usage(
+                    &node,
+                    &function_modules,
+                    &self.allocations,
+                    &peer_refs,
+                    &peer_ref_intervals,
+                    &self.peer_modules,
+                );
+                let is_event_wait = matches!(node, Node::EventWait { .. });
+                let is_unready = node_unready_usage(
+                    &node,
+                    &function_modules,
+                    &self.allocations,
+                    &unready_refs,
+                    &self.unready_modules,
+                );
+                if copy_peer || access_peer || is_event_wait || is_unready {
+                    eligible = false;
+                    break;
+                }
+            }
+            if eligible {
+                self.eligible_early_tuning_graphs.insert(name);
+            }
         }
+        Ok(())
+    }
+
+    /// Execute unanimously eligible startup tuning graphs on this rank BEFORE `prepare_graphs`
+    /// instantiates any serving graphs, capture host-only metadata for level-2 VMM cold-wake
+    /// replay, and unload any stateless CUDA modules referenced exclusively by completed early
+    /// tuning graphs across `exclusivity_catalog`.
+    unsafe fn execute_and_teardown_early_tuning_graphs<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        exclusivity_catalog: CatalogView<'_>,
+        eligible_names: &[String],
+        codec_gpu_module: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        if eligible_names.is_empty() {
+            return Ok((0, 0));
+        }
+        let execution = core
+            .execution
+            .as_ref()
+            .ok_or_else(|| invalid("early startup tuning requires an execution contract"))?;
+        let unready = collect_unready_referencing_allocations(
+            core,
+            &self.allocations,
+            &self.unready_table_spans,
+        );
+        let mut completed_after = self.completed_early_tuning_graphs.clone();
+        completed_after.extend(eligible_names.iter().cloned());
+        let unloadable_modules = collect_tuning_exclusive_stateless_modules(
+            exclusivity_catalog,
+            &completed_after,
+            codec_gpu_module,
+        );
+
+        // Read exclusive cubins once per module and share via `Arc<[u8]>` so multiple early
+        // tuning graphs referencing the same exclusive module avoid redundant disk reads and
+        // duplicated host RAM.
+        let mut exclusive_cubins: HashMap<&str, Arc<[u8]>> = HashMap::new();
+        for module in &core.modules {
+            if unloadable_modules.contains(&module.name) {
+                let image = files.read(core, &module.file)?;
+                if !image.starts_with(b"\x7fELF") {
+                    return Err(invalid("module image is not a compiled cubin"));
+                }
+                exclusive_cubins.insert(module.name.as_str(), Arc::from(image));
+            }
+        }
+
+        // Capture complete host-only replay metadata before executing or unloading modules.
+        let mut cold_graphs = Vec::with_capacity(eligible_names.len());
+        for name in eligible_names {
+            let tuner = execution
+                .tuning_graphs
+                .iter()
+                .find(|t| &t.name == name)
+                .ok_or_else(|| invalid("early tuning graph absent from execution contract"))?;
+            let status_address =
+                validate_early_tuning_buffers(core, &self.allocations, tuner, &unready)
+                    .ok_or_else(|| invalid("early tuning buffers failed fixed-storage validation"))?;
+            let graph_header = core
+                .graphs
+                .iter()
+                .find(|g| &g.name == name)
+                .ok_or_else(|| invalid("early tuning graph absent from core graph list"))?
+                .clone();
+            let graph_bytes = files.read(core, &graph_header.resource)?;
+            let fn_ids: HashSet<usize> = graph_header.functions.iter().copied().collect();
+            let functions: Vec<format::Function> = core
+                .functions
+                .iter()
+                .filter(|f| fn_ids.contains(&f.id))
+                .cloned()
+                .collect();
+            let mut seen_mods = HashSet::new();
+            let mut exclusive_modules = Vec::new();
+            for func in &functions {
+                if unloadable_modules.contains(&func.module)
+                    && seen_mods.insert(func.module.as_str())
+                {
+                    let bytes = exclusive_cubins
+                        .get(func.module.as_str())
+                        .ok_or_else(|| invalid("missing cubin for tuning-exclusive module"))?;
+                    exclusive_modules.push((func.module.clone(), Arc::clone(bytes)));
+                }
+            }
+            cold_graphs.push(sleep::ColdWakeTuningGraph {
+                name: name.clone(),
+                status_address,
+                graph_header,
+                graph_bytes,
+                functions,
+                exclusive_modules,
+            });
+        }
+
+        let driver = self.driver.clone();
+        let base_ctx = self.context;
+        let exec_ctx = self.execution_context();
+        let device_sms = self.device_sm_count()?;
+        let partition_cluster = self.compute_partition_cluster();
+        let reference_allocations = self.fixed_reference_allocations();
+        let loaded_modules: HashMap<String, Handle> = self.modules.iter().cloned().collect();
+        const EARLY_TUNING_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        unsafe {
+            driver.check("cuCtxSetCurrent", (driver.context_set)(base_ctx))?;
+            driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+            for cold in cold_graphs {
+                let ctx = TuningReplayContext {
+                    driver: &driver,
+                    base_context: base_ctx,
+                    execution_context: exec_ctx,
+                    rank: self.rank,
+                    device_sms,
+                    partition_cluster,
+                    reference_allocations: &reference_allocations,
+                    host_vmm: self.host_vmm,
+                    surviving_modules: &loaded_modules,
+                    deadline: std::time::Instant::now() + crate::execution::STARTUP_TUNING_TIMEOUT,
+                    phase_label: "startup",
+                    drain_timeout: EARLY_TUNING_DRAIN_TIMEOUT,
+                    load_exclusive_modules: false,
+                };
+                if let Err(err) = execute_cold_wake_tuning_graph(&ctx, &cold) {
+                    if !err.drained {
+                        eprintln!(
+                            "early startup tuning failed before CUDA drain: {}; terminating the CUDA process",
+                            err.error
+                        );
+                        std::process::abort();
+                    }
+                    return Err(err.error);
+                }
+                self.completed_early_tuning_graphs.insert(cold.name.clone());
+                self.cold_wake_tuning_graphs.push(cold);
+            }
+        }
+        let unloaded = unsafe {
+            self.unload_early_tuning_modules(files, core, &unloadable_modules, &exclusive_cubins)?
+        };
+        Ok((eligible_names.len(), unloaded))
+    }
+
+    /// After progressive batch fitting selects a final catalog smaller than the full `BatchCatalog`,
+    /// unload any stateless CUDA modules that became exclusive to completed early tuning graphs
+    /// once larger batch graphs were pruned, capturing their `Arc<[u8]>` cubins onto the matching
+    /// `cold_wake_tuning_graphs` entries before unloading.
+    unsafe fn finalize_early_tuning_modules<F: payload::Files>(
+        &mut self,
+        files: &F,
+        final_core: &Core,
+        codec_gpu_module: Option<&str>,
+    ) -> Result<usize> {
+        if self.completed_early_tuning_graphs.is_empty() {
+            return Ok(0);
+        }
+        let unloadable_modules = collect_tuning_exclusive_stateless_modules(
+            CatalogView::from_core(final_core),
+            &self.completed_early_tuning_graphs,
+            codec_gpu_module,
+        );
+        if unloadable_modules.is_empty() {
+            return Ok(0);
+        }
+        let empty_cache = HashMap::new();
+        unsafe {
+            self.unload_early_tuning_modules(files, final_core, &unloadable_modules, &empty_cache)
+        }
+    }
+
+    unsafe fn unload_early_tuning_modules<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        unloadable_modules: &HashSet<String>,
+        preloaded_cubins: &HashMap<&str, Arc<[u8]>>,
+    ) -> Result<usize> {
+        if unloadable_modules.is_empty() {
+            return Ok(0);
+        }
+        let still_loaded: HashSet<&str> = self
+            .modules
+            .iter()
+            .filter(|(name, _)| unloadable_modules.contains(name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if still_loaded.is_empty() {
+            return Ok(0);
+        }
+        // Ensure every `ColdWakeTuningGraph` referencing a module about to be unloaded carries
+        // its `Arc<[u8]>` cubin for level-2 cold-wake reload.
+        let mut cubins: HashMap<String, Arc<[u8]>> = HashMap::with_capacity(still_loaded.len());
+        for module in &core.modules {
+            if !still_loaded.contains(module.name.as_str()) {
+                continue;
+            }
+            let image = if let Some(existing) = preloaded_cubins.get(module.name.as_str()) {
+                Arc::clone(existing)
+            } else {
+                let bytes = files.read(core, &module.file)?;
+                if !bytes.starts_with(b"\x7fELF") {
+                    return Err(invalid("module image is not a compiled cubin"));
+                }
+                Arc::from(bytes)
+            };
+            cubins.insert(module.name.clone(), image);
+        }
+        for cold in &mut self.cold_wake_tuning_graphs {
+            let mut seen: HashSet<String> = cold
+                .exclusive_modules
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect();
+            for func in &cold.functions {
+                if let Some(bytes) = cubins.get(&func.module)
+                    && seen.insert(func.module.clone())
+                {
+                    cold.exclusive_modules
+                        .push((func.module.clone(), Arc::clone(bytes)));
+                }
+            }
+        }
+        let driver = self.driver.clone();
+        let base_ctx = self.context;
+        let mut unloaded = 0usize;
+        unsafe {
+            driver.check("cuCtxSetCurrent(early_unload)", (driver.context_set)(base_ctx))?;
+            driver.check("cuCtxSynchronize(early_unload)", (driver.context_sync)())?;
+            let mut kept_modules = Vec::with_capacity(self.modules.len());
+            let mut to_unload = Vec::new();
+            for (name, handle) in self.modules.drain(..) {
+                if unloadable_modules.contains(&name) {
+                    to_unload.push((name, handle));
+                } else {
+                    kept_modules.push((name, handle));
+                }
+            }
+            self.modules = kept_modules;
+            for (name, handle) in to_unload {
+                driver.check(
+                    "cuModuleUnload(early_tuning)",
+                    (driver.module_unload)(handle),
+                )?;
+                self.peer_modules.remove(&name);
+                self.unready_modules.remove(&name);
+                self.unloaded_early_modules.insert(name);
+                unloaded += 1;
+            }
+            if unloaded > 0 {
+                let unloaded_fn_ids: HashSet<usize> = core
+                    .functions
+                    .iter()
+                    .filter(|f| self.unloaded_early_modules.contains(&f.module))
+                    .map(|f| f.id)
+                    .collect();
+                self.functions.retain(|id, _| !unloaded_fn_ids.contains(id));
+            }
+        }
+        Ok(unloaded)
     }
 
     pub fn graph_names(&self) -> &[String] {
@@ -3595,6 +4226,1570 @@ struct PartitionClusterContext {
     codec_hint: &'static str,
 }
 
+fn relocate_with_address(
+    driver: &Driver,
+    address: u64,
+    data: &mut [u8],
+    relocation: &Relocation,
+    offset: usize,
+) -> Result<()> {
+    match relocation.kind {
+        RelocationKind::Pointer => {
+            data[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
+        }
+        RelocationKind::TensorMap => {
+            let mut descriptor = TensorMap(data[offset..offset + 128].try_into().unwrap());
+            // SAFETY: TensorMap has CUDA's required 64-byte alignment. The
+            // descriptor and replacement allocation were validated before use.
+            driver.check("cuTensorMapReplaceAddress", unsafe {
+                (driver.tensor_map_replace)(&mut descriptor, address as Handle)
+            })?;
+            data[offset..offset + 128].copy_from_slice(&descriptor.0);
+        }
+    }
+    Ok(())
+}
+
+fn bind_blob_with_resolver(
+    driver: &Driver,
+    blob: &Blob,
+    resolve_address: impl Fn(&Reference) -> Result<u64>,
+) -> Result<Vec<u8>> {
+    let mut data = blob.data.clone();
+    for relocation in &blob.relocations {
+        let address = resolve_address(&relocation.target)?;
+        relocate_with_address(driver, address, &mut data, relocation, relocation.offset)?;
+    }
+    Ok(data)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn resolve_cooperative_launch_with_driver(
+    driver: &Driver,
+    params: &mut KernelParams,
+    avail_sms: u32,
+    policy: CooperativeGridPolicy,
+    launch_too_large: bool,
+    graph_name: &str,
+    symbol: &str,
+    codec_hint: &str,
+    regular_cluster_dims: Option<[u32; 3]>,
+    preferred_cluster_dims: Option<[u32; 3]>,
+    active_cluster_cta_cap: Option<u64>,
+) -> Result<bool> {
+    let threads = params
+        .block
+        .iter()
+        .try_fold(1i32, |n, &dim| n.checked_mul(i32::try_from(dim).ok()?))
+        .ok_or_else(|| invalid("cooperative kernel block size overflow"))?;
+    let mut blocks_per_sm = 0;
+    unsafe {
+        driver.check(
+            "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+            (driver.occupancy)(
+                &mut blocks_per_sm,
+                params.function,
+                threads,
+                params.shared as usize,
+            ),
+        )?;
+    }
+    if blocks_per_sm <= 0 || avail_sms == 0 {
+        return Err(invalid("cooperative kernel has no resident CTA capacity"));
+    }
+    let sm_capacity = blocks_per_sm as u64 * u64::from(avail_sms);
+    match plan_cooperative_grid_for_cluster(
+        params.grid,
+        sm_capacity,
+        active_cluster_cta_cap,
+        policy,
+        launch_too_large,
+        graph_name,
+        symbol,
+        blocks_per_sm,
+        avail_sms,
+        codec_hint,
+        regular_cluster_dims,
+        preferred_cluster_dims,
+    )? {
+        Some(clamped) => {
+            params.grid = clamped;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+struct GraphNodeBuildContext<'a> {
+    driver: &'a Driver,
+    rank: usize,
+    graph_index: usize,
+    graph_name: &'a str,
+    graph_context: Handle,
+    upload_stream: Handle,
+    avail_sms: u32,
+    partition_sms: Option<u32>,
+    partition_cluster: Option<PartitionClusterContext>,
+    scope: &'a str,
+    effective_hint: &'a str,
+    functions: &'a HashMap<usize, Handle>,
+    function_symbols: &'a HashMap<usize, &'a str>,
+    events: Option<&'a HashMap<String, Handle>>,
+    host_vmm: bool,
+}
+
+/// Raise `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` on demand whenever a recorded node
+/// requires more dynamic shared memory than the function's current allowance (for example, when
+/// module deduplication lowers attribute 8 across merged functions, or when a kernel needs >48 KiB).
+fn ensure_kernel_dynamic_shared_memory_with(
+    shared: u32,
+    allowance: &mut u32,
+    set_attribute: impl FnOnce(i32) -> Result<()>,
+) -> Result<()> {
+    if shared > *allowance {
+        let bytes = i32::try_from(shared)
+            .map_err(|_| invalid("kernel shared-memory size exceeds CUDA's attribute range"))?;
+        set_attribute(bytes)?;
+        *allowance = shared;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_graph_node(
+    ctx: &GraphNodeBuildContext<'_>,
+    handle: Handle,
+    node_index: usize,
+    node: &Node,
+    dynamic_shared: &mut HashMap<usize, u32>,
+    confirmed_max_cluster: &mut u32,
+    required_cluster_cache: &mut HashMap<usize, Option<([u32; 3], u32)>>,
+    resolve_allocation: &impl Fn(&str) -> Result<ResolvedAllocation>,
+) -> Result<Handle> {
+    let driver = ctx.driver;
+    let resolve_address = |reference: &Reference| -> Result<u64> {
+        let info = resolve_allocation(&reference.allocation)?;
+        info.address
+            .checked_add(reference.offset as u64)
+            .ok_or_else(|| invalid("graph reference offset overflow"))
+    };
+    let mut result = null_mut();
+    unsafe {
+        match node {
+            Node::Kernel {
+                function,
+                grid,
+                block,
+                shared,
+                arguments,
+                attributes,
+                cooperative_grid_policy,
+            } => {
+                let &function_handle = ctx
+                    .functions
+                    .get(function)
+                    .ok_or_else(|| invalid("graph references an unloaded kernel function"))?;
+                let allowance = dynamic_shared
+                    .get_mut(&(function_handle as usize))
+                    .ok_or_else(|| invalid("graph kernel missing shared-memory allowance"))?;
+                // Captured nodes retain their launch requirements even if later
+                // preparation lowers the function's dynamic shared-memory allowance.
+                ensure_kernel_dynamic_shared_memory_with(*shared, allowance, |bytes| {
+                    driver.check(
+                        "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+                        (driver.function_attribute)(function_handle, 8, bytes),
+                    )
+                })?;
+                let mut storage = arguments
+                    .iter()
+                    .map(|a| bind_blob_with_resolver(driver, a, resolve_address))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut pointers: Vec<_> =
+                    storage.iter_mut().map(|a| a.as_mut_ptr().cast()).collect();
+                let mut params = KernelParams {
+                    function: function_handle,
+                    grid: *grid,
+                    block: *block,
+                    shared: *shared,
+                    arguments: pointers.as_mut_ptr(),
+                    extra: null_mut(),
+                    kernel: null_mut(),
+                    context: null_mut(),
+                };
+                let status = (driver.graph_kernel)(&mut result, handle, null(), 0, &params);
+                let symbol = ctx
+                    .function_symbols
+                    .get(function)
+                    .copied()
+                    .unwrap_or("unknown");
+                if status != 0 {
+                    driver.check(
+                        &format!(
+                            "cuGraphAddKernelNode_v2 for graph {} node {} kernel {symbol} (grid {grid:?}, block {block:?}, shared {shared})",
+                            ctx.graph_name, node_index
+                        ),
+                        status,
+                    )?;
+                }
+                let count_compute_partition = ctx
+                    .partition_cluster
+                    .filter(|p| !p.structured_split && p.compute_coscheduled.is_some());
+                let replay_attributes = kernel_attributes_for_replay(attributes);
+                let diag_node = KernelNodeDiagnosticContext {
+                    rank: ctx.rank,
+                    graph_index: ctx.graph_index,
+                    graph_name: ctx.graph_name,
+                    node_index,
+                };
+                if let Some(count_partition) = count_compute_partition {
+                    let mut bound_attributes = Vec::with_capacity(attributes.len());
+                    for attribute in replay_attributes {
+                        let bytes =
+                            bind_blob_with_resolver(driver, &attribute.value, resolve_address)?;
+                        let value = kernel_attribute_words_from_bytes(&bytes)?;
+                        let cluster = match attribute.id {
+                            CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION => {
+                                // Per-node check also covers legacy cores whose
+                                // manifest leaves max_cluster_size at 0.
+                                cluster_dims_from_bytes(&bytes)?
+                            }
+                            CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION => {
+                                preferred_cluster_dims_from_bytes(&bytes)?
+                            }
+                            _ => None,
+                        };
+                        bound_attributes.push(BoundKernelAttribute {
+                            id: attribute.id,
+                            value,
+                            cluster,
+                            meta: RecordedAttributeMeta::from_recorded(attribute),
+                        });
+                    }
+                    let compile_time_cluster = resolve_cached_required_cluster_dims(
+                        required_cluster_cache,
+                        function_handle as usize,
+                        &bound_attributes,
+                        || query_function_required_cluster_dims(driver, function_handle),
+                    )?;
+                    let attr_ctx = KernelNodeAttributeContext {
+                        graph_name: ctx.graph_name,
+                        partition_sms: ctx.partition_sms,
+                        partition: count_partition,
+                        compile_time_cluster,
+                    };
+                    let node_confirmed = apply_count_split_kernel_node_attributes(
+                        attr_ctx,
+                        &bound_attributes,
+                        &mut params,
+                        |id, value| (driver.graph_attribute)(result, id, value.as_ptr().cast()),
+                        |kernel_params,
+                         launch_too_large,
+                         regular_dims,
+                         preferred_dims,
+                         active_cluster_cta_cap| {
+                            if resolve_cooperative_launch_with_driver(
+                                driver,
+                                kernel_params,
+                                ctx.avail_sms,
+                                *cooperative_grid_policy,
+                                launch_too_large,
+                                ctx.graph_name,
+                                symbol,
+                                ctx.effective_hint,
+                                regular_dims,
+                                preferred_dims,
+                                active_cluster_cta_cap,
+                            )? {
+                                driver.check(
+                                    "cuGraphKernelNodeSetParams_v2",
+                                    (driver.graph_kernel_params)(result, kernel_params),
+                                )?;
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        },
+                        |attr, status| {
+                            check_kernel_node_attribute_status_with(
+                                diag_node,
+                                attr.id,
+                                status,
+                                ctx.partition_cluster,
+                                || attr.meta,
+                                || driver.api_version(),
+                                |op, code| driver.check(op, code),
+                            )
+                        },
+                        |final_grid, cluster_attr, extra_attrs, query_potential| {
+                            query_cluster_support_with(
+                                driver.occupancy_max_potential_cluster_size,
+                                driver.occupancy_max_active_clusters,
+                                function_handle,
+                                ClusterLaunchShape {
+                                    grid: final_grid,
+                                    block: *block,
+                                    shared: *shared,
+                                    stream: ctx.upload_stream,
+                                    cluster_attr,
+                                    extra_attrs,
+                                    query_potential,
+                                },
+                            )
+                        },
+                    )?;
+                    *confirmed_max_cluster = (*confirmed_max_cluster).max(node_confirmed);
+                } else {
+                    // Unpartitioned loads, worker graphs, and structured-split
+                    // partitions preserve recorded attribute order while proactively
+                    // clamping cooperative grids (including cluster-aligned multiples)
+                    // without count-split probes.
+                    apply_ordered_kernel_node_attributes(
+                        OrderedKernelAttributeContext {
+                            graph_name: ctx.graph_name,
+                            partition_cluster: ctx.partition_cluster,
+                            avail_sms: ctx.avail_sms,
+                            scope: ctx.scope,
+                            effective_hint: ctx.effective_hint,
+                        },
+                        replay_attributes,
+                        &mut params,
+                        |blob| bind_blob_with_resolver(driver, blob, resolve_address),
+                        |id, value| (driver.graph_attribute)(result, id, value.as_ptr().cast()),
+                        |kernel_params, launch_too_large, regular_dims, preferred_dims| {
+                            let effective_regular = match regular_dims {
+                                Some(dims) => Some(dims),
+                                None => resolve_cached_required_cluster_dims(
+                                    required_cluster_cache,
+                                    function_handle as usize,
+                                    &[],
+                                    || {
+                                        query_function_required_cluster_dims(
+                                            driver,
+                                            function_handle,
+                                        )
+                                    },
+                                )?
+                                .map(|(dims, _)| dims),
+                            };
+                            resolve_cooperative_launch_with_driver(
+                                driver,
+                                kernel_params,
+                                ctx.avail_sms,
+                                *cooperative_grid_policy,
+                                launch_too_large,
+                                ctx.graph_name,
+                                symbol,
+                                ctx.effective_hint,
+                                effective_regular,
+                                preferred_dims,
+                                None,
+                            )
+                        },
+                        |kernel_params| {
+                            driver.check(
+                                "cuGraphKernelNodeSetParams_v2",
+                                (driver.graph_kernel_params)(result, kernel_params),
+                            )
+                        },
+                        |attribute, status| {
+                            check_kernel_node_attribute_status_with(
+                                diag_node,
+                                attribute.id,
+                                status,
+                                ctx.partition_cluster,
+                                || RecordedAttributeMeta::from_recorded(attribute),
+                                || driver.api_version(),
+                                |op, code| driver.check(op, code),
+                            )
+                        },
+                    )?;
+                }
+            }
+            Node::Memset {
+                destination,
+                pitch,
+                value,
+                element_size,
+                width,
+                height,
+            } => {
+                let params = MemsetParams {
+                    destination: resolve_address(destination)?,
+                    pitch: *pitch,
+                    value: *value,
+                    element_size: *element_size,
+                    width: *width,
+                    height: *height,
+                };
+                let status = (driver.graph_memset)(
+                    &mut result,
+                    handle,
+                    null(),
+                    0,
+                    &params,
+                    ctx.graph_context,
+                );
+                if status == 1 {
+                    // Tegra CUDA 12.6 rejects VMM addresses in cuGraphAddMemsetNode
+                    // directly, but accepts the same memset captured as a child graph.
+                    let mut stream = null_mut();
+                    driver.check("cuStreamCreate", (driver.stream_create)(&mut stream, 1))?;
+                    let mut child = null_mut();
+                    let captured = (|| -> Result<()> {
+                        driver.check(
+                            "cuStreamBeginCapture_v2",
+                            (driver.stream_begin_capture)(stream, 2),
+                        )?;
+                        let memset_status = if params.height <= 1 {
+                            match params.element_size {
+                                1 => (driver.memset_d8_async)(
+                                    params.destination,
+                                    params.value as u8,
+                                    params.width,
+                                    stream,
+                                ),
+                                2 => (driver.memset_d16_async)(
+                                    params.destination,
+                                    params.value as u16,
+                                    params.width,
+                                    stream,
+                                ),
+                                4 => (driver.memset_d32_async)(
+                                    params.destination,
+                                    params.value,
+                                    params.width,
+                                    stream,
+                                ),
+                                _ => 1,
+                            }
+                        } else {
+                            match params.element_size {
+                                1 => (driver.memset_d2d8_async)(
+                                    params.destination,
+                                    params.pitch,
+                                    params.value as u8,
+                                    params.width,
+                                    params.height,
+                                    stream,
+                                ),
+                                2 => (driver.memset_d2d16_async)(
+                                    params.destination,
+                                    params.pitch,
+                                    params.value as u16,
+                                    params.width,
+                                    params.height,
+                                    stream,
+                                ),
+                                4 => (driver.memset_d2d32_async)(
+                                    params.destination,
+                                    params.pitch,
+                                    params.value,
+                                    params.width,
+                                    params.height,
+                                    stream,
+                                ),
+                                _ => 1,
+                            }
+                        };
+                        let end_status = (driver.stream_end_capture)(stream, &mut child);
+                        driver.check("cuMemsetAsync(graph capture)", memset_status)?;
+                        driver.check("cuStreamEndCapture", end_status)?;
+                        driver.check(
+                            "cuGraphAddChildGraphNode",
+                            (driver.graph_child)(&mut result, handle, null(), 0, child),
+                        )
+                    })();
+                    if !child.is_null() {
+                        let _ = (driver.graph_destroy)(child);
+                    }
+                    let _ = (driver.stream_destroy)(stream);
+                    captured?;
+                } else {
+                    driver.check("cuGraphAddMemsetNode", status)?;
+                }
+            }
+            Node::Empty => {
+                driver.check(
+                    "cuGraphAddEmptyNode",
+                    (driver.graph_empty)(&mut result, handle, null(), 0),
+                )?;
+            }
+            Node::EventWait { event } => {
+                let events = ctx.events.ok_or_else(|| {
+                    invalid("cold-wake tuning graph unexpectedly contains an EventWait node")
+                })?;
+                let &event_handle = events
+                    .get(event)
+                    .ok_or_else(|| invalid(format!("unknown graph event {event:?}")))?;
+                driver.check(
+                    "cuGraphAddEventWaitNode",
+                    (driver.graph_event_wait)(&mut result, handle, null(), 0, event_handle),
+                )?;
+            }
+            Node::BatchMemOp { ops, flags } => {
+                let mut params_vec: Vec<BatchMemOpParam> = ops
+                    .iter()
+                    .map(|op| -> Result<BatchMemOpParam> {
+                        let mut raw = BatchMemOpParam { pad: [0; 6] };
+                        match op {
+                            BatchMemOpKind::Wait32 {
+                                address,
+                                value,
+                                flags,
+                            } => {
+                                raw.value_op = StreamMemOpValueParams {
+                                    operation: CU_STREAM_MEM_OP_WAIT_VALUE_32 as i32,
+                                    _pad0: 0,
+                                    address: resolve_address(address)?,
+                                    value: u64::from(*value),
+                                    flags: *flags,
+                                    _pad1: 0,
+                                    alias: 0,
+                                };
+                            }
+                            BatchMemOpKind::Write32 {
+                                address,
+                                value,
+                                flags,
+                            } => {
+                                raw.value_op = StreamMemOpValueParams {
+                                    operation: CU_STREAM_MEM_OP_WRITE_VALUE_32 as i32,
+                                    _pad0: 0,
+                                    address: resolve_address(address)?,
+                                    value: u64::from(*value),
+                                    flags: *flags,
+                                    _pad1: 0,
+                                    alias: 0,
+                                };
+                            }
+                            BatchMemOpKind::FlushRemoteWrites { flags } => {
+                                raw.barrier = StreamMemOpBarrierParams {
+                                    operation: CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES as i32,
+                                    flags: *flags,
+                                };
+                            }
+                            BatchMemOpKind::Wait64 {
+                                address,
+                                value,
+                                flags,
+                            } => {
+                                raw.value_op = StreamMemOpValueParams {
+                                    operation: CU_STREAM_MEM_OP_WAIT_VALUE_64 as i32,
+                                    _pad0: 0,
+                                    address: resolve_address(address)?,
+                                    value: *value,
+                                    flags: *flags,
+                                    _pad1: 0,
+                                    alias: 0,
+                                };
+                            }
+                            BatchMemOpKind::Write64 {
+                                address,
+                                value,
+                                flags,
+                            } => {
+                                raw.value_op = StreamMemOpValueParams {
+                                    operation: CU_STREAM_MEM_OP_WRITE_VALUE_64 as i32,
+                                    _pad0: 0,
+                                    address: resolve_address(address)?,
+                                    value: *value,
+                                    flags: *flags,
+                                    _pad1: 0,
+                                    alias: 0,
+                                };
+                            }
+                            BatchMemOpKind::Barrier { flags } => {
+                                raw.barrier = StreamMemOpBarrierParams {
+                                    operation: CU_STREAM_MEM_OP_BARRIER as i32,
+                                    flags: *flags,
+                                };
+                            }
+                        }
+                        Ok(raw)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let count = c_uint::try_from(params_vec.len())
+                    .map_err(|_| invalid("batch mem op count overflows u32"))?;
+                let node_params = BatchMemOpNodeParams {
+                    ctx: ctx.graph_context,
+                    count,
+                    param_array: params_vec.as_mut_ptr(),
+                    flags: *flags,
+                };
+                driver.check(
+                    "cuGraphAddBatchMemOpNode",
+                    (driver.graph_batch_mem_op)(&mut result, handle, null(), 0, &node_params),
+                )?;
+            }
+            Node::Copy {
+                source,
+                destination,
+                nbytes,
+            } => {
+                let src = resolve_allocation(&source.allocation)?;
+                let dst = resolve_allocation(&destination.allocation)?;
+                let params = CopyParams {
+                    source: copy_endpoint(src, source.offset, *nbytes, ctx.host_vmm)?,
+                    destination: copy_endpoint(dst, destination.offset, *nbytes, ctx.host_vmm)?,
+                    width: *nbytes,
+                    height: 1,
+                    depth: 1,
+                };
+                let status =
+                    (driver.graph_copy)(&mut result, handle, null(), 0, &params, ctx.graph_context);
+                check_copy_node_status_with(
+                    ctx.graph_name,
+                    node_index,
+                    source,
+                    src,
+                    destination,
+                    dst,
+                    *nbytes,
+                    ctx.host_vmm,
+                    status,
+                    |op, code| driver.check(op, code),
+                )?;
+            }
+        }
+    }
+    Ok(result)
+}
+
+unsafe fn add_graph_edges(
+    driver: &Driver,
+    handle: Handle,
+    node_count: usize,
+    edge_count: usize,
+    nodes: &[Handle],
+    records: &mut payload::RecordReader<'_>,
+) -> Result<Vec<(usize, usize, [u8; 8])>> {
+    unsafe {
+        add_graph_edges_from(driver, handle, node_count, edge_count, nodes, || {
+            protobuf::edge(records.read()?)
+        })
+    }
+}
+
+unsafe fn add_graph_edges_from(
+    driver: &Driver,
+    handle: Handle,
+    node_count: usize,
+    edge_count: usize,
+    nodes: &[Handle],
+    mut next_edge: impl FnMut() -> Result<format::Edge>,
+) -> Result<Vec<(usize, usize, [u8; 8])>> {
+    let mut dependencies = format::Dependencies::new(node_count);
+    let add_dependencies = |sources: &mut Vec<Handle>,
+                            destinations: &mut Vec<Handle>,
+                            data: &mut Vec<[u8; 8]>|
+     -> Result<()> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            driver.check(
+                "cuGraphAddDependencies_v2",
+                (driver.graph_edges)(
+                    handle,
+                    sources.as_ptr(),
+                    destinations.as_ptr(),
+                    data.as_ptr(),
+                    data.len(),
+                ),
+            )?;
+        }
+        sources.clear();
+        destinations.clear();
+        data.clear();
+        Ok(())
+    };
+    // Do not size this from the unvalidated declared edge count: a
+    // corrupt count would turn a structured "truncated graph
+    // record" error into a capacity-overflow panic or an OOM abort.
+    let mut declared = Vec::new();
+    for begin in (0..edge_count).step_by(4096) {
+        let mut sources = Vec::new();
+        let mut destinations = Vec::new();
+        let mut data = Vec::new();
+        for _ in begin..(begin + 4096).min(edge_count) {
+            let edge = next_edge()?;
+            dependencies.add(&edge)?;
+            declared.push((
+                nodes[edge.source] as usize,
+                nodes[edge.destination] as usize,
+                edge.data,
+            ));
+            if data.last().is_some_and(|previous| previous != &edge.data) {
+                // A mixed batch can apply its first annotation to every
+                // edge. Flush at each change so programmatic ports and
+                // types survive without changing captured edge order.
+                add_dependencies(&mut sources, &mut destinations, &mut data)?;
+            }
+            sources.push(nodes[edge.source]);
+            destinations.push(nodes[edge.destination]);
+            data.push(edge.data);
+        }
+        add_dependencies(&mut sources, &mut destinations, &mut data)?;
+    }
+    dependencies.finish()?;
+    Ok(declared)
+}
+
+/// Deterministic Kahn topological ordering for direct single-stream replay of an acyclic
+/// tuning graph DAG. Validates every edge through `format::Dependencies` and fails closed on
+/// cycles, self-loops, duplicate edges, or out-of-range indices.
+fn topological_node_order(node_count: usize, edges: &[format::Edge]) -> Result<Vec<usize>> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut deps = format::Dependencies::new(node_count);
+    let mut in_degree = vec![0usize; node_count];
+    let mut adj = vec![Vec::new(); node_count];
+    for edge in edges {
+        deps.add(edge)?;
+        adj[edge.source].push(edge.destination);
+        in_degree[edge.destination] += 1;
+    }
+    deps.finish()?;
+    let mut ready: BinaryHeap<Reverse<usize>> = (0..node_count)
+        .filter(|&node| in_degree[node] == 0)
+        .map(Reverse)
+        .collect();
+    let mut order = Vec::with_capacity(node_count);
+    while let Some(Reverse(u)) = ready.pop() {
+        order.push(u);
+        for &v in &adj[u] {
+            in_degree[v] -= 1;
+            if in_degree[v] == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+    if order.len() != node_count {
+        return Err(invalid("tuning graph contains a dependency cycle"));
+    }
+    Ok(order)
+}
+
+/// True when a recorded kernel launch attribute can be handled by the direct `cuLaunchKernelEx`
+/// path (forwarded verbatim or, for literal default `CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION`,
+/// omitted via [`kernel_attributes_for_replay`]) without CUDA graph-node cooperative-grid clamping,
+/// cluster-partition probing, or graphs-only semantics
+/// (`CU_LAUNCH_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE`).
+fn can_forward_launch_attribute_ex(attr: &format::Attribute) -> bool {
+    if attr.value.data.len() != 64 {
+        return false;
+    }
+    match attr.id {
+        // Non-zero cooperative launch requires SM-occupancy grid clamping handled by the graph
+        // builder; zero cooperative is a no-op accepted by `cuLaunchKernelEx`.
+        CU_LAUNCH_ATTRIBUTE_COOPERATIVE => {
+            attr.value.relocations.is_empty()
+                && u32::from_ne_bytes(attr.value.data[..4].try_into().unwrap()) == 0
+        }
+        // Non-zero explicit cluster dims require SM/partition cluster validation; zero cluster
+        // dims `{0, 0, 0}` mean no cluster override.
+        CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION => {
+            attr.value.relocations.is_empty() && attr.value.data[..12].iter().all(|&b| b == 0)
+        }
+        // Literal default preferred cluster dimension (`[0; 64]` with no relocations) is omitted
+        // by `kernel_attributes_for_replay` so drivers that reject attribute 11 still launch
+        // cleanly; any non-zero byte or relocation fails closed to the graph fallback
+        // (`add_graph_node`) to preserve full validation and diagnostics.
+        CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION => {
+            attr.value.relocations.is_empty() && attr.value.data == [0; 64]
+        }
+        // Launch-valid attributes forwarded verbatim via `cuLaunchKernelEx`:
+        // ACCESS_POLICY_WINDOW(1), CLUSTER_SCHEDULING_POLICY_PREFERENCE(5),
+        // PROGRAMMATIC_STREAM_SERIALIZATION(6), PRIORITY(8), MEM_SYNC_DOMAIN_MAP(9),
+        // MEM_SYNC_DOMAIN(10), PREFERRED_SHARED_MEMORY_CARVEOUT(14),
+        // NVLINK_UTIL_CENTRIC_SCHEDULING(16), PORTABLE_CLUSTER_SIZE_MODE(17),
+        // SHARED_MEMORY_MODE(18).
+        1 | 5 | 6 | 8 | 9 | 10 | 14 | 16 | 17 | 18 => true,
+        // Graphs-only (13), event-bearing (7, 12), or unknown attribute IDs fail closed to the
+        // temporary `CUgraph` fallback.
+        _ => false,
+    }
+}
+
+/// True when every node in a one-shot tuning graph can be launched directly onto a single CUDA
+/// stream (`cuLaunchKernelEx` / `cuMemcpyAsync` / `cuMemset*Async`) without allocating any
+/// `CUgraphExec` QMD device memory in the CUDA context's internal graph pool.
+fn can_launch_direct(nodes: &[Node]) -> bool {
+    nodes.iter().all(|node| match node {
+        Node::Empty | Node::Copy { .. } => true,
+        Node::Kernel {
+            attributes,
+            cooperative_grid_policy,
+            ..
+        } => {
+            attributes.iter().all(can_forward_launch_attribute_ex)
+                && matches!(cooperative_grid_policy, CooperativeGridPolicy::Unspecified)
+        }
+        Node::Memset { element_size, .. } => matches!(element_size, 1 | 2 | 4),
+        Node::EventWait { .. } | Node::BatchMemOp { .. } => false,
+    })
+}
+
+/// Shared execution context passed to [`execute_cold_wake_tuning_graph`] for both early startup
+/// tuning and level-2 VMM cold-wake replay.
+struct TuningReplayContext<'a> {
+    driver: &'a Driver,
+    base_context: Handle,
+    execution_context: Handle,
+    rank: usize,
+    device_sms: u32,
+    partition_cluster: Option<PartitionClusterContext>,
+    reference_allocations: &'a HashMap<String, ResolvedAllocation>,
+    host_vmm: bool,
+    surviving_modules: &'a HashMap<String, Handle>,
+    deadline: std::time::Instant,
+    phase_label: &'a str,
+    drain_timeout: std::time::Duration,
+    load_exclusive_modules: bool,
+}
+
+/// Execute one early-startup or level-2 cold-wake tuning graph and tear down all temporary CUDA
+/// resources immediately after drain.
+///
+/// Prefers direct topological single-stream launch (`cuLaunchKernelEx` / `cuMemcpyAsync` /
+/// `cuMemset*Async`) on unpartitioned contexts whenever `can_launch_direct` holds so 0 bytes are
+/// allocated in the CUDA context's internal graph-QMD pool (preserving full startup VRAM
+/// reclamation and guaranteeing zero QMD pool growth during level-2 cold wake while serving
+/// graphs remain live). Falls back to temporary `CUgraphInstantiateWithFlags` -> `cuGraphLaunch`
+/// -> `cuGraphExecDestroy` for partitioned contexts, `BatchMemOp`, cooperative/cluster launches,
+/// or graphs-only attributes.
+unsafe fn execute_cold_wake_tuning_graph(
+    ctx: &TuningReplayContext<'_>,
+    cold_graph: &sleep::ColdWakeTuningGraph,
+) -> std::result::Result<(), sleep::TuningLaunchError> {
+    let driver = ctx.driver;
+    let drained_err = |error| sleep::TuningLaunchError {
+        error,
+        drained: true,
+    };
+    // Enforce declared SM and Green Context partition bounds uniformly across both the direct
+    // launch path and the temporary `CUgraphExec` fallback before touching GPU state.
+    if let Some(partition) = ctx.partition_cluster {
+        validate_graph_partition_bounds(
+            &cold_graph.graph_header.name,
+            cold_graph.graph_header.min_compute_sms,
+            cold_graph.graph_header.max_cluster_size,
+            partition,
+        )
+        .map_err(drained_err)?;
+    } else {
+        validate_graph_sm_bounds(
+            &cold_graph.graph_header.name,
+            cold_graph.graph_header.min_compute_sms,
+            cold_graph.graph_header.max_cluster_size,
+            ctx.device_sms,
+            false,
+            "",
+        )
+        .map_err(drained_err)?;
+    }
+    let mut records = payload::RecordReader::Borrowed {
+        bytes: &cold_graph.graph_bytes,
+        position: 0,
+    };
+    let mut decoded_nodes = Vec::with_capacity(cold_graph.graph_header.node_count);
+    for _ in 0..cold_graph.graph_header.node_count {
+        let raw = records.read().map_err(drained_err)?;
+        decoded_nodes.push(protobuf::node(raw).map_err(drained_err)?);
+    }
+    let mut decoded_edges = Vec::with_capacity(cold_graph.graph_header.edge_count);
+    for _ in 0..cold_graph.graph_header.edge_count {
+        let raw = records.read().map_err(drained_err)?;
+        decoded_edges.push(protobuf::edge(raw).map_err(drained_err)?);
+    }
+    records.finish().map_err(drained_err)?;
+
+    let resolve_address = |reference: &Reference| -> Result<u64> {
+        let info = ctx
+            .reference_allocations
+            .get(&reference.allocation)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "tuning graph {:?} references unknown allocation {:?}",
+                    cold_graph.name, reference.allocation
+                ))
+            })?;
+        info.address
+            .checked_add(reference.offset as u64)
+            .ok_or_else(|| invalid("tuning graph reference offset overflow"))
+    };
+
+    if ctx.partition_cluster.is_none() && can_launch_direct(&decoded_nodes) {
+        let topo_order =
+            topological_node_order(decoded_nodes.len(), &decoded_edges).map_err(drained_err)?;
+        let mut loaded_exclusive: Vec<(String, Handle)> = Vec::new();
+        let cleanup_exclusive = |loaded: &mut Vec<(String, Handle)>| unsafe {
+            if !loaded.is_empty() {
+                let _ = (driver.context_set)(ctx.base_context);
+                for (_, handle) in loaded.drain(..).rev() {
+                    let _ = (driver.module_unload)(handle);
+                }
+            }
+        };
+        let setup = (|| -> Result<HashMap<usize, Handle>> {
+            unsafe {
+                driver.check(
+                    "cuCtxSetCurrent(tuning_direct_mod)",
+                    (driver.context_set)(ctx.base_context),
+                )?;
+                let mut module_handles: HashMap<&str, Handle> = ctx
+                    .surviving_modules
+                    .iter()
+                    .map(|(name, &handle)| (name.as_str(), handle))
+                    .collect();
+                let mut exclusive_names: HashSet<&str> = HashSet::new();
+                if ctx.load_exclusive_modules {
+                    for (name, cubin) in &cold_graph.exclusive_modules {
+                        let mut handle = null_mut();
+                        driver.check(
+                            "cuModuleLoadData(cold_wake_tuning)",
+                            (driver.module_load)(&mut handle, cubin.as_ptr().cast()),
+                        )?;
+                        loaded_exclusive.push((name.clone(), handle));
+                        module_handles.insert(name.as_str(), handle);
+                        exclusive_names.insert(name.as_str());
+                    }
+                }
+                let mut functions = HashMap::with_capacity(cold_graph.functions.len());
+                let mut dynamic_shared = HashMap::with_capacity(cold_graph.functions.len());
+                for func in &cold_graph.functions {
+                    let &module_handle =
+                        module_handles.get(func.module.as_str()).ok_or_else(|| {
+                            invalid(format!(
+                                "tuning graph {:?} references missing module {:?}",
+                                cold_graph.name, func.module
+                            ))
+                        })?;
+                    let symbol = CString::new(func.symbol.as_str())
+                        .map_err(|_| invalid("tuning kernel symbol contains NUL byte"))?;
+                    let mut fn_handle = null_mut();
+                    driver.check(
+                        "cuModuleGetFunction(tuning_direct)",
+                        (driver.function)(&mut fn_handle, module_handle, symbol.as_ptr()),
+                    )?;
+                    if exclusive_names.contains(func.module.as_str()) {
+                        driver.check(
+                            "cuFuncLoad(cold_wake_tuning)",
+                            (driver.function_load)(fn_handle),
+                        )?;
+                        for [attribute, value] in &func.attributes {
+                            driver.check(
+                                "cuFuncSetAttribute(cold_wake_tuning)",
+                                (driver.function_attribute)(fn_handle, *attribute, *value),
+                            )?;
+                        }
+                    }
+                    let mut bytes = 0;
+                    driver.check(
+                        "cuFuncGetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+                        (driver.function_get_attribute)(&mut bytes, 8, fn_handle),
+                    )?;
+                    dynamic_shared.insert(fn_handle as usize, bytes as u32);
+                    functions.insert(func.id, fn_handle);
+                }
+                // Validate every node's function, raise dynamic shared memory on demand (matching
+                // `add_graph_node`), and validate relocation targets before enqueuing GPU work so
+                // manifest or driver errors fail cleanly with `drained: true`.
+                for node in &decoded_nodes {
+                    match node {
+                        Node::Kernel {
+                            function,
+                            shared,
+                            arguments,
+                            attributes,
+                            ..
+                        } => {
+                            let &fn_handle = functions.get(function).ok_or_else(|| {
+                                invalid(format!(
+                                    "tuning graph {:?} references unknown function {function}",
+                                    cold_graph.name
+                                ))
+                            })?;
+                            let allowance = dynamic_shared
+                                .get_mut(&(fn_handle as usize))
+                                .ok_or_else(|| {
+                                    invalid("tuning kernel missing shared-memory allowance")
+                                })?;
+                            ensure_kernel_dynamic_shared_memory_with(
+                                *shared,
+                                allowance,
+                                |bytes| {
+                                    driver.check(
+                                        "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+                                        (driver.function_attribute)(fn_handle, 8, bytes),
+                                    )
+                                },
+                            )?;
+                            for arg in arguments {
+                                for rel in &arg.relocations {
+                                    resolve_address(&rel.target)?;
+                                }
+                            }
+                            for attr in attributes {
+                                if attr.value.data.len() != 64 {
+                                    return Err(invalid(
+                                        "tuning kernel launch attribute payload must be 64 bytes",
+                                    ));
+                                }
+                                for rel in &attr.value.relocations {
+                                    resolve_address(&rel.target)?;
+                                }
+                            }
+                        }
+                        Node::Copy {
+                            source,
+                            destination,
+                            ..
+                        } => {
+                            resolve_address(source)?;
+                            resolve_address(destination)?;
+                        }
+                        Node::Memset { destination, .. } => {
+                            resolve_address(destination)?;
+                        }
+                        Node::Empty => {}
+                        Node::EventWait { .. } | Node::BatchMemOp { .. } => {
+                            return Err(invalid("unexpected node in direct tuning replay"));
+                        }
+                    }
+                }
+                Ok(functions)
+            }
+        })();
+        let functions = match setup {
+            Ok(handles) => handles,
+            Err(error) => {
+                cleanup_exclusive(&mut loaded_exclusive);
+                return Err(drained_err(error));
+            }
+        };
+        let launch = unsafe {
+            sleep::launch_and_drain_tuning_work(
+                driver,
+                ctx.execution_context,
+                ctx.rank,
+                &cold_graph.name,
+                cold_graph.status_address,
+                ctx.deadline,
+                ctx.phase_label,
+                ctx.drain_timeout,
+                || Ok(()),
+                |stream| {
+                    let mut bound: Vec<Vec<u8>> = Vec::new();
+                    let mut launch_attrs: Vec<driver::LaunchAttribute> = Vec::new();
+                    let mut pointers: Vec<*mut std::ffi::c_void> = Vec::new();
+                    for &node_idx in &topo_order {
+                        match &decoded_nodes[node_idx] {
+                            Node::Empty => {}
+                            Node::Kernel {
+                                function,
+                                grid,
+                                block,
+                                shared,
+                                arguments,
+                                attributes,
+                                ..
+                            } => {
+                                let fn_handle = functions[function];
+                                bound.clear();
+                                bound.reserve(arguments.len());
+                                for arg in arguments {
+                                    bound.push(bind_blob_with_resolver(
+                                        driver,
+                                        arg,
+                                        resolve_address,
+                                    )?);
+                                }
+                                launch_attrs.clear();
+                                launch_attrs.reserve(attributes.len());
+                                for attr in kernel_attributes_for_replay(attributes) {
+                                    let bytes = bind_blob_with_resolver(
+                                        driver,
+                                        &attr.value,
+                                        resolve_address,
+                                    )?;
+                                    let mut value = [0u64; 8];
+                                    std::ptr::copy_nonoverlapping(
+                                        bytes.as_ptr(),
+                                        value.as_mut_ptr().cast(),
+                                        64,
+                                    );
+                                    launch_attrs.push(driver::LaunchAttribute {
+                                        id: attr.id,
+                                        pad: [0; 4],
+                                        value,
+                                    });
+                                }
+                                pointers.clear();
+                                pointers.extend(
+                                    bound.iter_mut().map(|bytes| bytes.as_mut_ptr().cast()),
+                                );
+                                let config = driver::LaunchConfig {
+                                    grid: *grid,
+                                    block: *block,
+                                    shared_mem_bytes: *shared,
+                                    stream,
+                                    attrs: if launch_attrs.is_empty() {
+                                        null_mut()
+                                    } else {
+                                        launch_attrs.as_mut_ptr()
+                                    },
+                                    num_attrs: launch_attrs.len() as u32,
+                                };
+                                driver.check(
+                                    "cuLaunchKernelEx(tuning_direct)",
+                                    (driver.launch_kernel_ex)(
+                                        &config,
+                                        fn_handle,
+                                        pointers.as_mut_ptr(),
+                                        null_mut(),
+                                    ),
+                                )?;
+                            }
+                            Node::Copy {
+                                source,
+                                destination,
+                                nbytes,
+                            } => {
+                                let src = resolve_address(source)?;
+                                let dst = resolve_address(destination)?;
+                                driver.check(
+                                    "cuMemcpyAsync(tuning_direct)",
+                                    (driver.memcpy_async)(dst, src, *nbytes, stream),
+                                )?;
+                            }
+                            Node::Memset {
+                                destination,
+                                value,
+                                element_size,
+                                width,
+                                height,
+                                pitch,
+                            } => {
+                                let dst = resolve_address(destination)?;
+                                let status = if *height <= 1 {
+                                    match element_size {
+                                        1 => (driver.memset_d8_async)(
+                                            dst,
+                                            *value as u8,
+                                            *width,
+                                            stream,
+                                        ),
+                                        2 => (driver.memset_d16_async)(
+                                            dst,
+                                            *value as u16,
+                                            *width,
+                                            stream,
+                                        ),
+                                        4 => (driver.memset_d32_async)(dst, *value, *width, stream),
+                                        _ => 1,
+                                    }
+                                } else {
+                                    match element_size {
+                                        1 => (driver.memset_d2d8_async)(
+                                            dst,
+                                            *pitch,
+                                            *value as u8,
+                                            *width,
+                                            *height,
+                                            stream,
+                                        ),
+                                        2 => (driver.memset_d2d16_async)(
+                                            dst,
+                                            *pitch,
+                                            *value as u16,
+                                            *width,
+                                            *height,
+                                            stream,
+                                        ),
+                                        4 => (driver.memset_d2d32_async)(
+                                            dst,
+                                            *pitch,
+                                            *value,
+                                            *width,
+                                            *height,
+                                            stream,
+                                        ),
+                                        _ => 1,
+                                    }
+                                };
+                                driver.check("cuMemsetAsync(tuning_direct)", status)?;
+                            }
+                            Node::EventWait { .. } | Node::BatchMemOp { .. } => {
+                                return Err(invalid("unexpected node in direct tuning replay"));
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        };
+        match launch {
+            Ok(()) => unsafe {
+                if ctx.execution_context != ctx.base_context {
+                    driver
+                        .check(
+                            "cuCtxSetCurrent(tuning_sync)",
+                            (driver.context_set)(ctx.execution_context),
+                        )
+                        .map_err(drained_err)?;
+                    driver
+                        .check("cuCtxSynchronize(tuning_sync)", (driver.context_sync)())
+                        .map_err(drained_err)?;
+                }
+                driver
+                    .check(
+                        "cuCtxSetCurrent(tuning_cleanup)",
+                        (driver.context_set)(ctx.base_context),
+                    )
+                    .map_err(drained_err)?;
+                driver
+                    .check("cuCtxSynchronize(tuning_cleanup)", (driver.context_sync)())
+                    .map_err(drained_err)?;
+                let mut first_err = None;
+                for (_, handle) in loaded_exclusive.drain(..).rev() {
+                    if let Err(err) = driver.check(
+                        "cuModuleUnload(cold_wake_tuning)",
+                        (driver.module_unload)(handle),
+                    ) && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(drained_err(err));
+                }
+                Ok(())
+            },
+            Err(err) => {
+                if err.drained {
+                    unsafe {
+                        if ctx.execution_context != ctx.base_context {
+                            let _ = (driver.context_set)(ctx.execution_context);
+                            let _ = (driver.context_sync)();
+                        }
+                        let _ = (driver.context_set)(ctx.base_context);
+                        let _ = (driver.context_sync)();
+                    }
+                    cleanup_exclusive(&mut loaded_exclusive);
+                }
+                Err(err)
+            }
+        }
+    } else {
+        // Fallback path for tuning graphs using partitioned contexts, `BatchMemOp`, cooperative/
+        // cluster launches, or graphs-only attributes: instantiate a temporary `CUgraphExec` from
+        // the already-decoded nodes/edges, launch/drain it, and destroy immediately.
+        let (executable, mut loaded_exclusive) = unsafe {
+            build_cold_wake_tuning_executable(ctx, cold_graph, &decoded_nodes, &decoded_edges)
+                .map_err(drained_err)?
+        };
+        let launch = unsafe {
+            sleep::launch_and_drain_tuning_graph(
+                driver,
+                ctx.execution_context,
+                ctx.rank,
+                &cold_graph.name,
+                executable,
+                cold_graph.status_address,
+                ctx.deadline,
+                ctx.phase_label,
+                ctx.drain_timeout,
+                || Ok(()),
+            )
+        };
+        match launch {
+            Ok(()) => unsafe {
+                if ctx.execution_context != ctx.base_context {
+                    driver
+                        .check(
+                            "cuCtxSetCurrent(tuning_sync)",
+                            (driver.context_set)(ctx.execution_context),
+                        )
+                        .map_err(drained_err)?;
+                    driver
+                        .check("cuCtxSynchronize(tuning_sync)", (driver.context_sync)())
+                        .map_err(drained_err)?;
+                }
+                driver
+                    .check(
+                        "cuCtxSetCurrent(tuning_cleanup)",
+                        (driver.context_set)(ctx.base_context),
+                    )
+                    .map_err(drained_err)?;
+                driver
+                    .check("cuCtxSynchronize(tuning_cleanup)", (driver.context_sync)())
+                    .map_err(drained_err)?;
+                let mut first_err = driver
+                    .check(
+                        "cuGraphExecDestroy(tuning)",
+                        (driver.executable_destroy)(executable),
+                    )
+                    .err();
+                for (_, handle) in loaded_exclusive.drain(..).rev() {
+                    if let Err(err) = driver.check(
+                        "cuModuleUnload(cold_wake_tuning)",
+                        (driver.module_unload)(handle),
+                    ) && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(drained_err(err));
+                }
+                Ok(())
+            },
+            Err(err) => {
+                if err.drained {
+                    unsafe {
+                        if ctx.execution_context != ctx.base_context {
+                            let _ = (driver.context_set)(ctx.execution_context);
+                            let _ = (driver.context_sync)();
+                        }
+                        let _ = (driver.context_set)(ctx.base_context);
+                        let _ = (driver.context_sync)();
+                        let _ = (driver.executable_destroy)(executable);
+                        for (_, handle) in loaded_exclusive.drain(..).rev() {
+                            let _ = (driver.module_unload)(handle);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Reconstruct, instantiate, and upload one torn-down early tuning graph on demand from
+/// already-decoded nodes and edges, optionally loading its tuning-exclusive stateless cubins into
+/// `ctx.base_context` and returning `(executable, loaded_exclusive_modules)`. On any error,
+/// destroys all temporary graph/stream handles and unloads every exclusive module loaded by this
+/// call before returning.
+unsafe fn build_cold_wake_tuning_executable(
+    ctx: &TuningReplayContext<'_>,
+    cold_graph: &sleep::ColdWakeTuningGraph,
+    decoded_nodes: &[Node],
+    decoded_edges: &[format::Edge],
+) -> Result<(Handle, Vec<(String, Handle)>)> {
+    let driver = ctx.driver;
+    let mut loaded_exclusive: Vec<(String, Handle)> = Vec::new();
+    let mut upload_stream: Handle = null_mut();
+    let mut template: Handle = null_mut();
+    let mut executable: Handle = null_mut();
+    let built = (|| -> Result<()> {
+        unsafe {
+            driver.check(
+                "cuCtxSetCurrent(cold_wake_mod)",
+                (driver.context_set)(ctx.base_context),
+            )?;
+            let mut module_handles: HashMap<&str, Handle> = ctx
+                .surviving_modules
+                .iter()
+                .map(|(name, &handle)| (name.as_str(), handle))
+                .collect();
+            let mut exclusive_names: HashSet<&str> = HashSet::new();
+            if ctx.load_exclusive_modules {
+                for (name, cubin) in &cold_graph.exclusive_modules {
+                    let mut handle = null_mut();
+                    driver.check(
+                        "cuModuleLoadData(cold_wake_tuning)",
+                        (driver.module_load)(&mut handle, cubin.as_ptr().cast()),
+                    )?;
+                    loaded_exclusive.push((name.clone(), handle));
+                    module_handles.insert(name.as_str(), handle);
+                    exclusive_names.insert(name.as_str());
+                }
+            }
+            let mut functions = HashMap::with_capacity(cold_graph.functions.len());
+            let mut function_symbols = HashMap::with_capacity(cold_graph.functions.len());
+            let mut dynamic_shared = HashMap::with_capacity(cold_graph.functions.len());
+            for func in &cold_graph.functions {
+                let &module_handle = module_handles.get(func.module.as_str()).ok_or_else(|| {
+                    invalid(format!(
+                        "cold-wake tuning graph {:?} references missing module {:?}",
+                        cold_graph.name, func.module
+                    ))
+                })?;
+                let symbol = CString::new(func.symbol.as_str())
+                    .map_err(|_| invalid("cold-wake kernel symbol contains NUL byte"))?;
+                let mut fn_handle = null_mut();
+                driver.check(
+                    "cuModuleGetFunction(cold_wake_tuning)",
+                    (driver.function)(&mut fn_handle, module_handle, symbol.as_ptr()),
+                )?;
+                if exclusive_names.contains(func.module.as_str()) {
+                    driver.check("cuFuncLoad(cold_wake_tuning)", (driver.function_load)(fn_handle))?;
+                    for [attribute, value] in &func.attributes {
+                        driver.check(
+                            "cuFuncSetAttribute(cold_wake_tuning)",
+                            (driver.function_attribute)(fn_handle, *attribute, *value),
+                        )?;
+                    }
+                }
+                let mut bytes = 0;
+                driver.check(
+                    "cuFuncGetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+                    (driver.function_get_attribute)(&mut bytes, 8, fn_handle),
+                )?;
+                dynamic_shared.insert(fn_handle as usize, bytes as u32);
+                functions.insert(func.id, fn_handle);
+                function_symbols.insert(func.id, func.symbol.as_str());
+            }
+
+            driver.check(
+                "cuCtxSetCurrent(cold_wake_graph)",
+                (driver.context_set)(ctx.execution_context),
+            )?;
+            let (avail_sms, partition_sms, scope, effective_hint) =
+                if let Some(partition) = ctx.partition_cluster {
+                    driver.check(
+                        "cuStreamCreate(cold_wake_upload)",
+                        (driver.stream_create)(&mut upload_stream, CU_STREAM_NON_BLOCKING),
+                    )?;
+                    (
+                        partition.avail_sms,
+                        Some(partition.avail_sms),
+                        "partition",
+                        partition.codec_hint,
+                    )
+                } else {
+                    (ctx.device_sms, None, "device", "")
+                };
+            driver.check(
+                "cuGraphCreate(cold_wake_tuning)",
+                (driver.graph_create)(&mut template, 0),
+            )?;
+            let node_build_ctx = GraphNodeBuildContext {
+                driver,
+                rank: ctx.rank,
+                graph_index: 0,
+                graph_name: &cold_graph.graph_header.name,
+                graph_context: ctx.execution_context,
+                upload_stream,
+                avail_sms,
+                partition_sms,
+                partition_cluster: ctx.partition_cluster,
+                scope,
+                effective_hint,
+                functions: &functions,
+                function_symbols: &function_symbols,
+                events: None,
+                host_vmm: ctx.host_vmm,
+            };
+            let resolve_allocation = |name: &str| -> Result<ResolvedAllocation> {
+                ctx.reference_allocations.get(name).copied().ok_or_else(|| {
+                    invalid(format!(
+                        "cold-wake tuning graph {:?} references unknown allocation {:?}",
+                        cold_graph.name, name
+                    ))
+                })
+            };
+            let mut nodes = Vec::with_capacity(decoded_nodes.len());
+            let mut confirmed_max_cluster = 0u32;
+            let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> = HashMap::new();
+            for node in decoded_nodes {
+                let result = add_graph_node(
+                    &node_build_ctx,
+                    template,
+                    nodes.len(),
+                    node,
+                    &mut dynamic_shared,
+                    &mut confirmed_max_cluster,
+                    &mut required_cluster_cache,
+                    &resolve_allocation,
+                )?;
+                nodes.push(result);
+            }
+            if let Some(partition) = ctx.partition_cluster {
+                validate_graph_confirmed_cluster_size(
+                    &cold_graph.graph_header.name,
+                    cold_graph.graph_header.max_cluster_size,
+                    confirmed_max_cluster,
+                    partition,
+                )?;
+            }
+            let mut edges_iter = decoded_edges.iter().copied();
+            let _ = add_graph_edges_from(
+                driver,
+                template,
+                decoded_nodes.len(),
+                decoded_edges.len(),
+                &nodes,
+                || {
+                    edges_iter
+                        .next()
+                        .ok_or_else(|| invalid("cold-wake edge count mismatch"))
+                },
+            )?;
+            let instantiate_status = (driver.graph_instantiate)(
+                &mut executable,
+                template,
+                cold_graph.graph_header.flags,
+            );
+            check_partition_cluster_status(
+                driver,
+                "cuGraphInstantiateWithFlags(cold_wake_tuning)",
+                &cold_graph.graph_header.name,
+                instantiate_status,
+                ctx.partition_cluster,
+            )?;
+            driver.check(
+                "cuGraphUpload(cold_wake_tuning)",
+                (driver.graph_upload)(executable, upload_stream),
+            )?;
+            if upload_stream.is_null() {
+                driver.check("cuCtxSynchronize(cold_wake_upload)", (driver.context_sync)())?;
+            } else {
+                driver.check(
+                    "cuStreamSynchronize(cold_wake_upload)",
+                    (driver.stream_sync)(upload_stream),
+                )?;
+            }
+            driver.check("cuGraphDestroy(cold_wake_tuning)", (driver.graph_destroy)(template))?;
+            template = null_mut();
+            if !upload_stream.is_null() {
+                driver.check(
+                    "cuStreamDestroy(cold_wake_upload)",
+                    (driver.stream_destroy)(upload_stream),
+                )?;
+                upload_stream = null_mut();
+            }
+            Ok(())
+        }
+    })();
+    if let Err(err) = built {
+        unsafe {
+            if !executable.is_null() {
+                let _ = (driver.context_set)(ctx.execution_context);
+                let _ = (driver.executable_destroy)(executable);
+            }
+            if !template.is_null() {
+                let _ = (driver.context_set)(ctx.execution_context);
+                let _ = (driver.graph_destroy)(template);
+            }
+            if !upload_stream.is_null() {
+                let _ = (driver.context_set)(ctx.execution_context);
+                let _ = (driver.stream_destroy)(upload_stream);
+            }
+            if !loaded_exclusive.is_empty() {
+                let _ = (driver.context_set)(ctx.base_context);
+                for (_, handle) in loaded_exclusive.drain(..).rev() {
+                    let _ = (driver.module_unload)(handle);
+                }
+            }
+        }
+        return Err(err);
+    }
+    Ok((executable, loaded_exclusive))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClusterQueryResult {
     /// Driver query was not issued because this validation path did not require it.
@@ -3655,15 +5850,121 @@ fn cluster_size_from_attribute(attribute: &format::Attribute) -> Result<u32> {
     kernel_cluster_size_from_bytes(&attribute.value.data)
 }
 
+fn kernel_attribute_words_from_bytes(bytes: &[u8]) -> Result<[u64; 8]> {
+    let raw: [u8; 64] = bytes
+        .try_into()
+        .map_err(|_| invalid("kernel-node attribute payload must be 64 bytes"))?;
+    Ok(std::array::from_fn(|i| {
+        u64::from_ne_bytes(raw[i * 8..(i + 1) * 8].try_into().unwrap())
+    }))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RecordedAttributeMeta {
+    byte_count: usize,
+    all_zero: bool,
+    relocation_count: usize,
+}
+
+impl RecordedAttributeMeta {
+    fn from_recorded(attribute: &format::Attribute) -> Self {
+        Self {
+            byte_count: attribute.value.data.len(),
+            all_zero: attribute.value.data.iter().all(|&byte| byte == 0),
+            relocation_count: attribute.value.relocations.len(),
+        }
+    }
+}
+
 struct BoundKernelAttribute {
     id: i32,
     value: [u64; 8],
     cluster: Option<([u32; 3], u32)>,
+    meta: RecordedAttributeMeta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelAttributeDiagnostic<'a> {
+    rank: usize,
+    graph_index: usize,
+    graph_name: &'a str,
+    node_index: usize,
+    attribute_id: i32,
+    meta: RecordedAttributeMeta,
+    driver_api_version: Option<i32>,
+}
+
+fn format_kernel_node_attribute_operation(diag: KernelAttributeDiagnostic<'_>) -> String {
+    let driver_api_version = diag
+        .driver_api_version
+        .map_or_else(|| "unavailable".to_owned(), |version| version.to_string());
+    format!(
+        "cuGraphKernelNodeSetAttribute (rank={}, graph_index={}, graph={}, node_index={}, attr_id={}, bytes={}, all_zero={}, relocations={}, driver_api_version={driver_api_version})",
+        diag.rank,
+        diag.graph_index,
+        diag.graph_name,
+        diag.node_index,
+        diag.attribute_id,
+        diag.meta.byte_count,
+        diag.meta.all_zero,
+        diag.meta.relocation_count,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelNodeDiagnosticContext<'a> {
+    rank: usize,
+    graph_index: usize,
+    graph_name: &'a str,
+    node_index: usize,
+}
+
+fn check_kernel_node_attribute_status_with(
+    node: KernelNodeDiagnosticContext<'_>,
+    attribute_id: i32,
+    status: i32,
+    partition: Option<PartitionClusterContext>,
+    meta: impl FnOnce() -> RecordedAttributeMeta,
+    driver_api_version: impl FnOnce() -> Option<i32>,
+    fallback_check: impl FnOnce(&str, i32) -> Result<()>,
+) -> Result<()> {
+    if status == 0 {
+        return Ok(());
+    }
+    let operation = format_kernel_node_attribute_operation(KernelAttributeDiagnostic {
+        rank: node.rank,
+        graph_index: node.graph_index,
+        graph_name: node.graph_name,
+        node_index: node.node_index,
+        attribute_id,
+        meta: meta(),
+        driver_api_version: driver_api_version(),
+    });
+    check_partition_cluster_status_with(
+        &operation,
+        node.graph_name,
+        status,
+        partition,
+        fallback_check,
+    )
 }
 
 const CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE: i32 = 5;
 const CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION: i32 = 11;
 const CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: i32 = 14;
+
+// A fresh node already has no preferred cluster dimensions. Some drivers record
+// that default as 64 zero bytes, while others reject setting attribute 11.
+// A relocation can replace zero bytes when the loader binds the attribute.
+fn kernel_attributes_for_replay(
+    attributes: &[format::Attribute],
+) -> impl Iterator<Item = &format::Attribute> {
+    attributes.iter().filter(|a| {
+        a.id != CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION
+            || !a.value.relocations.is_empty()
+            || a.value.data != [0; 64]
+    })
+}
 
 /// Subset of accepted kernel-node launch attributes (`format.rs`) that can influence occupancy
 /// queries (`cuOccupancyMaxPotentialClusterSize` and `cuOccupancyMaxActiveClusters`).
@@ -3685,6 +5986,15 @@ struct KernelNodeAttributeContext<'a> {
     partition_sms: Option<u32>,
     partition: PartitionClusterContext,
     compile_time_cluster: Option<([u32; 3], u32)>,
+}
+
+#[derive(Clone, Copy)]
+struct OrderedKernelAttributeContext<'a> {
+    graph_name: &'a str,
+    partition_cluster: Option<PartitionClusterContext>,
+    avail_sms: u32,
+    scope: &'a str,
+    effective_hint: &'a str,
 }
 
 fn resolve_required_cluster_dims_with(
@@ -3804,6 +6114,21 @@ fn validate_grid_cluster_divisibility(
     Ok(())
 }
 
+fn validate_recorded_cluster_grid_divisibility(
+    graph_name: &str,
+    grid: [u32; 3],
+    regular_dims: [u32; 3],
+    preferred_dims: impl IntoIterator<Item = [u32; 3]>,
+    codec_hint: &str,
+) -> Result<()> {
+    validate_grid_cluster_divisibility(graph_name, grid, regular_dims, codec_hint)?;
+    for pref_dims in preferred_dims {
+        validate_preferred_cluster_multiple(Some(graph_name), regular_dims, pref_dims, codec_hint)?;
+        validate_grid_cluster_divisibility(graph_name, grid, pref_dims, codec_hint)?;
+    }
+    Ok(())
+}
+
 fn validate_graph_confirmed_cluster_size(
     graph_name: &str,
     declared_max_cluster: u32,
@@ -3831,6 +6156,100 @@ struct ClusterAttrSpec {
     value: [u64; 8],
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_ordered_kernel_node_attributes<'a>(
+    ctx: OrderedKernelAttributeContext<'_>,
+    replay_attributes: impl IntoIterator<Item = &'a format::Attribute>,
+    params: &mut KernelParams,
+    mut bind: impl FnMut(&Blob) -> Result<Vec<u8>>,
+    mut set_attribute: impl FnMut(i32, &[u64; 8]) -> i32,
+    mut resolve_cooperative: impl FnMut(
+        &mut KernelParams,
+        bool,
+        Option<[u32; 3]>,
+        Option<[u32; 3]>,
+    ) -> Result<bool>,
+    mut apply_params: impl FnMut(&KernelParams) -> Result<()>,
+    mut check_status: impl FnMut(&format::Attribute, i32) -> Result<()>,
+) -> Result<()> {
+    let mut prepared = Vec::new();
+    let mut regular_cluster_dims: Option<[u32; 3]> = None;
+    let mut preferred_cluster_dims_all = Vec::new();
+    for attribute in replay_attributes {
+        let bytes = bind(&attribute.value)?;
+        let value = kernel_attribute_words_from_bytes(&bytes)?;
+        let cluster_size = if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
+            match cluster_dims_from_bytes(&bytes)? {
+                Some((dims, size)) => {
+                    regular_cluster_dims = Some(dims);
+                    Some(size)
+                }
+                None => None,
+            }
+        } else {
+            if attribute.id == CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION
+                && let Some((dims, _)) = preferred_cluster_dims_from_bytes(&bytes)?
+            {
+                preferred_cluster_dims_all.push(dims);
+            }
+            None
+        };
+        prepared.push((attribute, value, cluster_size));
+    }
+    // Validate recorded grid divisibility for explicit regular and effective preferred cluster
+    // dimensions BEFORE cooperative clamping so clamping can never turn a malformed recorded grid
+    // (for example [42, 1, 1] with cluster [4, 1, 1] clamped at capacity 40) into an accepted grid.
+    if let Some(reg_dims) = regular_cluster_dims {
+        validate_recorded_cluster_grid_divisibility(
+            ctx.graph_name,
+            params.grid,
+            reg_dims,
+            preferred_cluster_dims_all.iter().copied(),
+            ctx.effective_hint,
+        )?;
+    }
+    let preferred_cluster_dims = preferred_cluster_dims_all.last().copied();
+    for (attribute, value, cluster_size) in prepared {
+        if let Some(cluster_size) = cluster_size {
+            if let Some(partition) = ctx.partition_cluster {
+                debug_assert!(
+                    partition.compute_coscheduled.is_none() || partition.structured_split,
+                    "count-based compute partitions must use apply_count_split_kernel_node_attributes"
+                );
+                validate_static_cluster_bounds(
+                    ctx.graph_name,
+                    "kernel cluster size",
+                    " exceeds",
+                    cluster_size,
+                    partition,
+                )?;
+            } else if cluster_size > ctx.avail_sms {
+                return Err(invalid(format!(
+                    "graph {} kernel cluster size {cluster_size} exceeds {} SM count {}{}",
+                    ctx.graph_name, ctx.scope, ctx.avail_sms, ctx.effective_hint
+                )));
+            }
+        }
+        let mut status = set_attribute(attribute.id, &value);
+        if attribute.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+            && value[0] as u32 != 0
+            && (status == 720 || status == 0)
+        {
+            if resolve_cooperative(
+                params,
+                status == 720,
+                regular_cluster_dims,
+                preferred_cluster_dims,
+            )? {
+                apply_params(params)?;
+                status = set_attribute(attribute.id, &value);
+            }
+        }
+        check_status(attribute, status)?;
+    }
+    Ok(())
+}
+
 fn apply_count_split_kernel_node_attributes(
     ctx: KernelNodeAttributeContext<'_>,
     attributes: &[BoundKernelAttribute],
@@ -3843,7 +6262,7 @@ fn apply_count_split_kernel_node_attributes(
         Option<[u32; 3]>,
         Option<u64>,
     ) -> Result<bool>,
-    mut check_status: impl FnMut(i32) -> Result<()>,
+    mut check_status: impl FnMut(&BoundKernelAttribute, i32) -> Result<()>,
     mut probe_cluster: impl FnMut(
         [u32; 3],
         Option<ClusterAttrSpec>,
@@ -3870,31 +6289,17 @@ fn apply_count_split_kernel_node_attributes(
     // dimension is present, and must satisfy CUDA's `preferredClusterDim` contract (X/Y positive
     // integer multiples of regular X/Y, Z equal to regular Z, and divides the grid).
     let effective_preferred_dims = if let Some(reg_dims) = regular_cluster_dims {
-        validate_grid_cluster_divisibility(
+        validate_recorded_cluster_grid_divisibility(
             ctx.graph_name,
             params.grid,
             reg_dims,
+            attributes.iter().filter_map(|a| {
+                (a.id == CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)
+                    .then(|| a.cluster.map(|(dims, _)| dims))
+                    .flatten()
+            }),
             ctx.partition.codec_hint,
         )?;
-        for attr in attributes
-            .iter()
-            .filter(|a| a.id == CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)
-        {
-            if let Some((pref_dims, _)) = attr.cluster {
-                validate_preferred_cluster_multiple(
-                    Some(ctx.graph_name),
-                    reg_dims,
-                    pref_dims,
-                    ctx.partition.codec_hint,
-                )?;
-                validate_grid_cluster_divisibility(
-                    ctx.graph_name,
-                    params.grid,
-                    pref_dims,
-                    ctx.partition.codec_hint,
-                )?;
-            }
-        }
         attributes.iter().rev().find_map(|attr| {
             (attr.id == CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)
                 .then(|| attr.cluster.map(|(dims, _)| dims))
@@ -3996,7 +6401,7 @@ fn apply_count_split_kernel_node_attributes(
                 status = set_attribute(attr.id, &attr.value);
             }
         }
-        check_status(status)?;
+        check_status(attr, status)?;
     }
 
     let mut confirmed_max_cluster = 0u32;
@@ -4082,10 +6487,10 @@ fn apply_count_split_kernel_node_attributes(
             )?;
         }
         let status = set_attribute(attr.id, &attr.value);
-        check_status(status)?;
+        check_status(attr, status)?;
     }
 
-    // 4. Validate divisibility against the final grid and always install recorded
+    // 4. Validate divisibility against the final grid and install explicit
     // CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION (11) after regular cluster dimensions so
     // CUDA validates `__launch_bounds__` (`maxBlocksPerCluster`). Per CUDA 13.0 `cuda.h`,
     // attribute 11 is a best-effort substitute preference (the device falls back to regular
@@ -4106,7 +6511,7 @@ fn apply_count_split_kernel_node_attributes(
             )?;
         }
         let status = set_attribute(attr.id, &attr.value);
-        check_status(status)?;
+        check_status(attr, status)?;
     }
 
     Ok(confirmed_max_cluster)
@@ -4739,6 +7144,7 @@ mod stack_limit_context_tests {
         let codec_ctx = 0x4000usize as Handle;
         let limits = [[stack_limit::STACK_LIMIT_ID, 256]];
         let need_240 = stack_limit::StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 240,
             symbol: "raised_kernel".to_owned(),
         };
@@ -4946,6 +7352,7 @@ mod stack_limit_context_tests {
         };
 
         let need_240 = stack_limit::StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 240,
             symbol: "raised_kernel".to_owned(),
         };
@@ -5138,6 +7545,7 @@ mod stack_limit_context_tests {
 #[cfg(test)]
 mod peer_usage_tests {
     use super::*;
+    use crate::CudaError;
     use format::{Allocation, Attribute, Function, Module};
 
     fn storage(address: u64, nbytes: usize, memory: Memory) -> Storage {
@@ -5247,11 +7655,11 @@ mod peer_usage_tests {
         assert!(contains_interval_address(&table_bytes, &peer_intervals, Some(0)));
         assert!(!contains_interval_address(&[0u8; 32], &peer_intervals, Some(0)));
 
-        let payload_peer_tables: HashSet<String> = ["rank_data".to_string()].into_iter().collect();
+        let payload_peer_spans = vec![(table_addr, table_addr + 4096)];
         let (peer_refs, peer_ref_intervals) =
-            collect_peer_referencing_allocations(&core, &allocations, &payload_peer_tables);
+            collect_peer_referencing_allocations(&core, &allocations, &payload_peer_spans);
         assert!(peer_refs.contains("peer_slab"));
-        assert!(peer_refs.contains("rank_data"));
+        assert!(intervals_overlap(table_addr, 4096, &peer_ref_intervals));
         assert!(peer_refs.contains("reloc_table"));
         assert!(!peer_refs.contains("local_buf"));
 
@@ -5604,6 +8012,40 @@ mod peer_usage_tests {
         fn validate(&self, _core: &Core) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn replay_omits_only_the_literal_default_preferred_cluster_dimension() {
+        let attribute = |id| format::Attribute {
+            id,
+            value: Blob {
+                data: vec![0; 64],
+                relocations: vec![],
+            },
+        };
+        let attributes = [1, 2, 4, 5, 8, 9, 10, 11, 14].map(attribute);
+        assert_eq!(
+            kernel_attributes_for_replay(&attributes)
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 5, 8, 9, 10, 14]
+        );
+
+        let mut preferred = [attribute(CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)];
+        for byte in 0..64 {
+            preferred[0].value.data[byte] = 1;
+            assert_eq!(kernel_attributes_for_replay(&preferred).count(), 1);
+            preferred[0].value.data[byte] = 0;
+        }
+        preferred[0].value.relocations.push(Relocation {
+            offset: 0,
+            target: Reference {
+                allocation: "buf".into(),
+                offset: 0,
+            },
+            kind: RelocationKind::Pointer,
+        });
+        assert_eq!(kernel_attributes_for_replay(&preferred).count(), 1);
     }
 
     #[test]
@@ -6356,6 +8798,7 @@ mod peer_usage_tests {
             id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
             value: cluster_val,
             cluster: Some(([4, 1, 1], 4)),
+            meta: RecordedAttributeMeta::default(),
         };
         let mut coop_val = [0u64; 8];
         coop_val[0] = 1;
@@ -6363,6 +8806,7 @@ mod peer_usage_tests {
             id: 2,
             value: coop_val,
             cluster: None,
+            meta: RecordedAttributeMeta::default(),
         };
         let count_partition = PartitionClusterContext {
             avail_sms: 40,
@@ -6383,11 +8827,13 @@ mod peer_usage_tests {
                     id: cluster_attr.id,
                     value: cluster_attr.value,
                     cluster: cluster_attr.cluster,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: coop_attr.cluster,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             [
@@ -6395,11 +8841,13 @@ mod peer_usage_tests {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: coop_attr.cluster,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: cluster_attr.id,
                     value: cluster_attr.value,
                     cluster: cluster_attr.cluster,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
         ] {
@@ -6424,7 +8872,7 @@ mod peer_usage_tests {
                     p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                     Ok(true)
                 },
-                |_status| Ok(()),
+                |_attr, _status| Ok(()),
                 |grid, _attr, _extra, _qp| {
                     probed_grid = Some(grid);
                     ClusterSupportProbe {
@@ -6460,7 +8908,7 @@ mod peer_usage_tests {
             &mut bad_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| unreachable!("must fail divisibility before probing"),
         )
         .unwrap_err()
@@ -6490,11 +8938,13 @@ mod peer_usage_tests {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut coop_bad_params,
@@ -6504,7 +8954,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("malformed grid must fail divisibility before probing")
             },
@@ -6536,11 +8986,13 @@ mod peer_usage_tests {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut coop_low_active_params,
@@ -6550,7 +9002,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(if grid == [48, 1, 1] {
@@ -6593,16 +9045,19 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                     value: pref_val,
                     cluster: Some(([8, 1, 1], 8)),
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut pref_params,
@@ -6615,7 +9070,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |grid, attr, _extra, qp| {
                 if qp {
                     assert_eq!(grid, [40, 1, 1]);
@@ -6667,16 +9122,19 @@ mod peer_usage_tests {
                         id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                         value: pref_val,
                         cluster: Some(([8, 1, 1], 8)),
+                        meta: RecordedAttributeMeta::default(),
                     },
                     BoundKernelAttribute {
                         id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                         value: cluster_val,
                         cluster: Some(([4, 1, 1], 4)),
+                        meta: RecordedAttributeMeta::default(),
                     },
                     BoundKernelAttribute {
                         id: coop_attr.id,
                         value: coop_attr.value,
                         cluster: None,
+                        meta: RecordedAttributeMeta::default(),
                     },
                 ],
                 &mut pref_tight_params,
@@ -6686,7 +9144,7 @@ mod peer_usage_tests {
                     p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                     Ok(true)
                 },
-                |_status| Ok(()),
+                |_attr, _status| Ok(()),
                 |_grid, _attr, _extra, qp| {
                     assert!(
                         !qp,
@@ -6720,11 +9178,13 @@ mod peer_usage_tests {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut bad_recorded_grid_params,
@@ -6734,7 +9194,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("invalid recorded grid must reject before clamping or probing")
             },
@@ -6764,6 +9224,7 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                 value: pref_val,
                 cluster: Some(([8, 1, 1], 8)),
+                meta: RecordedAttributeMeta::default(),
             }],
             &mut pref_only_params,
             |_id, _val| 0,
@@ -6771,7 +9232,7 @@ mod peer_usage_tests {
                 assert!(reg.is_none() && pref.is_none() && active_cap.is_none());
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("ineffective preferred attribute must not probe")
             },
@@ -6806,16 +9267,19 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                     value: bad_pref_val,
                     cluster: bad_pref_decoded,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut bad_pref_params,
@@ -6825,7 +9289,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("invalid preferred dim must reject before probing")
             },
@@ -6892,16 +9356,19 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                     value: pref_val,
                     cluster: pref8_decoded,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut bad_grid_pref_params,
@@ -6911,7 +9378,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("non-dividing recorded preferred grid must fail before probing")
             },
@@ -6944,11 +9411,13 @@ mod peer_usage_tests {
                 id: coop_attr.id,
                 value: coop_attr.value,
                 cluster: None,
+                meta: RecordedAttributeMeta::default(),
             },
             BoundKernelAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                 value: reg2_val,
                 cluster: Some(([2, 1, 1], 2)),
+                meta: RecordedAttributeMeta::default(),
             },
         ];
         let err_19 = apply_count_split_kernel_node_attributes(
@@ -6957,7 +9426,7 @@ mod peer_usage_tests {
             &mut coop_align_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(2),
                 max_active_clusters: ClusterQueryResult::Ok(19),
@@ -6975,7 +9444,7 @@ mod peer_usage_tests {
             &mut coop_align_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::MissingSymbol,
                 max_active_clusters: ClusterQueryResult::MissingSymbol,
@@ -6997,7 +9466,7 @@ mod peer_usage_tests {
             &mut coop_align_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(2),
                 max_active_clusters: ClusterQueryResult::Ok(20),
@@ -7023,7 +9492,7 @@ mod peer_usage_tests {
             &mut one_cluster_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(2),
                 max_active_clusters: ClusterQueryResult::Ok(0),
@@ -7041,7 +9510,7 @@ mod peer_usage_tests {
             &mut one_cluster_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(2),
                 max_active_clusters: ClusterQueryResult::Ok(1),
@@ -7056,11 +9525,12 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                 value: reg2_val,
                 cluster: Some(([2, 1, 1], 2)),
+                meta: RecordedAttributeMeta::default(),
             }],
             &mut coop_align_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("non-cooperative cluster <= alignment needs no probe")
             },
@@ -7110,6 +9580,7 @@ mod peer_usage_tests {
             id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
             value: cluster_val,
             cluster: Some(([4, 1, 1], 4)),
+            meta: RecordedAttributeMeta::default(),
         }];
         let ct_a = resolve_cached_required_cluster_dims(&mut cache, 0x1001, &func_a_attrs, || {
             unreachable!("explicit attribute 4 skips function attribute query")
@@ -7139,7 +9610,7 @@ mod peer_usage_tests {
             &mut params_a,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, attr, _extra, _qp| {
                 assert!(attr.is_some());
                 ClusterSupportProbe {
@@ -7193,7 +9664,7 @@ mod peer_usage_tests {
             &mut params_b,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, attr, _extra, _qp| {
                 node_b_probed = true;
                 assert_eq!(attr, None);
@@ -7298,22 +9769,25 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
                     value: carveout_val,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: 8, // CU_LAUNCH_ATTRIBUTE_PRIORITY (not occupancy-relevant)
                     value: priority_val,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |grid, cluster_attr, extra_attrs, query_potential| unsafe {
                 query_cluster_support_with(
                     Some(record_potential),
@@ -7371,17 +9845,19 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
                     value: coop_val,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: reg2_val,
                     cluster: Some(([2, 1, 1], 2)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |grid, cluster_attr, extra_attrs, query_potential| unsafe {
                 assert!(!query_potential);
                 query_cluster_support_with(
@@ -7450,11 +9926,13 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
                 value: coop_val,
                 cluster: None,
+                meta: RecordedAttributeMeta::default(),
             },
             BoundKernelAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                 value: reg4_val,
                 cluster: Some(([4, 1, 1], 4)),
+                meta: RecordedAttributeMeta::default(),
             },
         ];
 
@@ -7472,7 +9950,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(16),
@@ -7496,7 +9974,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(8),
@@ -7513,16 +9991,19 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
                 value: coop_val,
                 cluster: None,
+                meta: RecordedAttributeMeta::default(),
             },
             BoundKernelAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                 value: reg4_val,
                 cluster: Some(([4, 1, 1], 4)),
+                meta: RecordedAttributeMeta::default(),
             },
             BoundKernelAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                 value: pref8_val,
                 cluster: Some(([8, 1, 1], 8)),
+                meta: RecordedAttributeMeta::default(),
             },
         ];
         let mut params_c = mk_params([64, 1, 1]);
@@ -7537,7 +10018,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(15),
@@ -7560,7 +10041,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(1),
@@ -7587,7 +10068,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(1),
@@ -7615,6 +10096,7 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
                 value: coop_val,
                 cluster: None,
+                meta: RecordedAttributeMeta::default(),
             }],
             &mut params_f,
             |_id, _val| 0,
@@ -7624,7 +10106,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, attr, _extra, _qp| {
                 assert_eq!(attr, None);
                 ClusterSupportProbe {
@@ -7699,6 +10181,730 @@ mod peer_usage_tests {
         assert!(
             err_720.contains("CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE"),
             "unexpected 720 error: {err_720}"
+        );
+
+        // Clampable policy receiving driver 720 despite estimated capacity >= grid fails
+        // explicitly instead of emitting a no-op grid update.
+        let err_720_clamp = plan_cooperative_grid_for_cluster(
+            [40, 1, 1],
+            48,
+            Some(40),
+            CooperativeGridPolicy::ClampLargestAxis,
+            true,
+            "decode",
+            "triton_coop_cluster4",
+            1,
+            48,
+            persistent_worker::CPU_CODEC_HINT,
+            Some([4, 1, 1]),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_720_clamp.contains("CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE")
+                && err_720_clamp.contains("estimated resident capacity 40"),
+            "unexpected clampable 720 error: {err_720_clamp}"
+        );
+    }
+
+    #[test]
+    fn ordered_unpartitioned_cooperative_clamps_proactively_and_preserves_cluster_multiple() {
+        let mut coop_bytes = vec![0u8; 64];
+        coop_bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let coop_attr = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+            value: Blob {
+                data: coop_bytes,
+                relocations: vec![],
+            },
+        };
+        let mut cluster_bytes = vec![0u8; 64];
+        cluster_bytes[0..4].copy_from_slice(&4u32.to_le_bytes());
+        cluster_bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        cluster_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let cluster_attr = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+            value: Blob {
+                data: cluster_bytes,
+                relocations: vec![],
+            },
+        };
+
+        // 1. Unpartitioned 40-SM device with deferred driver check (status == 0) proactively
+        //    clamps a 96-CTA (48-SM) cooperative kernel down to 80 CTAs.
+        let ctx_40 = OrderedKernelAttributeContext {
+            graph_name: "prefill4096",
+            partition_cluster: None,
+            avail_sms: 40,
+            scope: "device",
+            effective_hint: "",
+        };
+        let mut params_40 = KernelParams {
+            function: null_mut(),
+            grid: [96, 1, 1],
+            block: [128, 1, 1],
+            shared: 41472,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let mut applied_grid = None;
+        apply_ordered_kernel_node_attributes(
+            ctx_40,
+            std::iter::once(&coop_attr),
+            &mut params_40,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| 0,
+            |p, too_large, reg, pref| {
+                assert!(!too_large);
+                assert_eq!(reg, None);
+                assert_eq!(pref, None);
+                if let Some(clamped) = plan_cooperative_grid_for_cluster(
+                    p.grid,
+                    80,
+                    None,
+                    CooperativeGridPolicy::ClampLargestAxis,
+                    too_large,
+                    "prefill4096",
+                    "pc_combine_down",
+                    2,
+                    40,
+                    "",
+                    reg,
+                    pref,
+                )? {
+                    p.grid = clamped;
+                    return Ok(true);
+                }
+                Ok(false)
+            },
+            |p| {
+                applied_grid = Some(p.grid);
+                Ok(())
+            },
+            |_attr, status| {
+                assert_eq!(status, 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(params_40.grid, [80, 1, 1]);
+        assert_eq!(applied_grid, Some([80, 1, 1]));
+
+        // 2. Unpartitioned clustered cooperative kernel clamps to a cluster multiple (48 -> 40 on
+        //    42 SMs with cluster [4, 1, 1]) regardless of attribute order.
+        let ctx_42 = OrderedKernelAttributeContext {
+            graph_name: "decode",
+            partition_cluster: None,
+            avail_sms: 42,
+            scope: "device",
+            effective_hint: "",
+        };
+        for order in [[&coop_attr, &cluster_attr], [&cluster_attr, &coop_attr]] {
+            let mut params = KernelParams {
+                function: null_mut(),
+                grid: [48, 1, 1],
+                block: [128, 1, 1],
+                shared: 0,
+                arguments: null_mut(),
+                extra: null_mut(),
+                kernel: null_mut(),
+                context: null_mut(),
+            };
+            apply_ordered_kernel_node_attributes(
+                ctx_42,
+                order,
+                &mut params,
+                |blob| Ok(blob.data.clone()),
+                |_id, _val| 0,
+                |p, too_large, reg, pref| {
+                    assert_eq!(reg, Some([4, 1, 1]));
+                    assert_eq!(pref, None);
+                    if let Some(clamped) = plan_cooperative_grid_for_cluster(
+                        p.grid,
+                        42,
+                        None,
+                        CooperativeGridPolicy::ClampLargestAxis,
+                        too_large,
+                        "decode",
+                        "clustered_coop",
+                        1,
+                        42,
+                        "",
+                        reg,
+                        pref,
+                    )? {
+                        p.grid = clamped;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                },
+                |_p| Ok(()),
+                |_attr, status| {
+                    assert_eq!(status, 0);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(params.grid, [40, 1, 1]);
+        }
+
+        // 3. Recorded grid [42, 1, 1] with regular cluster [4, 1, 1] and capacity 40 must fail
+        //    recorded-grid divisibility BEFORE cooperative clamping could shrink it to [40, 1, 1].
+        let mut bad_reg_params = KernelParams {
+            function: null_mut(),
+            grid: [42, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let bad_reg_err = apply_ordered_kernel_node_attributes(
+            ctx_40,
+            [&coop_attr, &cluster_attr],
+            &mut bad_reg_params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("invalid recorded grid must fail before setting attributes"),
+            |_p, _too_large, _reg, _pref| {
+                unreachable!("invalid recorded grid must fail before cooperative clamping")
+            },
+            |_p| unreachable!("invalid recorded grid must not apply clamped params"),
+            |_attr, _status| unreachable!("invalid recorded grid must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_reg_err.contains("not divisible by cluster dimensions"),
+            "{bad_reg_err}"
+        );
+
+        // 4. Recorded grid [12, 1, 1] with regular [4, 1, 1] and preferred [8, 1, 1] must fail
+        //    recorded-grid preferred divisibility BEFORE cooperative clamping at capacity 8 could
+        //    shrink it to [8, 1, 1].
+        let mut pref8_bytes = vec![0u8; 64];
+        pref8_bytes[0..4].copy_from_slice(&8u32.to_le_bytes());
+        pref8_bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        pref8_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let pref8_attr = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+            value: Blob {
+                data: pref8_bytes,
+                relocations: vec![],
+            },
+        };
+        let mut bad_pref_params = KernelParams {
+            function: null_mut(),
+            grid: [12, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let bad_pref_err = apply_ordered_kernel_node_attributes(
+            ctx_40,
+            [&coop_attr, &cluster_attr, &pref8_attr],
+            &mut bad_pref_params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("invalid preferred grid must fail before setting attributes"),
+            |_p, _too_large, _reg, _pref| {
+                unreachable!("invalid preferred grid must fail before cooperative clamping")
+            },
+            |_p| unreachable!("invalid preferred grid must not apply clamped params"),
+            |_attr, _status| unreachable!("invalid preferred grid must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_pref_err.contains("not divisible by cluster dimensions"),
+            "{bad_pref_err}"
+        );
+
+        // 5. Preferred attribute [6, 1, 1] not a multiple of regular [4, 1, 1] fails closed
+        //    before clamping even when grid [24, 1, 1] is divisible by both.
+        let mut pref6_bytes = vec![0u8; 64];
+        pref6_bytes[0..4].copy_from_slice(&6u32.to_le_bytes());
+        pref6_bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        pref6_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let pref6_attr = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+            value: Blob {
+                data: pref6_bytes,
+                relocations: vec![],
+            },
+        };
+        let mut bad_mult_params = KernelParams {
+            function: null_mut(),
+            grid: [24, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let bad_mult_err = apply_ordered_kernel_node_attributes(
+            ctx_40,
+            [&coop_attr, &cluster_attr, &pref6_attr],
+            &mut bad_mult_params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("invalid preferred multiple must fail before setting attrs"),
+            |_p, _too_large, _reg, _pref| {
+                unreachable!("invalid preferred multiple must fail before cooperative clamping")
+            },
+            |_p| unreachable!("invalid preferred multiple must not apply clamped params"),
+            |_attr, _status| unreachable!("invalid preferred multiple must fail before status"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_mult_err.contains("positive integer multiples of regular cluster dimensions"),
+            "{bad_mult_err}"
+        );
+
+        // 6. Preferred attribute 11 without any regular cluster dimension is ineffective in CUDA
+        //    and must not reject [42, 1, 1].
+        let mut pref_only_params = KernelParams {
+            function: null_mut(),
+            grid: [42, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        apply_ordered_kernel_node_attributes(
+            ctx_40,
+            std::iter::once(&pref8_attr),
+            &mut pref_only_params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| 0,
+            |_p, _too_large, _reg, _pref| unreachable!("non-cooperative node must not clamp"),
+            |_p| unreachable!("non-cooperative node must not update params"),
+            |_attr, status| {
+                assert_eq!(status, 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(pref_only_params.grid, [42, 1, 1]);
+
+        // 7. Compile-time required cluster dimensions validated directly through
+        //    plan_cooperative_grid_for_cluster also reject non-divisible grids before clamping.
+        let compile_time_err = plan_cooperative_grid_for_cluster(
+            [42, 1, 1],
+            40,
+            None,
+            CooperativeGridPolicy::ClampLargestAxis,
+            false,
+            "decode",
+            "compile_time_cluster_coop",
+            1,
+            40,
+            "",
+            Some([4, 1, 1]),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            compile_time_err.contains("not divisible by cluster dimensions"),
+            "{compile_time_err}"
+        );
+    }
+
+    #[test]
+    fn replay_ordered_attribute_failure_reports_diagnostic_without_raw_bytes() {
+        let mut payload = vec![0u8; 64];
+        payload[0..6].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x5A, 0xC3]);
+        let attribute = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            value: Blob {
+                data: payload,
+                relocations: vec![Relocation {
+                    offset: 0,
+                    target: Reference {
+                        allocation: "buf".into(),
+                        offset: 0,
+                    },
+                    kind: RelocationKind::Pointer,
+                }],
+            },
+        };
+        let ctx = OrderedKernelAttributeContext {
+            graph_name: "decode_bs4",
+            partition_cluster: None,
+            avail_sms: 132,
+            scope: "device",
+            effective_hint: "",
+        };
+        let mut params = KernelParams {
+            function: null_mut(),
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let mut set_attribute_calls = 0usize;
+        let diag_node = KernelNodeDiagnosticContext {
+            rank: 2,
+            graph_index: 5,
+            graph_name: ctx.graph_name,
+            node_index: 17,
+        };
+        let err = apply_ordered_kernel_node_attributes(
+            ctx,
+            std::iter::once(&attribute),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _value| {
+                set_attribute_calls += 1;
+                1
+            },
+            |_kernel_params, _launch_too_large, _reg, _pref| {
+                unreachable!("non-cooperative attribute must not resolve cooperative launch")
+            },
+            |_kernel_params| {
+                unreachable!("non-cooperative attribute must not update kernel params")
+            },
+            |attribute, status| {
+                check_kernel_node_attribute_status_with(
+                    diag_node,
+                    attribute.id,
+                    status,
+                    ctx.partition_cluster,
+                    || RecordedAttributeMeta::from_recorded(attribute),
+                    || Some(13040),
+                    |operation, code| {
+                        Err(ExecutionError::Driver(CudaError {
+                            operation: operation.to_owned(),
+                            code,
+                            name: "CUDA_ERROR_INVALID_VALUE".into(),
+                            description: "invalid argument".into(),
+                        })
+                        .into())
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(set_attribute_calls, 1);
+        assert!(matches!(
+            err,
+            Error::Execution(ExecutionError::Driver(ref e))
+                if e.code == 1 && e.name == "CUDA_ERROR_INVALID_VALUE"
+        ));
+        let text = err.to_string();
+        for fragment in [
+            "cuGraphKernelNodeSetAttribute",
+            "rank=2",
+            "graph_index=5",
+            "graph=decode_bs4",
+            "node_index=17",
+            "attr_id=14",
+            "bytes=64",
+            "all_zero=false",
+            "relocations=1",
+            "driver_api_version=13040",
+            "CUDA_ERROR_INVALID_VALUE",
+        ] {
+            assert!(
+                text.contains(fragment),
+                "missing {fragment:?} in formatted replay error: {text}"
+            );
+        }
+        for forbidden in ["deadbeef", "dead", "beef", "5ac3", "222", "173"] {
+            assert!(
+                !text.contains(forbidden),
+                "formatted replay error must not expose raw attribute bytes: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_ordered_attribute_failure_reports_all_zero_and_unavailable_driver_version() {
+        let attribute = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
+            value: Blob {
+                data: vec![0; 64],
+                relocations: vec![],
+            },
+        };
+        let ctx = OrderedKernelAttributeContext {
+            graph_name: "decode_bs4",
+            partition_cluster: None,
+            avail_sms: 132,
+            scope: "device",
+            effective_hint: "",
+        };
+        let mut params = KernelParams {
+            function: null_mut(),
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let diag_node = KernelNodeDiagnosticContext {
+            rank: 3,
+            graph_index: 7,
+            graph_name: ctx.graph_name,
+            node_index: 9,
+        };
+        let err = apply_ordered_kernel_node_attributes(
+            ctx,
+            std::iter::once(&attribute),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _value| 1,
+            |_kernel_params, _launch_too_large, _reg, _pref| {
+                unreachable!("non-cooperative attribute must not resolve cooperative launch")
+            },
+            |_kernel_params| {
+                unreachable!("non-cooperative attribute must not update kernel params")
+            },
+            |attribute, status| {
+                check_kernel_node_attribute_status_with(
+                    diag_node,
+                    attribute.id,
+                    status,
+                    ctx.partition_cluster,
+                    || RecordedAttributeMeta::from_recorded(attribute),
+                    || None,
+                    |operation, code| {
+                        Err(ExecutionError::Driver(CudaError {
+                            operation: operation.to_owned(),
+                            code,
+                            name: "CUDA_ERROR_INVALID_VALUE".into(),
+                            description: "invalid argument".into(),
+                        })
+                        .into())
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Execution(ExecutionError::Driver(ref e))
+                if e.code == 1 && e.name == "CUDA_ERROR_INVALID_VALUE"
+        ));
+        let text = err.to_string();
+        for fragment in [
+            "attr_id=5",
+            "bytes=64",
+            "all_zero=true",
+            "relocations=0",
+            "driver_api_version=unavailable",
+            "CUDA_ERROR_INVALID_VALUE",
+        ] {
+            assert!(
+                text.contains(fragment),
+                "missing {fragment:?} in formatted replay error: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_count_split_attribute_failure_reports_failing_attribute_metadata() {
+        let count_partition = PartitionClusterContext {
+            avail_sms: 40,
+            compute_coscheduled: Some(2),
+            structured_split: false,
+            codec_hint: persistent_worker::CPU_CODEC_HINT,
+        };
+        let ctx = KernelNodeAttributeContext {
+            graph_name: "decode_bs4",
+            partition_sms: Some(40),
+            partition: count_partition,
+            compile_time_cluster: None,
+        };
+        let mut failing_value = [0u64; 8];
+        failing_value[0] = 75;
+        let attributes = [
+            BoundKernelAttribute {
+                id: 8,
+                value: [0u64; 8],
+                cluster: None,
+                meta: RecordedAttributeMeta {
+                    byte_count: 64,
+                    all_zero: true,
+                    relocation_count: 0,
+                },
+            },
+            BoundKernelAttribute {
+                id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                value: failing_value,
+                cluster: None,
+                meta: RecordedAttributeMeta {
+                    byte_count: 64,
+                    all_zero: false,
+                    relocation_count: 0,
+                },
+            },
+        ];
+        let mut params = KernelParams {
+            function: null_mut(),
+            grid: [40, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let mut applied = Vec::new();
+        let mut driver_version_queries = 0usize;
+        let diag_node = KernelNodeDiagnosticContext {
+            rank: 2,
+            graph_index: 5,
+            graph_name: ctx.graph_name,
+            node_index: 17,
+        };
+        let err = apply_count_split_kernel_node_attributes(
+            ctx,
+            &attributes,
+            &mut params,
+            |id, _value| {
+                applied.push(id);
+                if id == CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT {
+                    1
+                } else {
+                    0
+                }
+            },
+            |_params, _launch_too_large, _regular_dims, _preferred_dims, _active_cluster_cta_cap| {
+                unreachable!("non-cooperative attribute must not clamp kernel params")
+            },
+            |attr, status| {
+                check_kernel_node_attribute_status_with(
+                    diag_node,
+                    attr.id,
+                    status,
+                    Some(ctx.partition),
+                    || attr.meta,
+                    || {
+                        driver_version_queries += 1;
+                        Some(13040)
+                    },
+                    |operation, code| {
+                        Err(ExecutionError::Driver(CudaError {
+                            operation: operation.to_owned(),
+                            code,
+                            name: "CUDA_ERROR_INVALID_VALUE".into(),
+                            description: "invalid argument".into(),
+                        })
+                        .into())
+                    },
+                )
+            },
+            |_grid, _attr, _extra, _query_potential| {
+                unreachable!("non-cooperative attributes must not probe clusters")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(applied, [8, CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT]);
+        assert!(matches!(
+            err,
+            Error::Execution(ExecutionError::Driver(ref e))
+                if e.code == 1 && e.name == "CUDA_ERROR_INVALID_VALUE"
+        ));
+        let text = err.to_string();
+        for fragment in [
+            "cuGraphKernelNodeSetAttribute",
+            "rank=2",
+            "graph_index=5",
+            "graph=decode_bs4",
+            "node_index=17",
+            "attr_id=14",
+            "bytes=64",
+            "all_zero=false",
+            "relocations=0",
+            "driver_api_version=13040",
+            "CUDA_ERROR_INVALID_VALUE",
+        ] {
+            assert!(
+                text.contains(fragment),
+                "missing {fragment:?} in formatted replay error: {text}"
+            );
+        }
+        assert!(
+            !text.contains("attr_id=8"),
+            "replay diagnostic must identify the failing attribute, not the earlier one: {text}"
+        );
+        assert_eq!(
+            driver_version_queries, 1,
+            "status == 0 on the earlier attribute must skip querying the driver API version"
+        );
+    }
+
+    #[test]
+    fn replay_ordered_attribute_rejects_non_64_byte_payload() {
+        let attribute = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            value: Blob {
+                data: vec![0u8; 12],
+                relocations: vec![],
+            },
+        };
+        let ctx = OrderedKernelAttributeContext {
+            graph_name: "decode_bs4",
+            partition_cluster: None,
+            avail_sms: 132,
+            scope: "device",
+            effective_hint: "",
+        };
+        let mut params = KernelParams {
+            function: null_mut(),
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let mut set_attribute_calls = 0usize;
+        let err = apply_ordered_kernel_node_attributes(
+            ctx,
+            std::iter::once(&attribute),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _value| {
+                set_attribute_calls += 1;
+                0
+            },
+            |_kernel_params, _launch_too_large, _reg, _pref| {
+                unreachable!("non-cooperative attribute must not resolve cooperative launch")
+            },
+            |_kernel_params| {
+                unreachable!("non-cooperative attribute must not update kernel params")
+            },
+            |_attribute, _status| {
+                unreachable!("invalid payload must fail before status handling")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(set_attribute_calls, 0);
+        assert!(matches!(
+            err,
+            Error::Execution(ExecutionError::Manifest(ref e))
+                if e.to_string().contains("kernel-node attribute payload must be 64 bytes")
+        ));
+        assert!(
+            err.to_string()
+                .contains("kernel-node attribute payload must be 64 bytes")
         );
     }
 
@@ -7965,8 +11171,9 @@ unsafe fn reserve_mapped_host_vmas(
     }
 }
 
-/// Pre-fault, optionally `mlock`, zero unstored allocations, and slice `512 MiB` registration
-/// chunks on VMAs previously reserved by [`reserve_mapped_host_vmas`].
+/// Pre-fault, optionally `mlock`, zero unstored allocations, and slice registration chunks
+/// (`512 MiB`-aligned, extending cuts to the page-aligned end of any straddling `MappedHost`
+/// allocation) on VMAs previously reserved by [`reserve_mapped_host_vmas`].
 #[cfg(unix)]
 unsafe fn finalize_mapped_host_vmas(
     reserved: ReservedMappedHostVmas,
@@ -8058,6 +11265,24 @@ where
                 ));
             }
         }
+        let mapped_allocations: Vec<(u64, u64)> = core
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.sizing.is_none()
+                    && matches!(a.memory, Memory::MappedHost)
+                    && a.nbytes > 0
+                    && !existing_allocations
+                        .get(&a.name)
+                        .is_some_and(|s| s.nbytes > 0)
+            })
+            .filter_map(|a| {
+                let start = a.address?;
+                let end = start.checked_add(a.nbytes as u64)?;
+                Some((start, end))
+            })
+            .collect();
+        let page_size = crate::os::page_size() as u64;
         for &(span_addr, span_bytes, flags) in mapped_spans {
             // Registration does not pin host memory for an integrated GPU, and a
             // swapped-out page turns each GPU access during replay into a fault.
@@ -8067,7 +11292,12 @@ where
                     "cannot lock {span_bytes} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK"
                 )));
             }
-            for (chunk_addr, chunk_bytes) in registration_chunks(span_addr, span_bytes) {
+            for (chunk_addr, chunk_bytes) in registration_chunks_preserving_allocations(
+                span_addr,
+                span_bytes,
+                &mapped_allocations,
+                page_size,
+            ) {
                 pending.chunks.push((chunk_addr, chunk_bytes, flags));
             }
         }
@@ -8109,7 +11339,8 @@ where
 }
 
 /// Map, hint THP, and parallel-pre-fault coalesced fixed `MappedHost` VMAs without touching any
-/// CUDA context or driver locks, returning `512 MiB` registration chunks for subsequent GPU pinning.
+/// CUDA context or driver locks, returning registration chunks (`512 MiB`-aligned, extending cuts
+/// to the page-aligned end of any straddling `MappedHost` allocation) for subsequent GPU pinning.
 #[cfg(unix)]
 unsafe fn prepare_mapped_host_vmas(
     integrated: bool,
@@ -8279,7 +11510,12 @@ fn prefault_slices(allocations: impl Iterator<Item = (usize, usize)>) -> Vec<(us
 }
 
 #[cfg(any(unix, test))]
-fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
+fn registration_chunks_preserving_allocations(
+    span_addr: u64,
+    span_bytes: usize,
+    allocations: &[(u64, u64)],
+    page_size: u64,
+) -> Vec<(u64, usize)> {
     let mut chunks = Vec::new();
     let Some(span_end) = span_addr.checked_add(span_bytes as u64) else {
         return chunks;
@@ -8288,15 +11524,39 @@ fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
     let mut cur = span_addr;
     while cur < span_end {
         let next_aligned = (cur.saturating_add(align)) & !(align - 1);
-        let next = if next_aligned > cur {
+        let mut next = if next_aligned > cur {
             next_aligned.min(span_end)
         } else {
             span_end
         };
+        // Keep each MappedHost allocation inside one cuMemHostRegister_v2 call:
+        // CUDA graph memcpy nodes reject copies spanning adjacent host registrations.
+        while next < span_end {
+            let mut extended = next;
+            for &(start, end) in allocations {
+                if start < extended && extended < end {
+                    extended = extended.max(end);
+                }
+            }
+            if extended <= next {
+                break;
+            }
+            if page_size.is_power_of_two() {
+                extended = extended
+                    .checked_add(page_size - 1)
+                    .map_or(span_end, |rounded| rounded & !(page_size - 1));
+            }
+            next = extended.min(span_end);
+        }
         chunks.push((cur, (next - cur) as usize));
         cur = next;
     }
     chunks
+}
+
+#[cfg(test)]
+fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
+    registration_chunks_preserving_allocations(span_addr, span_bytes, &[], 4096)
 }
 
 #[cfg(test)]
@@ -8327,6 +11587,121 @@ mod startup_overlap_tests {
         assert_eq!(
             registration_chunks(0x1000_0000, 64 << 20),
             vec![(0x1000_0000, 64 << 20)]
+        );
+    }
+
+    #[test]
+    fn registration_chunks_do_not_split_straddling_mapped_host_allocations() {
+        let align = REGISTER_CHUNK_BYTES as u64;
+        let start = 2 * align;
+        let len = 2 * REGISTER_CHUNK_BYTES;
+        let page = 65536u64;
+
+        // Basic straddler across 3 * align extends the first chunk and resynchronizes afterward.
+        let straddler_start = 3 * align - (16 << 20);
+        let straddler_end = 3 * align + (32 << 20);
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(straddler_start, straddler_end)],
+                page,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES + (32 << 20)),
+                (straddler_end, REGISTER_CHUNK_BYTES - (32 << 20)),
+            ]
+        );
+
+        // Sub-page-aligned straddler rounds up to the next host page boundary.
+        let subpage_start = 3 * align - 4096;
+        let subpage_end = 3 * align + 4096;
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(subpage_start, subpage_end)],
+                page,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES + page as usize),
+                (3 * align + page, REGISTER_CHUNK_BYTES - page as usize),
+            ]
+        );
+
+        // Chained straddler: rounding subpage_end up to 3 * align + 64 KiB lands inside a second
+        // allocation that did not straddle 3 * align itself, requiring a second fixpoint iteration.
+        let chained_start = 3 * align + 8192;
+        let chained_end = 3 * align + 2 * page;
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(chained_start, chained_end), (subpage_start, subpage_end)],
+                page,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES + (2 * page) as usize),
+                (chained_end, REGISTER_CHUNK_BYTES - (2 * page) as usize),
+            ]
+        );
+
+        // Allocations ending or starting exactly on the 512 MiB boundary are not absorbed across it.
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(2 * align, 3 * align), (3 * align, 3 * align + (16 << 20))],
+                page,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES),
+                (3 * align, REGISTER_CHUNK_BYTES),
+            ]
+        );
+
+        // Page-rounded end exceeding span_end clamps cleanly to span_end.
+        let short_len = REGISTER_CHUNK_BYTES + 32768;
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                short_len,
+                &[(subpage_start, subpage_end)],
+                page,
+            ),
+            vec![(start, short_len)]
+        );
+
+        // An allocation extending beyond span_end clamps to span_end and terminates cleanly.
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                short_len,
+                &[(subpage_start, 3 * align + 2 * page)],
+                page,
+            ),
+            vec![(start, short_len)]
+        );
+
+        // Non-power-of-two page_size (including 0) skips bitmask rounding without underflow.
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(subpage_start, subpage_end)],
+                0,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES + 4096),
+                (subpage_end, REGISTER_CHUNK_BYTES - 4096),
+            ]
+        );
+
+        // Top 512 MiB address band saturates next_aligned to cur; must advance to span_end.
+        let top_band = u64::MAX & !(align - 1);
+        assert_eq!(
+            registration_chunks_preserving_allocations(top_band, 4096, &[], page),
+            vec![(top_band, 4096)]
         );
     }
 
@@ -8672,5 +12047,2082 @@ mod persisting_l2_limit_tests {
                 libc::munmap(addr as Handle, bytes);
             }
         }
+    }
+
+    #[test]
+    fn copy_endpoint_uses_host_memory_type_for_registered_mapped_host() {
+        let mapped_host = super::ResolvedAllocation {
+            address: 0x1000_0000,
+            nbytes: 4096,
+            memory: super::Memory::MappedHost,
+        };
+        let host_ep = super::copy_endpoint(mapped_host, 256, 1024, false).unwrap();
+        assert_eq!(
+            host_ep.memory_type,
+            super::driver::CU_MEMORYTYPE_HOST as i32
+        );
+        assert_eq!(host_ep.host as u64, 0x1000_0100);
+        assert_eq!(host_ep.device, 0);
+        assert_eq!(host_ep.pitch, 1024);
+        assert_eq!(host_ep.height, 1);
+
+        let vmm_ep = super::copy_endpoint(mapped_host, 256, 1024, true).unwrap();
+        assert_eq!(
+            vmm_ep.memory_type,
+            super::driver::CU_MEMORYTYPE_DEVICE as i32
+        );
+        assert!(vmm_ep.host.is_null());
+        assert_eq!(vmm_ep.device, 0x1000_0100);
+        assert_eq!(vmm_ep.pitch, 1024);
+        assert_eq!(vmm_ep.height, 1);
+
+        let device = super::ResolvedAllocation {
+            address: 0x2000_0000,
+            nbytes: 4096,
+            memory: super::Memory::Device,
+        };
+        let dev_ep = super::copy_endpoint(device, 64, 512, false).unwrap();
+        assert_eq!(
+            dev_ep.memory_type,
+            super::driver::CU_MEMORYTYPE_DEVICE as i32
+        );
+        assert!(dev_ep.host.is_null());
+        assert_eq!(dev_ep.device, 0x2000_0040);
+        assert_eq!(dev_ep.pitch, 512);
+        assert_eq!(dev_ep.height, 1);
+
+        let peer = super::ResolvedAllocation {
+            address: 0x3000_0000,
+            nbytes: 4096,
+            memory: super::Memory::Peer,
+        };
+        let peer_ep = super::copy_endpoint(peer, 128, 256, false).unwrap();
+        assert_eq!(
+            peer_ep.memory_type,
+            super::driver::CU_MEMORYTYPE_DEVICE as i32
+        );
+        assert!(peer_ep.host.is_null());
+        assert_eq!(peer_ep.device, 0x3000_0080);
+        assert_eq!(peer_ep.pitch, 256);
+        assert_eq!(peer_ep.height, 1);
+
+        let overflowing = super::ResolvedAllocation {
+            address: u64::MAX - 8,
+            nbytes: 16,
+            memory: super::Memory::MappedHost,
+        };
+        assert!(super::copy_endpoint(overflowing, 16, 8, false).is_err());
+    }
+
+    #[test]
+    fn check_copy_node_status_preserves_driver_oom_and_context() {
+        let src_ref = super::Reference {
+            allocation: "vision_weights".into(),
+            offset: 0x400,
+        };
+        let dst_ref = super::Reference {
+            allocation: "scratch".into(),
+            offset: 0x100,
+        };
+        let src = super::ResolvedAllocation {
+            address: 0xc00b_f000_0000,
+            nbytes: 48 << 20,
+            memory: super::Memory::MappedHost,
+        };
+        let dst = super::ResolvedAllocation {
+            address: 0x7000_0000_0000,
+            nbytes: 64 << 20,
+            memory: super::Memory::Device,
+        };
+
+        let mut called = false;
+        super::check_copy_node_status_with(
+            "vision_enc",
+            7,
+            &src_ref,
+            src,
+            &dst_ref,
+            dst,
+            0x2000,
+            false,
+            0,
+            |_, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!called);
+
+        let oom = super::check_copy_node_status_with(
+            "vision_enc",
+            7,
+            &src_ref,
+            src,
+            &dst_ref,
+            dst,
+            0x2000,
+            false,
+            super::driver::CUDA_ERROR_OUT_OF_MEMORY,
+            |operation, code| {
+                Err(super::ExecutionError::Driver(crate::CudaError {
+                    operation: operation.to_owned(),
+                    code,
+                    name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
+                    description: "out of memory".into(),
+                })
+                .into())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            oom,
+            super::Error::Execution(super::ExecutionError::Driver(ref e))
+                if e.code == super::driver::CUDA_ERROR_OUT_OF_MEMORY
+                    && e.name == "CUDA_ERROR_OUT_OF_MEMORY"
+        ));
+        let text = oom.to_string();
+        for fragment in [
+            "cuGraphAddMemcpyNode",
+            "graph vision_enc",
+            "node 7",
+            "src=vision_weights+0x400[MappedHost base=0xc00bf0000000 len=0x3000000]",
+            "dst=scratch+0x100[Device base=0x700000000000 len=0x4000000]",
+            "nbytes=0x2000",
+            "host_vmm=false",
+        ] {
+            assert!(
+                text.contains(fragment),
+                "expected fragment {fragment:?} in error {text:?}"
+            );
+        }
+
+        let invalid_val = super::check_copy_node_status_with(
+            "vision_enc",
+            7,
+            &src_ref,
+            src,
+            &dst_ref,
+            dst,
+            0x2000,
+            true,
+            1,
+            |operation, code| {
+                Err(super::ExecutionError::Driver(crate::CudaError {
+                    operation: operation.to_owned(),
+                    code,
+                    name: "CUDA_ERROR_INVALID_VALUE".into(),
+                    description: "invalid argument".into(),
+                })
+                .into())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            invalid_val,
+            super::Error::Execution(super::ExecutionError::Driver(ref e)) if e.code == 1
+        ));
+        assert!(invalid_val.to_string().contains("host_vmm=true"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_host_straddling_allocation_graph_copy_cuda() {
+        use std::collections::HashMap;
+        use std::ptr::null_mut;
+
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let driver = super::Driver::load().expect("load CUDA driver");
+        let mut device = 0i32;
+        let mut context: super::Handle = null_mut();
+        let mut host_reg_supported = 0i32;
+        let mut can_use_host_ptr = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(HOST_REGISTER_SUPPORTED)",
+                    (driver.device_attribute)(
+                        &mut host_reg_supported,
+                        super::driver::CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED,
+                        device,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM)",
+                    (driver.device_attribute)(
+                        &mut can_use_host_ptr,
+                        super::driver::CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
+                        device,
+                    ),
+                )
+                .unwrap();
+            if host_reg_supported == 0 || can_use_host_ptr == 0 {
+                // Skip on devices that back MappedHost with VMM instead of cuMemHostRegister_v2.
+                return;
+            }
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+        }
+
+        struct Cleanup {
+            driver: super::Driver,
+            context: super::Handle,
+            stream: super::Handle,
+            graph: super::Handle,
+            exec: super::Handle,
+            device_buf: u64,
+            registered_chunks: Vec<u64>,
+            host_map: (*mut std::ffi::c_void, usize),
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = (self.driver.context_set)(self.context);
+                    if !self.stream.is_null() {
+                        let _ = (self.driver.stream_sync)(self.stream);
+                        let _ = (self.driver.stream_destroy)(self.stream);
+                    }
+                    if !self.exec.is_null() {
+                        let _ = (self.driver.executable_destroy)(self.exec);
+                    }
+                    if !self.graph.is_null() {
+                        let _ = (self.driver.graph_destroy)(self.graph);
+                    }
+                    if self.device_buf != 0 {
+                        let _ = (self.driver.free)(self.device_buf);
+                    }
+                    for &chunk_addr in &self.registered_chunks {
+                        let _ = (self.driver.host_unregister)(chunk_addr as super::Handle);
+                    }
+                    if !self.host_map.0.is_null() && self.host_map.1 > 0 {
+                        libc::munmap(self.host_map.0, self.host_map.1);
+                    }
+                    let _ = (self.driver.context_destroy)(self.context);
+                }
+            }
+        }
+
+        let mut cleanup = Cleanup {
+            driver,
+            context,
+            stream: null_mut(),
+            graph: null_mut(),
+            exec: null_mut(),
+            device_buf: 0,
+            registered_chunks: Vec::new(),
+            host_map: (null_mut(), 0),
+        };
+
+        // Reserve a 2 * 512 MiB PROT_NONE probe to locate a free 512 MiB virtual boundary without
+        // committing physical RAM, then map a 4 MiB span centered on that boundary.
+        let align = super::REGISTER_CHUNK_BYTES as u64;
+        let span_bytes = 4usize << 20;
+        let half_span = (span_bytes / 2) as u64;
+        let probe_len = 2 * super::REGISTER_CHUNK_BYTES;
+        let probe = unsafe {
+            libc::mmap(
+                null_mut(),
+                probe_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(probe, libc::MAP_FAILED);
+        let probe_start = probe as u64;
+        let boundary = ((probe_start + half_span + align - 1) & !(align - 1)).max(align);
+        assert!(boundary >= probe_start + half_span);
+        assert!(boundary + half_span <= probe_start + probe_len as u64);
+        unsafe {
+            libc::munmap(probe, probe_len);
+        }
+
+        let span_addr = boundary - half_span;
+        let mapped = unsafe {
+            libc::mmap(
+                span_addr as super::Handle,
+                span_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(mapped as u64, span_addr, "fixed mmap at 512 MiB boundary failed");
+        cleanup.host_map = (mapped, span_bytes);
+
+        // Place a 2 MiB MappedHost allocation straddling the 512 MiB boundary [boundary - 1 MiB,
+        // boundary + 1 MiB) and slice registration chunks with allocation preservation.
+        let alloc_bytes = 2usize << 20;
+        let alloc_addr = boundary - (1u64 << 20);
+        let page_size = crate::os::page_size() as u64;
+        let chunks = super::registration_chunks_preserving_allocations(
+            span_addr,
+            span_bytes,
+            &[(alloc_addr, alloc_addr + alloc_bytes as u64)],
+            page_size,
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                (span_addr, 3usize << 20),
+                (alloc_addr + alloc_bytes as u64, 1usize << 20),
+            ]
+        );
+
+        let expected: Vec<u8> = (0..alloc_bytes).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                expected.as_ptr(),
+                alloc_addr as *mut u8,
+                alloc_bytes,
+            );
+            for &(chunk_addr, chunk_bytes) in &chunks {
+                cleanup
+                    .driver
+                    .check(
+                        "cuMemHostRegister_v2",
+                        (cleanup.driver.host_register)(
+                            chunk_addr as super::Handle,
+                            chunk_bytes,
+                            super::driver::CU_MEMHOSTREGISTER_DEVICEMAP,
+                        ),
+                    )
+                    .unwrap();
+                cleanup.registered_chunks.push(chunk_addr);
+            }
+            cleanup
+                .driver
+                .check("cuMemAlloc_v2", (cleanup.driver.allocate)(&mut cleanup.device_buf, alloc_bytes))
+                .unwrap();
+            cleanup
+                .driver
+                .check("cuGraphCreate", (cleanup.driver.graph_create)(&mut cleanup.graph, 0))
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuStreamCreate",
+                    (cleanup.driver.stream_create)(&mut cleanup.stream, 1),
+                )
+                .unwrap();
+        }
+
+        let functions: HashMap<usize, super::Handle> = HashMap::new();
+        let function_symbols: HashMap<usize, &str> = HashMap::new();
+        let node_ctx = super::GraphNodeBuildContext {
+            driver: &cleanup.driver,
+            rank: 0,
+            graph_index: 0,
+            graph_name: "straddling_mapped_host_copy",
+            graph_context: cleanup.context,
+            upload_stream: null_mut(),
+            avail_sms: 1,
+            partition_sms: None,
+            partition_cluster: None,
+            scope: "device",
+            effective_hint: "",
+            functions: &functions,
+            function_symbols: &function_symbols,
+            events: None,
+            host_vmm: false,
+        };
+        let copy_node = super::Node::Copy {
+            source: super::Reference {
+                allocation: "host_straddler".into(),
+                offset: 0,
+            },
+            destination: super::Reference {
+                allocation: "dev_scratch".into(),
+                offset: 0,
+            },
+            nbytes: alloc_bytes,
+        };
+        let mut dynamic_shared = HashMap::new();
+        let mut confirmed_max_cluster = 0u32;
+        let mut required_cluster_cache = HashMap::new();
+        let allocs = HashMap::from([
+            (
+                "host_straddler",
+                super::ResolvedAllocation {
+                    address: alloc_addr,
+                    nbytes: alloc_bytes,
+                    memory: super::Memory::MappedHost,
+                },
+            ),
+            (
+                "dev_scratch",
+                super::ResolvedAllocation {
+                    address: cleanup.device_buf,
+                    nbytes: alloc_bytes,
+                    memory: super::Memory::Device,
+                },
+            ),
+        ]);
+        let mut actual = vec![0u8; alloc_bytes];
+        unsafe {
+            super::add_graph_node(
+                &node_ctx,
+                cleanup.graph,
+                0,
+                &copy_node,
+                &mut dynamic_shared,
+                &mut confirmed_max_cluster,
+                &mut required_cluster_cache,
+                &|name| Ok(allocs[name]),
+            )
+            .expect("add_graph_node must accept straddling MappedHost -> Device Node::Copy");
+            cleanup
+                .driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (cleanup.driver.graph_instantiate)(&mut cleanup.exec, cleanup.graph, 0),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuGraphLaunch",
+                    (cleanup.driver.graph_launch)(cleanup.exec, cleanup.stream),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuStreamSynchronize",
+                    (cleanup.driver.stream_sync)(cleanup.stream),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (cleanup.driver.download)(
+                        actual.as_mut_ptr().cast(),
+                        cleanup.device_buf,
+                        alloc_bytes,
+                    ),
+                )
+                .unwrap();
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(test)]
+mod retained_dependency_tests {
+    use super::*;
+
+    #[test]
+    fn validate_retained_dependencies_accepts_reordered_matches() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let c = 0x300usize as Handle;
+        let pdl = [1, 0, 1, 0, 0, 0, 0, 0];
+        let port2 = [2, 0, 0, 0, 0, 0, 0, 0];
+        let declared = vec![(a as usize, b as usize, pdl), (b as usize, c as usize, port2)];
+        assert!(
+            validate_retained_dependencies("g", declared, &[b, a], &[c, b], &[port2, pdl]).is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_dropped_type() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let pdl = [1, 0, 1, 0, 0, 0, 0, 0];
+        let dropped = [1, 0, 0, 0, 0, 0, 0, 0];
+        let declared = vec![(a as usize, b as usize, pdl)];
+        assert!(validate_retained_dependencies("g", declared, &[a], &[b], &[dropped]).is_err());
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_dropped_port2() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let port2 = [2, 0, 0, 0, 0, 0, 0, 0];
+        let plain = [0; 8];
+        let declared = vec![(a as usize, b as usize, port2)];
+        assert!(validate_retained_dependencies("g", declared, &[a], &[b], &[plain]).is_err());
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_swapped_annotations() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let c = 0x300usize as Handle;
+        let pdl = [1, 0, 1, 0, 0, 0, 0, 0];
+        let plain = [0; 8];
+        let declared = vec![(a as usize, b as usize, pdl), (b as usize, c as usize, plain)];
+        assert!(
+            validate_retained_dependencies("g", declared, &[a, b], &[b, c], &[plain, pdl]).is_err()
+        );
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_count_mismatch() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let declared = vec![(a as usize, b as usize, [0; 8])];
+        assert!(validate_retained_dependencies("g", declared, &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_independent_length_mismatches() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let declared = vec![(a as usize, b as usize, [0; 8])];
+        // An extra source entry: the paired annotations still form the declared
+        // multiset, so only the explicit length guard can reject it.
+        assert!(
+            validate_retained_dependencies("g", declared.clone(), &[a, b], &[b], &[[0; 8]])
+                .is_err()
+        );
+        // An extra destination entry leaves the same declared multiset.
+        assert!(
+            validate_retained_dependencies("g", declared.clone(), &[a], &[b, a], &[[0; 8]])
+                .is_err()
+        );
+        // An extra annotation entry likewise changes only the slice length.
+        assert!(
+            validate_retained_dependencies("g", declared.clone(), &[a], &[b], &[[0; 8], [0; 8]])
+                .is_err()
+        );
+        // A short source slice with fully populated peers is rejected too.
+        let declared = vec![(a as usize, b as usize, [0; 8]), (b as usize, a as usize, [0; 8])];
+        assert!(
+            validate_retained_dependencies("g", declared, &[a], &[b, a], &[[0; 8], [0; 8]])
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod early_tuning_tests {
+    use super::*;
+
+    fn test_fixed_storage(address: u64, nbytes: usize, memory: Memory) -> Storage {
+        Storage {
+            base: address,
+            address,
+            nbytes,
+            memory,
+            fixed: true,
+            mappings: vec![(address, nbytes)],
+        }
+    }
+
+    fn test_early_tuning_fixture() -> (Core, HashMap<String, Storage>) {
+        use format::{Allocation, Context, Function, Global, Graph, Module};
+        let core = Core {
+            resources: HashMap::new(),
+            events: vec!["grammar_ready".into()],
+            architecture: [12, 0],
+            allocations: vec![
+                Allocation {
+                    name: "weights".into(),
+                    nbytes: 1 << 20,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x1_0000_0000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "small_pool".into(),
+                    nbytes: 1 << 20,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x2_0000_0000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "kv_pages".into(),
+                    nbytes: 0,
+                    alignment: 2 << 20,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x3_0000_0000),
+                    memory: Memory::Device,
+                    sizing: Some(wire::Sizing {
+                        capacity: wire::Capacity::KvPages as i32,
+                        unit_bytes: 1 << 20,
+                        maximum: 64,
+                        minimum: 1,
+                        pin_in_device: false,
+                    }),
+                },
+                Allocation {
+                    name: "state_rows".into(),
+                    nbytes: 0,
+                    alignment: 2 << 20,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x4_0000_0000),
+                    memory: Memory::Device,
+                    sizing: Some(wire::Sizing {
+                        capacity: wire::Capacity::StateRows as i32,
+                        unit_bytes: 1 << 20,
+                        maximum: 16,
+                        minimum: 1,
+                        pin_in_device: false,
+                    }),
+                },
+                Allocation {
+                    name: "peer_slab".into(),
+                    nbytes: 1 << 20,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x5_0000_0000),
+                    memory: Memory::Peer,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "ptr_table_hop1".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![Relocation {
+                        offset: 0,
+                        target: Reference {
+                            allocation: "kv_pages".into(),
+                            offset: 0,
+                        },
+                        kind: RelocationKind::Pointer,
+                    }],
+                    address: Some(0x6_0000_0000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "ptr_table_hop2".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![Relocation {
+                        offset: 0,
+                        target: Reference {
+                            allocation: "ptr_table_hop1".into(),
+                            offset: 0,
+                        },
+                        kind: RelocationKind::Pointer,
+                    }],
+                    address: Some(0x6_1000_0000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "mc_ptr_table".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![Relocation {
+                        offset: 0,
+                        target: Reference {
+                            allocation: "small_pool".into(),
+                            offset: 2560,
+                        },
+                        kind: RelocationKind::Pointer,
+                    }],
+                    address: Some(0x6_2000_0000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "host_status_alloc".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x7_0000_0000),
+                    memory: Memory::MappedHost,
+                    sizing: None,
+                },
+            ],
+            strided_initializers: vec![],
+            modules: vec![
+                Module {
+                    name: "mod_exclusive_stateless".into(),
+                    file: "m0".into(),
+                    globals: vec![],
+                },
+                Module {
+                    name: "mod_shared".into(),
+                    file: "m1".into(),
+                    globals: vec![],
+                },
+                Module {
+                    name: "mod_exclusive_stateful".into(),
+                    file: "m2".into(),
+                    globals: vec![Global {
+                        symbol: "g_state".into(),
+                        file: "g2".into(),
+                        nbytes: 16,
+                        relocations: vec![],
+                    }],
+                },
+                Module {
+                    name: "mod_worker".into(),
+                    file: "m3".into(),
+                    globals: vec![],
+                },
+                Module {
+                    name: crate::queued_copy::MODULE_NAME.into(),
+                    file: "m4".into(),
+                    globals: vec![],
+                },
+                Module {
+                    name: "codec_gpu".into(),
+                    file: "m5".into(),
+                    globals: vec![],
+                },
+                Module {
+                    name: "mod_second_tuner".into(),
+                    file: "m6".into(),
+                    globals: vec![],
+                },
+            ],
+            functions: vec![
+                Function {
+                    id: 0,
+                    module: "mod_exclusive_stateless".into(),
+                    symbol: "repack_k".into(),
+                    parameter_sizes: vec![8],
+                    attributes: vec![],
+                },
+                Function {
+                    id: 1,
+                    module: "mod_shared".into(),
+                    symbol: "shared_k".into(),
+                    parameter_sizes: vec![8],
+                    attributes: vec![],
+                },
+                Function {
+                    id: 2,
+                    module: "mod_exclusive_stateful".into(),
+                    symbol: "stateful_k".into(),
+                    parameter_sizes: vec![8],
+                    attributes: vec![],
+                },
+                Function {
+                    id: 3,
+                    module: "mod_worker".into(),
+                    symbol: "worker_k".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                },
+                Function {
+                    id: 4,
+                    module: "mod_second_tuner".into(),
+                    symbol: "tuner2_k".into(),
+                    parameter_sizes: vec![8],
+                    attributes: vec![],
+                },
+            ],
+            graphs: vec![
+                Graph {
+                    name: "repack".into(),
+                    flags: 0,
+                    resource: "g_repack".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![0, 1, 2],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                },
+                Graph {
+                    name: "deferred_tuner".into(),
+                    flags: 0,
+                    resource: "g_deferred".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![4],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                },
+                Graph {
+                    name: "decode1".into(),
+                    flags: 0,
+                    resource: "g_decode1".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![1],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                },
+                Graph {
+                    name: "bg_worker".into(),
+                    flags: 0,
+                    resource: "g_worker".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![3],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                },
+            ],
+            reservations: vec![],
+            execution: Some(wire::Execution {
+                abi_version: 6,
+                max_active: 1,
+                input_frame_bytes: 64,
+                buffers: vec![
+                    wire::Buffer {
+                        name: "memory_capacity".into(),
+                        dtype: "int64".into(),
+                        nbytes: 16,
+                        shape: vec![2],
+                        strides: vec![1],
+                        reference: Some(wire::Reference {
+                            allocation: "small_pool".into(),
+                            offset: 2560,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "repack_status".into(),
+                        dtype: "int32".into(),
+                        nbytes: 4,
+                        shape: vec![1],
+                        strides: vec![1],
+                        reference: Some(wire::Reference {
+                            allocation: "host_status_alloc".into(),
+                            offset: 0,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "repack_ready".into(),
+                        dtype: "int32".into(),
+                        nbytes: 4,
+                        shape: vec![1],
+                        strides: vec![1],
+                        reference: Some(wire::Reference {
+                            allocation: "weights".into(),
+                            offset: 64,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "repack_same_pool_out".into(),
+                        dtype: "int32".into(),
+                        nbytes: 4,
+                        shape: vec![1],
+                        strides: vec![1],
+                        reference: Some(wire::Reference {
+                            allocation: "small_pool".into(),
+                            offset: 128,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "kv_out".into(),
+                        dtype: "int32".into(),
+                        nbytes: 4,
+                        shape: vec![1],
+                        strides: vec![1],
+                        reference: Some(wire::Reference {
+                            allocation: "kv_pages".into(),
+                            offset: 0,
+                        }),
+                    },
+                ],
+                graphs: vec![wire::ExecutionGraph {
+                    name: "decode1".into(),
+                    kind: "decode".into(),
+                    sampling_mode: "gpu".into(),
+                    batch_capacity: 1,
+                    token_capacity: 1,
+                    tuned_bindings: vec![
+                        wire::TunedBinding {
+                            buffer: "repack_ready".into(),
+                            tuning_graph: "repack".into(),
+                        },
+                        wire::TunedBinding {
+                            buffer: "repack_same_pool_out".into(),
+                            tuning_graph: "deferred_tuner".into(),
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                tuning_graphs: vec![
+                    wire::TuningGraph {
+                        name: "repack".into(),
+                        outputs: vec!["repack_ready".into()],
+                        status_buffer: "repack_status".into(),
+                    },
+                    wire::TuningGraph {
+                        name: "deferred_tuner".into(),
+                        outputs: vec!["repack_same_pool_out".into()],
+                        status_buffer: "repack_status".into(),
+                    },
+                ],
+                ..Default::default()
+            }),
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        let mut allocations = HashMap::new();
+        allocations.insert(
+            "weights".into(),
+            test_fixed_storage(0x1_0000_0000, 1 << 20, Memory::Device),
+        );
+        allocations.insert(
+            "small_pool".into(),
+            test_fixed_storage(0x2_0000_0000, 1 << 20, Memory::Device),
+        );
+        // Runtime-sized allocations have `nbytes == 0` before `prepare_caches`, while their
+        // reserved virtual extent comes from `Allocation::extent()`.
+        allocations.insert(
+            "kv_pages".into(),
+            Storage {
+                base: 0,
+                address: 0x3_0000_0000,
+                nbytes: 0,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: vec![],
+            },
+        );
+        allocations.insert(
+            "state_rows".into(),
+            Storage {
+                base: 0,
+                address: 0x4_0000_0000,
+                nbytes: 0,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: vec![],
+            },
+        );
+        allocations.insert(
+            "peer_slab".into(),
+            test_fixed_storage(0x5_0000_0000, 1 << 20, Memory::Peer),
+        );
+        allocations.insert(
+            "ptr_table_hop1".into(),
+            test_fixed_storage(0x6_0000_0000, 4096, Memory::Device),
+        );
+        allocations.insert(
+            "ptr_table_hop2".into(),
+            test_fixed_storage(0x6_1000_0000, 4096, Memory::Device),
+        );
+        allocations.insert(
+            "mc_ptr_table".into(),
+            test_fixed_storage(0x6_2000_0000, 4096, Memory::Device),
+        );
+        allocations.insert(
+            "host_status_alloc".into(),
+            test_fixed_storage(0x7_0000_0000, 4096, Memory::MappedHost),
+        );
+        (core, allocations)
+    }
+
+    #[test]
+    fn early_tuning_unready_gate_accepts_clean_and_rejects_unready_or_transitive_access() {
+        let (core, allocations) = test_early_tuning_fixture();
+        // A payload-scanned unready sub-span inside `weights` ([0x1_0000_1000, +48)) taints only
+        // that 48-byte span while leaving sibling weight/status/output buffers inside `weights`
+        // clean (matching real PyTorch caching-allocator slabs that co-locate KV pointer tables
+        // and weights in one 30 GiB allocation).
+        let sub_span = (0x1_0000_0000u64 + 4096, 0x1_0000_0000u64 + 4096 + 48);
+        let unready_with_payload =
+            collect_unready_referencing_allocations(&core, &allocations, &[sub_span]);
+        assert!(!unready_with_payload.allocations.contains("weights"));
+        assert!(intervals_overlap(
+            sub_span.0,
+            48,
+            &unready_with_payload.intervals
+        ));
+        assert!(!intervals_overlap(
+            0x1_0000_0000u64 + 64,
+            8,
+            &unready_with_payload.intervals
+        ));
+
+        // Clean case: no payload-scanned unready tables.
+        let unready = collect_unready_referencing_allocations(&core, &allocations, &[]);
+        assert!(!unready.fail_closed);
+        assert!(unready.allocations.contains("kv_pages"));
+        assert!(unready.allocations.contains("state_rows"));
+        assert!(unready.allocations.contains("ptr_table_hop1"));
+        assert!(unready.allocations.contains("ptr_table_hop2"));
+        assert!(unready.allocations.contains("mc_ptr_table"));
+        assert!(!unready.allocations.contains("weights"));
+        assert!(!unready.allocations.contains("small_pool"));
+
+        let function_modules: HashMap<usize, &str> = core
+            .functions
+            .iter()
+            .map(|f| (f.id, f.module.as_str()))
+            .collect();
+        let no_unready_mods = HashSet::new();
+
+        // Clean kernel touching fixed weights and unrelated offset inside `small_pool` passes,
+        // even when a disjoint 48-byte KV pointer table lives in the same `weights` slab.
+        let clean_kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![
+                Blob {
+                    data: vec![0u8; 8],
+                    relocations: vec![Relocation {
+                        offset: 0,
+                        target: Reference {
+                            allocation: "weights".into(),
+                            offset: 64,
+                        },
+                        kind: RelocationKind::Pointer,
+                    }],
+                },
+                Blob {
+                    data: vec![0u8; 8],
+                    relocations: vec![Relocation {
+                        offset: 0,
+                        target: Reference {
+                            allocation: "small_pool".into(),
+                            offset: 128,
+                        },
+                        kind: RelocationKind::Pointer,
+                    }],
+                },
+            ],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        assert!(!node_unready_usage(
+            &clean_kernel,
+            &function_modules,
+            &allocations,
+            &unready_with_payload,
+            &no_unready_mods,
+        ));
+        // Passing a pointer inside the 48-byte KV pointer table sub-span in `weights` is rejected.
+        let sub_span_kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: sub_span.0.to_le_bytes().to_vec(),
+                relocations: vec![],
+            }],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        assert!(node_unready_usage(
+            &sub_span_kernel,
+            &function_modules,
+            &allocations,
+            &unready_with_payload,
+            &no_unready_mods,
+        ));
+        // Clean kernel also passes with zero payload tables.
+        assert!(!node_unready_usage(
+            &clean_kernel,
+            &function_modules,
+            &allocations,
+            &unready,
+            &no_unready_mods,
+        ));
+
+        // Direct KV_PAGES / STATE_ROWS inline VA inside runtime-sized extent (even with nbytes == 0).
+        let inline_kv = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: (0x3_0000_0000u64 + 4096).to_le_bytes().to_vec(),
+                relocations: vec![],
+            }],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        assert!(node_unready_usage(
+            &inline_kv,
+            &function_modules,
+            &allocations,
+            &unready,
+            &no_unready_mods,
+        ));
+
+        let state_copy = Node::Copy {
+            source: Reference {
+                allocation: "state_rows".into(),
+                offset: 0,
+            },
+            destination: Reference {
+                allocation: "weights".into(),
+                offset: 0,
+            },
+            nbytes: 16,
+        };
+        assert!(node_unready_usage(
+            &state_copy,
+            &function_modules,
+            &allocations,
+            &unready,
+            &no_unready_mods,
+        ));
+
+        // Direct `memory_capacity` access (relocation, inline VA, memset overlap, TensorMap).
+        let mc_reloc = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: vec![0u8; 8],
+                relocations: vec![Relocation {
+                    offset: 0,
+                    target: Reference {
+                        allocation: "small_pool".into(),
+                        offset: 2560,
+                    },
+                    kind: RelocationKind::Pointer,
+                }],
+            }],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        assert!(node_unready_usage(
+            &mc_reloc,
+            &function_modules,
+            &allocations,
+            &unready,
+            &no_unready_mods,
+        ));
+
+        let mc_memset_overlap = Node::Memset {
+            destination: Reference {
+                allocation: "small_pool".into(),
+                offset: 2500,
+            },
+            pitch: 128,
+            value: 0,
+            element_size: 1,
+            width: 128,
+            height: 1,
+        };
+        assert!(node_unready_usage(
+            &mc_memset_overlap,
+            &function_modules,
+            &allocations,
+            &unready,
+            &no_unready_mods,
+        ));
+
+        let mc_tma = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: vec![0u8; 128],
+                relocations: vec![Relocation {
+                    offset: 0,
+                    target: Reference {
+                        allocation: "small_pool".into(),
+                        offset: 0,
+                    },
+                    kind: RelocationKind::TensorMap,
+                }],
+            }],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        assert!(node_unready_usage(
+            &mc_tma,
+            &function_modules,
+            &allocations,
+            &unready,
+            &no_unready_mods,
+        ));
+
+        // Two-hop transitive relocation chain (`ptr_table_hop2 -> ptr_table_hop1 -> kv_pages`)
+        // and `mc_ptr_table -> memory_capacity`.
+        for indirect_alloc in ["ptr_table_hop2", "mc_ptr_table"] {
+            let indirect = Node::Kernel {
+                function: 0,
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                shared: 0,
+                arguments: vec![Blob {
+                    data: vec![0u8; 8],
+                    relocations: vec![Relocation {
+                        offset: 0,
+                        target: Reference {
+                            allocation: indirect_alloc.into(),
+                            offset: 0,
+                        },
+                        kind: RelocationKind::Pointer,
+                    }],
+                }],
+                attributes: vec![],
+                cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+            };
+            assert!(
+                node_unready_usage(
+                    &indirect,
+                    &function_modules,
+                    &allocations,
+                    &unready,
+                    &no_unready_mods,
+                ),
+                "expected transitive access via {indirect_alloc} to be flagged unready"
+            );
+        }
+
+        // Module global targeting unready storage disqualifies any kernel from that module.
+        let mut unready_mods = HashSet::new();
+        unready_mods.insert("mod_exclusive_stateless".into());
+        assert!(node_unready_usage(
+            &clean_kernel,
+            &function_modules,
+            &allocations,
+            &unready,
+            &unready_mods,
+        ));
+
+        // Buffer validation accepts fixed Device/MappedHost buffers (including a disjoint offset
+        // in `small_pool`) and rejects runtime-sized `kv_out` or `memory_capacity` outputs.
+        let exec = core.execution.as_ref().unwrap();
+        let status_addr =
+            validate_early_tuning_buffers(&core, &allocations, &exec.tuning_graphs[0], &unready)
+                .expect("clean tuning buffers must validate");
+        assert_eq!(status_addr, 0x7_0000_0000);
+        assert!(
+            validate_early_tuning_buffers(&core, &allocations, &exec.tuning_graphs[1], &unready)
+                .is_some()
+        );
+        let bad_kv_tuner = wire::TuningGraph {
+            name: "bad".into(),
+            outputs: vec!["kv_out".into()],
+            status_buffer: "repack_status".into(),
+        };
+        assert!(
+            validate_early_tuning_buffers(&core, &allocations, &bad_kv_tuner, &unready).is_none()
+        );
+        let bad_mc_tuner = wire::TuningGraph {
+            name: "bad_mc".into(),
+            outputs: vec!["memory_capacity".into()],
+            status_buffer: "repack_status".into(),
+        };
+        assert!(
+            validate_early_tuning_buffers(&core, &allocations, &bad_mc_tuner, &unready).is_none()
+        );
+
+        // Overflowing address spans in either seed unready intervals or transitive relocation
+        // allocations must fail closed (`fail_closed == true`).
+        let (seed_core, mut seed_overflow_allocs) = test_early_tuning_fixture();
+        seed_overflow_allocs.insert(
+            "kv_pages".into(),
+            test_fixed_storage(u64::MAX - 4, 16, Memory::Device),
+        );
+        let seed_overflow =
+            collect_unready_referencing_allocations(&seed_core, &seed_overflow_allocs, &[]);
+        assert!(seed_overflow.fail_closed);
+        assert!(
+            validate_early_tuning_buffers(&core, &allocations, &exec.tuning_graphs[0], &seed_overflow)
+                .is_none()
+        );
+
+        let (trans_core, mut trans_overflow_allocs) = test_early_tuning_fixture();
+        trans_overflow_allocs.insert(
+            "ptr_table_hop1".into(),
+            test_fixed_storage(u64::MAX - 4, 16, Memory::Device),
+        );
+        let trans_overflow =
+            collect_unready_referencing_allocations(&trans_core, &trans_overflow_allocs, &[]);
+        assert!(trans_overflow.fail_closed);
+
+        // Empty outputs rejected even when `unready.fail_closed == false`.
+        let empty_out_tuner = wire::TuningGraph {
+            name: "empty_out".into(),
+            outputs: vec![],
+            status_buffer: "repack_status".into(),
+        };
+        assert!(
+            validate_early_tuning_buffers(&core, &allocations, &empty_out_tuner, &unready).is_none()
+        );
+
+        // `alloc_is_fixed` rejects a runtime-sized allocation even when `unready` is empty and
+        // the backing storage has nonzero size.
+        let empty_unready = UnreadyAccessSet::default();
+        let (_, mut non_zero_kv_allocs) = test_early_tuning_fixture();
+        non_zero_kv_allocs.insert(
+            "kv_pages".into(),
+            test_fixed_storage(0x3_0000_0000, 4096, Memory::Device),
+        );
+        assert!(
+            validate_early_tuning_buffers(&core, &non_zero_kv_allocs, &bad_kv_tuner, &empty_unready)
+                .is_none()
+        );
+
+        // Exact-end buffer validates (`offset + nbytes == storage.nbytes`), while exceeding by
+        // 2 bytes fails closed.
+        let (mut boundary_core, _) = test_early_tuning_fixture();
+        let b_exec = boundary_core.execution.as_mut().unwrap();
+        let weights_len = allocations["weights"].nbytes as u64;
+        b_exec.buffers.push(wire::Buffer {
+            name: "exact_end".into(),
+            dtype: "int32".into(),
+            shape: vec![1],
+            strides: vec![1],
+            nbytes: 4,
+            reference: Some(wire::Reference {
+                allocation: "weights".into(),
+                offset: weights_len - 4,
+            }),
+        });
+        b_exec.buffers.push(wire::Buffer {
+            name: "oob_by_two".into(),
+            dtype: "int32".into(),
+            shape: vec![1],
+            strides: vec![1],
+            nbytes: 4,
+            reference: Some(wire::Reference {
+                allocation: "weights".into(),
+                offset: weights_len - 2,
+            }),
+        });
+        b_exec.buffers.push(wire::Buffer {
+            name: "mapped_out".into(),
+            dtype: "int32".into(),
+            shape: vec![1],
+            strides: vec![1],
+            nbytes: 4,
+            reference: Some(wire::Reference {
+                allocation: "host_status_alloc".into(),
+                offset: 16,
+            }),
+        });
+        b_exec.buffers.push(wire::Buffer {
+            name: "zero_dev_out".into(),
+            dtype: "int32".into(),
+            shape: vec![0],
+            strides: vec![1],
+            nbytes: 0,
+            reference: Some(wire::Reference {
+                allocation: "weights".into(),
+                offset: 128,
+            }),
+        });
+        for (name, dtype, shape, strides, nbytes) in [
+            ("bad_dtype_st", "int64", vec![1], vec![1], 4),
+            ("bad_shape_st", "int32", vec![2], vec![1], 4),
+            ("bad_stride_st", "int32", vec![1], vec![2], 4),
+            ("bad_nbytes_st", "int32", vec![1], vec![1], 8),
+        ] {
+            b_exec.buffers.push(wire::Buffer {
+                name: name.into(),
+                dtype: dtype.into(),
+                shape,
+                strides,
+                nbytes,
+                reference: Some(wire::Reference {
+                    allocation: "host_status_alloc".into(),
+                    offset: 32,
+                }),
+            });
+        }
+        let exact_tuner = wire::TuningGraph {
+            name: "exact".into(),
+            outputs: vec!["exact_end".into()],
+            status_buffer: "repack_status".into(),
+        };
+        assert_eq!(
+            validate_early_tuning_buffers(&boundary_core, &allocations, &exact_tuner, &unready),
+            Some(0x7_0000_0000)
+        );
+        let oob_tuner = wire::TuningGraph {
+            name: "oob".into(),
+            outputs: vec!["oob_by_two".into()],
+            status_buffer: "repack_status".into(),
+        };
+        assert!(
+            validate_early_tuning_buffers(&boundary_core, &allocations, &oob_tuner, &unready)
+                .is_none()
+        );
+        // MappedHost and zero-byte Device outputs validate cleanly.
+        let host_and_zero_tuner = wire::TuningGraph {
+            name: "hz".into(),
+            outputs: vec!["mapped_out".into(), "zero_dev_out".into()],
+            status_buffer: "repack_status".into(),
+        };
+        assert_eq!(
+            validate_early_tuning_buffers(
+                &boundary_core,
+                &allocations,
+                &host_and_zero_tuner,
+                &unready,
+            ),
+            Some(0x7_0000_0000)
+        );
+        for bad_status in ["bad_dtype_st", "bad_shape_st", "bad_stride_st", "bad_nbytes_st"] {
+            let bad_st_tuner = wire::TuningGraph {
+                name: "bad_st".into(),
+                outputs: vec!["exact_end".into()],
+                status_buffer: bad_status.into(),
+            };
+            assert!(
+                validate_early_tuning_buffers(&boundary_core, &allocations, &bad_st_tuner, &unready)
+                    .is_none(),
+                "expected invalid status buffer {bad_status} to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn early_tuning_cross_rank_prefix_gate_enforces_unanimity_order_and_topology() {
+        let (core, _) = test_early_tuning_fixture();
+        let exec = core.execution.as_ref().unwrap();
+        let none_completed = HashSet::new();
+        let both: HashSet<String> = ["repack".into(), "deferred_tuner".into()].into();
+        let first_only: HashSet<String> = ["repack".into()].into();
+        let second_only: HashSet<String> = ["deferred_tuner".into()].into();
+
+        // Unanimous across both ranks selects both in order.
+        assert_eq!(
+            select_unanimous_early_tuning_prefix(
+                exec,
+                None,
+                &none_completed,
+                &[&both, &both],
+                false,
+                false,
+            ),
+            vec!["repack".to_string(), "deferred_tuner".to_string()]
+        );
+        // Rank disagreement on second tuner keeps only the unanimous prefix.
+        assert_eq!(
+            select_unanimous_early_tuning_prefix(
+                exec,
+                None,
+                &none_completed,
+                &[&both, &first_only],
+                false,
+                false,
+            ),
+            vec!["repack".to_string()]
+        );
+        // Ineligible first tuner blocks later tuners so manifest declaration order holds.
+        assert!(
+            select_unanimous_early_tuning_prefix(
+                exec,
+                None,
+                &none_completed,
+                &[&second_only, &second_only],
+                false,
+                false,
+            )
+            .is_empty()
+        );
+        // Multi-host cluster, RoCE, and async_transfers all fail closed.
+        assert!(
+            select_unanimous_early_tuning_prefix(
+                exec,
+                None,
+                &none_completed,
+                &[&both, &both],
+                true,
+                false,
+            )
+            .is_empty()
+        );
+        assert!(
+            select_unanimous_early_tuning_prefix(
+                exec,
+                None,
+                &none_completed,
+                &[&both, &both],
+                false,
+                true,
+            )
+            .is_empty()
+        );
+        let mut async_exec = exec.clone();
+        async_exec.async_transfers.push(wire::AsyncTransfer {
+            name: "pool0".into(),
+            ..Default::default()
+        });
+        assert!(
+            select_unanimous_early_tuning_prefix(
+                &async_exec,
+                None,
+                &none_completed,
+                &[&both],
+                false,
+                false,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn tuning_exclusive_stateless_module_selection_protects_shared_stateful_and_runtime_modules() {
+        let (core, _) = test_early_tuning_fixture();
+        let completed: HashSet<String> = ["repack".into()].into();
+        let unloadable = collect_tuning_exclusive_stateless_modules(
+            CatalogView::from_core(&core),
+            &completed,
+            Some("codec_gpu"),
+        );
+        // Only `mod_exclusive_stateless` is referenced solely by `repack` and has no globals.
+        assert_eq!(
+            unloadable,
+            HashSet::from(["mod_exclusive_stateless".to_string()])
+        );
+
+        // If `deferred_tuner` also completes early, `mod_second_tuner` becomes unloadable too,
+        // while shared (`mod_shared`), stateful (`mod_exclusive_stateful`), persistent worker
+        // (`mod_worker`), queued copy, and GPU codec modules all remain loaded.
+        let both: HashSet<String> = ["repack".into(), "deferred_tuner".into()].into();
+        let unloadable_both = collect_tuning_exclusive_stateless_modules(
+            CatalogView::from_core(&core),
+            &both,
+            Some("codec_gpu"),
+        );
+        assert_eq!(
+            unloadable_both,
+            HashSet::from([
+                "mod_exclusive_stateless".to_string(),
+                "mod_second_tuner".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn progressive_batch_catalog_preserves_tuning_order_and_shared_larger_batch_modules() {
+        // Construct a progressive multi-batch core where:
+        // - Full catalog declares tuning graphs in order `[t0_batch2, t1_batch1]`.
+        //   `t0_batch2` is referenced only by `decode2` (batch >= 2); `t1_batch1` is referenced
+        //   by `decode1` (batch 1).
+        // - Stateless module `mod_shared_with_batch2` is used by `t1_batch1` AND `decode2`, while
+        //   `mod_only_t1` is used exclusively by `t1_batch1`.
+        let mut core = Core {
+            architecture: [12, 0],
+            context: format::Context {
+                flags: 0,
+                cache: 0,
+                limits: vec![],
+            },
+            allocations: vec![],
+            reservations: vec![],
+            external_extents: vec![],
+            modules: vec![
+                format::Module {
+                    name: "mod_only_t1".into(),
+                    file: "m0".into(),
+                    globals: vec![],
+                },
+                format::Module {
+                    name: "mod_shared_with_batch2".into(),
+                    file: "m1".into(),
+                    globals: vec![],
+                },
+                format::Module {
+                    name: "mod_decode1".into(),
+                    file: "m2".into(),
+                    globals: vec![],
+                },
+            ],
+            functions: vec![
+                format::Function {
+                    id: 0,
+                    module: "mod_only_t1".into(),
+                    symbol: "k_t1_only".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                },
+                format::Function {
+                    id: 1,
+                    module: "mod_shared_with_batch2".into(),
+                    symbol: "k_shared_batch2".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                },
+                format::Function {
+                    id: 2,
+                    module: "mod_decode1".into(),
+                    symbol: "k_decode1".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                },
+            ],
+            graphs: vec![
+                format::Graph {
+                    name: "t0_batch2".into(),
+                    resource: "g_t0".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    flags: 0,
+                    functions: vec![1],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                },
+                format::Graph {
+                    name: "t1_batch1".into(),
+                    resource: "g_t1".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    flags: 0,
+                    functions: vec![0, 1],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                },
+                format::Graph {
+                    name: "decode1".into(),
+                    resource: "g_d1".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    flags: 0,
+                    functions: vec![2],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                },
+                format::Graph {
+                    name: "decode2".into(),
+                    resource: "g_d2".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    flags: 0,
+                    functions: vec![1],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                },
+            ],
+            strided_initializers: vec![],
+            execution: Some(wire::Execution {
+                abi_version: crate::execution::ABI_VERSION,
+                max_active: 2,
+                graphs: vec![
+                    wire::ExecutionGraph {
+                        name: "decode1".into(),
+                        kind: "decode".into(),
+                        batch_capacity: 1,
+                        token_capacity: 1,
+                        tuned_bindings: vec![wire::TunedBinding {
+                            buffer: "out1".into(),
+                            tuning_graph: "t1_batch1".into(),
+                        }],
+                        ..Default::default()
+                    },
+                    wire::ExecutionGraph {
+                        name: "decode2".into(),
+                        kind: "decode".into(),
+                        batch_capacity: 2,
+                        token_capacity: 2,
+                        tuned_bindings: vec![
+                            wire::TunedBinding {
+                                buffer: "out0".into(),
+                                tuning_graph: "t0_batch2".into(),
+                            },
+                            wire::TunedBinding {
+                                buffer: "out1".into(),
+                                tuning_graph: "t1_batch1".into(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ],
+                tuning_graphs: vec![
+                    wire::TuningGraph {
+                        name: "t0_batch2".into(),
+                        outputs: vec!["out0".into()],
+                        status_buffer: "st0".into(),
+                    },
+                    wire::TuningGraph {
+                        name: "t1_batch1".into(),
+                        outputs: vec!["out1".into()],
+                        status_buffer: "st1".into(),
+                    },
+                ],
+                ..Default::default()
+            }),
+            resources: HashMap::new(),
+            events: vec![],
+        };
+
+        let catalog = super::selection::BatchCatalog::take(&mut core);
+        let full_order = referenced_tuning_graph_names(catalog.view().execution.unwrap());
+        assert_eq!(full_order, vec!["t0_batch2", "t1_batch1"]);
+
+        // Iteration 0 prunes `core` to batch 1 (dropping `decode2` and `t0_batch2`).
+        catalog.select(&mut core, 1, None).unwrap();
+        let batch1_exec = core.execution.as_ref().unwrap();
+        assert_eq!(referenced_tuning_graph_names(batch1_exec), vec!["t1_batch1"]);
+
+        // Evaluating against `full_order` prevents running `t1_batch1` out of order before
+        // `t0_batch2` on iteration 0.
+        let eligible_iter0: HashSet<String> = ["t1_batch1".into()].into();
+        assert!(
+            select_unanimous_early_tuning_prefix(
+                batch1_exec,
+                Some(&full_order),
+                &HashSet::new(),
+                &[&eligible_iter0],
+                false,
+                false,
+            )
+            .is_empty()
+        );
+
+        // Even if `t1_batch1` were completed on iteration 0, checking module exclusivity against
+        // the full unpruned `BatchCatalog` keeps `mod_shared_with_batch2` loaded (only unloading
+        // `mod_only_t1`) so iteration 1 (`decode2`) never hits an unloaded function error.
+        let completed_t1: HashSet<String> = ["t1_batch1".into()].into();
+        let unloadable_during_fit =
+            collect_tuning_exclusive_stateless_modules(catalog.view(), &completed_t1, None);
+        assert_eq!(
+            unloadable_during_fit,
+            HashSet::from(["mod_only_t1".to_string()])
+        );
+        // Once progressive fitting finalizes on batch 1 (`decode2` permanently dropped),
+        // `mod_shared_with_batch2` becomes exclusive to `t1_batch1` and can be unloaded before
+        // cache planning.
+        let unloadable_after_final_batch1 = collect_tuning_exclusive_stateless_modules(
+            CatalogView::from_core(&core),
+            &completed_t1,
+            None,
+        );
+        assert_eq!(
+            unloadable_after_final_batch1,
+            HashSet::from([
+                "mod_only_t1".to_string(),
+                "mod_shared_with_batch2".to_string(),
+            ])
+        );
+
+        // When `t0` runs on iteration 0 and `t1` is introduced on iteration 1, `already_completed`
+        // skips `t0` and advances to `t1` in strict declaration order `[t0, t1]`.
+        let order_t0_then_t1 = vec!["t0".to_string(), "t1".to_string()];
+        let completed_t0: HashSet<String> = ["t0".into()].into();
+        let eligible_iter1: HashSet<String> = ["t1".into()].into();
+        assert_eq!(
+            select_unanimous_early_tuning_prefix(
+                batch1_exec,
+                Some(&order_t0_then_t1),
+                &completed_t0,
+                &[&eligible_iter1],
+                false,
+                false,
+            ),
+            vec!["t1".to_string()]
+        );
+    }
+
+    #[test]
+    fn dynamic_shared_memory_helper_raises_allowance_on_demand_and_guards_bounds() {
+        let mut allowance = 49_152u32; // default 48 KiB
+        let mut calls = Vec::new();
+        // Within existing allowance: no driver call.
+        ensure_kernel_dynamic_shared_memory_with(32_768, &mut allowance, |bytes| {
+            calls.push(bytes);
+            Ok(())
+        })
+        .unwrap();
+        assert!(calls.is_empty());
+        assert_eq!(allowance, 49_152);
+
+        // Above existing allowance: raises attribute 8 on demand and updates allowance.
+        ensure_kernel_dynamic_shared_memory_with(98_304, &mut allowance, |bytes| {
+            calls.push(bytes);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![98_304]);
+        assert_eq!(allowance, 98_304);
+
+        // Subsequent launch at <= new allowance needs no second driver call.
+        ensure_kernel_dynamic_shared_memory_with(98_304, &mut allowance, |bytes| {
+            calls.push(bytes);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![98_304]);
+
+        // Driver error propagates without mutating cached allowance.
+        assert!(
+            ensure_kernel_dynamic_shared_memory_with(131_072, &mut allowance, |_| {
+                Err(invalid("simulated driver error"))
+            })
+            .is_err()
+        );
+        assert_eq!(allowance, 98_304);
+
+        // Values above i32::MAX fail closed before calling CUDA.
+        assert!(
+            ensure_kernel_dynamic_shared_memory_with(u32::MAX, &mut allowance, |_| {
+                panic!("driver must not be called for out-of-range shared memory")
+            })
+            .is_err()
+        );
+        assert_eq!(allowance, 98_304);
+    }
+
+    #[test]
+    fn topological_node_order_linearizes_dags_deterministically_and_rejects_cycles() {
+        let edge = |source, destination| format::Edge {
+            source,
+            destination,
+            data: [0; 8],
+        };
+        // Diamond DAG: 0 -> 2, 0 -> 1, 1 -> 3, 2 -> 3. Deterministic min-index order: [0, 1, 2, 3].
+        let order = topological_node_order(4, &[edge(0, 2), edge(0, 1), edge(1, 3), edge(2, 3)])
+            .unwrap();
+        assert_eq!(order, vec![0, 1, 2, 3]);
+
+        // Reversed node numbering (3 -> 2 -> 1 -> 0) executes dependencies strictly first.
+        let reversed = topological_node_order(4, &[edge(3, 2), edge(2, 1), edge(1, 0)]).unwrap();
+        assert_eq!(reversed, vec![3, 2, 1, 0]);
+
+        // Cycle (0 -> 1 -> 2 -> 0) fails closed.
+        assert!(topological_node_order(3, &[edge(0, 1), edge(1, 2), edge(2, 0)]).is_err());
+
+        // Direct launch eligibility: plain Kernel / Copy / Memset / Empty allowed; attributes,
+        // cooperative policy, EventWait, and BatchMemOp fall back to temporary CUgraph.
+        let plain_kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        let coop_kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Fixed,
+        };
+        let batch_op = Node::BatchMemOp {
+            ops: vec![BatchMemOpKind::Barrier { flags: 0 }],
+            flags: 0,
+        };
+        let forwardable_attr_kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![
+                // CU_LAUNCH_ATTRIBUTE_COOPERATIVE (2) = 0 is a no-op forwarded to cuLaunchKernelEx.
+                format::Attribute {
+                    id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+                    value: Blob {
+                        data: vec![0u8; 64],
+                        relocations: vec![],
+                    },
+                },
+                format::Attribute {
+                    id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                    value: Blob {
+                        data: vec![0u8; 64],
+                        relocations: vec![],
+                    },
+                },
+                // CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE (5) = SPREAD (1).
+                format::Attribute {
+                    id: CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
+                    value: Blob {
+                        data: {
+                            let mut d = vec![0u8; 64];
+                            d[0] = 1;
+                            d
+                        },
+                        relocations: vec![],
+                    },
+                },
+                // CU_LAUNCH_ATTRIBUTE_MEM_SYNC_DOMAIN_MAP (9): { default_ = 0, remote = 1 }.
+                format::Attribute {
+                    id: 9,
+                    value: Blob {
+                        data: {
+                            let mut d = vec![0u8; 64];
+                            d[1] = 1;
+                            d
+                        },
+                        relocations: vec![],
+                    },
+                },
+                // CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT (14).
+                format::Attribute {
+                    id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    value: Blob {
+                        data: vec![0u8; 64],
+                        relocations: vec![],
+                    },
+                },
+            ],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        let nonzero_cluster_kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![format::Attribute {
+                id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                value: Blob {
+                    data: {
+                        let mut d = vec![0u8; 64];
+                        d[0] = 2;
+                        d
+                    },
+                    relocations: vec![],
+                },
+            }],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        let nonzero_coop_attr_kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![format::Attribute {
+                id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+                value: Blob {
+                    data: {
+                        let mut d = vec![0u8; 64];
+                        d[0] = 1;
+                        d
+                    },
+                    relocations: vec![],
+                },
+            }],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        let graphs_only_attr_kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![format::Attribute {
+                id: 13, // CU_LAUNCH_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE (graphs-only)
+                value: Blob {
+                    data: vec![0u8; 64],
+                    relocations: vec![],
+                },
+            }],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        assert!(can_launch_direct(&[Node::Empty, plain_kernel, forwardable_attr_kernel]));
+        assert!(!can_launch_direct(&[nonzero_cluster_kernel]));
+        assert!(!can_launch_direct(&[nonzero_coop_attr_kernel]));
+        assert!(!can_launch_direct(&[graphs_only_attr_kernel]));
+        assert!(!can_launch_direct(&[coop_kernel]));
+        assert!(!can_launch_direct(&[batch_op]));
+    }
+
+    #[test]
+    fn direct_tuning_launch_omits_default_preferred_cluster_and_rejects_nonzero_tail() {
+        let make_preferred_kernel = |data: Vec<u8>, relocations: Vec<Relocation>| Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![],
+            attributes: vec![format::Attribute {
+                id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+                value: Blob { data, relocations },
+            }],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+
+        // Literal all-zero 64-byte attribute 11 with no relocations remains on the zero-QMD
+        // direct path and is stripped by `kernel_attributes_for_replay` before `cuLaunchKernelEx`.
+        let default_attr = format::Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+            value: Blob {
+                data: vec![0u8; 64],
+                relocations: vec![],
+            },
+        };
+        assert!(can_forward_launch_attribute_ex(&default_attr));
+        let default_kernel = make_preferred_kernel(vec![0u8; 64], vec![]);
+        assert!(can_launch_direct(&[default_kernel]));
+        assert_eq!(kernel_attributes_for_replay(&[default_attr]).count(), 0);
+
+        // Any non-zero byte in 0..12 or trailing 12..64 fails closed to the graph fallback so
+        // `add_graph_node` preserves full validation and structured CUDA diagnostics.
+        for byte_idx in 0..64 {
+            let mut data = vec![0u8; 64];
+            data[byte_idx] = 1;
+            let attr = format::Attribute {
+                id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+                value: Blob {
+                    data: data.clone(),
+                    relocations: vec![],
+                },
+            };
+            assert!(
+                !can_forward_launch_attribute_ex(&attr),
+                "expected attribute 11 with non-zero byte at index {byte_idx} to fail closed",
+            );
+            assert!(
+                !can_launch_direct(&[make_preferred_kernel(data, vec![])]),
+                "expected can_launch_direct to reject attribute 11 with non-zero byte at index {byte_idx}",
+            );
+            assert_eq!(kernel_attributes_for_replay(&[attr]).count(), 1);
+        }
+
+        // Relocated attribute 11 also fails closed to the graph fallback.
+        let reloc = vec![Relocation {
+            offset: 0,
+            target: Reference {
+                allocation: "buf".into(),
+                offset: 0,
+            },
+            kind: RelocationKind::Pointer,
+        }];
+        let relocated_attr = format::Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+            value: Blob {
+                data: vec![0u8; 64],
+                relocations: reloc.clone(),
+            },
+        };
+        assert!(!can_forward_launch_attribute_ex(&relocated_attr));
+        assert!(!can_launch_direct(&[make_preferred_kernel(
+            vec![0u8; 64],
+            reloc,
+        )]));
     }
 }

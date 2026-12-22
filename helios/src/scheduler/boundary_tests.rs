@@ -9,6 +9,11 @@ use super::*;
 #[test]
 fn unknown_checkpoint_cost_keeps_final_message_anchor_and_all_semantic_marks() {
     let mut s = scheduler(2, false);
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 0.10,
+        ..Default::default()
+    })
+    .unwrap();
     s.graph_durations(&super::tests::duration_graphs(4)).unwrap();
     let mut request = spec(None, 700, 3);
     request.message_boundaries = (1..700).collect();
@@ -17,7 +22,17 @@ fn unknown_checkpoint_cost_keeps_final_message_anchor_and_all_semantic_marks() {
     run_step(&mut s);
     assert_eq!(s.plan().unwrap().lanes[0].tokens, 512);
     run_step(&mut s);
-    assert_eq!((s.plan().unwrap().kind, s.plan().unwrap().lanes[0].tokens, s.request(handle).unwrap().consumed_tokens), (GraphKind::Prefill, 187, 512));
+    assert_eq!(s.request(handle).unwrap().snapshot_consumed(), 512);
+    assert_eq!(s.plan().unwrap().kind, GraphKind::Snapshot);
+    run_step(&mut s);
+    assert_eq!(
+        (
+            s.plan().unwrap().kind,
+            s.plan().unwrap().lanes[0].tokens,
+            s.request(handle).unwrap().consumed_tokens
+        ),
+        (GraphKind::Prefill, 187, 512)
+    );
     run_step(&mut s);
     assert_eq!(s.request(handle).unwrap().snapshot_consumed(), 699);
     assert_eq!(s.plan().unwrap().kind, GraphKind::Snapshot);
@@ -89,8 +104,10 @@ fn spec(system: Option<usize>, prompt: usize, output: u32) -> RequestSpec {
         max_new_tokens: output,
         grammar_constrained: false,
         prompt_logprobs: false,
+        prefill_only: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     }
 }
 fn run_step(s: &mut RequestScheduler) -> ScheduledPlan {

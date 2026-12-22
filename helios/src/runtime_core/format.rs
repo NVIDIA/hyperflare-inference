@@ -44,6 +44,9 @@ pub(super) struct StridedInitializer {
     pub record_stride: usize,
     pub record_count: usize,
     pub fields: Vec<StridedField>,
+    /// True when authenticated as a `Weights` or `TunedWeights` payload (pure numeric weight
+    /// bytes by core-format contract, never pointer tables).
+    pub is_weight_payload: bool,
 }
 
 #[derive(Debug)]
@@ -167,6 +170,9 @@ pub(super) struct Source {
     pub resource: String,
     pub offset: u64,
     pub nbytes: u64,
+    /// True when authenticated as a `Weights` or `TunedWeights` payload (pure numeric weight
+    /// bytes by core-format contract, never pointer tables).
+    pub is_weight_payload: bool,
 }
 
 /// Where one authenticated payload lives in an opened container, as resolved by the core
@@ -515,7 +521,7 @@ pub(super) enum Node {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Edge {
     pub source: usize,
     pub destination: usize,
@@ -560,6 +566,16 @@ pub fn kernel_cluster_size_from_bytes(bytes: &[u8]) -> Result<u32> {
         .ok_or_else(|| invalid("kernel cluster dimension overflows u32"))
 }
 
+/// Validate the eight annotation bytes of a dependency edge.
+///
+/// Shared by export (`check_edge_annotation`) and load (`Dependencies::add`) so
+/// both accept the same six byte patterns already accepted by `Dependencies::add`:
+/// source port `0..=2`, destination port `0`, dependency type `0..=1`, and five
+/// reserved zero bytes (`[0; 5]`). All other byte combinations are rejected.
+pub fn is_valid_edge_annotation(data: &[u8; 8]) -> bool {
+    data[0] <= 2 && data[1] == 0 && data[2] <= 1 && data[3..].iter().all(|byte| *byte == 0)
+}
+
 pub(super) struct Dependencies {
     seen: HashSet<(usize, usize)>,
     indegree: Vec<usize>,
@@ -576,10 +592,7 @@ impl Dependencies {
     pub fn add(&mut self, edge: &Edge) -> Result<()> {
         if edge.source >= self.indegree.len()
             || edge.destination >= self.indegree.len()
-            || edge.data[0] > 2
-            || edge.data[1] != 0
-            || edge.data[2] > 1
-            || edge.data[3..].iter().any(|v| *v != 0)
+            || !is_valid_edge_annotation(&edge.data)
             || !self.seen.insert((edge.source, edge.destination))
         {
             return Err(invalid("invalid graph dependency"));
@@ -1180,6 +1193,22 @@ mod tests {
     }
 
     #[test]
+    fn edge_annotation_predicate_accepts_only_captured_patterns() {
+        for annotation in [[0; 8], [1, 0, 1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0, 0, 0]] {
+            assert!(is_valid_edge_annotation(&annotation), "{annotation:?}");
+        }
+        for annotation in [
+            [3, 0, 0, 0, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 2, 0, 0, 0, 0, 0],
+            [0, 0, 0, 1, 0, 0, 0, 0],
+            [1, 0, 1, 0, 0, 0, 0, 1],
+        ] {
+            assert!(!is_valid_edge_annotation(&annotation), "{annotation:?}");
+        }
+    }
+
+    #[test]
     fn recorded_device_spans_require_a_containing_reservation() {
         let mut value = core();
         value.allocations[0].address = Some(0x200000000000);
@@ -1266,11 +1295,13 @@ mod tests {
                 resource: "a".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
             Source {
                 resource: "b".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
         ];
         value.allocations[0].relocations = vec![relocation(0)];
@@ -1284,11 +1315,13 @@ mod tests {
                 resource: "a".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
             Source {
                 resource: "b".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
         ];
         value.allocations[0].relocations = vec![relocation(128)];
@@ -1423,6 +1456,7 @@ mod tests {
             offset: 0,
             record_stride: 64,
             record_count: 4,
+            is_weight_payload: false,
             fields: vec![
                 StridedField {
                     allocation: "w1".into(),
@@ -1488,6 +1522,7 @@ mod tests {
             offset: 0,
             record_stride: 256,
             record_count: 4,
+            is_weight_payload: false,
             fields: vec![StridedField {
                 allocation: "experts".into(),
                 destination_offset,

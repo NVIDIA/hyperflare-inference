@@ -455,6 +455,7 @@ driver! {
     host_free: "cuMemFreeHost"(Handle);
     upload: "cuMemcpyHtoD_v2"(u64, *const c_void, usize);
     upload_async: "cuMemcpyHtoDAsync_v2"(u64, *const c_void, usize, Handle);
+    memcpy_async: "cuMemcpyAsync"(u64, u64, usize, Handle);
     upload_2d_async: "cuMemcpy2DAsync_v2"(*const Copy2D, Handle);
     stream_create: "cuStreamCreate"(*mut Handle, c_uint);
     stream_create_with_priority: "cuStreamCreateWithPriority"(*mut Handle, c_uint, c_int);
@@ -487,6 +488,7 @@ driver! {
     function_get_attribute: "cuFuncGetAttribute"(*mut c_int, c_int, Handle);
     function_load: "cuFuncLoad"(Handle);
     occupancy: "cuOccupancyMaxActiveBlocksPerMultiprocessor"(*mut c_int, Handle, c_int, usize);
+    launch_kernel_ex: "cuLaunchKernelEx"(*const LaunchConfig, Handle, *mut *mut c_void, *mut *mut c_void);
     graph_upload: "cuGraphUpload"(Handle, Handle);
     graph_launch: "cuGraphLaunch"(Handle, Handle);
     graph_create: "cuGraphCreate"(*mut Handle, c_uint);
@@ -501,9 +503,11 @@ driver! {
     graph_batch_mem_op: "cuGraphAddBatchMemOpNode"(*mut Handle, Handle, *const Handle, usize, *const BatchMemOpNodeParams);
     graph_attribute: "cuGraphKernelNodeSetAttribute"(Handle, c_int, *const c_void);
     graph_edges: "cuGraphAddDependencies_v2"(Handle, *const Handle, *const Handle, *const [u8; 8], usize);
+    graph_get_edges: "cuGraphGetEdges_v2"(Handle, *mut Handle, *mut Handle, *mut [u8; 8], *mut usize);
     graph_instantiate: "cuGraphInstantiateWithFlags"(*mut Handle, Handle, u64);
     executable_destroy: "cuGraphExecDestroy"(Handle);
     tensor_map_replace: "cuTensorMapReplaceAddress"(*mut TensorMap, *mut c_void);
+    driver_version: "cuDriverGetVersion"(*mut c_int);
     error_name: "cuGetErrorName"(c_int, *mut *const c_char);
     error_string: "cuGetErrorString"(c_int, *mut *const c_char);
 }
@@ -555,6 +559,15 @@ impl Driver {
             description: text(self.error_string),
         })
         .into())
+    }
+
+    /// Returns the CUDA driver API version reported by the loaded driver library
+    /// (`cuDriverGetVersion`), or `None` if the query fails.
+    pub fn api_version(&self) -> Option<i32> {
+        let mut version = 0;
+        // SAFETY: `cuDriverGetVersion` writes a single `c_int` to `version`.
+        let status = unsafe { (self.driver_version)(&mut version) };
+        (status == 0).then_some(version)
     }
 }
 

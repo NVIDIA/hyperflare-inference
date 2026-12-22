@@ -65,9 +65,24 @@ fn main() {
             )
             .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
             .field_attribute(".flare.runtime.Sizing.pin_in_device", "#[serde(default)]")
+            .field_attribute(".flare.runtime.HistoryRegion.replicated", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ToolParser.args_marker", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ToolParser.call_id_marker", "#[serde(default)]")
             .field_attribute(".flare.runtime.ModelContract.iteration_bounds", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ModelContract.audio_input", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AudioInputCapacity.feature_slots", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AudioInputCapacity.sample_rate", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AudioInputCapacity.channels", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AudioInputCapacity.max_samples", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AudioInputCapacity.supports_ref_text", "#[serde(default)]")
+            .field_attribute(".flare.runtime.FrontendContract.speech", "#[serde(default)]")
+            .field_attribute(".flare.runtime.SpeechFrontend.languages", "#[serde(default)]")
+            .field_attribute(".flare.runtime.SpeechFrontend.default_language", "#[serde(default)]")
+            .field_attribute(".flare.runtime.SpeechFrontend.supports_instructions", "#[serde(default)]")
+            .field_attribute(".flare.runtime.SpeechFrontend.default_max_tokens_per_input_token", "#[serde(default)]")
+            .field_attribute(".flare.runtime.SpeechFrontend.default_max_tokens_offset", "#[serde(default)]")
             .field_attribute(".flare.runtime.GraphContract.outputs", "#[serde(default)]")
             .field_attribute(".flare.runtime.OutputBinding.rate_hz", "#[serde(default)]")
             .field_attribute(".flare.runtime.OutputBinding.default_variant", "#[serde(default)]")
@@ -97,5 +112,15 @@ fn main() {
             .extern_path(".flare.runtime", "crate::runtime_core::wire")
             .compile_protos(&["proto/core.proto"], &["proto"])
             .expect("compile payload core protobuf schema");
+    }
+    #[cfg(feature = "server")]
+    {
+        println!("cargo:rerun-if-changed=proto/continuations.proto");
+        tonic_prost_build::configure()
+            .protoc_arg("--experimental_allow_proto3_optional")
+            .build_server(true)
+            .build_client(true)
+            .compile_protos(&["proto/continuations.proto"], &["proto"])
+            .expect("compile continuations gRPC protobuf schema");
     }
 }

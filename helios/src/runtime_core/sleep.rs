@@ -27,7 +27,7 @@ use super::{
     format::{Memory, RelocationKind, invalid},
     memory::MemorySnapshot,
     payload::{self, DeviceLoadPlan},
-    peer_access::grant_mappings,
+    peer_access::{flag_mappings, grant_mappings_with_flags},
     persistent_worker::PersistentWorkerRuntime,
 };
 use crate::{
@@ -44,6 +44,254 @@ const WAKE_TUNING_TIMEOUT: Duration = Duration::from_secs(540);
 /// Bounded drain grace period after a failed or timed-out wake tuning graph before leaking handles.
 const WAKE_TUNING_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WAKE_TUNING_POLL_INTERVAL: Duration = Duration::from_micros(50);
+
+/// Error returned by [`launch_and_drain_tuning_work`], distinguishing confirmed stream drain
+/// from an undrained failure whose GPU handles and pinned status buffer must remain leaked.
+pub(super) struct TuningLaunchError {
+    pub(super) error: Error,
+    pub(super) drained: bool,
+}
+
+/// Enqueue a startup or wake tuning workload on a fresh non-blocking stream bound to
+/// `execution_context`, initialize its 4-byte status word to `-1`, poll completion against
+/// `deadline`, and confirm status `0`.
+///
+/// On failure, waits up to `drain_timeout` for any accepted stream work to drain before releasing
+/// temporary stream/event/pinned status resources; when drain cannot be confirmed, leaks those
+/// handles and returns `drained: false` so callers never free backing VMM/module/executable
+/// storage referenced by live GPU work.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn launch_and_drain_tuning_work(
+    driver: &Driver,
+    execution_context: Handle,
+    rank: usize,
+    graph_name: &str,
+    status_address: u64,
+    deadline: Instant,
+    phase_label: &str,
+    drain_timeout: Duration,
+    mut health_check: impl FnMut() -> Result<()>,
+    enqueue: impl FnOnce(Handle) -> Result<()>,
+) -> std::result::Result<(), TuningLaunchError> {
+    if remaining_wake_tuning_budget(deadline, Instant::now()).is_none() {
+        return Err(TuningLaunchError {
+            error: Error::execution(
+                ExecutionError::Drain,
+                format!(
+                    "{phase_label} tuning graph {graph_name:?} on rank {rank} exceeded completion deadline"
+                ),
+            ),
+            drained: true,
+        });
+    }
+    unsafe {
+        if let Err(error) = driver.check(
+            "cuCtxSetCurrent(tuning)",
+            (driver.context_set)(execution_context),
+        ) {
+            return Err(TuningLaunchError {
+                error,
+                drained: true,
+            });
+        }
+        let mut stream = null_mut();
+        if let Err(error) = driver.check(
+            "cuStreamCreate(tuning)",
+            (driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING),
+        ) {
+            return Err(TuningLaunchError {
+                error,
+                drained: true,
+            });
+        }
+        let mut completed = null_mut();
+        if let Err(error) = driver.check(
+            "cuEventCreate(tuning)",
+            (driver.event_create)(&mut completed, 0x2),
+        ) {
+            let _ = (driver.stream_destroy)(stream);
+            return Err(TuningLaunchError {
+                error,
+                drained: true,
+            });
+        }
+        // Allocate two adjacent 4-byte pinned words: bytes 0..4 hold the `-1` reset source for
+        // `cuMemcpyHtoDAsync_v2` (supporting both `Device` and `MappedHost` status buffers
+        // without alignment restrictions), and bytes 4..8 receive the terminal status readback.
+        let mut status_host = null_mut();
+        if let Err(error) = driver.check(
+            "cuMemHostAlloc(tuning_status)",
+            (driver.host_allocate)(&mut status_host, 8, 0),
+        ) {
+            let _ = (driver.event_destroy)(completed);
+            let _ = (driver.stream_destroy)(stream);
+            return Err(TuningLaunchError {
+                error,
+                drained: true,
+            });
+        }
+        let reset_ptr = status_host.cast::<i32>();
+        let readback_ptr = status_host.cast::<u8>().add(4).cast::<i32>();
+        std::ptr::write(reset_ptr, -1i32);
+        std::ptr::write(readback_ptr, -1i32);
+        let mut enqueued = false;
+        let run_result = (|| -> Result<i32> {
+            health_check()?;
+            enqueued = true;
+            driver.check(
+                "cuMemcpyHtoDAsync_v2(tuning_status)",
+                (driver.upload_async)(status_address, reset_ptr.cast(), 4, stream),
+            )?;
+            enqueue(stream)?;
+            driver.check(
+                "cuMemcpyDtoHAsync_v2(tuning_status)",
+                (driver.download_async)(readback_ptr.cast(), status_address, 4, stream),
+            )?;
+            driver.check(
+                "cuEventRecord(tuning)",
+                (driver.event_record)(completed, stream),
+            )?;
+            loop {
+                let query = (driver.event_query)(completed);
+                if query == 0 {
+                    break;
+                }
+                if query != CUDA_ERROR_NOT_READY {
+                    driver.check("cuEventQuery(tuning)", query)?;
+                }
+                if remaining_wake_tuning_budget(deadline, Instant::now()).is_none() {
+                    return Err(Error::execution(
+                        ExecutionError::Drain,
+                        format!(
+                            "{phase_label} tuning graph {graph_name:?} on rank {rank} exceeded completion deadline"
+                        ),
+                    ));
+                }
+                health_check()?;
+                std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
+            }
+            health_check()?;
+            Ok(std::ptr::read(readback_ptr))
+        })();
+        match run_result {
+            Ok(status) => {
+                let _ = (driver.host_free)(status_host);
+                let _ = (driver.event_destroy)(completed);
+                let _ = (driver.stream_destroy)(stream);
+                if status != 0 {
+                    return Err(TuningLaunchError {
+                        error: Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "{phase_label} tuning graph {graph_name:?} on rank {rank} failed with status {status}"
+                            ),
+                        ),
+                        drained: true,
+                    });
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let mut drained = !enqueued;
+                if enqueued && (driver.event_record)(completed, stream) == 0 {
+                    let drain_started = Instant::now();
+                    while drain_started.elapsed() <= drain_timeout {
+                        let query = (driver.event_query)(completed);
+                        if query == 0 {
+                            drained = true;
+                            break;
+                        }
+                        if query != CUDA_ERROR_NOT_READY {
+                            break;
+                        }
+                        std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
+                    }
+                }
+                if drained {
+                    let _ = (driver.host_free)(status_host);
+                    let _ = (driver.event_destroy)(completed);
+                    let _ = (driver.stream_destroy)(stream);
+                }
+                Err(TuningLaunchError { error, drained })
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn launch_and_drain_tuning_graph(
+    driver: &Driver,
+    execution_context: Handle,
+    rank: usize,
+    graph_name: &str,
+    executable: Handle,
+    status_address: u64,
+    deadline: Instant,
+    phase_label: &str,
+    drain_timeout: Duration,
+    health_check: impl FnMut() -> Result<()>,
+) -> std::result::Result<(), TuningLaunchError> {
+    unsafe {
+        launch_and_drain_tuning_work(
+            driver,
+            execution_context,
+            rank,
+            graph_name,
+            status_address,
+            deadline,
+            phase_label,
+            drain_timeout,
+            health_check,
+            |stream| {
+                driver.check(
+                    "cuGraphLaunch(tuning)",
+                    (driver.graph_launch)(executable, stream),
+                )
+            },
+        )
+    }
+}
+
+/// Host-only metadata captured before tearing down an early startup tuning graph so level-2
+/// VMM cold wake can rebuild, execute, and immediately tear it down again before remapping
+/// shared KV/state cache allocations (holding 0 B of GPU VRAM during steady-state serving).
+pub(super) struct ColdWakeTuningGraph {
+    pub(super) name: String,
+    pub(super) status_address: u64,
+    pub(super) graph_header: super::format::Graph,
+    pub(super) graph_bytes: Vec<u8>,
+    pub(super) functions: Vec<super::format::Function>,
+    pub(super) exclusive_modules: Vec<(String, Arc<[u8]>)>,
+}
+
+/// One device-resident startup tuning output span tagged with its producer's cold-wake status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TuningOutputSpan {
+    pub(super) address: u64,
+    pub(super) nbytes: usize,
+    /// True when the tuning graph producing this output completed early and replays during
+    /// level-2 VMM cold wake (so level-2 sleep, L1->L2 downgrade, and level-2 wake skip backing
+    /// up or restoring it, while leaving overlapping deferred tuning outputs untouched).
+    pub(super) replayed_on_cold_wake: bool,
+}
+
+/// Host-RAM backup of one device-resident tuning output span across VMM sleep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TuningBackupEntry {
+    address: u64,
+    bytes: Vec<u8>,
+    replayed_on_cold_wake: bool,
+}
+
+/// Host-only replay state attached to [`DeviceReloadPlan`] when one or more early startup tuning
+/// graphs completed before cache planning and must replay on level-2 VMM cold wake.
+pub(super) struct ColdWakeReplayPlan {
+    pub(super) graphs: Vec<ColdWakeTuningGraph>,
+    pub(super) reference_allocations: HashMap<String, super::ResolvedAllocation>,
+    pub(super) host_vmm: bool,
+    pub(super) compute_partition: Option<super::PartitionClusterContext>,
+    pub(super) device_sms: u32,
+}
 
 /// Retained startup tuning graph executable and status buffer for post-wake pool re-initialization.
 #[derive(Clone, Debug)]
@@ -74,7 +322,20 @@ pub(super) struct DeviceReloadPlan {
     pub(super) device_plan: DeviceLoadPlan,
     pub(super) relocations: Vec<ResolvedDeviceRelocation>,
     pub(super) capacity_target: Option<(u64, [u64; 2])>,
-    pub(super) tuning_output_spans: Vec<(u64, usize)>,
+    pub(super) tuning_output_spans: Vec<TuningOutputSpan>,
+    pub(super) cold_wake: Option<ColdWakeReplayPlan>,
+}
+
+impl DeviceReloadPlan {
+    /// Device tuning output spans produced by deferred (non-cold-wake) tuning graphs that must
+    /// be backed up across level-2 sleep / L1->L2 downgrade and restored on level-2 wake.
+    fn level2_backup_tuning_spans(&self) -> Vec<TuningOutputSpan> {
+        self.tuning_output_spans
+            .iter()
+            .copied()
+            .filter(|span| !span.replayed_on_cold_wake)
+            .collect()
+    }
 }
 
 /// One fixed VMM `Memory::Device` allocation (weights, scratch, `DEVICE_POOL`, or RoCE counters).
@@ -104,6 +365,9 @@ pub(super) struct RankVmmState {
     persistent_worker: Option<Arc<PersistentWorkerRuntime>>,
     async_transfers: Vec<Arc<AsyncTransferRuntime>>,
     wake_tuning_graphs: Vec<WakeTuningGraph>,
+    /// Surviving CUDA modules owned by `NativeResources` (shared with serving graphs or stateful),
+    /// cleared in `take_teardown_mappings` before `destroy_execution_resources` unloads modules.
+    surviving_modules: HashMap<String, Handle>,
     has_non_vmm_device_allocations: bool,
     fixed_allocations: Vec<FixedVmmAllocation>,
     shared_cache: Option<SharedCachePlan>,
@@ -118,7 +382,7 @@ pub(super) struct RankVmmState {
     kept_mapped_bytes: u64,
     host_backup_bytes: u64,
     host_backups: Vec<(u64, Vec<u8>)>,
-    tuning_backups: Vec<(u64, Vec<u8>)>,
+    tuning_backups: Vec<TuningBackupEntry>,
 }
 
 // SAFETY: Every CUDA operation binds `self.context` or `self.execution_context`, and all state
@@ -183,6 +447,7 @@ impl RankVmmState {
             persistent_worker: rank.persistent_worker.clone(),
             async_transfers: rank.async_transfers.clone(),
             wake_tuning_graphs,
+            surviving_modules: rank.modules.iter().cloned().collect(),
             has_non_vmm_device_allocations,
             fixed_allocations,
             shared_cache: rank.shared_cache_plan.clone(),
@@ -209,6 +474,10 @@ impl RankVmmState {
     pub(super) fn take_teardown_mappings(&mut self) -> Vec<(u64, usize)> {
         self.poisoned = true;
         self.wake_tuning_graphs.clear();
+        self.surviving_modules.clear();
+        if let Some(reload) = self.reload_plan.as_mut() {
+            reload.cold_wake = None;
+        }
         self.host_backups.clear();
         self.tuning_backups.clear();
         let mut remaining = Vec::new();
@@ -232,7 +501,6 @@ impl RankVmmState {
             poisoned: self.poisoned,
             has_non_vmm_device_allocations: self.has_non_vmm_device_allocations,
             integrated: self.integrated,
-            multi_host: self.multi_host,
             has_async_transfers: !self.async_transfers.is_empty(),
             has_wake_tuning_graphs: !self.wake_tuning_graphs.is_empty(),
             has_unhealthy_async_transfers,
@@ -272,31 +540,23 @@ impl RankVmmState {
         Ok(())
     }
 
-    fn check_async_transfers_running(&self) -> Result<()> {
-        for channel in &self.async_transfers {
-            validate_channel_health(
-                channel.name(),
-                channel.rank(),
-                channel.state(),
-                channel.fatal_error(),
-            )?;
-        }
-        Ok(())
-    }
-
     /// Reset async-transfer rings and completions, start transfer workers, replay referenced
-    /// startup tuning graphs to rebuild pool directories under one aggregate per-rank deadline,
-    /// and start any persistent worker.
+    /// startup tuning graphs on single-host deployments under one aggregate per-rank deadline,
+    /// and start any persistent worker. On multi-host deployments, referenced tuning graphs
+    /// replay over coordinated `TUNE`/`TUNED` after every host finishes VMM remap and channel
+    /// startup so cross-host collectives inside tuning graphs run concurrently.
     fn wake_workers_and_tuning(&mut self) -> Result<()> {
         if !self.async_transfers.is_empty() {
             for channel in &self.async_transfers {
                 channel.reset_control_for_wake()?;
                 channel.start()?;
             }
-            let deadline = Instant::now() + WAKE_TUNING_TIMEOUT;
-            for idx in 0..self.wake_tuning_graphs.len() {
-                let graph = self.wake_tuning_graphs[idx].clone();
-                self.replay_wake_tuning_graph(&graph, deadline)?;
+            if !self.multi_host {
+                let deadline = Instant::now() + WAKE_TUNING_TIMEOUT;
+                for idx in 0..self.wake_tuning_graphs.len() {
+                    let graph = self.wake_tuning_graphs[idx].clone();
+                    self.replay_wake_tuning_graph(&graph, deadline)?;
+                }
             }
         }
         if let Some(worker) = self.persistent_worker.as_ref() {
@@ -306,156 +566,97 @@ impl RankVmmState {
     }
 
     fn replay_wake_tuning_graph(&mut self, graph: &WakeTuningGraph, deadline: Instant) -> Result<()> {
-        if remaining_wake_tuning_budget(deadline, Instant::now()).is_none() {
-            return Err(Error::execution(
-                ExecutionError::Drain,
-                format!(
-                    "wake tuning graph {:?} on rank {} exceeded {} s aggregate completion deadline",
-                    graph.name,
-                    self.rank,
-                    WAKE_TUNING_TIMEOUT.as_secs()
-                ),
-            ));
-        }
         // SAFETY: `self.execution_context` and `graph.executable` remain owned by
         // `NativeResources` for the serving lifetime, `destroy_execution_resources` poisons
         // `RankVmmState` before destroying executables, and all VMM mappings and async-transfer
         // workers are live before this call.
-        unsafe {
-            self.driver.check(
-                "cuCtxSetCurrent(wake_tuning)",
-                (self.driver.context_set)(self.execution_context),
-            )?;
-            let mut stream = null_mut();
-            self.driver.check(
-                "cuStreamCreate(wake_tuning)",
-                (self.driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING),
-            )?;
-            let mut completed = null_mut();
-            if let Err(err) = self.driver.check(
-                "cuEventCreate(wake_tuning)",
-                (self.driver.event_create)(&mut completed, 0x2),
-            ) {
-                let _ = (self.driver.stream_destroy)(stream);
-                return Err(err);
-            }
-            // Allocate two adjacent 4-byte pinned words: bytes 0..4 hold the `-1` reset source for
-            // `cuMemcpyHtoDAsync_v2` (supporting both `Device` and `MappedHost` status buffers
-            // without alignment restrictions), and bytes 4..8 receive the terminal status readback.
-            let mut status_host = null_mut();
-            if let Err(err) = self.driver.check(
-                "cuMemHostAlloc(wake_tuning_status)",
-                (self.driver.host_allocate)(&mut status_host, 8, 0),
-            ) {
-                let _ = (self.driver.event_destroy)(completed);
-                let _ = (self.driver.stream_destroy)(stream);
-                return Err(err);
-            }
-            let reset_ptr = status_host.cast::<i32>();
-            let readback_ptr = status_host.cast::<u8>().add(4).cast::<i32>();
-            std::ptr::write(reset_ptr, -1i32);
-            std::ptr::write(readback_ptr, -1i32);
-            let mut enqueued = false;
-            let run_result = (|| -> Result<i32> {
-                self.check_async_transfers_running()?;
-                enqueued = true;
-                self.driver.check(
-                    "cuMemcpyHtoDAsync_v2(wake_tuning_status)",
-                    (self.driver.upload_async)(
-                        graph.status_address,
-                        reset_ptr.cast(),
-                        4,
-                        stream,
-                    ),
-                )?;
-                self.driver.check(
-                    "cuGraphLaunch(wake_tuning)",
-                    (self.driver.graph_launch)(graph.executable, stream),
-                )?;
-                self.driver.check(
-                    "cuMemcpyDtoHAsync_v2(wake_tuning_status)",
-                    (self.driver.download_async)(
-                        readback_ptr.cast(),
-                        graph.status_address,
-                        4,
-                        stream,
-                    ),
-                )?;
-                self.driver.check(
-                    "cuEventRecord(wake_tuning)",
-                    (self.driver.event_record)(completed, stream),
-                )?;
-                loop {
-                    let query = (self.driver.event_query)(completed);
-                    if query == 0 {
-                        break;
-                    }
-                    if query != CUDA_ERROR_NOT_READY {
-                        self.driver.check("cuEventQuery(wake_tuning)", query)?;
-                    }
-                    if remaining_wake_tuning_budget(deadline, Instant::now()).is_none() {
-                        return Err(Error::execution(
-                            ExecutionError::Drain,
-                            format!(
-                                "wake tuning graph {:?} on rank {} exceeded {} s aggregate completion deadline",
-                                graph.name,
-                                self.rank,
-                                WAKE_TUNING_TIMEOUT.as_secs()
-                            ),
-                        ));
-                    }
-                    self.check_async_transfers_running()?;
-                    std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
-                }
-                self.check_async_transfers_running()?;
-                Ok(std::ptr::read(readback_ptr))
-            })();
-            match run_result {
-                Ok(status) => {
-                    let _ = (self.driver.host_free)(status_host);
-                    let _ = (self.driver.event_destroy)(completed);
-                    let _ = (self.driver.stream_destroy)(stream);
-                    if status != 0 {
-                        return Err(Error::execution(
-                            ExecutionError::Worker,
-                            format!(
-                                "wake tuning graph {:?} on rank {} failed with status {status}",
-                                graph.name, self.rank
-                            ),
-                        ));
+        let driver = Arc::clone(&self.driver);
+        let execution_context = self.execution_context;
+        let rank = self.rank;
+        let async_transfers = &self.async_transfers;
+        let result = unsafe {
+            launch_and_drain_tuning_graph(
+                &driver,
+                execution_context,
+                rank,
+                &graph.name,
+                graph.executable,
+                graph.status_address,
+                deadline,
+                "wake",
+                WAKE_TUNING_DRAIN_TIMEOUT,
+                || {
+                    for channel in async_transfers {
+                        validate_channel_health(
+                            channel.name(),
+                            channel.rank(),
+                            channel.state(),
+                            channel.fatal_error(),
+                        )?;
                     }
                     Ok(())
+                },
+            )
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if !err.drained {
+                    self.undrained_wake_work = true;
                 }
-                Err(err) => {
-                    // Confirm stream drain before freeing the pinned status buffers and
-                    // stream/event handles; if drain is unconfirmed, retain handles and flag
-                    // undrained work so teardown retains `NativeResources` until process exit.
-                    let mut drained = !enqueued;
-                    if enqueued && (self.driver.event_record)(completed, stream) == 0 {
-                        let drain_started = Instant::now();
-                        while drain_started.elapsed() <= WAKE_TUNING_DRAIN_TIMEOUT {
-                            let query = (self.driver.event_query)(completed);
-                            if query == 0 {
-                                drained = true;
-                                break;
-                            }
-                            if query != CUDA_ERROR_NOT_READY {
-                                break;
-                            }
-                            std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
-                        }
-                    }
-                    if drained {
-                        let _ = (self.driver.host_free)(status_host);
-                        let _ = (self.driver.event_destroy)(completed);
-                        let _ = (self.driver.stream_destroy)(stream);
-                    } else {
-                        self.undrained_wake_work = true;
-                    }
-                    Err(err)
-                }
+                Err(err.error)
             }
         }
+    }
+
+    /// Replay torn-down early startup tuning graphs on demand during level-2 VMM cold wake
+    /// (after fixed allocations + payload reload + relocations, BEFORE remapping `shared_cache`),
+    /// immediately destroying each temporary `CUgraphExec` and unloading its exclusive modules.
+    fn replay_cold_wake_tuning_graphs(&mut self, deadline: Instant) -> Result<()> {
+        let Some(plan) = self
+            .reload_plan
+            .as_ref()
+            .and_then(|reload| reload.cold_wake.as_ref())
+        else {
+            return Ok(());
+        };
+        if plan.graphs.is_empty() {
+            return Ok(());
+        }
+        let ctx = super::TuningReplayContext {
+            driver: &self.driver,
+            base_context: self.context,
+            execution_context: self.execution_context,
+            rank: self.rank,
+            device_sms: plan.device_sms,
+            partition_cluster: plan.compute_partition,
+            reference_allocations: &plan.reference_allocations,
+            host_vmm: plan.host_vmm,
+            surviving_modules: &self.surviving_modules,
+            deadline,
+            phase_label: "cold-wake",
+            drain_timeout: WAKE_TUNING_DRAIN_TIMEOUT,
+            load_exclusive_modules: true,
+        };
+        let mut undrained = false;
+        let replay_result = (|| -> Result<()> {
+            for cold_graph in &plan.graphs {
+                if let Err(err) =
+                    unsafe { super::execute_cold_wake_tuning_graph(&ctx, cold_graph) }
+                {
+                    if !err.drained {
+                        undrained = true;
+                    }
+                    return Err(err.error);
+                }
+            }
+            Ok(())
+        })();
+        if undrained {
+            self.undrained_wake_work = true;
+            self.poisoned = true;
+        }
+        replay_result
     }
 
     fn sync_context(&self) -> Result<()> {
@@ -497,33 +698,53 @@ impl RankVmmState {
                 // level-1 -> level-2 downgrade).
                 let mut tuning = Vec::new();
                 if let Some(reload) = self.reload_plan.as_ref() {
-                    for &(address, nbytes) in &reload.tuning_output_spans {
-                        if nbytes == 0 || span_covered_by(&backups, address, nbytes) {
+                    for &span in &reload.tuning_output_spans {
+                        if span.nbytes == 0 || span_covered_by(&backups, span.address, span.nbytes) {
                             continue;
                         }
-                        let mut bytes = allocate_host_backup(nbytes)?;
+                        let mut bytes = allocate_host_backup(span.nbytes)?;
                         self.driver.check(
                             "cuMemcpyDtoH_v2(tuning_backup)",
-                            (self.driver.download)(bytes.as_mut_ptr().cast(), address, nbytes),
+                            (self.driver.download)(
+                                bytes.as_mut_ptr().cast(),
+                                span.address,
+                                span.nbytes,
+                            ),
                         )?;
-                        tuning.push((address, bytes));
+                        tuning.push(TuningBackupEntry {
+                            address: span.address,
+                            bytes,
+                            replayed_on_cold_wake: span.replayed_on_cold_wake,
+                        });
                     }
                 }
                 self.host_backups = backups;
                 self.tuning_backups = tuning;
                 self.host_backup_bytes = total_backup_bytes;
             } else if let Some(reload) = self.reload_plan.as_ref() {
-                let mut tuning = Vec::with_capacity(reload.tuning_output_spans.len());
-                for &(address, nbytes) in &reload.tuning_output_spans {
-                    if nbytes == 0 {
+                // Back up only deferred (non-cold-wake) tuning outputs: level-2 wake replays
+                // early tuning graphs from scratch over freshly reloaded weights, then restores
+                // deferred backups in original startup order (`early` -> `deferred`).
+                let level2_spans = reload.level2_backup_tuning_spans();
+                let mut tuning = Vec::with_capacity(level2_spans.len());
+                for span in level2_spans {
+                    if span.nbytes == 0 {
                         continue;
                     }
-                    let mut bytes = allocate_host_backup(nbytes)?;
+                    let mut bytes = allocate_host_backup(span.nbytes)?;
                     self.driver.check(
                         "cuMemcpyDtoH_v2(tuning_backup)",
-                        (self.driver.download)(bytes.as_mut_ptr().cast(), address, nbytes),
+                        (self.driver.download)(
+                            bytes.as_mut_ptr().cast(),
+                            span.address,
+                            span.nbytes,
+                        ),
                     )?;
-                    tuning.push((address, bytes));
+                    tuning.push(TuningBackupEntry {
+                        address: span.address,
+                        bytes,
+                        replayed_on_cold_wake: false,
+                    });
                 }
                 self.tuning_backups = tuning;
                 self.host_backup_bytes = 0;
@@ -575,7 +796,9 @@ impl RankVmmState {
                     }
                 }
                 for chunk in &shared.chunks {
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(chunk.bytes);
+                    if !chunk.read_only {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(chunk.bytes);
+                    }
                 }
             }
             Ok::<(), Error>(())
@@ -597,18 +820,24 @@ impl RankVmmState {
         })
     }
 
-    fn prepare_downgrade_to_level2(&self) -> Result<Vec<(u64, Vec<u8>)>> {
+    fn prepare_downgrade_to_level2(&self) -> Result<Vec<TuningBackupEntry>> {
         self.validate_sleepable(SleepLevel::Level2)?;
-        // Extract any tuning output spans that lived inside `host_backups` into fresh buffers
-        // without mutating `self`, so a host OOM on any rank leaves every rank untouched at L1.
+        // Extract any deferred (non-cold-wake) tuning output spans that lived inside
+        // `host_backups` into fresh buffers without mutating `self`, so a host OOM leaves every
+        // rank intact at L1.
         let spans = self
             .reload_plan
             .as_ref()
-            .map_or(&[][..], |reload| reload.tuning_output_spans.as_slice());
-        prepare_downgrade_tuning_spans(spans, &self.tuning_backups, &self.host_backups)
+            .map_or_else(Vec::new, DeviceReloadPlan::level2_backup_tuning_spans);
+        prepare_downgrade_tuning_spans(&spans, &self.tuning_backups, &self.host_backups)
     }
 
-    fn commit_downgrade_to_level2(&mut self, extracted_tuning: Vec<(u64, Vec<u8>)>) -> SleepOutcome {
+    fn commit_downgrade_to_level2(
+        &mut self,
+        extracted_tuning: Vec<TuningBackupEntry>,
+    ) -> SleepOutcome {
+        self.tuning_backups
+            .retain(|entry| !entry.replayed_on_cold_wake);
         self.tuning_backups.extend(extracted_tuning);
         self.host_backups.clear();
         self.host_backup_bytes = 0;
@@ -621,7 +850,10 @@ impl RankVmmState {
         }
     }
 
-    fn grant_access_for(&self, name: &str) -> Result<()> {
+    /// Grant access to the active mappings of allocation `name`. `shared_cache` is the cache plan
+    /// whose shared host chunks back the allocation, or `None` for a fixed allocation, which no
+    /// cache chunk maps.
+    fn grant_access_for(&self, name: &str, shared_cache: Option<&SharedCachePlan>) -> Result<()> {
         let Some(&base) = self.allocation_bases.get(name) else {
             return Ok(());
         };
@@ -633,10 +865,11 @@ impl RankVmmState {
             .peer_readers
             .get(&base)
             .map_or(local.as_slice(), Vec::as_slice);
-        grant_mappings(
+        let flagged = flag_mappings(shared_cache, name, mappings);
+        grant_mappings_with_flags(
             self.rank,
             name,
-            mappings,
+            &flagged,
             readers,
             |operation, address, nbytes, access| unsafe {
                 self.driver.check(
@@ -680,7 +913,10 @@ impl RankVmmState {
     /// Stage VMM remap and weight restoration without clearing host/tuning backups or
     /// `sleeping_level`. On failure, rolls back every newly mapped VA on this rank so
     /// a subsequent `POST /v1/wake_up` can retry cleanly (especially after CUDA OOM).
-    fn wake_remap_and_restore_staged(&mut self) -> Result<(WakeOutcome, Vec<(String, u64, usize)>)> {
+    fn wake_remap_and_restore_staged(
+        &mut self,
+        shared_host_handles: &HashMap<usize, u64>,
+    ) -> Result<(WakeOutcome, Vec<(String, u64, usize)>)> {
         if self.poisoned {
             return Err(invalid(
                 "VMM sleep state is poisoned after an incomplete unmap or wake rollback",
@@ -726,7 +962,7 @@ impl RankVmmState {
                         .or_default()
                         .push((alloc.address, alloc.nbytes));
                     staged.push((alloc.name.clone(), alloc.address, alloc.nbytes));
-                    self.grant_access_for(&alloc.name)?;
+                    self.grant_access_for(&alloc.name, None)?;
                     let should_zero = match level {
                         SleepLevel::Level1 => !alloc.preserve_in_level1,
                         SleepLevel::Level2 => alloc.zero_on_level2_wake,
@@ -740,28 +976,41 @@ impl RankVmmState {
                     restored_bytes = restored_bytes.saturating_add(alloc.nbytes as u64);
                 }
 
-                if let Some(shared) = self.shared_cache.clone() {
+                let remap_shared_cache = |state: &mut Self,
+                                          staged: &mut Vec<(String, u64, usize)>,
+                                          restored_bytes: &mut u64|
+                 -> Result<()> {
+                    let Some(shared) = state.shared_cache.clone() else {
+                        return Ok(());
+                    };
                     for chunk in &shared.chunks {
-                        let chunk_properties = shared_cache_chunk_properties(
-                            chunk.tier,
-                            &properties,
-                            shared.host_location,
-                        )?;
-                        let mut physical = 0;
-                        self.driver.check(
-                            "cuMemCreate(wake_cache)",
-                            (self.driver.physical_create)(
-                                &mut physical,
-                                chunk.bytes as usize,
-                                &chunk_properties,
-                                0,
-                            ),
-                        )?;
+                        let (physical, owns_handle) = if let Some(group_id) = chunk.shared_host_group
+                            && let Some(&handle) = shared_host_handles.get(&group_id)
+                        {
+                            (handle, false)
+                        } else {
+                            let chunk_properties = shared_cache_chunk_properties(
+                                chunk.tier,
+                                &properties,
+                                shared.host_location,
+                            )?;
+                            let mut handle = 0;
+                            state.driver.check(
+                                "cuMemCreate(wake_cache)",
+                                (state.driver.physical_create)(
+                                    &mut handle,
+                                    chunk.bytes as usize,
+                                    &chunk_properties,
+                                    0,
+                                ),
+                            )?;
+                            (handle, true)
+                        };
                         let map_result = (|| -> Result<()> {
                             for (name, address, length) in &chunk.mappings {
-                                self.driver.check(
+                                state.driver.check(
                                     "cuMemMap(wake_cache)",
-                                    (self.driver.map)(
+                                    (state.driver.map)(
                                         *address,
                                         *length as usize,
                                         0,
@@ -769,7 +1018,8 @@ impl RankVmmState {
                                         0,
                                     ),
                                 )?;
-                                self.active_mappings
+                                state
+                                    .active_mappings
                                     .entry(name.clone())
                                     .or_default()
                                     .push((*address, *length as usize));
@@ -777,58 +1027,104 @@ impl RankVmmState {
                             }
                             Ok(())
                         })();
-                        (self.driver.physical_release)(physical);
+                        if owns_handle {
+                            (state.driver.physical_release)(physical);
+                        }
                         map_result?;
-                        restored_bytes = restored_bytes.saturating_add(chunk.bytes);
+                        if !chunk.read_only {
+                            *restored_bytes = restored_bytes.saturating_add(chunk.bytes);
+                        }
                     }
                     for name in &shared.allocation_names {
-                        self.grant_access_for(name)?;
+                        state.grant_access_for(name, Some(&shared))?;
                     }
                     for &(address, bytes) in &shared.zero_ranges {
-                        self.driver.check(
+                        state.driver.check(
                             "cuMemsetD8_v2(wake_cache)",
-                            (self.driver.zero)(address, 0, bytes),
+                            (state.driver.zero)(address, 0, bytes),
                         )?;
                     }
-                }
+                    Ok(())
+                };
 
                 match level {
                     SleepLevel::Level1 => {
+                        // Level-1 wake restores post-tuning weights and tuning outputs verbatim
+                        // from host backups; never re-run `cold_wake_tuning_graphs`.
+                        remap_shared_cache(self, &mut staged, &mut restored_bytes)?;
                         for (address, bytes) in &self.host_backups {
                             self.driver.check(
                                 "cuMemcpyHtoD_v2(wake_restore)",
                                 (self.driver.upload)(*address, bytes.as_ptr().cast(), bytes.len()),
                             )?;
                         }
-                        for (address, bytes) in &self.tuning_backups {
+                        for entry in &self.tuning_backups {
                             self.driver.check(
                                 "cuMemcpyHtoD_v2(wake_tuning)",
-                                (self.driver.upload)(*address, bytes.as_ptr().cast(), bytes.len()),
+                                (self.driver.upload)(
+                                    entry.address,
+                                    entry.bytes.as_ptr().cast(),
+                                    entry.bytes.len(),
+                                ),
                             )?;
                         }
                     }
                     SleepLevel::Level2 => {
-                        let reload = self.reload_plan.as_ref().ok_or_else(|| {
-                            invalid("level-2 wake requires retained core reload metadata")
-                        })?;
-                        payload::load_device_plan_direct(
-                            &self.driver,
-                            &reload.source_path,
-                            &reload.device_plan,
-                        )?;
-                        for reloc in &reload.relocations {
-                            apply_resolved_relocation(&self.driver, *reloc)?;
+                        let (has_cold_wake, capacity_target) = {
+                            let reload = self.reload_plan.as_ref().ok_or_else(|| {
+                                invalid("level-2 wake requires retained core reload metadata")
+                            })?;
+                            payload::load_device_plan_direct(
+                                &self.driver,
+                                &reload.source_path,
+                                &reload.device_plan,
+                            )?;
+                            for reloc in &reload.relocations {
+                                apply_resolved_relocation(&self.driver, *reloc)?;
+                            }
+                            (
+                                reload.cold_wake.as_ref().is_some_and(|p| !p.graphs.is_empty()),
+                                reload.capacity_target,
+                            )
+                        };
+                        if has_cold_wake {
+                            // Synchronize default-stream zeroing and direct weight reload before
+                            // launching cold-wake tuning on a non-blocking stream, and tear down
+                            // each tuning executable + exclusive cubin BEFORE remapping
+                            // `shared_cache` so the startup KV VRAM budget fits without OOM.
+                            self.driver.check(
+                                "cuCtxSynchronize(pre_cold_wake_tuning)",
+                                (self.driver.context_sync)(),
+                            )?;
+                            self.replay_cold_wake_tuning_graphs(
+                                Instant::now() + WAKE_TUNING_TIMEOUT,
+                            )?;
+                            self.driver.check(
+                                "cuCtxSetCurrent(post_cold_wake_tuning)",
+                                (self.driver.context_set)(self.context),
+                            )?;
                         }
-                        if let Some((address, values)) = reload.capacity_target {
+                        remap_shared_cache(self, &mut staged, &mut restored_bytes)?;
+                        if let Some((address, values)) = capacity_target {
                             self.driver.check(
                                 "cuMemcpyHtoD_v2(wake_capacity)",
                                 (self.driver.upload)(address, values.as_ptr().cast(), 16),
                             )?;
                         }
-                        for (address, bytes) in &self.tuning_backups {
+                        // Restore all remaining deferred tuning backups after `cold_wake` replay,
+                        // reproducing exact startup order (`early` -> `deferred`) even when
+                        // distinct tuning output buffers share or alias device byte ranges.
+                        for entry in &self.tuning_backups {
+                            if entry.replayed_on_cold_wake {
+                                continue;
+                            }
                             self.driver.check(
                                 "cuMemcpyHtoD_v2(wake_tuning)",
-                                (self.driver.upload)(*address, bytes.as_ptr().cast(), bytes.len()),
+                                (self.driver.upload)(
+                                    entry.address,
+                                    entry.bytes.as_ptr().cast(),
+                                    entry.bytes.len(),
+                                ),
                             )?;
                         }
                     }
@@ -849,6 +1145,12 @@ impl RankVmmState {
             Ok(())
         })();
         if let Err(err) = result {
+            if self.undrained_wake_work {
+                // Retain staged VMM mappings until process exit while an undrained cold-wake
+                // tuning kernel may still reference them.
+                self.poisoned = true;
+                return Err(err);
+            }
             let rollback = self.unmap_staged(&staged);
             if rollback.is_ok() && is_cuda_oom(&err) {
                 return Err(Error::admission(
@@ -900,7 +1202,6 @@ struct SleepValidationInput {
     poisoned: bool,
     has_non_vmm_device_allocations: bool,
     integrated: bool,
-    multi_host: bool,
     has_async_transfers: bool,
     has_wake_tuning_graphs: bool,
     has_unhealthy_async_transfers: bool,
@@ -919,12 +1220,6 @@ fn validate_sleepable_state(input: SleepValidationInput) -> Result<()> {
         return Err(Error::admission(
             AdmissionError::Feature,
             "GPU sleep requires fixed-address CUDA VMM device allocations; non-VMM cuMemAlloc_v2 allocations are unsupported",
-        ));
-    }
-    if input.multi_host && input.has_async_transfers {
-        return Err(Error::admission(
-            AdmissionError::Feature,
-            "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
         ));
     }
     if input.has_async_transfers && !input.has_wake_tuning_graphs {
@@ -965,7 +1260,7 @@ fn validate_sleepable_state(input: SleepValidationInput) -> Result<()> {
 /// Exact host-RAM backup bytes required for level-1 sleep on one rank.
 fn planned_level1_backup_bytes(
     fixed_allocations: &[FixedVmmAllocation],
-    tuning_output_spans: &[(u64, usize)],
+    tuning_output_spans: &[TuningOutputSpan],
 ) -> u64 {
     let mut total = 0u64;
     for alloc in fixed_allocations {
@@ -973,20 +1268,21 @@ fn planned_level1_backup_bytes(
             total = total.saturating_add(alloc.nbytes as u64);
         }
     }
-    for &(address, nbytes) in tuning_output_spans {
-        if nbytes == 0 {
+    for &span in tuning_output_spans {
+        if span.nbytes == 0 {
             continue;
         }
         let covered = fixed_allocations.iter().any(|alloc| {
             alloc.preserve_in_level1
-                && address >= alloc.address
-                && address
-                    .checked_add(nbytes as u64)
+                && span.address >= alloc.address
+                && span
+                    .address
+                    .checked_add(span.nbytes as u64)
                     .zip(alloc.address.checked_add(alloc.nbytes as u64))
                     .is_some_and(|(end, alloc_end)| end <= alloc_end)
         });
         if !covered {
-            total = total.saturating_add(nbytes as u64);
+            total = total.saturating_add(span.nbytes as u64);
         }
     }
     total
@@ -1068,26 +1364,33 @@ fn validate_host_headroom_for_ranks(
 }
 
 fn prepare_downgrade_tuning_spans(
-    tuning_output_spans: &[(u64, usize)],
-    existing_tuning: &[(u64, Vec<u8>)],
+    tuning_output_spans: &[TuningOutputSpan],
+    existing_tuning: &[TuningBackupEntry],
     host_backups: &[(u64, Vec<u8>)],
-) -> Result<Vec<(u64, Vec<u8>)>> {
+) -> Result<Vec<TuningBackupEntry>> {
     let mut extracted = Vec::new();
-    for &(address, nbytes) in tuning_output_spans {
-        if nbytes == 0
-            || existing_tuning
-                .iter()
-                .any(|(addr, b)| *addr == address && b.len() == nbytes)
-            || extracted
-                .iter()
-                .any(|(addr, b): &(u64, Vec<u8>)| *addr == address && b.len() == nbytes)
+    for &span in tuning_output_spans {
+        if span.replayed_on_cold_wake
+            || span.nbytes == 0
+            || existing_tuning.iter().any(|entry| {
+                !entry.replayed_on_cold_wake
+                    && entry.address == span.address
+                    && entry.bytes.len() == span.nbytes
+            })
+            || extracted.iter().any(|entry: &TuningBackupEntry| {
+                entry.address == span.address && entry.bytes.len() == span.nbytes
+            })
         {
             continue;
         }
-        if let Some(slice) = slice_from_backups(host_backups, address, nbytes) {
-            let mut copy = allocate_host_backup(nbytes)?;
+        if let Some(slice) = slice_from_backups(host_backups, span.address, span.nbytes) {
+            let mut copy = allocate_host_backup(span.nbytes)?;
             copy.copy_from_slice(slice);
-            extracted.push((address, copy));
+            extracted.push(TuningBackupEntry {
+                address: span.address,
+                bytes: copy,
+                replayed_on_cold_wake: false,
+            });
         }
     }
     Ok(extracted)
@@ -1356,7 +1659,7 @@ impl SleepController for ModelSleepController {
                 .iter()
                 .all(|s| s.sleeping_level == Some(SleepLevel::Level1))
         {
-            let prepared: Vec<Vec<(u64, Vec<u8>)>> = states
+            let prepared: Vec<Vec<TuningBackupEntry>> = states
                 .iter()
                 .map(|state| state.prepare_downgrade_to_level2())
                 .collect::<Result<_>>()?;
@@ -1518,16 +1821,125 @@ impl SleepController for ModelSleepController {
         } else {
             0
         };
-        // Phase 1: stage VMM physical backing, multi-VA aliases, P2P grants, and weight restore
+        // Phase 1a: allocate any cross-rank shared physical host-VMM chunks once on rank 0 on a
+        // scoped thread (never clobbering the caller serving thread's CUDA context) so every
+        // local rank maps the identical physical host handles during wake.
+        let mut shared_host_handles: HashMap<usize, u64> = HashMap::new();
+        let needs_shared_host_wake = states.first().is_some_and(|rank0| {
+            rank0
+                .shared_cache
+                .as_ref()
+                .is_some_and(|shared| shared.chunks.iter().any(|c| c.shared_host_group.is_some()))
+        });
+        if needs_shared_host_wake {
+            let create_res: Result<HashMap<usize, u64>> = {
+                let rank0 = &states[0];
+                let shared = rank0.shared_cache.as_ref().unwrap();
+                let driver = Arc::clone(&rank0.driver);
+                let context_addr = rank0.context as usize;
+                let device = rank0.device;
+                run_on_scoped_thread(|| {
+                    let device_props = AllocationProperties {
+                        kind: 1,
+                        handles: 0,
+                        location: Location { kind: 1, device },
+                        windows: null_mut(),
+                        flags: [0; 8],
+                    };
+                    let mut created: HashMap<usize, u64> = HashMap::new();
+                    let res = (|| -> Result<()> {
+                        unsafe {
+                            driver.check("cuCtxSetCurrent", (driver.context_set)(context_addr as Handle))?;
+                        }
+                        for chunk in &shared.chunks {
+                            let Some(group_id) = chunk.shared_host_group else {
+                                continue;
+                            };
+                            if created.contains_key(&group_id) {
+                                continue;
+                            }
+                            let chunk_props = shared_cache_chunk_properties(
+                                chunk.tier,
+                                &device_props,
+                                shared.host_location,
+                            )?;
+                            let mut handle = 0u64;
+                            unsafe {
+                                driver.check(
+                                    "cuMemCreate(wake_shared_host_kv)",
+                                    (driver.physical_create)(
+                                        &mut handle,
+                                        chunk.bytes as usize,
+                                        &chunk_props,
+                                        0,
+                                    ),
+                                )?;
+                            }
+                            created.insert(group_id, handle);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = res {
+                        let mut release_failed = None;
+                        for (_, handle) in created.drain() {
+                            let rc = unsafe { (driver.physical_release)(handle) };
+                            if let Err(rel_err) = driver.check("cuMemRelease(shared_host_kv)", rc) {
+                                release_failed.get_or_insert(rel_err);
+                            }
+                        }
+                        if let Some(rel_err) = release_failed {
+                            return Err(invalid(format!(
+                                "shared host KV wake allocation failed ({err}) and failed to release temporary host handle ({rel_err})"
+                            )));
+                        }
+                        return Err(err);
+                    }
+                    Ok(created)
+                })
+            };
+            match create_res {
+                Ok(handles) => shared_host_handles = handles,
+                Err(err) => {
+                    let codec_rollback_ok = match &self.codecs {
+                        Some(codecs) => {
+                            run_on_scoped_thread(|| codecs.release_device_buffers()).is_ok()
+                        }
+                        None => true,
+                    };
+                    if !codec_rollback_ok {
+                        for state in &mut states {
+                            state.poisoned = true;
+                        }
+                        return Err(invalid(format!(
+                            "shared host KV wake failed ({err}) and GPU KV codec rollback could not restore sleeping state"
+                        )));
+                    }
+                    let err = if is_cuda_oom(&err) {
+                        Error::admission(
+                            AdmissionError::Capacity,
+                            format!("insufficient host memory to wake shared KV cache: {err}"),
+                        )
+                    } else {
+                        for state in &mut states {
+                            state.poisoned = true;
+                        }
+                        err
+                    };
+                    return Err(err);
+                }
+            }
+        }
+        // Phase 1b: stage VMM physical backing, multi-VA aliases, P2P grants, and weight restore
         // across every rank on scoped threads. Keep backups and `sleeping_level` intact until
         // every rank succeeds so a CUDA OOM on any rank rolls back cleanly and remains retryable.
+        let shared_ref = &shared_host_handles;
         let staged_results: Vec<Result<(WakeOutcome, Vec<(String, u64, usize)>)>> =
             std::thread::scope(|scope| {
                 let handles: Vec<_> = states
                     .iter_mut()
                     .map(|guard| {
                         let state: &mut RankVmmState = &mut **guard;
-                        scope.spawn(move || state.wake_remap_and_restore_staged())
+                        scope.spawn(move || state.wake_remap_and_restore_staged(shared_ref))
                     })
                     .collect();
                 handles
@@ -1542,7 +1954,38 @@ impl SleepController for ModelSleepController {
                     })
                     .collect()
             });
-        let mut first_err: Option<Error> = None;
+        let mut release_err: Option<Error> = None;
+        if !shared_host_handles.is_empty()
+            && let Some(rank0) = states.first()
+        {
+            let driver = Arc::clone(&rank0.driver);
+            let context_addr = rank0.context as usize;
+            let handles_to_release: Vec<u64> = shared_host_handles.drain().map(|(_, h)| h).collect();
+            let res = run_on_scoped_thread(move || -> Result<()> {
+                unsafe {
+                    driver.check(
+                        "cuCtxSetCurrent(shared_host_kv_release)",
+                        (driver.context_set)(context_addr as Handle),
+                    )?;
+                    let mut first_rel_err: Option<Error> = None;
+                    for handle in handles_to_release {
+                        let rc = (driver.physical_release)(handle);
+                        if let Err(err) = driver.check("cuMemRelease(shared_host_kv)", rc) {
+                            first_rel_err.get_or_insert(err);
+                        }
+                    }
+                    if let Some(err) = first_rel_err {
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            });
+            if let Err(err) = res {
+                release_err = Some(err);
+            }
+        }
+        let mut first_admission_err: Option<Error> = None;
+        let mut first_non_retryable_err: Option<Error> = None;
         let mut restored_bytes = 0u64;
         let mut staged_per_rank: Vec<Option<Vec<(String, u64, usize)>>> =
             Vec::with_capacity(states.len());
@@ -1554,13 +1997,30 @@ impl SleepController for ModelSleepController {
                 }
                 Err(err) => {
                     staged_per_rank.push(None);
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                    if matches!(err, Error::Admission(_)) {
+                        first_admission_err.get_or_insert(err);
+                    } else {
+                        first_non_retryable_err.get_or_insert(err);
                     }
                 }
             }
         }
+        // A rank's own non-retryable wake error stays primary; a shared host handle release
+        // failure still outranks a retryable admission error.
+        if let Some(err) = release_err {
+            first_non_retryable_err.get_or_insert(err);
+        }
+        let first_err = first_non_retryable_err.or(first_admission_err);
         if let Some(err) = first_err {
+            let any_undrained = states.iter().any(|s| s.undrained_wake_work);
+            if any_undrained {
+                self.undrained_work.store(true, Ordering::Release);
+                for state in &mut states {
+                    state.poisoned = true;
+                    state.undrained_wake_work = true;
+                }
+                return Err(err);
+            }
             // Roll back any rank that succeeded in Phase 1 and release reallocated GPU codec
             // scratch while persistent workers remain paused, so the entire model remains cleanly
             // sleeping with all host/tuning backups preserved for a retry.
@@ -1620,6 +2080,16 @@ impl SleepController for ModelSleepController {
         self.codec_reclaimed_bytes.store(0, Ordering::Release);
         Ok(WakeOutcome {
             restored_bytes: restored_bytes.saturating_add(codec_restored_bytes),
+        })
+    }
+
+    fn defers_wake_tuning(&self) -> bool {
+        let Ok(ranks) = self.upgrade_ranks() else {
+            return false;
+        };
+        ranks.iter().any(|rank| {
+            let state = rank.lock().unwrap_or_else(|e| e.into_inner());
+            state.multi_host && !state.async_transfers.is_empty()
         })
     }
 
@@ -1778,7 +2248,6 @@ mod tests {
             poisoned: false,
             has_non_vmm_device_allocations: false,
             integrated: false,
-            multi_host: false,
             has_async_transfers: false,
             has_wake_tuning_graphs: false,
             has_unhealthy_async_transfers: false,
@@ -1798,29 +2267,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
 
-        // Multi-host distributed clusters with async transfers reject sleep at both levels even
-        // when referenced tuning graphs exist (wake tuning replay is not yet cross-host coordinated).
-        for level in [SleepLevel::Level1, SleepLevel::Level2] {
-            let err = validate_sleepable_state(SleepValidationInput {
-                multi_host: true,
-                has_async_transfers: true,
-                has_wake_tuning_graphs: true,
-                ..base_validation_input(level)
-            })
-            .unwrap_err();
-            assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
-            assert!(err.to_string().contains("multi-host"), "{err}");
-
-            // Multi-host clusters WITHOUT async transfers stay sleepable.
-            assert!(
-                validate_sleepable_state(SleepValidationInput {
-                    multi_host: true,
-                    ..base_validation_input(level)
-                })
-                .is_ok()
-            );
-        }
-
         // Async transfers without referenced startup tuning graphs stay rejected at both levels.
         for level in [SleepLevel::Level1, SleepLevel::Level2] {
             let err = validate_sleepable_state(SleepValidationInput {
@@ -1833,7 +2279,7 @@ mod tests {
         }
 
         // Async transfers WITH referenced startup tuning graphs are sleepable at both levels on
-        // single-host discrete GPUs, and at level 2 on integrated GPUs.
+        // discrete GPUs (single-host and multi-host), and at level 2 on integrated GPUs.
         assert!(
             validate_sleepable_state(SleepValidationInput {
                 has_async_transfers: true,
@@ -2070,7 +2516,23 @@ mod tests {
             },
         ];
         // First span is inside `weights` (not double-counted); second is uncovered (+256 bytes).
-        let tuning_spans = [(0x10_0100, 128), (0x40_0000, 256), (0x50_0000, 0)];
+        let tuning_spans = [
+            TuningOutputSpan {
+                address: 0x10_0100,
+                nbytes: 128,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x40_0000,
+                nbytes: 256,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x50_0000,
+                nbytes: 0,
+                replayed_on_cold_wake: false,
+            },
+        ];
         assert_eq!(planned_level1_backup_bytes(&fixed, &tuning_spans), 4096 + 256);
     }
 
@@ -2155,10 +2617,42 @@ mod tests {
     #[test]
     fn prepare_downgrade_tuning_spans_extracts_missing_spans_without_mutating_inputs() {
         let backups = vec![(0x1000, vec![1, 2, 3, 4, 5, 6, 7, 8])];
-        let existing = vec![(0x1000, vec![1, 2])];
-        let spans = vec![(0x1000, 2), (0x1004, 4), (0x1004, 4), (0x2000, 4)];
+        let existing = vec![TuningBackupEntry {
+            address: 0x1000,
+            bytes: vec![1, 2],
+            replayed_on_cold_wake: false,
+        }];
+        let spans = vec![
+            TuningOutputSpan {
+                address: 0x1000,
+                nbytes: 2,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x1004,
+                nbytes: 4,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x1004,
+                nbytes: 4,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x2000,
+                nbytes: 4,
+                replayed_on_cold_wake: false,
+            },
+        ];
         let extracted = prepare_downgrade_tuning_spans(&spans, &existing, &backups).unwrap();
-        assert_eq!(extracted, vec![(0x1004, vec![5, 6, 7, 8])]);
+        assert_eq!(
+            extracted,
+            vec![TuningBackupEntry {
+                address: 0x1004,
+                bytes: vec![5, 6, 7, 8],
+                replayed_on_cold_wake: false,
+            }]
+        );
         // Original backups and existing tuning slices remain untouched until commit.
         assert_eq!(backups[0].1.len(), 8);
         assert_eq!(existing.len(), 1);
@@ -2253,6 +2747,204 @@ mod tests {
             .err()
             .expect("host chunk without host_location must fail");
         assert!(matches!(missing, Error::Execution(_)));
+    }
+
+    #[test]
+    fn producer_tagged_level2_tuning_backups_preserve_overlapping_deferred_outputs_in_both_directions()
+    {
+        // Exercise all three overlap geometries between an early cold-wake producer and a
+        // deferred producer sharing fixed device allocations:
+        // 1. Partial overlap (`early` narrower than `deferred`): early=(0x1008, 8), deferred=(0x1000, 16)
+        // 2. Contained overlap (`deferred` inside `early`): early=(0x2000, 16), deferred=(0x2008, 8)
+        // 3. Exact alias (`early` and `deferred` identical span): early=(0x3000, 8), deferred=(0x3000, 8)
+        let all_tuning_spans = vec![
+            TuningOutputSpan {
+                address: 0x1008,
+                nbytes: 8,
+                replayed_on_cold_wake: true,
+            },
+            TuningOutputSpan {
+                address: 0x1000,
+                nbytes: 16,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x2000,
+                nbytes: 16,
+                replayed_on_cold_wake: true,
+            },
+            TuningOutputSpan {
+                address: 0x2008,
+                nbytes: 8,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x3000,
+                nbytes: 8,
+                replayed_on_cold_wake: true,
+            },
+            TuningOutputSpan {
+                address: 0x3000,
+                nbytes: 8,
+                replayed_on_cold_wake: false,
+            },
+        ];
+        let fixed_allocs = vec![
+            FixedVmmAllocation {
+                name: "weights".into(),
+                address: 0x1000,
+                nbytes: 0x1000,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            },
+            FixedVmmAllocation {
+                name: "scratch_only".into(),
+                address: 0x2000,
+                nbytes: 0x2000,
+                pinned: false,
+                preserve_in_level1: false,
+                zero_on_level2_wake: true,
+            },
+        ];
+
+        // Level-1 backup accounts for `weights` (0x1000, covering 0x1000..0x2000) plus all
+        // uncovered tuning spans in `scratch_only` (16 + 8 + 8 + 8 = 40 B), because level-1 wake
+        // restores verbatim without re-running `cold_wake` graphs.
+        assert_eq!(
+            planned_level1_backup_bytes(&fixed_allocs, &all_tuning_spans),
+            0x1000 + 16 + 8 + 8 + 8
+        );
+
+        let reload_plan = DeviceReloadPlan {
+            source_path: PathBuf::new(),
+            device_plan: DeviceLoadPlan::empty(),
+            relocations: Vec::new(),
+            capacity_target: None,
+            tuning_output_spans: all_tuning_spans.clone(),
+            cold_wake: None,
+        };
+        // Level-2 backup selection retains EVERY deferred span regardless of overlap/aliasing
+        // with early cold-wake spans, and omits every early span.
+        let level2_spans = reload_plan.level2_backup_tuning_spans();
+        assert_eq!(
+            level2_spans,
+            vec![
+                TuningOutputSpan {
+                    address: 0x1000,
+                    nbytes: 16,
+                    replayed_on_cold_wake: false,
+                },
+                TuningOutputSpan {
+                    address: 0x2008,
+                    nbytes: 8,
+                    replayed_on_cold_wake: false,
+                },
+                TuningOutputSpan {
+                    address: 0x3000,
+                    nbytes: 8,
+                    replayed_on_cold_wake: false,
+                },
+            ]
+        );
+
+        // Simulate L1 -> L2 downgrade:
+        // - `host_backups` covers 0x1000..0x2000 (0x1000..0x1010 has distinct deferred bytes)
+        // - `existing_tuning` already holds the uncovered spans from `scratch_only`, including an
+        //   early entry at (0x3000, 8) that aliases a deferred entry at (0x3000, 8), plus a
+        //   deferred entry at (0x2008, 8) contained inside early (0x2000, 16).
+        let mut weights_backup = vec![0u8; 0x1000];
+        for (i, b) in weights_backup[..16].iter_mut().enumerate() {
+            *b = 0xD0 + i as u8;
+        }
+        let host_backups = vec![(0x1000u64, weights_backup), (0x3000u64, vec![0xE7; 8])];
+        let mut existing_tuning = vec![
+            TuningBackupEntry {
+                address: 0x2000,
+                bytes: vec![0x11; 16],
+                replayed_on_cold_wake: true,
+            },
+            TuningBackupEntry {
+                address: 0x2008,
+                bytes: vec![0x22; 8],
+                replayed_on_cold_wake: false,
+            },
+            TuningBackupEntry {
+                address: 0x3000,
+                bytes: vec![0x33; 8],
+                replayed_on_cold_wake: true,
+            },
+        ];
+
+        // Even when passed unfiltered `all_tuning_spans`, `prepare_downgrade_tuning_spans` skips
+        // `replayed_on_cold_wake == true`, does not let the early `(0x3000, 8)` shadow extraction
+        // of the deferred `(0x3000, 8)`, and skips already-backed-up deferred `(0x2008, 8)`.
+        let extracted =
+            prepare_downgrade_tuning_spans(&all_tuning_spans, &existing_tuning, &host_backups)
+                .unwrap();
+        assert_eq!(
+            extracted,
+            vec![
+                TuningBackupEntry {
+                    address: 0x1000,
+                    bytes: (0xD0u8..0xE0u8).collect(),
+                    replayed_on_cold_wake: false,
+                },
+                TuningBackupEntry {
+                    address: 0x3000,
+                    bytes: vec![0xE7; 8],
+                    replayed_on_cold_wake: false,
+                },
+            ]
+        );
+
+        // Commit L1->L2 downgrade: drop early entries by producer tag, append extracted deferred
+        // entries — all three deferred outputs survive intact for post-cold-wake restore.
+        existing_tuning.retain(|entry| !entry.replayed_on_cold_wake);
+        existing_tuning.extend(extracted);
+        assert_eq!(existing_tuning.len(), 3);
+        assert!(existing_tuning.iter().all(|e| !e.replayed_on_cold_wake));
+        assert_eq!(existing_tuning[0].address, 0x2008);
+        assert_eq!(existing_tuning[0].bytes, vec![0x22; 8]);
+        assert_eq!(existing_tuning[1].address, 0x1000);
+        assert_eq!(existing_tuning[1].bytes, (0xD0u8..0xE0u8).collect::<Vec<_>>());
+        assert_eq!(existing_tuning[2].address, 0x3000);
+        assert_eq!(existing_tuning[2].bytes, vec![0xE7; 8]);
+
+        // Deduplication in `prepare_downgrade_tuning_spans` matches exact `(address, nbytes)`:
+        // neither same-address/different-length nor different-address/same-length spans are
+        // conflated, while exact duplicates are extracted once.
+        let dedup_spans = vec![
+            TuningOutputSpan {
+                address: 0x1000,
+                nbytes: 16,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x1000,
+                nbytes: 8,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x1020,
+                nbytes: 16,
+                replayed_on_cold_wake: false,
+            },
+            TuningOutputSpan {
+                address: 0x1000,
+                nbytes: 16,
+                replayed_on_cold_wake: false,
+            },
+        ];
+        let dedup_extracted =
+            prepare_downgrade_tuning_spans(&dedup_spans, &[], &host_backups).unwrap();
+        assert_eq!(dedup_extracted.len(), 3);
+        assert_eq!(dedup_extracted[0].address, 0x1000);
+        assert_eq!(dedup_extracted[0].bytes.len(), 16);
+        assert_eq!(dedup_extracted[1].address, 0x1000);
+        assert_eq!(dedup_extracted[1].bytes.len(), 8);
+        assert_eq!(dedup_extracted[2].address, 0x1020);
+        assert_eq!(dedup_extracted[2].bytes.len(), 16);
     }
 
     #[test]
@@ -2588,6 +3280,7 @@ mod tests {
                     status_address: unaligned_host_status_va,
                 },
             ],
+            surviving_modules: HashMap::new(),
             has_non_vmm_device_allocations: false,
             fixed_allocations: vec![
                 FixedVmmAllocation {
@@ -2834,6 +3527,1060 @@ mod tests {
             crate::os::unmap_host(ctrl_addr, ctrl_alloc_bytes);
             let _ = (driver.context_destroy)(context);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_cuda_vmm_sleep_wake_multihost_async_transfers_roundtrip() {
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        use crate::async_transfer::{
+            BOUNCE_HOST_OFFSET, ChannelConfig, ChannelState, ControlHeader, ExtentEntry,
+            HEADER_BYTES, Opcode, Priority, TransferCommand, host_completions_offset,
+            required_control_bytes,
+        };
+        use crate::execution::{
+            AsyncTransferHealth, BufferDescriptor, CollectiveHandle, CollectiveTransport, Dtype,
+            ExecutionManifest, GraphDescriptor, GraphKind, InputBinding, RankStream, SamplingMode,
+            TensorParallelExecutor, TunedBinding, TuningGraphDescriptor, serve_rank_with_sleep,
+        };
+        use crate::runtime_core::driver::{
+            Access, CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_MEMHOSTREGISTER_DEVICEMAP,
+            CU_MEMHOSTREGISTER_PORTABLE, KernelParams,
+        };
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+        // Real cross-GPU collective PTX kernels executed inside captured CUDA graphs:
+        // - `collective_tune_allreduce` reads the rank's remapped VMM weights, synchronizes with
+        //   the peer GPU over a `.sys` release/acquire epoch barrier, sums both ranks' weight
+        //   words, writes the epoch-mixed result into remapped VMM `device_pool`, and signals 0.
+        // - `collective_decode_step` reads the post-wake tuning output at `pool[0]` and the
+        //   post-wake AsyncTransfer payload at `pool[65536]`, performs a cross-GPU `.sys` barrier
+        //   and allreduce with the peer GPU, and stamps the live completion record slot.
+        const COLLECTIVE_PTX: &str = "\
+.version 7.0
+.target sm_80
+.address_size 64
+.visible .entry collective_tune_allreduce(
+    .param .u64 p_weights,
+    .param .u64 p_pool,
+    .param .u64 p_status,
+    .param .u64 p_my_slot,
+    .param .u64 p_peer_slot,
+    .param .u32 p_barrier
+) {
+    .reg .pred %p, %use_bar;
+    .reg .u32 %w, %ep, %peer_ep, %peer_val, %sum, %bar;
+    .reg .u64 %weights, %pool, %status, %my, %peer;
+    ld.param.u64 %weights, [p_weights];
+    ld.param.u64 %pool, [p_pool];
+    ld.param.u64 %status, [p_status];
+    ld.param.u64 %my, [p_my_slot];
+    ld.param.u64 %peer, [p_peer_slot];
+    ld.param.u32 %bar, [p_barrier];
+
+    ld.global.u32 %w, [%weights];
+    ld.acquire.sys.global.u32 %ep, [%my];
+    add.u32 %ep, %ep, 1;
+    st.relaxed.sys.global.u32 [%my + 4], %w;
+    st.release.sys.global.u32 [%my], %ep;
+
+    setp.ne.u32 %use_bar, %bar, 0;
+    @!%use_bar bra skip_wait;
+wait_peer:
+    ld.acquire.sys.global.u32 %peer_ep, [%peer];
+    setp.lt.u32 %p, %peer_ep, %ep;
+    @%p bra wait_peer;
+    ld.relaxed.sys.global.u32 %peer_val, [%peer + 4];
+    add.u32 %sum, %w, %peer_val;
+    bra write_out;
+skip_wait:
+    mov.u32 %sum, %w;
+write_out:
+    xor.b32 %sum, %sum, %ep;
+    st.global.u32 [%pool], %sum;
+    st.global.u32 [%status], 0;
+    ret;
+}
+
+.visible .entry collective_decode_step(
+    .param .u64 p_pool,
+    .param .u64 p_frame_idx,
+    .param .u64 p_seq,
+    .param .u64 p_records,
+    .param .u64 p_slot_bytes,
+    .param .u64 p_my_slot,
+    .param .u64 p_peer_slot,
+    .param .u32 p_barrier
+) {
+    .reg .pred %p, %use_bar;
+    .reg .u32 %tuned, %xfer, %mix, %ep, %peer_ep, %peer_mix, %comb, %bar, %slot;
+    .reg .u64 %pool, %fi, %sp, %rp, %sbytes, %my, %peer, %seq, %slot64, %off, %base, %tok, %zero, %one, %neg1;
+    ld.param.u64 %pool, [p_pool];
+    ld.param.u64 %fi, [p_frame_idx];
+    ld.param.u64 %sp, [p_seq];
+    ld.param.u64 %rp, [p_records];
+    ld.param.u64 %sbytes, [p_slot_bytes];
+    ld.param.u64 %my, [p_my_slot];
+    ld.param.u64 %peer, [p_peer_slot];
+    ld.param.u32 %bar, [p_barrier];
+
+    ld.global.u32 %tuned, [%pool];
+    ld.global.u32 %xfer, [%pool + 65536];
+    xor.b32 %mix, %tuned, %xfer;
+
+    ld.acquire.sys.global.u32 %ep, [%my];
+    add.u32 %ep, %ep, 1;
+    st.relaxed.sys.global.u32 [%my + 4], %mix;
+    st.release.sys.global.u32 [%my], %ep;
+
+    setp.ne.u32 %use_bar, %bar, 0;
+    @!%use_bar bra skip_wait;
+wait_peer:
+    ld.acquire.sys.global.u32 %peer_ep, [%peer];
+    setp.lt.u32 %p, %peer_ep, %ep;
+    @%p bra wait_peer;
+    ld.relaxed.sys.global.u32 %peer_mix, [%peer + 4];
+    add.u32 %comb, %mix, %peer_mix;
+    bra stamp;
+skip_wait:
+    mov.u32 %comb, %mix;
+stamp:
+    and.b32 %comb, %comb, 0x7fffffff;
+    cvt.u64.u32 %tok, %comb;
+    ld.global.u32 %slot, [%fi];
+    ld.global.u64 %seq, [%sp];
+    cvt.u64.u32 %slot64, %slot;
+    mul.lo.u64 %off, %slot64, %sbytes;
+    add.u64 %base, %rp, %off;
+    mov.u64 %zero, 0;
+    mov.u64 %one, 1;
+    mov.u64 %neg1, 0xffffffffffffffff;
+    st.global.u64 [%base + 0], %one;
+    st.global.u64 [%base + 8], %seq;
+    st.global.u64 [%base + 16], %one;
+    st.global.u64 [%base + 24], %one;
+    st.global.u64 [%base + 32], %tok;
+    st.global.u64 [%base + 40], %one;
+    st.global.u64 [%base + 48], %zero;
+    st.global.u64 [%base + 56], %zero;
+    st.global.u64 [%base + 64], %one;
+    st.global.u64 [%base + 72], %zero;
+    st.global.u64 [%base + 80], %zero;
+    st.global.u64 [%base + 88], %zero;
+    st.global.u64 [%base + 96], %zero;
+    st.global.u64 [%base + 104], %zero;
+    st.global.u64 [%base + 112], %zero;
+    st.global.u64 [%base + 120], %one;
+    st.global.u64 [%base + 128], %tok;
+    st.global.u64 [%base + 136], %neg1;
+    st.global.u64 [%base + 144], %neg1;
+    st.global.u64 [%base + 152], %neg1;
+    st.global.u64 [%base + 160], %neg1;
+    st.global.u64 [%base + 168], %neg1;
+    st.global.u64 [%base + 176], %neg1;
+    st.global.u64 [%base + 184], %neg1;
+    ret;
+}
+";
+
+        struct TrackingCollectives {
+            check_running_calls: AtomicUsize,
+            health_calls: AtomicUsize,
+        }
+        impl CollectiveTransport for TrackingCollectives {
+            fn check_running(&self) -> Result<()> {
+                self.check_running_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn health(&self) -> Result<()> {
+                self.health_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let mut device_count = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver
+                .check("cuDeviceGetCount", (driver.device_count)(&mut device_count))
+                .unwrap();
+        }
+        assert!(device_count >= 1);
+        let two_gpu_collective = device_count >= 2;
+        if std::env::var_os("FLARE_RUN_TP_CUDA_TESTS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            assert!(
+                two_gpu_collective,
+                "FLARE_RUN_TP_CUDA_TESTS=1 requires >= 2 visible CUDA devices"
+            );
+        }
+        let coll_addr = crate::os::map_host(4096).unwrap();
+        unsafe {
+            std::ptr::write_bytes(coll_addr as *mut u8, 0, 4096);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-vmm-sleep-multihost-async-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("extents.bin");
+        let extent_bytes = 64 * 1024usize;
+        let ext0: Vec<u8> = (0..extent_bytes).map(|i| (0x11u8).wrapping_add(i as u8)).collect();
+        let ext1: Vec<u8> = (0..extent_bytes).map(|i| (0x99u8).wrapping_add(i as u8)).collect();
+        {
+            let mut f = std::fs::File::create(&file_path).unwrap();
+            f.write_all(&ext0).unwrap();
+            f.write_all(&ext1).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        struct RankFixture {
+            driver: Arc<Driver>,
+            context: Handle,
+            integrated: bool,
+            base_va: u64,
+            total_va: usize,
+            weights_va: u64,
+            pool_va: u64,
+            ctrl_addr: usize,
+            ctrl_alloc_bytes: usize,
+            ring_capacity: u32,
+            module: Handle,
+            tuning_exec: Handle,
+            decode_exec: Handle,
+            channel: Arc<AsyncTransferRuntime>,
+            vmm: Arc<Mutex<RankVmmState>>,
+            controller: Arc<ModelSleepController>,
+            collectives: Arc<TrackingCollectives>,
+            manifest: ExecutionManifest,
+            static_pattern: Vec<u8>,
+        }
+
+        let build_rank = |rank: usize| -> RankFixture {
+            let ordinal = if device_count >= 2 { rank as i32 } else { 0 };
+            let mut device = 0i32;
+            let mut context = null_mut();
+            let mut integrated_attr = 0i32;
+            unsafe {
+                driver
+                    .check("cuDeviceGet", (driver.device)(&mut device, ordinal))
+                    .unwrap();
+                driver
+                    .check(
+                        "cuDeviceGetAttribute(INTEGRATED)",
+                        (driver.device_attribute)(
+                            &mut integrated_attr,
+                            CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                            device,
+                        ),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuCtxCreate_v2",
+                        (driver.context_create)(&mut context, 0, device),
+                    )
+                    .unwrap();
+            }
+            let integrated = integrated_attr != 0;
+            let props = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location { kind: 1, device },
+                windows: null_mut(),
+                flags: [0; 8],
+            };
+            let mut gran = 0usize;
+            unsafe {
+                driver
+                    .check(
+                        "cuMemGetAllocationGranularity",
+                        (driver.granularity)(&mut gran, &props, 1),
+                    )
+                    .unwrap();
+            }
+            let weights_bytes = gran.max(2 << 20);
+            let pool_bytes = weights_bytes;
+            let total_va = weights_bytes + pool_bytes;
+            let mut base_va = 0u64;
+            unsafe {
+                driver
+                    .check(
+                        "cuMemAddressReserve",
+                        (driver.reserve)(&mut base_va, total_va, gran, 0, 0),
+                    )
+                    .unwrap();
+            }
+            let weights_va = base_va;
+            let pool_va = base_va + weights_bytes as u64;
+            let dev_comp_va = weights_va + 4096;
+            let status_va = weights_va + 8192;
+            let choice_va = weights_va + 12288;
+            let completion_va = weights_va + 16384;
+            let frame_index_va = weights_va + 24576;
+            let submission_seq_va = weights_va + 28672;
+
+            let map_slab = |va: u64, nbytes: usize| unsafe {
+                let mut physical = 0u64;
+                driver
+                    .check(
+                        "cuMemCreate(test)",
+                        (driver.physical_create)(&mut physical, nbytes, &props, 0),
+                    )
+                    .unwrap();
+                let mapped = (driver.map)(va, nbytes, 0, physical, 0);
+                (driver.physical_release)(physical);
+                driver.check("cuMemMap(test)", mapped).unwrap();
+                let access = Access {
+                    location: Location { kind: 1, device },
+                    flags: 3,
+                };
+                driver
+                    .check(
+                        "cuMemSetAccess(test)",
+                        (driver.access)(va, nbytes, &access, 1),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2(test)", (driver.zero)(va, 0, nbytes))
+                    .unwrap();
+            };
+            map_slab(weights_va, weights_bytes);
+            map_slab(pool_va, pool_bytes);
+
+            let static_pattern: Vec<u8> = (0..4096usize)
+                .map(|i| ((i * 37 + rank * 13) ^ 0x5A) as u8)
+                .collect();
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2(static)",
+                        (driver.upload)(
+                            weights_va,
+                            static_pattern.as_ptr().cast(),
+                            static_pattern.len(),
+                        ),
+                    )
+                    .unwrap();
+                driver.check("cuCtxSynchronize", (driver.context_sync)()).unwrap();
+            }
+
+            let opened_file = {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECT)
+                        .open(&file_path)
+                        .unwrap()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    std::fs::File::open(&file_path).unwrap()
+                }
+            };
+            let io_backend =
+                crate::async_transfer::io_backend::from_direct_files(vec![opened_file]).unwrap();
+            let ring_capacity = 32u32;
+            let completion_slots = 16u32;
+            let ctrl_bytes = required_control_bytes(ring_capacity, completion_slots).unwrap() as usize;
+            let ctrl_alloc_bytes = ctrl_bytes.next_multiple_of(4096);
+            let ctrl_addr = crate::os::map_host(ctrl_alloc_bytes).unwrap();
+            unsafe {
+                driver
+                    .check(
+                        "cuMemHostRegister_v2(ctrl)",
+                        (driver.host_register)(
+                            ctrl_addr as Handle,
+                            ctrl_alloc_bytes,
+                            CU_MEMHOSTREGISTER_DEVICEMAP,
+                        ),
+                    )
+                    .unwrap();
+            }
+            let channel = unsafe {
+                AsyncTransferRuntime::new(
+                    ChannelConfig {
+                        name: "test_pool".into(),
+                        rank,
+                        device_pool_base: pool_va,
+                        device_pool_bytes: pool_bytes as u64,
+                        host_pool_bytes: 0,
+                        control_address: ctrl_addr,
+                        control_bytes: ctrl_bytes,
+                        device_completions_base: dev_comp_va,
+                        completion_slots,
+                        ring_capacity,
+                        alignment: 4096,
+                        extents: vec![
+                            ExtentEntry {
+                                file_index: 0,
+                                offset: 0,
+                                nbytes: extent_bytes as u64,
+                            },
+                            ExtentEntry {
+                                file_index: 0,
+                                offset: extent_bytes as u64,
+                                nbytes: extent_bytes as u64,
+                            },
+                        ],
+                    },
+                    Arc::clone(&driver),
+                    context,
+                    device,
+                    io_backend,
+                )
+                .unwrap()
+            };
+            channel.start().unwrap();
+
+            let mut coll_dev = 0u64;
+            let mut module = null_mut();
+            let mut tune_fn = null_mut();
+            let mut decode_fn = null_mut();
+            let ptx_c = CString::new(COLLECTIVE_PTX).unwrap();
+            let tune_c = CString::new("collective_tune_allreduce").unwrap();
+            let decode_c = CString::new("collective_decode_step").unwrap();
+            unsafe {
+                if rank == 0 {
+                    driver
+                        .check(
+                            "cuMemHostRegister_v2(coll)",
+                            (driver.host_register)(
+                                coll_addr as Handle,
+                                4096,
+                                CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
+                            ),
+                        )
+                        .unwrap();
+                }
+                driver
+                    .check(
+                        "cuMemHostGetDevicePointer_v2(coll)",
+                        (driver.host_device)(&mut coll_dev, coll_addr as Handle, 0),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuModuleLoadData(collective)",
+                        (driver.module_load)(&mut module, ptx_c.as_ptr().cast()),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuModuleGetFunction(collective_tune_allreduce)",
+                        (driver.function)(&mut tune_fn, module, tune_c.as_ptr()),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuModuleGetFunction(collective_decode_step)",
+                        (driver.function)(&mut decode_fn, module, decode_c.as_ptr()),
+                    )
+                    .unwrap();
+            }
+
+            let completion_fields = crate::execution::DEFAULT_COMPLETION_TOKEN_CAPACITY
+                + crate::execution::COMPLETION_METADATA_FIELDS;
+            let slot_bytes = (completion_fields * 8) as u64;
+            let my_tune_slot = coll_dev + (rank as u64) * 8;
+            let peer_tune_slot = coll_dev + ((1 - rank) as u64) * 8;
+            let my_decode_slot = coll_dev + 64 + (rank as u64) * 8;
+            let peer_decode_slot = coll_dev + 64 + ((1 - rank) as u64) * 8;
+            let barrier_flag: u32 = u32::from(two_gpu_collective);
+
+            let tuning_exec = unsafe {
+                let mut graph = null_mut();
+                driver
+                    .check("cuGraphCreate(tune)", (driver.graph_create)(&mut graph, 0))
+                    .unwrap();
+                let mut a_weights = weights_va;
+                let mut a_pool = pool_va;
+                let mut a_status = status_va;
+                let mut a_my = my_tune_slot;
+                let mut a_peer = peer_tune_slot;
+                let mut a_bar = barrier_flag;
+                let mut args: [Handle; 6] = [
+                    (&mut a_weights as *mut u64).cast(),
+                    (&mut a_pool as *mut u64).cast(),
+                    (&mut a_status as *mut u64).cast(),
+                    (&mut a_my as *mut u64).cast(),
+                    (&mut a_peer as *mut u64).cast(),
+                    (&mut a_bar as *mut u32).cast(),
+                ];
+                let kparams = KernelParams {
+                    function: tune_fn,
+                    grid: [1, 1, 1],
+                    block: [1, 1, 1],
+                    shared: 0,
+                    arguments: args.as_mut_ptr(),
+                    extra: null_mut(),
+                    kernel: null_mut(),
+                    context: null_mut(),
+                };
+                let mut node = null_mut();
+                driver
+                    .check(
+                        "cuGraphAddKernelNode_v2(tune)",
+                        (driver.graph_kernel)(&mut node, graph, std::ptr::null(), 0, &kparams),
+                    )
+                    .unwrap();
+                let mut exec = null_mut();
+                driver
+                    .check(
+                        "cuGraphInstantiateWithFlags(tune)",
+                        (driver.graph_instantiate)(&mut exec, graph, 0),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuGraphDestroy(tune)", (driver.graph_destroy)(graph))
+                    .unwrap();
+                exec
+            };
+
+            let decode_exec = unsafe {
+                let mut graph = null_mut();
+                driver
+                    .check("cuGraphCreate(decode)", (driver.graph_create)(&mut graph, 0))
+                    .unwrap();
+                let mut a_pool = pool_va;
+                let mut a_fi = frame_index_va;
+                let mut a_seq = submission_seq_va;
+                let mut a_rec = completion_va;
+                let mut a_sbytes = slot_bytes;
+                let mut a_my = my_decode_slot;
+                let mut a_peer = peer_decode_slot;
+                let mut a_bar = barrier_flag;
+                let mut args: [Handle; 8] = [
+                    (&mut a_pool as *mut u64).cast(),
+                    (&mut a_fi as *mut u64).cast(),
+                    (&mut a_seq as *mut u64).cast(),
+                    (&mut a_rec as *mut u64).cast(),
+                    (&mut a_sbytes as *mut u64).cast(),
+                    (&mut a_my as *mut u64).cast(),
+                    (&mut a_peer as *mut u64).cast(),
+                    (&mut a_bar as *mut u32).cast(),
+                ];
+                let kparams = KernelParams {
+                    function: decode_fn,
+                    grid: [1, 1, 1],
+                    block: [1, 1, 1],
+                    shared: 0,
+                    arguments: args.as_mut_ptr(),
+                    extra: null_mut(),
+                    kernel: null_mut(),
+                    context: null_mut(),
+                };
+                let mut node = null_mut();
+                driver
+                    .check(
+                        "cuGraphAddKernelNode_v2(decode)",
+                        (driver.graph_kernel)(&mut node, graph, std::ptr::null(), 0, &kparams),
+                    )
+                    .unwrap();
+                let mut exec = null_mut();
+                driver
+                    .check(
+                        "cuGraphInstantiateWithFlags(decode)",
+                        (driver.graph_instantiate)(&mut exec, graph, 0),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuGraphDestroy(decode)", (driver.graph_destroy)(graph))
+                    .unwrap();
+                exec
+            };
+
+            let mut active_mappings = HashMap::new();
+            active_mappings.insert("weights".into(), vec![(weights_va, weights_bytes)]);
+            active_mappings.insert("device_pool".into(), vec![(pool_va, pool_bytes)]);
+            let mut allocation_bases = HashMap::new();
+            allocation_bases.insert("weights".into(), weights_va);
+            allocation_bases.insert("device_pool".into(), pool_va);
+
+            let vmm = Arc::new(Mutex::new(RankVmmState {
+                driver: Arc::clone(&driver),
+                context,
+                execution_context: context,
+                device,
+                rank,
+                integrated,
+                multi_host: true,
+                peer_readers: HashMap::new(),
+                persistent_worker: None,
+                async_transfers: vec![Arc::clone(&channel)],
+                wake_tuning_graphs: vec![WakeTuningGraph {
+                    name: "test_pool_init".into(),
+                    executable: tuning_exec,
+                    status_address: status_va,
+                }],
+                surviving_modules: HashMap::new(),
+                has_non_vmm_device_allocations: false,
+                fixed_allocations: vec![
+                    FixedVmmAllocation {
+                        name: "device_pool".into(),
+                        address: pool_va,
+                        nbytes: pool_bytes,
+                        pinned: false,
+                        preserve_in_level1: false,
+                        zero_on_level2_wake: true,
+                    },
+                    FixedVmmAllocation {
+                        name: "weights".into(),
+                        address: weights_va,
+                        nbytes: weights_bytes,
+                        pinned: false,
+                        preserve_in_level1: true,
+                        zero_on_level2_wake: false,
+                    },
+                ],
+                shared_cache: None,
+                allocation_bases,
+                reload_plan: None,
+                active_mappings,
+                sleeping_level: None,
+                poisoned: false,
+                undrained_wake_work: false,
+                reclaimed_bytes: 0,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+                host_backups: Vec::new(),
+                tuning_backups: Vec::new(),
+            }));
+            let controller = ModelSleepController::new(vec![Arc::downgrade(&vmm)]);
+            let collectives = Arc::new(TrackingCollectives {
+                check_running_calls: AtomicUsize::new(0),
+                health_calls: AtomicUsize::new(0),
+            });
+            let health_channel = Arc::clone(&channel);
+            let async_health = AsyncTransferHealth::with_pause_mode(Arc::new(move |allow_paused| {
+                if allow_paused {
+                    validate_channel_health_paused(
+                        health_channel.name(),
+                        health_channel.rank(),
+                        health_channel.state(),
+                        health_channel.fatal_error(),
+                    )
+                } else {
+                    validate_channel_health(
+                        health_channel.name(),
+                        health_channel.rank(),
+                        health_channel.state(),
+                        health_channel.fatal_error(),
+                    )
+                }
+            }));
+
+            let completion_fields = crate::execution::DEFAULT_COMPLETION_TOKEN_CAPACITY
+                + crate::execution::COMPLETION_METADATA_FIELDS;
+            let manifest = ExecutionManifest {
+                abi_version: crate::execution::ABI_VERSION,
+                context: context as usize,
+                device,
+                completion_token_capacity: crate::execution::DEFAULT_COMPLETION_TOKEN_CAPACITY,
+                max_active: 1,
+                input_frame_bytes: 64,
+                buffers: vec![
+                    BufferDescriptor {
+                        name: "completion_records".into(),
+                        dtype: Dtype::Int64,
+                        shape: vec![2, 1, completion_fields],
+                        strides: vec![completion_fields, completion_fields, 1],
+                        nbytes: 2 * completion_fields * 8,
+                        address: completion_va as usize,
+                    },
+                    BufferDescriptor {
+                        name: "frame_index".into(),
+                        dtype: Dtype::Int32,
+                        shape: vec![1],
+                        strides: vec![1],
+                        nbytes: 4,
+                        address: frame_index_va as usize,
+                    },
+                    BufferDescriptor {
+                        name: "submission_sequence".into(),
+                        dtype: Dtype::Int64,
+                        shape: vec![1],
+                        strides: vec![1],
+                        nbytes: 8,
+                        address: submission_seq_va as usize,
+                    },
+                    BufferDescriptor {
+                        name: "tuning_status".into(),
+                        dtype: Dtype::Int32,
+                        shape: vec![1],
+                        strides: vec![1],
+                        nbytes: 4,
+                        address: status_va as usize,
+                    },
+                    BufferDescriptor {
+                        name: "choice".into(),
+                        dtype: Dtype::Int32,
+                        shape: vec![1],
+                        strides: vec![1],
+                        nbytes: 4,
+                        address: choice_va as usize,
+                    },
+                ],
+                graphs: vec![GraphDescriptor {
+                    name: "decode".into(),
+                    kind: GraphKind::Decode,
+                    batch_capacity: 1,
+                    token_capacity: 1,
+                    draft_tokens: 0,
+                    confidence_width: 0,
+                    packed_token_capacity: 0,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: 1_000_000,
+                    handle: decode_exec as usize,
+                    input_bindings: vec![
+                        InputBinding {
+                            buffer_name: "frame_index".into(),
+                            host_offset: 0,
+                            nbytes: 4,
+                        },
+                        InputBinding {
+                            buffer_name: "submission_sequence".into(),
+                            host_offset: 8,
+                            nbytes: 8,
+                        },
+                    ],
+                    output_bindings: vec![],
+                    tuned_bindings: vec![TunedBinding {
+                        buffer: "choice".into(),
+                        tuning_graph: "test_pool_init".into(),
+                    }],
+                    sampling_mode: SamplingMode::General,
+                    grammar_delivery: false,
+                }],
+                tuning_graphs: vec![TuningGraphDescriptor {
+                    name: "test_pool_init".into(),
+                    handle: tuning_exec as usize,
+                    outputs: vec!["choice".into()],
+                    status_buffer: "tuning_status".into(),
+                    completed: false,
+                }],
+                persistent_workers: vec![],
+                engram: None,
+                grammar_delivery: None,
+                collectives: Some(CollectiveHandle::new(collectives.clone())),
+                async_transfers: Some(async_health),
+                async_transfer_channels: 1,
+                queued_upload_module: None,
+                cache: None,
+                shared_host_kv: None,
+                copy_gate: None,
+                peer_copy_graphs: vec![],
+                video_outputs: vec![],
+                audio_output_graphs: vec![],
+                offload: None,
+            };
+            manifest.validate().unwrap();
+
+            RankFixture {
+                driver: Arc::clone(&driver),
+                context,
+                integrated,
+                base_va,
+                total_va,
+                weights_va,
+                pool_va,
+                ctrl_addr,
+                ctrl_alloc_bytes,
+                ring_capacity,
+                module,
+                tuning_exec,
+                decode_exec,
+                channel,
+                vmm,
+                controller,
+                collectives,
+                manifest,
+                static_pattern,
+            }
+        };
+
+        let teardown_ranks = |ranks: [RankFixture; 2]| {
+            // Phase 1: stop all AsyncTransfer channels and drop all owners while every CUDA
+            // context is still alive.
+            let mut deferred = Vec::with_capacity(2);
+            for r in ranks {
+                let RankFixture {
+                    driver,
+                    context,
+                    base_va,
+                    total_va,
+                    ctrl_addr,
+                    ctrl_alloc_bytes,
+                    module,
+                    tuning_exec,
+                    decode_exec,
+                    channel,
+                    vmm,
+                    controller,
+                    manifest,
+                    ..
+                } = r;
+                channel.stop().unwrap();
+                channel.invalidate_control();
+                let rem = vmm.lock().unwrap().take_teardown_mappings();
+                drop(manifest);
+                drop(controller);
+                drop(vmm);
+                drop(channel);
+                deferred.push((
+                    driver,
+                    context,
+                    base_va,
+                    total_va,
+                    ctrl_addr,
+                    ctrl_alloc_bytes,
+                    module,
+                    tuning_exec,
+                    decode_exec,
+                    rem,
+                ));
+            }
+            // Phase 2: unmap VMM ranges, release handles, and destroy contexts on scoped threads
+            // so stacked thread-local contexts on the main thread cannot dangle across ranks.
+            for (
+                idx,
+                (
+                    driver,
+                    context,
+                    base_va,
+                    total_va,
+                    ctrl_addr,
+                    ctrl_alloc_bytes,
+                    module,
+                    tuning_exec,
+                    decode_exec,
+                    rem,
+                ),
+            ) in deferred.into_iter().enumerate()
+            {
+                let ctx_addr = context as usize;
+                let mod_addr = module as usize;
+                let tuning_addr = tuning_exec as usize;
+                let decode_addr = decode_exec as usize;
+                let _ = run_on_scoped_thread(move || {
+                    unsafe {
+                        let _ = (driver.context_set)(ctx_addr as Handle);
+                        for (a, l) in rem {
+                            let _ = (driver.unmap)(a, l);
+                        }
+                        let _ = (driver.executable_destroy)(tuning_addr as Handle);
+                        let _ = (driver.executable_destroy)(decode_addr as Handle);
+                        let _ = (driver.module_unload)(mod_addr as Handle);
+                        let _ = (driver.release_address)(base_va, total_va);
+                        let _ = (driver.host_unregister)(ctrl_addr as Handle);
+                        crate::os::unmap_host(ctrl_addr, ctrl_alloc_bytes);
+                        if idx == 0 {
+                            let _ = (driver.host_unregister)(coll_addr as Handle);
+                        }
+                        let _ = (driver.context_destroy)(ctx_addr as Handle);
+                    }
+                    Ok(())
+                });
+            }
+            unsafe {
+                crate::os::unmap_host(coll_addr, 4096);
+            }
+        };
+
+        let r0 = build_rank(0);
+        let r1 = build_rank(1);
+        if r0.integrated || r1.integrated {
+            // Level-1 sleep is rejected on unified-memory integrated GPUs; skip L1 round-trip.
+            teardown_ranks([r0, r1]);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let read_device = |r: &RankFixture, va: u64, len: usize| -> Vec<u8> {
+            let driver = Arc::clone(&r.driver);
+            let ctx_addr = r.context as usize;
+            run_on_scoped_thread(move || {
+                let mut out = vec![0u8; len];
+                unsafe {
+                    driver
+                        .check("cuCtxSetCurrent", (driver.context_set)(ctx_addr as Handle))
+                        .unwrap();
+                    driver
+                        .check(
+                            "cuMemcpyDtoH_v2",
+                            (driver.download)(out.as_mut_ptr().cast(), va, len),
+                        )
+                        .unwrap();
+                }
+                Ok(out)
+            })
+            .unwrap()
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+        let root_stream = RankStream::Tcp(server);
+        let peer_stream = RankStream::Tcp(client);
+        let peer_manifest = r1.manifest.clone();
+        let peer_controller: Arc<dyn SleepController> = r1.controller.clone();
+        let peer_thread = std::thread::spawn(move || unsafe {
+            serve_rank_with_sleep(peer_manifest, peer_stream, 1, 2, Some(peer_controller))
+        });
+
+        let mut executor =
+            unsafe { TensorParallelExecutor::new(r0.manifest.clone(), vec![root_stream]).unwrap() };
+
+        let w0 = u32::from_le_bytes(r0.static_pattern[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(r1.static_pattern[0..4].try_into().unwrap());
+        let expected_tune = |rank_w: u32, epoch: u32| -> u32 {
+            let base = if two_gpu_collective {
+                w0.wrapping_add(w1)
+            } else {
+                rank_w
+            };
+            base ^ epoch
+        };
+        let read_u32 = |r: &RankFixture, va: u64| -> u32 {
+            u32::from_le_bytes(read_device(r, va, 4).try_into().unwrap())
+        };
+
+        // Startup tuning executed the collective kernel (epoch 1) across both ranks.
+        assert_eq!(read_u32(&r0, r0.pool_va), expected_tune(w0, 1));
+        assert_eq!(read_u32(&r1, r1.pool_va), expected_tune(w1, 1));
+
+        // 1. Validate + Sleep both ranks (level 1).
+        r0.controller.validate(SleepLevel::Level1).unwrap();
+        executor.validate_peers_sleep(SleepLevel::Level1).unwrap();
+        executor
+            .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+            .unwrap();
+        r0.controller.sleep(SleepLevel::Level1).unwrap();
+        assert_eq!(r0.channel.state(), ChannelState::Idle);
+        assert_eq!(r1.channel.state(), ChannelState::Idle);
+
+        // 2. Phase 1 cross-host VMM remap + channel start barrier:
+        //    both ranks restore weights, zero device_pool, and restart async_transfers WITHOUT
+        //    running tuning graphs yet (pool_va..+4096 must still be 0x00).
+        executor
+            .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
+            .unwrap();
+        r0.controller.wake().unwrap();
+        assert_eq!(r0.channel.state(), ChannelState::Running);
+        assert_eq!(r1.channel.state(), ChannelState::Running);
+        assert_eq!(read_device(&r0, r0.weights_va, 4096), r0.static_pattern);
+        assert_eq!(read_device(&r1, r1.weights_va, 4096), r1.static_pattern);
+        assert!(read_device(&r0, r0.pool_va, 4096).iter().all(|&b| b == 0));
+        assert!(read_device(&r1, r1.pool_va, 4096).iter().all(|&b| b == 0));
+
+        // 3. Phase 2 cross-host TUNE/TUNED replay executes the cross-GPU collective tuning kernel
+        //    (epoch 2) concurrently across both GPUs with collective health polling and writes the
+        //    fresh epoch-2 allreduce output into remapped VMM device_pool.
+        let r0_health_before = r0.collectives.health_calls.load(Ordering::Acquire);
+        let r1_health_before = r1.collectives.health_calls.load(Ordering::Acquire);
+        executor.replay_wake_tuning(Duration::from_secs(60)).unwrap();
+        let post_wake_tune0 = expected_tune(w0, 2);
+        let post_wake_tune1 = expected_tune(w1, 2);
+        assert_eq!(read_u32(&r0, r0.pool_va), post_wake_tune0);
+        assert_eq!(read_u32(&r1, r1.pool_va), post_wake_tune1);
+        assert!(r0.collectives.health_calls.load(Ordering::Acquire) > r0_health_before);
+        assert!(r1.collectives.health_calls.load(Ordering::Acquire) > r1_health_before);
+
+        // 4. Post-wake DiskToDev transfer into remapped device_pool works on both ranks.
+        for r in [&r0, &r1] {
+            let host_comp_off = host_completions_offset(r.ring_capacity).unwrap() as usize;
+            unsafe {
+                let hdr = &*(r.ctrl_addr as *const ControlHeader);
+                let tail = hdr.cmd_tail.load(Ordering::Relaxed);
+                let slot_ptr = ((r.ctrl_addr + HEADER_BYTES) as *mut TransferCommand)
+                    .add((tail & (r.ring_capacity as u64 - 1)) as usize);
+                std::ptr::write_volatile(
+                    slot_ptr,
+                    TransferCommand {
+                        opcode: Opcode::DiskToDev as u32,
+                        priority: Priority::Demand as u32,
+                        extent_id: 1,
+                        completion_slot: 1,
+                        host_offset: BOUNCE_HOST_OFFSET,
+                        device_offset: 65536,
+                        nbytes: extent_bytes as u64,
+                        epoch: 0,
+                        signal_value: 7,
+                        _reserved: 0,
+                    },
+                );
+                hdr.cmd_tail.store(tail + 1, Ordering::Release);
+            }
+            let mut completed_val = 0u64;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                completed_val = unsafe {
+                    let p = (r.ctrl_addr + host_comp_off) as *const AtomicU64;
+                    (*p.add(1)).load(Ordering::Acquire)
+                };
+                if completed_val >= 7 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(
+                completed_val,
+                7,
+                "post-wake async transfer did not complete: state={:?}, fatal={:?}, snap={:?}",
+                r.channel.state(),
+                r.channel.fatal_error(),
+                r.channel.snapshot()
+            );
+            assert_eq!(read_device(r, r.pool_va + 65536, extent_bytes), ext1);
+        }
+
+        // 5. Post-wake forward decode step executes a real cross-GPU collective kernel reading
+        //    both the post-wake tuning output (`pool_va[0]`) and the post-wake AsyncTransfer
+        //    extent (`pool_va[65536]`) and verifies cross-rank completion agreement.
+        let xfer_word = u32::from_le_bytes(ext1[0..4].try_into().unwrap());
+        let mix0 = post_wake_tune0 ^ xfer_word;
+        let mix1 = post_wake_tune1 ^ xfer_word;
+        let expected_token = if two_gpu_collective {
+            (mix0.wrapping_add(mix1) & 0x7fff_ffff) as i64
+        } else {
+            (mix0 & 0x7fff_ffff) as i64
+        };
+        let fence = executor.submit(0, &[], false).unwrap().unwrap();
+        let step_deadline = Instant::now() + Duration::from_secs(10);
+        let completion = loop {
+            if let Some(done) = executor.poll().unwrap() {
+                break done;
+            }
+            assert!(
+                Instant::now() < step_deadline,
+                "post-wake collective decode step timed out"
+            );
+            std::thread::sleep(Duration::from_micros(50));
+        };
+        assert_eq!(completion.fence, fence);
+        assert_eq!(completion.records[0].submission_sequence, fence.0 as i64);
+        assert_eq!(completion.records[0].token_id, expected_token);
+
+        let shutdown0 = executor.close();
+        drop(executor);
+        let shutdown1 = peer_thread.join().unwrap();
+        assert!(shutdown0.drained && shutdown0.error.is_none(), "{shutdown0:?}");
+        assert!(shutdown1.drained && shutdown1.error.is_none(), "{shutdown1:?}");
+
+        teardown_ranks([r0, r1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3218,6 +4965,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             persistent_worker: Some(Arc::clone(&persistent_worker)),
             async_transfers: Vec::new(),
             wake_tuning_graphs: Vec::new(),
+            surviving_modules: HashMap::new(),
             has_non_vmm_device_allocations: false,
             fixed_allocations: vec![FixedVmmAllocation {
                 name: "weights".into(),
@@ -3328,6 +5076,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 relocations: Vec::new(),
                 capacity_target: None,
                 tuning_output_spans: Vec::new(),
+                cold_wake: None,
             });
 
             let l1 = controller.sleep(SleepLevel::Level1).unwrap();
@@ -3627,6 +5376,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             persistent_worker: None,
             async_transfers: Vec::new(),
             wake_tuning_graphs: Vec::new(),
+            surviving_modules: HashMap::new(),
             has_non_vmm_device_allocations: false,
             fixed_allocations: vec![FixedVmmAllocation {
                 name: "weights".into(),
@@ -3764,5 +5514,943 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
         guard.cleanup_checked().unwrap();
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn live_cuda_vmm_pure_diffusion_http_idle_sleep_and_wake_on_request_roundtrip() {
+        use crate::runtime_core::driver::{Access, CU_DEVICE_ATTRIBUTE_INTEGRATED, MemsetParams};
+        use crate::scheduler::DiffusionPolicyConfig;
+        use crate::server::diffusion_runtime::{
+            DiffusionRuntime,
+            tests::{MockDiffusionExecutor, test_diffusion_manifest_and_config},
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+
+        struct CudaIdleSleepTestGuard {
+            driver: Arc<Driver>,
+            context: Handle,
+            stream: Handle,
+            graph_exec: Handle,
+            vmm: Option<Arc<Mutex<RankVmmState>>>,
+            weights_va: u64,
+            weights_bytes: usize,
+            checked: bool,
+        }
+
+        impl CudaIdleSleepTestGuard {
+            fn cleanup_checked(&mut self) -> Result<()> {
+                self.checked = true;
+                unsafe {
+                    self.driver.check(
+                        "cuCtxSetCurrent(cleanup)",
+                        (self.driver.context_set)(self.context),
+                    )?;
+                    let undrained = self
+                        .vmm
+                        .as_ref()
+                        .is_some_and(|v| v.lock().unwrap().undrained_wake_work);
+                    if !undrained {
+                        if let Some(vmm) = self.vmm.take() {
+                            let remaining = vmm.lock().unwrap().take_teardown_mappings();
+                            for (addr, len) in remaining {
+                                self.driver
+                                    .check("cuMemUnmap(cleanup)", (self.driver.unmap)(addr, len))?;
+                            }
+                        }
+                        if self.weights_va != 0 {
+                            self.driver.check(
+                                "cuMemAddressFree(cleanup)",
+                                (self.driver.release_address)(self.weights_va, self.weights_bytes),
+                            )?;
+                            self.weights_va = 0;
+                        }
+                    }
+                    if !self.graph_exec.is_null() {
+                        self.driver.check(
+                            "cuGraphExecDestroy(cleanup)",
+                            (self.driver.executable_destroy)(self.graph_exec),
+                        )?;
+                        self.graph_exec = null_mut();
+                    }
+                    if !self.stream.is_null() {
+                        self.driver.check(
+                            "cuStreamDestroy(cleanup)",
+                            (self.driver.stream_destroy)(self.stream),
+                        )?;
+                        self.stream = null_mut();
+                    }
+                    if !self.context.is_null() {
+                        self.driver.check(
+                            "cuCtxDestroy(cleanup)",
+                            (self.driver.context_destroy)(self.context),
+                        )?;
+                        self.context = null_mut();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        impl Drop for CudaIdleSleepTestGuard {
+            fn drop(&mut self) {
+                if !self.checked {
+                    let _ = self.cleanup_checked();
+                }
+            }
+        }
+
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let mut device = 0i32;
+        let mut context = null_mut();
+        let mut stream = null_mut();
+        let mut integrated_attr = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(INTEGRATED)",
+                    (driver.device_attribute)(
+                        &mut integrated_attr,
+                        CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                        device,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+            driver
+                .check("cuStreamCreate", (driver.stream_create)(&mut stream, 0))
+                .unwrap();
+        }
+        let mut guard = CudaIdleSleepTestGuard {
+            driver: Arc::clone(&driver),
+            context,
+            stream,
+            graph_exec: null_mut(),
+            vmm: None,
+            weights_va: 0,
+            weights_bytes: 0,
+            checked: false,
+        };
+
+        let integrated = integrated_attr != 0;
+        if integrated {
+            // Level-2 reload requires a backing file reload plan; this test validates discrete
+            // Level-1 Auto idle sleep and zero-recapture wake-on-request.
+            guard.cleanup_checked().unwrap();
+            return;
+        }
+
+        let props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut gran = 0usize;
+        unsafe {
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut gran, &props, 1),
+                )
+                .unwrap();
+        }
+        let weights_bytes = gran.max(2 << 20);
+        let access = Access {
+            location: Location { kind: 1, device },
+            flags: 3,
+        };
+        let mut weights_va = 0u64;
+        unsafe {
+            driver
+                .check(
+                    "cuMemAddressReserve",
+                    (driver.reserve)(&mut weights_va, weights_bytes, gran, 0, 0),
+                )
+                .unwrap();
+            guard.weights_va = weights_va;
+            guard.weights_bytes = weights_bytes;
+            let mut physical = 0u64;
+            driver
+                .check(
+                    "cuMemCreate",
+                    (driver.physical_create)(&mut physical, weights_bytes, &props, 0),
+                )
+                .unwrap();
+            let mapped = (driver.map)(weights_va, weights_bytes, 0, physical, 0);
+            (driver.physical_release)(physical);
+            driver.check("cuMemMap", mapped).unwrap();
+            driver
+                .check(
+                    "cuMemSetAccess",
+                    (driver.access)(weights_va, weights_bytes, &access, 1),
+                )
+                .unwrap();
+        }
+
+        let marker_va = weights_va + (weights_bytes - 4096) as u64;
+        unsafe {
+            let mut graph = null_mut();
+            driver.check("cuGraphCreate", (driver.graph_create)(&mut graph, 0)).unwrap();
+            let mut node = null_mut();
+            let params = MemsetParams {
+                destination: marker_va,
+                pitch: 4096,
+                value: 0x3C,
+                element_size: 1,
+                width: 4096,
+                height: 1,
+            };
+            driver
+                .check(
+                    "cuGraphAddMemsetNode",
+                    (driver.graph_memset)(&mut node, graph, std::ptr::null(), 0, &params, context),
+                )
+                .unwrap();
+            let mut exec = null_mut();
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut exec, graph, 0),
+                )
+                .unwrap();
+            let _ = (driver.graph_destroy)(graph);
+            guard.graph_exec = exec;
+        }
+
+        let expected_weights: Vec<u8> = (0..weights_bytes)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        unsafe {
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2",
+                    (driver.upload)(weights_va, expected_weights.as_ptr().cast(), weights_bytes),
+                )
+                .unwrap();
+        }
+
+        let mut allocation_bases = HashMap::new();
+        allocation_bases.insert("weights".to_owned(), weights_va);
+        let mut active_mappings = HashMap::new();
+        active_mappings.insert("weights".to_owned(), vec![(weights_va, weights_bytes)]);
+        let vmm = Arc::new(Mutex::new(RankVmmState {
+            driver: Arc::clone(&driver),
+            context,
+            execution_context: context,
+            device,
+            rank: 0,
+            integrated,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: None,
+            async_transfers: Vec::new(),
+            wake_tuning_graphs: Vec::new(),
+            surviving_modules: HashMap::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations: vec![FixedVmmAllocation {
+                name: "weights".into(),
+                address: weights_va,
+                nbytes: weights_bytes,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            }],
+            shared_cache: None,
+            allocation_bases,
+            reload_plan: None,
+            active_mappings,
+            sleeping_level: None,
+            poisoned: false,
+            undrained_wake_work: false,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+            host_backups: Vec::new(),
+            tuning_backups: Vec::new(),
+        }));
+        guard.vmm = Some(Arc::clone(&vmm));
+        let controller = ModelSleepController::new(vec![Arc::downgrade(&vmm)]);
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, seed| vec![(seed & 0xff) as u8; (w * h * 3) as usize]),
+                    ))
+                },
+            )
+            .unwrap(),
+        );
+        runtime.attach_sleep_controller(controller);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+            let capabilities = Arc::new(runtime.capabilities().clone());
+            let response_model = runtime.config().model_id.clone();
+            let state = Arc::new(crate::server::test_pure_diffusion_http_state(
+                runtime.clone(),
+                capabilities,
+                response_model,
+                Some(Duration::from_millis(80)),
+                crate::execution::IdleSleepLevel::Auto,
+                true,
+                shutdown_tx.clone(),
+            ));
+            let idle_state = state.clone();
+            let idle_task = tokio::spawn(async move {
+                crate::server::idle_sleep_loop(idle_state, Duration::from_millis(80)).await;
+            });
+            let app = crate::server::router(state.clone(), &[], 1024 * 1024);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serving = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            // 1. Wait for automatic VMM idle sleep to reclaim physical GPU backing.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !runtime.sleep_status().is_sleeping && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let sleeping = runtime.sleep_status();
+            assert!(sleeping.is_sleeping, "pure-diffusion server must auto-sleep on idle");
+            assert_eq!(sleeping.level, Some(1));
+            assert_eq!(sleeping.reclaimed_bytes, weights_bytes as u64);
+
+            // 2. Arriving POST /v1/images/generations wakes VMM transparently and serves HTTP 200.
+            let body = r#"{"prompt":"wake test","size":"16x16","num_inference_steps":2,"seed":11}"#;
+            let mut stream_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /v1/images/generations HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream_tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream_tcp.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 200"), "unexpected response: {text}");
+            assert!(!runtime.sleep_status().is_sleeping);
+
+            let _ = shutdown_tx.send(true);
+            let _ = idle_task.await;
+            serving.abort();
+            let _ = serving.await;
+            let _ = AtomicBool::new(false);
+        });
+
+        // 3. Verify weights restored verbatim and pre-sleep CUgraphExec replays without recapture.
+        let mut actual_weights = vec![0u8; weights_bytes];
+        let mut marker_readback = vec![0u8; 4096];
+        unsafe {
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (driver.download)(
+                        actual_weights.as_mut_ptr().cast(),
+                        weights_va,
+                        weights_bytes,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphLaunch(post-auto-wake)",
+                    (driver.graph_launch)(guard.graph_exec, stream),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuStreamSynchronize(post-auto-wake)",
+                    (driver.stream_sync)(stream),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2(marker)",
+                    (driver.download)(marker_readback.as_mut_ptr().cast(), marker_va, 4096),
+                )
+                .unwrap();
+        }
+        assert_eq!(actual_weights, expected_weights);
+        assert_eq!(marker_readback, vec![0x3Cu8; 4096]);
+
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+        guard.cleanup_checked().unwrap();
+    }
+
+    #[test]
+    fn live_cuda_early_tuning_direct_dyn_smem_fallback_and_exclusive_module_l2_wake() {
+        use std::io::Write as _;
+        use crate::runtime_core::{
+            Memory, ResolvedAllocation, TuningReplayContext,
+            driver::{Access, CU_DEVICE_ATTRIBUTE_INTEGRATED},
+            execute_cold_wake_tuning_graph,
+            format::{CU_STREAM_MEM_OP_WRITE_VALUE_32, Function, Graph},
+            payload::DeviceLoadPlan,
+            protobuf::wire,
+        };
+
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let mut device = 0i32;
+        let mut context = null_mut();
+        let mut integrated_attr = 0i32;
+        let mut sm_count = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(INTEGRATED)",
+                    (driver.device_attribute)(
+                        &mut integrated_attr,
+                        CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                        device,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)",
+                    (driver.device_attribute)(&mut sm_count, 16, device),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+        }
+        let integrated = integrated_attr != 0;
+        let device_sms = sm_count.max(1) as u32;
+
+        // PTX module (tuning-exclusive, stateless) that reads a 32-bit raw weight from `src`,
+        // exercises the top word of a 64 KiB (> 48 KiB default) dynamic shared-memory window,
+        // writes `raw ^ 0xA5A51234` to `dst`, and writes terminal status `0` to `status`.
+        let ptx_module: Arc<[u8]> = Arc::from(
+            concat!(
+                ".version 8.0\n",
+                ".target sm_80\n",
+                ".address_size 64\n",
+                ".extern .shared .align 4 .b8 dyn_smem[];\n",
+                ".visible .entry repack_dyn_smem(\n",
+                "    .param .u64 p_src,\n",
+                "    .param .u64 p_dst,\n",
+                "    .param .u64 p_status\n",
+                ")\n",
+                "{\n",
+                "    .reg .u64 %rd<4>;\n",
+                "    .reg .u32 %r<4>;\n",
+                "    ld.param.u64 %rd0, [p_src];\n",
+                "    ld.param.u64 %rd1, [p_dst];\n",
+                "    ld.param.u64 %rd2, [p_status];\n",
+                "    ld.global.u32 %r0, [%rd0];\n",
+                "    xor.b32 %r1, %r0, 0xA5A51234;\n",
+                "    mov.u64 %rd3, dyn_smem;\n",
+                "    add.u64 %rd3, %rd3, 65532;\n",
+                "    st.shared.u32 [%rd3], %r1;\n",
+                "    bar.sync 0;\n",
+                "    ld.shared.u32 %r2, [%rd3];\n",
+                "    st.global.u32 [%rd1], %r2;\n",
+                "    mov.u32 %r3, 0;\n",
+                "    st.global.u32 [%rd2], %r3;\n",
+                "    ret;\n",
+                "}\n\0",
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+
+        let props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut gran = 0usize;
+        unsafe {
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut gran, &props, 1),
+                )
+                .unwrap();
+        }
+        let weights_bytes = gran.max(2 << 20);
+        let cache_bytes = weights_bytes;
+        let total_va = weights_bytes + cache_bytes;
+        let mut base_va = 0u64;
+        unsafe {
+            driver
+                .check(
+                    "cuMemAddressReserve",
+                    (driver.reserve)(&mut base_va, total_va, gran, 0, 0),
+                )
+                .unwrap();
+        }
+        let weights_va = base_va;
+        let cache_va = base_va + weights_bytes as u64;
+        let dst_offset = 4096usize;
+        let status_offset = 8192usize;
+        let marker_offset = 12288usize;
+        let dst_va = weights_va + dst_offset as u64;
+        let status_va = weights_va + status_offset as u64;
+        let marker_va = weights_va + marker_offset as u64;
+
+        let map_slab = |va: u64, nbytes: usize| unsafe {
+            let mut physical = 0u64;
+            driver
+                .check(
+                    "cuMemCreate(test)",
+                    (driver.physical_create)(&mut physical, nbytes, &props, 0),
+                )
+                .unwrap();
+            driver
+                .check("cuMemMap(test)", (driver.map)(va, nbytes, 0, physical, 0))
+                .unwrap();
+            driver
+                .check("cuMemRelease(test)", (driver.physical_release)(physical))
+                .unwrap();
+            let access = Access {
+                location: Location { kind: 1, device },
+                flags: 3,
+            };
+            driver
+                .check("cuMemSetAccess(test)", (driver.access)(va, nbytes, &access, 1))
+                .unwrap();
+            driver
+                .check("cuMemsetD8_v2(test)", (driver.zero)(va, 0, nbytes))
+                .unwrap();
+        };
+        map_slab(weights_va, weights_bytes);
+        map_slab(cache_va, cache_bytes);
+
+        let raw_word = 0x1122_3344u32;
+        let expected_repacked = raw_word ^ 0xA5A5_1234u32;
+
+        // Write a tiny local weight payload file for Level-2 direct-I/O reload.
+        let mut payload_bytes = vec![0u8; 4096];
+        payload_bytes[..4].copy_from_slice(&raw_word.to_le_bytes());
+        let reload_path = std::env::temp_dir().join(format!(
+            "flare_early_tuning_l2_test_{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut file = std::fs::File::create(&reload_path).unwrap();
+            file.write_all(&payload_bytes).unwrap();
+            file.sync_all().unwrap();
+        }
+        unsafe {
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2(seed_raw)",
+                    (driver.upload)(weights_va, raw_word.to_le_bytes().as_ptr().cast(), 4),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxSynchronize(seed_raw)", (driver.context_sync)())
+                .unwrap();
+        }
+
+        fn encode_record<M: prost::Message>(msg: &M, out: &mut Vec<u8>) {
+            let body = msg.encode_to_vec();
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+        }
+        let ptr_arg = |offset: u64| wire::Blob {
+            data: vec![0u8; 8],
+            relocations: vec![wire::Relocation {
+                offset: 0,
+                target: Some(wire::Reference {
+                    allocation: "weights".into(),
+                    offset,
+                }),
+                kind: 0,
+            }],
+        };
+        let kernel_node = wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![1, 1, 1],
+                block: vec![32, 1, 1],
+                // 64 KiB > 48 KiB default forces on-demand cuFuncSetAttribute(8, 65536).
+                shared: 65_536,
+                arguments: vec![
+                    ptr_arg(0),
+                    ptr_arg(dst_offset as u64),
+                    ptr_arg(status_offset as u64),
+                ],
+                attributes: vec![],
+                cooperative_grid_policy: 0,
+            })),
+        };
+
+        // 1. Direct-launch tuning graph (1 kernel node with 64 KiB dynamic shared memory).
+        let mut direct_bytes = Vec::new();
+        encode_record(&kernel_node, &mut direct_bytes);
+        let direct_cold_graph = ColdWakeTuningGraph {
+            name: "repack_direct".into(),
+            status_address: status_va,
+            graph_header: Graph {
+                name: "repack_direct".into(),
+                resource: "g_direct".into(),
+                node_count: 1,
+                edge_count: 0,
+                flags: 0,
+                functions: vec![0],
+                min_compute_sms: 1,
+                max_cluster_size: 0,
+            },
+            graph_bytes: direct_bytes,
+            functions: vec![Function {
+                id: 0,
+                module: "mod_exclusive_repack".into(),
+                symbol: "repack_dyn_smem".into(),
+                parameter_sizes: vec![8, 8, 8],
+                attributes: vec![],
+            }],
+            exclusive_modules: vec![("mod_exclusive_repack".into(), Arc::clone(&ptx_module))],
+        };
+
+        // 2. Fallback CUgraphExec tuning graph (kernel -> BatchMemOp Write32 marker).
+        let mut fallback_bytes = Vec::new();
+        encode_record(&kernel_node, &mut fallback_bytes);
+        let batch_marker_node = wire::Node {
+            operation: Some(wire::node::Operation::BatchMemOp(wire::BatchMemOp {
+                ops: vec![wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_WRITE_VALUE_32,
+                    address: Some(wire::Reference {
+                        allocation: "weights".into(),
+                        offset: marker_offset as u64,
+                    }),
+                    value: 0xCAFE_BABEu64,
+                    flags: 0,
+                }],
+                flags: 0,
+            })),
+        };
+        encode_record(&batch_marker_node, &mut fallback_bytes);
+        let edge_0_to_1 = wire::Edge {
+            source: 0,
+            destination: 1,
+            data: vec![0u8; 8],
+        };
+        encode_record(&edge_0_to_1, &mut fallback_bytes);
+        let fallback_cold_graph = ColdWakeTuningGraph {
+            name: "repack_fallback".into(),
+            status_address: status_va,
+            graph_header: Graph {
+                name: "repack_fallback".into(),
+                resource: "g_fallback".into(),
+                node_count: 2,
+                edge_count: 1,
+                flags: 0,
+                functions: vec![0],
+                min_compute_sms: 1,
+                max_cluster_size: 0,
+            },
+            graph_bytes: fallback_bytes,
+            functions: vec![Function {
+                id: 0,
+                module: "mod_exclusive_repack".into(),
+                symbol: "repack_dyn_smem".into(),
+                parameter_sizes: vec![8, 8, 8],
+                attributes: vec![],
+            }],
+            exclusive_modules: vec![("mod_exclusive_repack".into(), Arc::clone(&ptx_module))],
+        };
+
+        let reference_allocations = HashMap::from([(
+            "weights".to_string(),
+            ResolvedAllocation {
+                address: weights_va,
+                nbytes: weights_bytes,
+                memory: Memory::Device,
+            },
+        )]);
+        let empty_surviving: HashMap<String, Handle> = HashMap::new();
+        let read_u32 = |va: u64| -> u32 {
+            let mut buf = [0u8; 4];
+            unsafe {
+                driver.check("cuCtxSetCurrent", (driver.context_set)(context)).unwrap();
+                driver
+                    .check("cuMemcpyDtoH_v2", (driver.download)(buf.as_mut_ptr().cast(), va, 4))
+                    .unwrap();
+            }
+            u32::from_le_bytes(buf)
+        };
+
+        // Verify hoisted SM-bounds check rejects oversized `min_compute_sms` on the fallback path
+        // before touching GPU state.
+        let mut oversized_fallback = ColdWakeTuningGraph {
+            name: fallback_cold_graph.name.clone(),
+            status_address: fallback_cold_graph.status_address,
+            graph_header: fallback_cold_graph.graph_header.clone(),
+            graph_bytes: fallback_cold_graph.graph_bytes.clone(),
+            functions: fallback_cold_graph.functions.clone(),
+            exclusive_modules: fallback_cold_graph.exclusive_modules.clone(),
+        };
+        oversized_fallback.graph_header.min_compute_sms = device_sms + 100;
+        let sm_ctx = TuningReplayContext {
+            driver: &driver,
+            base_context: context,
+            execution_context: context,
+            rank: 0,
+            device_sms,
+            partition_cluster: None,
+            reference_allocations: &reference_allocations,
+            host_vmm: false,
+            surviving_modules: &empty_surviving,
+            deadline: Instant::now() + Duration::from_secs(30),
+            phase_label: "test-sm-bounds",
+            drain_timeout: Duration::from_secs(5),
+            load_exclusive_modules: true,
+        };
+        let sm_err = unsafe { execute_cold_wake_tuning_graph(&sm_ctx, &oversized_fallback) }
+            .expect_err("oversized min_compute_sms on fallback path must fail closed");
+        assert!(sm_err.drained);
+
+        // Run direct-launch path (64 KiB dyn shared mem raised on demand + exclusive module load/unload).
+        let direct_ctx = TuningReplayContext {
+            driver: &driver,
+            base_context: context,
+            execution_context: context,
+            rank: 0,
+            device_sms,
+            partition_cluster: None,
+            reference_allocations: &reference_allocations,
+            host_vmm: false,
+            surviving_modules: &empty_surviving,
+            deadline: Instant::now() + Duration::from_secs(30),
+            phase_label: "test-direct",
+            drain_timeout: Duration::from_secs(5),
+            load_exclusive_modules: true,
+        };
+        unsafe { execute_cold_wake_tuning_graph(&direct_ctx, &direct_cold_graph) }
+            .map_err(|e| e.error)
+            .expect("direct-launch 64 KiB dyn-smem tuning graph must succeed");
+        assert_eq!(read_u32(dst_va), expected_repacked);
+        assert_eq!(read_u32(status_va), 0);
+
+        // Zero dst/marker/status and exercise the fallback CUgraphExec path (`BatchMemOp`).
+        unsafe {
+            driver.check("cuMemsetD8_v2(reset)", (driver.zero)(dst_va, 0, 12288)).unwrap();
+            driver.check("cuCtxSynchronize(reset)", (driver.context_sync)()).unwrap();
+        }
+        let fallback_ctx = TuningReplayContext {
+            driver: &driver,
+            base_context: context,
+            execution_context: context,
+            rank: 0,
+            device_sms,
+            partition_cluster: None,
+            reference_allocations: &reference_allocations,
+            host_vmm: false,
+            surviving_modules: &empty_surviving,
+            deadline: Instant::now() + Duration::from_secs(30),
+            phase_label: "test-fallback",
+            drain_timeout: Duration::from_secs(5),
+            load_exclusive_modules: true,
+        };
+        unsafe { execute_cold_wake_tuning_graph(&fallback_ctx, &fallback_cold_graph) }
+            .map_err(|e| e.error)
+            .expect("fallback CUgraphExec 64 KiB dyn-smem + BatchMemOp graph must succeed");
+        assert_eq!(read_u32(dst_va), expected_repacked);
+        assert_eq!(read_u32(marker_va), 0xCAFE_BABE);
+        assert_eq!(read_u32(status_va), 0);
+
+        // Now run a full Level-2 VMM sleep + cold wake via `ModelSleepController` verifying that:
+        // 1. VMM weights & shared_cache are unmapped on Level-2 sleep,
+        // 2. On Level-2 wake, weights are zeroed + raw payload reloaded from disk,
+        // 3. `cold_wake` reloads the exclusive stateless cubin on demand and replays the 64 KiB
+        //    dynamic-shared-memory tuning graph BEFORE `shared_cache` is remapped, then unloads
+        //    the exclusive cubin again,
+        // 4. Post-wake device memory contains exact repacked output and status 0.
+        let mut active_mappings = HashMap::new();
+        active_mappings.insert("weights".to_string(), vec![(weights_va, weights_bytes)]);
+        active_mappings.insert("shared_cache".to_string(), vec![(cache_va, cache_bytes)]);
+        let mut allocation_bases = HashMap::new();
+        allocation_bases.insert("weights".to_string(), weights_va);
+        allocation_bases.insert("shared_cache".to_string(), cache_va);
+
+        // Seed a deferred tuning word at `dst_va + 4` that overlaps an 8-byte early output span
+        // `(dst_va, 8)` so Level-2 sleep/wake and L1->L2 downgrade both verify producer-tagged
+        // ordering (`early` replay -> `deferred` restore) under byte-range overlap on real GPU memory.
+        let overlap_deferred_word: u32 = 0x5566_7788;
+        unsafe {
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2(overlap_deferred)",
+                    (driver.upload)(
+                        dst_va + 4,
+                        (&overlap_deferred_word as *const u32).cast(),
+                        std::mem::size_of::<u32>(),
+                    ),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxSynchronize(overlap_deferred)", (driver.context_sync)())
+                .unwrap();
+        }
+
+        let reload_file = Arc::new(std::fs::File::open(&reload_path).unwrap());
+        let device_plan = DeviceLoadPlan::single_contiguous_for_test(reload_file, weights_va, 4096);
+        let reload_plan = DeviceReloadPlan {
+            source_path: reload_path.clone(),
+            device_plan,
+            relocations: Vec::new(),
+            capacity_target: None,
+            tuning_output_spans: vec![
+                TuningOutputSpan {
+                    address: dst_va,
+                    nbytes: 8,
+                    replayed_on_cold_wake: true,
+                },
+                // Contained overlapping deferred output inside `(dst_va, 8)` plus a separate
+                // deferred output at `marker_va`: both must survive Level-2 sleep and L1->L2
+                // downgrade and be restored after `repack_direct` replays on Level-2 wake.
+                TuningOutputSpan {
+                    address: dst_va + 4,
+                    nbytes: 4,
+                    replayed_on_cold_wake: false,
+                },
+                TuningOutputSpan {
+                    address: marker_va,
+                    nbytes: 4,
+                    replayed_on_cold_wake: false,
+                },
+            ],
+            cold_wake: Some(ColdWakeReplayPlan {
+                graphs: vec![direct_cold_graph],
+                reference_allocations,
+                host_vmm: false,
+                compute_partition: None,
+                device_sms,
+            }),
+        };
+        let state = RankVmmState {
+            driver: Arc::clone(&driver),
+            context,
+            execution_context: context,
+            device,
+            rank: 0,
+            integrated,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: None,
+            async_transfers: Vec::new(),
+            wake_tuning_graphs: Vec::new(),
+            surviving_modules: HashMap::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations: vec![FixedVmmAllocation {
+                name: "weights".into(),
+                address: weights_va,
+                nbytes: weights_bytes,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: true,
+            }],
+            shared_cache: Some(SharedCachePlan {
+                chunks: vec![crate::runtime_core::cache_memory::PhysicalChunkPlan {
+                    bytes: cache_bytes as u64,
+                    tier: ChunkTier::Device,
+                    mappings: vec![("shared_cache".into(), cache_va, cache_bytes as u64)],
+                    shared_host_group: None,
+                    read_only: false,
+                }],
+                allocation_names: vec!["shared_cache".into()],
+                zero_ranges: vec![(cache_va, cache_bytes)],
+                host_location: None,
+                shared_host_kv: None,
+            }),
+            allocation_bases,
+            active_mappings,
+            reload_plan: Some(reload_plan),
+            sleeping_level: None,
+            host_backups: Vec::new(),
+            tuning_backups: Vec::new(),
+            host_backup_bytes: 0,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            poisoned: false,
+            undrained_wake_work: false,
+        };
+        let state_arc = Arc::new(Mutex::new(state));
+        let controller = ModelSleepController::new(vec![Arc::downgrade(&state_arc)]);
+
+        let l2_sleep = controller.sleep(SleepLevel::Level2).unwrap();
+        assert_eq!(l2_sleep.level, 2);
+        assert_eq!(l2_sleep.host_backup_bytes, 0);
+        assert_eq!(l2_sleep.reclaimed_bytes, (weights_bytes + cache_bytes) as u64);
+
+        let l2_wake = controller.wake().unwrap();
+        assert_eq!(l2_wake.restored_bytes, (weights_bytes + cache_bytes) as u64);
+        assert_eq!(read_u32(weights_va), raw_word);
+        assert_eq!(read_u32(dst_va), expected_repacked);
+        assert_eq!(read_u32(dst_va + 4), overlap_deferred_word);
+        assert_eq!(read_u32(marker_va), 0xCAFE_BABE);
+        assert_eq!(read_u32(status_va), 0);
+
+        // Also exercise Level-1 sleep -> Level-2 downgrade -> Level-2 cold wake on the same
+        // overlapping early + deferred spans.
+        let l1_sleep = controller.sleep(SleepLevel::Level1).unwrap();
+        assert_eq!(l1_sleep.level, 1);
+        assert_eq!(l1_sleep.host_backup_bytes, weights_bytes as u64);
+        let l1_to_l2 = controller.sleep(SleepLevel::Level2).unwrap();
+        assert_eq!(l1_to_l2.level, 2);
+        assert_eq!(l1_to_l2.host_backup_bytes, 0);
+        let l2_wake_after_downgrade = controller.wake().unwrap();
+        assert_eq!(
+            l2_wake_after_downgrade.restored_bytes,
+            (weights_bytes + cache_bytes) as u64
+        );
+        assert_eq!(read_u32(weights_va), raw_word);
+        assert_eq!(read_u32(dst_va), expected_repacked);
+        assert_eq!(read_u32(dst_va + 4), overlap_deferred_word);
+        assert_eq!(read_u32(marker_va), 0xCAFE_BABE);
+        assert_eq!(read_u32(status_va), 0);
+
+        // Clean up VMM mappings, VA reservation, temp payload file, and CUDA context.
+        let remaining = state_arc.lock().unwrap().take_teardown_mappings();
+        unsafe {
+            driver.check("cuCtxSetCurrent", (driver.context_set)(context)).unwrap();
+            for (addr, len) in remaining {
+                let _ = (driver.unmap)(addr, len);
+            }
+            let _ = (driver.release_address)(base_va, total_va);
+            let _ = (driver.context_destroy)(context);
+        }
+        let _ = std::fs::remove_file(&reload_path);
     }
 }

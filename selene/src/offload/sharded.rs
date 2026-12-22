@@ -22,7 +22,6 @@
 use super::{Prepared, Shared};
 use crate::{
     PrefixKey, Result,
-    disk::DiskThread,
     disk_store::{DiskTransport, Staged, readable_records},
     geometry::invalid,
     record,
@@ -496,11 +495,11 @@ pub fn join_peer(
         .as_ref()
         .ok_or_else(|| invalid("a peer's prefix record service needs an intake pool"))?;
     let transfers = factory.mapped(&prepared.contexts, prepared.geometry.clone(), pool)?;
-    let staged = Staged::new(
+    let staged = Staged::start(
         prepared.memory_pool.take(),
         transfers,
-        DiskThread::start("flare-offload-disk")?,
-    );
+        "flare-offload-disk",
+    )?;
     let readable = readable_records(&mut prepared.scanned, || staged.codec_receive_profiles());
     link.send(&summary(readable)?)?;
     let agreed = decode_agreed(&link.expect(AGREED, REPLY_TIMEOUT)?)?;

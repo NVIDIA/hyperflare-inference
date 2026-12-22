@@ -31,12 +31,15 @@ use crate::{
 
 use super::{
     DeviceCapability, KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit,
+    cache_memory::alias_plane,
     format::invalid,
     memory::{
         EngramHostPlan, HEADROOM_BYTES, KvPlaneBounds, MemorySnapshot, MinCacheRequirement,
-        PrefixCachePlan, async_transfer_device_reserve_from_specs, integrated_offload_host_budget,
-        limited_budget, max_sequence_pages, min_cache_requirement, plan_engram_host_memory,
-        plan_prefix_cache_overhead, pre_context_overhead_bytes, size_device_pool_step,
+        PrefixCachePlan, ReplicationAllocation, ReplicationRegion,
+        async_transfer_device_reserve_from_specs, integrated_offload_host_budget, limited_budget,
+        max_sequence_pages, min_cache_requirement,
+        plan_prefix_cache_overhead, pre_context_overhead_bytes, replicated_kv_planes,
+        size_device_pool_step,
     },
     protobuf::wire as rwire,
 };
@@ -124,6 +127,9 @@ pub struct DeploymentCapabilities {
     /// Scheduler tokens per page, including all shards of a sequence-parallel KV page.
     pub logical_page_tokens: u64,
     pub reserve_bytes: u64,
+    /// Additional transient VRAM headroom reserved for hardware video decode/encode sessions
+    /// (NVDEC / NVENC) declared by the model contract.
+    pub transient_video_headroom_bytes: u64,
     pub engram: EngramMemoryProfile,
     pub input_window_bytes: u64,
     pub source_window_bytes: u64,
@@ -387,6 +393,43 @@ impl DeploymentCapabilities {
         #[cfg(not(feature = "images"))]
         let source_window_bytes = 0u64;
 
+        let replication_ranks: Vec<_> = ranks
+            .iter()
+            .map(|rank| {
+                let allocations = rank
+                    .allocations
+                    .iter()
+                    .map(|alloc| ReplicationAllocation {
+                        name: &alloc.name,
+                        device: alloc.memory == rwire::Memory::Device as i32,
+                        alignment: alloc.alignment,
+                        sizing: alloc.sizing.as_ref(),
+                    })
+                    .collect();
+                (allocations, rank.execution.as_ref())
+            })
+            .collect();
+        let replication_regions: Vec<_> = model_contract
+            .and_then(|m| m.cache.as_ref())
+            .map_or(&[][..], |cache| cache.regions.as_slice())
+            .iter()
+            .filter_map(|region| {
+                let storage = region.storage.as_ref()?;
+                Some(ReplicationRegion {
+                    buffer: &storage.buffer,
+                    offset: storage.offset,
+                    stride: storage.stride,
+                    nbytes: storage.nbytes,
+                    paged_replicated: region.replicated
+                        && matches!(
+                            rwire::HistoryKind::try_from(region.kind),
+                            Ok(rwire::HistoryKind::PagedKeyValue | rwire::HistoryKind::PagedLatent)
+                        ),
+                })
+            })
+            .collect();
+        let replicated_planes = replicated_kv_planes(&replication_ranks, &replication_regions);
+
         let mut has_device_pool = false;
         let mut has_async_transfers = false;
         let mut has_external_extents = false;
@@ -433,6 +476,7 @@ impl DeploymentCapabilities {
                                 alignment: alloc.alignment.max(1),
                                 maximum: sizing.maximum,
                                 pin_in_device: sizing.pin_in_device,
+                                replicated: replicated_planes.contains(&alloc.name),
                             });
                         }
                         Ok(rwire::Capacity::StateRows) => {
@@ -549,6 +593,24 @@ impl DeploymentCapabilities {
 
         let engram = extract_engram_profile(deployment.engram.as_ref(), ranks, &mut rank_profiles)?;
 
+        let mut transient_video_headroom_bytes = 0u64;
+        if model_graphs.iter().any(|g| {
+            g.outputs
+                .iter()
+                .any(|o| o.kind == rwire::OutputKind::VideoNv12U8 as i32)
+        }) {
+            transient_video_headroom_bytes = transient_video_headroom_bytes
+                .saturating_add(super::memory::NVENC_TRANSIENT_HEADROOM_BYTES);
+        }
+        if model_contract
+            .and_then(|m| m.frontend.as_ref())
+            .and_then(|f| f.image_tokens.as_ref())
+            .is_some_and(|t| t.video_feature_token.is_some())
+        {
+            transient_video_headroom_bytes = transient_video_headroom_bytes
+                .saturating_add(super::memory::NVDEC_TRANSIENT_HEADROOM_BYTES);
+        }
+
         let tensor_parallel = if deployment.tensor_parallel == 0 {
             ranks.len() as u32
         } else {
@@ -578,6 +640,7 @@ impl DeploymentCapabilities {
             page_tokens,
             logical_page_tokens,
             reserve_bytes,
+            transient_video_headroom_bytes,
             engram,
             input_window_bytes,
             source_window_bytes,
@@ -668,6 +731,15 @@ impl DeploymentCapabilities {
                 self.deployment_id
             ));
         }
+        if options.embedding_table_share_directory.is_some()
+            && !self.engram.has_tables
+            && !options.embedding_table_share_from_config
+        {
+            return Err(format!(
+                "{}: no embedding table catalog for --embedding-table-share-directory",
+                self.deployment_id
+            ));
+        }
         if options.embedding_table_resident_scales == Some(true) {
             if !self.engram.has_tables {
                 return Err(format!(
@@ -691,7 +763,7 @@ impl DeploymentCapabilities {
                     self.deployment_id
                 ));
             }
-            if options.kv_cache_limit != super::KvCacheLimit::Memory {
+            if options.kv_cache_limit != super::KvCacheLimit::Auto {
                 return Err(format!(
                     "{}: does not support --kv-cache-limit without a KV cache",
                     self.deployment_id
@@ -728,7 +800,9 @@ impl DeploymentCapabilities {
     /// Default serving headroom reserved beyond fixed allocations, minimum pools, and minimum
     /// caches when no explicit `--memory-limit` overrides it. Matches `memory.rs::headroom`.
     pub fn serving_headroom_bytes(&self) -> u64 {
-        self.reserve_bytes.saturating_add(HEADROOM_BYTES)
+        self.reserve_bytes
+            .saturating_add(HEADROOM_BYTES)
+            .saturating_add(self.transient_video_headroom_bytes)
     }
 
     /// Minimum aligned `Capacity::DEVICE_POOL` bytes required on `rank`.
@@ -813,14 +887,20 @@ impl DeploymentCapabilities {
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
-        plan_engram_host_memory(
+        // When `--embedding-table-storage` is `auto` (`None`), feasibility checks only mandatory
+        // staging overhead because automatic tiering gracefully degrades down to uncached disk
+        // when host or unified memory is tight.
+        let auto_budget = options.embedding_table_storage.is_none().then_some(0);
+        super::memory::plan_engram_host_memory_with_budget(
             self.engram.has_tables,
             self.engram.has_scale_planes,
             weight_bytes,
             scale_bytes,
+            0,
             staging_bytes,
             prefetch_queue_bytes,
             integrated,
+            auto_budget,
             options,
         )
     }
@@ -984,7 +1064,7 @@ impl DeploymentCapabilities {
                 .saturating_add(total_fixed_mapped_host_bytes.div_ceil(512))
         };
         let min_pools = Self::min_device_pool_bytes(rank)?;
-        let cache = self.min_cache_requirement(rank, options, preferred_tokens)?;
+        let cache = self.min_cache_requirement(rank, integrated, options, preferred_tokens)?;
         let min_cache = cache.total_bytes()?;
         let async_budget = if integrated {
             async_transfer_device_reserve_from_specs(
@@ -1055,6 +1135,7 @@ impl DeploymentCapabilities {
     fn min_cache_requirement(
         &self,
         rank: &RankMemoryProfile,
+        integrated: bool,
         options: &LoadOptions,
         preferred_tokens: Option<u64>,
     ) -> Result<MinCacheRequirement> {
@@ -1073,6 +1154,7 @@ impl DeploymentCapabilities {
         };
         min_cache_requirement(
             options.kv_cache_limit,
+            integrated,
             self.max_sequence_tokens,
             active,
             rows_per_request,
@@ -1413,6 +1495,11 @@ struct RankMinimums {
 #[derive(Clone, Copy, Debug)]
 struct KvTargetBytes {
     pinned: u64,
+    /// Bytes of replicated planes, whose host-VMM tier one physical allocation backs for
+    /// every local rank unless continuation snapshot rows alias it.
+    replicated: u64,
+    /// Bytes of replicated planes that continuation snapshot rows can alias.
+    replicated_aliasable: u64,
     total: u64,
 }
 
@@ -1430,8 +1517,17 @@ fn target_kv_bytes_for_tokens(
     target_tokens: NonZeroU64,
 ) -> Result<KvTargetBytes> {
     let target_pages = target_tokens.get().div_ceil(page_tokens.max(1));
+    let largest = rank.kv_planes.iter().map(|p| p.unit_bytes).max().unwrap_or(0);
+    let largest_count = rank
+        .kv_planes
+        .iter()
+        .filter(|p| p.unit_bytes == largest)
+        .count() as u64;
+    let page_bytes: u64 = rank.kv_planes.iter().map(|p| p.unit_bytes).sum();
     let mut pinned = 0u64;
     let mut spillable = 0u64;
+    let mut replicated = 0u64;
+    let mut replicated_aliasable = 0u64;
     for plane in &rank.kv_planes {
         let need = kv_plane_bytes(plane, target_pages)?;
         let bucket = if plane.pin_in_device {
@@ -1442,11 +1538,47 @@ fn target_kv_bytes_for_tokens(
         *bucket = bucket
             .checked_add(need)
             .ok_or_else(|| invalid("KV cache target overflows address space"))?;
+        if plane.replicated && !plane.pin_in_device {
+            replicated = replicated
+                .checked_add(need)
+                .ok_or_else(|| invalid("KV cache target overflows address space"))?;
+            if rank.state_row_unit_bytes > 0
+                && alias_plane(
+                    plane.unit_bytes,
+                    largest,
+                    largest_count,
+                    rank.state_row_unit_bytes,
+                    page_bytes,
+                    rank.state_row_alignment.max(1),
+                )
+            {
+                replicated_aliasable = replicated_aliasable
+                    .checked_add(need)
+                    .ok_or_else(|| invalid("KV cache target overflows address space"))?;
+            }
+        }
     }
     let total = pinned
         .checked_add(spillable)
         .ok_or_else(|| invalid("KV cache target overflows address space"))?;
-    Ok(KvTargetBytes { pinned, total })
+    Ok(KvTargetBytes {
+        pinned,
+        replicated,
+        replicated_aliasable,
+        total,
+    })
+}
+
+/// Largest KV byte span that continuation snapshot rows above `execution_rows` alias on
+/// `rank`, as cache layout maps rows onto KV planes.
+fn snapshot_alias_bytes(rank: &RankMemoryProfile, execution_rows: u64) -> Result<u64> {
+    let alignment = rank.state_row_alignment.max(1);
+    let aligned_rows = |rows: u64| {
+        rows.checked_mul(rank.state_row_unit_bytes)
+            .and_then(|n| n.checked_next_multiple_of(alignment))
+            .ok_or_else(|| invalid("continuation row extent overflows address space"))
+    };
+    Ok(aligned_rows(rank.state_row_maximum)?.saturating_sub(aligned_rows(execution_rows)?))
 }
 
 impl RankMinimums {
@@ -1619,13 +1751,14 @@ fn check_deployment_feasibility(
         };
         let ceiling_pages = match options.kv_cache_limit {
             KvCacheLimit::Memory => None,
+            KvCacheLimit::Auto if !any_integrated => None,
             KvCacheLimit::Tokens(tokens) => Some(tokens.get() / logical_page_tokens),
             KvCacheLimit::Context => Some(
                 cap.max_sequence_tokens
                     .div_ceil(logical_page_tokens)
                     .saturating_add(draft_page_offset.saturating_mul(active)),
             ),
-            KvCacheLimit::Concurrency => Some(
+            KvCacheLimit::Concurrency | KvCacheLimit::Auto => Some(
                 cap.max_sequence_tokens
                     .div_ceil(logical_page_tokens)
                     .saturating_mul(active)
@@ -1867,7 +2000,7 @@ fn check_deployment_feasibility(
         if dev.integrated {
             continue;
         }
-        let cache = match cap.min_cache_requirement(rank, options, preferred_tokens) {
+        let cache = match cap.min_cache_requirement(rank, false, options, preferred_tokens) {
             Ok(cache) => cache,
             Err(err) => {
                 return Ok(Feasibility::Infeasible {
@@ -1937,6 +2070,10 @@ fn check_deployment_feasibility(
         total: host_ram.total,
     };
     let pinned_host_for_pt = total_fixed_mapped_host.saturating_add(engram_plan.staging_bytes);
+    // Host RAM for `--kv-cache-extend <TOKENS>` KV bytes beyond each rank's VRAM: rank-private
+    // planes count on every local rank, replicated planes once for the whole host.
+    let mut kv_host_private = 0u64;
+    let mut kv_host_replicated = 0u64;
 
     // Per-rank feasibility for discrete GPUs.
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
@@ -2074,23 +2211,41 @@ fn check_deployment_feasibility(
                     ),
                 });
             }
-            if host_ram.total > 0 {
-                let host_per_rank = host_ram
-                    .free
-                    .saturating_sub(total_host_required)
-                    / (discrete_ranks.max(1) as u64);
-                if max_vram_for_kv.saturating_add(host_per_rank) < target_kv.total {
-                    return Ok(Feasibility::Infeasible {
-                        scope: InfeasibilityScope::Host,
-                        reason: format!(
-                            "rank {} --kv-cache-extend {target_tokens} needs {} KV backing > {} combined VRAM + host RAM",
-                            rank.rank,
-                            format_gib(target_kv.total),
-                            format_gib(max_vram_for_kv.saturating_add(host_per_rank)),
-                        ),
-                    });
+            // Device pages hold every plane alike, so replicated planes spill in proportion
+            // to their share of the spillable bytes.
+            let spill = target_kv.total.saturating_sub(max_vram_for_kv);
+            let spillable = target_kv.total - target_kv.pinned;
+            let spill_share = |bytes: u64| {
+                if spill == 0 {
+                    0
+                } else {
+                    (u128::from(spill) * u128::from(bytes) / u128::from(spillable)) as u64
                 }
-            }
+            };
+            // Snapshot rows alias the highest pages of eligible planes, which spill first, and
+            // loading keeps snapshot-aliased host chunks per rank. Charging the whole alias
+            // span to replicated planes bounds per-rank host bytes from above.
+            let snapshot_aliased = spill_share(target_kv.replicated_aliasable)
+                .min(snapshot_alias_bytes(rank, mins.execution_rows)?);
+            let shared_spill = spill_share(target_kv.replicated) - snapshot_aliased;
+            kv_host_private = kv_host_private.saturating_add(spill - shared_spill);
+            kv_host_replicated = kv_host_replicated.max(shared_spill);
+        }
+    }
+    if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
+        && host_ram.total > 0
+    {
+        let host_needed = kv_host_private.saturating_add(kv_host_replicated);
+        let host_available = host_ram.free.saturating_sub(total_host_required);
+        if host_needed > host_available {
+            return Ok(Feasibility::Infeasible {
+                scope: InfeasibilityScope::Host,
+                reason: format!(
+                    "{host_prefix}--kv-cache-extend {target_tokens} needs {} host RAM for KV beyond VRAM > {} available; combined VRAM + host RAM cannot back the target",
+                    format_gib(host_needed),
+                    format_gib(host_available),
+                ),
+            });
         }
     }
     Ok(Feasibility::Feasible)
@@ -2099,6 +2254,7 @@ fn check_deployment_feasibility(
 fn select_from_matching<'a>(
     mut matching: Vec<&'a DeploymentCapabilities>,
     target_arch: Option<[i32; 2]>,
+    allow_multi_tp: bool,
     options: &LoadOptions,
     target_label: &str,
     mut check: impl FnMut(&DeploymentCapabilities, &LoadOptions, Option<u64>) -> Result<Option<String>>,
@@ -2118,10 +2274,15 @@ fn select_from_matching<'a>(
     // caller did not specify one and provided no device count to resolve it.
     let distinct_tps: std::collections::BTreeSet<u32> =
         matching.iter().map(|c| c.tensor_parallel).collect();
-    if distinct_tps.len() > 1 {
+    if !allow_multi_tp && distinct_tps.len() > 1 {
         let available: Vec<u32> = distinct_tps.into_iter().collect();
+        let hint = if matching.iter().all(|c| c.cluster_world.is_some()) {
+            "--tensor-parallel, --hosts, or --deployment"
+        } else {
+            "--tensor-parallel or --gpus"
+        };
         return Err(invalid(format!(
-            "core holds deployments for multiple tensor-parallel sizes {available:?}; select one with --tensor-parallel or --gpus"
+            "core holds deployments for multiple tensor-parallel sizes {available:?}; select one with {hint}"
         )));
     }
 
@@ -2199,8 +2360,22 @@ fn select_from_matching<'a>(
         )));
     }
 
-    // Within the same cache and concurrency fit, prefer the most resident deployment.
-    feasible.sort_by_key(|&(reduced, misses_target, cap)| (reduced, misses_target, cap.structural_rank()));
+    // Within the same cache and concurrency fit, prefer resident deployments before offloaded
+    // deployments, then the widest feasible tensor-parallel size, broken deterministically by
+    // `deployment_id`.
+    feasible.sort_by_key(|&(reduced, misses_target, cap)| {
+        let (ext, async_t, pool_dev, mapped, id) = cap.structural_rank();
+        (
+            reduced,
+            misses_target,
+            ext,
+            async_t,
+            pool_dev,
+            mapped,
+            std::cmp::Reverse(cap.tensor_parallel),
+            id,
+        )
+    });
     let chosen = feasible[0].2;
     let mut summary = format!("{} ({})", chosen.deployment_id, chosen.mode_label());
     if !mem_rejections.is_empty() {
@@ -2227,23 +2402,37 @@ pub fn select_deployment(
         return Err(invalid("core holds no prepared deployment"));
     }
 
-    let effective_tp = requested_tp.or_else(|| {
-        if !selection.devices.is_empty() && requested_rank.is_none() {
-            let distinct_tps: std::collections::BTreeSet<u32> =
-                candidates.iter().map(|c| c.tensor_parallel).collect();
-            if distinct_tps.len() == 1 {
-                distinct_tps.into_iter().next()
-            } else {
-                Some(selection.devices.len() as u32)
-            }
-        } else {
-            None
-        }
-    });
+    let auto_local =
+        requested_tp.is_none() && requested_rank.is_none() && !selection.devices.is_empty();
+    let prefer_multi_host = selection.options.cluster_rank.is_some();
 
-    let matching: Vec<&DeploymentCapabilities> = candidates
+    let mut matching: Vec<&DeploymentCapabilities> = candidates
         .iter()
-        .filter(|c| effective_tp.is_none_or(|tp| c.tensor_parallel == tp))
+        .filter(|c| {
+            if let Some(tp) = requested_tp {
+                c.tensor_parallel == tp
+            } else if auto_local {
+                // Multi-host deployments run one rank per host; single-host deployments run all
+                // tensor-parallel ranks on the local host.
+                let local_ranks_needed = if c.cluster_world.is_some() {
+                    1
+                } else {
+                    c.tensor_parallel as usize
+                };
+                let compatible_count = selection
+                    .devices
+                    .iter()
+                    .filter(|d| d.architecture == c.architecture)
+                    .count();
+                if compatible_count > 0 {
+                    local_ranks_needed <= compatible_count
+                } else {
+                    local_ranks_needed <= selection.devices.len()
+                }
+            } else {
+                true
+            }
+        })
         .filter(|c| {
             requested_rank.is_none_or(|rank| c.ranks.iter().any(|r| r.rank == rank))
         })
@@ -2251,26 +2440,98 @@ pub fn select_deployment(
 
     if matching.is_empty() {
         let available: Vec<u32> = candidates.iter().map(|c| c.tensor_parallel).collect();
-        return Err(invalid(match effective_tp {
+        return Err(invalid(match requested_tp {
             Some(tp) => format!(
                 "core has no tensor-parallel size {tp} deployment (available: {available:?})"
             ),
-            None => format!("core has no matching deployment (available TP sizes: {available:?})"),
+            None => format!(
+                "core has no matching deployment for {} GPU(s) (available TP sizes: {available:?})",
+                selection.devices.len()
+            ),
         }));
     }
+
+    // On heterogeneous multi-architecture hosts, prefer a visible device whose architecture has a
+    // candidate matching the launch topology before falling back to any matching architecture.
+    let preferred_topology = |c: &DeploymentCapabilities| {
+        if prefer_multi_host {
+            c.cluster_world.is_some()
+        } else {
+            c.cluster_world.is_none()
+        }
+    };
+    let target_arch = selection
+        .devices
+        .iter()
+        .find(|d| {
+            matching
+                .iter()
+                .copied()
+                .any(|c| preferred_topology(c) && c.architecture == d.architecture)
+        })
+        .or_else(|| {
+            selection
+                .devices
+                .iter()
+                .find(|d| matching.iter().any(|c| c.architecture == d.architecture))
+        })
+        .or_else(|| selection.devices.first())
+        .map(|d| d.architecture);
+    if let Some(arch) = target_arch {
+        let arch_matching: Vec<&DeploymentCapabilities> = matching
+            .iter()
+            .copied()
+            .filter(|c| c.architecture == arch)
+            .collect();
+        if !arch_matching.is_empty() {
+            matching = arch_matching;
+        }
+    }
+
+    // When a core bundles both single-host and multi-host deployments for the target architecture,
+    // keep the topology matching the launch context so standalone runs do not pick a multi-host
+    // deployment and multi-host runs do not pick a single-host deployment.
+    let has_single_host = matching.iter().any(|c| c.cluster_world.is_none());
+    let has_multi_host = matching.iter().any(|c| c.cluster_world.is_some());
+    if has_single_host && has_multi_host {
+        matching.retain(|c| preferred_topology(c));
+    }
+
+    // Local GPU count disambiguates distinct TP sizes only for single-host deployments.
+    // Multi-host deployments all require one local GPU per host, so distinct cluster world sizes
+    // remain ambiguous unless the caller specifies `--tensor-parallel`, `--hosts`, or
+    // `--deployment`.
+    let allow_multi_tp = auto_local && matching.iter().all(|c| c.cluster_world.is_none());
 
     let host_ram = selection
         .host_ram
         .unwrap_or_else(|| super::memory::host_ram_bytes().unwrap_or_default());
     select_from_matching(
         matching,
-        selection.devices.first().map(|d| d.architecture),
+        target_arch,
+        allow_multi_tp,
         &selection.options,
         "target GPU memory",
         |cand, trial, preferred_tokens| {
+            let compatible_devices: Vec<DeviceCapability>;
+            let devices = if auto_local {
+                compatible_devices = selection
+                    .devices
+                    .iter()
+                    .copied()
+                    .filter(|d| d.architecture == cand.architecture)
+                    .collect();
+                if compatible_devices.is_empty() {
+                    selection.devices.as_slice()
+                } else {
+                    compatible_devices.as_slice()
+                }
+            } else {
+                selection.devices.as_slice()
+            };
             match check_deployment_feasibility(
                 cand,
-                &selection.devices,
+                devices,
                 host_ram,
                 requested_rank,
                 trial,
@@ -2319,6 +2580,7 @@ pub fn select_cluster_deployment(
     select_from_matching(
         matching,
         ranks.iter().find_map(|r| r.device.map(|d| d.architecture)),
+        false,
         options,
         "cluster GPU memory",
         |cand, trial, preferred_tokens| {
@@ -2379,6 +2641,7 @@ mod tests {
             page_tokens: 64,
             logical_page_tokens: 64,
             reserve_bytes: 2 * GIB,
+            transient_video_headroom_bytes: 0,
             engram: EngramMemoryProfile::default(),
             input_window_bytes: 0,
             source_window_bytes: 0,
@@ -2396,6 +2659,7 @@ mod tests {
                     alignment: 2 * MIB,
                     maximum: 65536,
                     pin_in_device: false,
+                    replicated: false,
                 }],
                 state_row_name: "state_pool".into(),
                 state_row_unit_bytes: 4 * MIB,
@@ -2433,6 +2697,7 @@ mod tests {
             page_tokens: 64,
             logical_page_tokens: 64,
             reserve_bytes: 2 * GIB,
+            transient_video_headroom_bytes: 0,
             engram: EngramMemoryProfile::default(),
             input_window_bytes: 0,
             source_window_bytes: 0,
@@ -2454,6 +2719,7 @@ mod tests {
                     alignment: 2 * MIB,
                     maximum: 65536,
                     pin_in_device: false,
+                    replicated: false,
                 }],
                 state_row_name: "state_pool".into(),
                 state_row_unit_bytes: 4 * MIB,
@@ -2706,6 +2972,171 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err_tiny.contains("gb202-tp1-fixed") && err_tiny.contains("gb202-tp1-pooled"), "{err_tiny}");
+    }
+
+    #[test]
+    fn kv_cache_extend_host_check_counts_replicated_planes_once_across_local_ranks() {
+        let mut cap = qwen38_resident(0);
+        cap.deployment_id = "gb202-tp2-replicated".into();
+        cap.tensor_parallel = 2;
+        cap.page_tokens = 128;
+        cap.logical_page_tokens = 128;
+        cap.max_sequence_tokens = 1_048_576;
+        cap.max_active = 4;
+        cap.ranks[0].fixed_device_bytes = 20 * GIB;
+        cap.ranks[0].fixed_mapped_host_bytes = 0;
+        cap.ranks[0].state_row_unit_bytes = 256 * MIB;
+        cap.ranks[0].state_row_alignment = 2 * MIB;
+        cap.ranks[0].state_row_maximum = 64;
+        cap.ranks[0].kv_planes = vec![KvPlaneBounds {
+            name: "latent".into(),
+            unit_bytes: 16 * MIB,
+            alignment: 2 * MIB,
+            maximum: 8192,
+            pin_in_device: false,
+            replicated: true,
+        }];
+        let mut peer = cap.ranks[0].clone();
+        peer.rank = 1;
+        cap.ranks.push(peer);
+        let gpu = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 30 * GIB,
+                total: 32 * GIB,
+            },
+            multi_processor_count: Some(96),
+        };
+        // 64k tokens = 512 pages * 16 MiB = 8 GiB of latent KV per rank, more than either
+        // rank's VRAM holds, so each rank spills the same bytes into host RAM.
+        let options = LoadOptions {
+            kv_cache_limit: KvCacheLimit::Memory,
+            kv_cache_extend: KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
+            max_concurrency: Some(4),
+            ..LoadOptions::default()
+        };
+        let host = ram(3 * GIB, 8 * GIB);
+        let host_rejected = |res: Feasibility| {
+            matches!(
+                res,
+                Feasibility::Infeasible {
+                    scope: InfeasibilityScope::Host,
+                    ref reason,
+                } if reason.contains("combined VRAM + host RAM")
+            )
+        };
+        // Two snapshot rows above the execution rows alias 512 MiB of each rank's spill, which
+        // stays per rank; the rest of both ranks' identical bytes shares one host allocation.
+        let execution_rows = cap
+            .min_cache_requirement(&cap.ranks[0], false, &options, None)
+            .unwrap()
+            .execution_rows;
+        for rank in &mut cap.ranks {
+            rank.state_row_maximum = execution_rows + 2;
+        }
+        assert_eq!(
+            cap.check_feasibility(&[gpu, gpu], host, None, &options).unwrap(),
+            Feasibility::Feasible
+        );
+        // Snapshot rows that can alias every spilled page leave no host chunk to share.
+        for rank in &mut cap.ranks {
+            rank.state_row_maximum = 64;
+        }
+        let res = cap.check_feasibility(&[gpu, gpu], host, None, &options).unwrap();
+        assert!(
+            host_rejected(res.clone()),
+            "expected snapshot-aliased host spill to stay per rank, got {res:?}"
+        );
+        // Rank-private planes need host RAM for every rank's spill.
+        for rank in &mut cap.ranks {
+            rank.state_row_maximum = execution_rows + 2;
+            rank.kv_planes[0].replicated = false;
+        }
+        let res = cap.check_feasibility(&[gpu, gpu], host, None, &options).unwrap();
+        assert!(
+            host_rejected(res.clone()),
+            "expected per-rank host spill to exceed host RAM, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn from_bodies_marks_symmetric_replicated_latent_planes() {
+        let unit_bytes = 64 * 1024u64;
+        let deployment = |replicated: bool| pwire::DeploymentBody {
+            deployment_id: "latent-tp2".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 2,
+            contract: Some(rwire::ServingContract {
+                max_sequence_tokens: 131_072,
+                page_tokens: 64,
+                max_active: Some(4),
+                model_contract: Some(rwire::ModelContract {
+                    cache: Some(rwire::CacheContract {
+                        page_tokens: 64,
+                        regions: vec![rwire::HistoryRegion {
+                            kind: rwire::HistoryKind::PagedLatent as i32,
+                            storage: Some(rwire::StateView {
+                                buffer: "latent_cache".into(),
+                                offset: 0,
+                                stride: unit_bytes,
+                                nbytes: unit_bytes,
+                            }),
+                            replicated,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rank = |rank: u32| pwire::RankBody {
+            rank,
+            allocations: vec![pwire::Allocation {
+                name: "latent".into(),
+                nbytes: 0,
+                alignment: 2 * MIB,
+                address: Some(0x3000_0000),
+                memory: rwire::Memory::Device as i32,
+                sizing: Some(rwire::Sizing {
+                    capacity: rwire::Capacity::KvPages as i32,
+                    unit_bytes,
+                    minimum: 0,
+                    maximum: 65_536,
+                    pin_in_device: false,
+                }),
+                relocations: vec![],
+            }],
+            execution: Some(rwire::Execution {
+                max_active: 4,
+                buffers: vec![rwire::Buffer {
+                    name: "latent_cache".into(),
+                    dtype: "uint8".into(),
+                    shape: vec![65_536, unit_bytes],
+                    strides: vec![unit_bytes, 1],
+                    nbytes: 65_536 * unit_bytes,
+                    reference: Some(rwire::Reference {
+                        allocation: "latent".into(),
+                        offset: 0,
+                    }),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let planes = |replicated: bool| {
+            DeploymentCapabilities::from_bodies(0, "gb202", &deployment(replicated), &[rank(0), rank(1)])
+                .unwrap()
+                .ranks
+                .iter()
+                .map(|r| r.kv_planes[0].replicated)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(planes(true), vec![true, true]);
+        assert_eq!(planes(false), vec![false, false]);
     }
 
     #[test]
@@ -3014,6 +3445,60 @@ mod tests {
 
         cap.reserve_bytes = 2 * GIB;
         assert_eq!(cap.serving_headroom_bytes(), 2 * GIB + HEADROOM_BYTES);
+
+        // Video-input deployments reserve the same 256 MiB NVDEC transient headroom as `memory::headroom`.
+        let mut video_dep = pwire::DeploymentBody {
+            deployment_id: "video-dep".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(rwire::ServingContract {
+                max_sequence_tokens: 4096,
+                page_tokens: 64,
+                reserve_bytes: Some(64 * MIB),
+                model_contract: Some(rwire::ModelContract {
+                    frontend: Some(rwire::FrontendContract {
+                        image_tokens: Some(rwire::ImageTokenLayout {
+                            feature_token: 248_056,
+                            video_feature_token: Some(248_057),
+                            span: None,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rank = pwire::RankBody::default();
+        let video_cap =
+            DeploymentCapabilities::from_bodies(0, "gb202", &video_dep, &[rank.clone()]).unwrap();
+        assert_eq!(
+            video_cap.transient_video_headroom_bytes,
+            super::super::memory::NVDEC_TRANSIENT_HEADROOM_BYTES
+        );
+        assert_eq!(
+            video_cap.serving_headroom_bytes(),
+            64 * MIB + HEADROOM_BYTES + super::super::memory::NVDEC_TRANSIENT_HEADROOM_BYTES
+        );
+        video_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .frontend
+            .as_mut()
+            .unwrap()
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .video_feature_token = None;
+        let image_only_cap =
+            DeploymentCapabilities::from_bodies(0, "gb202", &video_dep, &[rank]).unwrap();
+        assert_eq!(image_only_cap.transient_video_headroom_bytes, 0);
+        assert_eq!(image_only_cap.serving_headroom_bytes(), 64 * MIB + HEADROOM_BYTES);
     }
 
     #[test]
@@ -3266,6 +3751,340 @@ mod tests {
                 && err.contains("rank 1"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn multi_host_selection_on_single_gpu_host_without_explicit_tp() {
+        let make_dep = |index: usize,
+                        id: &str,
+                        arch: [i32; 2],
+                        tp: u32,
+                        cluster_world: Option<u32>,
+                        fixed_gib: u64,
+                        pooled: bool| {
+            let mut dep = if pooled {
+                qwen38_pooled(index)
+            } else {
+                qwen38_resident(index)
+            };
+            dep.deployment_id = id.into();
+            dep.architecture = arch;
+            dep.tensor_parallel = tp;
+            dep.cluster_world = cluster_world;
+            dep.ranks[0].fixed_device_bytes = fixed_gib * GIB;
+            for r in 1..tp {
+                let mut rank = dep.ranks[0].clone();
+                rank.rank = r;
+                dep.ranks.push(rank);
+            }
+            dep
+        };
+        let spark = |free_gib: u64| DeviceCapability {
+            architecture: [12, 1],
+            integrated: true,
+            memory: MemorySnapshot {
+                free: free_gib * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: Some(48),
+        };
+        let display_gpu = DeviceCapability {
+            architecture: [8, 6],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 10 * GIB,
+                total: 12 * GIB,
+            },
+            multi_processor_count: Some(28),
+        };
+
+        // Single TP2 multi-host deployment on a 1-GPU Spark succeeds without --tensor-parallel
+        // for both `--rank 0 --rendezvous` (cluster_rank = Some(0)) and zero-arg auto-Orbit
+        // (cluster_rank = None).
+        let spark_tp2 = make_dep(0, "gb10-tp2-cluster", [12, 1], 2, Some(2), 75, false);
+        for cluster_rank in [Some(0), None] {
+            let sel = select_deployment(
+                std::slice::from_ref(&spark_tp2),
+                None,
+                None,
+                &CapabilitySelection {
+                    devices: vec![spark(112)],
+                    host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                    options: LoadOptions {
+                        cluster_rank,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+            assert_eq!(sel.deployment_id, "gb10-tp2-cluster");
+        }
+
+        // Multi-variant TP2 multi-host core (fixed + pooled) on 1-GPU Spark picks fixed when
+        // rank 0 fits and pooled when rank 0 is tight, without explicit --tensor-parallel.
+        let spark_tp2_pooled = make_dep(1, "gb10-tp2-pooled", [12, 1], 2, Some(2), 12, true);
+        let sel_fit = select_deployment(
+            &[spark_tp2.clone(), spark_tp2_pooled.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_fit.deployment_id, "gb10-tp2-cluster");
+        let sel_tight = select_deployment(
+            &[spark_tp2.clone(), spark_tp2_pooled],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(60)],
+                host_ram: Some(ram(60 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_tight.deployment_id, "gb10-tp2-pooled");
+
+        // Single-host TP2-only core on a 1-GPU host still fails closed.
+        let single_host_tp2 = make_dep(0, "gb202-tp2-local", [12, 0], 2, None, 36, false);
+        let err_single = select_deployment(
+            std::slice::from_ref(&single_host_tp2),
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_single.contains("no matching deployment for 1 GPU(s)"),
+            "{err_single}"
+        );
+
+        // Multi-TP multi-host core ([TP2, TP4]) on a 1-GPU host rejects as ambiguous rather than
+        // silently picking TP4; explicit requested_tp resolves it.
+        let spark_tp4 = make_dep(1, "gb10-tp4-cluster", [12, 1], 4, Some(4), 40, false);
+        let err_ambig = select_deployment(
+            &[spark_tp2.clone(), spark_tp4.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_ambig.contains("multiple tensor-parallel sizes")
+                && err_ambig.contains("--tensor-parallel, --hosts, or --deployment"),
+            "{err_ambig}"
+        );
+        let sel_tp2 = select_deployment(
+            &[spark_tp2.clone(), spark_tp4],
+            Some(2),
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_tp2.deployment_id, "gb10-tp2-cluster");
+
+        // Mixed single-host TP1 + multi-host TP2 core for the same architecture:
+        // standalone prefers single-host TP1; multi-host context prefers multi-host TP2.
+        let spark_tp1 = make_dep(0, "gb10-tp1-local", [12, 1], 1, None, 60, false);
+        let spark_tp2_idx1 = make_dep(1, "gb10-tp2-cluster", [12, 1], 2, Some(2), 35, false);
+        let sel_local = select_deployment(
+            &[spark_tp1.clone(), spark_tp2_idx1.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_local.deployment_id, "gb10-tp1-local");
+        let sel_cluster = select_deployment(
+            &[spark_tp1, spark_tp2_idx1.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_cluster.deployment_id, "gb10-tp2-cluster");
+
+        // Mixed-architecture core (SM12.0 single-host TP1 + SM12.1 multi-host TP2) on a 1-GPU
+        // SM12.1 Spark narrows by architecture first so wrong-arch single-host does not shadow
+        // the matching SM12.1 multi-host deployment.
+        let sm120_tp1 = make_dep(0, "gb202-tp1-local", [12, 0], 1, None, 40, false);
+        let sel_arch = select_deployment(
+            &[sm120_tp1.clone(), spark_tp2_idx1],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_arch.deployment_id, "gb10-tp2-cluster");
+
+        // Mixed same-TP core (single-host TP2 + multi-host TP2) on a 2-GPU host with explicit TP2
+        // uses launch context to pick single-host vs multi-host.
+        let disc_tp2_cluster = make_dep(1, "gb202-tp2-cluster", [12, 0], 2, Some(2), 36, false);
+        let sel_same_tp_local = select_deployment(
+            &[single_host_tp2.clone(), disc_tp2_cluster.clone()],
+            Some(2),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96), discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_same_tp_local.deployment_id, "gb202-tp2-local");
+        let sel_same_tp_cluster = select_deployment(
+            &[single_host_tp2.clone(), disc_tp2_cluster.clone()],
+            Some(2),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96), discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_same_tp_cluster.deployment_id, "gb202-tp2-cluster");
+
+        // Display (SM8.6) + 2 compute (SM12.0) single-host multi-TP still picks widest fitting TP.
+        let sel_display_single = select_deployment(
+            &[sm120_tp1, single_host_tp2],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![display_gpu, discrete_gpu(94, 96), discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_display_single.deployment_id, "gb202-tp2-local");
+
+        // Display (SM8.6) + 1 compute (SM12.0) multi-host multi-variant filters out the display
+        // GPU during feasibility checking and picks the resident multi-host deployment.
+        let disc_tp2_pooled = make_dep(0, "gb202-tp2-pooled", [12, 0], 2, Some(2), 6, true);
+        let sel_display_cluster = select_deployment(
+            &[disc_tp2_pooled, disc_tp2_cluster],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![display_gpu, discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_display_cluster.deployment_id, "gb202-tp2-cluster");
+
+        // Heterogeneous multi-architecture host ([SM12.0 at ordinal 0, SM10.3 at ordinal 1]) with
+        // mixed-architecture, mixed-topology cores selects the deployment matching the launch
+        // topology regardless of device enumeration order.
+        let sm103_gpu = DeviceCapability {
+            architecture: [10, 3],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 94 * GIB,
+                total: 96 * GIB,
+            },
+            multi_processor_count: Some(148),
+        };
+        let hetero_devices = vec![discrete_gpu(94, 96), sm103_gpu];
+        let sm103_tp1_local = make_dep(1, "sm103-tp1-local", [10, 3], 1, None, 40, false);
+        let sm120_tp2_cluster = make_dep(0, "gb202-tp2-cluster", [12, 0], 2, Some(2), 36, false);
+        let sel_hetero_local = select_deployment(
+            &[sm120_tp2_cluster.clone(), sm103_tp1_local.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: hetero_devices.clone(),
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_hetero_local.deployment_id, "sm103-tp1-local");
+        let sel_hetero_cluster_ord0 = select_deployment(
+            &[sm120_tp2_cluster, sm103_tp1_local],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: hetero_devices.clone(),
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_hetero_cluster_ord0.deployment_id, "gb202-tp2-cluster");
+
+        let sm120_tp1_local = make_dep(0, "gb202-tp1-local", [12, 0], 1, None, 40, false);
+        let sm103_tp2_cluster = make_dep(1, "sm103-tp2-cluster", [10, 3], 2, Some(2), 36, false);
+        let sel_hetero_local_ord0 = select_deployment(
+            &[sm120_tp1_local.clone(), sm103_tp2_cluster.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: hetero_devices.clone(),
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_hetero_local_ord0.deployment_id, "gb202-tp1-local");
+        let sel_hetero_cluster_ord1 = select_deployment(
+            &[sm120_tp1_local, sm103_tp2_cluster],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: hetero_devices,
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_hetero_cluster_ord1.deployment_id, "sm103-tp2-cluster");
     }
 
     #[test]
@@ -3563,7 +4382,7 @@ mod tests {
             kv_cache_limit: (48 * PAGE_TOKENS).to_string().parse().unwrap(),
             ..Default::default()
         };
-        assert!(sharded_cap.min_cache_requirement(&sharded_cap.ranks[0], &token_limit, None).is_err());
+        assert!(sharded_cap.min_cache_requirement(&sharded_cap.ranks[0], false, &token_limit, None).is_err());
         let cap = DeploymentCapabilities::from_bodies(0, "gb202", &deployment, &[rank_body])
             .unwrap();
         assert_eq!(cap.spec_draft_page_offset, 2);
@@ -3589,6 +4408,7 @@ mod tests {
             vocabulary: 32_000,
             input_vocabulary: 32_000,
             iteration_bounds: None,
+            audio_input: Default::default(),
             vision: crate::model::VisionCapabilities::disabled(),
             cache: CacheContract {
                 page_tokens: PAGE_TOKENS as usize,
@@ -3663,6 +4483,8 @@ mod tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
         };
@@ -3685,13 +4507,13 @@ mod tests {
                 mtp_draft_tokens,
                 ..Default::default()
             };
-            let req = cap.min_cache_requirement(&cap.ranks[0], &options, None).unwrap();
+            let req = cap.min_cache_requirement(&cap.ranks[0], false, &options, None).unwrap();
             assert_eq!(req.minimum_pages, expected_min_pages, "mode={mode:?} mtp={mtp_draft_tokens:?}");
             assert_eq!(req.kv_bytes, expected_kv_bytes, "mode={mode:?} mtp={mtp_draft_tokens:?}");
             let exact_cache = req.total_bytes().unwrap();
 
             let contract = make_contract(mtp_draft_tokens != Some(0));
-            let ceiling = page_ceiling(mode, CONTEXT, ACTIVE, &contract).unwrap();
+            let ceiling = page_ceiling(mode, false, CONTEXT, ACTIVE, &contract).unwrap();
             assert!(
                 capacities(
                     std::slice::from_ref(&core),
@@ -4050,14 +4872,18 @@ mod tests {
                 .unwrap(),
             Feasibility::Feasible
         );
-        // Discrete disk default keeps scales (~59.6 GiB) + 4 GiB row cache in host RAM -> fails on 32 GiB RAM, passes on 128 GiB RAM.
+        // Explicit discrete disk mode keeps scales (~59.6 GiB) + 4 GiB row cache in host RAM -> fails on 32 GiB RAM, passes on 128 GiB RAM.
+        let disk_opts = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Disk),
+            ..Default::default()
+        };
         assert!(matches!(
             discrete_engram
                 .check_feasibility(
                     &[discrete_gpu(94, 96)],
                     ram(32 * GIB, 32 * GIB),
                     None,
-                    &LoadOptions::default(),
+                    &disk_opts,
                 )
                 .unwrap(),
             Feasibility::Infeasible {
@@ -4070,6 +4896,18 @@ mod tests {
                 .check_feasibility(
                     &[discrete_gpu(94, 96)],
                     ram(128 * GIB, 128 * GIB),
+                    None,
+                    &disk_opts,
+                )
+                .unwrap(),
+            Feasibility::Feasible
+        );
+        // Automatic embedding storage (`LoadOptions::default()`) gracefully degrades on 32 GiB RAM.
+        assert_eq!(
+            discrete_engram
+                .check_feasibility(
+                    &[discrete_gpu(94, 96)],
+                    ram(32 * GIB, 32 * GIB),
                     None,
                     &LoadOptions::default(),
                 )
@@ -4086,6 +4924,26 @@ mod tests {
                     ..Default::default()
                 })
                 .is_err()
+        );
+        assert!(
+            no_engram
+                .check_requested_capabilities(&LoadOptions {
+                    embedding_table_share_directory: Some("/run/flare-tables".into()),
+                    ..Default::default()
+                })
+                .unwrap_err()
+                .contains("no embedding table catalog for --embedding-table-share-directory")
+        );
+        // A host `[paths] embedding_table_share` key is advisory: unrelated catalog-less models
+        // must select normally (the load falls back to private tables).
+        assert!(
+            no_engram
+                .check_requested_capabilities(&LoadOptions {
+                    embedding_table_share_directory: Some("/run/flare-tables".into()),
+                    embedding_table_share_from_config: true,
+                    ..Default::default()
+                })
+                .is_ok()
         );
         assert!(
             no_engram
@@ -4517,6 +5375,7 @@ mod tests {
             alignment: 2 * MIB,
             maximum: 8192,
             pin_in_device: false,
+            replicated: false,
         }];
         let unified_dev = DeviceCapability {
             architecture: [12, 1],
@@ -4611,6 +5470,7 @@ mod tests {
             alignment: 2 * MIB,
             maximum: 4096,
             pin_in_device: false,
+            replicated: false,
         }];
         let sp_opts = LoadOptions {
             kv_cache_limit: KvCacheLimit::Tokens(NonZeroU64::new(524_288).unwrap()),
@@ -4815,6 +5675,7 @@ mod tests {
                 alignment: 2 * MIB,
                 maximum: 8192,
                 pin_in_device: true,
+                replicated: false,
             },
             KvPlaneBounds {
                 name: "kv_latent".into(),
@@ -4822,6 +5683,7 @@ mod tests {
                 alignment: 2 * MIB,
                 maximum: 8192,
                 pin_in_device: false,
+                replicated: false,
             },
         ];
         let small_dev = DeviceCapability {

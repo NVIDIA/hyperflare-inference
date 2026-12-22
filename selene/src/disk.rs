@@ -150,9 +150,18 @@ impl Faults {
 }
 
 pub const CHUNK_BYTES: usize = 8 << 20;
-/// Jobs the submitting store may have outstanding; `submit` fails when full.
+/// Jobs the submitting store may have outstanding per lane; `submit` fails when full.
 pub const QUEUE_DEPTH: usize = 64;
+/// Maximum number of dedicated read workers in a [`DiskPool`].
+pub const MAX_READ_LANES: usize = 4;
 pub const NICE: i32 = 10;
+
+/// Default dedicated read lane count scaled to host logical CPUs.
+pub fn default_read_lanes() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, MAX_READ_LANES)
+}
 /// Chunks the ring keeps in flight for one transfer.
 const RING_DEPTH: usize = 64;
 /// Minimum page count in one batch before hashing runs across scoped helper threads
@@ -176,6 +185,7 @@ pub enum Operation {
     WriteRecord,
     WritePacked,
     ReadPacked,
+    ReadPackedWindow,
     Create,
     WritePages,
     WriteRow,
@@ -184,6 +194,7 @@ pub enum Operation {
     Open,
     ReadPages,
     ReadRow,
+    ReadWindow,
     Close,
     Truncate,
     Unlink,
@@ -212,13 +223,13 @@ pub enum Job {
         file: Arc<File>,
         span: Span,
     },
-    /// Write a prevalidated, checksummed record span, optionally syncing and publishing it.
-    /// The caller retains the buffer and temporary path until the reply.
+    /// Write prevalidated, checksummed record spans, optionally syncing and publishing them.
+    /// The caller retains all span buffers and the temporary path until the reply.
     #[cfg(unix)]
     WriteRecord {
         id: JobId,
         temporary: PathBuf,
-        span: Span,
+        spans: Vec<Span>,
         publish: Option<(PathBuf, u64)>,
     },
     /// Write a complete v4 packed (or literal-fallback v3) record file and publish it.
@@ -235,6 +246,16 @@ pub enum Job {
     ReadPacked {
         id: JobId,
         window: u32,
+        offset: u64,
+        length: usize,
+    },
+    /// Open a committed v4 packed record file, validate its header, read a
+    /// contiguous byte range, and close the file in one worker job.
+    ReadPackedWindow {
+        id: JobId,
+        window: u32,
+        path: PathBuf,
+        expected: Box<Header>,
         offset: u64,
         length: usize,
     },
@@ -291,6 +312,19 @@ pub enum Job {
         buffers: Vec<usize>,
         expand_replicas: bool,
     },
+    /// Open a committed raw record file, read its header, checksums, requested
+    /// pages, and optional row in one direct-I/O batch, verify header and
+    /// checksums, and close the file in one worker job.
+    ReadWindow {
+        id: JobId,
+        window: u32,
+        path: PathBuf,
+        expected: Box<Header>,
+        first: u32,
+        pages: Vec<usize>,
+        row: Option<Vec<usize>>,
+        expand_replicas: bool,
+    },
     Close {
         id: JobId,
     },
@@ -319,11 +353,32 @@ impl Job {
         Self::WriteRecord {
             id,
             temporary,
-            span: Span {
+            spans: vec![Span {
                 address: data.as_ptr() as usize,
                 offset,
                 length: data.len(),
-            },
+            }],
+            publish,
+        }
+    }
+
+    /// Write multiple non-contiguous buffers at their file offsets and optionally publish.
+    ///
+    /// # Safety
+    /// Every `Span` in `spans` must point to readable memory valid for `span.length` bytes
+    /// that remains live and unmodified until the corresponding `Reply` is returned by the
+    /// disk thread.
+    #[cfg(unix)]
+    pub unsafe fn write_record_spans(
+        id: JobId,
+        temporary: PathBuf,
+        spans: Vec<Span>,
+        publish: Option<(PathBuf, u64)>,
+    ) -> Self {
+        Self::WriteRecord {
+            id,
+            temporary,
+            spans,
             publish,
         }
     }
@@ -358,13 +413,400 @@ pub enum WaitStatus {
     Unavailable,
 }
 
-pub struct DiskThread {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaneId {
+    Write,
+    Read(usize),
+}
+
+struct Lane {
     sender: Option<SyncSender<Job>>,
-    receiver: Receiver<Reply>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Jobs submitted whose replies have not been polled.
+    /// Jobs submitted to this lane whose replies have not been polled.
     outstanding: Cell<usize>,
 }
+
+impl Lane {
+    fn spawn(
+        name: &str,
+        lane_id: LaneId,
+        parallel_cpus: usize,
+        replies: mpsc::Sender<(LaneId, Reply)>,
+        on_reply: Option<Arc<dyn Fn() + Send + Sync>>,
+        #[cfg(any(test, feature = "test-support"))] faults: Faults,
+    ) -> Result<Self> {
+        let scratch = AlignedBuffer::new(HEADER_BYTES + CHECKSUM_SCRATCH_BYTES)?;
+        let (sender, jobs) = mpsc::sync_channel(QUEUE_DEPTH);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let worker_name = name.to_owned();
+        let thread = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let ring = match Ring::new_on_worker() {
+                    Ok(ring) => ring,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if ready_tx.send(Ok(())).is_err() {
+                    return;
+                }
+                run(
+                    worker_name,
+                    lane_id,
+                    parallel_cpus,
+                    ring,
+                    scratch,
+                    jobs,
+                    replies,
+                    on_reply,
+                    #[cfg(any(test, feature = "test-support"))]
+                    faults,
+                )
+            })
+            .map_err(|error| io_failure(format!("spawn disk thread {name}"), error))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                sender: Some(sender),
+                thread: Some(thread),
+                outstanding: Cell::new(0),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(invalid(format!("disk thread {name} stopped during startup")))
+            }
+        }
+    }
+
+    fn has_space(&self) -> bool {
+        self.sender.is_some() && self.outstanding.get() < QUEUE_DEPTH
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn try_submit(&self, job: Job) -> std::result::Result<(), TrySendError<Job>> {
+        let Some(sender) = &self.sender else {
+            return Err(TrySendError::Disconnected(job));
+        };
+        sender.try_send(job)?;
+        self.outstanding.set(self.outstanding.get() + 1);
+        Ok(())
+    }
+
+    fn submit(&self, job: Job) -> Result<()> {
+        match self.try_submit(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(invalid(format!(
+                "disk thread queue is full with {QUEUE_DEPTH} jobs outstanding"
+            ))),
+            Err(TrySendError::Disconnected(_)) => Err(invalid("disk thread stopped")),
+        }
+    }
+}
+
+/// A write/maintenance lane paired with zero or more dedicated read lanes
+/// sharing one completion channel.
+///
+/// Outbound writes and maintenance (`Truncate`, `Unlink`) run on the write
+/// lane. Inbound reads run on dedicated read lanes when present (falling back
+/// to the write lane when converted from a single [`DiskThread`]), preventing
+/// interactive restores from blocking behind background writes or eviction.
+pub struct DiskPool {
+    write: Lane,
+    reads: Vec<Lane>,
+    receiver: Receiver<(LaneId, Reply)>,
+    total_outstanding: Cell<usize>,
+}
+
+impl DiskPool {
+    /// Spawn a write/maintenance lane and `default_read_lanes()` dedicated read lanes.
+    pub fn start(name: &str) -> Result<Self> {
+        Self::start_with_read_lanes(name, default_read_lanes())
+    }
+
+    /// Spawn a write/maintenance lane and `read_lanes` dedicated read lanes.
+    pub fn start_with_read_lanes(name: &str, read_lanes: usize) -> Result<Self> {
+        Self::start_inner(
+            name,
+            read_lanes,
+            None,
+            #[cfg(any(test, feature = "test-support"))]
+            Faults::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            Faults::default(),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_with_faults(
+        name: &str,
+        read_lanes: usize,
+        write_faults: Faults,
+        read_faults: Faults,
+    ) -> Result<Self> {
+        Self::start_inner(name, read_lanes, None, write_faults, read_faults)
+    }
+
+    fn start_inner(
+        name: &str,
+        read_lanes: usize,
+        on_reply: Option<Arc<dyn Fn() + Send + Sync>>,
+        #[cfg(any(test, feature = "test-support"))] write_faults: Faults,
+        #[cfg(any(test, feature = "test-support"))] read_faults: Faults,
+    ) -> Result<Self> {
+        let host_cpus =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let read_lane_cpus = if read_lanes > 0 {
+            (host_cpus / read_lanes).max(1)
+        } else {
+            host_cpus
+        };
+        let (replies, receiver) = mpsc::channel();
+        let write_name = if read_lanes == 0 {
+            name.to_owned()
+        } else {
+            format!("{name}-write")
+        };
+        let write = Lane::spawn(
+            &write_name,
+            LaneId::Write,
+            host_cpus,
+            replies.clone(),
+            on_reply.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            write_faults,
+        )?;
+        let mut pool = Self {
+            write,
+            reads: Vec::with_capacity(read_lanes),
+            receiver,
+            total_outstanding: Cell::new(0),
+        };
+        for index in 0..read_lanes {
+            let lane_name = format!("{name}-read-{index}");
+            let lane = Lane::spawn(
+                &lane_name,
+                LaneId::Read(index),
+                read_lane_cpus,
+                replies.clone(),
+                on_reply.clone(),
+                #[cfg(any(test, feature = "test-support"))]
+                read_faults.clone(),
+            )?;
+            pool.reads.push(lane);
+        }
+        Ok(pool)
+    }
+
+    pub fn has_dedicated_reads(&self) -> bool {
+        !self.reads.is_empty()
+    }
+
+    pub fn read_lane_count(&self) -> usize {
+        self.reads.len()
+    }
+
+    pub fn write_space(&self) -> bool {
+        self.write.has_space()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_outstanding(&self) -> usize {
+        self.write.outstanding.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_outstanding(&self, count: usize) {
+        let prev = self.write.outstanding.get();
+        self.write.outstanding.set(count);
+        let total = self.total_outstanding.get();
+        self.total_outstanding
+            .set(total.saturating_sub(prev).saturating_add(count));
+    }
+
+    pub fn read_space(&self) -> bool {
+        if self.reads.is_empty() {
+            self.write.has_space()
+        } else {
+            self.reads.iter().any(Lane::has_space)
+        }
+    }
+
+    pub fn read_lane_space(&self, lane: usize) -> bool {
+        if self.reads.is_empty() {
+            self.write.has_space()
+        } else {
+            self.reads.get(lane).is_some_and(Lane::has_space)
+        }
+    }
+
+    pub fn submit_write(&self, job: Job) -> Result<()> {
+        self.write.submit(job)?;
+        self.total_outstanding.set(self.total_outstanding.get() + 1);
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn try_submit_write(&self, job: Job) -> std::result::Result<(), TrySendError<Job>> {
+        self.write.try_submit(job)?;
+        self.total_outstanding.set(self.total_outstanding.get() + 1);
+        Ok(())
+    }
+
+    /// Submit a read job to the least-loaded read lane with free space (or to
+    /// the write lane when no dedicated read lanes exist), returning the
+    /// assigned lane index.
+    pub fn submit_read(&self, job: Job) -> Result<usize> {
+        if self.reads.is_empty() {
+            self.submit_write(job)?;
+            return Ok(0);
+        }
+        let Some((lane, _)) = self
+            .reads
+            .iter()
+            .enumerate()
+            .filter(|(_, lane)| lane.has_space())
+            .min_by_key(|(idx, lane)| (lane.outstanding.get(), *idx))
+        else {
+            return Err(invalid(format!(
+                "disk read lanes are full with {QUEUE_DEPTH} jobs outstanding per lane"
+            )));
+        };
+        self.submit_read_on(lane, job)?;
+        Ok(lane)
+    }
+
+    /// Submit a read job to a specific read lane previously returned by
+    /// [`Self::submit_read`] so stateful `Open`/`Read*`/`Close` jobs stay ordered.
+    pub fn submit_read_on(&self, lane: usize, job: Job) -> Result<()> {
+        if self.reads.is_empty() {
+            return self.submit_write(job);
+        }
+        let target = self
+            .reads
+            .get(lane)
+            .ok_or_else(|| invalid(format!("invalid disk read lane {lane}")))?;
+        target.submit(job)?;
+        self.total_outstanding.set(self.total_outstanding.get() + 1);
+        Ok(())
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.total_outstanding.get() == 0
+    }
+
+    fn record_reply(&self, lane_id: LaneId) {
+        match lane_id {
+            LaneId::Write => {
+                self.write
+                    .outstanding
+                    .set(self.write.outstanding.get().saturating_sub(1));
+            }
+            LaneId::Read(idx) => {
+                if let Some(lane) = self.reads.get(idx) {
+                    lane.outstanding.set(lane.outstanding.get().saturating_sub(1));
+                }
+            }
+        }
+        self.total_outstanding
+            .set(self.total_outstanding.get().saturating_sub(1));
+    }
+
+    pub fn poll(&self, replies: &mut Vec<Reply>) {
+        while let Ok((lane_id, reply)) = self.receiver.try_recv() {
+            self.record_reply(lane_id);
+            replies.push(reply);
+        }
+    }
+
+    /// Block up to `timeout` for at least one reply from any worker lane, then
+    /// drain every ready reply without blocking again.
+    pub fn wait_reply(
+        &self,
+        timeout: std::time::Duration,
+        replies: &mut Vec<Reply>,
+    ) -> WaitStatus {
+        let before = replies.len();
+        self.poll(replies);
+        if replies.len() > before {
+            return WaitStatus::Replied;
+        }
+        if self.is_idle() || timeout.is_zero() {
+            return WaitStatus::Unavailable;
+        }
+        match self.receiver.recv_timeout(timeout) {
+            Ok((lane_id, reply)) => {
+                self.record_reply(lane_id);
+                replies.push(reply);
+                self.poll(replies);
+                WaitStatus::Replied
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => WaitStatus::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => WaitStatus::Unavailable,
+        }
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        self.close_until(std::time::Instant::now() + super::copier::CLOSE_TIMEOUT)
+    }
+
+    fn close_until(&mut self, deadline: std::time::Instant) -> Result<()> {
+        self.write.sender.take();
+        for lane in &mut self.reads {
+            lane.sender.take();
+        }
+        while std::iter::once(&self.write)
+            .chain(self.reads.iter())
+            .any(|lane| lane.thread.as_ref().is_some_and(|t| !t.is_finished()))
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err(invalid(format!(
+                    "disk thread did not drain before shutdown deadline; {} jobs await replies",
+                    self.total_outstanding.get()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut failed = false;
+        for lane in std::iter::once(&mut self.write).chain(self.reads.iter_mut()) {
+            if let Some(thread) = lane.thread.take()
+                && thread.join().is_err()
+            {
+                failed = true;
+            }
+        }
+        if failed {
+            return Err(invalid(format!(
+                "disk thread stopped abnormally; {} submitted jobs have no polled reply",
+                self.total_outstanding.get()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DiskPool {
+    fn drop(&mut self) {
+        self.write.sender.take();
+        for lane in &mut self.reads {
+            lane.sender.take();
+        }
+        if let Some(thread) = self.write.thread.take() {
+            let _ = thread.join();
+        }
+        for lane in &mut self.reads {
+            if let Some(thread) = lane.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+pub struct DiskThread(DiskPool);
 
 impl DiskThread {
     /// Spawn the thread under `name` with its ring and scratch allocated.
@@ -410,65 +852,38 @@ impl DiskThread {
         on_reply: Option<Arc<dyn Fn() + Send + Sync>>,
         #[cfg(any(test, feature = "test-support"))] faults: Faults,
     ) -> Result<Self> {
-        let ring = Ring::new()?;
-        let scratch = AlignedBuffer::new(HEADER_BYTES + CHECKSUM_SCRATCH_BYTES)?;
-        let (sender, jobs) = mpsc::sync_channel(QUEUE_DEPTH);
-        let (replies, receiver) = mpsc::channel();
-        let worker_name = name.to_owned();
-        let thread = std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                run(
-                    worker_name,
-                    ring,
-                    scratch,
-                    jobs,
-                    replies,
-                    on_reply,
-                    #[cfg(any(test, feature = "test-support"))]
-                    faults,
-                )
-            })
-            .map_err(|error| io_failure(format!("spawn disk thread {name}"), error))?;
-        Ok(Self {
-            sender: Some(sender),
-            receiver,
-            thread: Some(thread),
-            outstanding: Cell::new(0),
-        })
+        Ok(Self(DiskPool::start_inner(
+            name,
+            0,
+            on_reply,
+            #[cfg(any(test, feature = "test-support"))]
+            faults,
+            #[cfg(any(test, feature = "test-support"))]
+            Faults::default(),
+        )?))
+    }
+
+    /// Convert this single-lane worker into a [`DiskPool`] with zero dedicated read lanes.
+    pub fn into_pool(self) -> DiskPool {
+        self.0
     }
 
     /// Enqueue without waiting; an error means the queue is full or the thread stopped.
     pub fn submit(&self, job: Job) -> Result<()> {
-        match self.try_submit(job) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(invalid(format!(
-                "disk thread queue is full with {QUEUE_DEPTH} jobs outstanding"
-            ))),
-            Err(TrySendError::Disconnected(_)) => Err(invalid("disk thread stopped")),
-        }
+        self.0.submit_write(job)
     }
 
     /// Return an unsubmitted job so the caller can retain its buffers and retry.
     pub fn try_submit(&self, job: Job) -> std::result::Result<(), TrySendError<Job>> {
-        let Some(sender) = &self.sender else {
-            return Err(TrySendError::Disconnected(job));
-        };
-        sender.try_send(job)?;
-        self.outstanding.set(self.outstanding.get() + 1);
-        Ok(())
+        self.0.try_submit_write(job)
     }
 
     pub fn is_idle(&self) -> bool {
-        self.outstanding.get() == 0
+        self.0.is_idle()
     }
 
     pub fn poll(&self, replies: &mut Vec<Reply>) {
-        while let Ok(reply) = self.receiver.try_recv() {
-            self.outstanding
-                .set(self.outstanding.get().saturating_sub(1));
-            replies.push(reply);
-        }
+        self.0.poll(replies)
     }
 
     /// Block up to `timeout` for at least one reply from the worker, then drain
@@ -478,25 +893,7 @@ impl DiskThread {
         timeout: std::time::Duration,
         replies: &mut Vec<Reply>,
     ) -> WaitStatus {
-        let before = replies.len();
-        self.poll(replies);
-        if replies.len() > before {
-            return WaitStatus::Replied;
-        }
-        if self.is_idle() || timeout.is_zero() {
-            return WaitStatus::Unavailable;
-        }
-        match self.receiver.recv_timeout(timeout) {
-            Ok(reply) => {
-                self.outstanding
-                    .set(self.outstanding.get().saturating_sub(1));
-                replies.push(reply);
-                self.poll(replies);
-                WaitStatus::Replied
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => WaitStatus::TimedOut,
-            Err(mpsc::RecvTimeoutError::Disconnected) => WaitStatus::Unavailable,
-        }
+        self.0.wait_reply(timeout, replies)
     }
 
     /// Finish outstanding jobs and join the thread. The thread answers every
@@ -506,42 +903,12 @@ impl DiskThread {
     /// reading are closed. A timeout retains the worker and its resources;
     /// callers must retain their buffers until a later successful drain.
     pub fn close(&mut self) -> Result<()> {
-        self.close_until(std::time::Instant::now() + super::copier::CLOSE_TIMEOUT)
+        self.0.close()
     }
 
+    #[cfg(test)]
     fn close_until(&mut self, deadline: std::time::Instant) -> Result<()> {
-        self.sender.take();
-        while self
-            .thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
-        {
-            if std::time::Instant::now() >= deadline {
-                return Err(invalid(format!(
-                    "disk thread did not drain before shutdown deadline; {} jobs await replies",
-                    self.outstanding.get()
-                )));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let Some(thread) = self.thread.take() else {
-            return Ok(());
-        };
-        thread.join().map_err(|_| {
-            invalid(format!(
-                "disk thread stopped abnormally; {} submitted jobs have no polled reply",
-                self.outstanding.get()
-            ))
-        })
-    }
-}
-
-impl Drop for DiskThread {
-    fn drop(&mut self) {
-        self.sender.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.0.close_until(deadline)
     }
 }
 
@@ -550,18 +917,22 @@ pub fn aligned(value: u64) -> bool {
     value.is_multiple_of(BLOCK_BYTES)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     name: String,
+    lane_id: LaneId,
+    parallel_cpus: usize,
     ring: Ring,
     scratch: AlignedBuffer,
     jobs: Receiver<Job>,
-    replies: mpsc::Sender<Reply>,
+    replies: mpsc::Sender<(LaneId, Reply)>,
     on_reply: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(any(test, feature = "test-support"))] faults: Faults,
 ) {
     lower_priority();
     let mut worker = Worker::new(
         name,
+        parallel_cpus,
         ring,
         scratch,
         #[cfg(any(test, feature = "test-support"))]
@@ -571,7 +942,7 @@ fn run(
         let started = std::time::Instant::now();
         let mut reply = worker.execute(job);
         reply.elapsed = started.elapsed();
-        if replies.send(reply).is_err() {
+        if replies.send((lane_id, reply)).is_err() {
             break;
         }
         if let Some(wake) = &on_reply {
@@ -803,17 +1174,16 @@ impl Drop for Worker {
 impl Worker {
     fn new(
         name: impl Into<String>,
+        parallel_cpus: usize,
         ring: Ring,
         scratch: AlignedBuffer,
         #[cfg(any(test, feature = "test-support"))] faults: Faults,
     ) -> Self {
-        let parallel_cpus =
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         Self {
             name: name.into(),
             ring,
             scratch,
-            parallel_cpus,
+            parallel_cpus: parallel_cpus.max(1),
             page_sums: Vec::new(),
             records: HashMap::new(),
             #[cfg(any(test, feature = "test-support"))]
@@ -875,40 +1245,65 @@ impl Worker {
             Job::WriteRecord {
                 id,
                 temporary,
-                span,
+                spans,
                 publish,
             } => {
                 let result: std::result::Result<u64, PublishError> = (|| {
+                    let total_length: u64 = spans.iter().map(|s| s.length as u64).sum();
                     #[cfg(any(test, feature = "test-support"))]
                     {
                         self.faults.before_io().map_err(Error::carrying)?;
                         if publish
                             .as_ref()
-                            .is_some_and(|(_, size)| *size == span.length as u64)
+                            .is_some_and(|(_, size)| *size == total_length)
                         {
                             self.faults.checkpoint("parent_write");
                         }
                     }
-                    let whole_record = span.offset == 0
+                    let contiguous_from_zero = {
+                        let mut expected = 0u64;
+                        let mut ok = !spans.is_empty();
+                        for s in &spans {
+                            if s.offset != expected {
+                                ok = false;
+                                break;
+                            }
+                            expected = expected.saturating_add(s.length as u64);
+                        }
+                        ok
+                    };
+                    let whole_record = contiguous_from_zero
                         && publish
                             .as_ref()
-                            .is_some_and(|(_, size)| *size == span.length as u64);
-                    let (file, bytes) = if span.aligned() || whole_record {
+                            .is_some_and(|(_, size)| *size == total_length);
+                    let all_aligned = !spans.is_empty() && spans.iter().all(Span::aligned);
+                    let (file, bytes) = if all_aligned || whole_record {
                         match flare_eos::direct_update_file(&temporary, true) {
                             Ok(file) => {
-                                let bytes = self.write_record_direct(&file, span)?;
+                                let bytes = if all_aligned {
+                                    self.ring.transfer(&file, &spans, true)?
+                                } else if spans.len() == 1 {
+                                    self.write_record_direct(&file, spans[0])?
+                                } else {
+                                    // SAFETY: The caller retains every span buffer until the reply.
+                                    let slices: Vec<&[u8]> = spans
+                                        .iter()
+                                        .map(|s| unsafe { raw_slice(s.address, s.length) })
+                                        .collect();
+                                    self.write_direct_slices(&file, &slices)?
+                                };
                                 self.trace_direct_write(&file);
                                 (file, bytes)
                             }
                             Err(e) if is_direct_unsupported(&e) => {
-                                self.write_record_buffered(&temporary, span)?
+                                self.write_record_buffered_spans(&temporary, &spans)?
                             }
                             Err(e) => return Err(io_failure("open record writer", e).into()),
                         }
                     } else {
                         // Partial unaligned streaming windows cannot be block-rounded without
                         // overwriting an adjacent window in the temporary file.
-                        self.write_record_buffered(&temporary, span)?
+                        self.write_record_buffered_spans(&temporary, &spans)?
                     };
                     if let Some((path, final_length)) = publish {
                         #[cfg(any(test, feature = "test-support"))]
@@ -916,9 +1311,9 @@ impl Worker {
                         file.set_len(final_length)
                             .map_err(|e| io_failure("size record", e))?;
                         self.publish(&file, &temporary, &path, true)?;
-                        if span.offset == 0 {
+                        if let Some(first) = spans.first().filter(|s| s.offset == 0) {
                             // SAFETY: The caller retains immutable input until this job completes.
-                            let bytes = unsafe { raw_slice(span.address, span.length) };
+                            let bytes = unsafe { raw_slice(first.address, first.length) };
                             if let Some(meta) = crate::record::Header::metadata_slice(bytes) {
                                 crate::shared::catalog::append_published(&path, &file, meta);
                             }
@@ -958,6 +1353,26 @@ impl Worker {
                     done
                 }
                 Err(error) => reply(id, Operation::ReadPacked, window, Err(error)),
+            },
+            Job::ReadPackedWindow {
+                id,
+                window,
+                path,
+                expected,
+                offset,
+                length,
+            } => match self.read_packed_window(&path, *expected, offset, length) {
+                Ok(payload) => {
+                    let mut done = reply(
+                        id,
+                        Operation::ReadPackedWindow,
+                        window,
+                        Ok(payload.len() as u64),
+                    );
+                    done.payload = Some(payload);
+                    done
+                }
+                Err(error) => reply(id, Operation::ReadPackedWindow, window, Err(error)),
             },
             Job::Create {
                 id,
@@ -1030,6 +1445,28 @@ impl Worker {
                 Operation::ReadRow,
                 0,
                 self.read_row(id, &buffers, expand_replicas),
+            ),
+            Job::ReadWindow {
+                id,
+                window,
+                path,
+                expected,
+                first,
+                pages,
+                row,
+                expand_replicas,
+            } => reply(
+                id,
+                Operation::ReadWindow,
+                window,
+                self.read_window(
+                    &path,
+                    *expected,
+                    first,
+                    &pages,
+                    row.as_deref(),
+                    expand_replicas,
+                ),
             ),
             Job::Close { id } => reply(id, Operation::Close, 0, self.close(id)),
             Job::Truncate { id, path, length } => {
@@ -1370,7 +1807,7 @@ impl Worker {
     }
 
     #[cfg(unix)]
-    fn write_record_buffered(&self, temporary: &Path, span: Span) -> Result<(File, u64)> {
+    fn write_record_buffered_spans(&self, temporary: &Path, spans: &[Span]) -> Result<(File, u64)> {
         use std::os::unix::fs::FileExt;
         let file = OpenOptions::new()
             .create(true)
@@ -1378,11 +1815,15 @@ impl Worker {
             .write(true)
             .open(temporary)
             .map_err(|e| io_failure("open packed record writer", e))?;
-        // SAFETY: The caller retains immutable input until this job completes.
-        let bytes = unsafe { raw_slice(span.address, span.length) };
-        file.write_all_at(bytes, span.offset)
-            .map_err(|e| io_failure("write packed record", e))?;
-        Ok((file, span.length as u64))
+        let mut total = 0u64;
+        for span in spans {
+            // SAFETY: The caller retains immutable input until this job completes.
+            let bytes = unsafe { raw_slice(span.address, span.length) };
+            file.write_all_at(bytes, span.offset)
+                .map_err(|e| io_failure("write packed record", e))?;
+            total += span.length as u64;
+        }
+        Ok((file, total))
     }
 
     /// Stage arbitrary byte slices through owned `BLOCK_BYTES`-aligned scratch with
@@ -1529,6 +1970,45 @@ impl Worker {
             reading.file.read_exact_at(&mut buf, offset).map_err(|e| {
                 io_failure(format!("read packed record {}", reading.path.display()), e)
             })?;
+        }
+        Ok(Arc::new(buf))
+    }
+
+    fn read_packed_window(
+        &mut self,
+        path: &Path,
+        expected: Header,
+        offset: u64,
+        length: usize,
+    ) -> Result<Arc<Vec<u8>>> {
+        use flare_eos::FileReadAt as _;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(gate) = &self.faults.read_gate {
+            gate.wait().map_err(Error::carrying)?;
+        }
+        if expected.packed.is_none() {
+            return Err(invalid(format!(
+                "record file {} is not a v4 packed record",
+                path.display()
+            )));
+        }
+        let mut file = File::open(path)
+            .map_err(|e| io_failure(format!("open packed record file {}", path.display()), e))?;
+        let meta = Header::read_metadata(&mut file).map_err(|e| {
+            io_failure(format!("read packed record header of {}", path.display()), e)
+        })?;
+        let header = Header::decode(&meta)
+            .map_err(|error| invalid(format!("record file {}: {error}", path.display())))?;
+        if header != expected {
+            return Err(invalid(format!(
+                "record file {} has a different header than the indexed record",
+                path.display()
+            )));
+        }
+        let mut buf = vec![0u8; length];
+        if length > 0 {
+            file.read_exact_at(&mut buf, offset)
+                .map_err(|e| io_failure(format!("read packed record {}", path.display()), e))?;
         }
         Ok(Arc::new(buf))
     }
@@ -1699,6 +2179,165 @@ impl Worker {
         if replicated && expand_replicas {
             crate::record::copy_row(&layout, buffers, &layout);
         }
+        Ok(moved)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_window(
+        &mut self,
+        path: &Path,
+        mut expected: Header,
+        first: u32,
+        pages: &[usize],
+        row: Option<&[usize]>,
+        expand_replicas: bool,
+    ) -> Result<u64> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(gate) = &self.faults.read_gate {
+            gate.wait().map_err(Error::carrying)?;
+        }
+        if expected.packed.is_some() {
+            return Err(invalid(format!(
+                "record file {} is a v4 packed record",
+                path.display()
+            )));
+        }
+        check_tail_pages(&expected)?;
+        let range = page_range(&expected, first, pages.len())?;
+        let expected_checksum_bytes = usize::try_from(expected.checksum_bytes())
+            .ok()
+            .filter(|&bytes| bytes <= CHECKSUM_SCRATCH_BYTES)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "record {} checksum segment exceeds disk scratch",
+                    path.display()
+                ))
+            })?;
+        let page_bytes = expected.stored_page_bytes();
+        let replicated_row = expected.replication().row;
+        let row_plan = match row {
+            Some(buffers) => {
+                let (layout, mut spans) =
+                    row_spans(&expected, buffers, replicated_row && !expand_replicas)?;
+                if replicated_row && expand_replicas {
+                    spans.retain(|s| s.offset < expected.row_segment + layout.row_share(0));
+                }
+                Some((layout, spans))
+            }
+            None => None,
+        };
+
+        let file = flare_eos::direct_file(path, false)
+            .map_err(|error| direct_open_failure("open record file", path, error))?;
+        #[cfg(windows)]
+        self.ring
+            .queue
+            .attach(&file)
+            .map_err(|e| io_failure("attach record reader", e))?;
+
+        // Read and validate header + checksums into worker scratch before
+        // touching any caller page or row buffers.
+        let combined = self.scratch_prefix_span(expected_checksum_bytes);
+        let mut header_bytes = match self.ring.transfer(&file, &[combined], false) {
+            Ok(bytes) => bytes,
+            Err(_) if expected_checksum_bytes > 0 => {
+                let header_only = self.scratch_prefix_span(0);
+                self.ring.transfer(&file, &[header_only], false)?
+            }
+            Err(error) => return Err(error),
+        };
+        let header = Header::decode(&self.scratch.as_slice()[..HEADER_BYTES])
+            .map_err(|error| invalid(format!("record file {}: {error}", path.display())))?;
+        check_tail_pages(&header)?;
+        // The writer fills this checksum after reserving the indexed header.
+        expected.row_checksum = header.row_checksum;
+        if header != expected {
+            return Err(invalid(format!(
+                "record file {} has a different header than the indexed record",
+                path.display()
+            )));
+        }
+        let checksum_bytes = header.checksum_bytes() as usize;
+        if checksum_bytes > 0 && header_bytes == HEADER_BYTES as u64 {
+            let span = self.scratch_checksum_span(checksum_bytes);
+            header_bytes += self.ring.transfer(&file, &[span], false)?;
+        }
+        let _ = header_bytes;
+
+        let row_span_count = row_plan.as_ref().map_or(0, |(_, spans)| spans.len());
+        let mut spans = Vec::with_capacity(pages.len() + row_span_count);
+        for (page, &address) in range.clone().zip(pages) {
+            spans.push(Span {
+                address,
+                offset: header.page_segment + page as u64 * page_bytes,
+                length: page_bytes as usize,
+            });
+        }
+        if let Some((_, row_spans)) = &row_plan {
+            spans.extend_from_slice(row_spans);
+        }
+
+        let moved = if spans.is_empty() {
+            0
+        } else {
+            self.ring.transfer(&file, &spans, false)?
+        };
+
+        if !pages.is_empty() {
+            self.page_sums.resize(pages.len(), 0);
+            // SAFETY: The caller keeps every slot in `pages` valid for
+            // `page_bytes` until this job's reply, and the read into it completed.
+            unsafe {
+                hash_pages_parallel(
+                    &self.name,
+                    self.parallel_cpus,
+                    pages,
+                    page_bytes as usize,
+                    &mut self.page_sums,
+                    #[cfg(any(test, feature = "test-support"))]
+                    &self.faults,
+                );
+            }
+            let segment =
+                &self.scratch.as_slice()[HEADER_BYTES..HEADER_BYTES + checksum_bytes];
+            for ((page, &address), &sum) in range.zip(pages).zip(&self.page_sums) {
+                let stored =
+                    u64::from_le_bytes(segment[page * 8..(page + 1) * 8].try_into().unwrap());
+                if sum != stored {
+                    return Err(invalid(format!(
+                        "page record {page} of {} failed checksum verification",
+                        path.display()
+                    )));
+                }
+                if expand_replicas && header.replication().pages {
+                    for rank in 1..header.ranks.len() {
+                        // SAFETY: The caller owns a full per-rank destination slot; shares are disjoint.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                address as *const u8,
+                                (address + rank * page_bytes as usize) as *mut u8,
+                                page_bytes as usize,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if let (Some(buffers), Some((layout, row_spans))) = (row, &row_plan) {
+            if crate::record::checksum_pieces(row_spans.iter().map(|s| (s.address, s.length)))
+                != header.row_checksum
+            {
+                return Err(invalid(format!(
+                    "row record of {} failed checksum verification",
+                    path.display()
+                )));
+            }
+            if replicated_row && expand_replicas {
+                crate::record::copy_row(layout, buffers, layout);
+            }
+        }
+
         Ok(moved)
     }
 
@@ -1965,14 +2604,36 @@ impl Iterator for Chunks<'_> {
                 self.done = 0;
                 continue;
             }
-            let length = (span.length - self.done).min(CHUNK_BYTES);
-            let chunk = Chunk {
-                address: span.address + self.done,
-                offset: span.offset + self.done as u64,
-                length: length as u32,
-            };
+            let address = span.address + self.done;
+            let offset = span.offset + self.done as u64;
+            let mut length = (span.length - self.done).min(CHUNK_BYTES);
             self.done += length;
-            return Some(chunk);
+            // Coalesce adjacent spans that are contiguous in both memory and
+            // file offset into one direct-I/O submission up to `CHUNK_BYTES`.
+            while self.done == self.spans[self.index].length && length < CHUNK_BYTES {
+                let Some(next) = self.spans.get(self.index + 1) else {
+                    break;
+                };
+                if next.length == 0 {
+                    self.index += 1;
+                    self.done = 0;
+                    continue;
+                }
+                if address.checked_add(length) != Some(next.address)
+                    || offset.checked_add(length as u64) != Some(next.offset)
+                {
+                    break;
+                }
+                let take = next.length.min(CHUNK_BYTES - length);
+                length += take;
+                self.index += 1;
+                self.done = take;
+            }
+            return Some(Chunk {
+                address,
+                offset,
+                length: length as u32,
+            });
         }
     }
 }
@@ -1996,14 +2657,40 @@ impl Ring {
     fn new() -> Result<Self> {
         let ring = IoUring::new(RING_DEPTH as u32)
             .map_err(|error| io_failure("create the disk thread's io_uring", error))?;
-        Ok(Self {
+        Ok(Self::from_ring(ring))
+    }
+
+    /// Create a worker-local `io_uring`, enabling single-issuer and
+    /// deferred/cooperative taskrun flags when the host kernel and seccomp
+    /// policy permit them.
+    fn new_on_worker() -> Result<Self> {
+        let entries = RING_DEPTH as u32;
+        let ring = IoUring::builder()
+            .setup_single_issuer()
+            .setup_defer_taskrun()
+            .setup_taskrun_flag()
+            .build(entries)
+            .or_else(|_| {
+                IoUring::builder()
+                    .setup_single_issuer()
+                    .setup_coop_taskrun()
+                    .setup_taskrun_flag()
+                    .build(entries)
+            })
+            .or_else(|_| IoUring::new(entries))
+            .map_err(|error| io_failure("create the disk thread's io_uring", error))?;
+        Ok(Self::from_ring(ring))
+    }
+
+    fn from_ring(ring: IoUring) -> Self {
+        Self {
             ring,
             slots: vec![Chunk::default(); RING_DEPTH],
             free: (0..RING_DEPTH).collect(),
             broken: None,
             #[cfg(test)]
             submitted_chunks: 0,
-        })
+        }
     }
 
     /// Move every span, keeping up to [`RING_DEPTH`] chunks in flight, and
@@ -2196,6 +2883,10 @@ struct Ring {
 
 #[cfg(windows)]
 impl Ring {
+    fn new_on_worker() -> Result<Self> {
+        Self::new()
+    }
+
     fn new() -> Result<Self> {
         Ok(Self {
             queue: flare_eos::completion::Queue::new(RING_DEPTH)
@@ -3683,21 +4374,25 @@ mod tests {
             worker_released.store(true, std::sync::atomic::Ordering::Release);
             drop(reply);
         });
-        let mut disk = DiskThread {
-            sender: Some(sender),
+        let mut disk = DiskThread(DiskPool {
+            write: Lane {
+                sender: Some(sender),
+                thread: Some(thread),
+                outstanding: Cell::new(1),
+            },
+            reads: Vec::new(),
             receiver,
-            thread: Some(thread),
-            outstanding: Cell::new(1),
-        };
+            total_outstanding: Cell::new(1),
+        });
         let error = disk.close_until(Instant::now()).unwrap_err();
         assert!(error.to_string().contains("did not drain"));
-        assert!(disk.thread.is_some());
+        assert!(disk.0.write.thread.is_some());
         assert!(!released.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(disk.outstanding.get(), 1);
+        assert_eq!(disk.0.total_outstanding.get(), 1);
         release.send(()).unwrap();
         disk.close_until(Instant::now() + Duration::from_secs(1))
             .unwrap();
-        assert!(disk.thread.is_none());
+        assert!(disk.0.write.thread.is_none());
         assert!(released.load(std::sync::atomic::Ordering::Acquire));
         disk.close_until(Instant::now()).unwrap();
     }
@@ -3772,12 +4467,16 @@ mod tests {
             let _jobs = jobs;
             let _ = parked.recv();
         });
-        let stalled = DiskThread {
-            sender: Some(sender),
+        let stalled = DiskThread(DiskPool {
+            write: Lane {
+                sender: Some(sender),
+                thread: Some(thread),
+                outstanding: Cell::new(0),
+            },
+            reads: Vec::new(),
             receiver,
-            thread: Some(thread),
-            outstanding: Cell::new(0),
-        };
+            total_outstanding: Cell::new(0),
+        });
         for index in 0..QUEUE_DEPTH {
             stalled
                 .submit(Job::Unlink {
@@ -3793,7 +4492,7 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.to_string().contains("full"), "{error}");
-        assert_eq!(stalled.outstanding.get(), QUEUE_DEPTH);
+        assert_eq!(stalled.0.total_outstanding.get(), QUEUE_DEPTH);
         drop(release);
         drop(stalled);
 
@@ -4053,6 +4752,7 @@ mod tests {
 
         let mut writer = Worker::new(
             "open-test",
+            1,
             Ring::new().unwrap(),
             AlignedBuffer::new(HEADER_BYTES + CHECKSUM_SCRATCH_BYTES).unwrap(),
             Faults::default(),
@@ -5025,5 +5725,448 @@ mod tests {
         assert_eq!(fs::metadata(&target).unwrap().len(), 4);
         disk.close().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunks_coalesce_contiguous_spans_and_respect_chunk_limit() {
+        let base = 0x10_0000usize;
+        let spans = [
+            Span {
+                address: base,
+                offset: 4096,
+                length: 4096,
+            },
+            Span {
+                address: base + 4096,
+                offset: 8192,
+                length: 0,
+            },
+            Span {
+                address: base + 4096,
+                offset: 8192,
+                length: 8192,
+            },
+            // Non-contiguous address breaks coalescing even with contiguous file offset.
+            Span {
+                address: base + 0x10_0000,
+                offset: 16384,
+                length: 4096,
+            },
+            // Non-contiguous file offset breaks coalescing even with contiguous address.
+            Span {
+                address: base + 0x10_1000,
+                offset: 32768,
+                length: 4096,
+            },
+            // Adjacent spans exceeding CHUNK_BYTES split cleanly at CHUNK_BYTES.
+            Span {
+                address: base + 0x20_0000,
+                offset: 65536,
+                length: CHUNK_BYTES - 4096,
+            },
+            Span {
+                address: base + 0x20_0000 + CHUNK_BYTES - 4096,
+                offset: 65536 + (CHUNK_BYTES - 4096) as u64,
+                length: 8192,
+            },
+        ];
+        let chunks: Vec<Chunk> = Chunks {
+            spans: &spans,
+            index: 0,
+            done: 0,
+        }
+        .collect();
+        assert_eq!(chunks.len(), 5);
+        assert_eq!((chunks[0].address, chunks[0].offset, chunks[0].length), (base, 4096, 12288));
+        assert_eq!(
+            (chunks[1].address, chunks[1].offset, chunks[1].length),
+            (base + 0x10_0000, 16384, 4096)
+        );
+        assert_eq!(
+            (chunks[2].address, chunks[2].offset, chunks[2].length),
+            (base + 0x10_1000, 32768, 4096)
+        );
+        assert_eq!(
+            (chunks[3].address, chunks[3].offset, chunks[3].length),
+            (base + 0x20_0000, 65536, CHUNK_BYTES as u32)
+        );
+        assert_eq!(
+            (chunks[4].address, chunks[4].offset, chunks[4].length),
+            (
+                base + 0x20_0000 + CHUNK_BYTES,
+                65536 + CHUNK_BYTES as u64,
+                4096
+            )
+        );
+    }
+
+    #[test]
+    fn disk_pool_isolates_reads_from_blocked_write_lane() {
+        let Some(directory) = test_directory("pool-isolation") else {
+            return;
+        };
+        let (write_gate, write_entered, write_release) = IoGate::new();
+        let mut pool = DiskPool::start_with_faults(
+            "pool-iso",
+            4,
+            Faults {
+                io_gate: Some(write_gate),
+                ..Default::default()
+            },
+            Faults::default(),
+        )
+        .unwrap();
+        assert!(pool.has_dedicated_reads());
+        assert_eq!(pool.read_lane_count(), 4);
+
+        // Write 4 records while gate is disarmed (use a clean setup writer first).
+        let setup = DiskThread::start("pool-iso-setup").unwrap();
+        let mut records = Vec::new();
+        for idx in 0..4u8 {
+            let key = PrefixKey {
+                consumed_tokens: 128,
+                digest: [idx + 20; 16],
+            };
+            let hdr = header(key, 2);
+            let page_bytes = hdr.page_record_bytes() as usize;
+            let row_bytes = hdr.row_record_bytes() as usize;
+            let p0 = buffer(page_bytes, idx + 1);
+            let p1 = buffer(page_bytes, idx + 2);
+            let row = buffer(row_bytes, idx + 3);
+            let tmp = directory.join(temporary_name(&key));
+            let path = directory.join(file_name(&key));
+            setup
+                .submit(Job::Create {
+                    id: JobId(u64::from(idx) + 1),
+                    temporary: tmp,
+                    header: hdr.clone(),
+                    row: true,
+                    sums: None,
+                    replication: Some(Default::default()),
+                })
+                .unwrap();
+            setup
+                .submit(Job::WritePages {
+                    id: JobId(u64::from(idx) + 1),
+                    window: 0,
+                    first: 0,
+                    buffers: vec![p0.address(), p1.address()],
+                })
+                .unwrap();
+            setup
+                .submit(Job::WriteRow {
+                    id: JobId(u64::from(idx) + 1),
+                    buffers: vec![row.address()],
+                })
+                .unwrap();
+            setup
+                .submit(Job::Commit {
+                    id: JobId(u64::from(idx) + 1),
+                    path: path.clone(),
+                    sync: false,
+                })
+                .unwrap();
+            for reply in wait(&setup, 4) {
+                succeeded(&reply);
+            }
+            records.push((hdr, path, p0, p1, row));
+        }
+        drop(setup);
+
+        // Block the write lane on its IoGate.
+        let blocked_target = directory.join("blocked-truncate.ckpt");
+        fs::write(&blocked_target, b"0123456789").unwrap();
+        pool.submit_write(Job::Truncate {
+            id: JobId(100),
+            path: blocked_target.clone(),
+            length: 4,
+        })
+        .unwrap();
+        write_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Submit 4 concurrent ReadWindow jobs across the dedicated read lanes.
+        let mut dsts = Vec::new();
+        let mut assigned_lanes = Vec::new();
+        for (idx, (hdr, path, _, _, _)) in records.iter().enumerate() {
+            let p0 = AlignedBuffer::new(hdr.page_record_bytes() as usize).unwrap();
+            let p1 = AlignedBuffer::new(hdr.page_record_bytes() as usize).unwrap();
+            let row = AlignedBuffer::new(hdr.row_record_bytes() as usize).unwrap();
+            let lane = pool
+                .submit_read(Job::ReadWindow {
+                    id: JobId(200 + idx as u64),
+                    window: 0,
+                    path: path.clone(),
+                    expected: Box::new(hdr.clone()),
+                    first: 0,
+                    pages: vec![p0.address(), p1.address()],
+                    row: Some(vec![row.address()]),
+                    expand_replicas: false,
+                })
+                .unwrap();
+            assigned_lanes.push(lane);
+            dsts.push((p0, p1, row));
+        }
+
+        // All 4 reads must finish promptly via wait_reply while the write lane remains blocked.
+        let mut replies = Vec::new();
+        let started = Instant::now();
+        while replies.len() < 4 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "dedicated reads stalled behind blocked write lane ({}/4)",
+                replies.len()
+            );
+            assert_eq!(
+                pool.wait_reply(Duration::from_secs(5), &mut replies),
+                WaitStatus::Replied
+            );
+        }
+        for reply in &replies {
+            assert_eq!(reply.operation, Operation::ReadWindow);
+            let expected_bytes =
+                2 * records[0].0.page_record_bytes() + records[0].0.row_record_bytes();
+            assert_eq!(succeeded(reply), expected_bytes);
+        }
+        for ((_, _, sp0, sp1, srow), (dp0, dp1, drow)) in records.iter().zip(&dsts) {
+            assert_eq!(dp0.as_slice(), sp0.as_slice());
+            assert_eq!(dp1.as_slice(), sp1.as_slice());
+            assert_eq!(drow.as_slice(), srow.as_slice());
+        }
+        // Write lane remains blocked until its gate releases.
+        assert!(!pool.is_idle());
+        write_release.send(()).unwrap();
+        replies.clear();
+        assert_eq!(
+            pool.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Replied
+        );
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, JobId(100));
+        succeeded(&replies[0]);
+        assert!(pool.is_idle());
+        assert_eq!(fs::metadata(&blocked_target).unwrap().len(), 4);
+        pool.close().unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn read_window_and_read_packed_window_verify_integrity_and_reject_corruption() {
+        let Some(directory) = test_directory("read-window-verify") else {
+            return;
+        };
+        let mut thread = DiskThread::start("read-window-verify").unwrap();
+        let key = PrefixKey {
+            consumed_tokens: 192,
+            digest: [41; 16],
+        };
+        let hdr = header(key, 3);
+        let page_bytes = hdr.page_record_bytes() as usize;
+        let row_bytes = hdr.row_record_bytes() as usize;
+        let p0 = buffer(page_bytes, 11);
+        let p1 = buffer(page_bytes, 22);
+        let p2 = buffer(page_bytes, 33);
+        let row = buffer(row_bytes, 44);
+        let path = directory.join(file_name(&key));
+        thread
+            .submit(Job::Create {
+                id: JobId(1),
+                temporary: directory.join(temporary_name(&key)),
+                header: hdr.clone(),
+                row: true,
+                sums: None,
+                replication: Some(Default::default()),
+            })
+            .unwrap();
+        thread
+            .submit(Job::WritePages {
+                id: JobId(1),
+                window: 0,
+                first: 0,
+                buffers: vec![p0.address(), p1.address(), p2.address()],
+            })
+            .unwrap();
+        thread
+            .submit(Job::WriteRow {
+                id: JobId(1),
+                buffers: vec![row.address()],
+            })
+            .unwrap();
+        thread
+            .submit(Job::Commit {
+                id: JobId(1),
+                path: path.clone(),
+                sync: false,
+            })
+            .unwrap();
+        for reply in wait(&thread, 4) {
+            succeeded(&reply);
+        }
+
+        // Partial page range + row succeeds and matches exact bytes.
+        let mut dp1 = AlignedBuffer::new(page_bytes).unwrap();
+        let dp2 = AlignedBuffer::new(page_bytes).unwrap();
+        let mut drow = AlignedBuffer::new(row_bytes).unwrap();
+        thread
+            .submit(Job::ReadWindow {
+                id: JobId(2),
+                window: 7,
+                path: path.clone(),
+                expected: Box::new(hdr.clone()),
+                first: 1,
+                pages: vec![dp1.address(), dp2.address()],
+                row: Some(vec![drow.address()]),
+                expand_replicas: false,
+            })
+            .unwrap();
+        let rep = wait(&thread, 1).pop().unwrap();
+        assert_eq!(rep.operation, Operation::ReadWindow);
+        assert_eq!(rep.window, 7);
+        assert_eq!(succeeded(&rep), 2 * page_bytes as u64 + row_bytes as u64);
+        assert_eq!(dp1.as_slice(), p1.as_slice());
+        assert_eq!(dp2.as_slice(), p2.as_slice());
+        assert_eq!(drow.as_slice(), row.as_slice());
+
+        // Mismatched expected header fails WITHOUT touching destination buffers.
+        dp1.as_mut_slice().fill(0xee);
+        drow.as_mut_slice().fill(0xee);
+        let wrong = header(
+            PrefixKey {
+                consumed_tokens: 192,
+                digest: [99; 16],
+            },
+            3,
+        );
+        thread
+            .submit(Job::ReadWindow {
+                id: JobId(3),
+                window: 0,
+                path: path.clone(),
+                expected: Box::new(wrong),
+                first: 0,
+                pages: vec![dp1.address()],
+                row: Some(vec![drow.address()]),
+                expand_replicas: false,
+            })
+            .unwrap();
+        let err = failed(&wait(&thread, 1).pop().unwrap());
+        assert!(err.contains("different header"), "{err}");
+        assert!(dp1.as_slice().iter().all(|&b| b == 0xee));
+        assert!(drow.as_slice().iter().all(|&b| b == 0xee));
+
+        // Corrupt page 1 payload is caught by checksum verification.
+        corrupt(&path, hdr.page_segment + page_bytes as u64 + 17);
+        thread
+            .submit(Job::ReadWindow {
+                id: JobId(4),
+                window: 0,
+                path: path.clone(),
+                expected: Box::new(hdr.clone()),
+                first: 1,
+                pages: vec![dp1.address()],
+                row: None,
+                expand_replicas: false,
+            })
+            .unwrap();
+        let err = failed(&wait(&thread, 1).pop().unwrap());
+        assert!(err.contains("checksum verification"), "{err}");
+
+        // Corrupt row payload is caught by row checksum verification.
+        corrupt(&path, hdr.row_segment + 13);
+        thread
+            .submit(Job::ReadWindow {
+                id: JobId(5),
+                window: 0,
+                path: path.clone(),
+                expected: Box::new(hdr.clone()),
+                first: 0,
+                pages: vec![dp1.address()],
+                row: Some(vec![drow.address()]),
+                expand_replicas: false,
+            })
+            .unwrap();
+        let err = failed(&wait(&thread, 1).pop().unwrap());
+        assert!(err.contains("row record") && err.contains("checksum"), "{err}");
+
+        // Packed v4 single-shot read round-trips and rejects mismatched header.
+        let packed_key = PrefixKey {
+            consumed_tokens: 64,
+            digest: [77; 16],
+        };
+        let payload = vec![0xab; 5120];
+        let crc = crc32fast::hash(&payload);
+        let unit = crate::shared::wire::PackedUnit {
+            kind: crate::shared::wire::packed_unit::Kind::Page as i32,
+            logical_index: 0,
+            stored_rank: 0,
+            replicas: Vec::new(),
+            representation: crate::shared::wire::packed_unit::Representation::Packet as i32,
+            profile: vec![1u8; 32],
+            original_length: hdr.page_record_bytes(),
+            stored_length: payload.len() as u64,
+            stored_crc: crc,
+            original_crc: crc,
+            raw_xxh3: 0,
+        };
+        let packed_hdr = header(packed_key, 1)
+            .with_packed(crate::shared::wire::PackedOffer {
+                first_page: 0,
+                units: vec![unit],
+            })
+            .unwrap();
+        let metadata = packed_hdr.packed_metadata().unwrap();
+        let packed_path = directory.join(file_name(&packed_key));
+        thread
+            .submit(Job::WritePacked {
+                id: JobId(6),
+                temporary: directory.join(temporary_name(&packed_key)),
+                path: packed_path.clone(),
+                header: packed_hdr.clone(),
+                metadata,
+                payloads: PackedPayload::Owned(vec![payload.clone()]),
+                sync: false,
+            })
+            .unwrap();
+        succeeded(&wait(&thread, 1).pop().unwrap());
+
+        thread
+            .submit(Job::ReadPackedWindow {
+                id: JobId(7),
+                window: 3,
+                path: packed_path.clone(),
+                expected: Box::new(packed_hdr.clone()),
+                offset: packed_hdr.page_segment,
+                length: payload.len(),
+            })
+            .unwrap();
+        let rep = wait(&thread, 1).pop().unwrap();
+        assert_eq!(rep.operation, Operation::ReadPackedWindow);
+        assert_eq!(rep.window, 3);
+        assert_eq!(succeeded(&rep), payload.len() as u64);
+        assert_eq!(rep.payload.as_deref(), Some(&payload));
+
+        let wrong_packed = header(
+            PrefixKey {
+                consumed_tokens: 64,
+                digest: [88; 16],
+            },
+            1,
+        )
+        .with_packed(packed_hdr.packed.as_ref().unwrap().offer().clone())
+        .unwrap();
+        thread
+            .submit(Job::ReadPackedWindow {
+                id: JobId(8),
+                window: 0,
+                path: packed_path,
+                expected: Box::new(wrong_packed),
+                offset: packed_hdr.page_segment,
+                length: payload.len(),
+            })
+            .unwrap();
+        let err = failed(&wait(&thread, 1).pop().unwrap());
+        assert!(err.contains("different header"), "{err}");
+
+        thread.close().unwrap();
+        fs::remove_dir_all(&directory).unwrap();
     }
 }

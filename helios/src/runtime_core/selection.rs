@@ -25,7 +25,18 @@ pub struct LoadOptions {
     pub pool_ram_limit: Option<super::PoolMemoryLimit>,
     /// Auxiliary embedding-table storage; defaults to disk when absent.
     pub embedding_table_storage: Option<crate::engram::Storage>,
-    /// Per-host RAM bytes for disk-backed embedding rows; zero disables, absent selects by memory topology.
+    /// Private Linux directory for sharing resident planes with replicas of the same core.
+    pub embedding_table_share_directory: Option<std::path::PathBuf>,
+    /// The share directory arrived from `[paths] embedding_table_share` in `config.toml`
+    /// (host-wide, advisory): loads that cannot share — no embedding catalog, non-RAM storage,
+    /// integrated GPUs, non-Linux hosts, an unopenable directory — fall back to private tables
+    /// with a startup note instead of failing, so a provisioned host key never breaks unrelated
+    /// models or per-invocation overrides. An explicit `--embedding-table-share-directory`
+    /// keeps the fail-closed contract.
+    pub embedding_table_share_from_config: bool,
+    /// Per-host RAM budget for disk-backed embedding tables: complete tables promote to host RAM
+    /// in ascending layer order while they fit, and remaining budget backs the disk row cache;
+    /// zero disables, absent selects by memory topology.
     pub embedding_table_cache_bytes: Option<u64>,
     /// Keep original scale-plane bytes in host RAM while embedding weights remain on disk.
     /// When absent, enabled for disk tables on discrete GPUs.
@@ -78,21 +89,25 @@ impl LoadOptions {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
         has_scale_planes
-            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
+            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
+    #[cfg(test)]
     pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
         cache_bytes != 0
-            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
+            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
             && !self.no_embedding_table_prefetch
     }
 
     pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
         self.embedding_table_cache_bytes.unwrap_or_else(|| {
-            if has_tables && self.embedding_table_storage.unwrap_or_default().uses_disk_cache() {
+            if has_tables
+                && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            {
                 if integrated { 1 << 30 } else { 4 << 30 }
             } else {
                 0
@@ -170,7 +185,7 @@ impl LoadOptions {
                 "prefix cache offload is not supported for models without a KV cache",
             ));
         }
-        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Memory {
+        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Auto {
             return Err(invalid(
                 "KV cache limits are not supported for models without a KV cache",
             ));
@@ -344,6 +359,9 @@ impl LoadOptions {
                     }
                     GraphKind::ScoredPrefill | GraphKind::Vision => {
                         graph.batch_capacity == 1 && graph.token_capacity > 0
+                    }
+                    GraphKind::AudioEncode => {
+                        graph.batch_capacity == 1 && graph.token_capacity == 1
                     }
                     GraphKind::Speculative => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
                     GraphKind::DiffusionEncode
@@ -677,6 +695,15 @@ impl BatchCatalog {
             functions: std::mem::take(&mut core.functions),
             graphs: std::mem::take(&mut core.graphs),
             execution: core.execution.take().unwrap(),
+        }
+    }
+
+    pub(super) fn view(&self) -> super::CatalogView<'_> {
+        super::CatalogView {
+            modules: &self.modules,
+            functions: &self.functions,
+            graphs: &self.graphs,
+            execution: Some(&self.execution),
         }
     }
 

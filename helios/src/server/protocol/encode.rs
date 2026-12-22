@@ -114,6 +114,8 @@ struct Usage {
     generated: u32,
     cached: u64,
     reasoning: u32,
+    /// The runtime ended the choice's generation as cancelled.
+    cancelled: bool,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PromptUsage {
@@ -177,6 +179,7 @@ pub(crate) struct Encoder {
     completed_items: usize,
     incomplete_item: Option<usize>,
     previous_response_id: Option<String>,
+    store: bool,
 }
 impl Encoder {
     pub fn new(
@@ -241,10 +244,14 @@ impl Encoder {
             completed_items: 0,
             incomplete_item: None,
             previous_response_id: None,
+            store: false,
         }
     }
     pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
         self.previous_response_id = previous_response_id;
+    }
+    pub fn set_store(&mut self, store: bool) {
+        self.store = store;
     }
     pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
         use crate::server::inference::{Message, Part, Role};
@@ -669,12 +676,18 @@ impl Encoder {
                 }
                 if !self.parallel_tool_calls && self.outputs[index].has_tools() {
                     self.tool_limit_reached[index] = true;
+                    self.usage[index].cancelled = true;
                     break;
                 }
                 if let ToolChoice::Named(selected) = &self.tool_choice {
                     if name != selected {
                         return Err(format!("model emitted tool {name:?}, but tool_choice selects {selected:?}").into());
                     }
+                }
+                if let ToolChoice::Allowed { tools, .. } = &self.tool_choice
+                    && !tools.iter().any(|allowed| allowed == name)
+                {
+                    return Err(format!("model emitted tool {name:?}, which is outside allowed_tools").into());
                 }
                 if self.tool_choice != ToolChoice::Auto && self.tool(name).is_none() {
                     return Err(format!("model emitted undeclared tool {name}").into());
@@ -768,6 +781,7 @@ impl Encoder {
     ) -> Result<Vec<Frame>> {
         let execution_error = cause == Termination::ExecutionError;
         let tool_limit = self.tool_limit_reached[index];
+        let cancelled = cause == Termination::Cancelled || self.usage[index].cancelled;
         let cause = if tool_limit { Termination::Cancelled } else { cause };
         if execution_error || (!tool_limit && cause == Termination::Cancelled) {
             self.suppress_timings = true;
@@ -806,8 +820,12 @@ impl Encoder {
         if abandoned {
             self.incomplete_item = None;
         }
-        if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Named(_))
-            && !self.outputs[index].has_tools()
+        if matches!(
+            self.tool_choice,
+            ToolChoice::Required
+                | ToolChoice::Named(_)
+                | ToolChoice::Allowed { required: true, .. }
+        ) && !self.outputs[index].has_tools()
         {
             return Err("required tool choice was not satisfied: the model did not produce a completed tool call".into());
         }
@@ -823,6 +841,7 @@ impl Encoder {
             generated,
             cached,
             reasoning: self.usage[index].reasoning,
+            cancelled,
         };
         self.stop = stop;
         if matches!(self.protocol, Protocol::Chat | Protocol::Completions) {
@@ -926,6 +945,14 @@ impl Encoder {
         Some(value)
     }
 
+    /// Generated-token count of each finished choice in response order, `None`
+    /// for a choice whose generation the runtime ended as cancelled.
+    pub fn choice_generated_tokens(&self) -> Vec<Option<u32>> {
+        self.usage
+            .iter()
+            .map(|usage| (!usage.cancelled).then_some(usage.generated))
+            .collect()
+    }
     pub fn usage_value(&self) -> Value {
         let prompt_tokens: usize = self.prompts.iter().map(|p| p.tokens).sum();
         let image_tokens: usize = self.prompts.iter().map(|p| p.image_tokens).sum();
@@ -1002,12 +1029,17 @@ impl Encoder {
                         "type": if self.tool(name).is_some_and(|tool| tool.custom) { "custom" } else { "function" },
                         "name": name,
                     }),
+                    ToolChoice::Allowed { tools, required } => json!({
+                        "type": "allowed_tools",
+                        "mode": if *required { "required" } else { "auto" },
+                        "tools": tools.iter().map(|name| json!({"type": "function", "name": name})).collect::<Vec<_>>(),
+                    }),
                 };
                 let text_format = self
                     .text_format
                     .clone()
                     .unwrap_or_else(|| json!({"type": "text"}));
-                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
+                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":self.store,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
             }
         }
     }

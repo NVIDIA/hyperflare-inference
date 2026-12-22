@@ -7,8 +7,10 @@
 //! Native HTTP admission, bounded generation streams and direct graph scheduling.
 
 mod config;
+pub(crate) mod continuations;
 mod dashboard;
 pub(crate) mod diffusion_runtime;
+pub mod grpc;
 mod http;
 mod images;
 mod inference;
@@ -24,8 +26,10 @@ mod logprobs;
 mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
+mod responses;
 mod runtime;
 mod stops;
+mod audio;
 mod tokenize;
 mod videos;
 mod websocket;
@@ -109,7 +113,7 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::KeepAlive},
-    routing::{MethodRouter, get, post},
+    routing::{MethodRouter, delete, get, post},
 };
 use serde_json::{Value, json};
 use std::{
@@ -151,6 +155,9 @@ pub struct ServerConfig {
     /// Directory storing `/v1/videos` job records and completed MP4 clips.
     /// Defaults to a per-process temporary directory when unset by the caller.
     pub video_dir: Option<std::path::PathBuf>,
+    /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
+    /// Defaults to a per-process temporary directory when unset by the caller.
+    pub audio_voices_dir: Option<std::path::PathBuf>,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
     pub diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig,
     /// Put the server to sleep automatically after this idle duration with no active requests.
@@ -176,6 +183,7 @@ impl Default for ServerConfig {
             context_hint: String::new(),
             capacity_hint: String::new(),
             video_dir: None,
+            audio_voices_dir: None,
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
             diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig::default(),
             sleep_on_idle: None,
@@ -188,7 +196,7 @@ impl Default for ServerConfig {
 pub(crate) enum ServingRuntime {
     Text {
         model: Arc<ModelRuntime>,
-        grammar: Arc<crate::grammar::GrammarCompiler>,
+        grammar: Option<Arc<crate::grammar::GrammarCompiler>>,
     },
     Diffusion(Arc<DiffusionRuntime>),
 }
@@ -307,14 +315,14 @@ impl ServingRuntime {
     fn has_sleep_controller(&self) -> bool {
         match self {
             Self::Text { model, .. } => model.has_sleep_controller(),
-            Self::Diffusion(_) => false,
+            Self::Diffusion(diffusion) => diffusion.has_sleep_controller(),
         }
     }
 
     fn default_sleep_level(&self) -> SleepLevel {
         match self {
             Self::Text { model, .. } => model.default_sleep_level(),
-            Self::Diffusion(_) => SleepLevel::Level1,
+            Self::Diffusion(diffusion) => diffusion.default_sleep_level(),
         }
     }
 
@@ -367,7 +375,7 @@ impl ServingRuntime {
 
 const GENERATED_WINDOW: Duration = Duration::from_secs(60);
 const GENERATED_SAMPLE_PERIOD: Duration = Duration::from_secs(5);
-struct HttpState {
+pub(crate) struct HttpState {
     first_response: Arc<latency::FirstResponseSamples>,
     log_to_stderr: bool,
     runtime: ServingRuntime,
@@ -384,6 +392,10 @@ struct HttpState {
     ids: AtomicU64,
     api_key: Option<String>,
     videos: Option<Arc<videos::VideoStore>>,
+    voice_store: Option<Arc<audio::VoiceStore>>,
+    responses: Arc<responses::ResponseStore>,
+    pub(crate) continuations: Arc<continuations::ContinuationStore>,
+    pub(crate) served_names: Vec<String>,
     thinking_token_budget: Option<u32>,
     context_hint: String,
     capacity_hint: String,
@@ -404,6 +416,7 @@ struct HttpState {
     /// Shared in-flight auto-wake handle so concurrent callers coalesce onto one
     /// detached wake task and cancelling any caller never drops admission restoration.
     in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
+    chat_prefixes: Mutex<http::ChatPrefixCache>,
 }
 
 type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
@@ -436,11 +449,16 @@ impl HttpState {
             ));
         }
         match &self.runtime {
-            ServingRuntime::Text { model, grammar } => Ok((model, grammar)),
-            ServingRuntime::Diffusion(_) => Err(Error::admission(
-                AdmissionError::Feature,
-                "text generation is not supported by this model core",
-            )),
+            ServingRuntime::Text {
+                model,
+                grammar: Some(grammar),
+            } => Ok((model, grammar)),
+            ServingRuntime::Text { grammar: None, .. } | ServingRuntime::Diffusion(_) => {
+                Err(Error::admission(
+                    AdmissionError::Feature,
+                    "text generation is not supported by this model core",
+                ))
+            }
         }
     }
 
@@ -579,6 +597,73 @@ impl Drop for HttpLifetime {
     fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 
+/// Attach an NVDEC decoder on `cuda_context` when `capabilities` declares video input, or fail
+/// closed by stripping `Modality::Video` from `capabilities` when probing fails or no CUDA context
+/// is available.
+fn probe_video_input_capabilities<F>(
+    capabilities: &mut crate::model::CoreCapabilities,
+    mut images: Option<ImageProcessor>,
+    cuda_context: usize,
+    log_to_stderr: bool,
+    probe: F,
+) -> Option<ImageProcessor>
+where
+    F: FnOnce(usize) -> Result<Arc<dyn crate::frontend::images::video::VideoDecoder>>,
+{
+    if !capabilities.accepts(crate::model::Modality::Video) {
+        return images;
+    }
+    let disable_video = |caps: &mut crate::model::CoreCapabilities| {
+        caps.input_modalities
+            .retain(|m| *m != crate::model::Modality::Video);
+    };
+    let Some(processor) = images.take() else {
+        disable_video(capabilities);
+        return None;
+    };
+    if processor.has_video_decoder() {
+        return Some(processor);
+    }
+    if cuda_context == 0 {
+        if log_to_stderr {
+            eprintln!("warning: disabling video input (no live CUDA context available for NVDEC)");
+        }
+        disable_video(capabilities);
+        return Some(processor);
+    }
+    match probe(cuda_context) {
+        Ok(decoder) => Some(processor.with_video_decoder(decoder)),
+        Err(error) => {
+            if log_to_stderr {
+                eprintln!("warning: disabling video input (NVDEC probe failed: {error})");
+            }
+            disable_video(capabilities);
+            Some(processor)
+        }
+    }
+}
+
+/// Propagate an unconfirmed NVDEC CUDA stream drain into `Server::close()`'s `Shutdown` verdict
+/// and retain `ImageProcessor` (owning `NvdecVideoDecoder` / `libnvcuvid`) until process exit so
+/// callers cannot destroy the CUDA context or unload the decoder library while work may remain live.
+fn finalize_video_decoder_shutdown(
+    shutdown: &mut Shutdown,
+    images: Option<&Arc<ImageProcessor>>,
+) {
+    if let Some(images) = images
+        && images.is_video_decoder_undrained()
+    {
+        shutdown.drained = false;
+        if shutdown.error.is_none() {
+            shutdown.error = Some(Error::execution(
+                ExecutionError::Drain,
+                "NVDEC video decoder left a CUDA stream undrained",
+            ));
+        }
+        std::mem::forget(Arc::clone(images));
+    }
+}
+
 #[derive(Debug)]
 pub struct StartFailure {
     pub message: Error,
@@ -651,10 +736,25 @@ impl Server {
             );
         }
         let diffusion_only = has_diffusion && !has_text;
-        let capabilities = Arc::new(crate::model::CoreCapabilities::from_contract(
-            &model.contract,
-            &manifest,
-        )?);
+        let mut capabilities =
+            crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
+        let images = probe_video_input_capabilities(
+            &mut capabilities,
+            images,
+            manifest.context,
+            config.log_to_stderr,
+            |ctx| {
+                // SAFETY: `manifest.context` is a live rank-0 CUDA context owned by the caller
+                // through confirmed drain of this server.
+                let decoder = unsafe {
+                    crate::frontend::images::video::NvdecVideoDecoder::probe(
+                        ctx as *mut std::ffi::c_void,
+                    )
+                }?;
+                Ok(Arc::new(decoder))
+            },
+        );
+        let capabilities = Arc::new(capabilities);
         for variant in &capabilities.video_outputs {
             if !manifest.is_video_output(variant.graph_index, &variant.buffer) {
                 return Err(Error::execution(
@@ -667,12 +767,32 @@ impl Server {
                 .into());
             }
         }
+        for variant in &capabilities.audio_outputs {
+            if variant.streaming && !manifest.allows_audio_output_samples(variant.graph_index) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "AUDIO_PCM_F32 output {:?} in graph {} is not bound in ExecutionManifest",
+                        variant.buffer, variant.graph_name
+                    ),
+                )
+                .into());
+            }
+        }
         let run = run_id();
         let video_store = if capabilities.serves_video() {
             let dir = config.video_dir.clone().unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("flare-videos-{}-{run:x}", std::process::id()))
             });
             Some(Arc::new(videos::VideoStore::open(dir)?))
+        } else {
+            None
+        };
+        let voice_store = if capabilities.speech.as_ref().is_some_and(|s| s.voice_cloning) {
+            let dir = config.audio_voices_dir.clone().unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("flare-voices-{}-{run:x}", std::process::id()))
+            });
+            Some(Arc::new(audio::VoiceStore::new(dir)?))
         } else {
             None
         };
@@ -701,14 +821,18 @@ impl Server {
                 )?
             }))
         } else {
-            let delimiters =
-                crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-            let grammar = Arc::new(crate::grammar::GrammarCompiler::new(
-                frontend.tokenizer(),
-                model.contract.vocabulary,
-                &model.eos_token_ids,
-                &delimiters,
-            )?);
+            let grammar = if capabilities.produces(crate::model::Modality::Text) {
+                let delimiters =
+                    crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
+                Some(Arc::new(crate::grammar::GrammarCompiler::new(
+                    frontend.tokenizer(),
+                    model.contract.vocabulary,
+                    &model.eos_token_ids,
+                    &delimiters,
+                )?))
+            } else {
+                None
+            };
             let runtime = Arc::new(unsafe {
                 ModelRuntime::start_with_graph_cost_cache(
                     manifest,
@@ -728,7 +852,11 @@ impl Server {
                 grammar,
             }
         };
+        // Return temporary glibc heap arenas allocated during runtime and grammar
+        // startup before binding the HTTP listener and accepting traffic.
+        flare_eos::trim_host_heap();
         let (shutdown_watch_tx, _) = watch::channel(false);
+        let continuations = Arc::new(continuations::ContinuationStore::default());
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
@@ -745,6 +873,10 @@ impl Server {
             ids: AtomicU64::new(1),
             api_key: config.api_key.clone(),
             videos: video_store,
+            voice_store,
+            responses: Arc::new(responses::ResponseStore::default()),
+            continuations,
+            served_names: config.served_names.clone(),
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
@@ -760,6 +892,7 @@ impl Server {
             shutdown_tx: shutdown_watch_tx,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -786,9 +919,7 @@ impl Server {
                             sampler.sample_generated();
                         }
                     });
-                    if let Some(idle_timeout) = state.sleep_on_idle
-                        && !matches!(state.runtime, ServingRuntime::Diffusion(_))
-                    {
+                    if let Some(idle_timeout) = state.sleep_on_idle {
                         let idle_state = state.clone();
                         tokio::spawn(async move {
                             idle_sleep_loop(idle_state, idle_timeout).await;
@@ -1043,6 +1174,7 @@ impl Server {
             }
         }
         let mut shutdown = self.runtime.close();
+        finalize_video_decoder_shutdown(&mut shutdown, self.state.images.as_ref());
         if shutdown.error.is_none() { shutdown.error = http_error; }
         *self.shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown.clone());
         shutdown
@@ -1056,7 +1188,7 @@ impl Drop for Server {
 
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
-fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
+pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
     let tokenizer_names: Arc<[String]> = models::model_names(state.runtime.config(), served_names).into();
     let model_catalog = Arc::new(models::ModelCatalog::new(
         state.runtime.config(),
@@ -1064,7 +1196,7 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         served_names,
         state.thinking_token_budget,
     ));
-    Router::new()
+    let authed = Router::new()
         .merge(models::router_with_catalog(model_catalog.clone()))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
@@ -1074,13 +1206,26 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
             MethodRouter::new()
                 .post(
                     videos::create
-                        .layer(Extension(model_catalog))
+                        .layer(Extension(model_catalog.clone()))
                         .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
                 )
                 .get(videos::list),
         )
         .route("/v1/videos/{id}", get(videos::retrieve).delete(videos::delete))
         .route("/v1/videos/{id}/content", get(videos::content))
+        .route(
+            "/v1/audio/speech",
+            post(audio::create_speech)
+                .layer(Extension(model_catalog))
+                .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
+        )
+        .route(
+            "/v1/audio/voices",
+            MethodRouter::new()
+                .get(audio::list_voices)
+                .post(audio::create_voice),
+        )
+        .route("/v1/audio/voices/{voice_id}", delete(audio::delete_voice))
         .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
@@ -1091,17 +1236,26 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
                 .post(http::generate.layer(middleware::from_fn_with_state(state.clone(), admit_http)))
                 .get(websocket::responses_websocket),
         )
+        .route(
+            "/v1/responses/{id}",
+            get(responses::retrieve).delete(responses::delete),
+        )
         .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
         .route("/v1/wake_up", post(wake_up_handler))
         .route("/v1/cache/reset", post(cache_reset_handler))
-        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .with_state(state.clone())
+        .merge(tonic::service::Routes::new(grpc::service(state.clone())).into_axum_router())
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
+    let public = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/worker", get(worker_telemetry))
+        .with_state(state);
+    authed
+        .merge(public)
         .layer(DefaultBodyLimit::max(max_body_bytes))
-        .with_state(state)
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Response {
@@ -1402,7 +1556,7 @@ async fn wake_up_handler(
     }
 }
 
-async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
+pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     let poll = (idle_timeout / 4)
         .max(Duration::from_millis(25))
@@ -1871,6 +2025,15 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
                 .chain(anthropic)
                 .all(|v| constant_time_eq(v, key.as_bytes()));
         if !valid {
+            if request
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.starts_with("application/grpc"))
+            {
+                return tonic::Status::unauthenticated("missing or invalid API key")
+                    .into_http::<axum::body::Body>();
+            }
             return http::error(
                 protocol,
                 StatusCode::UNAUTHORIZED,
@@ -1923,6 +2086,10 @@ fn try_admit_generation(state: &HttpState) -> AdmitOutcome {
             }
         }
         Err((IngressRejection::Full, _)) => {
+            state
+                .runtime
+                .metrics()
+                .admission_rejected(metrics::AdmissionLimit::HttpSlots);
             let mut message = format!(
                 "native HTTP admission is full: {} requests are active or queued",
                 state.ingress_capacity
@@ -2004,6 +2171,55 @@ fn acquire_ingress(
     slots: &Arc<Semaphore>,
 ) -> std::result::Result<OwnedSemaphorePermit, IngressRejection> {
     acquire_ingress_checked(accepting, &AtomicBool::new(false), slots).map_err(|(err, _)| err)
+}
+
+#[cfg(test)]
+pub(crate) fn test_pure_diffusion_http_state(
+    runtime: Arc<DiffusionRuntime>,
+    capabilities: Arc<crate::model::CoreCapabilities>,
+    response_model: String,
+    sleep_on_idle: Option<Duration>,
+    sleep_on_idle_level: IdleSleepLevel,
+    wake_on_request: bool,
+    shutdown_tx: watch::Sender<bool>,
+) -> HttpState {
+    HttpState {
+        first_response: Arc::new(latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: ServingRuntime::Diffusion(runtime),
+        capabilities,
+        frontend: Arc::new(images::tests::raw_text_frontend()),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(2)),
+        ingress_slots: Arc::new(Semaphore::new(8)),
+        max_body_bytes: 1024 * 1024,
+        frontend_capacity: 2,
+        ingress_capacity: 8,
+        run: run_id(),
+        ids: AtomicU64::new(1),
+        api_key: None,
+        videos: None,
+        voice_store: None,
+        responses: Arc::new(responses::ResponseStore::default()),
+        continuations: Arc::new(continuations::ContinuationStore::default()),
+        served_names: Vec::new(),
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model,
+        started: Instant::now(),
+        generated: Mutex::new(VecDeque::new()),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle,
+        sleep_on_idle_level,
+        wake_on_request,
+        last_activity_ms: AtomicU64::new(0),
+        shutdown_tx,
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
+    }
 }
 
 #[cfg(test)]
@@ -2262,5 +2478,192 @@ mod observation_tests {
         .unwrap();
         assert_eq!(level, SleepLevel::Level2);
         assert_eq!(timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn server_start_fails_closed_without_nvdec_context_and_close_retains_undrained_decoder() {
+        use crate::{
+            frontend::images::{
+                ImageLimits, ImageProcessor, ImageSettings, QwenImageSettings, RgbImage,
+                video::{
+                    VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings, VideoSeekPlan,
+                    VideoTrackProbe,
+                },
+            },
+            model::{
+                CoreCapabilities, Modality, VisionCapabilities,
+                contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout},
+            },
+        };
+
+        struct DrainTestDecoder {
+            undrained: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DrainTestDecoder {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        impl VideoDecoder for DrainTestDecoder {
+            fn probe_mp4(
+                &self,
+                _: &[u8],
+                _: &VideoConfig,
+                _: ImageLimits,
+            ) -> Result<VideoTrackProbe> {
+                unreachable!()
+            }
+            fn decode_mp4_window(
+                &self,
+                _: &[u8],
+                _: &VideoConfig,
+                _: ImageLimits,
+                _: &VideoSeekPlan,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) -> Result<Vec<Arc<RgbImage>>> {
+                unreachable!()
+            }
+            fn is_undrained(&self) -> bool {
+                self.undrained.load(Ordering::Acquire)
+            }
+        }
+
+        let make_caps_and_processor = || {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+            model.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+            model.contract.frontend.position_dimensions = 3;
+            model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+                feature_token: 248_056,
+                video_feature_token: Some(248_057),
+                span: None,
+            });
+            model.contract.vision = VisionCapabilities {
+                feature_slots: 1,
+                features_per_request: 256,
+                max_images: 4,
+                patches_per_feature: 4,
+                patch_capacities: vec![256, 1024],
+                patch_features: 0,
+            };
+            let manifest = crate::model::testing::manifest(&model);
+            let caps = CoreCapabilities::from_contract(&model.contract, &manifest).unwrap();
+            let qwen = QwenImageSettings {
+                min_pixels: 4096,
+                max_pixels: 65_536,
+                position_side: 48,
+                image_token_id: 248_056,
+                video_token_id: 248_057,
+            };
+            let video = VideoInputSettings {
+                fps: 2.0,
+                min_frames: 4,
+                max_frames: 768,
+                min_pixels: 4096,
+                max_pixels: 65_536,
+                temporal_patch_size: 2,
+                chunk_frames: 2,
+                framing: VideoFramingKind::TimestampedBracketed,
+            };
+            let limits =
+                ImageLimits::for_vision(&model.contract.vision, model.limits.max_sequence_tokens)
+                    .unwrap();
+            let proc = ImageProcessor::load(ImageSettings::Qwen(qwen), limits)
+                .unwrap()
+                .with_video_settings(Some(video))
+                .unwrap();
+            (caps, proc)
+        };
+
+        // 1. Fail-closed degradation when `cuda_context == 0`: strips Modality::Video, keeps Image.
+        let (mut caps, proc) = make_caps_and_processor();
+        assert!(caps.accepts(Modality::Video));
+        let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0, false, |_| {
+            panic!("probe must not run when cuda_context == 0");
+        })
+        .unwrap();
+        assert!(caps.accepts(Modality::Image));
+        assert!(!caps.accepts(Modality::Video));
+        assert!(!proc.has_video_decoder());
+
+        // 2. Fail-closed degradation when NVDEC probe returns an error.
+        let (mut caps, proc) = make_caps_and_processor();
+        let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
+            Err("libnvcuvid unavailable".into())
+        })
+        .unwrap();
+        assert!(caps.accepts(Modality::Image));
+        assert!(!caps.accepts(Modality::Video));
+        assert!(!proc.has_video_decoder());
+
+        // 3. Successful NVDEC probe attaches decoder and preserves Modality::Video.
+        let (mut caps, proc) = make_caps_and_processor();
+        let undrained_ok = Arc::new(AtomicBool::new(false));
+        let dropped_ok = Arc::new(AtomicBool::new(false));
+        let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
+            Ok(Arc::new(DrainTestDecoder {
+                undrained: undrained_ok.clone(),
+                dropped: dropped_ok.clone(),
+            }))
+        })
+        .unwrap();
+        assert!(caps.accepts(Modality::Video));
+        assert!(proc.has_video_decoder());
+
+        // 4. Drained shutdown leaves `Shutdown { drained: true, error: None }` and drops decoder.
+        let proc_arc = Arc::new(proc);
+        let mut shutdown = Shutdown {
+            drained: true,
+            error: None,
+        };
+        finalize_video_decoder_shutdown(&mut shutdown, Some(&proc_arc));
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+        drop(proc_arc);
+        assert!(
+            dropped_ok.load(Ordering::Acquire),
+            "drained video decoder must drop normally on shutdown"
+        );
+
+        // 5. Undrained shutdown forces `Shutdown { drained: false, error: Some(_) }` and retains
+        // the decoder until process exit rather than unloading libnvcuvid while stream may be live.
+        let (mut caps, proc) = make_caps_and_processor();
+        let undrained_flag = Arc::new(AtomicBool::new(true));
+        let dropped_flag = Arc::new(AtomicBool::new(false));
+        let proc = probe_video_input_capabilities(&mut caps, Some(proc), 0x1000, false, |_| {
+            Ok(Arc::new(DrainTestDecoder {
+                undrained: undrained_flag.clone(),
+                dropped: dropped_flag.clone(),
+            }))
+        })
+        .unwrap();
+        let proc_arc = Arc::new(proc);
+        let mut shutdown = Shutdown {
+            drained: true,
+            error: None,
+        };
+        finalize_video_decoder_shutdown(&mut shutdown, Some(&proc_arc));
+        assert!(!shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("undrained")),
+            "expected undrained shutdown error, got {:?}",
+            shutdown.error
+        );
+        drop(proc_arc);
+        assert!(
+            !dropped_flag.load(Ordering::Acquire),
+            "undrained video decoder must be retained until process exit"
+        );
     }
 }

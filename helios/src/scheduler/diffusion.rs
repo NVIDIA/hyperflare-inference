@@ -886,6 +886,7 @@ impl RequestScheduler {
             plan_owner: Arc::new(()),
             limits,
             free_image_slots,
+            free_audio_slots: BTreeSet::new(),
             capabilities,
             identity: [0u8; 32],
             cache,
@@ -895,6 +896,7 @@ impl RequestScheduler {
             free_pages: BTreeSet::new(),
             device_pages: 0,
             free_device_pages: 0,
+            shared_host_kv: false,
             free_snapshots: BTreeSet::new(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: Vec::new(),
@@ -922,6 +924,7 @@ impl RequestScheduler {
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
+            mixed_prefill_catalog: Vec::new(),
             forecasts: rounds::Forecasts::new(1),
             costs: cost::ActionCosts::default(),
             snapshot_discovery: None,
@@ -3180,6 +3183,8 @@ mod tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -3187,6 +3192,7 @@ mod tests {
                 min_steps,
                 max_steps,
             }),
+            audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -3194,7 +3200,7 @@ mod tests {
             collectives: None,
             async_transfers: None,
             cache: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 0,
@@ -3205,7 +3211,7 @@ mod tests {
             queued_upload_module: None,
             buffers,
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4468,6 +4474,8 @@ mod lifecycle_tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -4475,6 +4483,7 @@ mod lifecycle_tests {
                 min_steps: 1,
                 max_steps: MAX_STEPS,
             }),
+            audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -4482,7 +4491,7 @@ mod lifecycle_tests {
             collectives: None,
             async_transfers: None,
             cache: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 0,
@@ -4500,7 +4509,7 @@ mod lifecycle_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -5175,8 +5184,10 @@ mod omni_tests {
             max_new_tokens,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         }
     }
 
@@ -5835,6 +5846,8 @@ mod omni_tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -5842,6 +5855,7 @@ mod omni_tests {
                 min_steps: 1,
                 max_steps: 16,
             }),
+            audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -5862,12 +5876,12 @@ mod omni_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs: manifest_graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
         };
@@ -6315,12 +6329,12 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
         };
@@ -6416,6 +6430,8 @@ mod omni_tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -6423,6 +6439,7 @@ mod omni_tests {
                 min_steps: 1,
                 max_steps: 16,
             }),
+            audio_input: Default::default(),
         };
 
         let catalog = DiffusionCatalog::from_contract(&manifest, &contract).unwrap();

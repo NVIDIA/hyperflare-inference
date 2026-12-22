@@ -692,6 +692,7 @@ mod tests {
                 interior_tokens: vec![],
                 unscoped_tokens: vec![],
             }),
+            video_feature_token: None,
         };
         let prepared = super::super::layouts::bracketed::prepare_input(
             &frontend,
