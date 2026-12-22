@@ -38,6 +38,9 @@ fn flag(v: &Value, key: &str, default: bool) -> Result<bool> {
 fn present(v: &Value, key: &str) -> bool {
     v.get(key).is_some_and(|v| !v.is_null())
 }
+fn present_key(map: &serde_json::Map<String, Value>, key: &str) -> bool {
+    map.get(key).is_some_and(|v| !v.is_null())
+}
 fn thinking_mode(v: &Value) -> Result<bool> {
     match field(v, "type")? {
         "disabled" => Ok(false),
@@ -730,8 +733,11 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         };
         let reasoning_enabled = match body.get("reasoning") {
             None | Some(Value::Null) => None,
-            Some(v @ Value::Object(_)) if present(v, "enabled") => Some(flag(v, "enabled", true)?),
-            Some(Value::Object(_)) => None,
+            Some(v @ Value::Object(_)) => match v.get("enabled") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(enabled)) => Some(*enabled),
+                Some(_) => return Err("reasoning.enabled must be boolean".into()),
+            },
             Some(_) => return Err("reasoning must be an object".into()),
         };
         if thinking
@@ -775,15 +781,12 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                 .clone(),
         );
     }
-    let has_template_key = |template: &serde_json::Map<String, Value>, key: &str| {
-        template.get(key).is_some_and(|v| !v.is_null())
-    };
     if protocol == Protocol::Chat {
         match options.template.get("thinking") {
             Some(Value::Bool(enabled)) => {
                 let enabled = *enabled;
                 options.template.remove("thinking");
-                if !has_template_key(&options.template, "enable_thinking") {
+                if !present_key(&options.template, "enable_thinking") {
                     options
                         .template
                         .insert("enable_thinking".into(), enabled.into());
@@ -795,14 +798,14 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             _ => {}
         }
     }
-    if effort_none && !has_template_key(&options.template, "enable_thinking") {
+    if effort_none && !present_key(&options.template, "enable_thinking") {
         options
             .template
             .insert("enable_thinking".into(), false.into());
     } else if let Some(enabled) = chat_thinking
         && options.effort.is_none()
-        && !has_template_key(&options.template, "enable_thinking")
-        && !has_template_key(&options.template, "reasoning_effort")
+        && !present_key(&options.template, "enable_thinking")
+        && !present_key(&options.template, "reasoning_effort")
     {
         options
             .template
@@ -3399,6 +3402,52 @@ mod native_prompt_tests {
             .rendered_prompt
             .starts_with("effort=high;")
         );
+    }
+
+    #[test]
+    fn default_none_core_preserves_truthy_chat_thinking_shorthands() {
+        let tmpl = concat!(
+            "think={% if enable_thinking is defined and not enable_thinking %}false{% else %}true{% endif %};",
+            "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}"
+        );
+        let (frontend, compiler, mut config) = renderer(
+            PromptEncoder::Jinja,
+            Some(tmpl),
+            TemplateEncoding::Text,
+        );
+        config.contract.frontend.rejected_tokens.clear();
+        let none_default = frontend.with_reasoning_effort(Some(crate::model::contract::EnumValues {
+            values: vec!["none".into(), "high".into()],
+            default_value: "none".into(),
+        }));
+        let render = |extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &none_default,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+        // Omitted and null thinking still receive default_value="none" (enable_thinking=false).
+        assert!(render(json!({})).starts_with("think=false;"));
+        assert!(render(json!({"thinking": null})).starts_with("think=false;"));
+        assert!(render(json!({"enable_thinking": null})).starts_with("think=false;"));
+        // Every truthy Chat shorthand overrides default_value="none".
+        assert!(render(json!({"thinking": true})).starts_with("think=true;"));
+        assert!(render(json!({"thinking": {"type": "enabled"}})).starts_with("think=true;"));
+        assert!(render(json!({"thinking": {"type": "adaptive"}})).starts_with("think=true;"));
+        assert!(render(json!({"reasoning": {"enabled": true}})).starts_with("think=true;"));
+        assert!(render(json!({"chat_template_kwargs": {"thinking": true}})).starts_with("think=true;"));
     }
 
     #[test]
