@@ -11,7 +11,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 - **Single-port multiplexing:** `helios/src/server.rs` serves HTTP/1.1 routes
   (`/v1/responses`, `/v1/chat/completions`, `/v1/messages`, `/v1/systemone`,
   and media endpoints) alongside HTTP/2 `tonic` gRPC routes on one listener
-  (`axum` with `http2`).
+  (`hyper_util::server::conn::auto` over `axum`).
 - **Shared Bearer authentication:** When a serving API key is configured,
   `authorize` verifies `Authorization: Bearer <key>` for gRPC requests as well
   as HTTP routes, returning `grpc-status: 16` (`UNAUTHENTICATED`) on missing or

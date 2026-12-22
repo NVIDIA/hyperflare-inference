@@ -496,6 +496,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);
     }
     config["api_key"] = key.into();
+    if !args.allow_origin.is_empty() {
+        config["allowed_origins"] = serde_json::json!(args.allow_origin);
+    }
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     if let Some(dir) = &args.video_dir {
         config["video_dir"] = dir.to_string_lossy().into_owned().into();

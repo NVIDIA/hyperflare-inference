@@ -25,6 +25,7 @@ pub struct Settings {
     pub state_file: PathBuf,
     pub bind: SocketAddr,
     pub api_key: Option<String>,
+    pub allowed_origins: Vec<String>,
     /// Whether the desktop application advertises a non-loopback HTTP endpoint over mDNS.
     pub advertise: bool,
     pub max_concurrency: Option<usize>,
@@ -281,6 +282,7 @@ impl Settings {
             .wake_on_request_override()
             .unwrap_or(sleep_on_idle.is_some());
         let resolved_api_key = configuration.api_key_with_home(None, Some(home))?;
+        let allowed_origins = configuration.allowed_origins()?;
         let model_concurrency = configuration
             .models
             .into_iter()
@@ -339,6 +341,7 @@ impl Settings {
                 port,
             ),
             api_key: Some(resolved_api_key).filter(|key| !key.is_empty()),
+            allowed_origins,
             // Settings has no control for the advertisement, so only the file enables it.
             advertise: configuration.server.advertise.unwrap_or(false),
             max_concurrency: configuration.defaults.max_concurrency.map(|v| v.get()),

@@ -8,8 +8,8 @@
 
 use crate::model::{CoreCapabilities, Modality, ModelConfig};
 use axum::{
-    Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    Json, RequestExt, Router,
+    extract::{Path, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -427,18 +427,51 @@ struct ShowRequest {
     _verbose: bool,
 }
 
+fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim().as_bytes();
+    essence.eq_ignore_ascii_case(b"application/json")
+        || (essence.len() > 17
+            && essence[..12].eq_ignore_ascii_case(b"application/")
+            && essence[essence.len() - 5..].eq_ignore_ascii_case(b"+json"))
+}
+
 async fn ollama_show(
     State(catalog): State<Arc<ModelCatalog>>,
-    request: Result<Json<ShowRequest>, JsonRejection>,
+    request: Request,
 ) -> Response {
-    let request = match request {
-        Ok(Json(request)) => request,
+    if !is_json_content_type(request.headers()) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({"error": "Expected request with `Content-Type: application/json`"})),
+        )
+            .into_response();
+    }
+    let body = match super::read_bounded_body(
+        request.into_limited_body(),
+        super::CONTROL_MAX_BODY_BYTES,
+        super::CONTROL_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err((status, message)) => {
+            return (status, Json(json!({"error": message}))).into_response();
+        }
+    };
+    let request: ShowRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
         Err(error) => {
-            let status = match error.status() {
-                StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-                status => status,
-            };
-            return (status, Json(json!({"error": error.body_text()}))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response();
         }
     };
     if request.model.is_empty() {
@@ -854,6 +887,24 @@ mod tests {
             assert!(error["error"].as_str().unwrap().contains("unknown"));
             assert_eq!(request(address, "POST", "/api/show", "{").0, 400);
             assert_eq!(show(json!({"model": "x".repeat(2048)})).0, 413);
+        })
+        .await;
+        serving.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ollama_show_enforces_control_body_limit_even_under_large_default_limit() {
+        let model = config();
+        let router = router::<()>(&model, &capabilities_for(&model), &["alias".into()], None)
+            .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            let oversized = json!({"model": "x".repeat(super::super::CONTROL_MAX_BODY_BYTES + 128)});
+            let (status, _) = request(address, "POST", "/api/show", &oversized.to_string());
+            assert_eq!(status, 413);
         })
         .await;
         serving.abort();

@@ -879,10 +879,20 @@ pub(super) async fn list_voices(State(state): State<Arc<HttpState>>) -> Response
     (StatusCode::OK, Json(body)).into_response()
 }
 
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// `POST /v1/audio/voices`
 pub(super) async fn create_voice(
     State(state): State<Arc<HttpState>>,
+    multipart: Multipart,
+) -> Response {
+    create_voice_with_timeout(state, multipart, BODY_READ_TIMEOUT).await
+}
+
+async fn create_voice_with_timeout(
+    state: Arc<HttpState>,
     mut multipart: Multipart,
+    body_read_timeout: std::time::Duration,
 ) -> Response {
     if let Err(error) = require_audio_speech(&state) {
         return error_response(&error);
@@ -906,94 +916,106 @@ pub(super) async fn create_voice(
         ));
     };
 
-    let mut name: Option<String> = None;
-    let mut audio_bytes: Option<Vec<u8>> = None;
-    let mut ref_text: Option<String> = None;
-    let mut total_bytes: usize = 0;
+    let deadline = tokio::time::Instant::now() + body_read_timeout;
+    let parsed_fields = tokio::time::timeout_at(deadline, async {
+        let mut name: Option<String> = None;
+        let mut audio_bytes: Option<Vec<u8>> = None;
+        let mut ref_text: Option<String> = None;
+        let mut total_bytes: usize = 0;
 
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(e) => {
-                return error_response(&Error::admission(
-                    AdmissionError::Invalid,
-                    format!("invalid multipart form data: {e}"),
-                ));
-            }
-        };
-        let Some(field_name) = field.name().map(str::to_owned) else {
-            return error_response(&Error::admission(
-                AdmissionError::Invalid,
-                "multipart field is missing a name",
-            ));
-        };
-        let bytes = match field.bytes().await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return error_response(&Error::admission(
-                    AdmissionError::Invalid,
-                    format!("failed reading multipart field {field_name:?}: {e}"),
-                ));
-            }
-        };
-        total_bytes = total_bytes.saturating_add(bytes.len());
-        if total_bytes > state.max_body_bytes {
-            return error_response(&Error::admission(
-                AdmissionError::Invalid,
-                "request body exceeds maximum allowed size",
-            ));
-        }
-        match field_name.as_str() {
-            "name" => match std::str::from_utf8(&bytes) {
-                Ok(text) => name = Some(text.trim().to_owned()),
+        loop {
+            let field = match multipart.next_field().await {
+                Ok(Some(field)) => field,
+                Ok(None) => break,
                 Err(e) => {
-                    return error_response(&Error::admission(
+                    return Err(error_response(&Error::admission(
                         AdmissionError::Invalid,
-                        format!("invalid name: {e}"),
-                    ));
+                        format!("invalid multipart form data: {e}"),
+                    )));
                 }
-            },
-            "audio_sample" | "audio" => {
-                if audio_bytes.is_some() {
-                    return error_response(&Error::admission(
+            };
+            let Some(field_name) = field.name().map(str::to_owned) else {
+                return Err(error_response(&Error::admission(
+                    AdmissionError::Invalid,
+                    "multipart field is missing a name",
+                )));
+            };
+            let bytes = match field.bytes().await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return Err(error_response(&Error::admission(
                         AdmissionError::Invalid,
-                        "only one audio sample field is supported",
-                    ));
+                        format!("failed reading multipart field {field_name:?}: {e}"),
+                    )));
                 }
-                audio_bytes = Some(bytes.to_vec());
+            };
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > state.max_body_bytes {
+                return Err(error_response(&Error::admission(
+                    AdmissionError::Invalid,
+                    "request body exceeds maximum allowed size",
+                )));
             }
-            "ref_text" => match std::str::from_utf8(&bytes) {
-                Ok(text) => {
-                    let trimmed = text.trim().to_owned();
-                    if !trimmed.is_empty() {
-                        ref_text = Some(trimmed);
+            match field_name.as_str() {
+                "name" => match std::str::from_utf8(&bytes) {
+                    Ok(text) => name = Some(text.trim().to_owned()),
+                    Err(e) => {
+                        return Err(error_response(&Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid name: {e}"),
+                        )));
+                    }
+                },
+                "audio_sample" | "audio" => {
+                    if audio_bytes.is_some() {
+                        return Err(error_response(&Error::admission(
+                            AdmissionError::Invalid,
+                            "only one audio sample field is supported",
+                        )));
+                    }
+                    audio_bytes = Some(bytes.to_vec());
+                }
+                "ref_text" => match std::str::from_utf8(&bytes) {
+                    Ok(text) => {
+                        let trimmed = text.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            ref_text = Some(trimmed);
+                        }
+                    }
+                    Err(e) => {
+                        return Err(error_response(&Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid ref_text: {e}"),
+                        )));
+                    }
+                },
+                // Accepted for OpenAI SDK compatibility; require valid UTF-8.
+                "type" | "consent" => {
+                    if let Err(e) = std::str::from_utf8(&bytes) {
+                        return Err(error_response(&Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid {field_name}: {e}"),
+                        )));
                     }
                 }
-                Err(e) => {
-                    return error_response(&Error::admission(
+                other => {
+                    return Err(error_response(&Error::admission(
                         AdmissionError::Invalid,
-                        format!("invalid ref_text: {e}"),
-                    ));
+                        format!("unknown multipart field {other:?}"),
+                    )));
                 }
-            },
-            // Accepted for OpenAI SDK compatibility; require valid UTF-8.
-            "type" | "consent" => {
-                if let Err(e) = std::str::from_utf8(&bytes) {
-                    return error_response(&Error::admission(
-                        AdmissionError::Invalid,
-                        format!("invalid {field_name}: {e}"),
-                    ));
-                }
-            }
-            other => {
-                return error_response(&Error::admission(
-                    AdmissionError::Invalid,
-                    format!("unknown multipart field {other:?}"),
-                ));
             }
         }
-    }
+        Ok((name, audio_bytes, ref_text))
+    })
+    .await;
+    let (name, audio_bytes, ref_text) = match parsed_fields {
+        Ok(Ok(fields)) => fields,
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return super::error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+        }
+    };
 
     let Some(name) = name.filter(|n| !n.is_empty()) else {
         return error_response(&Error::admission(
@@ -1078,13 +1100,27 @@ pub(super) async fn create_speech(
     Extension(ingress): Extension<Arc<tokio::sync::OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
+    create_speech_with_timeout(state, model_catalog, ingress, request, BODY_READ_TIMEOUT).await
+}
+
+async fn create_speech_with_timeout(
+    state: Arc<HttpState>,
+    model_catalog: Arc<super::models::ModelCatalog>,
+    ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
+    request: Request,
+    body_read_timeout: std::time::Duration,
+) -> Response {
     let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
-    let body = match axum::body::to_bytes(request.into_body(), state.max_body_bytes).await {
+    let body = match super::read_bounded_body(
+        request.into_body(),
+        state.max_body_bytes,
+        body_read_timeout,
+    )
+    .await
+    {
         Ok(bytes) => bytes,
-        Err(e) => {
-            return error_response(
-                &Error::admission(AdmissionError::Invalid, format!("invalid request body: {e}")),
-            );
+        Err((status, message)) => {
+            return super::error(status, message);
         }
     };
     let req: SpeechRequest = match serde_json::from_slice(&body) {
@@ -2851,12 +2887,14 @@ mod tests {
                 images: None,
                 frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 ingress_slots: Arc::new(tokio::sync::Semaphore::new(ingress_capacity)),
+                websockets: Arc::default(),
                 max_body_bytes,
                 frontend_capacity: 2,
                 ingress_capacity,
                 run: super::super::run_id(),
                 ids: AtomicU64::new(1),
                 api_key: None,
+                allowed_origins: Vec::new(),
                 videos: None,
                 voice_store: Some(store),
                 responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -4013,10 +4051,12 @@ mod tests {
             run: super::super::run_id(),
             ids: AtomicU64::new(1),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: Some(store),
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
             continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            websockets: Arc::default(),
             served_names: served_names.clone(),
             thinking_token_budget: None,
             context_hint: String::new(),
@@ -4081,5 +4121,66 @@ mod tests {
         let shutdown = runtime.close();
         assert!(shutdown.drained);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_speech_and_voice_bodies_return_request_timeout() {
+        use axum::body::Body;
+        use futures_util::stream;
+
+        let server = AudioTestServer::start(true, vec!["english"], false, false, 16, 4096, 4).await;
+        let catalog = Arc::new(super::super::models::ModelCatalog::new(
+            server.runtime.config(),
+            &server.state.capabilities,
+            &["tts-alias".to_owned()],
+            None,
+        ));
+        let permit = server
+            .state
+            .ingress_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let stalled_speech = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream::pending::<
+                std::result::Result<axum::body::Bytes, std::io::Error>,
+            >()))
+            .unwrap();
+        let response = create_speech_with_timeout(
+            server.state.clone(),
+            catalog,
+            Arc::new(permit),
+            stalled_speech,
+            std::time::Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+
+        let stalled_voice = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/voices")
+            .header("content-type", "multipart/form-data; boundary=BOUNDARY")
+            .body(Body::from_stream(stream::pending::<
+                std::result::Result<axum::body::Bytes, std::io::Error>,
+            >()))
+            .unwrap();
+        let multipart = <Multipart as axum::extract::FromRequest<Arc<HttpState>>>::from_request(
+            stalled_voice,
+            &server.state,
+        )
+        .await
+        .unwrap();
+        let response = create_voice_with_timeout(
+            server.state.clone(),
+            multipart,
+            std::time::Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        server.shutdown();
     }
 }

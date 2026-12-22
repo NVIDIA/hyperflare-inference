@@ -56,6 +56,10 @@ impl Configuration {
             .unwrap_or_else(|| crate::cache_support::hub_cache_default(home));
         let settings = match &mut cli.command {
             cli::Command::Run(run) => {
+                let run_matches = matches.subcommand_matches("run").expect("run matches");
+                if run_matches.value_source("allow_origin") != Some(ValueSource::CommandLine) {
+                    run.allow_origin = self.allowed_origins()?;
+                }
                 if self.server.advertise == Some(false) {
                     run.no_advertise = true;
                 }
@@ -435,6 +439,71 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn allowed_origins_configuration_flag_precedence_and_orbit_forwarding() {
+        let args = ["flare", "run", "model.safetensors"];
+        let (_, defaults) = configured("", &args, &[]);
+        assert!(defaults.allow_origin.is_empty());
+
+        let text = "[server]\nallowed_origins = ['HTTP://LOCALHOST:3000', 'https://ui.example:443']\n";
+        let (_, from_cfg) = configured(text, &args, &[]);
+        assert_eq!(
+            from_cfg.allow_origin,
+            vec!["http://localhost:3000", "https://ui.example"]
+        );
+
+        let override_args = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--allow-origin",
+            "http://127.0.0.1:5173",
+        ];
+        let (_, overridden) = configured(text, &override_args, &[]);
+        assert_eq!(overridden.allow_origin, vec!["http://127.0.0.1:5173"]);
+
+        let orbit = <cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--allow-origin",
+            "HTTP://localhost:3000",
+            "--allow-origin",
+            "https://ui.example:443",
+        ])
+        .unwrap();
+        let cli::Command::Orbit(cli::OrbitArgs {
+            command: cli::OrbitCommand::Run(orbit_run),
+            ..
+        }) = orbit.command
+        else {
+            panic!("expected orbit run");
+        };
+        assert_eq!(
+            orbit_run.allow_origin,
+            vec!["http://localhost:3000", "https://ui.example"]
+        );
+        let rank_zero = orbit_run.rank_zero_options();
+        assert!(
+            rank_zero
+                .windows(2)
+                .any(|w| w == ["--allow-origin", "http://localhost:3000"])
+        );
+        assert!(
+            rank_zero
+                .windows(2)
+                .any(|w| w == ["--allow-origin", "https://ui.example"])
+        );
+        assert_eq!(
+            orbit_run.run_args().allow_origin,
+            vec!["http://localhost:3000", "https://ui.example"]
+        );
+
+        assert!(Configuration::parse("[server]\nallowed_origins = ['*']\n").is_err());
+        assert!(Configuration::parse("[server]\nallowed_origins = ['null']\n").is_err());
     }
 
     #[test]

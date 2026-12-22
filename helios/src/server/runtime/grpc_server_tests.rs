@@ -249,12 +249,14 @@ async fn spawn_grpc_http_server_from(
         images: None,
         frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        websockets: Arc::default(),
         max_body_bytes: 1024 * 1024,
         frontend_capacity: 2,
         ingress_capacity: 8,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key,
+        allowed_origins: Vec::new(),
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -278,10 +280,11 @@ async fn spawn_grpc_http_server_from(
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
     let app = router(state, &served_names, 1024 * 1024);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let listener = crate::server::listener::HttpListener::with_limits(tcp, false, 64);
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = crate::server::listener::serve_http(listener, app, std::future::pending()).await;
     });
     (addr, frontend, receiver, server_task)
 }

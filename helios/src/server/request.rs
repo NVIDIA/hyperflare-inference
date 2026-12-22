@@ -1311,7 +1311,7 @@ mod tests {
         let message = error.to_string();
         assert!(
             message.contains(&format!(
-                "request needs {} image tokens ({} patches); max_image_tokens_per_prompt is {budget} ({} patches)",
+                "first 5 of 5 images need {} image tokens ({} patches); max_image_tokens_per_prompt is {budget} ({} patches)",
                 5 * page.tokens,
                 5 * page.patches,
                 budget * 9
@@ -1323,7 +1323,8 @@ mod tests {
             "{message}"
         );
 
-        // The total is the request's, whatever the image order; only the named image moves.
+        // The loop short-circuits at the first crossing image, reporting the sum observed
+        // through that image without decoding any remaining images.
         let crossing = |costs: &[usize]| {
             let mut sum = 0;
             costs.iter().position(|cost| { sum += cost; sum > budget }).unwrap() + 1
@@ -1332,20 +1333,32 @@ mod tests {
         mixed.extend(five.iter().cloned());
         let mut costs = vec![small.tokens; 10];
         costs.extend([page.tokens; 5]);
-        let total = 10 * small.patches + 5 * page.patches;
+        let mut patch_costs = vec![small.patches; 10];
+        patch_costs.extend([page.patches; 5]);
         let forward = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
         let forward_crossing = crossing(&costs);
+        let forward_patches: usize = patch_costs[..forward_crossing].iter().sum();
         mixed.reverse();
         costs.reverse();
+        patch_costs.reverse();
         let reverse = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
         let reverse_crossing = crossing(&costs);
+        let reverse_patches: usize = patch_costs[..reverse_crossing].iter().sum();
         assert_ne!(forward_crossing, reverse_crossing);
-        for message in [&forward, &reverse] {
-            assert!(
-                message.contains(&format!("request needs {} image tokens ({total} patches)", processor.limits().tokens(total))),
-                "{message}"
-            );
-        }
+        assert!(
+            forward.contains(&format!(
+                "first {forward_crossing} of 15 images need {} image tokens ({forward_patches} patches)",
+                processor.limits().tokens(forward_patches)
+            )),
+            "{forward}"
+        );
+        assert!(
+            reverse.contains(&format!(
+                "first {reverse_crossing} of 15 images need {} image tokens ({reverse_patches} patches)",
+                processor.limits().tokens(reverse_patches)
+            )),
+            "{reverse}"
+        );
         assert!(forward.contains(&format!("image {forward_crossing} of 15 (1075x1521 px")), "{forward}");
         assert!(reverse.contains(&format!("image {reverse_crossing} of 15 (1075x1521 px")), "{reverse}");
 
@@ -1421,6 +1434,71 @@ mod tests {
         ).unwrap();
         let error = describe_images(&[source], Some(&restricted), Some(&store)).unwrap_err();
         assert!(error.to_string().contains("max_image_pixels is 1000"), "{error}");
+    }
+
+    #[test]
+    fn describe_images_short_circuits_on_overrun_without_caching_rejected_images() {
+        use crate::frontend::images::{ImageEncoding, ImageLimits, ImageSettings};
+        use flare_selene::input::{DiskBudget, InputStore};
+
+        let base = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let small = base.geometry(200, 200).unwrap();
+        let page = base.geometry(1075, 1521).unwrap();
+        let budget_patches = small.patches + page.patches - 1;
+        let processor = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits {
+                max_total_patches: budget_patches,
+                max_patches_per_image: page.patches,
+                patches_per_feature: 9,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let store = InputStore::start(2 << 20, None, DiskBudget::new(0, 0)).unwrap();
+
+        let small_url = png_data_url(200, 200);
+        let page_url = png_data_url(1075, 1521);
+        let trailing_invalid = "data:image/png;base64,not-valid-base64!!!".to_owned();
+        let error = describe_images(
+            &[small_url.clone(), page_url.clone(), trailing_invalid],
+            Some(&processor),
+            Some(&store),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("image 2 of 3"), "{error}");
+        assert_eq!(processor.preparation_counts().decoded_images, 2);
+
+        // The overrun image is never cached in input_store; trailing images are never decoded.
+        let overrun_encoded = base64::engine::general_purpose::STANDARD
+            .decode(page_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let overrun_key = processor.source_identity(ImageEncoding::Png, &overrun_encoded);
+        assert!(store.get_blocking(overrun_key, false).is_none());
+
+        // Concurrent multi-image requests coalesce decoding under InputStore::source_guard.
+        let coalesce_processor =
+            ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let coalesce_store = InputStore::start(2 << 20, None, DiskBudget::new(0, 0)).unwrap();
+        let img_a = png_data_url(160, 120);
+        let img_b = png_data_url(180, 140);
+        let batch = vec![img_a, img_b];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let batch = &batch;
+                let processor = &coalesce_processor;
+                let store = &coalesce_store;
+                handles.push(scope.spawn(move || {
+                    describe_images(batch, Some(processor), Some(store)).unwrap()
+                }));
+            }
+            for handle in handles {
+                assert_eq!(handle.join().unwrap().len(), 2);
+            }
+        });
+        assert_eq!(coalesce_processor.preparation_counts().decoded_images, 2);
     }
 
     #[test]
@@ -2365,23 +2443,26 @@ fn describe_images(
     use crate::frontend::images::{ImageDescription, ImageInput};
     use std::sync::Arc;
 
-    // Every image and video is described and costed before the budget verdict, so a rejection
-    // reports the request's complete visual-token total and the item that crossed the budget.
-    // Items past the overrun are costed but not retained.
-    let mut images = Vec::new();
-    let mut image_patches = 0usize;
-    let mut overrun = None;
-    for (index, url) in sources.iter().enumerate() {
-        let processor = processor.ok_or_else(|| {
-            Error::admission(
-                AdmissionError::Feature,
-                "prepared model does not support image inputs",
-            )
-        })?;
-        processor
-            .check_batch(index + 1, 0)
-            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let processor = processor.ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support image inputs",
+        )
+    })?;
+    processor
+        .check_batch(sources.len(), 0)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
 
+    // Short-circuit immediately on the first visual item that crosses max_total_patches so
+    // the crossing item is never cached and trailing items are never base64-decoded,
+    // decompressed, hashed, or cached. Valid pre-overrun metadata records are published
+    // while holding `source_guard` so concurrent multi-image requests coalesce decodes.
+    let mut images = Vec::with_capacity(sources.len());
+    let mut image_patches = 0usize;
+    for (index, url) in sources.iter().enumerate() {
         if let Some(video_b64) = parse_video_data_url(url) {
             let processor = require_video_processor(Some(processor))?;
             let bytes = decode_bounded_base64(video_b64, processor.max_encoded_bytes(), "video")?;
@@ -2394,17 +2475,19 @@ fn describe_images(
                 .ok_or_else(|| {
                     Error::admission(AdmissionError::Image, "image patch count overflow")
                 })?;
-            if overrun.is_none() && image_patches > processor.limits().max_total_patches {
-                overrun = Some(crate::frontend::images::ImageOverrun {
+            if image_patches > processor.limits().max_total_patches {
+                let overrun = crate::frontend::images::ImageOverrun {
                     ordinal: index + 1,
                     width: input.description.width,
                     height: input.description.height,
                     tokens: geometry.tokens,
-                });
+                };
+                return Err(processor
+                    .check_budget(sources.len(), image_patches, Some(overrun))
+                    .unwrap_err()
+                    .admission_context(AdmissionError::Image));
             }
-            if overrun.is_none() {
-                images.push(input);
-            }
+            images.push(input);
             continue;
         }
 
@@ -2417,31 +2500,36 @@ fn describe_images(
         let bytes = decode_bounded_base64(data, processor.max_encoded_bytes(), "image")?;
         let source_key = processor.source_identity(encoding, &bytes);
         let _source_guard = input_store.map(|store| store.source_guard(source_key));
-        let description = input_store.and_then(|store| {
+        let cached_description = input_store.and_then(|store| {
             let record = store.get_blocking(source_key, false)?;
-            let description = ImageDescription::decode(&record.metadata).ok().filter(|description| {
-                processor.geometry(description.width, description.height).ok()
-                    == Some(description.geometry)
-            });
+            let description = ImageDescription::decode(&record.metadata)
+                .ok()
+                .filter(|description| {
+                    processor.geometry(description.width, description.height).ok()
+                        == Some(description.geometry)
+                });
             if description.is_none() {
                 store.invalidate(source_key);
             }
             description
         });
-        let (description, decoded) = match description {
-            Some(description) => (description, None),
+        let (description, decoded, fresh_record) = match cached_description {
+            Some(description) => (description, None, None),
             None => {
-                let image = processor.decode_encoded(encoding, &bytes)
+                let image = processor
+                    .decode_encoded(encoding, &bytes)
                     .map_err(|error| error.admission_context(AdmissionError::Image))?;
-                let description = processor.describe_image(&image)
+                let description = processor
+                    .describe_image(&image)
                     .map_err(|error| error.admission_context(AdmissionError::Image))?;
-                if let Some(store) = input_store {
-                    store.insert(source_key, Arc::new(flare_selene::input::PreparedInputRecord {
+                let record = match input_store {
+                    Some(_) => Some(Arc::new(flare_selene::input::PreparedInputRecord {
                         metadata: description.encode()?.into(),
                         payload: None,
-                    }));
-                }
-                (description, Some(image))
+                    })),
+                    None => None,
+                };
+                (description, Some(image), record)
             }
         };
         let geometry = processor
@@ -2450,26 +2538,29 @@ fn describe_images(
         image_patches = image_patches
             .checked_add(geometry.patches)
             .ok_or_else(|| Error::admission(AdmissionError::Image, "image patch count overflow"))?;
-        if overrun.is_none() && image_patches > processor.limits().max_total_patches {
-            overrun = Some(crate::frontend::images::ImageOverrun {
+        if image_patches > processor.limits().max_total_patches {
+            let overrun = crate::frontend::images::ImageOverrun {
                 ordinal: index + 1,
                 width: description.width,
                 height: description.height,
                 tokens: geometry.tokens,
-            });
+            };
+            return Err(processor
+                .check_budget(sources.len(), image_patches, Some(overrun))
+                .unwrap_err()
+                .admission_context(AdmissionError::Image));
         }
-        if overrun.is_none() {
-            images.push(ImageInput {
-                description,
-                source: processor.encoded_source(encoding, bytes.into(), decoded),
-            });
+        if let (Some(store), Some(record)) = (input_store, fresh_record) {
+            store.insert(source_key, record);
         }
+        images.push(ImageInput {
+            description,
+            source: processor.encoded_source(encoding, bytes.into(), decoded),
+        });
     }
-    if let Some(processor) = processor.filter(|_| !sources.is_empty()) {
-        processor
-            .check_budget(sources.len(), image_patches, overrun)
-            .map_err(|error| error.admission_context(AdmissionError::Image))?;
-    }
+    processor
+        .check_budget(sources.len(), image_patches, None)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
     Ok(images)
 }
 

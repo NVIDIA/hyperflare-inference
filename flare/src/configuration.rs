@@ -38,6 +38,8 @@ pub struct Server {
     pub port: Option<std::num::NonZeroU16>,
     pub api_key: Option<String>,
     pub api_key_file: Option<String>,
+    /// Exact browser origins permitted for cross-origin requests and WebSocket upgrades.
+    pub allowed_origins: Vec<String>,
     /// Whether a non-loopback HTTP endpoint is advertised over mDNS. Unset, `flare run`
     /// advertises and the desktop application does not.
     pub advertise: Option<bool>,
@@ -150,6 +152,7 @@ impl Configuration {
         }
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;
+        configuration.allowed_origins()?;
         if let Some(value) = nonempty(configuration.defaults.embedding_table_storage.as_deref()) {
             parse_embedding_storage(value, "defaults.embedding_table_storage")?;
         }
@@ -412,6 +415,18 @@ impl Configuration {
     pub fn wake_on_request(&self) -> bool {
         self.server.wake_on_request.unwrap_or(false)
     }
+
+    pub fn allowed_origins(&self) -> Result<Vec<String>, Failure> {
+        let mut normalized = Vec::with_capacity(self.server.allowed_origins.len());
+        for origin in &self.server.allowed_origins {
+            let canonical = flare_helios::server::normalize_browser_origin(origin)
+                .map_err(|error| format!("server.allowed_origins: {error}"))?;
+            if !normalized.contains(&canonical) {
+                normalized.push(canonical);
+            }
+        }
+        Ok(normalized)
+    }
 }
 
 pub fn parse_embedding_storage(value: &str, key: &str) -> Result<Option<Storage>, Failure> {
@@ -551,6 +566,14 @@ embedding_table_storage = "disk"
                 "hybrid_embedding_storage.toml",
                 "[defaults]\nembedding_table_storage = \"hybrid\"\n",
             ),
+            (
+                "wildcard_allowed_origin.toml",
+                "[server]\nallowed_origins = [\"*\"]\n",
+            ),
+            (
+                "path_allowed_origin.toml",
+                "[server]\nallowed_origins = [\"http://localhost:3000/app\"]\n",
+            ),
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, text).unwrap();
@@ -559,6 +582,14 @@ embedding_table_storage = "disk"
                 "{name} should fail validation"
             );
         }
+        let origins_cfg = Configuration::parse(
+            "[server]\nallowed_origins = [\"HTTP://LOCALHOST:80\", \"http://localhost\", \"https://ui.example:443\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            origins_cfg.allowed_origins().unwrap(),
+            vec!["http://localhost", "https://ui.example"]
+        );
         // Empty `memory.limit = ""` matches Python Ignition's built-in unset default.
         let empty_limit = Configuration::parse("[memory]\nlimit = \"\"\n").unwrap();
         assert_eq!(empty_limit.memory_limit().unwrap(), None);

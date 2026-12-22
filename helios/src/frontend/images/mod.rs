@@ -33,7 +33,6 @@ mod resize;
 mod step;
 pub mod video;
 
-use std::fmt::Write as _;
 use std::io::Cursor;
 
 use super::Frontend;
@@ -147,9 +146,9 @@ impl ImageLimits {
         self.check_budget(images, patches, None)
     }
 
-    /// Checks the image count and the whole request's patch total. `patches` must be the
-    /// complete total, so the message reports what the request needs rather than a running
-    /// sum; `overrun` names the image that crossed the budget when the caller tracked it.
+    /// Checks the image count and patch total. When `overrun` is `Some`, `patches` is the
+    /// observed sum through `overrun.ordinal` (when admission short-circuits on overrun);
+    /// otherwise `patches` is the complete request total.
     pub(crate) fn check_budget(
         &self,
         images: usize,
@@ -161,20 +160,25 @@ impl ImageLimits {
         } else if images > self.max_images {
             format!("request has {images} images; max_images_per_prompt is {}", self.max_images)
         } else if patches > self.max_total_patches {
-            let mut message = format!(
-                "request needs {} image tokens ({patches} patches); max_image_tokens_per_prompt is {} ({} patches)",
-                self.tokens(patches),
-                self.max_image_tokens_per_prompt(),
-                self.max_total_patches
-            );
-            if let Some(overrun) = overrun {
-                let _ = write!(
-                    message,
-                    "; image {} of {images} ({}x{} px, {} tokens) crosses the budget",
-                    overrun.ordinal, overrun.width, overrun.height, overrun.tokens
-                );
+            match overrun {
+                Some(overrun) => format!(
+                    "first {} of {images} images need {} image tokens ({patches} patches); max_image_tokens_per_prompt is {} ({} patches); image {} of {images} ({}x{} px, {} tokens) crosses the budget",
+                    overrun.ordinal,
+                    self.tokens(patches),
+                    self.max_image_tokens_per_prompt(),
+                    self.max_total_patches,
+                    overrun.ordinal,
+                    overrun.width,
+                    overrun.height,
+                    overrun.tokens,
+                ),
+                None => format!(
+                    "request needs {} image tokens ({patches} patches); max_image_tokens_per_prompt is {} ({} patches)",
+                    self.tokens(patches),
+                    self.max_image_tokens_per_prompt(),
+                    self.max_total_patches
+                ),
             }
-            message
         } else {
             return Ok(());
         };
@@ -1052,6 +1056,8 @@ impl ImageProcessor {
                 }
             }
         }
+        // Free the expanded raw buffer before orientation allocates a rotated copy.
+        drop(decoded);
         let mut image = RgbImage::new(output.width as usize, output.height as usize, rgb)?;
         image.alpha = (retain_alpha && !alpha.is_empty()).then_some(alpha);
         if matches!(self.profile, Profile::Moonvit) {
@@ -1121,7 +1127,7 @@ impl ImageProcessor {
             .then(|| decoded.pixels.iter().map(|value| 255 - value).collect());
         let rgb = if cmyk {
             // JPEG CMYK samples are inverted; this matches Pillow's CMYK-to-RGB conversion.
-            decoded
+            let rgb = decoded
                 .pixels
                 .chunks_exact(4)
                 .flat_map(|pixel| {
@@ -1129,7 +1135,10 @@ impl ImageProcessor {
                         ((u32::from(*channel) * u32::from(pixel[3]) + 127) / 255) as u8
                     })
                 })
-                .collect()
+                .collect();
+            // Free the raw 4-channel buffer before orientation allocates a rotated copy.
+            drop(decoded);
+            rgb
         } else {
             decoded.pixels
         };
@@ -1188,6 +1197,8 @@ impl ImageProcessor {
                     | Profile::MaxSidePatchMerge(_)
             )
             .then(|| decoded.chunks_exact(4).map(|pixel| pixel[3]).collect());
+            // Free the 4-channel RGBA buffer before orientation allocates a rotated copy.
+            drop(decoded);
             (rgb, alpha)
         } else {
             (decoded, None)

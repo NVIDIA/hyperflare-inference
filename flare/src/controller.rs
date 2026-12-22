@@ -1919,6 +1919,9 @@ fn catalog_with_library(
 
 fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json::Value) {
     config["thinking_token_budget"] = serde_json::json!(settings.thinking_token_budget);
+    if !settings.allowed_origins.is_empty() {
+        config["allowed_origins"] = serde_json::json!(settings.allowed_origins);
+    }
     if let Some(fraction) = settings.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }

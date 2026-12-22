@@ -84,8 +84,10 @@ admission rules, counts every request that reaches it toward
   loaded model and echo its advertised `id`.
 - **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with bearer key
   (auth errors use OpenAI JSON; discovery errors use `{"error": "message"}`).
-  `/api/show` accepts uncompressed JSON `{"model": "NAME", "verbose": bool?}`
-  (400 malformed, 404 unknown), reporting contract-derived capabilities
+  `/api/show` accepts uncompressed `application/json` `{"model": "NAME",
+  "verbose": bool?}` bounded to `64 KiB` and a `15 s` body-read timeout
+  (`400` malformed, `404` unknown, `408` timeout, `413` oversized, `415`
+  unsupported media type), reporting contract-derived capabilities
   (`completion`, `vision`, `tools`, `thinking`, `image_generation`, `video_generation`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
@@ -167,19 +169,46 @@ api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
 Bearer and/or `x-api-key: KEY` (if both are present, both must match).
 `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
 
+Browser origin validation (`helios/src/server.rs`,
+`helios/src/server/websocket.rs`) rejects cross-origin browser requests with
+HTTP `403` `permission_error` unless the request is same-origin (matching
+`Origin` against `Host`, or HTTP/2 `:authority` when `Host` is absent) or
+matches an exact `http://host[:port]` / `https://host[:port]` entry configured
+via `--allow-origin` / `[server] allowed_origins` (wildcards and `"null"` are
+rejected). Duplicate, coalesced, or non-UTF-8 `Origin` or `Sec-Fetch-Site`
+headers fail closed, and non-`same-origin`/`none` `Sec-Fetch-Site` values
+require an explicitly allowlisted `Origin`. On HTTP routes, this check runs on
+non-safe methods (methods other than `GET`, `HEAD`, and `OPTIONS`) when no
+serving API key is configured; on `GET /v1/responses` WebSocket upgrades, origin
+validation runs unconditionally regardless of API key configuration.
+
+The single-port listener multiplexes HTTP/1.1 (with WebSocket upgrades) and
+HTTP/2 prior knowledge (including gRPC `ContinuationService`) with a `15 s`
+initial protocol-detection and HTTP/1.1 header-read / idle keep-alive timeout,
+and HTTP/2 server keep-alive PINGs every `30 s` with a `15 s` acknowledgment
+timeout (`helios/src/server/listener.rs`).
+
 Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`
 bounded to `max_body_bytes` (default `32 MiB`) encoded and decoded, with a 60 s
-body-read timeout (`helios/src/server/http.rs`). OpenAI/Responses errors use
+body-read timeout (`helios/src/server/http.rs`). Audio routes
+(`POST /v1/audio/speech` and `POST /v1/audio/voices` multipart uploads) enforce
+the same 60 s body-read deadline (`helios/src/server/audio.rs`). Control routes
+(`/v1/sleep`, `/v1/wake_up`, `/v1/cache/reset`, and `/api/show`) bound request
+bodies to `64 KiB` and a `15 s` read timeout. OpenAI/Responses errors use
 `{"error": {"type", "message", "param": null, "code"}}`; Messages uses
 `{"type": "error", "error": {"type", "message"}}`. Submitted requests return
 `x-request-id`. Status codes: `400` `invalid_request_error` (typed
 `error.code`: `context_length_exceeded`—including when `max_tokens` or
 `max_completion_tokens` is omitted or `null` and zero context remains, while
 explicit `max_tokens: 0` keeps the output-limit range error—`unsupported_feature`,
-`invalid_grammar`, `invalid_image`), `401` `authentication_error`, `408`
-`REQUEST_TIMEOUT` (60 s body-read timeout), `413` `request_too_large`, `415`
-unsupported `Content-Encoding` (or compressed System One multipart), `429`
-`rate_limit_error` (HTTP admission slots full), `500` `server_error` /
+`invalid_grammar`, `invalid_image`), `401` `authentication_error`, `403`
+`permission_error` (cross-origin browser or `Sec-Fetch-Site` rejection), `408`
+`REQUEST_TIMEOUT` (60 s body-read timeout on generation/image/video/audio
+routes, 15 s on control routes), `413` `request_too_large` (or
+`invalid_request_error` on control and audio routes), `415` unsupported
+`Content-Encoding` or media type (including non-JSON `/api/show` or compressed
+System One multipart), `429` `rate_limit_error` (HTTP admission slots or
+concurrent WebSocket connection limit reached), `500` `server_error` /
 `api_error` (execution or tool/grammar validation failure), `503` (queue full,
 admission paused, or runtime unavailable).
 
@@ -375,8 +404,10 @@ offload, and async-transfer series. Key invariants:
 ## Administration: VMM sleep, wake, and cache reset
 
 Administration routes require `Authorization: Bearer KEY` when a serving key is
-configured and bypass generation admission limits so operators can manage a
-paused or sleeping server (`helios/src/server.rs`,
+configured, enforce browser origin validation on unauthenticated `POST`
+requests, bound request bodies to `64 KiB` and a `15 s` read timeout (`408` on
+timeout, `413` on oversize), and bypass generation admission limits so operators
+can manage a paused or sleeping server (`helios/src/server.rs`,
 `helios/src/runtime_core/sleep.rs`):
 
 - `GET /v1/sleep`: returns `{"is_sleeping", "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes"}` (HTTP 503 if the runtime is unavailable).
@@ -707,7 +738,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 
 `store` defaults to `false` (explicit `null` normalizes to `false`);
 `conversation`, background requests, and automatic truncation are rejected.
-Setting `store: true` on HTTP `POST /v1/responses` (buffered JSON, streaming
+Responses receive 128-bit cryptographically random identifiers in the format
+`resp-<32 lowercase hex digits>`. Setting `store: true` on HTTP `POST /v1/responses` (buffered JSON, streaming
 SSE, or `generate: false` warmup) or WebSocket `response.create` retains the
 completed or incomplete response in a bounded, process-local in-memory LRU and
 idle-TTL store (`1,024` entries, `256 MiB` estimated total bytes, `3,600 s`
@@ -736,8 +768,13 @@ transient `timings` extension) or HTTP 404 `not_found_error`.
 `not_found_error`). Both routes require the configured serving API key and
 bypass generation admission slots.
 
-`GET /v1/responses` accepts authenticated WebSocket upgrades (bounded by
-`max_body_bytes` per frame/message). Clients send `{"type": "response.create",
+`GET /v1/responses` accepts WebSocket upgrades (enforcing browser origin
+validation unconditionally and API key authentication when configured, bounded
+by `max_body_bytes` per frame/message). Concurrent WebSocket connections are
+capped at `(max_connections / 2).clamp(16, 256)` (`429` `rate_limit_error` when
+full), and idle sockets receive a WebSocket `Ping` after `60 s` and close if no
+`Pong` or client frame arrives within `30 s` (`helios/src/server/websocket.rs`).
+Clients send `{"type": "response.create",
 ...}` JSON text frames sequentially and receive the standard `Protocol::Responses`
 JSON event stream (`response.created` through `response.completed`,
 `response.incomplete`, `response.failed`, or `response.cancelled`). Setting
@@ -747,11 +784,13 @@ running (idle sockets hold no generation slots). Sending a second
 `response.create` while a response is already running emits a `status: 400`
 WebSocket error event while leaving the active turn and socket open. For
 `store: false` turns, each WebSocket connection retains at most one
-connection-local response entry (capped at `64 MiB`, dropped on disconnect, and
+connection-local response entry (capped at `64 MiB` per socket and `256 MiB`
+combined across all active WebSocket connections, dropped on disconnect, and
 never visible to other sockets or HTTP). The connection-local entry updates only
 after the terminal `response.completed` or `response.incomplete` event is sent.
-If a `store: false` entry exceeds `64 MiB`, the connection-local entry is
-cleared so a subsequent chained turn returns `previous_response_not_found`.
+If a `store: false` entry exceeds `64 MiB` or the `256 MiB` global WebSocket
+cache budget, the connection-local entry is cleared so a subsequent chained turn
+returns `previous_response_not_found`.
 Completing a `store: true` turn also clears the connection-local entry; those
 entries live exclusively in the server-wide store so deletion, expiration, and
 eviction invalidate chaining on the originating socket as well. Setting
@@ -1032,8 +1071,9 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
 `frames`, `fps`, `seconds`, `has_audio`, `default`), `flare.default_video_size`,
 `flare.default_video_seconds`, and `flare.video_i2v` on `/v1/models`.
 
-- **`POST /v1/videos`.** Creates an asynchronous video generation job and
-  returns the initial `video` job object (`id`, `object: "video"`, `model`,
+- **`POST /v1/videos`.** Creates an asynchronous video generation job with a
+  128-bit cryptographically random identifier (`vid_<32 lowercase hex digits>`)
+  and returns the initial `video` job object (`id`, `object: "video"`, `model`,
   `status: "queued"`, `progress: 0`, realized `size`, realized `seconds`,
   `created_at`). Accepts `application/json` or `multipart/form-data` with a
   nonempty `prompt`, optional `model`, `size` (`WxH` or `"auto"`), `seconds`

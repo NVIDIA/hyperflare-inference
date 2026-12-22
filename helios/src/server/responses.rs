@@ -286,7 +286,7 @@ impl ResponseStore {
     }
 
     #[cfg(test)]
-    fn stats(&self) -> (usize, usize) {
+    pub(in crate::server) fn stats(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (inner.entries.len(), inner.total_bytes)
     }

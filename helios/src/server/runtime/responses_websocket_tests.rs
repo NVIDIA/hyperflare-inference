@@ -998,8 +998,13 @@ async fn websocket_oversized_entry_clears_connection_local_cache() {
                     axum::extract::ws::WebSocketUpgrade,
                     axum::extract::ws::rejection::WebSocketUpgradeRejection,
                 >| async move {
-                    crate::server::websocket::responses_websocket_with_cache_limit(
-                        state, headers, upgrade, 64,
+                    crate::server::websocket::responses_websocket_with_limits(
+                        state,
+                        &headers,
+                        None,
+                        upgrade,
+                        64,
+                        crate::server::websocket::WebSocketTimeouts::default(),
                     )
                     .await
                 },
@@ -1055,6 +1060,123 @@ async fn websocket_oversized_entry_clears_connection_local_cache() {
     assert_eq!(err_ev["error"]["code"], "previous_response_not_found");
 
     drop(ws);
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn idle_websocket_closes_after_ping_timeout_and_releases_permit_and_cache() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use futures_util::StreamExt;
+
+    let (sender, _receiver) = mpsc::sync_channel::<WorkerMessage>(4);
+    let mut state = ws_test_state(sender, None);
+    let ws_limits = Arc::new(crate::server::websocket::WebSocketLimits::new(1, 1024 * 1024));
+    Arc::get_mut(&mut state).unwrap().websockets = ws_limits.clone();
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/responses",
+            axum::routing::get(
+                |axum::extract::State(state): axum::extract::State<Arc<crate::server::HttpState>>,
+                 headers: axum::http::HeaderMap,
+                 upgrade: std::result::Result<
+                    axum::extract::ws::WebSocketUpgrade,
+                    axum::extract::ws::rejection::WebSocketUpgradeRejection,
+                >| async move {
+                    crate::server::websocket::responses_websocket_with_limits(
+                        state,
+                        &headers,
+                        None,
+                        upgrade,
+                        1024 * 1024,
+                        crate::server::websocket::WebSocketTimeouts {
+                            idle_timeout: Duration::from_millis(80),
+                            ping_timeout: Duration::from_millis(80),
+                        },
+                    )
+                    .await
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "response.create",
+            "model": "qwen-worker-phases",
+            "generate": false,
+            "input": "retain local cache until idle ping timeout"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let ev = read_ws_json(&mut ws).await;
+        if ev["type"] == "response.completed" {
+            break;
+        }
+    }
+    assert_eq!(ws_limits.active_connections(), 1);
+    assert!(ws_limits.cached_bytes() > 0);
+
+    // A second WebSocket connection is rejected while the single permit is occupied.
+    let err = connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .unwrap_err();
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        }
+        other => panic!("expected HTTP 429 for excess WebSocket, got {other:?}"),
+    }
+
+    // Stop polling `ws` as soon as the server's Ping arrives: tungstenite auto-queues
+    // a Pong frame on Ping receipt and flushes it on the next poll, which would keep
+    // the connection alive instead of exercising the unanswered ping timeout.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout_at(deadline, ws.next()).await {
+            Ok(Some(Ok(WsMessage::Ping(_)))) => break,
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(err))) => panic!("unexpected WebSocket error before Ping: {err}"),
+            Ok(None) => panic!("WebSocket closed before sending Ping"),
+            Err(_) => panic!("server did not send a Ping frame before deadline"),
+        }
+    }
+
+    // Permit and global cache bytes must be released promptly after unanswered ping timeout.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ws_limits.active_connections() != 0 || ws_limits.cached_bytes() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("WebSocket permit and cache bytes must be released on timeout");
+
+    // After the server closes the connection, observing Close/EOF finishes cleanly.
+    let closed = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+    match closed {
+        Ok(Some(Ok(WsMessage::Close(frame)))) => {
+            if let Some(frame) = frame {
+                let _ = CloseCode::from(frame.code);
+            }
+        }
+        Ok(None) | Ok(Some(Err(_))) => {}
+        other => panic!("expected server close or EOF after ping timeout, got {other:?}"),
+    }
+
     let _ = state.shutdown_tx.send(true);
     server_task.abort();
 }
@@ -1443,18 +1565,27 @@ async fn failed_http_and_websocket_store_true_cross_transport_behavior() {
     });
 
     // Failed store=true request must not retain an entry.
-    let failed_seq = state.ids.load(Ordering::Relaxed);
-    let (st, fail_body) = send_http(
+    let (st, failed_id, fail_body) = send_raw_http_with_headers(
         addr,
         "POST",
         "/v1/responses",
+        &[],
         Some(json!({"model": "qwen-worker-phases", "input": "fail", "store": true})),
-        None,
     )
     .await;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{fail_body}");
-    let failed_id = format!("resp-{:016x}-{failed_seq}", state.run);
+    let failed_id = failed_id.expect("missing x-request-id on failed /v1/responses");
+    assert!(
+        failed_id
+            .strip_prefix("resp-")
+            .is_some_and(|hex| hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+        "unexpected response id format: {failed_id}"
+    );
     assert!(state.responses.get(&failed_id).is_none());
+    assert_eq!(state.responses.stats().0, 0);
 
     // WebSocket store=true warmup is visible via HTTP GET and chainable from HTTP.
     let (mut ws, _) = connect_async(format!("ws://{addr}/v1/responses"))
@@ -1636,4 +1767,296 @@ async fn failed_http_and_websocket_store_true_cross_transport_behavior() {
     worker.join().unwrap();
     let _ = state.shutdown_tx.send(true);
     server_task.abort();
+}
+
+async fn send_raw_http_with_headers(
+    addr: SocketAddr,
+    method: &str,
+    uri: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let payload = body.as_ref().map(Value::to_string).unwrap_or_default();
+    let mut req = format!("{method} {uri} HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nConnection: close\r\n");
+    for (name, value) in extra_headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    req.push_str("\r\n");
+    req.push_str(&payload);
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("missing HTTP header terminator");
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let request_id = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("x-request-id")
+            .then(|| value.trim().to_owned())
+    });
+    let body_bytes = &raw[split + 4..];
+    let decoded = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(body_bytes)
+    } else {
+        body_bytes.to_vec()
+    };
+    let text = std::str::from_utf8(&decoded).unwrap();
+    let json_body = serde_json::from_str(text).unwrap_or_else(|_| json!({ "raw": text }));
+    (StatusCode::from_u16(status_code).unwrap(), request_id, json_body)
+}
+
+#[tokio::test]
+async fn unauthenticated_state_changing_routes_reject_cross_origin_browser_requests() {
+    let (sender, _receiver) = mpsc::sync_channel::<WorkerMessage>(8);
+    let mut state = ws_test_state(sender, None);
+    Arc::get_mut(&mut state).unwrap().allowed_origins = vec!["http://localhost:3000".to_owned()];
+    let app = router(state.clone(), &[], state.max_body_bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    for path in [
+        "/v1/sleep",
+        "/v1/cache/reset",
+        "/v1/audio/voices",
+        "/v1/chat/completions",
+        "/v1/responses",
+    ] {
+        // Cross-origin Origin header must be rejected with 403 before reaching handlers.
+        let (st, _, body) = send_raw_http_with_headers(
+            addr,
+            "POST",
+            path,
+            &[("Origin", "http://evil.example")],
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "path={path} body={body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cross-origin request rejected"),
+            "path={path} body={body}"
+        );
+
+        // Sec-Fetch-Site: cross-site without an allowlisted Origin must be rejected with 403.
+        let (st, _, body) = send_raw_http_with_headers(
+            addr,
+            "POST",
+            path,
+            &[("Sec-Fetch-Site", "cross-site")],
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "path={path} body={body}");
+
+        // Non-browser clients without Origin or Sec-Fetch-Site must pass middleware.
+        let (st, _, body) =
+            send_raw_http_with_headers(addr, "POST", path, &[], Some(json!({}))).await;
+        assert_ne!(st, StatusCode::FORBIDDEN, "path={path} body={body}");
+
+        // Explicitly allowlisted origins must pass middleware even with Sec-Fetch-Site: cross-site.
+        let (st, _, body) = send_raw_http_with_headers(
+            addr,
+            "POST",
+            path,
+            &[
+                ("Origin", "http://localhost:3000"),
+                ("Sec-Fetch-Site", "cross-site"),
+            ],
+            Some(json!({})),
+        )
+        .await;
+        assert_ne!(st, StatusCode::FORBIDDEN, "path={path} body={body}");
+    }
+
+    for delete_path in [
+        "/v1/responses/resp-missing",
+        "/v1/videos/vid_missing",
+        "/v1/audio/voices/missing",
+    ] {
+        let (st, _, body) = send_raw_http_with_headers(
+            addr,
+            "DELETE",
+            delete_path,
+            &[("Origin", "http://evil.example")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "path={delete_path} body={body}");
+
+        let (st, _, body) = send_raw_http_with_headers(
+            addr,
+            "DELETE",
+            delete_path,
+            &[("Sec-Fetch-Site", "same-site")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "path={delete_path} body={body}");
+
+        let (st, _, body) =
+            send_raw_http_with_headers(addr, "DELETE", delete_path, &[], None).await;
+        assert_ne!(st, StatusCode::FORBIDDEN, "path={delete_path} body={body}");
+    }
+
+    // Authenticated requests with a valid API key remain accepted.
+    let (auth_sender, _auth_receiver) = mpsc::sync_channel::<WorkerMessage>(4);
+    let auth_state = ws_test_state(auth_sender, Some("secret-token".into()));
+    let auth_app = router(auth_state.clone(), &[], auth_state.max_body_bytes);
+    let auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_addr = auth_listener.local_addr().unwrap();
+    let auth_task = tokio::spawn(async move {
+        let _ = axum::serve(auth_listener, auth_app).await;
+    });
+    let (st, _, body) = send_raw_http_with_headers(
+        auth_addr,
+        "POST",
+        "/v1/responses",
+        &[
+            ("Authorization", "Bearer secret-token"),
+            ("Origin", "http://other.example"),
+        ],
+        Some(json!({})),
+    )
+    .await;
+    assert_ne!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_ne!(st, StatusCode::UNAUTHORIZED, "{body}");
+
+    let _ = auth_state.shutdown_tx.send(true);
+    auth_task.abort();
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn websocket_upgrade_enforces_origin_and_generates_random_response_ids() {
+    for api_key in [None, Some("ws-secret".to_owned())] {
+        let (sender, _receiver) = mpsc::sync_channel::<WorkerMessage>(4);
+        let mut state = ws_test_state(sender, api_key.clone());
+        Arc::get_mut(&mut state).unwrap().allowed_origins =
+            vec!["http://localhost:3000".to_owned()];
+        let app = router(state.clone(), &[], state.max_body_bytes);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let connect_with_headers = |origin: Option<&str>, sec_fetch_site: Option<&str>| {
+            let mut req = format!("ws://{addr}/v1/responses")
+                .into_client_request()
+                .unwrap();
+            if let Some(key) = &api_key {
+                req.headers_mut().insert(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {key}").parse().unwrap(),
+                );
+            }
+            if let Some(origin) = origin {
+                req.headers_mut()
+                    .insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+            }
+            if let Some(site) = sec_fetch_site {
+                req.headers_mut()
+                    .insert("sec-fetch-site", site.parse().unwrap());
+            }
+            req
+        };
+
+        // Cross-origin Origin must be rejected with 403 before upgrade regardless of api_key.
+        let err = connect_async(connect_with_headers(Some("http://evil.example"), None))
+            .await
+            .expect_err("cross-origin WebSocket upgrade must be rejected");
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            }
+            other => panic!("expected HTTP 403 rejection, got {other:?}"),
+        }
+
+        // Sec-Fetch-Site: cross-site without an allowlisted Origin must be rejected with 403.
+        let err = connect_async(connect_with_headers(None, Some("cross-site")))
+            .await
+            .expect_err("cross-site Fetch Metadata WebSocket upgrade must be rejected");
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            }
+            other => panic!("expected HTTP 403 rejection, got {other:?}"),
+        }
+
+        // Same-origin, allowlisted Origin, and missing Origin must be accepted.
+        let same_origin = format!("http://{addr}");
+        for allowed in [None, Some(same_origin.as_str()), Some("http://localhost:3000")] {
+            let (mut ws, resp) = connect_async(connect_with_headers(allowed, None))
+                .await
+                .unwrap_or_else(|e| panic!("origin={allowed:?} should connect: {e}"));
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+            // Verify generated response IDs use 128-bit lowercase hexadecimal entropy.
+            if api_key.is_none() && allowed.is_none() {
+                let mut ids = std::collections::HashSet::new();
+                for _ in 0..4 {
+                    ws.send(WsMessage::Text(
+                        json!({
+                            "type": "response.create",
+                            "model": "qwen-worker-phases",
+                            "generate": false,
+                            "input": "hello"
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    let id = loop {
+                        let ev = read_ws_json(&mut ws).await;
+                        if ev["type"] == "response.completed" {
+                            break ev["response"]["id"].as_str().unwrap().to_owned();
+                        }
+                    };
+                    let hex = id
+                        .strip_prefix("resp-")
+                        .unwrap_or_else(|| panic!("expected resp- prefix on {id}"));
+                    assert_eq!(hex.len(), 32, "unexpected response id length: {id}");
+                    assert!(
+                        hex.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                        "expected lowercase hex response id: {id}"
+                    );
+                    assert!(ids.insert(id), "duplicate response id generated");
+                }
+            }
+            drop(ws);
+        }
+
+        let _ = state.shutdown_tx.send(true);
+        server_task.abort();
+    }
 }

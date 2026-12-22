@@ -675,11 +675,23 @@ pub(super) async fn start_generation(
         Protocol::Messages => "msg",
         Protocol::Responses => "resp",
     };
-    let id = format!(
-        "{prefix}-{:016x}-{}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let id = match protocol {
+        Protocol::Responses => match random_id_hex() {
+            Ok(hex) => format!("resp-{hex}"),
+            Err(message) => {
+                return StartGenerationResult::Error {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    body: protocol.error(StatusCode::INTERNAL_SERVER_ERROR, message),
+                    request_id: None,
+                };
+            }
+        },
+        _ => format!(
+            "{prefix}-{:016x}-{}",
+            state.run,
+            state.ids.fetch_add(1, Ordering::Relaxed)
+        ),
+    };
     let (model, _) = match state.text_runtime() {
         Ok(pair) => pair,
         Err(e) => {

@@ -985,11 +985,12 @@ pub(super) async fn create(
     Extension(model_catalog): Extension<Arc<models::ModelCatalog>>,
     request: Request,
 ) -> Response {
-    let req_id = format!(
-        "vid_{:x}_{:016}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let req_id = match super::random_id_hex() {
+        Ok(hex) => format!("vid_{hex}"),
+        Err(message) => {
+            return http::error(Protocol::Chat, StatusCode::INTERNAL_SERVER_ERROR, message);
+        }
+    };
     state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_VIDEOS]
         .fetch_add(1, Ordering::Relaxed);
     let ingress = request
@@ -2373,12 +2374,14 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: AtomicU64::new(1),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: Some(store),
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -3123,12 +3126,14 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: AtomicU64::new(1),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: Some(store),
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -3248,5 +3253,17 @@ mod tests {
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generated_video_ids_are_valid_128_bit_random_identifiers() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let id = format!("vid_{}", super::super::random_id_hex().unwrap());
+            assert_eq!(id.len(), 36);
+            assert!(id.starts_with("vid_"));
+            assert!(is_valid_video_id(&id));
+            assert!(seen.insert(id));
+        }
     }
 }

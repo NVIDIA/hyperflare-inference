@@ -458,6 +458,18 @@ impl Bootstrap {
                 .ok_or("served_names must contain strings")?,
             Some(_) => return Err("served_names must be an array".into()),
         };
+        let allowed_origins = match object.get("allowed_origins") {
+            None => Vec::new(),
+            Some(Value::Array(origins)) => {
+                let raw = origins
+                    .iter()
+                    .map(|origin| origin.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("allowed_origins must contain strings")?;
+                super::normalize_allowed_origins(&raw)?
+            }
+            Some(_) => return Err("allowed_origins must be an array".into()),
+        };
         let (mut scheduling_policy, diffusion_scheduling_policy) = match object.get("scheduler_policy") {
             None => (
                 crate::scheduler::PolicyConfig::default(),
@@ -635,6 +647,7 @@ impl Bootstrap {
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
+            allowed_origins,
             served_names,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,

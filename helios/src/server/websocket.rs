@@ -8,27 +8,168 @@
 //! continuation state (`previous_response_id`) dropped on disconnect.
 
 use super::{
-    HttpState, admit_generation_with_wake, http, protocol::Protocol, responses::CachedResponse,
+    HttpState, admit_generation_with_wake, check_browser_origin_headers, http, protocol::Protocol,
+    responses::CachedResponse,
 };
 use axum::{
     extract::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 /// Maximum memory retained in a single WebSocket connection's 1-entry cache for
 /// `store: false` responses.
 const WEBSOCKET_LOCAL_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum combined memory retained across all active WebSocket connection-local caches.
+pub(super) const WEBSOCKET_GLOBAL_MAX_BYTES: usize = 256 * 1024 * 1024;
+const WEBSOCKET_MIN_CONNECTIONS: usize = 16;
+const WEBSOCKET_MAX_CONNECTIONS: usize = 256;
+pub(super) const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const WEBSOCKET_PING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Concurrency and connection-local cache byte budgets shared across WebSocket sessions.
+pub(super) struct WebSocketLimits {
+    slots: Arc<Semaphore>,
+    #[cfg(test)]
+    max_connections: usize,
+    global_cache_bytes: AtomicUsize,
+    global_cache_max_bytes: usize,
+}
+
+impl Default for WebSocketLimits {
+    fn default() -> Self {
+        Self::new(WEBSOCKET_MAX_CONNECTIONS, WEBSOCKET_GLOBAL_MAX_BYTES)
+    }
+}
+
+impl WebSocketLimits {
+    pub(super) fn new(max_connections: usize, global_cache_max_bytes: usize) -> Self {
+        let max_connections = max_connections.max(1);
+        Self {
+            slots: Arc::new(Semaphore::new(max_connections)),
+            #[cfg(test)]
+            max_connections,
+            global_cache_bytes: AtomicUsize::new(0),
+            global_cache_max_bytes,
+        }
+    }
+
+    pub(super) fn for_http_connections(max_http_connections: usize) -> Self {
+        let max_websockets = (max_http_connections / 2)
+            .clamp(WEBSOCKET_MIN_CONNECTIONS, WEBSOCKET_MAX_CONNECTIONS);
+        Self::new(max_websockets, WEBSOCKET_GLOBAL_MAX_BYTES)
+    }
+
+    fn try_acquire(&self) -> std::result::Result<OwnedSemaphorePermit, ()> {
+        self.slots.clone().try_acquire_owned().map_err(|_| ())
+    }
+
+    fn try_reserve_cache(&self, bytes: usize) -> bool {
+        self.global_cache_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+                    .filter(|total| *total <= self.global_cache_max_bytes)
+            })
+            .is_ok()
+    }
+
+    fn release_cache(&self, bytes: usize) {
+        if bytes > 0 {
+            self.global_cache_bytes.fetch_sub(bytes, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_connections(&self) -> usize {
+        self.max_connections
+            .saturating_sub(self.slots.available_permits())
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_bytes(&self) -> usize {
+        self.global_cache_bytes.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WebSocketTimeouts {
+    pub(super) idle_timeout: Duration,
+    pub(super) ping_timeout: Duration,
+}
+
+impl Default for WebSocketTimeouts {
+    fn default() -> Self {
+        Self {
+            idle_timeout: WEBSOCKET_IDLE_TIMEOUT,
+            ping_timeout: WEBSOCKET_PING_TIMEOUT,
+        }
+    }
+}
+
+/// Holds one WebSocket connection's `store: false` continuation entry and accounts its
+/// bytes against the server-wide WebSocket cache budget until cleared or dropped.
+struct LocalCacheSlot {
+    limits: Arc<WebSocketLimits>,
+    entry: Option<Arc<CachedResponse>>,
+    reserved_bytes: usize,
+    local_max_bytes: usize,
+}
+
+impl LocalCacheSlot {
+    fn new(limits: Arc<WebSocketLimits>, local_max_bytes: usize) -> Self {
+        Self {
+            limits,
+            entry: None,
+            reserved_bytes: 0,
+            local_max_bytes,
+        }
+    }
+
+    fn get(&self) -> Option<Arc<CachedResponse>> {
+        self.entry.clone()
+    }
+
+    fn clear(&mut self) {
+        let released = std::mem::take(&mut self.reserved_bytes);
+        self.entry = None;
+        self.limits.release_cache(released);
+    }
+
+    fn replace(&mut self, cached: Arc<CachedResponse>) {
+        // Release the prior entry before checking the global budget so replacing
+        // a connection's entry cannot double-count its memory.
+        self.clear();
+        // `store: true` entries belong exclusively to `state.responses` so deletion,
+        // expiration, and eviction invalidate chaining on this socket.
+        if cached.response.is_some() || cached.estimated_bytes > self.local_max_bytes {
+            return;
+        }
+        let bytes = cached.estimated_bytes;
+        if self.limits.try_reserve_cache(bytes) {
+            self.reserved_bytes = bytes;
+            self.entry = Some(cached);
+        }
+    }
+}
+
+impl Drop for LocalCacheSlot {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 pub(super) fn non_websocket_error() -> Response {
     http::error(
@@ -40,22 +181,42 @@ pub(super) fn non_websocket_error() -> Response {
 
 pub(super) async fn responses_websocket(
     State(state): State<Arc<HttpState>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
+    uri: Uri,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    responses_websocket_with_cache_limit(state, headers, upgrade, WEBSOCKET_LOCAL_MAX_BYTES).await
+    responses_websocket_with_limits(
+        state,
+        &headers,
+        uri.authority().map(axum::http::uri::Authority::as_str),
+        upgrade,
+        WEBSOCKET_LOCAL_MAX_BYTES,
+        WebSocketTimeouts::default(),
+    )
+    .await
 }
 
-pub(super) async fn responses_websocket_with_cache_limit(
+pub(super) async fn responses_websocket_with_limits(
     state: Arc<HttpState>,
-    headers: axum::http::HeaderMap,
+    headers: &HeaderMap,
+    uri_authority: Option<&str>,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     local_max_bytes: usize,
+    timeouts: WebSocketTimeouts,
 ) -> Response {
+    // Reject cross-origin browser upgrades before completing the handshake
+    // regardless of API key configuration.
+    if check_browser_origin_headers(headers, uri_authority, &state.allowed_origins).is_err() {
+        return http::error(
+            Protocol::Responses,
+            StatusCode::FORBIDDEN,
+            "cross-origin WebSocket upgrade rejected; configure --allow-origin",
+        );
+    }
     let Ok(ws) = upgrade else {
         return non_websocket_error();
     };
-    let cache_write_policy = http::parse_cache_control_write_policy(&headers);
+    let cache_write_policy = http::parse_cache_control_write_policy(headers);
     if let Err(failure) = state.text_runtime() {
         let (status, body) = http::failure_body(&state, Protocol::Responses, failure);
         return (status, axum::Json(body)).into_response();
@@ -67,10 +228,19 @@ pub(super) async fn responses_websocket_with_cache_limit(
             "prepared model runtime is unavailable",
         );
     }
+    let Ok(ws_permit) = state.websockets.try_acquire() else {
+        return http::error(
+            Protocol::Responses,
+            StatusCode::TOO_MANY_REQUESTS,
+            "maximum concurrent WebSocket connections reached",
+        );
+    };
     let limit = state.max_body_bytes;
     ws.max_message_size(limit)
         .max_frame_size(limit)
-        .on_upgrade(move |socket| serve_socket(state, socket, local_max_bytes, cache_write_policy))
+        .on_upgrade(move |socket| {
+            serve_socket(state, socket, ws_permit, local_max_bytes, timeouts, cache_write_policy)
+        })
 }
 
 fn ws_error_event(status: StatusCode, mut body: Value) -> Value {
@@ -90,22 +260,48 @@ async fn send_ws_error(socket: &mut WebSocket, status: StatusCode, body: Value) 
     socket.send(Message::Text(text.into())).await.is_ok()
 }
 
+async fn close_socket(socket: &mut WebSocket) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+}
+
 async fn serve_socket(
     state: Arc<HttpState>,
     mut socket: WebSocket,
+    _ws_permit: OwnedSemaphorePermit,
     local_max_bytes: usize,
+    timeouts: WebSocketTimeouts,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
 ) {
     let mut shutdown = state.shutdown_tx.subscribe();
-    let mut local_cache: Option<Arc<CachedResponse>> = None;
+    let mut local_cache = LocalCacheSlot::new(state.websockets.clone(), local_max_bytes);
+    let mut awaiting_pong = false;
+    let mut deadline = tokio::time::Instant::now() + timeouts.idle_timeout;
     loop {
         if *shutdown.borrow() {
-            let _ = socket.send(Message::Close(None)).await;
+            close_socket(&mut socket).await;
             break;
         }
         let next = tokio::select! {
             _ = shutdown.changed() => {
-                let _ = socket.send(Message::Close(None)).await;
+                close_socket(&mut socket).await;
+                break;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                if !awaiting_pong {
+                    match tokio::time::timeout(
+                        timeouts.ping_timeout,
+                        socket.send(Message::Ping(axum::body::Bytes::new())),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                    awaiting_pong = true;
+                    deadline = tokio::time::Instant::now() + timeouts.ping_timeout;
+                    continue;
+                }
+                close_socket(&mut socket).await;
                 break;
             }
             message = socket.recv() => message,
@@ -113,6 +309,8 @@ async fn serve_socket(
         let Some(Ok(message)) = next else {
             break;
         };
+        awaiting_pong = false;
+        deadline = tokio::time::Instant::now() + timeouts.idle_timeout;
         match message {
             Message::Text(text) => {
                 if !handle_text_frame(
@@ -120,7 +318,6 @@ async fn serve_socket(
                     &mut socket,
                     &mut shutdown,
                     &mut local_cache,
-                    local_max_bytes,
                     cache_write_policy,
                     text.into(),
                 )
@@ -128,6 +325,8 @@ async fn serve_socket(
                 {
                     break;
                 }
+                awaiting_pong = false;
+                deadline = tokio::time::Instant::now() + timeouts.idle_timeout;
             }
             Message::Binary(_) => {
                 if !send_ws_error(
@@ -158,8 +357,7 @@ async fn handle_text_frame(
     state: &Arc<HttpState>,
     socket: &mut WebSocket,
     shutdown: &mut watch::Receiver<bool>,
-    local_cache: &mut Option<Arc<CachedResponse>>,
-    local_max_bytes: usize,
+    local_cache: &mut LocalCacheSlot,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     raw_bytes: axum::body::Bytes,
 ) -> bool {
@@ -253,7 +451,7 @@ async fn handle_text_frame(
             encoding: "identity".into(),
             cache_write_policy,
             ingress,
-            ws_local_cache: local_cache.clone(),
+            ws_local_cache: local_cache.get(),
             admitted_at,
             ingress_ns,
         },
@@ -280,7 +478,7 @@ async fn handle_text_frame(
         tokio::select! {
             _ = shutdown.changed() => {
                 drop(delivery);
-                let _ = socket.send(Message::Close(None)).await;
+                close_socket(socket).await;
                 return false;
             }
             event = delivery.next() => {
@@ -314,16 +512,7 @@ async fn handle_text_frame(
                         }
                         if terminal {
                             if let Some(cached) = pending_cache.take() {
-                                // `store: true` entries belong exclusively to `state.responses` so
-                                // deletion, expiration, and eviction invalidate chaining on this
-                                // socket; clear any prior connection-local `store: false` entry.
-                                if cached.response.is_none()
-                                    && cached.estimated_bytes <= local_max_bytes
-                                {
-                                    *local_cache = Some(cached);
-                                } else {
-                                    *local_cache = None;
-                                }
+                                local_cache.replace(cached);
                             }
                             while !matches!(
                                 delivery.next().await,

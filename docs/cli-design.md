@@ -344,7 +344,12 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   resources (rejecting undeclared names and out-of-range values), and remain
   overridden by explicit per-request `core_parameters`. `--host` accepts numeric IPv4 or unbracketed
   IPv6 (`::1`). `--api-key-file` (`[server] api_key_file`, exclusive with
-  `[server] api_key`) loads the bearer key from a file. `--video-dir PATH` sets
+  `[server] api_key`) loads the bearer key from a file. `--allow-origin ORIGIN`
+  (repeatable; overrides `[server] allowed_origins`) permits exact
+  `http://host[:port]` or `https://host[:port]` browser origins for
+  cross-origin WebSocket upgrades and unauthenticated state-changing HTTP
+  requests (wildcards and `"null"` are rejected); `flare orbit run` forwards
+  `--allow-origin` to rank zero. `--video-dir PATH` sets
   the directory storing `/v1/videos` job records and completed MP4 files
   (default: `[paths].video_dir`, else `~/.cache/flare/videos`).
   `--audio-voices-dir PATH` sets the directory storing `/v1/audio/voices`
@@ -567,7 +572,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |

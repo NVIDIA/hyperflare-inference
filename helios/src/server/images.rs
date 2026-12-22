@@ -696,36 +696,7 @@ pub(super) async fn read_request_body(
     body: axum::body::Body,
     limit: usize,
 ) -> std::result::Result<axum::body::Bytes, (StatusCode, String)> {
-    match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, limit)).await {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(err)) => {
-            let mut too_large = err.to_string().contains("length limit exceeded");
-            let mut source = std::error::Error::source(&err);
-            while !too_large
-                && let Some(cause) = source
-            {
-                if cause.to_string().contains("length limit exceeded") {
-                    too_large = true;
-                }
-                source = cause.source();
-            }
-            if too_large {
-                Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds limit".into(),
-                ))
-            } else {
-                Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("failed to read request body: {err}"),
-                ))
-            }
-        }
-        Err(_) => Err((
-            StatusCode::REQUEST_TIMEOUT,
-            "request body read timed out".into(),
-        )),
-    }
+    super::read_bounded_body(body, limit, BODY_READ_TIMEOUT).await
 }
 
 pub(super) fn with_request_id(mut response: Response, id: &str) -> Response {
@@ -981,6 +952,58 @@ pub(super) fn decode_raw_image(processor: &ImageProcessor, payload: &RawImagePay
     processor
         .decode_encoded(encoding, &payload.bytes)
         .map_err(|error| error.admission_context(AdmissionError::Image))
+}
+
+/// Decodes raw edit-request images one at a time, downscaling each image to fit
+/// `max_patch_cap` (and any smaller idempotent profile geometry via the profile's own
+/// `resized_rgb`) before decoding the next so peak host RAM never holds multiple
+/// full-resolution decode buffers simultaneously, while returning the original
+/// dimensions of the first image for `size: "auto"` resolution snapping.
+fn decode_and_fit_raw_images(
+    processor: &ImageProcessor,
+    raw_images: &[RawImagePayload],
+    max_patch_cap: usize,
+) -> Result<(Vec<RgbImage>, Option<(usize, usize)>)> {
+    let mut first_original_size = None;
+    let mut fitted_images = Vec::with_capacity(raw_images.len());
+    for payload in raw_images {
+        let image = decode_raw_image(processor, payload)?;
+        if first_original_size.is_none() {
+            first_original_size = Some((image.width(), image.height()));
+        }
+        let (target_w, target_h) =
+            fit_single_image_patches(processor, image.width(), image.height(), max_patch_cap)?;
+        let fitted = if image.width() == target_w && image.height() == target_h {
+            // When `fit_single_image_patches` did not bisect, shrink via the profile's own
+            // `resized_rgb` whenever `processor.geometry` shrinks the image idempotently,
+            // preserving profile-specific alpha compositing, CMYK handling, padding, and
+            // resizers. Profiles whose `resized_rgb` returns a different layout (such as
+            // Step's overview) or does not produce RGB8 (Radio, PaddedGrid) retain `image`.
+            if let Ok(geom) = processor.geometry(target_w, target_h)
+                && geom.width > 0
+                && geom.height > 0
+                && (geom.width as u128) * (geom.height as u128)
+                    < (target_w as u128) * (target_h as u128)
+                && processor.geometry(geom.width, geom.height).ok() == Some(geom)
+                && let Ok((resized_geom, pixels)) = processor.resized_rgb(&image)
+                && resized_geom == geom
+                && pixels.len() == resized_geom.width * resized_geom.height * 3
+            {
+                drop(image);
+                RgbImage::new(resized_geom.width, resized_geom.height, pixels)
+                    .map_err(|error| error.admission_context(AdmissionError::Image))?
+            } else {
+                image
+            }
+        } else {
+            let resized = crate::frontend::images::resize_bicubic(&image, target_w, target_h)
+                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+            drop(image);
+            resized
+        };
+        fitted_images.push(fitted);
+    }
+    Ok((fitted_images, first_original_size))
 }
 
 fn decode_base64_image_string(raw: &str, max_encoded_bytes: usize) -> Result<RawImagePayload> {
@@ -1357,13 +1380,14 @@ fn fit_single_image_patches(
             "input image dimensions must be positive",
         ));
     }
+    let initial_geom = processor.geometry(width, height);
     if width.max(height) as f64 / width.min(height) as f64 > 200.0 {
-        return processor
-            .geometry(width, height)
-            .map(|_| (width, height))
-            .map_err(|error| error.admission_context(AdmissionError::Image));
-    }
-    if let Ok(geom) = processor.geometry(width, height)
+        let geom = initial_geom
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+        if geom.patches <= max_patch_cap {
+            return Ok((width, height));
+        }
+    } else if let Ok(geom) = initial_geom
         && geom.patches <= max_patch_cap
     {
         return Ok((width, height));
@@ -1691,16 +1715,20 @@ pub(super) async fn edit(
 
     let prepared_result = tokio::task::spawn_blocking(move || -> Result<PreparedEditInputs> {
         let _permit = frontend_permit;
-        let decoded_images: Vec<RgbImage> = raw_images
-            .iter()
-            .map(|payload| decode_raw_image(&processor, payload))
-            .collect::<Result<Vec<_>>>()?;
+        let max_patch_cap = catalog
+            .vision_graphs
+            .last()
+            .map(|&(_, cap)| cap)
+            .or_else(|| config.contract.vision.patch_capacities.last().copied())
+            .unwrap_or(0);
+        let (decoded_images, first_original_size) =
+            decode_and_fit_raw_images(&processor, &raw_images, max_patch_cap)?;
 
         let (resolution_index, size_label) = if explicit_size {
             (initial_resolution_index, initial_size_label)
         } else {
-            let first = &decoded_images[0];
-            let source_size = format!("{}x{}", first.width(), first.height());
+            let (first_w, first_h) = first_original_size.expect("edits require at least one image");
+            let source_size = format!("{first_w}x{first_h}");
             resolve_size(&capabilities, Some(&source_size))?
         };
 
@@ -1717,12 +1745,6 @@ pub(super) async fn edit(
             max_prompt_tokens / 8
         };
         let reserved = base_tokens.saturating_add(headroom);
-        let max_patch_cap = catalog
-            .vision_graphs
-            .last()
-            .map(|&(_, cap)| cap)
-            .or_else(|| config.contract.vision.patch_capacities.last().copied())
-            .unwrap_or(0);
         let mut available_image_tokens = max_prompt_tokens
             .saturating_sub(reserved)
             .min(config.contract.vision.features_per_request);
@@ -2310,12 +2332,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(ingress_permits)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -4095,12 +4119,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -4640,12 +4666,14 @@ pub(crate) mod tests {
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -5330,12 +5358,14 @@ pub(crate) mod tests {
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -5770,12 +5800,14 @@ pub(crate) mod tests {
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6103,12 +6135,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6285,12 +6319,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6686,12 +6722,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6933,12 +6971,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -7184,12 +7224,14 @@ pub(crate) mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -7554,10 +7596,12 @@ pub(crate) mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
             continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            websockets: Arc::default(),
             served_names: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
@@ -7791,10 +7835,12 @@ pub(crate) mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
             continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            websockets: Arc::default(),
             served_names: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
@@ -7923,5 +7969,228 @@ pub(crate) mod tests {
         let shutdown = runtime.close();
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
+    }
+
+    #[test]
+    fn decode_and_fit_raw_images_downscales_per_image_and_preserves_multi_image_batches() {
+        use crate::frontend::images::{
+            ImageLimits, ImageProcessor, ImageSettings, MaxSidePatchMergeImageSettings,
+            QwenImageSettings,
+        };
+
+        let encode_rgb_png = |w: u32, h: u32, rgb: [u8; 3]| -> RawImagePayload {
+            let mut png_bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut data = Vec::with_capacity((w * h * 3) as usize);
+            for _ in 0..(w * h) {
+                data.extend_from_slice(&rgb);
+            }
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&data)
+                .unwrap();
+            RawImagePayload {
+                bytes: png_bytes,
+                content_type: Some("image/png".into()),
+            }
+        };
+
+        let encode_rgba_png = |w: u32, h: u32, rgba: [u8; 4]| -> RawImagePayload {
+            let mut png_bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut data = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                data.extend_from_slice(&rgba);
+            }
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&data)
+                .unwrap();
+            RawImagePayload {
+                bytes: png_bytes,
+                content_type: Some("image/png".into()),
+            }
+        };
+
+        // Case 1: Standard resizing profile where max_pixels fits inside max_patch_cap
+        // (matching real prepared cores): two 128x128 images exceed single-image
+        // max_input_pixels = 20_000 in raw pixels (32_768 > 20_000), yet the batch succeeds
+        // and each retained buffer is downscaled to the profile's idempotent geometry.
+        let resizing_qwen = QwenImageSettings {
+            min_pixels: 256,
+            max_pixels: 4_096,
+            position_side: 48,
+            image_token_id: 1,
+            video_token_id: 2,
+        };
+        let resizing_processor = ImageProcessor::load(
+            ImageSettings::Qwen(resizing_qwen.clone()),
+            ImageLimits {
+                max_input_pixels: 20_000,
+                max_patches_per_image: 1024,
+                max_total_patches: 4096,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let expected_geom = resizing_processor.geometry(128, 128).unwrap();
+        assert!(expected_geom.width < 128 && expected_geom.height < 128);
+        let (fitted, first_size) = decode_and_fit_raw_images(
+            &resizing_processor,
+            &[
+                encode_rgb_png(128, 128, [128, 128, 128]),
+                encode_rgb_png(128, 128, [128, 128, 128]),
+            ],
+            64,
+        )
+        .unwrap();
+        assert_eq!(fitted.len(), 2);
+        assert_eq!(first_size, Some((128, 128)));
+        for img in &fitted {
+            assert_eq!(
+                (img.width(), img.height()),
+                (expected_geom.width, expected_geom.height)
+            );
+        }
+        assert_eq!(resizing_processor.preparation_counts().decoded_images, 2);
+
+        // Case 2: Bisection path where max_pixels exceeds max_patch_cap * patch_area.
+        let high_cap_qwen = QwenImageSettings {
+            min_pixels: 256,
+            max_pixels: 65_536,
+            position_side: 48,
+            image_token_id: 1,
+            video_token_id: 2,
+        };
+        let bisect_processor = ImageProcessor::load(
+            ImageSettings::Qwen(high_cap_qwen),
+            ImageLimits {
+                max_input_pixels: 20_000,
+                max_patches_per_image: 1024,
+                max_total_patches: 4096,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let (bisected, first_size) = decode_and_fit_raw_images(
+            &bisect_processor,
+            &[
+                encode_rgb_png(128, 128, [128, 128, 128]),
+                encode_rgb_png(128, 128, [128, 128, 128]),
+            ],
+            16,
+        )
+        .unwrap();
+        assert_eq!(bisected.len(), 2);
+        assert_eq!(first_size, Some((128, 128)));
+        assert!(bisected[0].width() < 128 && bisected[0].height() < 128);
+
+        // Case 3: Small images below min_pixels are not upscaled by decode_and_fit_raw_images.
+        let (small_fitted, small_first) = decode_and_fit_raw_images(
+            &resizing_processor,
+            &[encode_rgb_png(12, 12, [128, 128, 128])],
+            64,
+        )
+        .unwrap();
+        assert_eq!(small_first, Some((12, 12)));
+        assert_eq!(
+            (small_fitted[0].width(), small_fitted[0].height()),
+            (12, 12)
+        );
+
+        // Case 4: Alpha compositing parity on MaxSidePatchMerge — transparent black RGBA pixels
+        // must composite onto white via the profile's resized_rgb rather than dropping alpha.
+        let max_side_processor = ImageProcessor::load(
+            ImageSettings::MaxSidePatchMerge(MaxSidePatchMergeImageSettings {
+                patch_size: 14,
+                spatial_merge_size: 2,
+                max_image_size: 56,
+                image_mean: [0.0, 0.0, 0.0],
+                image_std: [1.0, 1.0, 1.0],
+                image_token: "<image>".into(),
+                image_break_token: "<break>".into(),
+                image_end_token: "<end>".into(),
+            }),
+            ImageLimits {
+                max_patches_per_image: 1024,
+                max_total_patches: 4096,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let transparent_payload = encode_rgba_png(112, 112, [0, 0, 0, 0]);
+        let raw_transparent = decode_raw_image(&max_side_processor, &transparent_payload).unwrap();
+        let (fitted_alpha, alpha_first) =
+            decode_and_fit_raw_images(&max_side_processor, &[transparent_payload], 64).unwrap();
+        assert_eq!(alpha_first, Some((112, 112)));
+        assert_eq!((fitted_alpha[0].width(), fitted_alpha[0].height()), (56, 56));
+        let expected_alpha = max_side_processor.process(&[raw_transparent]).unwrap();
+        let actual_alpha = max_side_processor.process(&fitted_alpha).unwrap();
+        assert_eq!(actual_alpha.pixel_values, expected_alpha.pixel_values);
+        // White-composited transparent pixels are 1.0 (not 0.0 from dropped alpha).
+        assert!(actual_alpha.pixel_values.iter().all(|&v| (v - 1.0).abs() < 1e-5));
+
+        // Case 5: Padded-canvas parity on DeepSeek4 — a 2:1 image must keep its padded aspect
+        // ratio rather than stretching to (geom.width, geom.height).
+        let deepseek = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits {
+                max_patches_per_image: 4096,
+                max_total_patches: 8192,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let wide_payload = encode_rgb_png(2000, 1000, [200, 40, 20]);
+        let raw_wide = decode_raw_image(&deepseek, &wide_payload).unwrap();
+        let deepseek_geom = deepseek.geometry(2000, 1000).unwrap();
+        assert!(deepseek_geom.width < 2000 && deepseek_geom.height < 1000);
+        let (fitted_wide, wide_first) =
+            decode_and_fit_raw_images(&deepseek, &[wide_payload], 4096).unwrap();
+        assert_eq!(wide_first, Some((2000, 1000)));
+        assert_eq!(
+            (fitted_wide[0].width(), fitted_wide[0].height()),
+            (deepseek_geom.width, deepseek_geom.height)
+        );
+        let expected_wide = deepseek.process(&[raw_wide]).unwrap();
+        let actual_wide = deepseek.process(&fitted_wide).unwrap();
+        assert_eq!(actual_wide.pixel_values, expected_wide.pixel_values);
+
+        // Case 6: >200:1 aspect ratio on profiles without a 200:1 limit (Moonvit) downscales via
+        // bisection to fit max_patch_cap, while unshrinkable DeepSeek4 (2048x8) still fails with
+        // AdmissionError::Context.
+        let moonvit = ImageProcessor::load(
+            ImageSettings::Moonvit {},
+            ImageLimits {
+                max_patches_per_image: 4096,
+                max_total_patches: 8192,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let moonvit_initial = moonvit.geometry(4020, 20).unwrap();
+        assert!(moonvit_initial.patches > 256);
+        let (mw, mh) = fit_single_image_patches(&moonvit, 4020, 20, 256).unwrap();
+        let moonvit_fitted = moonvit.geometry(mw, mh).unwrap();
+        assert!(moonvit_fitted.patches <= 256);
+        assert!(mw < 4020);
+
+        let extreme_geom = deepseek.geometry(2048, 8).unwrap();
+        assert!(extreme_geom.patches > 1);
+        let err = fit_single_image_patches(&deepseek, 2048, 8, extreme_geom.patches - 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot fit prepared vision patch capacity"),
+            "{err}"
+        );
     }
 }

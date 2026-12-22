@@ -892,6 +892,17 @@ pub struct OrbitRun {
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
 
+    /// Exact browser origin (http://host[:port] or https://host[:port]) permitted on rank zero
+    /// for cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests
+    /// (repeatable; overrides rank zero's [server].allowed_origins).
+    #[arg(
+        long = "allow-origin",
+        value_name = "ORIGIN",
+        value_parser = flare_helios::server::normalize_browser_origin,
+        help_heading = "Serving options"
+    )]
+    pub allow_origin: Vec<String>,
+
     #[command(flatten)]
     pub scheduler: SchedulerOptions,
 
@@ -943,6 +954,9 @@ impl OrbitRun {
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
+        for origin in &self.allow_origin {
+            options.extend(["--allow-origin".into(), origin.clone()]);
+        }
         if let Some(idle) = self.sleep_on_idle {
             let value = if idle.is_zero() {
                 "off".to_owned()
@@ -988,6 +1002,7 @@ impl OrbitRun {
             roce_hairpin: self.roce_hairpin,
             transfer_streams: self.transfer_streams,
             api_key_file: self.api_key_file.clone(),
+            allow_origin: self.allow_origin.clone(),
             scheduler: self.scheduler.clone(),
             serving: self.serving.clone(),
             ..Run::orbit_defaults()
@@ -1224,6 +1239,17 @@ pub struct Run {
     /// File containing the serving API key; overrides [server].api_key, including with an empty file.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
+
+    /// Exact browser origin (http://host[:port] or https://host[:port]) permitted for
+    /// cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
+    /// Repeat to allow multiple origins. Wildcards and "null" are rejected.
+    #[arg(
+        long = "allow-origin",
+        value_name = "ORIGIN",
+        value_parser = flare_helios::server::normalize_browser_origin,
+        help_heading = "Serving options"
+    )]
+    pub allow_origin: Vec<String>,
 
     /// Directory for /v1/videos jobs and completed MP4 files [default: paths.video_dir, else ~/.cache/flare/videos].
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
@@ -1658,6 +1684,7 @@ impl Run {
             stage_only: false,
             prestaged: false,
             api_key_file: None,
+            allow_origin: Vec::new(),
             video_dir: None,
             audio_voices_dir: None,
             scheduler: SchedulerOptions::default(),
@@ -2405,6 +2432,41 @@ mod tests {
         assert_eq!(args.core, Some(PathBuf::from("model.safetensors")));
         assert_eq!(args.bind_address().to_string(), "[::1]:8001");
         assert_eq!(args.api_key_file, Some(PathBuf::from("key.txt")));
+        assert!(args.allow_origin.is_empty());
+        let with_origins = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--allow-origin",
+            "HTTP://LOCALHOST:3000",
+            "--allow-origin",
+            "https://ui.example:443",
+        ]);
+        assert_eq!(
+            with_origins.allow_origin,
+            vec!["http://localhost:3000", "https://ui.example"]
+        );
+        for invalid in [
+            "*",
+            "null",
+            "http://*",
+            "ftp://example.com",
+            "http://user@localhost:3000",
+            "http://localhost:3000/app",
+            "http://localhost:3000?x=1",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--allow-origin",
+                    invalid,
+                ])
+                .is_err(),
+                "expected invalid --allow-origin to fail: {invalid:?}"
+            );
+        }
         let options = args.load_options();
         assert_eq!(options.device_labels, Some(vec![2, 0]));
         assert_eq!(options.embedding_table_storage, Some(Storage::Ram));

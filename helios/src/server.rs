@@ -107,7 +107,7 @@ use crate::{
     model::ModelConfig,
 };
 use axum::{
-    Extension, Json, Router,
+    Extension, Json, RequestExt, Router,
     extract::{DefaultBodyLimit, Request, State},
     handler::Handler,
     http::{HeaderMap, StatusCode, Uri, header},
@@ -144,6 +144,10 @@ pub struct ServerConfig {
     /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
     /// are unauthenticated.
     pub api_key: Option<String>,
+    /// Exact browser origins (`http://host[:port]` or `https://host[:port]`) allowed
+    /// for cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
+    /// Wildcards, paths, queries, fragments, userinfo, and `"null"` are rejected.
+    pub allowed_origins: Vec<String>,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
     /// Default reasoning-token cap for conversational requests without a budget.
@@ -178,6 +182,7 @@ impl Default for ServerConfig {
             frontend_workers: 2,
             max_body_bytes: 32 * 1024 * 1024,
             api_key: None,
+            allowed_origins: Vec::new(),
             served_names: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
@@ -384,6 +389,7 @@ pub(crate) struct HttpState {
     images: Option<Arc<ImageProcessor>>,
     frontend_slots: Arc<Semaphore>,
     ingress_slots: Arc<Semaphore>,
+    websockets: Arc<websocket::WebSocketLimits>,
     max_body_bytes: usize,
     frontend_capacity: usize,
     ingress_capacity: usize,
@@ -391,6 +397,7 @@ pub(crate) struct HttpState {
     run: u64,
     ids: AtomicU64,
     api_key: Option<String>,
+    allowed_origins: Vec<String>,
     videos: Option<Arc<videos::VideoStore>>,
     voice_store: Option<Arc<audio::VoiceStore>>,
     responses: Arc<responses::ResponseStore>,
@@ -425,6 +432,228 @@ type AutoWakeReceiver = watch::Receiver<Option<AutoWakeResult>>;
 fn run_id() -> u64 {
     use std::hash::BuildHasher;
     std::collections::hash_map::RandomState::new().hash_one(0u8)
+}
+
+/// Generates a 128-bit cryptographically random lowercase hexadecimal identifier.
+pub(super) fn random_id_hex() -> std::result::Result<String, &'static str> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "operating system random number generator failed")?;
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(hex)
+}
+
+fn default_port_for_scheme(scheme: &str) -> u16 {
+    if scheme == "https" { 443 } else { 80 }
+}
+
+fn parse_port(raw: &str) -> std::result::Result<u16, String> {
+    if raw.is_empty()
+        || raw.len() > 5
+        || raw.starts_with('0')
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("invalid port {raw:?} in origin"));
+    }
+    raw.parse::<u16>()
+        .map_err(|_| format!("invalid port {raw:?} in origin"))
+}
+
+fn parse_host_authority(authority: &str) -> std::result::Result<(String, Option<u16>), String> {
+    if authority.is_empty() {
+        return Err("origin host must not be empty".into());
+    }
+    if authority
+        .bytes()
+        .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return Err(format!("invalid authority {authority:?} in origin"));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr_str, after)) = rest.split_once(']') else {
+            return Err(format!("unclosed IPv6 literal in origin {authority:?}"));
+        };
+        let addr = addr_str
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| format!("invalid IPv6 address {addr_str:?} in origin"))?;
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            Some(parse_port(port_str)?)
+        } else {
+            return Err(format!("invalid suffix {after:?} after IPv6 literal in origin"));
+        };
+        return Ok((format!("[{addr}]"), port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return Err(format!("IPv6 literal must be bracketed in origin {authority:?}"));
+            }
+            (h, Some(parse_port(p)?))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(format!("invalid host {host:?} in origin"));
+    }
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+fn parse_browser_origin(raw: &str) -> std::result::Result<(String, String, Option<u16>), String> {
+    if raw.is_empty() {
+        return Err("origin must not be empty".into());
+    }
+    if raw.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err(format!("origin {raw:?} must not contain whitespace or control characters"));
+    }
+    if raw.eq_ignore_ascii_case("null") {
+        return Err("origin \"null\" is not allowed".into());
+    }
+    if raw.contains('*') {
+        return Err("wildcard origins are not allowed".into());
+    }
+    let Some((raw_scheme, authority)) = raw.split_once("://") else {
+        return Err(format!("origin {raw:?} must use http:// or https://"));
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("origin scheme {raw_scheme:?} must be http or https"));
+    }
+    let (host, port) = parse_host_authority(authority)?;
+    let normalized_port = port.filter(|&p| p != default_port_for_scheme(&scheme));
+    Ok((scheme, host, normalized_port))
+}
+
+fn format_normalized_origin(scheme: &str, host: &str, port: Option<u16>) -> String {
+    match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+/// Validates and canonicalizes an exact browser origin (`http://host[:port]` or
+/// `https://host[:port]`), omitting the scheme's default port.
+///
+/// Wildcards, `"null"`, userinfo, paths, queries, fragments, whitespace, and
+/// control characters are rejected.
+pub fn normalize_browser_origin(raw: &str) -> std::result::Result<String, String> {
+    let (scheme, host, port) = parse_browser_origin(raw)?;
+    Ok(format_normalized_origin(&scheme, &host, port))
+}
+
+pub(super) fn normalize_allowed_origins(
+    origins: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    let mut normalized = Vec::with_capacity(origins.len());
+    for origin in origins {
+        let canonical = normalize_browser_origin(origin)?;
+        if !normalized.contains(&canonical) {
+            normalized.push(canonical);
+        }
+    }
+    Ok(normalized)
+}
+
+/// Matches `(host, effective_port)` across `http` and `https` because the HTTP
+/// listener has no scheme signal behind TLS-terminating reverse proxies. Modern
+/// browsers report cross-scheme requests via `Sec-Fetch-Site: cross-site`, which
+/// `is_same_origin_fetch_metadata` rejects unless the `Origin` is explicitly allowlisted.
+fn is_same_origin(
+    origin_scheme: &str,
+    origin_host: &str,
+    origin_port: Option<u16>,
+    host_header: Option<&str>,
+) -> bool {
+    let Some(host_header) = host_header else {
+        return false;
+    };
+    let Ok((req_host, req_port)) = parse_host_authority(host_header) else {
+        return false;
+    };
+    let req_effective_port = req_port.filter(|&p| p != default_port_for_scheme(origin_scheme));
+    origin_host == req_host && origin_port == req_effective_port
+}
+
+fn single_utf8_header<'a>(
+    headers: &'a HeaderMap,
+    name: axum::http::HeaderName,
+) -> std::result::Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
+fn is_same_origin_fetch_metadata_value(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("same-origin") || trimmed.eq_ignore_ascii_case("none")
+}
+
+/// Checks `Origin` and `Sec-Fetch-Site` headers for cross-origin browser requests.
+///
+/// Duplicate, coalesced, or non-UTF-8 `Origin` or `Sec-Fetch-Site` headers are
+/// rejected unconditionally. When the HTTP/1.1 `Host` header is absent (such as
+/// HTTP/2 requests carrying `:authority`), `uri_authority` supplies the target
+/// authority; duplicate or non-UTF-8 `Host` headers fail closed without falling
+/// back. A request whose `Sec-Fetch-Site` value is anything other than
+/// `same-origin` or `none` (including `same-site`, `cross-site`, or unknown
+/// tokens) is allowed only when its single `Origin` header matches an explicit
+/// entry in `allowed_origins`.
+pub(super) fn check_browser_origin_headers(
+    headers: &HeaderMap,
+    uri_authority: Option<&str>,
+    allowed_origins: &[String],
+) -> std::result::Result<(), ()> {
+    let origin = single_utf8_header(headers, header::ORIGIN)?;
+    let sec_fetch_site = single_utf8_header(
+        headers,
+        axum::http::HeaderName::from_static("sec-fetch-site"),
+    )?;
+    if sec_fetch_site.is_some_and(|value| value.contains(',')) {
+        return Err(());
+    }
+    let host_header = match single_utf8_header(headers, header::HOST) {
+        Ok(Some(host)) => Some(host),
+        Ok(None) => uri_authority,
+        Err(()) => None,
+    };
+    let mut explicitly_allowlisted = false;
+    if let Some(origin) = origin {
+        let Ok((scheme, host, port)) = parse_browser_origin(origin) else {
+            return Err(());
+        };
+        let normalized = format_normalized_origin(&scheme, &host, port);
+        explicitly_allowlisted = allowed_origins.iter().any(|allowed| allowed == &normalized);
+        if !explicitly_allowlisted && !is_same_origin(&scheme, &host, port, host_header) {
+            return Err(());
+        }
+    }
+    if !explicitly_allowlisted && !is_same_origin_fetch_metadata_value(sec_fetch_site) {
+        return Err(());
+    }
+    Ok(())
 }
 
 impl HttpState {
@@ -779,6 +1008,8 @@ impl Server {
                 .into());
             }
         }
+        let allowed_origins = normalize_allowed_origins(&config.allowed_origins)
+            .map_err(|message| Error::admission(AdmissionError::Invalid, message))?;
         let run = run_id();
         let video_store = if capabilities.serves_video() {
             let dir = config.video_dir.clone().unwrap_or_else(|| {
@@ -857,6 +1088,10 @@ impl Server {
         flare_eos::trim_host_heap();
         let (shutdown_watch_tx, _) = watch::channel(false);
         let continuations = Arc::new(continuations::ContinuationStore::default());
+        let max_connections = ingress_capacity
+            .max(64)
+            .saturating_mul(4)
+            .min(4096);
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
@@ -866,12 +1101,16 @@ impl Server {
             images: images.map(Arc::new),
             frontend_slots: Arc::new(Semaphore::new(config.frontend_workers)),
             ingress_slots: Arc::new(Semaphore::new(ingress_capacity)),
+            websockets: Arc::new(websocket::WebSocketLimits::for_http_connections(
+                max_connections,
+            )),
             max_body_bytes: config.max_body_bytes,
             frontend_capacity: config.frontend_workers,
             ingress_capacity,
             run,
             ids: AtomicU64::new(1),
             api_key: config.api_key.clone(),
+            allowed_origins,
             videos: video_store,
             voice_store,
             responses: Arc::new(responses::ResponseStore::default()),
@@ -935,10 +1174,6 @@ impl Server {
                         }
                     };
                     let address = listener.local_addr().map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?;
-                    let max_connections = ingress_capacity
-                        .max(64)
-                        .saturating_mul(4)
-                        .min(4096);
                     let listener = listener::HttpListener::with_limits(
                         listener,
                         config.log_to_stderr,
@@ -948,11 +1183,10 @@ impl Server {
                     let _ = ready_tx.send(Ok(address));
                     let (drain_tx, drain_rx) = oneshot::channel();
                     let mut serving = tokio::spawn(async move {
-                        axum::serve(listener, router)
-                            .with_graceful_shutdown(async {
-                                let _ = drain_rx.await;
-                            })
-                            .await
+                        listener::serve_http(listener, router, async {
+                            let _ = drain_rx.await;
+                        })
+                        .await
                     });
                     tokio::select! {
                         result=&mut serving=>{runtime_model.request_stop();return result.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))));},
@@ -1275,6 +1509,45 @@ async fn health(State(state): State<Arc<HttpState>>) -> Response {
 
 const DEFAULT_SLEEP_TIMEOUT_SECS: u64 = 30;
 const MAX_SLEEP_TIMEOUT_SECS: u64 = 3600;
+pub(super) const CONTROL_MAX_BODY_BYTES: usize = 64 * 1024;
+pub(super) const CONTROL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) async fn read_bounded_body(
+    body: axum::body::Body,
+    limit: usize,
+    timeout: Duration,
+) -> std::result::Result<axum::body::Bytes, (StatusCode, String)> {
+    match tokio::time::timeout(timeout, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err)) => {
+            let mut too_large = err.to_string().contains("length limit exceeded");
+            let mut source = std::error::Error::source(&err);
+            while !too_large
+                && let Some(cause) = source
+            {
+                if cause.to_string().contains("length limit exceeded") {
+                    too_large = true;
+                }
+                source = cause.source();
+            }
+            if too_large {
+                Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds limit".into(),
+                ))
+            } else {
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to read request body: {err}"),
+                ))
+            }
+        }
+        Err(_) => Err((
+            StatusCode::REQUEST_TIMEOUT,
+            "request body read timed out".into(),
+        )),
+    }
+}
 
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -1429,9 +1702,19 @@ async fn sleep_status_handler(State(state): State<Arc<HttpState>>) -> Response {
 
 async fn sleep_handler(
     State(state): State<Arc<HttpState>>,
-    uri: Uri,
-    body: axum::body::Bytes,
+    request: Request,
 ) -> Response {
+    let uri = request.uri().clone();
+    let body = match read_bounded_body(
+        request.into_limited_body(),
+        CONTROL_MAX_BODY_BYTES,
+        CONTROL_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err((code, message)) => return error(code, message),
+    };
     let (level, timeout) = match parse_sleep_params(uri.query(), &body) {
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
@@ -1513,8 +1796,18 @@ async fn sleep_handler(
 
 async fn wake_up_handler(
     State(state): State<Arc<HttpState>>,
-    body: axum::body::Bytes,
+    request: Request,
 ) -> Response {
+    let body = match read_bounded_body(
+        request.into_limited_body(),
+        CONTROL_MAX_BODY_BYTES,
+        CONTROL_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err((code, message)) => return error(code, message),
+    };
     if !body.iter().all(u8::is_ascii_whitespace) {
         let parsed: std::result::Result<serde_json::Map<String, Value>, _> =
             serde_json::from_slice(&body);
@@ -1802,8 +2095,18 @@ async fn wake_for_request(state: &Arc<HttpState>) -> AutoWakeResult {
 
 async fn cache_reset_handler(
     State(state): State<Arc<HttpState>>,
-    body: axum::body::Bytes,
+    request: Request,
 ) -> Response {
+    let body = match read_bounded_body(
+        request.into_limited_body(),
+        CONTROL_MAX_BODY_BYTES,
+        CONTROL_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err((code, message)) => return error(code, message),
+    };
     if !body.iter().all(u8::is_ascii_whitespace) {
         let parsed: std::result::Result<serde_json::Map<String, Value>, _> =
             serde_json::from_slice(&body);
@@ -2040,6 +2343,24 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
                 "missing or invalid API key",
             );
         }
+    } else if !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) && check_browser_origin_headers(
+        request.headers(),
+        request
+            .uri()
+            .authority()
+            .map(axum::http::uri::Authority::as_str),
+        &state.allowed_origins,
+    )
+    .is_err()
+    {
+        return http::error(
+            protocol,
+            StatusCode::FORBIDDEN,
+            "cross-origin request rejected; configure --allow-origin or server.api_key",
+        );
     }
     next.run(request).await
 }
@@ -2192,12 +2513,14 @@ pub(crate) fn test_pure_diffusion_http_state(
         images: None,
         frontend_slots: Arc::new(Semaphore::new(2)),
         ingress_slots: Arc::new(Semaphore::new(8)),
+        websockets: Arc::default(),
         max_body_bytes: 1024 * 1024,
         frontend_capacity: 2,
         ingress_capacity: 8,
         run: run_id(),
         ids: AtomicU64::new(1),
         api_key: None,
+        allowed_origins: Vec::new(),
         videos: None,
         voice_store: None,
         responses: Arc::new(responses::ResponseStore::default()),
@@ -2665,5 +2988,338 @@ mod observation_tests {
             !dropped_flag.load(Ordering::Acquire),
             "undrained video decoder must be retained until process exit"
         );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_times_out_and_enforces_size_limit() {
+        use axum::body::Body;
+        use futures_util::stream;
+
+        let stalled = Body::from_stream(stream::pending::<std::result::Result<axum::body::Bytes, std::io::Error>>());
+        let (code, message) =
+            read_bounded_body(stalled, CONTROL_MAX_BODY_BYTES, Duration::from_millis(40))
+                .await
+                .unwrap_err();
+        assert_eq!(code, StatusCode::REQUEST_TIMEOUT);
+        assert!(message.contains("timed out"), "{message}");
+
+        let oversized = Body::from(vec![b'a'; CONTROL_MAX_BODY_BYTES + 1]);
+        let (code, message) =
+            read_bounded_body(oversized, CONTROL_MAX_BODY_BYTES, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+        assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(message.contains("exceeds limit"), "{message}");
+    }
+
+    #[test]
+    fn browser_origin_normalization_and_validation_enforces_exact_origins() {
+        assert_eq!(
+            normalize_browser_origin("HTTP://LOCALHOST:80").unwrap(),
+            "http://localhost"
+        );
+        assert_eq!(
+            normalize_browser_origin("HTTPS://Example.COM:443").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            normalize_browser_origin("http://[::1]:8000").unwrap(),
+            "http://[::1]:8000"
+        );
+        assert_eq!(
+            normalize_browser_origin("http://[0:0:0:0:0:0:0:1]:8000").unwrap(),
+            "http://[::1]:8000"
+        );
+        assert_eq!(
+            normalize_browser_origin("http://[::1]").unwrap(),
+            "http://[::1]"
+        );
+        assert_eq!(
+            normalize_browser_origin("https://[2001:db8::1]:443").unwrap(),
+            "https://[2001:db8::1]"
+        );
+        assert_eq!(
+            normalize_browser_origin("http://flare_server:8000").unwrap(),
+            "http://flare_server:8000"
+        );
+        assert_eq!(
+            normalize_browser_origin("HTTPS://Open_WebUI:443").unwrap(),
+            "https://open_webui"
+        );
+        assert_eq!(
+            normalize_allowed_origins(&[
+                "HTTP://localhost:3000".into(),
+                "http://localhost:3000".into(),
+                "https://ui.example:443".into(),
+            ])
+            .unwrap(),
+            vec!["http://localhost:3000", "https://ui.example"]
+        );
+
+        for invalid in [
+            "",
+            "null",
+            "NULL",
+            "*",
+            "http://*",
+            "http://*.example.com",
+            "ftp://example.com",
+            "ws://127.0.0.1:8000",
+            "http://user:pass@127.0.0.1:8000",
+            "http://evil.com\\@127.0.0.1:8000",
+            "http://127.0.0.1:8000/path",
+            "http://127.0.0.1:8000/",
+            "http://127.0.0.1:8000?a=1",
+            "http://127.0.0.1:8000#frag",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:00080",
+            "http://127.0.0.1:+8000",
+            "http://127.0.0.1:-8000",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:",
+            "http://::1:8000",
+            "http://127.0.0.1:8000 ",
+            " http://127.0.0.1:8000",
+            "http://127.0.0.1:8000\r\n",
+            "http://.example.com",
+            "http://example..com",
+            "http://example.com.",
+        ] {
+            assert!(
+                normalize_browser_origin(invalid).is_err(),
+                "expected invalid origin to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_origin_allowlist_and_same_origin_matching() {
+        use axum::http::HeaderValue;
+        let allowlist = vec!["http://localhost:3000".to_owned()];
+        let check = |origin: &str, host: Option<&str>, authority: Option<&str>, allowed: &[String]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+            if let Some(host) = host {
+                headers.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            }
+            check_browser_origin_headers(&headers, authority, allowed).is_ok()
+        };
+
+        // Same-origin matches across case differences, IPv4, IPv6, and default ports.
+        assert!(check("http://127.0.0.1:8000", Some("127.0.0.1:8000"), None, &[]));
+        assert!(check("HTTP://LOCALHOST:8000", Some("localhost:8000"), None, &[]));
+        assert!(check("http://127.0.0.1", Some("127.0.0.1:80"), None, &[]));
+        assert!(check("http://127.0.0.1:80", Some("127.0.0.1"), None, &[]));
+        assert!(check("https://example.com", Some("example.com:443"), None, &[]));
+        assert!(check("http://[::1]:8000", Some("[::1]:8000"), None, &[]));
+        assert!(check("http://flare_server:8000", Some("flare_server:8000"), None, &[]));
+        assert!(check(
+            "http://open_webui:3000",
+            Some("flare_server:8000"),
+            None,
+            &["http://open_webui:3000".to_owned()],
+        ));
+
+        // HTTP/2 requests with :authority and no Host header match same-origin via authority fallback.
+        assert!(check("http://127.0.0.1:8000", None, Some("127.0.0.1:8000"), &[]));
+        assert!(check("https://example.com", None, Some("example.com:443"), &[]));
+        assert!(!check("http://evil.example", None, Some("127.0.0.1:8000"), &[]));
+
+        // Explicit allowlist matches cross-origin entries.
+        assert!(check("http://localhost:3000", Some("127.0.0.1:8000"), None, &allowlist));
+
+        // Cross-origin, mismatched hostnames/ports, missing Host+authority, "null", and malformed origins fail.
+        assert!(!check("http://evil.example", Some("127.0.0.1:8000"), None, &allowlist));
+        assert!(!check("http://localhost:8000", Some("127.0.0.1:8000"), None, &[]));
+        assert!(!check("http://127.0.0.1:3000", Some("127.0.0.1:8000"), None, &[]));
+        assert!(!check("https://127.0.0.1", Some("127.0.0.1:80"), None, &[]));
+        assert!(!check("http://127.0.0.1", Some("127.0.0.1:443"), None, &[]));
+        assert!(!check("http://127.0.0.1:8000", None, None, &[]));
+        assert!(!check("null", Some("127.0.0.1:8000"), None, &allowlist));
+        assert!(!check("http://user@127.0.0.1:8000", Some("127.0.0.1:8000"), None, &[]));
+        assert!(!check("http://127.0.0.1:8000/path", Some("127.0.0.1:8000"), None, &[]));
+    }
+
+    #[test]
+    fn browser_origin_header_checks_handle_duplicates_non_utf8_and_fetch_metadata() {
+        use axum::http::HeaderValue;
+        let allowlist = vec!["http://localhost:3000".to_owned()];
+
+        let empty = HeaderMap::new();
+        assert!(check_browser_origin_headers(&empty, None, &[]).is_ok());
+
+        let mut dup = HeaderMap::new();
+        dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8000"),
+        );
+        dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8000"),
+        );
+        dup.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        assert!(check_browser_origin_headers(&dup, None, &[]).is_err());
+
+        // Duplicate or non-UTF-8 Host headers fail closed without falling back to :authority.
+        let mut dup_host = HeaderMap::new();
+        dup_host.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8000"),
+        );
+        dup_host.append(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        dup_host.append(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        assert!(check_browser_origin_headers(&dup_host, Some("127.0.0.1:8000"), &[]).is_err());
+
+        let mut non_utf8_host = HeaderMap::new();
+        non_utf8_host.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8000"),
+        );
+        non_utf8_host.insert(header::HOST, HeaderValue::from_bytes(b"127.0.0.1:\xff").unwrap());
+        assert!(check_browser_origin_headers(&non_utf8_host, Some("127.0.0.1:8000"), &[]).is_err());
+
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(header::ORIGIN, HeaderValue::from_bytes(b"http://\xff").unwrap());
+        non_utf8.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        assert!(check_browser_origin_headers(&non_utf8, None, &[]).is_err());
+
+        let mut cross_site_no_origin = HeaderMap::new();
+        cross_site_no_origin.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(check_browser_origin_headers(&cross_site_no_origin, None, &allowlist).is_err());
+
+        let mut cross_site_same_host = HeaderMap::new();
+        cross_site_same_host.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8000"),
+        );
+        cross_site_same_host.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        cross_site_same_host.insert("sec-fetch-site", HeaderValue::from_static("Cross-Site"));
+        assert!(check_browser_origin_headers(&cross_site_same_host, None, &allowlist).is_err());
+
+        let mut cross_scheme_fetch = HeaderMap::new();
+        cross_scheme_fetch.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://127.0.0.1:8000"),
+        );
+        cross_scheme_fetch.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        cross_scheme_fetch.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(check_browser_origin_headers(&cross_scheme_fetch, None, &allowlist).is_err());
+
+        let mut same_site_no_origin = HeaderMap::new();
+        same_site_no_origin.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert!(check_browser_origin_headers(&same_site_no_origin, None, &allowlist).is_err());
+
+        let mut same_site_same_host = HeaderMap::new();
+        same_site_same_host.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8000"),
+        );
+        same_site_same_host.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        same_site_same_host.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert!(check_browser_origin_headers(&same_site_same_host, None, &allowlist).is_err());
+
+        let mut same_site_allowlisted = HeaderMap::new();
+        same_site_allowlisted.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:3000"),
+        );
+        same_site_allowlisted.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        same_site_allowlisted.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert!(check_browser_origin_headers(&same_site_allowlisted, None, &allowlist).is_ok());
+
+        let mut dup_fetch_site = HeaderMap::new();
+        dup_fetch_site.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        dup_fetch_site.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(check_browser_origin_headers(&dup_fetch_site, None, &[]).is_err());
+
+        let mut coalesced_fetch_site = HeaderMap::new();
+        coalesced_fetch_site.insert(
+            "sec-fetch-site",
+            HeaderValue::from_static("same-origin, cross-site"),
+        );
+        assert!(check_browser_origin_headers(&coalesced_fetch_site, None, &[]).is_err());
+
+        let mut non_utf8_fetch_site = HeaderMap::new();
+        non_utf8_fetch_site.insert("sec-fetch-site", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(check_browser_origin_headers(&non_utf8_fetch_site, None, &[]).is_err());
+
+        let mut unknown_fetch_site = HeaderMap::new();
+        unknown_fetch_site.insert("sec-fetch-site", HeaderValue::from_static("unknown"));
+        assert!(check_browser_origin_headers(&unknown_fetch_site, None, &[]).is_err());
+
+        let mut none_fetch_site = HeaderMap::new();
+        none_fetch_site.insert("sec-fetch-site", HeaderValue::from_static("None"));
+        assert!(check_browser_origin_headers(&none_fetch_site, None, &[]).is_ok());
+
+        let mut cross_site_allowlisted = HeaderMap::new();
+        cross_site_allowlisted.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:3000"),
+        );
+        cross_site_allowlisted.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        cross_site_allowlisted.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(check_browser_origin_headers(&cross_site_allowlisted, None, &allowlist).is_ok());
+
+        // Duplicate, coalesced, or non-UTF-8 Sec-Fetch-Site fails closed even for allowlisted Origin.
+        let mut allowlisted_dup_fetch_site = HeaderMap::new();
+        allowlisted_dup_fetch_site.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:3000"),
+        );
+        allowlisted_dup_fetch_site.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        allowlisted_dup_fetch_site.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(check_browser_origin_headers(&allowlisted_dup_fetch_site, None, &allowlist).is_err());
+
+        let mut allowlisted_coalesced_fetch_site = HeaderMap::new();
+        allowlisted_coalesced_fetch_site.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:3000"),
+        );
+        allowlisted_coalesced_fetch_site.insert(
+            "sec-fetch-site",
+            HeaderValue::from_static("cross-site, same-origin"),
+        );
+        assert!(
+            check_browser_origin_headers(&allowlisted_coalesced_fetch_site, None, &allowlist)
+                .is_err()
+        );
+
+        let mut allowlisted_non_utf8_fetch_site = HeaderMap::new();
+        allowlisted_non_utf8_fetch_site.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:3000"),
+        );
+        allowlisted_non_utf8_fetch_site.insert(
+            "sec-fetch-site",
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(
+            check_browser_origin_headers(&allowlisted_non_utf8_fetch_site, None, &allowlist)
+                .is_err()
+        );
+
+        let mut same_origin_fetch = HeaderMap::new();
+        same_origin_fetch.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8000"),
+        );
+        same_origin_fetch.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8000"));
+        same_origin_fetch.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(check_browser_origin_headers(&same_origin_fetch, None, &[]).is_ok());
+    }
+
+    #[test]
+    fn random_id_hex_produces_distinct_128_bit_lowercase_hex_identifiers() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let id = random_id_hex().unwrap();
+            assert_eq!(id.len(), 32);
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "unexpected characters in random id: {id}"
+            );
+            assert!(seen.insert(id), "duplicate random id generated");
+        }
     }
 }
