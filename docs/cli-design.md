@@ -218,7 +218,7 @@ Helios or `qualification` ([direct execution](direct-execution.md)).
 
 `flare run CORE` reads `~/.config/flare/config.toml` (`--config PATH` overrides)
 with flags winning. `flare-cli/src/cli.rs` is authoritative for the complete
-flag set (including `--roce-switch-only`); `flare run --help` works before or
+flag set (including `--roce-switch-only` and `--roce-core-rails`); `flare run --help` works before or
 after `CORE` without opening the core or initializing CUDA (exit 0 help, 2
 usage). For containers, see [serving container](packaging-and-release.md#serving-container).
 
