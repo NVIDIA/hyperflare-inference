@@ -103,7 +103,7 @@ Core operating rules:\n\
 Specialists:\n\
 - `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `shell`, `finish`) for locating files, entry points, symbols, signatures, or call sites in unfamiliar or multi-subsystem codebases. Parallel `scout` calls share your live KV prefix and run concurrently; treat its brief as authoritative.\n\
 - `audit(question)`: optional, targeted read-only code review and invariant/defect audit (`read`, `shell`, `finish`) over named files, symbols, or stages. Ideal for parallel fan-out across independent subsystems or read-only code review requests, returning structured `file:line` violations and root causes without dumping whole files, editing, or prototyping; treat its findings as authoritative.\n\
-- `modify(task, persist_all?)`: autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`). Use `modify` directly without upfront `scout`/`audit` rounds whenever the target is self-contained or implies reading most files in a small repo. Give `modify` a brief 1-2 sentence objective and trust it to read every full file, diagnose root causes, implement, and verify; once it returns `success: true` with verified results and a diff, accept the work as complete and answer the user concisely. Supports single calls and parallel multi-call fan-out across independent modules; pass `persist_all: true` only on a single `modify` call when `.git/`, gitignored files, or ignored build artifacts must persist as-is (see schema).\n\
+- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `edit`, `write`, `shell`, `finish`). Use `modify` directly without upfront `scout`/`audit` rounds whenever the target is self-contained or implies reading most files in a small repo. Give `modify` a brief 1-2 sentence objective and trust it to read every full file, diagnose root causes, implement, and verify; once it returns `success: true` with verified results and a diff, accept the work as complete and answer the user concisely. A single accepted `modify` applies its full CoW worktree as-is (including build caches, gitignored outputs, and `.git/`); parallel `modify` calls 3-way merge eligible non-ignored source files only; failed or cancelled calls roll back atomically.\n\
 \n\
 Call `finish(success, summary, pins)` alone to complete a workspace mission.";
 
@@ -2024,7 +2024,7 @@ impl AgentSession {
                     // Partition main orchestrator calls: scout -> audit -> modify -> unknown.
                     let mut scout_calls: Vec<(ToolCallPart, String)> = Vec::new();
                     let mut audit_calls: Vec<(ToolCallPart, String)> = Vec::new();
-                    let mut modify_calls: Vec<(ToolCallPart, String, bool)> = Vec::new();
+                    let mut modify_calls: Vec<(ToolCallPart, String)> = Vec::new();
                     let mut results_by_call_id: BTreeMap<String, (ToolCard, Vec<String>)> =
                         BTreeMap::new();
 
@@ -2055,9 +2055,7 @@ impl AgentSession {
                                 }
                             },
                             "modify" => match parse_modify_args(&tc.arguments_json) {
-                                Ok((task, persist_all)) => {
-                                    modify_calls.push((tc.clone(), task, persist_all))
-                                }
+                                Ok(task) => modify_calls.push((tc.clone(), task)),
                                 Err(err) => {
                                     results_by_call_id.insert(
                                         tc.id.clone(),
@@ -2240,7 +2238,7 @@ impl AgentSession {
                     // 2. Concurrent `modify` batch forked directly off `current_continuation_id`.
                     if !modify_calls.is_empty() && !*cancel_rx.borrow() {
                         if steered_before_modify {
-                            for (tc, _, _) in modify_calls {
+                            for (tc, _) in modify_calls {
                                 results_by_call_id.insert(
                                     tc.id.clone(),
                                     (
@@ -2248,22 +2246,6 @@ impl AgentSession {
                                             &tc,
                                             "Skipped (user steered)",
                                             "Skipped because the user sent mid-turn steering; re-evaluate after reading the user's message.".into(),
-                                        ),
-                                        Vec::new(),
-                                    ),
-                                );
-                            }
-                        } else if modify_calls.len() > 1
-                            && modify_calls.iter().any(|(_, _, persist_all)| *persist_all)
-                        {
-                            for (tc, _, _) in modify_calls {
-                                results_by_call_id.insert(
-                                    tc.id.clone(),
-                                    (
-                                        error_tool_card(
-                                            &tc,
-                                            "Modify (invalid persist_all)",
-                                            "Invalid modify batch: `persist_all: true` cannot be combined with multiple `modify` calls in the same turn. Issue a single `modify(task, persist_all: true)` call to persist the full worktree (`.git/`, gitignored files, symlinks, permissions), or omit `persist_all` (false) to run parallel `modify` calls that 3-way merge eligible non-ignored source files only.".into(),
                                         ),
                                         Vec::new(),
                                     ),
@@ -2658,7 +2640,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
         &mut self,
         parent_continuation_id: &str,
         all_turn_calls: &[ToolCallPart],
-        calls: Vec<(ToolCallPart, String, bool)>,
+        calls: Vec<(ToolCallPart, String)>,
         cancel_rx: &watch::Receiver<bool>,
         steer: Option<&SteerChannel>,
         initial_steer_cursor: u64,
@@ -2680,7 +2662,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
             let labels: Vec<String> = chunk
                 .iter()
                 .enumerate()
-                .map(|(i, (_, t, _))| format!("task {}: {}", i + 1, clamp_summary(t, 48)))
+                .map(|(i, (_, t))| format!("task {}: {}", i + 1, clamp_summary(t, 48)))
                 .collect();
             let merge_labels: Vec<String> =
                 (0..chunk.len()).map(|i| format!("task {}", i + 1)).collect();
@@ -2707,7 +2689,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
             let mut futs = FuturesUnordered::new();
 
-            for (idx, ((tc, task, _), ws)) in chunk.iter().zip(workspaces.iter()).enumerate() {
+            for (idx, ((tc, task), ws)) in chunk.iter().zip(workspaces.iter()).enumerate() {
                 let label = labels[idx].clone();
                 let modify_user_prompt = if self.capabilities.supports_vision {
                     format!(
@@ -2844,13 +2826,11 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 parsed_workers.push((success, summary, pins, image_pins));
             }
 
-            let persist_all = chunk.len() == 1 && chunk[0].2;
             let merge_inputs: Vec<(String, &BranchWorkspace)> = successful_indices
                 .iter()
                 .map(|&idx| (merge_labels[idx].clone(), &workspaces[idx]))
                 .collect();
-            let merged =
-                merge_workspaces_into_repo(&self.config.repo_root, &merge_inputs, persist_all)?;
+            let merged = merge_workspaces_into_repo(&self.config.repo_root, &merge_inputs)?;
             let max_image_bytes = effective_max_image_bytes(self.capabilities.max_image_bytes);
             // Hydrate image pins before dropping overlays so gitignored screenshot outputs
             // (e.g. `tests/shots/*.png`) expand cleanly without needing tracked files.
@@ -2888,7 +2868,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             let elapsed = started.elapsed().as_millis() as u64;
             let primary_success_idx = successful_indices.first().copied();
 
-            for (idx, ((tc, _, _), ((success, summary, raw_pins, _), hydrated_images))) in chunk
+            for (idx, ((tc, _), ((success, summary, raw_pins, _), hydrated_images))) in chunk
                 .iter()
                 .zip(parsed_workers.into_iter().zip(hydrated_images_by_worker))
                 .enumerate()
@@ -2905,16 +2885,10 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     if primary_success_idx == Some(idx) {
                         content.push_str(&diff_section);
                         content.push_str(&conflicts_section);
-                        if persist_all {
-                            if merged.git_promoted {
-                                content.push_str(
-                                    "\n\nApplied full CoW worktree as-is (persist_all=true), including .git/ metadata.",
-                                );
-                            } else {
-                                content.push_str(
-                                    "\n\nApplied full CoW worktree as-is (persist_all=true).",
-                                );
-                            }
+                        if merged.git_promoted {
+                            content.push_str(
+                                "\n\nPersisted `.git/` metadata changes from the accepted worktree.",
+                            );
                         }
                         if let Some(warn) = &merged.git_discarded_warning {
                             content.push_str(&format!("\n\nWarning: {warn}"));

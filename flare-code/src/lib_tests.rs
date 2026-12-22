@@ -6397,12 +6397,11 @@ async fn vision_probe_receives_vision_scout_prompt_and_hydrates_image_pins() {
 }
 
 #[tokio::test]
-async fn modify_persist_all_rejects_parallel_batch_and_persists_single_worktree_as_is() {
+async fn single_modify_persists_full_worktree_on_success_and_rolls_back_on_failure() {
     struct State {
         store: BoundedMockStore,
         trunk_round: usize,
         worker_calls: usize,
-        saw_parallel_rejection: bool,
     }
     struct MockSvc(Arc<Mutex<State>>);
 
@@ -6500,39 +6499,27 @@ async fn modify_persist_all_rejects_parallel_batch_and_persists_single_worktree_
                         let round = st.trunk_round;
                         st.trunk_round += 1;
                         if round == 0 {
-                            // Invalid batch: 2 modify calls where one asks for persist_all=true.
-                            let id = st.store.put("t-invalid");
+                            // First modify writes ignored outputs + `.git/` then fails (`success: false`).
+                            let id = st.store.put("t-fail-attempt");
                             drop(st);
                             send_tool_call_turn(
                                 &tx,
                                 &id,
-                                vec![
-                                    (
-                                        0,
-                                        "m-bad-1",
-                                        "modify",
-                                        json!({"task": "Build bundle", "persist_all": true})
-                                            .to_string(),
-                                    ),
-                                    (
-                                        1,
-                                        "m-bad-2",
-                                        "modify",
-                                        json!({"task": "Edit lib.rs", "persist_all": false})
-                                            .to_string(),
-                                    ),
-                                ],
+                                vec![(
+                                    0,
+                                    "m-fail",
+                                    "modify",
+                                    json!({"task": "Attempt failing build"}).to_string(),
+                                )],
                                 120,
                             );
                         } else if round == 1 {
                             assert!(
-                                delta.contains("persist_all: true")
-                                    && delta.contains("cannot be combined"),
-                                "expected parallel persist_all rejection in trunk delta: {delta}"
+                                delta.contains("0 file changes were applied"),
+                                "expected atomic rollback notice in trunk delta: {delta}"
                             );
-                            st.saw_parallel_rejection = true;
-                            // Valid single modify with persist_all=true.
-                            let id = st.store.put("t-single");
+                            // Second modify writes ignored build artifact + `.git/` commit and succeeds.
+                            let id = st.store.put("t-ok");
                             drop(st);
                             send_tool_call_turn(
                                 &tx,
@@ -6541,53 +6528,85 @@ async fn modify_persist_all_rejects_parallel_batch_and_persists_single_worktree_
                                     0,
                                     "m-ok",
                                     "modify",
-                                    json!({"task": "Build dist bundle", "persist_all": true})
-                                        .to_string(),
+                                    json!({"task": "Build dist bundle and commit"}).to_string(),
                                 )],
                                 140,
                             );
                         } else {
                             assert!(
-                                delta.contains("Applied full CoW worktree as-is (persist_all=true)"),
-                                "expected persist_all confirmation in trunk delta: {delta}"
+                                delta.contains("Persisted `.git/` metadata changes"),
+                                "expected .git persistence notice in trunk delta: {delta}"
                             );
                             let id = st.store.put("t-done");
                             drop(st);
-                            send_text_turn(&tx, &id, "Built dist/bundle.js with persist_all.", 160);
+                            send_text_turn(&tx, &id, "Built dist/bundle.js and committed.", 160);
                         }
                     } else {
                         let step = st.worker_calls;
                         st.worker_calls += 1;
                         let id = st.store.put("w");
                         drop(st);
-                        if step == 0 {
-                            send_tool_call_turn(
-                                &tx,
-                                &id,
-                                vec![(
-                                    0,
-                                    "sh-1",
-                                    "shell",
+                        match step {
+                            0 => {
+                                send_tool_call_turn(
+                                    &tx,
+                                    &id,
+                                    vec![(
+                                        0,
+                                        "sh-fail",
+                                        "shell",
+                                        json!({
+                                            "command": "mkdir -p dist && echo 'bad' > dist/failed.js && echo 'bad' > leaked.txt && git add leaked.txt && git commit -q -m 'should roll back'",
+                                            "cwd": ".",
+                                            "timeout_seconds": 15
+                                        })
+                                        .to_string(),
+                                    )],
+                                    130,
+                                );
+                            }
+                            1 => {
+                                send_finish_turn(
+                                    &tx,
+                                    &id,
                                     json!({
-                                        "command": "mkdir -p dist && echo 'built' > dist/bundle.js",
-                                        "cwd": ".",
-                                        "timeout_seconds": 15
-                                    })
-                                    .to_string(),
-                                )],
-                                150,
-                            );
-                        } else {
-                            send_finish_turn(
-                                &tx,
-                                &id,
-                                json!({
-                                    "success": true,
-                                    "summary": "Built dist/bundle.js",
-                                    "pins": []
-                                }),
-                                155,
-                            );
+                                        "success": false,
+                                        "summary": "Build failed; aborting without persisting.",
+                                        "pins": []
+                                    }),
+                                    135,
+                                );
+                            }
+                            2 => {
+                                send_tool_call_turn(
+                                    &tx,
+                                    &id,
+                                    vec![(
+                                        0,
+                                        "sh-ok",
+                                        "shell",
+                                        json!({
+                                            "command": "mkdir -p dist && echo 'built' > dist/bundle.js && echo 'ok' > ok.txt && git add ok.txt && git commit -q -m 'built bundle'",
+                                            "cwd": ".",
+                                            "timeout_seconds": 15
+                                        })
+                                        .to_string(),
+                                    )],
+                                    150,
+                                );
+                            }
+                            _ => {
+                                send_finish_turn(
+                                    &tx,
+                                    &id,
+                                    json!({
+                                        "success": true,
+                                        "summary": "Built dist/bundle.js and committed ok.txt",
+                                        "pins": []
+                                    }),
+                                    155,
+                                );
+                            }
                         }
                     }
                 }
@@ -6605,7 +6624,6 @@ async fn modify_persist_all_rejects_parallel_batch_and_persists_single_worktree_
         store: BoundedMockStore::new(32),
         trunk_round: 0,
         worker_calls: 0,
-        saw_parallel_rejection: false,
     }));
     let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
 
@@ -6621,31 +6639,40 @@ async fn modify_persist_all_rejects_parallel_batch_and_persists_single_worktree_
         ));
     let (_cancel_tx, cancel_rx) = watch::channel(false);
 
-    let mut saw_fork_started = 0usize;
     let res = session
         .run_turn(
             "Build bundle",
             AnswerFormat::None,
             cancel_rx,
-            |ev| {
-                if matches!(ev, AgentEvent::ForkStarted { .. }) {
-                    saw_fork_started += 1;
-                }
-            },
+            |_| {},
             &AutoAllowApproval,
         )
         .await
         .unwrap();
 
-    assert_eq!(res.text, "Built dist/bundle.js with persist_all.");
-    assert_eq!(
-        saw_fork_started, 1,
-        "rejected parallel persist_all batch must not spawn any worker forks"
-    );
-    assert!(state.lock().unwrap().saw_parallel_rejection);
+    assert_eq!(res.text, "Built dist/bundle.js and committed.");
+    // Failed first modify must have rolled back atomically (no ignored file, no source file, no commit).
+    assert!(!repo.path().join("dist/failed.js").exists());
+    assert!(!repo.path().join("leaked.txt").exists());
+    // Accepted second modify persisted ignored build output, tracked file, and `.git/` commit.
     assert_eq!(
         fs::read_to_string(repo.path().join("dist/bundle.js")).unwrap(),
         "built\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("ok.txt")).unwrap(),
+        "ok\n"
+    );
+    let log_out = std::process::Command::new("git")
+        .args(["log", "--pretty=%s"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(log_out.status.success());
+    let log_str = String::from_utf8_lossy(&log_out.stdout);
+    assert!(
+        log_str.contains("built bundle") && !log_str.contains("should roll back"),
+        "expected only accepted commit in host git log: {log_str}"
     );
 
     server_task.abort();
@@ -6784,7 +6811,8 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
             .find(|t| t.name == "modify")
             .expect("modify tool in rebuilt continuation");
         assert!(
-            modify_tool.parameters_json.contains("\"persist_all\""),
+            modify_tool.parameters_json.contains("\"task\"")
+                && !modify_tool.parameters_json.contains("\"persist_all\""),
             "rebuilt continuation must carry the current modify schema"
         );
         assert!(
