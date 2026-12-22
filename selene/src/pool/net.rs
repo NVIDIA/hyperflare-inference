@@ -603,6 +603,7 @@ async fn connect(target: &Target, claim: bool) -> io::Result<Link> {
     )
     .await?;
     let local_address = stream.local_addr()?.ip();
+    let peer_address = stream.peer_addr()?.ip();
     stream.set_nodelay(true)?;
     let mut conn: Box<dyn Conn> = match &target.tls {
         Some((connector, name)) => Box::new(
@@ -618,7 +619,11 @@ async fn connect(target: &Target, claim: bool) -> io::Result<Link> {
     conn.write_all(&target.token).await?;
     // The payload goes by RDMA when the manager offered it and a pair can be made here;
     // otherwise on this connection. Say which, once.
-    let pair = if claim && target.rdma && target.tls.is_none() {
+    let pair = if claim
+        && target.rdma
+        && target.tls.is_none()
+        && !target.rdma_broken.load(Ordering::Relaxed)
+    {
         target
             .staging
             .rdma(local_address)
@@ -638,19 +643,14 @@ async fn connect(target: &Target, claim: bool) -> io::Result<Link> {
     };
     match &pair {
         Some(pair) => {
-            let hello = Carrier::Rdma(pair.handshake().encode().to_vec());
-            ToManager::Hello(hello).write(&mut conn).await?;
-            conn.flush().await?;
-            let accepted = within(
-                CONNECT_TIMEOUT,
-                "the manager did not answer the RDMA hello",
-                ToInstance::read(&mut conn, MAX_WINDOW_PAGES),
+            negotiate_rdma(
+                &mut conn,
+                pair.handshake(),
+                peer_address,
+                &target.rdma_broken,
+                |theirs| pair.connect(theirs),
             )
             .await?;
-            let ToInstance::Accept(theirs) = accepted else {
-                return Err(invalid("the manager did not accept the RDMA carrier"));
-            };
-            pair.connect(&rdma::Handshake::decode(&theirs)?)?;
         }
         None => {
             ToManager::Hello(Carrier::Stream).write(&mut conn).await?;
@@ -658,6 +658,43 @@ async fn connect(target: &Target, claim: bool) -> io::Result<Link> {
         }
     }
     Ok(Link { conn, pair })
+}
+
+async fn negotiate_rdma(
+    conn: &mut Box<dyn Conn>,
+    local_handshake: rdma::Handshake,
+    peer_address: IpAddr,
+    rdma_broken: &AtomicBool,
+    connect_pair: impl FnOnce(&rdma::Handshake) -> io::Result<()>,
+) -> io::Result<()> {
+    let result = async {
+        let hello = Carrier::Rdma(local_handshake.encode().to_vec());
+        ToManager::Hello(hello).write(conn).await?;
+        conn.flush().await?;
+        let accepted = within(
+            CONNECT_TIMEOUT,
+            "the manager did not answer the RDMA hello",
+            ToInstance::read(conn, MAX_WINDOW_PAGES),
+        )
+        .await?;
+        let theirs = match accepted {
+            ToInstance::Accept(theirs) => theirs,
+            ToInstance::Abort(reason) => return Err(invalid(reason)),
+            _ => return Err(invalid("the manager did not accept the RDMA carrier")),
+        };
+        let theirs = rdma::Handshake::decode(&theirs)?;
+        crate::shared::rdma::verify_peer_gid(theirs.gid, peer_address)?;
+        connect_pair(&theirs)
+    }
+    .await;
+    if let Err(error) = &result
+        && !rdma_broken.swap(true, Ordering::Relaxed)
+    {
+        eprintln!(
+            "warning: RDMA negotiation on the pool's data channel failed ({error}); later transfers use the stream"
+        );
+    }
+    result
 }
 
 /// A transfer that used RDMA and failed leaves the rest of the process on the stream.
@@ -1685,5 +1722,116 @@ mod tests {
         assert!(tls_for(&empty, "localhost").is_err());
         assert!(tls_for(&dir.join("missing.pem"), "localhost").is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rdma_negotiation_abort_and_gid_mismatch_latch_rdma_broken_and_surface_reason() {
+        let peer_ip: IpAddr = "10.0.0.42".parse().unwrap();
+        let local_hs = rdma::Handshake {
+            qpn: 1,
+            psn: 2,
+            gid: crate::shared::rdma::ip_to_gid("10.0.0.1".parse().unwrap()),
+            lid: 0,
+            rkey_staging: 7,
+            staging_base: 0x1000,
+        };
+
+        // Manager Abort preserves the diagnostic message and latches rdma_broken.
+        {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let mut client: Box<dyn Conn> = Box::new(client);
+            let rdma_broken = AtomicBool::new(false);
+            let server_task = tokio::spawn(async move {
+                let frame = ToManager::read(&mut server, MAX_WINDOW_PAGES)
+                    .await
+                    .unwrap();
+                assert!(matches!(frame, ToManager::Hello(Carrier::Rdma(_))));
+                ToInstance::Abort("manager rejected peer GID".into())
+                    .write(&mut server)
+                    .await
+                    .unwrap();
+                server.flush().await.unwrap();
+            });
+            let error = negotiate_rdma(&mut client, local_hs, peer_ip, &rdma_broken, |_| Ok(()))
+                .await
+                .unwrap_err();
+            server_task.await.unwrap();
+            assert!(
+                error.to_string().contains("manager rejected peer GID"),
+                "{error}"
+            );
+            assert!(rdma_broken.load(Ordering::Relaxed));
+        }
+
+        // Peer Accept with a mismatched GID fails before pair.connect and latches rdma_broken.
+        {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let mut client: Box<dyn Conn> = Box::new(client);
+            let rdma_broken = AtomicBool::new(false);
+            let bad_peer = rdma::Handshake {
+                qpn: 3,
+                psn: 4,
+                gid: crate::shared::rdma::ip_to_gid("10.0.0.99".parse().unwrap()),
+                lid: 0,
+                rkey_staging: 0,
+                staging_base: 0,
+            };
+            let server_task = tokio::spawn(async move {
+                let _ = ToManager::read(&mut server, MAX_WINDOW_PAGES)
+                    .await
+                    .unwrap();
+                ToInstance::Accept(bad_peer.encode().to_vec())
+                    .write(&mut server)
+                    .await
+                    .unwrap();
+                server.flush().await.unwrap();
+            });
+            let mut connected = false;
+            let error = negotiate_rdma(&mut client, local_hs, peer_ip, &rdma_broken, |_| {
+                connected = true;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            server_task.await.unwrap();
+            assert!(!connected);
+            assert!(error.to_string().contains("GID"), "{error}");
+            assert!(rdma_broken.load(Ordering::Relaxed));
+        }
+
+        // Matching GID succeeds and keeps rdma_broken clear.
+        {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let mut client: Box<dyn Conn> = Box::new(client);
+            let rdma_broken = AtomicBool::new(false);
+            let good_peer = rdma::Handshake {
+                qpn: 5,
+                psn: 6,
+                gid: crate::shared::rdma::ip_to_gid(peer_ip),
+                lid: 0,
+                rkey_staging: 0,
+                staging_base: 0,
+            };
+            let server_task = tokio::spawn(async move {
+                let _ = ToManager::read(&mut server, MAX_WINDOW_PAGES)
+                    .await
+                    .unwrap();
+                ToInstance::Accept(good_peer.encode().to_vec())
+                    .write(&mut server)
+                    .await
+                    .unwrap();
+                server.flush().await.unwrap();
+            });
+            let mut got_peer = None;
+            negotiate_rdma(&mut client, local_hs, peer_ip, &rdma_broken, |theirs| {
+                got_peer = Some(*theirs);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            server_task.await.unwrap();
+            assert_eq!(got_peer, Some(good_peer));
+            assert!(!rdma_broken.load(Ordering::Relaxed));
+        }
     }
 }

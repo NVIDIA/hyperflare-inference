@@ -90,11 +90,12 @@ impl Pair for LocalRdma {
         self.pair.handshake(0, 0).encode().to_vec()
     }
 
-    fn connect(&mut self, peer: &[u8]) -> io::Result<()> {
+    fn connect(&mut self, peer: &[u8], peer_ip: IpAddr) -> io::Result<()> {
         let peer = Handshake::decode(peer)?;
         if peer.rkey_staging == 0 {
             return Err(invalid("the instance registered no staging"));
         }
+        rdma::verify_peer_gid(peer.gid, peer_ip)?;
         self.pair.connect(&peer)?;
         self.peer = Some(peer);
         Ok(())
@@ -128,10 +129,13 @@ impl Pair for LocalRdma {
         {
             return Err(invalid("local range is outside the region"));
         }
+        let addr = (mr.addr as u64)
+            .checked_add(offset)
+            .ok_or_else(|| invalid("local address overflow"))?;
+        addr.checked_add(len)
+            .ok_or_else(|| invalid("local address end overflow"))?;
         let mut sge = ffi::ibv_sge {
-            addr: (mr.addr as u64)
-                .checked_add(offset)
-                .ok_or_else(|| invalid("local address overflow"))?,
+            addr,
             length: u32::try_from(len).map_err(|_| invalid("RDMA write is too large"))?,
             lkey: mr.lkey,
         };
@@ -140,11 +144,15 @@ impl Pair for LocalRdma {
         wr.num_sge = 1;
         wr.opcode = ffi::ibv_wr_opcode::IBV_WR_RDMA_WRITE;
         wr.send_flags = ffi::ibv_send_flags::IBV_SEND_SIGNALED.0;
+        let remote_addr = peer
+            .staging_base
+            .checked_add(remote_offset)
+            .ok_or_else(|| invalid("remote address overflow"))?;
+        remote_addr
+            .checked_add(len)
+            .ok_or_else(|| invalid("remote address end overflow"))?;
         wr.wr.rdma = ffi::ibv_send_wr__bindgen_ty_2__bindgen_ty_1 {
-            remote_addr: peer
-                .staging_base
-                .checked_add(remote_offset)
-                .ok_or_else(|| invalid("remote address overflow"))?,
+            remote_addr,
             rkey: peer.rkey_staging,
         };
         let mut bad: *mut ffi::ibv_send_wr = ptr::null_mut();
@@ -253,7 +261,7 @@ pub(crate) mod tests {
         let handshake_a = Handshake::decode(&a.handshake()).unwrap();
         assert_eq!(handshake_a.rkey_staging, 0);
         assert_eq!(handshake_a.staging_base, 0);
-        a.connect(&b.handshake().encode()).unwrap();
+        a.connect(&b.handshake().encode(), local_address).unwrap();
         b.connect(&handshake_a).unwrap();
         // SAFETY: the test owns both allocations.
         unsafe {

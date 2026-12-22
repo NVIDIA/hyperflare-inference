@@ -16,7 +16,7 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     sync::Arc,
@@ -134,7 +134,7 @@ pub fn lock_pool(name: &str, socket: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .mode(0o660)
+        .mode(0o600)
         .open(&path)
         .map_err(|error| step_error("open", &path, error))?;
     let metadata = lock.metadata()?;
@@ -142,6 +142,9 @@ pub fn lock_pool(name: &str, socket: &Path) -> Result<File> {
         return Err(invalid(
             "pool name lock is not a regular file owned by this manager",
         ));
+    }
+    if unsafe { libc::fchmod(lock.as_raw_fd(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = io::Error::last_os_error();
@@ -206,14 +209,6 @@ impl Local {
         create_private_directory(&directory)
             .map_err(|error| step_error("create", &directory, error))?;
 
-        use std::os::unix::fs::MetadataExt;
-        let metadata = fs::symlink_metadata(&directory)?;
-        if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
-            return Err(invalid(
-                "shared region directory is not owned by this manager",
-            ));
-        }
-
         let lock_path = directory.join(LOCK_FILE);
         let lock = OpenOptions::new()
             .read(true)
@@ -221,13 +216,13 @@ impl Local {
             .create(true)
             .truncate(false)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(0o660)
+            .mode(0o600)
             .open(&lock_path)
             .map_err(|error| step_error("open", &lock_path, error))?;
         if lock.metadata()?.uid() != unsafe { libc::geteuid() } {
             return Err(invalid("shared region lock belongs to another user"));
         }
-        if unsafe { libc::fchmod(lock.as_raw_fd(), 0o660) } != 0 {
+        if unsafe { libc::fchmod(lock.as_raw_fd(), 0o600) } != 0 {
             return Err(io::Error::last_os_error());
         }
         // The open flags already include O_CLOEXEC; set the descriptor flag as well so no child
@@ -846,40 +841,91 @@ impl Local {
     }
 }
 
-/// Creates `directory` with mode 0770 when it is missing. An existing directory
-/// keeps its mode and ownership: the manager only sets a mode on a directory it
-/// created. A directory this process cannot write is reported with its path and
-/// owner instead of a bare `EPERM`, which usually only says the caller is not
-/// the owner.
+/// Creates `directory` with mode 0700 when it is missing. Existing paths must be
+/// real directories (not symlinks) owned by the manager's effective UID (or root
+/// with the sticky bit for the shared root `/dev/shm/selene`). Existing shared-root
+/// directories keep their mode, while existing instance subdirectories are tightened
+/// to mode 0700.
 fn create_private_directory(directory: &Path) -> Result<()> {
-    match fs::create_dir(directory) {
-        Ok(()) => return fs::set_permissions(directory, fs::Permissions::from_mode(0o770)),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    if directory_writable(directory) {
-        return Ok(());
-    }
-    let owner = fs::metadata(directory)
-        .map(|metadata| {
-            use std::os::unix::fs::MetadataExt;
-            format!(" (owned by uid {} gid {})", metadata.uid(), metadata.gid())
-        })
-        .unwrap_or_default();
-    Err(invalid(format!(
-        "{}: existing directory is not writable by this process{owner}",
-        directory.display()
-    )))
+    create_private_directory_with_uid(
+        directory,
+        unsafe { libc::geteuid() },
+        directory == Path::new(SHM_ROOT),
+    )
 }
 
-/// Whether this process may create files in `directory`, judged by its
-/// effective uid and gid.
-fn directory_writable(directory: &Path) -> bool {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let Ok(path) = CString::new(directory.as_os_str().as_bytes()) else {
-        return false;
+fn create_private_directory_with_uid(
+    directory: &Path,
+    expected_uid: u32,
+    allow_sticky_root: bool,
+) -> Result<()> {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
     };
-    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
+
+    let created = match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let c_path = CString::new(directory.as_os_str().as_bytes())
+        .map_err(|_| invalid(format!("{}: path contains NUL", directory.display())))?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return Err(invalid(format!(
+                "{}: existing path is not a directory",
+                directory.display()
+            )));
+        }
+        return Err(error);
+    }
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(invalid(format!(
+            "{}: existing path is not a directory",
+            directory.display()
+        )));
+    }
+    let uid = st.st_uid;
+    let mode = st.st_mode;
+    let allowed_root = allow_sticky_root && uid == 0 && (mode & 0o1000) != 0;
+    if uid != expected_uid && !allowed_root {
+        return Err(invalid(format!(
+            "{}: existing directory is owned by uid {uid}, expected {expected_uid}",
+            directory.display()
+        )));
+    }
+    if !directory_fd_writable(dir_fd.as_raw_fd()) {
+        let owner = format!(" (owned by uid {uid} gid {})", st.st_gid);
+        return Err(invalid(format!(
+            "{}: existing directory is not writable by this process{owner}",
+            directory.display()
+        )));
+    }
+    if (created || !allow_sticky_root) && (mode & 0o777) != 0o700 {
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Whether this process may create files in the pinned directory descriptor `dir_fd`,
+/// judged by its effective uid and gid without path re-resolution.
+fn directory_fd_writable(dir_fd: std::os::fd::RawFd) -> bool {
+    unsafe { libc::faccessat(dir_fd, c".".as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
 }
 
 fn validate_instance(instance: &str) -> Result<()> {
@@ -936,7 +982,7 @@ fn region_size_of(name: &str, bytes: usize) -> Result<usize> {
     Ok(size)
 }
 
-/// Creates a fresh region file, sets 0660 and `fallocate`s it to its full size.
+/// Creates a fresh region file, sets 0600 and `fallocate`s it to its full size.
 fn create_region(directory: &Path, name: &str, size: usize) -> Result<PathBuf> {
     let path = directory.join(name);
     let file = OpenOptions::new()
@@ -944,9 +990,9 @@ fn create_region(directory: &Path, name: &str, size: usize) -> Result<PathBuf> {
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .mode(0o660)
+        .mode(0o600)
         .open(&path)?;
-    if unsafe { libc::fchmod(file.as_raw_fd(), 0o660) } != 0 {
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
         return Err(io::Error::last_os_error());
     }
     if let Err(error) = retry_interrupted(|| unsafe {
@@ -1014,7 +1060,7 @@ fn reusable(directory: &Path, arena_size: usize, staging_size: usize) -> io::Res
             Err(error) if error.kind() == io::ErrorKind::NotFound => return missing(),
             Err(error) => return Err(named(error)),
         };
-        if unsafe { libc::fchmod(file.as_raw_fd(), 0o660) } != 0 {
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
             return Err(named(io::Error::last_os_error()));
         }
         retry_interrupted(|| unsafe {
@@ -1052,12 +1098,48 @@ fn new_generation() -> Result<u64> {
     }
 }
 
-/// Replaces `path` with `contents` in one step, so a crash leaves the old file or the new one.
+/// Replaces `path` with `contents` in one step, creating the temporary file
+/// with mode 0600 and `O_NOFOLLOW | O_CLOEXEC` before writing any data.
+/// If a stale regular `.tmp` file owned by this user remains, it is unlinked
+/// and creation is retried once; symlinks, directories, and foreign files fail.
 pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
-    fs::write(&temporary, contents)?;
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o660))?;
-    fs::rename(&temporary, path)
+    let open_tmp = || {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&temporary)
+    };
+    let mut file = match open_tmp() {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&temporary)?;
+            if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+                return Err(error);
+            }
+            fs::remove_file(&temporary)?;
+            open_tmp()?
+        }
+        Err(error) => return Err(error),
+    };
+    let write_result = (|| {
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file.write_all(contents)
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// When a process started, in clock ticks since boot: with its pid it names one process, so a
@@ -1532,11 +1614,17 @@ mod tests {
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o660);
+        assert_eq!(mode, 0o600);
+        let dir_mode = fs::metadata(second.directory())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
     }
 
     #[test]
-    fn an_existing_instance_directory_keeps_its_mode() {
+    fn an_existing_instance_directory_is_tightened_to_0700() {
         let name = instance("mode");
         let directory = Path::new(SHM_ROOT).join(&name);
         fs::create_dir_all(&directory).unwrap();
@@ -1548,7 +1636,7 @@ mod tests {
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o755, "an existing directory keeps its mode");
+        assert_eq!(mode, 0o700, "an existing instance directory is tightened to 0700");
     }
 
     #[test]
@@ -2019,7 +2107,7 @@ mod tests {
 
         fs::set_permissions(&holders_path, fs::Permissions::from_mode(0o000)).unwrap();
         let res = reopen_result(&name, 64 * 1024, 64 * 1024);
-        fs::set_permissions(&holders_path, fs::Permissions::from_mode(0o660)).unwrap();
+        fs::set_permissions(&holders_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(
             res.is_err(),
             "unreadable holders file must fail startup rather than silently dropping holds"
@@ -2427,5 +2515,59 @@ mod tests {
         // Second restart while the same live process is still running must NOT hold regions.
         let third = reopen(&name);
         assert!(!third.held_for_previous_run());
+    }
+
+    #[test]
+    fn write_atomically_uses_0600_and_rejects_symlink_tmp() {
+        let name = instance("atomic-perm");
+        let (local, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let target = local.directory().join("state");
+        let tmp = target.with_extension("tmp");
+        let decoy = local.directory().join("decoy");
+        fs::write(&decoy, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&decoy, &tmp).unwrap();
+
+        assert!(write_atomically(&target, b"secret").is_err());
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+        assert!(!target.exists());
+        fs::remove_file(&tmp).unwrap();
+
+        write_atomically(&target, b"secret").unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&target).unwrap(), b"secret");
+
+        // Stale regular .tmp file owned by this user is unlinked and replaced safely.
+        fs::write(&tmp, b"stale").unwrap();
+        write_atomically(&target, b"updated").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"updated");
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn create_private_directory_rejects_symlink_and_foreign_owner() {
+        let name = instance("priv-dir");
+        let (local, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let real_dir = local.directory().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let symlink_dir = local.directory().join("link");
+        std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
+
+        assert!(create_private_directory(&symlink_dir).is_err());
+
+        let euid = unsafe { libc::geteuid() };
+        assert!(
+            create_private_directory_with_uid(&real_dir, euid.wrapping_add(1), false).is_err()
+        );
+        if euid != 0 {
+            assert!(
+                create_private_directory_with_uid(&real_dir, 0, true).is_err()
+            );
+        }
+
+        let created = local.directory().join("fresh");
+        create_private_directory(&created).unwrap();
+        let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

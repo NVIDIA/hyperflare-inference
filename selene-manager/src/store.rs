@@ -1017,6 +1017,85 @@ impl Store {
         }
     }
 
+    fn job_namespace(job: &Job) -> Option<NamespaceId> {
+        match job {
+            Job::Compact { namespace, .. }
+            | Job::Write { namespace, .. }
+            | Job::Finish { namespace, .. }
+            | Job::GetRead { namespace, .. } => Some(*namespace),
+            Job::Chunk { .. } => None,
+        }
+    }
+
+    fn cleanup_empty_namespace(&mut self, namespace: NamespaceId) {
+        if self.catalogs.contains_key(&namespace) {
+            return;
+        }
+        let Some(ns) = self.namespaces.get(&namespace) else {
+            return;
+        };
+        if !ns.tree.is_empty()
+            || !ns.inflight.is_empty()
+            || !ns.undurable.is_empty()
+            || ns.reads_pending > 0
+        {
+            return;
+        }
+        if self
+            .sessions
+            .values()
+            .any(|session| session.namespace == namespace && !session.ops.is_empty())
+        {
+            return;
+        }
+        if self
+            .jobs
+            .values()
+            .any(|job| Self::job_namespace(job) == Some(namespace))
+        {
+            return;
+        }
+        if self
+            .pending_puts
+            .values()
+            .flatten()
+            .any(|p| p.request.namespace == namespace)
+            || self
+                .writeback_waiters
+                .iter()
+                .any(|w| w.pending.request.namespace == namespace)
+            || self
+                .inflight_waiters
+                .iter()
+                .any(|p| p.request.namespace == namespace)
+            || self
+                .pending_gets
+                .values()
+                .flatten()
+                .any(|g| g.request.namespace == namespace)
+            || self.read_backlog.iter().any(|(id, ..)| *id == namespace)
+            || self
+                .retired_records
+                .iter()
+                .any(|(id, _, _)| *id == namespace)
+            || self.writeback.iter().any(|(id, _)| *id == namespace)
+            || self
+                .pending_former_tips
+                .iter()
+                .any(|(id, _)| *id == namespace)
+            || self
+                .pending_invalidated
+                .iter()
+                .any(|(id, _)| *id == namespace)
+        {
+            return;
+        }
+        let ns = self.namespaces.remove(&namespace).expect("checked above");
+        let dir_name = ns.descriptor.name();
+        drop(ns);
+        self.cleanup_created_namespace_dir(&dir_name);
+    }
+
     fn prepare_namespace(
         &self,
         descriptor: Descriptor,
@@ -4666,6 +4745,14 @@ impl Store {
     fn connection_closed(&mut self, connection: u64) {
         self.local.close(connection);
         self.close_operations(connection);
+        if let Some(namespace) = self
+            .sessions
+            .get(&connection)
+            .filter(|session| session.ops.is_empty())
+            .map(|session| session.namespace)
+        {
+            self.cleanup_empty_namespace(namespace);
+        }
     }
 
     fn close_operations(&mut self, connection: u64) {
@@ -4756,8 +4843,19 @@ impl Store {
                 session.ops.remove(&transfer);
             }
         }
-        self.sessions
-            .retain(|_, session| !session.closed || !session.ops.is_empty());
+        let mut drained_namespaces = Vec::new();
+        self.sessions.retain(|_, session| {
+            let keep = !session.closed || !session.ops.is_empty();
+            if !keep {
+                drained_namespaces.push(session.namespace);
+            }
+            keep
+        });
+        drained_namespaces.sort_unstable();
+        drained_namespaces.dedup();
+        for namespace in drained_namespaces {
+            self.cleanup_empty_namespace(namespace);
+        }
         if removed_any {
             self.wake_writeback_waiters(false);
         }
@@ -5758,10 +5856,17 @@ impl Store {
         descriptor: Descriptor,
         sender: tokio::sync::mpsc::UnboundedSender<proto::CatalogEvent>,
     ) -> Result<Vec<EntryData>> {
-        let namespace = self.register_namespace(descriptor)?;
-        let entries = self
-            .snapshot(namespace)
-            .ok_or_else(|| invalid("namespace"))?;
+        descriptor.validate()?;
+        let namespace = descriptor.namespace_id();
+        if let Some(stored) = self.namespaces.get(&namespace)
+            && stored.descriptor != descriptor
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "namespace descriptor mismatch",
+            ));
+        }
+        let entries = self.snapshot(namespace).unwrap_or_default();
         self.catalogs.insert(namespace, sender);
         Ok(entries)
     }
@@ -6130,6 +6235,10 @@ pub enum StoreCommand {
         reply: Reply<usize>,
     },
     #[cfg(test)]
+    NamespaceCount {
+        reply: Reply<usize>,
+    },
+    #[cfg(test)]
     HeldForPreviousRun {
         reply: Reply<bool>,
     },
@@ -6405,10 +6514,15 @@ impl Store {
             }
             StoreCommand::UnwatchCatalog { namespace } => {
                 self.catalogs.remove(&namespace);
+                self.cleanup_empty_namespace(namespace);
             }
             #[cfg(test)]
             StoreCommand::CatalogCount { reply } => {
                 let _ = reply.send(self.catalogs.len());
+            }
+            #[cfg(test)]
+            StoreCommand::NamespaceCount { reply } => {
+                let _ = reply.send(self.namespaces.len());
             }
             #[cfg(test)]
             StoreCommand::HeldForPreviousRun { reply } => {
@@ -9441,6 +9555,7 @@ mod tests {
             consumed_tokens: 64,
             digest: [5; 16],
         };
+        store.register_namespace(first.clone()).unwrap();
         insert_node(&mut store, first.namespace_id(), &first, key, None, 1);
         store.delta(first.namespace_id(), CatalogKind::Added, key);
         assert!(receiver_a.try_recv().is_ok());
@@ -13990,5 +14105,52 @@ mod tests {
         assert!(store.namespaces[&id].tree.node(&u).is_none());
         assert!(store.namespaces[&id].tree.node(&d).is_none());
         assert!(store.namespaces[&id].tree.node(&p).is_some());
+    }
+
+    #[test]
+    fn catalog_defers_namespace_creation_and_unwatch_cleans_up_empty_namespaces() {
+        let (mut store, base, shm_dir) = store_with_root("catalog-unwatch-cleanup", 64 * 1024);
+        let root = store.config().root.clone().unwrap();
+        let shm_lock = Path::new(crate::local::SHM_ROOT)
+            .join(format!("{}.lock", store.config().name));
+
+        // Watching many distinct scopes without writes must not allocate namespaces or disk dirs.
+        let mut watched_ids = Vec::new();
+        for i in 0..80u8 {
+            let mut desc = descriptor();
+            desc.identity = [i.wrapping_add(1); 32];
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let entries = store.catalog(desc.clone(), tx).unwrap();
+            assert!(entries.is_empty());
+            assert!(!root.join(desc.name()).exists());
+            watched_ids.push(desc.namespace_id());
+        }
+        assert!(store.namespaces.is_empty());
+        assert_eq!(store.catalogs.len(), 80);
+
+        for id in watched_ids {
+            store.handle(StoreCommand::UnwatchCatalog { namespace: id });
+        }
+        assert!(store.catalogs.is_empty());
+
+        // An empty namespace created via `hello` is dropped, joined, and removed on UnwatchCatalog.
+        let mut desc = descriptor();
+        desc.identity = [0xee; 32];
+        let ns_id = desc.namespace_id();
+        let ns_dir = root.join(desc.name());
+        store.hello(1, 0, None, desc.clone()).unwrap();
+        assert!(store.namespaces.contains_key(&ns_id));
+        assert!(ns_dir.is_dir());
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(store.catalog(desc, tx).unwrap().is_empty());
+        store.handle(StoreCommand::UnwatchCatalog { namespace: ns_id });
+        assert!(!store.namespaces.contains_key(&ns_id));
+        assert!(!ns_dir.exists());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shm_dir);
+        let _ = fs::remove_file(&shm_lock);
     }
 }

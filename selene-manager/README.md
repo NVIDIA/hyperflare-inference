@@ -24,8 +24,13 @@ specified in [prefix-cache-offload.md](../docs/prefix-cache-offload.md#215-shari
 - **Same-host identity and shared memory.** Local instances and the manager must share effective
   uid/gid, the socket directory (created `0770` if missing; existing mode/ownership preserved;
   socket `0660`), and `/dev/shm/selene` at identical paths (`--ipc=host` or matching bind
-  mounts). Pool `--name` isolates key namespaces, while same-uid processes can read other pools'
-  shared-memory files; give each trust boundary its own uid (with distinct `--name`) or host.
+  mounts). Instance directories under `/dev/shm/selene` are created or tightened to mode `0700`,
+  and region, lock, and state files use mode `0600`. When `/dev/shm/selene` does not exist, the
+  manager creates it with mode `0700`; when multiple uids run pools on the same host, pre-create
+  `/dev/shm/selene` as a root-owned sticky directory (`1777`, `chmod 1777 /dev/shm/selene`) so
+  each uid can create its own `0700` instance directory. Pool `--name` isolates key namespaces,
+  while same-uid processes can read other pools' shared-memory files; give each trust boundary its
+  own uid (with distinct `--name`) or host.
 - **PID watching and `RemoveIPC`.** On Linux 6.5+, `SO_PEERPIDFD` watches local client exit
   across PID namespaces (`--pid=host` optional); on older kernels, share a PID namespace or
   connect over TCP (`--listen`), else instance startup fails. Run under a system account or set
@@ -242,7 +247,11 @@ keys outside images and mounted read-only (`deploy/compose-network.yaml`).
   RoCE interface IP on `--listen-data` (wildcards are refused). `--rdma` cannot be combined with
   TLS because RDMA bytes are unencrypted. Containers require `--device /dev/infiniband`,
   `--ulimit memlock=-1:-1`, and `--network=host` so each end selects the device whose RoCE v2
-  GID matches the data connection's local address. The manager registers its regions for local
+  GID matches the data connection's local address. Before bringing up a queue pair, both manager
+  and client verify that the peer's advertised RoCE v2 GID matches the TCP data connection's
+  canonical peer IP (`::ffff:a.b.c.d` for IPv4, exact 16 octets for IPv6); NAT, virtual IPs, or
+  asymmetric routing where the peer's RoCE GID differs from the TCP peer IP fail RDMA negotiation
+  and fall back to the TCP stream carrier. The manager registers its regions for local
   access only, advertises no memory keys or region addresses, and performs one-sided RDMA WRITEs
   for unsliced claim windows into private staging slots lent by the instance (`CREDIT`); puts
   and rank legs always use TCP. Clients without an RDMA device (or after one RDMA failure) fall

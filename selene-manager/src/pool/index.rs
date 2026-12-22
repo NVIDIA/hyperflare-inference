@@ -53,6 +53,11 @@ impl ScopeIndex {
         self.entries
     }
 
+    /// Number of entries announced by instance sources (excluding `SourceId::Manager`).
+    pub fn instance_len(&self) -> usize {
+        self.entries - self.source_len(SourceId::Manager)
+    }
+
     pub fn source_len(&self, source: SourceId) -> usize {
         self.sources.get(&source).map_or(0, HashMap::len)
     }

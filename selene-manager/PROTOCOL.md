@@ -63,6 +63,9 @@ client                                         manager
 - `STALE_MANAGER`: manager restarted between `Hello` and `OpenSession`; redo `Hello`.
 - `SHUTTING_DOWN`: returned while the manager is draining/shutting down or when fail-closed
   shared-memory holder registration cannot persist (clients retry).
+- **Concurrency cap.** The manager bounds total concurrent open `Session` and `Rank` streams at
+  1,024 (`MAX_SESSIONS` in `selene-manager/src/pool/service.rs`). Streams opened while all 1,024
+  permits are held fail immediately with gRPC `RESOURCE_EXHAUSTED` until an active stream closes.
 - **Supersession.** A second `Session` for an active `instance_id` supersedes the older
   incarnation (`SessionClosing{CLOSING_SUPERSEDED}`), drops old hints immediately (`STALE_SOURCE`),
   and treats the old stream as lost (Section 8.5). Same `process_nonce` is a reconnect (old fence
@@ -83,6 +86,19 @@ miss), and ack at `ResyncEnd`; session loss or supersession removes all hints. T
 snapshots holdings and clears its unsent queue under one lock so later deltas follow the final
 chunk; queue overflow or lost GPU eviction notices schedule another snapshot without blocking the
 worker. Stream order is total: no sequence numbers, delta buffers, watermarks, or timeouts exist.
+
+Index memory is bounded at two levels:
+
+- **Per-source cap (`max_resync_entries`).** If one instance's announced entries exceed
+  `max_resync_entries`, the manager clears that source's hints and sends
+  `ResyncRequired{RESYNC_OVERFLOW}` to recover per-source drift.
+- **Global instance-hint cap (`8,000,000` entries across all scopes).** Total instance-announced
+  entries are capped independently of `SourceId::Manager` store catalog entries (which are bounded
+  by `--memory` and `--nvme`). Once the global instance-hint cap is full, excess new instance
+  upserts are dropped at insertion time while removals, spills that remove an existing entry before
+  upserting the destination tier, and in-place updates continue. Exceeding the global cap never
+  triggers `ResyncRequired`, so sessions complete `ResyncAck`, remain installed, and continue
+  serving lookups and claims.
 
 ## 4. Lookup
 
