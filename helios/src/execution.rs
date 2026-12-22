@@ -29,6 +29,10 @@ pub use sleep::{
 mod threaded;
 mod watchdog;
 pub use rank_stream::RankStream;
+#[cfg(feature = "runtime-core")]
+pub use rank_stream::{
+    DEFAULT_HANDSHAKE_TIMEOUT, RankCipher, authenticate_peer, authenticate_root,
+};
 pub use ranks::RankPeers;
 mod transport;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

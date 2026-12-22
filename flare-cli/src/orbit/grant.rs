@@ -144,6 +144,11 @@ pub struct Grant {
     /// by `flare orbit apply` to detect configuration drift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_digest: Option<String>,
+    /// Ephemeral 32-byte mutual-authentication and AEAD seed (64 lowercase hex characters) for
+    /// multi-host serving rendezvous. Omitted for single-host launches and legacy agents that do
+    /// not advertise `rendezvous_auth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendezvous_token: Option<String>,
     pub issued: u64,
     pub expires: u64,
 }
@@ -273,6 +278,7 @@ mod tests {
             roce_chain: false,
             roce_hairpin: false,
             spec_digest: None,
+            rendezvous_token: None,
             issued: 100,
             expires: 700,
         }
@@ -299,6 +305,36 @@ mod tests {
         assert_eq!(decoded.core.expected_envelope(), None);
         assert_eq!(decoded.core.tensor_parallel, None);
         assert!(decoded.roce_ring && !decoded.roce_hairpin);
+        assert_eq!(decoded.rendezvous_token, None);
+
+        // Grants with rendezvous_token: None omit the field; legacy Hellos default rendezvous_auth to false.
+        assert!(body_without_token(&expected).get("rendezvous_token").is_none());
+        let mut with_token = expected.clone();
+        with_token.rendezvous_token = Some("aa".repeat(32));
+        let encoded_with_token = serde_json::to_value(&with_token).unwrap();
+        assert_eq!(
+            encoded_with_token["rendezvous_token"].as_str(),
+            Some("aa".repeat(32).as_str())
+        );
+        assert_eq!(
+            serde_json::from_value::<Grant>(encoded_with_token).unwrap(),
+            with_token
+        );
+
+        let legacy_hello = serde_json::json!({
+            "version": super::super::PROTOCOL_VERSION,
+            "kind": "node",
+            "name": "legacy",
+            "public_key": "00".repeat(32),
+            "controllers_revision": 1
+        });
+        let decoded_hello: super::super::agent::Hello =
+            serde_json::from_value(legacy_hello).unwrap();
+        assert!(!decoded_hello.rendezvous_auth);
+    }
+
+    fn body_without_token(grant: &Grant) -> serde_json::Value {
+        serde_json::to_value(grant).unwrap()
     }
 
     #[test]

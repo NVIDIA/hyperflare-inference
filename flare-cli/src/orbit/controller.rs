@@ -1353,6 +1353,7 @@ impl Controller {
             roce_chain: false,
             roce_hairpin: false,
             spec_digest: None,
+            rendezvous_token: None,
             issued: 0,
             expires: 0,
         };
@@ -1801,7 +1802,7 @@ impl Controller {
         // where they reach its rendezvous.
         let toward = nodes.get(1).unwrap_or(&nodes[0]).address.clone();
         let opened = parallel(nodes, |rank, node| {
-            (|| -> Result<((Session, NodeStatus), bool), Failure> {
+            (|| -> Result<((Session, NodeStatus), (bool, bool)), Failure> {
                 let (mut session, hello) = self.node_session(node)?;
                 if !options.stage_only && (options.roce_ring || options.roce_chain) {
                     hello.require_roce_hairpin()?;
@@ -1815,12 +1816,14 @@ impl Controller {
                     );
                 }
                 let status = status_on(&mut session, (rank == 0).then_some(toward.as_str()))?;
-                Ok(((session, status), hello.sparse_transfer))
+                Ok(((session, status), (hello.sparse_transfer, hello.rendezvous_auth)))
             })()
             .map_err(|e| at(&node.name, e))
         });
-        let (session_statuses, sparse_support): (Vec<(Session, NodeStatus)>, Vec<bool>) =
+        let (session_statuses, capabilities): (Vec<(Session, NodeStatus)>, Vec<(bool, bool)>) =
             all(opened)?.into_iter().unzip();
+        let (sparse_support, rendezvous_auth_support): (Vec<bool>, Vec<bool>) =
+            capabilities.into_iter().unzip();
         let (mut sessions, statuses): (Vec<Session>, Vec<NodeStatus>) =
             session_statuses.into_iter().unzip();
         let placements = &options.placements;
@@ -1888,6 +1891,8 @@ impl Controller {
         } else {
             None
         };
+        // Keep `rendezvous_token` unset during TRANSFER/FETCH and `stage_only` so outside source
+        // nodes never see the serving secret; mint and sign it only right before `RUN`.
         let mut grant = Grant {
             group: group_id(&options.name, issued, &random(2)?),
             name: options.name.clone(),
@@ -1927,6 +1932,7 @@ impl Controller {
             roce_chain: options.roce_chain,
             roce_hairpin,
             spec_digest: options.spec_digest.clone(),
+            rendezvous_token: None,
             issued,
             expires,
         };
@@ -2168,6 +2174,15 @@ impl Controller {
                 grant,
                 ranks: Vec::new(),
             });
+        }
+        if core.needs.multi_host {
+            if rendezvous_auth_support.iter().all(|&supported| supported) {
+                grant.rendezvous_token = Some(hex(&random(32)?));
+            } else {
+                eprintln!(
+                    "warning: multi-host serving rendezvous is unauthenticated because one or more agents do not advertise rendezvous_auth; upgrade agents with `flare agent install`"
+                );
+            }
         }
         grant
             .serving
@@ -6931,6 +6946,7 @@ mod tests {
                         roce_hairpin: true,
                         sleep: true,
                         sparse_transfer: true,
+                        rendezvous_auth: true,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;
@@ -7098,6 +7114,7 @@ mod tests {
             roce_chain: false,
             roce_hairpin: false,
             spec_digest: None,
+            rendezvous_token: None,
             issued: base_now,
             expires: first_expires,
         };
@@ -7260,6 +7277,7 @@ mod tests {
             roce_chain: false,
             roce_hairpin: false,
             spec_digest: None,
+            rendezvous_token: None,
             issued: 0,
             expires: 0,
         };
@@ -7442,6 +7460,7 @@ mod tests {
             roce_chain: false,
             roce_hairpin: false,
             spec_digest: None,
+            rendezvous_token: None,
             issued: 0,
             expires: 0,
         };
@@ -8992,6 +9011,7 @@ mod tests {
                         roce_hairpin: false,
                         sleep: false,
                         sparse_transfer: false,
+                        rendezvous_auth: false,
                     };
                     let _ = exchange_hello(&mut session, &hello);
                 }));
@@ -9150,6 +9170,7 @@ mod tests {
                             roce_hairpin: false,
                             sleep: false,
                             sparse_transfer: false,
+                            rendezvous_auth: false,
                         };
                         if exchange_hello(&mut session, &hello).is_err() {
                             return;
@@ -12146,6 +12167,7 @@ mod tests {
                         roce_hairpin: false,
                         sleep: false,
                         sparse_transfer: false,
+                        rendezvous_auth: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;
@@ -13488,5 +13510,424 @@ mod tests {
         assert!(plan.conflicts.is_empty());
         assert!(plan.stop.is_empty());
         assert!(plan.start.is_empty());
+    }
+
+    #[test]
+    fn launch_sets_rendezvous_token_only_when_all_agents_advertise_auth() {
+        use crate::orbit::{
+            PROTOCOL_VERSION,
+            agent::{Hello, exchange_hello},
+        };
+        use std::sync::{Mutex, atomic::AtomicBool};
+
+        fn spawn_stub_agent(
+            seed: [u8; 32],
+            name: &str,
+            rendezvous_auth: bool,
+            recorded: std::sync::Arc<Mutex<Vec<Grant>>>,
+            stop: std::sync::Arc<AtomicBool>,
+        ) -> (Node, thread::JoinHandle<()>) {
+            let key = Key::from_seed(&seed).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let node = Node {
+                name: name.into(),
+                fingerprint: key.public().fingerprint(),
+                public_key: key.public().to_hex(),
+                address: addr,
+            };
+            let node_name = name.to_owned();
+            let handle = thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let mut workers = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let key = Key::from_seed(&seed).unwrap();
+                    let node_name = node_name.clone();
+                    let recorded = std::sync::Arc::clone(&recorded);
+                    workers.push(thread::spawn(move || {
+                        let Ok(mut session) = Session::accept(stream, &key) else {
+                            return;
+                        };
+                        let hello = Hello {
+                            version: PROTOCOL_VERSION,
+                            kind: "node".into(),
+                            name: node_name,
+                            public_key: key.public().to_hex(),
+                            controllers_revision: 1,
+                            free_bytes: 1 << 40,
+                            executable: Some("/bin/true".into()),
+                            download_progress: true,
+                            roce_hairpin: true,
+                            sleep: true,
+                            sparse_transfer: true,
+                            rendezvous_auth,
+                        };
+                        if exchange_hello(&mut session, &hello).is_err() {
+                            return;
+                        }
+                        while let Ok((tag, payload)) = session.read_frame() {
+                            match tag {
+                                frame::STATUS => {
+                                    let reply = json!({
+                                        "fingerprint": key.public().fingerprint(),
+                                        "free_bytes": 1u64 << 40,
+                                        "controllers_revision": 1,
+                                        "group": null,
+                                        "groups": [],
+                                        "gpus": [],
+                                        "address_toward": "127.0.0.1",
+                                    });
+                                    let _ = session
+                                        .write_frame(frame::OK, &serde_json::to_vec(&reply).unwrap());
+                                }
+                                frame::RUN => {
+                                    let body: Value = serde_json::from_slice(&payload).unwrap();
+                                    let signed: Signed =
+                                        serde_json::from_value(body["grant"].clone()).unwrap();
+                                    let grant: Grant = serde_json::from_str(&signed.body).unwrap();
+                                    recorded.lock().unwrap().push(grant);
+                                    let _ = session.write_frame(frame::OK, b"{}");
+                                    let _ = session.write_frame(frame::EXIT, &0i32.to_le_bytes());
+                                    break;
+                                }
+                                frame::STOP => {
+                                    let _ = session.write_frame(frame::OK, b"{}");
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }));
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            (node, handle)
+        }
+
+        for (peer_auth, expect_token) in [(true, true), (false, false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let (_core_dir, authorized, publisher) =
+                crate::distribution::cache_tests::fixture_authorized(temp.path(), "rv-ctrl", 2);
+            let primary = _core_dir.join("model.safetensors");
+            let recorded = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (n0, h0) = spawn_stub_agent(
+                [41; 32],
+                "n0",
+                true,
+                std::sync::Arc::clone(&recorded),
+                std::sync::Arc::clone(&stop),
+            );
+            let (n1, h1) = spawn_stub_agent(
+                [42; 32],
+                "n1",
+                peer_auth,
+                std::sync::Arc::clone(&recorded),
+                std::sync::Arc::clone(&stop),
+            );
+            let orbit_path = temp.path().join("orbit.toml");
+            let orbit = Orbit {
+                controllers: None,
+                node: vec![n0.clone(), n1.clone()],
+                cluster: BTreeMap::new(),
+                group: Vec::new(),
+            };
+            let controller = Controller::new(Key::from_seed(&[40; 32]).unwrap(), orbit, orbit_path);
+            let resolved = ResolvedCore {
+                export: "rv-ctrl".into(),
+                envelope_digest: authorized.envelope_digest(),
+                tensor_parallel: Some(2),
+                deployment_id: None,
+                files: vec![CoreEntry {
+                    name: "model.safetensors".into(),
+                    size: fs::metadata(&primary).unwrap().len(),
+                }],
+                ranks: vec![vec![], vec![]],
+                publisher,
+                holder: Holder::Node {
+                    node: n0.clone(),
+                    path: primary.to_string_lossy().into_owned(),
+                },
+                needs: CoreNeeds {
+                    revision: "gb10".into(),
+                    multi_host: true,
+                    rank_bytes: vec![0, 0],
+                    reserve_bytes: 0,
+                    requires_closed_ring_proxy: false,
+                },
+                capabilities: None,
+            };
+            let options = LaunchOptions {
+                name: "rv-test".into(),
+                placements: vec![vec![], vec![]],
+                ..Default::default()
+            };
+            let launch = controller
+                .launch("c", &[n0, n1], &resolved, None, &options)
+                .unwrap();
+            if expect_token {
+                let tok = launch
+                    .grant
+                    .rendezvous_token
+                    .as_deref()
+                    .expect("expected ephemeral rendezvous_token");
+                assert_eq!(tok.len(), 64);
+                assert!(tok.bytes().all(|b| b.is_ascii_hexdigit()));
+            } else {
+                assert_eq!(launch.grant.rendezvous_token, None);
+            }
+            stop.store(true, Ordering::Relaxed);
+            h0.join().unwrap();
+            h1.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn launch_omits_rendezvous_token_from_transfer_fetch_and_stage_only_grants() {
+        use crate::orbit::{
+            PROTOCOL_VERSION,
+            agent::{Hello, exchange_hello},
+        };
+        use std::sync::{Mutex, atomic::AtomicBool};
+
+        fn spawn_recording_agent(
+            seed: [u8; 32],
+            name: &str,
+            fabric_record: &str,
+            transfer_grants: std::sync::Arc<Mutex<Vec<Grant>>>,
+            run_grants: std::sync::Arc<Mutex<Vec<Grant>>>,
+            stop: std::sync::Arc<AtomicBool>,
+        ) -> (Node, thread::JoinHandle<()>) {
+            let key = Key::from_seed(&seed).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let node = Node {
+                name: name.into(),
+                fingerprint: key.public().fingerprint(),
+                public_key: key.public().to_hex(),
+                address: addr,
+            };
+            let node_name = name.to_owned();
+            let fabric_record = fabric_record.to_owned();
+            let handle = thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let mut workers = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let key = Key::from_seed(&seed).unwrap();
+                    let node_name = node_name.clone();
+                    let fabric_record = fabric_record.clone();
+                    let transfer_grants = std::sync::Arc::clone(&transfer_grants);
+                    let run_grants = std::sync::Arc::clone(&run_grants);
+                    workers.push(thread::spawn(move || {
+                        let Ok(mut session) = Session::accept(stream, &key) else {
+                            return;
+                        };
+                        let hello = Hello {
+                            version: PROTOCOL_VERSION,
+                            kind: "node".into(),
+                            name: node_name,
+                            public_key: key.public().to_hex(),
+                            controllers_revision: 1,
+                            free_bytes: 1 << 40,
+                            executable: Some("/bin/true".into()),
+                            download_progress: true,
+                            roce_hairpin: true,
+                            sleep: true,
+                            sparse_transfer: true,
+                            rendezvous_auth: true,
+                        };
+                        if exchange_hello(&mut session, &hello).is_err() {
+                            return;
+                        }
+                        while let Ok((tag, payload)) = session.read_frame() {
+                            match tag {
+                                frame::STATUS => {
+                                    let reply = json!({
+                                        "fingerprint": key.public().fingerprint(),
+                                        "free_bytes": 1u64 << 40,
+                                        "controllers_revision": 1,
+                                        "group": null,
+                                        "groups": [],
+                                        "gpus": [],
+                                        "address_toward": "127.0.0.1",
+                                    });
+                                    let _ = session.write_frame(
+                                        frame::OK,
+                                        &serde_json::to_vec(&reply).unwrap(),
+                                    );
+                                }
+                                frame::FABRIC => {
+                                    let _ =
+                                        session.write_frame(frame::OK, fabric_record.as_bytes());
+                                }
+                                frame::HAVE => {
+                                    let _ = session.write_frame(frame::OK, &[0]);
+                                }
+                                frame::TRANSFER => {
+                                    let body: Value = serde_json::from_slice(&payload).unwrap();
+                                    let signed: Signed =
+                                        serde_json::from_value(body["grant"].clone()).unwrap();
+                                    let grant: Grant = serde_json::from_str(&signed.body).unwrap();
+                                    transfer_grants.lock().unwrap().push(grant);
+                                    let _ = session.write_frame(
+                                        frame::OK,
+                                        br#"{"received":0,"verified":true}"#,
+                                    );
+                                }
+                                frame::RUN => {
+                                    let body: Value = serde_json::from_slice(&payload).unwrap();
+                                    let signed: Signed =
+                                        serde_json::from_value(body["grant"].clone()).unwrap();
+                                    let grant: Grant = serde_json::from_str(&signed.body).unwrap();
+                                    run_grants.lock().unwrap().push(grant);
+                                    let _ = session.write_frame(frame::OK, b"{}");
+                                    let _ = session.write_frame(frame::EXIT, &0i32.to_le_bytes());
+                                    break;
+                                }
+                                frame::STOP => {
+                                    let _ = session.write_frame(frame::OK, b"{}");
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }));
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            (node, handle)
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, authorized, publisher) =
+            crate::distribution::cache_tests::fixture_authorized(temp.path(), "rv-leak", 2);
+        let primary = core_dir.join("model.safetensors");
+        let file_size = fs::metadata(&primary).unwrap().len();
+        let external_key = Key::from_seed(&[55; 32]).unwrap();
+        let external_source = Node {
+            name: "external-source".into(),
+            fingerprint: external_key.public().fingerprint(),
+            public_key: external_key.public().to_hex(),
+            address: "127.0.0.1:29999".into(),
+        };
+
+        for stage_only in [false, true] {
+            let transfer_grants = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let run_grants = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (n0, h0) = spawn_recording_agent(
+                [51; 32],
+                "n0",
+                "d0 10.1.0.1/24 -\n",
+                std::sync::Arc::clone(&transfer_grants),
+                std::sync::Arc::clone(&run_grants),
+                std::sync::Arc::clone(&stop),
+            );
+            let (n1, h1) = spawn_recording_agent(
+                [52; 32],
+                "n1",
+                "d0 10.1.0.2/24 -\n",
+                std::sync::Arc::clone(&transfer_grants),
+                std::sync::Arc::clone(&run_grants),
+                std::sync::Arc::clone(&stop),
+            );
+            let orbit_path = temp.path().join(format!("orbit-{stage_only}.toml"));
+            let orbit = Orbit {
+                controllers: None,
+                node: vec![n0.clone(), n1.clone(), external_source.clone()],
+                cluster: BTreeMap::new(),
+                group: Vec::new(),
+            };
+            let controller = Controller::new(Key::from_seed(&[50; 32]).unwrap(), orbit, orbit_path);
+            let resolved = ResolvedCore {
+                export: "rv-leak".into(),
+                envelope_digest: authorized.envelope_digest(),
+                tensor_parallel: Some(2),
+                deployment_id: None,
+                files: vec![CoreEntry {
+                    name: "model.safetensors".into(),
+                    size: file_size,
+                }],
+                ranks: vec![
+                    vec![RankFile {
+                        name: "model.safetensors".into(),
+                        size: file_size,
+                        ranges: vec![(0, file_size)],
+                    }],
+                    vec![RankFile {
+                        name: "model.safetensors".into(),
+                        size: file_size,
+                        ranges: vec![(0, file_size)],
+                    }],
+                ],
+                publisher: publisher.clone(),
+                holder: Holder::Node {
+                    node: external_source.clone(),
+                    path: primary.to_string_lossy().into_owned(),
+                },
+                needs: CoreNeeds {
+                    revision: "gb10".into(),
+                    multi_host: true,
+                    rank_bytes: vec![0, 0],
+                    reserve_bytes: 0,
+                    requires_closed_ring_proxy: false,
+                },
+                capabilities: None,
+            };
+            let options = LaunchOptions {
+                name: "rv-leak-test".into(),
+                placements: vec![vec![], vec![]],
+                stage_only,
+                ..Default::default()
+            };
+            let launch = controller
+                .launch("c", &[n0, n1], &resolved, None, &options)
+                .unwrap();
+
+            let observed_transfers = transfer_grants.lock().unwrap();
+            assert!(
+                !observed_transfers.is_empty(),
+                "expected TRANSFER grant for external Holder::Node source"
+            );
+            for transfer_grant in observed_transfers.iter() {
+                assert_eq!(
+                    transfer_grant.rendezvous_token, None,
+                    "TRANSFER/FETCH grant must never carry rendezvous_token"
+                );
+            }
+            let observed_runs = run_grants.lock().unwrap();
+            if stage_only {
+                assert!(observed_runs.is_empty());
+                assert_eq!(launch.grant.rendezvous_token, None);
+            } else {
+                assert_eq!(observed_runs.len(), 2);
+                let expected_tok = launch
+                    .grant
+                    .rendezvous_token
+                    .as_deref()
+                    .expect("RUN launch must mint rendezvous_token");
+                assert_eq!(expected_tok.len(), 64);
+                for run_grant in observed_runs.iter() {
+                    assert_eq!(run_grant.rendezvous_token.as_deref(), Some(expected_tok));
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            h0.join().unwrap();
+            h1.join().unwrap();
+        }
     }
 }

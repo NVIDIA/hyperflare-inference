@@ -83,7 +83,7 @@ UID with mode `0700`. Replica sharing is local to each host.
 | --- | --- | --- |
 | Agent control and prestaging | Every agent (reachable by controller and peers) | TCP 29900 (default), encrypted |
 | Serving core payloads | Serving ranks' CX7 interfaces | Dynamic TCP per rank, plain TCP + signature/publisher verification |
-| Serving rendezvous | Rank zero (reachable by peers) | TCP 29800 for Orbit/agent-assisted launches |
+| Serving rendezvous | Rank zero (reachable by peers) | TCP 29800 for Orbit/agent-assisted launches; mutually authenticated (`FLAREAU1`: X25519 + HMAC-SHA256 + HKDF-SHA256) and ChaCha20-Poly1305 encrypted across bootstrap, rendezvous, and tensor-parallel control frames when Orbit agents advertise `rendezvous_auth` or manual ranks pass `--rendezvous-token-file` (unauthenticated plaintext with stderr warning otherwise) |
 | Host prefix record and pool links | Rank zero on rendezvous interface | Dynamic TCP per launch, plaintext (trusted fabric required) |
 | HTTP API and mDNS | Rank zero (`127.0.0.1` default bind) | Operator HTTP port; UDP 5353 (`224.0.0.251`, `ff02::fb`) if non-loopback |
 | Preparation rendezvous and coordination | Preparation rank zero / peers | Operator port (e.g., TCP 29630) + dynamic TCPStore/Gloo ports |
@@ -156,11 +156,16 @@ traffic_class = 106
 ## Manual and agent-assisted serving
 
 Start manual ranks with identical serving options (`--roce-ring` or `--roce-chain` and
-`--transfer-streams 1..64`, default `8`, on rank zero, which propagates routing mode):
+`--transfer-streams 1..64`, default `8`, on rank zero, which propagates routing mode).
+To authenticate and encrypt the serving rendezvous and rank-control TCP connections on
+manual launches, provision an identical owner-only (`chmod 0600`) regular file containing
+64 hex characters or at least 32 random bytes on every host and pass
+`--rendezvous-token-file PATH` (omitting it runs unauthenticated plaintext with a stderr
+warning; `--rendezvous-token-file` is rejected with `--hosts` and on single-host cores):
 
 ```sh
-flare run /data/model.safetensors --rank 0 --rendezvous ZERO_HOST:29800  # rank zero
-flare run --rank R --rendezvous ZERO_HOST:29800                          # each peer R
+flare run /data/model.safetensors --rank 0 --rendezvous ZERO_HOST:29800 --rendezvous-token-file /etc/flare/rv.key  # rank zero
+flare run --rank R --rendezvous ZERO_HOST:29800 --rendezvous-token-file /etc/flare/rv.key                          # each peer R
 ```
 
 Peers pull only their required sparse byte ranges into `--core-cache PATH` (aliases

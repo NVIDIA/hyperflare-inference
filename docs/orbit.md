@@ -258,7 +258,15 @@ frames up to hundreds of GiB, and one encryption thread per connection. Unknown 
 `PAIR`. Frame tags live in [`flare-cli/src/orbit/mod.rs`](../flare-cli/src/orbit/mod.rs).
 
 Controllers and agents must match exact protocol version `7`; `HELLO` negotiates optional
-`executable`, `download_progress`, `roce_hairpin`, and `sparse_transfer` flags within version 7.
+`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, and `rendezvous_auth`
+flags within version 7.
+`rendezvous_auth` advertises that an agent reads `Grant.rendezvous_token`, writes an ephemeral
+mode-`0600` token file unlinked on group exit, and passes `--rendezvous-token-file` to
+`flare run`; when all participating agents advertise `rendezvous_auth`, `flare orbit run` and
+`flare run --hosts` mint a per-launch 256-bit token so serving bootstrap, rendezvous, and
+tensor-parallel control traffic are mutually authenticated (`FLAREAU1`) and ChaCha20-Poly1305
+encrypted (falling back to unauthenticated plaintext with a stderr warning when any agent
+omits `rendezvous_auth`).
 `sparse_transfer` advertises support for sparse byte ranges on digest-named primaries and shared
 companions (older protocol-7 agents omitting it fall back to whole-file transfer during multi-host
 staging and return an upgrade error on explicit `--rank` pushes that require sparse digest files). `roce_hairpin`
@@ -295,7 +303,13 @@ regardless of CLI or saved `transfer_streams` (see [TODO.txt](TODO.txt)).
 Grants ([`flare-cli/src/orbit/grant.rs`](../flare-cli/src/orbit/grant.rs)) serialize their
 core descriptor under `"package"` for wire compatibility (`export`, `length`, `files`,
 `source`, `envelope_digest`, `tensor_parallel`, `deployment_id`) alongside `single_host`,
-`roce_chain`, and `roce_hairpin`, signed over exact JSON bytes. Grants expire 10 minutes after issue (bounding launch/transfer start, not running
+`roce_chain`, `roce_hairpin`, and optional `rendezvous_token`, signed over exact JSON bytes.
+`rendezvous_token` is populated only on `RUN` grants sent to serving group members—never on
+`TRANSFER`, `FETCH`, or `stage_only` grants—so external non-member source nodes never receive
+the serving secret. On multi-host `RUN`, agents validate that `Grant.rendezvous` names a
+concrete host/IP and nonzero port (rejecting wildcard binds such as `0.0.0.0`, `[::]`, or
+`[::ffff:0.0.0.0]`), pin rank zero to `Grant.rendezvous`, and pass `--expected-envelope` to
+every rank when the grant carries an envelope digest. Grants expire 10 minutes after issue (bounding launch/transfer start, not running
 groups). Controllers re-sign before each transfer phase and before `RUN`; on peer `TRANSFER`
 `GRANT_EXPIRED`, the controller reconnects, re-pins binaries and staged files, and resumes
 with a fresh grant only while held-file count strictly increases. `FETCH` and `FETCH_FABRIC`

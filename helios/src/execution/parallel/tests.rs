@@ -121,6 +121,8 @@ fn assert_blocking(channel: &Channel) {
     let fd = match &channel.stream {
         RankStream::Unix(stream) => stream.as_raw_fd(),
         RankStream::Tcp(stream) => stream.as_raw_fd(),
+        #[cfg(feature = "runtime-core")]
+        RankStream::TcpEncrypted(stream, _) => stream.as_raw_fd(),
     };
     // SAFETY: F_GETFL reads flags from the live socket without retaining its descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -229,6 +231,8 @@ fn channel_clears_read_timeout_and_blocking_wait_fails_closed_on_native_timeout(
             #[cfg(unix)]
             RankStream::Unix(s) => s.read_timeout().unwrap(),
             RankStream::Tcp(s) => s.read_timeout().unwrap(),
+            #[cfg(feature = "runtime-core")]
+            RankStream::TcpEncrypted(s, _) => s.read_timeout().unwrap(),
         };
         assert_eq!(current_timeout, None);
 
@@ -263,6 +267,8 @@ fn rank_receive_expired_deadline_only_consumes_complete_buffered_frames() {
                 #[cfg(unix)]
                 RankStream::Unix(s) => s.read_timeout().unwrap(),
                 RankStream::Tcp(s) => s.read_timeout().unwrap(),
+                #[cfg(feature = "runtime-core")]
+                RankStream::TcpEncrypted(s, _) => s.read_timeout().unwrap(),
             };
             // One write: two complete frames followed by a payload missing its last byte.
             peer.write_all(&[READY, 0, 0, 0, 0, COMMIT, 1, 0, 0, 0, 42, COMPLETE, 1, 0, 0, 0]).unwrap();
@@ -1189,6 +1195,196 @@ fn speculative_agreement_applies_to_speculative_and_speculative_mixed_graphs() {
     assert!(uses_speculative_agreement(&manifest.graphs[0]));
 }
 
+#[cfg(feature = "runtime-core")]
+fn encrypted_test_pair(token: [u8; 32]) -> (RankStream, RankStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client_tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut server_tcp, _) = listener.accept().unwrap();
+    let root_thread = std::thread::spawn(move || {
+        let (_, cipher) = crate::execution::authenticate_root(
+            &mut server_tcp,
+            &token,
+            2,
+            Duration::from_secs(5),
+            false,
+        )
+        .unwrap();
+        RankStream::from_tcp_encrypted(server_tcp, cipher).unwrap()
+    });
+    let peer_cipher = crate::execution::authenticate_peer(
+        &mut client_tcp,
+        &token,
+        1,
+        2,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let root_stream = root_thread.join().unwrap();
+    let peer_stream = RankStream::from_tcp_encrypted(client_tcp, peer_cipher).unwrap();
+    (root_stream, peer_stream)
+}
+
+#[cfg(feature = "runtime-core")]
+#[test]
+fn encrypted_channel_exchanges_frames_handles_failed_and_rejects_plaintext() {
+    let token = [0x5au8; 32];
+    let (root_stream, peer_stream) = encrypted_test_pair(token);
+
+    let mut sender = Channel::new(root_stream).unwrap();
+    let mut receiver = Channel::new(peer_stream).unwrap();
+
+    for (tag, body) in [
+        (READY, b"hello".as_slice()),
+        (COMMIT, b"commit-payload".as_slice()),
+        (PREPARE, b"".as_slice()),
+    ] {
+        sender.send(tag, body).unwrap();
+        assert_eq!(receiver.wait(false).unwrap(), (tag, body.to_vec()));
+    }
+
+    // Encrypted FAILED frames surface as peer failure errors.
+    sender.send(FAILED, b"boom").unwrap();
+    let err = receiver.wait(false).unwrap_err().to_string();
+    assert!(err.contains("boom"), "{err}");
+
+    // Plaintext frames on an authenticated channel are rejected immediately.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client_tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut server_tcp, _) = listener.accept().unwrap();
+    let mut raw_writer = server_tcp.try_clone().unwrap();
+    let root_thread = std::thread::spawn(move || {
+        let (_, cipher) = crate::execution::authenticate_root(
+            &mut server_tcp,
+            &token,
+            2,
+            Duration::from_secs(5),
+            false,
+        )
+        .unwrap();
+        RankStream::from_tcp_encrypted(server_tcp, cipher).unwrap()
+    });
+    let peer_cipher = crate::execution::authenticate_peer(
+        &mut client_tcp,
+        &token,
+        1,
+        2,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let _root_stream = root_thread.join().unwrap();
+    let mut receiver =
+        Channel::new(RankStream::from_tcp_encrypted(client_tcp, peer_cipher).unwrap()).unwrap();
+    raw_writer.write_all(&[READY, 1, 0, 0, 0, 7]).unwrap();
+    let err = receiver.wait(false).unwrap_err().to_string();
+    assert!(err.contains("unencrypted"), "{err}");
+}
+
+#[cfg(feature = "runtime-core")]
+#[test]
+fn encrypted_channel_nonblocking_fragmented_poll_max_packet_and_write_corrupted_latch() {
+    let token = [0x6bu8; 32];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client_tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut server_tcp, _) = listener.accept().unwrap();
+    let mut raw_writer = server_tcp.try_clone().unwrap();
+    let root_thread = std::thread::spawn(move || {
+        let (_, cipher) = crate::execution::authenticate_root(
+            &mut server_tcp,
+            &token,
+            2,
+            Duration::from_secs(5),
+            false,
+        )
+        .unwrap();
+        (server_tcp, cipher)
+    });
+    let peer_cipher = crate::execution::authenticate_peer(
+        &mut client_tcp,
+        &token,
+        1,
+        2,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let (_server_tcp, mut root_cipher) = root_thread.join().unwrap();
+    let mut receiver =
+        Channel::new(RankStream::from_tcp_encrypted(client_tcp, peer_cipher).unwrap()).unwrap();
+    receiver.nonblocking(true).unwrap();
+
+    // Fragmented delivery across multiple writes: poll returns Ok(None) and
+    // has_complete_buffered_packet remains false until the full ciphertext arrives.
+    let mut plain = vec![COMMIT];
+    plain.extend_from_slice(b"fragmented-encrypted-body");
+    let sealed = root_cipher.seal(&plain).unwrap();
+    let mut wire = Vec::with_capacity(5 + sealed.len());
+    wire.push(0xff);
+    wire.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&sealed);
+
+    assert_eq!(receiver.poll().unwrap(), None);
+    assert!(!receiver.has_complete_buffered_packet());
+
+    raw_writer.write_all(&wire[..3]).unwrap();
+    raw_writer.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(receiver.poll().unwrap(), None);
+    assert!(!receiver.has_complete_buffered_packet());
+
+    raw_writer.write_all(&wire[3..12]).unwrap();
+    raw_writer.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(receiver.poll().unwrap(), None);
+    assert!(!receiver.has_complete_buffered_packet());
+
+    raw_writer.write_all(&wire[12..]).unwrap();
+    raw_writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let packet = loop {
+        if let Some(pkt) = receiver.poll().unwrap() {
+            break pkt;
+        }
+        assert!(Instant::now() < deadline, "timed out reading fragmented packet");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(packet, (COMMIT, b"fragmented-encrypted-body".to_vec()));
+
+    // Oversized encrypted wire length (exceeding MAX_PACKET + 1 + TAG_LEN) is flagged as
+    // complete immediately and rejected by poll without waiting for payload bytes.
+    let mut bad_header = [0u8; 5];
+    bad_header[0] = 0xff;
+    let over_limit = (64 * 1024 * 1024 + 1 + crate::execution::RankCipher::TAG_LEN + 1) as u32;
+    bad_header[1..].copy_from_slice(&over_limit.to_le_bytes());
+    raw_writer.write_all(&bad_header).unwrap();
+    raw_writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let err = loop {
+        match receiver.poll() {
+            Ok(None) => {
+                assert!(Instant::now() < deadline, "timed out waiting for oversized header");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => break err.to_string(),
+            Ok(Some(_)) => panic!("oversized header must fail"),
+        }
+    };
+    assert!(err.contains("oversized"), "{err}");
+
+    // Any post-seal encrypted send failure latches write_corrupted so subsequent sends fail closed.
+    let (root_stream, peer_stream) = encrypted_test_pair(token);
+    let mut sender = Channel::new(root_stream).unwrap();
+    drop(peer_stream);
+    let mut failed = false;
+    for _ in 0..32 {
+        if sender.send(READY, &[0x55u8; 1024]).is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "sending to a closed peer must eventually fail");
+    let latched = sender.send(FAILED, b"after-error").unwrap_err().to_string();
+    assert!(latched.contains("unusable after partial write"), "{latched}");
+}
+
 mod coordinator_tests {
     use super::*;
     use crate::execution::watchdog::WedgeReason;
@@ -1670,6 +1866,64 @@ mod coordinator_tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn parallel_coordinator_runs_steps_over_encrypted_rank_streams_with_commit_barrier() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let commit_barrier = Arc::new(Barrier::new(2));
+
+        let (mut local, local_trace) =
+            FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let b0 = Arc::clone(&commit_barrier);
+        local.on_submit = Some(Box::new(move |_fence, _graph| {
+            b0.wait();
+            Ok(())
+        }));
+
+        let (mut peer1, peer1_trace) =
+            FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let b1 = Arc::clone(&commit_barrier);
+        peer1.on_submit = Some(Box::new(move |_fence, _graph| {
+            b1.wait();
+            Ok(())
+        }));
+
+        let (root_stream, peer_stream) = encrypted_test_pair([0x33u8; 32]);
+        assert!(root_stream.is_encrypted());
+        assert!(peer_stream.is_encrypted());
+        let peer_handle = spawn_peer(
+            peer1,
+            peer_stream,
+            Arc::new(WatchdogState::new()),
+            Duration::from_secs(5),
+        );
+        let mut coord = test_coordinator(local, [root_stream]);
+        let upload_bytes = [0x11u8; 16];
+        let uploads = [Upload {
+            buffer: manifest.buffers[0].name.as_str(),
+            offset: 0,
+            bytes: &upload_bytes,
+        }];
+        let fence = coord
+            .submit(0, &uploads, false)
+            .unwrap()
+            .expect("first encrypted step must submit");
+        release.store(fence.0, Ordering::Release);
+        let completion = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(completion.fence, fence);
+        assert_eq!(*local_trace.submitted.lock().unwrap(), vec![fence]);
+        assert_eq!(*peer1_trace.submitted.lock().unwrap(), vec![fence]);
+
+        let shutdown = coord.close();
+        assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+        let peer_shutdown = peer_handle.join().unwrap();
+        assert!(
+            peer_shutdown.drained && peer_shutdown.error.is_none(),
+            "{peer_shutdown:?}"
+        );
     }
 
     #[test]

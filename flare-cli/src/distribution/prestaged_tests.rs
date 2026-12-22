@@ -784,7 +784,8 @@ fn pinned_peer_requires_a_plan_after_local_verification() {
     let (mut progress, observed) = StartupProgress::observed();
     thread::scope(|scope| {
         let root = scope.spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let mut socket = ControlSocket(flare_helios::execution::RankStream::Tcp(socket));
             let join: Join = read(&mut socket).unwrap();
             assert_eq!(join.rank, 1);
             let verified = observed.snapshot().unwrap();

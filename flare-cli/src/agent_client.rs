@@ -116,6 +116,7 @@ impl Client {
             roce_hairpin: true,
             sleep: true,
             sparse_transfer: true,
+            rendezvous_auth: true,
         };
         let hello = exchange_hello(&mut session, &mine)?;
         if hello.kind != "node" {

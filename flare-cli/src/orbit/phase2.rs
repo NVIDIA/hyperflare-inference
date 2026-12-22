@@ -1130,17 +1130,27 @@ pub struct EphemeralTokenFile {
 
 impl EphemeralTokenFile {
     pub fn create(parent_dir: &Path, token: &[u8]) -> Result<Self, Failure> {
+        Self::create_named(
+            parent_dir,
+            token,
+            "prepare-token",
+            "preparation checkpoint token",
+        )
+    }
+
+    pub fn create_named(
+        parent_dir: &Path,
+        token: &[u8],
+        prefix: &str,
+        label: &str,
+    ) -> Result<Self, Failure> {
         if token.len() != 32 {
-            return Err(format!(
-                "preparation checkpoint token must be 32 bytes, got {}",
-                token.len()
-            )
-            .into());
+            return Err(format!("{label} must be 32 bytes, got {}", token.len()).into());
         }
         fs::create_dir_all(parent_dir)?;
         fs::set_permissions(parent_dir, fs::Permissions::from_mode(0o700))?;
         let suffix = hex(&random(16)?);
-        let path = parent_dir.join(format!("prepare-token-{suffix}.key"));
+        let path = parent_dir.join(format!("{prefix}-{suffix}.key"));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)

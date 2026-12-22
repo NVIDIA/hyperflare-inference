@@ -1170,6 +1170,14 @@ pub struct Run {
     #[arg(long, hide = true, value_name = "HOST:PORT", help_heading = "Multi-host options")]
     pub rendezvous: Option<String>,
 
+    /// Owner-only file containing the shared rendezvous authentication token (64 hex chars or >= 32 bytes).
+    #[arg(long, hide = true, value_name = "PATH", help_heading = "Multi-host options")]
+    pub rendezvous_token_file: Option<PathBuf>,
+
+    /// Expected SHA-256 hex digest of the core's signed envelope.
+    #[arg(long, hide = true, value_name = "SHA256", help_heading = "Multi-host options")]
+    pub expected_envelope: Option<String>,
+
     /// This host's rank of a multi-host core.
     #[arg(long, hide = true, value_name = "N", help_heading = "Multi-host options")]
     pub rank: Option<usize>,
@@ -1650,6 +1658,8 @@ impl Run {
             roce_proxy: false,
             roce_hairpin: false,
             rendezvous: None,
+            rendezvous_token_file: None,
+            expected_envelope: None,
             rank: None,
             hosts: Vec::new(),
             agents_file: None,
@@ -1889,10 +1899,41 @@ pub(crate) fn parse_background_batch_bytes(value: &str) -> Result<usize, String>
     flare_helios::offload::validate_background_batch_bytes(bytes).map_err(|e| e.to_string())
 }
 
+/// Parse a 64-character hex SHA-256 signed-envelope digest.
+pub(crate) fn parse_expected_envelope(hex_str: &str) -> Result<[u8; 32], String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 || !trimmed.is_ascii() {
+        return Err(
+            "invalid --expected-envelope SHA-256 hex digest: expected 64 hex characters".into(),
+        );
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        let hi = (chunk[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid --expected-envelope SHA-256 hex digest: invalid hex".to_string())?;
+        let lo = (chunk[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid --expected-envelope SHA-256 hex digest: invalid hex".to_string())?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn parse_expected_envelope_accepts_valid_sha256_and_rejects_malformed() {
+        let parsed = parse_expected_envelope(&format!("  {}  ", "aB".repeat(32))).unwrap();
+        assert_eq!(parsed, [0xabu8; 32]);
+        assert!(parse_expected_envelope("").is_err());
+        assert!(parse_expected_envelope(&"a".repeat(63)).is_err());
+        assert!(parse_expected_envelope(&"a".repeat(65)).is_err());
+        assert!(parse_expected_envelope(&format!("{}zz", "00".repeat(31))).is_err());
+    }
 
     #[test]
     fn prestaged_requires_manual_rank_core_and_rendezvous() {

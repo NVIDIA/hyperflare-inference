@@ -244,6 +244,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if args.rank.is_some()
         || args.rendezvous.is_some()
+        || args.rendezvous_token_file.is_some()
         || !args.hosts.is_empty()
         || args.roce_ring
         || args.roce_chain
@@ -282,6 +283,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         if !args.hosts.is_empty() {
             return Err("--hosts applies only to rank zero".into());
         }
+        if args.rendezvous_token_file.is_none() {
+            eprintln!(
+                "warning: multi-host serving rendezvous is unauthenticated; pass --rendezvous-token-file or launch via Orbit"
+            );
+        }
         let received = distribution::peer(&mut args, &mut progress).map_err(|e| e.to_string())?;
         configuration
             .apply_model(&mut args.serving, None, &received.authorized.model_names()?)
@@ -291,6 +297,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     } else {
         let (root, authorized, publisher, lease, rank0_capability, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        if let Some(expected_hex) = args.expected_envelope.as_deref() {
+            let expected = cli::parse_expected_envelope(expected_hex)?;
+            if authorized.envelope_digest() != expected {
+                return Err("loaded core signed envelope differs from --expected-envelope".into());
+            }
+        }
         validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
         configuration
             .apply_model(
@@ -342,6 +354,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             }
         }
         if !args.hosts.is_empty() {
+            validate_hosts_and_token_file(&args)?;
             launched = Some(
                 launch::Peers::start(&mut args, &authorized, &publisher, &root)
                     .map_err(|e| e.to_string())?,
@@ -353,6 +366,22 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         ) {
             (Some(_), Some(_)) => {
                 args.rank = Some(0);
+                let token = if let Some(peers) = launched.as_ref() {
+                    peers.rendezvous_token().copied()
+                } else {
+                    match args.rendezvous_token_file.as_deref() {
+                        Some(path) => Some(
+                            distribution::load_rendezvous_token(path)
+                                .map_err(|e| e.to_string())?,
+                        ),
+                        None => {
+                            eprintln!(
+                                "warning: multi-host serving rendezvous is unauthenticated; pass --rendezvous-token-file or launch via Orbit"
+                            );
+                            None
+                        }
+                    }
+                };
                 let (authorized, membership, effective_shape) = distribution::root(
                     authorized,
                     &publisher,
@@ -360,6 +389,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     &args,
                     &progress,
                     rank0_capability,
+                    token.as_ref(),
                 )
                 .map_err(|e| e.to_string())?;
                 apply_resolved_roce_shape(&mut args, effective_shape);
@@ -377,6 +407,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                         "--roce-ring and --roce-chain require a multi-host core".into(),
                     );
                 }
+                validate_single_host_flags(&args)?;
                 (authorized, None)
             }
         };
@@ -389,6 +420,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     ) = {
         let (_, authorized, _, lease, _, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        if let Some(expected_hex) = args.expected_envelope.as_deref() {
+            let expected = cli::parse_expected_envelope(expected_hex)?;
+            if authorized.envelope_digest() != expected {
+                return Err("loaded core signed envelope differs from --expected-envelope".into());
+            }
+        }
         validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
         configuration
             .apply_model(
@@ -1948,4 +1985,60 @@ mod tests {
             ]
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosts_cannot_be_combined_with_rendezvous_token_file() {
+        use clap::Parser;
+
+        let make = |argv: &[&str]| match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let both = make(&[
+            "flare",
+            "run",
+            "m.safetensors",
+            "--hosts",
+            "peer1",
+            "--rendezvous-token-file",
+            "/tmp/rv.key",
+        ]);
+        let err = super::validate_hosts_and_token_file(&both).unwrap_err();
+        assert!(err.contains("--rendezvous-token-file"), "{err}");
+        assert!(
+            super::validate_hosts_and_token_file(&make(&["flare", "run", "m.safetensors", "--hosts", "peer1"]))
+                .is_ok()
+        );
+        let token_only = make(&[
+            "flare",
+            "run",
+            "m.safetensors",
+            "--rendezvous-token-file",
+            "/tmp/rv.key",
+        ]);
+        assert!(super::validate_hosts_and_token_file(&token_only).is_ok());
+        let single_err = super::validate_single_host_flags(&token_only).unwrap_err();
+        assert!(single_err.contains("multi-host core"), "{single_err}");
+        assert!(super::validate_single_host_flags(&make(&["flare", "run", "m.safetensors"])).is_ok());
+    }
+}
+
+#[cfg(unix)]
+fn validate_hosts_and_token_file(args: &cli::Run) -> Result<(), String> {
+    if !args.hosts.is_empty() && args.rendezvous_token_file.is_some() {
+        return Err(
+            "--rendezvous-token-file cannot be combined with --hosts; Orbit provisions an ephemeral token automatically"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_single_host_flags(args: &cli::Run) -> Result<(), String> {
+    if args.rendezvous_token_file.is_some() {
+        return Err("--rendezvous-token-file requires a multi-host core".into());
+    }
+    Ok(())
 }

@@ -550,7 +550,7 @@ fn multi_host_repository_launch_reaches_every_rank_start() {
         Some("owner")
     );
     let rendezvous0 = flag_value(argv0, "--rendezvous").expect("rank 0 rendezvous");
-    assert!(rendezvous0.starts_with("0.0.0.0:"), "{rendezvous0}");
+    assert!(!rendezvous0.starts_with("0.0.0.0:"), "{rendezvous0}");
 
     // In Orbit multi-host serving launches, peer ranks (`rank > 0` without
     // prestaging) intentionally omit a positional core path and receive their
@@ -573,7 +573,7 @@ fn multi_host_repository_launch_reaches_every_rank_start() {
         Some("owner")
     );
     let rendezvous1 = flag_value(argv1, "--rendezvous").expect("rank 1 rendezvous");
-    assert!(rendezvous1.ends_with(&rendezvous0["0.0.0.0".len()..]));
+    assert_eq!(rendezvous0, rendezvous1);
 
     let group0 = wait_for_group_exit(&zero, "cluster");
     let group1 = wait_for_group_exit(&one, "cluster");
@@ -834,6 +834,7 @@ fn controller_rejects_relative_and_parent_traversal_download_replies() {
                     roce_hairpin: false,
                     sleep: false,
                     sparse_transfer: false,
+                    rendezvous_auth: false,
                 };
                 exchange_hello(&mut session, &hello).unwrap();
                 let (tag, len) = session.read_header().unwrap();
