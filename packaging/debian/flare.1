@@ -14,6 +14,13 @@ and tensor-parallel size are required for serving.
 .B run
 Serve a local core, or download and serve a prepared core from Hugging Face.
 .TP
+.B start
+Launch an installed coding client with temporary provider settings.
+Run \fBflare start opencode\fR to connect to an existing local server.
+Closing OpenCode leaves that server running. Add
+.BI "\-\-model " CORE
+to serve a private core until the client exits.
+.TP
 .B download
 Download a prepared core from the hardware's Hugging Face revision.
 .TP

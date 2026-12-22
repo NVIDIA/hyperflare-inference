@@ -60,7 +60,7 @@ offline without importing PyTorch, probing GPUs, or reading `config.toml`.
 
 See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
-- Serving & diagnostics: `run`, `download`, `inspect`, `doctor`, `parallax`
+- Serving & diagnostics: `run`, `start`, `download`, `inspect`, `doctor`, `parallax`
   (alias `worker`).
 - Coding agent (Linux only; non-Linux platforms reject it): `code` (interactive
   TUI) and `code exec` (single non-interactive turn). Requires unprivileged
@@ -99,6 +99,79 @@ warned and dropped on load/apply.
 parallel fabric TCP streams per destination file on `orbit push`/`orbit run`
 (`flare-cli/src/orbit/controller.rs` also forwards it to serving ranks) and per
 peer on `flare run` / multi-host `ignition export`.
+
+### Coding client sessions
+
+`flare start AGENT [--model CORE] [OPTIONS] [-- CLIENT_ARGS...]` launches
+an installed client from the project directory. Omit `--model` to use a
+running local server. Supply `--model` to serve a core for one client session.
+
+```sh
+flare start opencode
+flare start codex --port 8100 --api-key-file /path/to/key
+flare start opencode --model local-inference-lab/Qwen3.8-Flash-Next-FLARE --gpus 0
+flare start codex --model /data/models/model.safetensors --reasoning-effort high
+flare start claude --model /data/models/model.safetensors -- -p "Summarize this project"
+flare start dsh --model /data/models/model.safetensors -- headless "Explain the build"
+```
+
+**Running server.** Flare connects over loopback using `--port`, then
+`server.port`, then 8000. It uses the configured loopback address or the
+loopback address for the configured IP family. If authentication is required,
+set either `server.api_key_file` or `server.api_key`. Passing `--api-key-file`
+overrides either setting. Only use a trusted listener and client with a
+serving key. Loading options such as `--gpus` require `--model`.
+If discovery fails, Flare exits without launching the client. Closing the
+client leaves the existing server running.
+
+**Private server.** With `--model`, the command shares core resolution,
+publisher approval, GPU selection, and memory and cache options with
+`flare run`. Supply a prepared core path, cached `MODEL[@VERSION]`, or a
+Hugging Face repository of Flare cores. Each private server uses
+`127.0.0.1`, the alias `flare`, and a fresh API key. The OS assigns a free
+port unless `--port N` selects one. The client takes the dashboard's place.
+
+**Model discovery.** Both modes read one model card from `GET /v1/models`
+and send its served ID to `POST /api/show`. The card supplies the shared
+prompt and output limit (`max_model_len`) and the input and output types
+under `architecture`. The second response supplies tool and thinking
+capabilities. For older cards, its context length, vision and completion
+flags fill in missing fields. Flare rejects a change of model ID, an invalid
+context length or a model that cannot accept and produce text.
+
+| Agent | Executable and session settings | Request flags |
+| --- | --- | --- |
+| `opencode` | OpenCode 2 runs with `--standalone` and an inline provider for the main and small models | All |
+| `claude` | Claude Code uses the Messages endpoint via child process settings | All |
+| `codex` | Codex uses a temporary home under `~/.cache/flare` with a model catalog and Responses provider | `--reasoning-effort` through `xhigh` |
+| `vscode` | `code --wait` opens an isolated window. Select Flare in the Chat model picker | `--temp`, `--top-p` |
+| `dsh` | DeepSeek Harness loads a provider patch for the web profile by default. Pass `-- headless PROMPT` for one task | `--reasoning-effort` |
+| `hermes` | Hermes uses a named OpenAI-compatible provider in a temporary home | All |
+| `openclaw` | OpenClaw uses temporary state and configuration. With no client arguments it runs `tui --local` | All |
+| `pi` | Pi loads a temporary provider catalog from its session agent directory | All |
+
+The request flags are `--temp` (alias `--temperature`), `--top-p`, `--top-k`,
+`--min-p`, and `--reasoning-effort`. Flare passes explicit values to the
+client. OpenCode advertises adjustable temperature when the card declares
+a nonempty range with distinct bounds. The launcher leaves sampling
+defaults and the server's thinking token budget out of the request body.
+[Core sampling bounds and reasoning semantics](api.md#reasoning-sampling-and-usage)
+still apply. Clients with a fixed output budget receive a quarter of the
+context, capped at 32,768 tokens. Arguments after `--` go to the client
+as separate arguments and may override its settings.
+
+Hermes can start a separate gateway for the session. Flare gives it a private
+lock directory and sets its idle timeout to two seconds. After the client
+exits, Flare waits up to ten seconds for the gateway to release its PID file
+before removing the temporary home. A gateway that stays busy past that
+deadline causes a shutdown error.
+
+Flare sets provider variables only on the child process. It removes temporary
+settings and any history stored in those temporary directories on normal
+exit. Save work in the project directory. Clients may retain their own logs,
+history, or project settings elsewhere. On client failure or exit with
+`--model`, Flare closes the private server and checks that GPU work drained
+before returning the client status. A shutdown error takes precedence.
 
 ### GPU graph latency benchmark
 

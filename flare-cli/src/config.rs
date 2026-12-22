@@ -56,24 +56,28 @@ impl Configuration {
             .unwrap_or_else(|| crate::cache_support::hub_cache_default(home));
         match &mut cli.command {
             cli::Command::Run(run) => {
-                let matches = matches.subcommand_matches("run").expect("run matches");
-                if matches.value_source("host") != Some(ValueSource::CommandLine) {
-                    if let Some(host) = self.server.host {
+                let (command, matches) = matches.subcommand().expect("run or start matches");
+                // A client session always has its own loopback listener.
+                if command == "run" {
+                    if matches.value_source("host") != Some(ValueSource::CommandLine)
+                        && let Some(host) = self.server.host
+                    {
                         run.host = host;
                     }
-                }
-                if matches.value_source("port") != Some(ValueSource::CommandLine) {
-                    if let Some(port) = self.server.port {
+                    if matches.value_source("port") != Some(ValueSource::CommandLine)
+                        && let Some(port) = self.server.port
+                    {
                         run.port = port.get();
                     }
                 }
                 if self.server.advertise == Some(false) {
                     run.no_advertise = true;
                 }
-                if matches.value_source("scheduler_policy") != Some(ValueSource::CommandLine) {
-                    if let Some(policy) = self.scheduler_policy()? {
-                        run.scheduler_policy = policy.to_owned();
-                    }
+                if (command == "start"
+                    || matches.value_source("scheduler_policy") != Some(ValueSource::CommandLine))
+                    && let Some(policy) = self.scheduler_policy()?
+                {
+                    run.scheduler_policy = policy.to_owned();
                 }
                 if run.sleep_on_idle.is_none() {
                     if let Some(idle) = self.sleep_on_idle()? {
