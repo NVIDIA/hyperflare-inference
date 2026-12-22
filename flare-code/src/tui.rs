@@ -1549,14 +1549,22 @@ impl TuiState {
             .unwrap_or_default()
     }
 
+    fn latest_pending_worker_steer_id(&self) -> Option<u64> {
+        if !self.working {
+            return None;
+        }
+        self.active_steer
+            .as_ref()
+            .and_then(SteerChannel::latest_pending_for_active_workers)
+    }
+
     pub fn has_running_worker_fork(&self) -> bool {
         self.active_worker_fork_id.is_some()
     }
 
-    fn esc_action_hint(&self, pending_steers: &[PendingSteer]) -> &'static str {
+    fn esc_action_hint(&self) -> &'static str {
         if self.working && self.has_running_worker_fork() && !self.worker_terminated_active_fork {
-            let latest_pending = pending_steers.last().map(|s| s.id);
-            if let Some(steer_id) = latest_pending
+            if let Some(steer_id) = self.latest_pending_worker_steer_id()
                 && self.steer_interrupted_steer_id != Some(steer_id)
             {
                 return "Esc interrupt tool";
@@ -2394,7 +2402,9 @@ impl TuiState {
         let start = pending.len().saturating_sub(visible_count);
         let can_interrupt_tool = self.has_running_worker_fork()
             && !self.worker_terminated_active_fork
-            && pending.last().map(|s| s.id) != self.steer_interrupted_steer_id;
+            && self
+                .latest_pending_worker_steer_id()
+                .is_some_and(|id| self.steer_interrupted_steer_id != Some(id));
         for (offset, item) in pending[start..].iter().enumerate() {
             let is_last = start + offset + 1 == pending.len();
             let suffix = if is_last && can_interrupt_tool && area.width >= 96 {
@@ -2459,8 +2469,7 @@ impl TuiState {
 
         let prompt_color = if self.working { p.gold } else { p.cyan };
         if self.composer.is_empty() {
-            let pending_steers = self.pending_steers();
-            let esc_hint = self.esc_action_hint(&pending_steers);
+            let esc_hint = self.esc_action_hint();
             let placeholder = if self.working {
                 format!("Steer active turn… (Enter steer · /btw · {esc_hint})")
             } else {
@@ -2566,8 +2575,7 @@ impl TuiState {
                 format!("{spinner} Working… {secs}s{btw_tag}"),
                 Style::default().fg(p.cyan).add_modifier(Modifier::BOLD),
             ));
-            let pending_steers = self.pending_steers();
-            let esc_hint = self.esc_action_hint(&pending_steers);
+            let esc_hint = self.esc_action_hint();
             if area.width >= 106 {
                 right_spans.push(Span::styled(
                     format!(" · Enter steer · {esc_hint}"),
@@ -4921,10 +4929,11 @@ fn handle_key_event(
     }
 
     // Escape escalation:
-    // - While a main-turn worker fork is running with a pending steer: 1st Esc interrupts only the
-    //   running tool inside the worker so the pending steer is injected immediately while keeping
-    //   the worker and its CoW overlay alive; 2nd Esc (before steering again) terminates the
-    //   worker batch (atomic rollback) and hands control + steer back to the main thread.
+    // - While a main-turn worker fork is running with a steer pending for at least one active
+    //   worker: 1st Esc interrupts running tool(s) in the active worker batch that have not yet
+    //   consumed that steer so it is injected immediately while keeping the workers and their CoW
+    //   overlays alive; 2nd Esc (before steering again) terminates the worker batch (atomic
+    //   rollback) and hands control + steer back to the main thread.
     // - Otherwise: full atomic turn/btw abort back to the idle composer.
     if key.code == KeyCode::Esc {
         if state.working {
@@ -4932,7 +4941,7 @@ fn handle_key_event(
                 && let Some(steer) = &state.active_steer
                 && !state.worker_terminated_active_fork
             {
-                let latest_pending = steer.pending_undelivered().last().map(|s| s.id);
+                let latest_pending = steer.latest_pending_for_active_workers();
                 if let Some(steer_id) = latest_pending
                     && state.steer_interrupted_steer_id != Some(steer_id)
                 {
@@ -8250,6 +8259,108 @@ mod tests {
         );
         assert!(*cancel_rx.borrow());
         assert!(!should_quit);
+    }
+
+    #[test]
+    fn esc_in_parallel_batch_interrupts_blocked_worker_after_fast_sibling_consumes_steer() {
+        let mut state = sample_state();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut active_cancel = Some(cancel_tx);
+        let mut should_quit = false;
+
+        let steer = SteerChannel::new();
+        let w0_guard = steer.register_worker(0);
+        let w1_guard = steer.register_worker(0);
+        let mut w0_cursor = 0u64;
+        let mut w1_cursor = 0u64;
+
+        state.working = true;
+        state.active_steer = Some(steer.clone());
+        state.apply_agent_event(AgentEvent::ForkStarted {
+            fork_id: "fork-par".into(),
+            kind: ForkKind::Scout,
+            labels: vec!["scout 1: slow shell".into(), "scout 2: fast sibling".into()],
+            backend: "overlayfs".into(),
+        });
+
+        // Submit steer #1 while worker 0 is blocked in `shell` and worker 1 is streaming.
+        for ch in "skip slow check".chars() {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &cmd_tx,
+                &mut btw,
+                &mut active_cancel,
+                &mut should_quit,
+            );
+        }
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+
+        // Fast sibling (worker 1) immediately consumes steer #1, emptying `pending_undelivered()`.
+        assert_eq!(
+            w1_guard.take_for_worker(&mut w1_cursor),
+            vec![(1, "skip slow check".into())]
+        );
+        assert!(steer.pending_undelivered().is_empty());
+        assert_eq!(steer.pop_last_undelivered(), None);
+        assert_eq!(steer.latest_pending_for_active_workers(), Some(1));
+
+        // Hint must still advertise `Esc interrupt tool` while worker 0 has not consumed steer #1.
+        let screen_before_esc = render_screen(&mut state, 120, 30);
+        assert!(
+            screen_before_esc.contains("Esc interrupt tool"),
+            "expected Esc interrupt tool while worker 0 still has unread steer: {screen_before_esc}"
+        );
+
+        // 1st Esc must interrupt worker 0's tool rather than aborting the entire turn.
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert_eq!(steer.tool_interrupt_seq(), 1);
+        assert_eq!(steer.worker_terminate_seq(), 0);
+        assert!(
+            !*cancel_rx.borrow(),
+            "1st Esc must not abort the turn when a sibling worker still has an unread steer"
+        );
+
+        // Once worker 0 consumes steer #1, 2nd Esc escalates to stopping the worker batch.
+        assert_eq!(
+            w0_guard.take_for_worker(&mut w0_cursor),
+            vec![(1, "skip slow check".into())]
+        );
+        assert_eq!(steer.latest_pending_for_active_workers(), None);
+        let screen_after_first = render_screen(&mut state, 120, 30);
+        assert!(
+            screen_after_first.contains("Esc stop worker"),
+            "expected Esc stop worker after 1st Esc: {screen_after_first}"
+        );
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert_eq!(steer.worker_terminate_seq(), 1);
+        assert!(!*cancel_rx.borrow());
+        drop(w0_guard);
+        drop(w1_guard);
     }
 
     #[test]

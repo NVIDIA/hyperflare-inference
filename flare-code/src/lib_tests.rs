@@ -4264,6 +4264,43 @@ fn steer_channel_tracks_pending_recall_and_multi_consumer_cursors() {
     assert!(ch.pending_undelivered().is_empty());
 }
 
+#[test]
+fn steer_channel_tracks_active_workers_for_parallel_esc_and_termination() {
+    let ch = SteerChannel::new();
+    let baseline = ch.worker_terminate_seq();
+    assert!(!ch.terminated_since(baseline));
+
+    let w0 = ch.register_worker(0);
+    let w1 = ch.register_worker(0);
+    let mut c0 = 0u64;
+    let mut c1 = 0u64;
+    assert_eq!(ch.latest_pending_for_active_workers(), None);
+
+    let id1 = ch.push("pivot now".into());
+    assert_eq!(ch.latest_pending_for_active_workers(), Some(id1));
+
+    // Fast sibling consumes steer #1; global recall queue empties, but active-worker query still
+    // reports steer #1 while worker 0 has not consumed it.
+    assert_eq!(w1.take_for_worker(&mut c1), vec![(id1, "pivot now".into())]);
+    assert!(ch.pending_undelivered().is_empty());
+    assert_eq!(ch.latest_pending_for_active_workers(), Some(id1));
+
+    // Once worker 0 consumes steer #1, no active worker has an unread steer.
+    assert_eq!(w0.take_for_worker(&mut c0), vec![(id1, "pivot now".into())]);
+    assert_eq!(ch.latest_pending_for_active_workers(), None);
+
+    // Dropping a worker unregisters it so a second steer is gated only by remaining active workers.
+    let id2 = ch.push("second steer".into());
+    assert_eq!(w1.take_for_worker(&mut c1), vec![(id2, "second steer".into())]);
+    assert_eq!(ch.latest_pending_for_active_workers(), Some(id2));
+    drop(w0);
+    assert_eq!(ch.latest_pending_for_active_workers(), None);
+    drop(w1);
+
+    ch.terminate_active_workers();
+    assert!(ch.terminated_since(baseline));
+}
+
 #[tokio::test]
 async fn parallel_fanout_steer_broadcasts_to_all_workers_and_informs_trunk_on_return() {
     struct State {
@@ -7597,6 +7634,411 @@ async fn steer_esc_first_press_interrupts_worker_tool_preserves_overlay_and_seco
         !repo.path().join("rolled_back.txt").exists(),
         "terminated worker overlay must roll back atomically"
     );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn parallel_batch_esc_interrupts_blocked_shell_worker_after_fast_sibling_consumes_steer() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        slow_worker_round: usize,
+        fast_worker_round: usize,
+        saw_slow_worker_interrupted_and_steered: bool,
+        saw_fast_worker_shell_succeeded: bool,
+        appended_by_call_id: HashMap<String, String>,
+        fast_worker_streaming: Arc<tokio::sync::Notify>,
+    }
+
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _req: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 8,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 60)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 60)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let mut st = self.0.lock().unwrap();
+            let deleted = st.store.delete(&req.into_inner().continuation_id);
+            Ok(Response::new(DeleteContinuationResponse { deleted }))
+        }
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut stream = req.into_inner();
+            let mut call_id = String::new();
+            let mut chunks = String::new();
+            while let Ok(Some(msg)) = stream.message().await {
+                match msg.payload {
+                    Some(append_request::Payload::Header(h)) => call_id = h.tool_call_id,
+                    Some(append_request::Payload::Chunk(chunk)) => chunks.push_str(&chunk.text),
+                    None => {}
+                }
+            }
+            let mut st = self.0.lock().unwrap();
+            st.appended_by_call_id
+                .entry(call_id)
+                .or_default()
+                .push_str(&chunks);
+            let id = st.store.put("app");
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&id, "", 90)),
+                prompt_tokens: 90,
+                reused_tokens: 60,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(16);
+
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let is_worker = allowed_tools(&start).contains(&"finish");
+                let delta: String = start
+                    .delta_messages
+                    .iter()
+                    .flat_map(|m| m.parts.iter())
+                    .filter_map(|p| match p.part.as_ref()? {
+                        message_part::Part::Text(t) => Some(t.as_str()),
+                        message_part::Part::ToolResult(tr) => Some(tr.content.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                if !is_worker {
+                    let mut st = state.lock().unwrap();
+                    let step = st.trunk_round;
+                    st.trunk_round += 1;
+                    let id = st.store.put("t");
+                    drop(st);
+                    if step == 0 {
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![
+                                (
+                                    0,
+                                    "sc-slow",
+                                    "scout",
+                                    json!({"question": "SLOW_SHELL_WORKER"}).to_string(),
+                                ),
+                                (
+                                    1,
+                                    "sc-fast",
+                                    "scout",
+                                    json!({"question": "FAST_STREAM_WORKER"}).to_string(),
+                                ),
+                            ],
+                            120,
+                        );
+                    } else {
+                        send_text_turn(&tx, &id, "Both parallel workers handled the steer.", 140);
+                    }
+                    return;
+                }
+
+                if delta.contains("SLOW_SHELL_WORKER")
+                    || delta.contains("interrupted by user steering")
+                {
+                    let (step, id) = {
+                        let mut st = state.lock().unwrap();
+                        let s = st.slow_worker_round;
+                        st.slow_worker_round += 1;
+                        (s, st.store.put("ws"))
+                    };
+                    if step == 0 {
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "sh-slow-blocked",
+                                "shell",
+                                json!({
+                                    "command": "echo slow-started && sleep 30",
+                                    "cwd": ".",
+                                    "timeout_seconds": 30
+                                })
+                                .to_string(),
+                            )],
+                            125,
+                        );
+                    } else {
+                        assert!(
+                            delta.contains("interrupted by user steering")
+                                && delta.contains("slow-started")
+                                && delta.contains("Focus only on fast checks"),
+                            "slow worker must receive interrupted tool result and steer: {delta}"
+                        );
+                        state
+                            .lock()
+                            .unwrap()
+                            .saw_slow_worker_interrupted_and_steered = true;
+                        send_finish_turn(
+                            &tx,
+                            &id,
+                            json!({
+                                "success": true,
+                                "summary": "Slow worker pivoted after tool interrupt.",
+                                "pins": []
+                            }),
+                            135,
+                        );
+                    }
+                } else {
+                    let (step, id, streaming_notify) = {
+                        let mut st = state.lock().unwrap();
+                        let s = st.fast_worker_round;
+                        st.fast_worker_round += 1;
+                        (s, st.store.put("wf"), st.fast_worker_streaming.clone())
+                    };
+                    match step {
+                        0 => {
+                            // Hold stream open so the steer wakes this worker first via
+                            // `wait_for_steer` while the slow sibling is blocked inside `shell`.
+                            streaming_notify.notify_one();
+                            let _ = tx
+                                .send(Ok(SessionServerEvent {
+                                    sequence: 1,
+                                    event: Some(session_server_event::Event::Started(
+                                        TurnStarted {
+                                            turn_id: "fast-worker-hold".into(),
+                                            prompt_tokens: 100,
+                                            reused_tokens: 80,
+                                            speculative_grammar_active: true,
+                                            parent_prefix_tokens: 80,
+                                        },
+                                    )),
+                                }))
+                                .await;
+                            // Wait until client cancels this stream on steer arrival.
+                            while let Ok(Some(_)) = inbound.message().await {}
+                        }
+                        1 => {
+                            // Fast sibling has already consumed the steer; now run a quick shell
+                            // command and confirm the batch's `Esc` interrupt for the slow sibling
+                            // does not spuriously kill this worker's shell.
+                            assert!(
+                                delta.contains("Focus only on fast checks"),
+                                "fast sibling must receive steer: {delta}"
+                            );
+                            send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "sh-fast-ok",
+                                    "shell",
+                                    json!({
+                                        "command": "sleep 0.15 && echo fast-sibling-ok",
+                                        "cwd": ".",
+                                        "timeout_seconds": 10
+                                    })
+                                    .to_string(),
+                                )],
+                                130,
+                            );
+                        }
+                        _ => {
+                            // Single-shell success advances the continuation via `Append`, leaving
+                            // `delta` empty on the follow-up turn; verify the appended output
+                            // succeeded with zero spurious interruption.
+                            let mut st = state.lock().unwrap();
+                            assert!(
+                                delta.is_empty(),
+                                "succeeded single-shell should advance via Append with empty delta: {delta}"
+                            );
+                            let fast_appended = st
+                                .appended_by_call_id
+                                .get("sh-fast-ok")
+                                .cloned()
+                                .unwrap_or_default();
+                            assert!(
+                                fast_appended.contains("fast-sibling-ok")
+                                    && fast_appended.contains("[exit code: 0]")
+                                    && !fast_appended.contains("interrupted by user steering"),
+                                "fast sibling shell must succeed without spurious interrupt: {fast_appended}"
+                            );
+                            st.saw_fast_worker_shell_succeeded = true;
+                            drop(st);
+                            send_finish_turn(
+                                &tx,
+                                &id,
+                                json!({
+                                    "success": true,
+                                    "summary": "Fast sibling completed undisturbed.",
+                                    "pins": []
+                                }),
+                                138,
+                            );
+                        }
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let fast_streaming = Arc::new(tokio::sync::Notify::new());
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(32),
+        trunk_round: 0,
+        slow_worker_round: 0,
+        fast_worker_round: 0,
+        saw_slow_worker_interrupted_and_steered: false,
+        saw_fast_worker_shell_succeeded: false,
+        appended_by_call_id: HashMap::new(),
+        fast_worker_streaming: fast_streaming.clone(),
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let steer = SteerChannel::new();
+    let steer_push = steer.clone();
+    let steer_esc = steer.clone();
+    let slow_shell_started = Arc::new(tokio::sync::Notify::new());
+    let slow_shell_started_cb = slow_shell_started.clone();
+
+    let driver = tokio::spawn(async move {
+        // Wait until both the fast worker is streaming and the slow worker is running `shell`.
+        fast_streaming.notified().await;
+        slow_shell_started.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        steer_push.push("Focus only on fast checks".into());
+    });
+
+    let mut saw_fast_worker_steered = false;
+    let mut saw_pending_for_active_after_fast_consumed = false;
+    let mut saw_fast_shell_card_ok = false;
+    let started = std::time::Instant::now();
+    let res = session
+        .run_turn_steerable(
+            "Run parallel scouts",
+            AnswerFormat::None,
+            cancel_rx,
+            Some(steer),
+            |ev| match ev {
+                AgentEvent::WorkerToolCall { call_id, .. } if call_id == "sh-slow-blocked" => {
+                    slow_shell_started_cb.notify_one();
+                }
+                AgentEvent::WorkerToolResult { card, .. } if card.call_id == "sh-fast-ok" => {
+                    assert!(
+                        !card.is_error && card.content.contains("fast-sibling-ok"),
+                        "fast sibling shell card must succeed: {} | {}",
+                        card.summary,
+                        card.content
+                    );
+                    saw_fast_shell_card_ok = true;
+                }
+                AgentEvent::WorkerSteered {
+                    worker_index: 1,
+                    steer_id,
+                    ..
+                } => {
+                    saw_fast_worker_steered = true;
+                    // Fast sibling (worker 1) has already consumed the steer so
+                    // `pending_undelivered()` is empty, yet `latest_pending_for_active_workers()`
+                    // must still report `steer_id` so 1st `Esc` interrupts worker 0 instead of
+                    // aborting the entire turn.
+                    assert!(steer_esc.pending_undelivered().is_empty());
+                    assert_eq!(
+                        steer_esc.latest_pending_for_active_workers(),
+                        Some(steer_id)
+                    );
+                    saw_pending_for_active_after_fast_consumed = true;
+                    let s = steer_esc.clone();
+                    tokio::spawn(async move {
+                        // Give worker 1 a moment to enter its own `shell` call, then press Esc.
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        s.interrupt_active_tools();
+                    });
+                }
+                _ => {}
+            },
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    driver.await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "Esc must interrupt the blocked worker promptly"
+    );
+    assert!(!res.cancelled);
+    assert_eq!(res.text, "Both parallel workers handled the steer.");
+    assert!(saw_fast_worker_steered);
+    assert!(saw_pending_for_active_after_fast_consumed);
+    assert!(saw_fast_shell_card_ok);
+    let st = state.lock().unwrap();
+    assert!(st.saw_slow_worker_interrupted_and_steered);
+    assert!(st.saw_fast_worker_shell_succeeded);
+    drop(st);
 
     server_task.abort();
 }

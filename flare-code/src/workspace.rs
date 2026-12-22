@@ -963,9 +963,10 @@ pub struct OverlayfsBackend;
 
 #[cfg(target_os = "linux")]
 impl OverlayfsBackend {
-    /// Verifies that `unshare --user --map-root-user --mount` can mount `overlay` with
-    /// `userxattr` over `repo_root` using `std::env::temp_dir()`. Returns the failure reason on
-    /// `Err` so callers can report why workspace isolation is unavailable.
+    /// Verifies that `unshare --user --map-root-user --mount --pid --fork --kill-child=SIGKILL`
+    /// (util-linux >= 2.32) can mount `overlay` (`flare-code-ov`) with `userxattr` over
+    /// `repo_root` using `std::env::temp_dir()`. Returns the failure reason on `Err` so callers
+    /// can report why workspace isolation is unavailable.
     pub fn is_available_for(repo_root: &Path) -> Result<(), String> {
         let canonical = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
         let Some(root_str) = canonical.to_str() else {
@@ -1022,7 +1023,7 @@ impl OverlayfsBackend {
                 Ok(output) if output.status.success() => {}
                 Ok(output) => {
                     failure = Some(format!(
-                        "unshare --user --map-root-user --mount overlayfs probe failed ({}): {}",
+                        "unshare --user --map-root-user --mount --pid --fork --kill-child=SIGKILL overlayfs probe failed ({}): {}",
                         output.status,
                         String::from_utf8_lossy(&output.stderr).trim()
                     ));

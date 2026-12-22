@@ -209,27 +209,29 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   `transcript_fallback` instead of reusing a stale server prefix.
 - **Copy-on-write workspace isolation:** `flare-code/src/workspace.rs` isolates
   every worker fork with `OverlayfsBackend` (rootless
-  `unshare --user --map-root-user --mount` mounting `overlay` with `userxattr`
-  and bind-mounting the merged view directly over `repo_root` inside the
-  private mount namespace), preventing absolute-path reads or writes inside
-  `shell` from reaching the live repository. `lowerdir` and `target/` are
-  shared read-only while writes land in a per-worker `upperdir` that is
-  discarded unless the worker's changes are promoted, handling whiteouts and
-  `user.overlay.opaque` directory recreation. When a single `modify` worker
-  succeeds, its accepted CoW overlay is applied to `repo_root` as-is
-  (preserving build caches, `.git/` operations, `.gitignore`d config or build
-  outputs, symlinks, empty directories, deletions, Unix permissions, and
+  `unshare --user --map-root-user --mount --pid --fork --kill-child=SIGKILL`
+  mounting `overlay` under source label `flare-code-ov` with `userxattr`,
+  mounting `/proc` best-effort inside the private PID namespace, and
+  bind-mounting the merged view directly over `repo_root` inside the private
+  mount namespace), preventing absolute-path reads or writes inside `shell`
+  from reaching the live repository and reaping backgrounded or timed-out
+  descendants on exit so they cannot pin the overlay mount. `lowerdir` and
+  `target/` are shared read-only while writes land in a per-worker `upperdir`
+  that is discarded unless the worker's changes are promoted, handling
+  whiteouts and `user.overlay.opaque` directory recreation. When a single
+  `modify` worker succeeds, its accepted CoW overlay is applied to `repo_root`
+  as-is (preserving build caches, `.git/` operations, `.gitignore`d config or
+  build outputs, symlinks, empty directories, deletions, Unix permissions, and
   modification timestamps so incremental build systems keep mtime ordering,
   while keeping the reported `WorkspaceDiff` filtered to non-ignored files).
   When multiple parallel `modify` workers succeed, eligible non-ignored source
   files are 3-way merged (preserving Unix file permissions) while gitignored
   files, `.git/`, and build caches are discarded (emitting an explicit warning
   if any worker modified `.git/`). Failed or cancelled workers roll back
-  atomically with zero host writes.
-  Workspace selection fails closed
-  with the probe's reason when unprivileged user namespaces, `overlayfs` with
-  `userxattr`, or namespace bind mounts are unavailable. The crate compiles
-  only for Linux.
+  atomically with zero host writes. Workspace selection fails closed with the
+  probe's reason when unprivileged user namespaces, `unshare --kill-child`
+  (util-linux >= 2.32), `overlayfs` with `userxattr`, or namespace bind mounts
+  are unavailable. The crate compiles only for Linux.
 - **Fail-closed safety screening:** Every `shell` command and out-of-repo file
   operation is screened by local `POST /v1/systemone` (`safe_prob >= 0.85`
   auto-runs; fails closed to a serialized interactive approval prompt when
@@ -301,15 +303,18 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   boundary while skipping unstarted calls in the same tool batch—and when
   workers return, the trunk also receives the user's steer framed with notice
   that the active worker(s) were steered partway through and may or may not
-  have fully addressed it. While a worker is running with a pending steer,
-  pressing `Esc` once interrupts the running tool inside the worker (killing
-  its PTY process group, failing the tool call with any partial output, and
-  injecting the pending steer while preserving the worker's CoW overlay and KV
-  prefix); pressing `Esc` a second time before steering again terminates the
-  active worker batch (dropping uncommitted CoW overlays atomically) and
-  returns an error tool result plus the steer to the main thread so it can
-  pivot, and submitting another steer resets the `Esc` escalation back to a
-  tool interrupt. Pressing `Esc` on the main thread (or with no pending steer
+  have fully addressed it. While a worker batch is running with a steer pending
+  for at least one active worker, pressing `Esc` once interrupts running PTY
+  tool(s) in workers that have not yet consumed that steer (killing each
+  affected PTY process group, failing the tool call with any partial output,
+  and injecting the pending steer while preserving the worker's CoW overlay and
+  KV prefix, without failing commands that already exited during post-exit PTY
+  drain or interrupting sibling workers that already received the steer);
+  pressing `Esc` a second time before steering again terminates the active
+  worker batch (dropping uncommitted CoW overlays atomically) and returns an
+  error tool result plus the steer to the main thread so it can pivot, and
+  submitting another steer resets the `Esc` escalation back to a tool
+  interrupt. Pressing `Esc` on the main thread (or with no pending steer
   interrupt active) performs an atomic transactional abort: active streams and
   PTY process groups are cancelled, all uncommitted CoW overlays in the active
   batch are dropped without merging or promoting any edits, and any undelivered

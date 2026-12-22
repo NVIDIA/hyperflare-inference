@@ -43,7 +43,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 pub use crate::{
     orchestrator::{ForkKind, ScoutResult, WorkerReturn},
     session_store::TurnCheckpoint,
-    tools::{CodePin, HydratedImagePin, HydratedPin, ImagePin},
+    tools::{
+        CodePin, HydratedImagePin, HydratedPin, ImagePin, ToolInterruptHook, ToolInterruptSignal,
+    },
     workspace::{
         BackendKind, BranchWorkspace, ConflictSpan, FileChangeKind, MergeConflict, MergeOutcome,
         WorkspaceBackend, WorkspaceDiff, WorkspaceError, WorkspaceFileChange,
@@ -416,12 +418,38 @@ struct TrunkSteer {
     delivered_to_workers: bool,
 }
 
+struct SteerState {
+    entries: Vec<SteerEntry>,
+    next_worker_token: u64,
+    active_workers: HashMap<u64, u64>,
+}
+
 struct SteerChannelInner {
     next_id: AtomicU64,
-    entries: StdMutex<Vec<SteerEntry>>,
+    state: StdMutex<SteerState>,
     notify: Notify,
-    tool_interrupt_tx: watch::Sender<u64>,
+    tool_interrupt_tx: watch::Sender<ToolInterruptSignal>,
     worker_terminate_tx: watch::Sender<u64>,
+}
+
+/// RAII registration tracking one active worker's consumed steer cursor on a [`SteerChannel`].
+pub(crate) struct WorkerSteerGuard {
+    channel: SteerChannel,
+    token: u64,
+}
+
+impl WorkerSteerGuard {
+    pub(crate) fn take_for_worker(&self, cursor: &mut u64) -> Vec<(u64, String)> {
+        self.channel
+            .take_for_registered_worker(Some(self.token), cursor)
+    }
+}
+
+impl Drop for WorkerSteerGuard {
+    fn drop(&mut self) {
+        let mut state = self.channel.inner.state.lock().unwrap();
+        state.active_workers.remove(&self.token);
+    }
 }
 
 /// Shared broadcast channel for mid-turn steering across the trunk and all active forked workers.
@@ -443,12 +471,16 @@ impl Default for SteerChannel {
 
 impl SteerChannel {
     pub fn new() -> Self {
-        let (tool_interrupt_tx, _) = watch::channel(0u64);
+        let (tool_interrupt_tx, _) = watch::channel(ToolInterruptSignal::default());
         let (worker_terminate_tx, _) = watch::channel(0u64);
         Self {
             inner: Arc::new(SteerChannelInner {
                 next_id: AtomicU64::new(1),
-                entries: StdMutex::new(Vec::new()),
+                state: StdMutex::new(SteerState {
+                    entries: Vec::new(),
+                    next_worker_token: 0,
+                    active_workers: HashMap::new(),
+                }),
                 notify: Notify::new(),
                 tool_interrupt_tx,
                 worker_terminate_tx,
@@ -456,24 +488,35 @@ impl SteerChannel {
         }
     }
 
-    /// Signals active workers to interrupt their currently running tool call so pending steers
-    /// can be injected immediately without terminating the worker or discarding its overlay.
+    /// Signals active workers that have not yet consumed the latest pending steer to interrupt
+    /// their currently running tool call so pending steers can be injected immediately without
+    /// terminating the worker or discarding its overlay.
     pub fn interrupt_active_tools(&self) -> u64 {
+        let target_steer_id = {
+            let state = self.inner.state.lock().unwrap();
+            state
+                .entries
+                .iter()
+                .rev()
+                .find(|e| !e.trunk_delivered)
+                .map_or(0, |e| e.id)
+        };
         let mut next = 0u64;
-        self.inner.tool_interrupt_tx.send_modify(|seq| {
-            *seq = seq.saturating_add(1);
-            next = *seq;
+        self.inner.tool_interrupt_tx.send_modify(|sig| {
+            sig.seq = sig.seq.saturating_add(1);
+            sig.target_steer_id = target_steer_id;
+            next = sig.seq;
         });
         next
     }
 
     /// Returns the current monotonic tool-interrupt generation.
     pub fn tool_interrupt_seq(&self) -> u64 {
-        *self.inner.tool_interrupt_tx.borrow()
+        self.inner.tool_interrupt_tx.borrow().seq
     }
 
-    /// Subscribes to tool-interrupt generation updates.
-    pub fn subscribe_tool_interrupt(&self) -> watch::Receiver<u64> {
+    /// Subscribes to tool-interrupt signal updates.
+    pub fn subscribe_tool_interrupt(&self) -> watch::Receiver<ToolInterruptSignal> {
         self.inner.tool_interrupt_tx.subscribe()
     }
 
@@ -493,6 +536,11 @@ impl SteerChannel {
         *self.inner.worker_terminate_tx.borrow()
     }
 
+    /// Returns `true` when a worker-termination signal has been emitted since `baseline`.
+    pub fn terminated_since(&self, baseline: u64) -> bool {
+        self.worker_terminate_seq() > baseline
+    }
+
     /// Subscribes to worker-termination generation updates.
     pub fn subscribe_worker_terminate(&self) -> watch::Receiver<u64> {
         self.inner.worker_terminate_tx.subscribe()
@@ -507,12 +555,23 @@ impl SteerChannel {
         }
     }
 
+    pub(crate) fn register_worker(&self, initial_cursor: u64) -> WorkerSteerGuard {
+        let mut state = self.inner.state.lock().unwrap();
+        state.next_worker_token = state.next_worker_token.saturating_add(1);
+        let token = state.next_worker_token;
+        state.active_workers.insert(token, initial_cursor);
+        WorkerSteerGuard {
+            channel: self.clone(),
+            token,
+        }
+    }
+
     /// Enqueues a new steer message and wakes all waiting streams.
     pub fn push(&self, text: String) -> u64 {
         let id = self.inner.next_id.fetch_add(1, Ordering::AcqRel);
         {
-            let mut guard = self.inner.entries.lock().unwrap();
-            guard.push(SteerEntry {
+            let mut state = self.inner.state.lock().unwrap();
+            state.entries.push(SteerEntry {
                 id,
                 text,
                 worker_deliveries: 0,
@@ -525,8 +584,9 @@ impl SteerChannel {
 
     /// Returns undelivered steer messages (not yet consumed by any worker or the trunk).
     pub fn pending_undelivered(&self) -> Vec<PendingSteer> {
-        let guard = self.inner.entries.lock().unwrap();
-        guard
+        let state = self.inner.state.lock().unwrap();
+        state
+            .entries
             .iter()
             .filter(|e| e.worker_deliveries == 0 && !e.trunk_delivered)
             .map(|e| PendingSteer {
@@ -536,20 +596,46 @@ impl SteerChannel {
             .collect()
     }
 
+    /// Returns the latest steer ID not yet consumed by every active worker.
+    ///
+    /// When active workers are registered, any non-trunk-delivered steer newer than the slowest
+    /// active worker's cursor remains pending for tool-interrupt `Esc` escalation even if a
+    /// faster sibling worker has already consumed it. When no workers are registered, this falls
+    /// back to the latest globally undelivered steer.
+    pub fn latest_pending_for_active_workers(&self) -> Option<u64> {
+        let state = self.inner.state.lock().unwrap();
+        if let Some(min_cursor) = state.active_workers.values().copied().min() {
+            state
+                .entries
+                .iter()
+                .rev()
+                .find(|e| !e.trunk_delivered && e.id > min_cursor)
+                .map(|e| e.id)
+        } else {
+            state
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.worker_deliveries == 0 && !e.trunk_delivered)
+                .map(|e| e.id)
+        }
+    }
+
     /// Pops the most recent steer message if neither the trunk nor any worker has consumed it yet.
     pub fn pop_last_undelivered(&self) -> Option<String> {
-        let mut guard = self.inner.entries.lock().unwrap();
-        let idx = guard
+        let mut state = self.inner.state.lock().unwrap();
+        let idx = state
+            .entries
             .iter()
             .rposition(|e| e.worker_deliveries == 0 && !e.trunk_delivered)?;
-        Some(guard.remove(idx).text)
+        Some(state.entries.remove(idx).text)
     }
 
     /// Removes and returns all undelivered steer messages in submission order (used on `Esc` abort).
     pub fn clear_undelivered(&self) -> Vec<String> {
-        let mut guard = self.inner.entries.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         let mut removed = Vec::new();
-        guard.retain(|e| {
+        state.entries.retain(|e| {
             if e.worker_deliveries == 0 && !e.trunk_delivered {
                 removed.push(e.text.clone());
                 false
@@ -561,8 +647,8 @@ impl SteerChannel {
     }
 
     fn has_unread(&self, last_seen_id: u64) -> bool {
-        let guard = self.inner.entries.lock().unwrap();
-        guard.iter().any(|e| e.id > last_seen_id)
+        let state = self.inner.state.lock().unwrap();
+        state.entries.iter().any(|e| e.id > last_seen_id)
     }
 
     async fn wait_for_steer(&self, last_seen_id: u64) {
@@ -577,23 +663,37 @@ impl SteerChannel {
         }
     }
 
-    fn take_for_worker(&self, cursor: &mut u64) -> Vec<(u64, String)> {
-        let mut guard = self.inner.entries.lock().unwrap();
+    fn take_for_registered_worker(
+        &self,
+        worker_token: Option<u64>,
+        cursor: &mut u64,
+    ) -> Vec<(u64, String)> {
+        let mut state = self.inner.state.lock().unwrap();
         let mut out = Vec::new();
-        for entry in guard.iter_mut() {
+        for entry in state.entries.iter_mut() {
             if entry.id > *cursor {
                 entry.worker_deliveries += 1;
                 *cursor = entry.id;
                 out.push((entry.id, entry.text.clone()));
             }
         }
+        if let Some(token) = worker_token
+            && let Some(slot) = state.active_workers.get_mut(&token)
+        {
+            *slot = *cursor;
+        }
         out
     }
 
+    #[cfg(test)]
+    fn take_for_worker(&self, cursor: &mut u64) -> Vec<(u64, String)> {
+        self.take_for_registered_worker(None, cursor)
+    }
+
     fn take_for_trunk(&self, cursor: &mut u64) -> Vec<TrunkSteer> {
-        let mut guard = self.inner.entries.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         let mut out = Vec::new();
-        for entry in guard.iter_mut() {
+        for entry in state.entries.iter_mut() {
             if entry.id > *cursor {
                 let delivered_to_workers = entry.worker_deliveries > 0;
                 entry.trunk_delivered = true;
@@ -875,6 +975,7 @@ impl BtwHandle {
             .tool_executor_readonly(self.logs_dir.clone())
             .with_max_image_bytes(max_image_bytes);
         let worker_terminate_baseline = steer.as_ref().map_or(0, SteerChannel::worker_terminate_seq);
+        let steer_guard = steer.as_ref().map(|sc| sc.register_worker(0));
         let ctx = WorkerExecContext {
             fork_id: fork_id.clone(),
             worker_index: 0,
@@ -892,6 +993,7 @@ impl BtwHandle {
             client: self.client.clone(),
             cancel_rx: cancel_rx.clone(),
             steer,
+            steer_guard,
             initial_steer_cursor: 0,
             worker_terminate_baseline,
             event_tx: ev_tx,
@@ -2274,7 +2376,7 @@ impl AgentSession {
                     if !audit_calls.is_empty() && !*cancel_rx.borrow() {
                         let steered_before_audit = steer.as_ref().is_some_and(|sc| {
                             sc.has_unread(trunk_steer_cursor)
-                                || sc.worker_terminate_seq() > round_terminate_baseline
+                                || sc.terminated_since(round_terminate_baseline)
                         });
                         if steered_before_audit {
                             for (tc, _) in audit_calls {
@@ -2357,7 +2459,7 @@ impl AgentSession {
                     // round, skip unstarted subsequent phases so the trunk re-evaluates first.
                     let steered_before_modify = steer.as_ref().is_some_and(|sc| {
                         sc.has_unread(trunk_steer_cursor)
-                            || sc.worker_terminate_seq() > round_terminate_baseline
+                            || sc.terminated_since(round_terminate_baseline)
                     });
 
                     // 2. Concurrent `modify` batch forked directly off `current_continuation_id`.
@@ -2637,6 +2739,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                 let executor = ws
                     .tool_executor_readonly(self.store.logs_dir())
                     .with_max_image_bytes(max_image_bytes);
+                let steer_guard = steer.map(|sc| sc.register_worker(initial_steer_cursor));
                 let ctx = WorkerExecContext {
                     fork_id: fork_id.clone(),
                     worker_index: idx as u32,
@@ -2654,6 +2757,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                     client: self.client.clone(),
                     cancel_rx: cancel_rx.clone(),
                     steer: steer.cloned(),
+                    steer_guard,
                     initial_steer_cursor,
                     worker_terminate_baseline: batch_terminate_baseline,
                     event_tx: ev_tx.clone(),
@@ -2752,8 +2856,8 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                 batch_summary_parts.push(clamp_summary(&item.1.summary, 80));
                 all_results.push(item);
             }
-            let batch_terminated = steer
-                .is_some_and(|sc| sc.worker_terminate_seq() > batch_terminate_baseline);
+            let batch_terminated =
+                steer.is_some_and(|sc| sc.terminated_since(batch_terminate_baseline));
             let fork_summary = if *cancel_rx.borrow() {
                 "cancelled".to_owned()
             } else if batch_terminated {
@@ -2879,6 +2983,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 let executor = ws
                     .tool_executor(self.store.logs_dir())
                     .with_max_image_bytes(max_image_bytes);
+                let steer_guard = steer.map(|sc| sc.register_worker(initial_steer_cursor));
                 let ctx = WorkerExecContext {
                     fork_id: fork_id.clone(),
                     worker_index: idx as u32,
@@ -2896,6 +3001,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     client: self.client.clone(),
                     cancel_rx: cancel_rx.clone(),
                     steer: steer.cloned(),
+                    steer_guard,
                     initial_steer_cursor,
                     worker_terminate_baseline: batch_terminate_baseline,
                     event_tx: ev_tx.clone(),
@@ -2943,7 +3049,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             // User-initiated worker termination (2nd `Esc` after a steer-interrupt): roll back
             // uncommitted CoW overlays atomically and return error tool results so the main
             // thread learns the worker was stopped and can act on the user's steer.
-            if steer.is_some_and(|sc| sc.worker_terminate_seq() > batch_terminate_baseline) {
+            if steer.is_some_and(|sc| sc.terminated_since(batch_terminate_baseline)) {
                 drop(workspaces);
                 let elapsed = started.elapsed().as_millis() as u64;
                 on_event(AgentEvent::ForkCompleted {
@@ -3541,6 +3647,7 @@ struct WorkerExecContext {
     client: FlareClient,
     cancel_rx: watch::Receiver<bool>,
     steer: Option<SteerChannel>,
+    steer_guard: Option<WorkerSteerGuard>,
     initial_steer_cursor: u64,
     worker_terminate_baseline: u64,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
@@ -3550,7 +3657,7 @@ impl WorkerExecContext {
     fn is_worker_terminated(&self) -> bool {
         self.steer
             .as_ref()
-            .is_some_and(|sc| sc.worker_terminate_seq() > self.worker_terminate_baseline)
+            .is_some_and(|sc| sc.terminated_since(self.worker_terminate_baseline))
     }
 }
 
@@ -3952,8 +4059,8 @@ async fn run_single_worker(
             };
         }
 
-        if let Some(ref sc) = ctx.steer {
-            let steers = sc.take_for_worker(&mut worker_steer_cursor);
+        if let Some(ref guard) = ctx.steer_guard {
+            let steers = guard.take_for_worker(&mut worker_steer_cursor);
             if !steers.is_empty() {
                 for (steer_id, message) in &steers {
                     let _ = ctx.event_tx.send(AgentEvent::WorkerSteered {
@@ -4625,10 +4732,11 @@ async fn run_single_worker(
                 append_tx,
                 display_tx: Some(display_tx),
                 cancel: Some(ctx.cancel_rx.clone()),
-                tool_interrupt: ctx
-                    .steer
-                    .as_ref()
-                    .map(|sc| (sc.subscribe_tool_interrupt(), round_tool_interrupt_baseline)),
+                tool_interrupt: ctx.steer.as_ref().map(|sc| ToolInterruptHook {
+                    rx: sc.subscribe_tool_interrupt(),
+                    baseline_seq: round_tool_interrupt_baseline,
+                    worker_steer_cursor,
+                }),
                 worker_terminate: ctx
                     .steer
                     .as_ref()
