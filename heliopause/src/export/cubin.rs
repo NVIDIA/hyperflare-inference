@@ -373,6 +373,10 @@ fn mercury_text_fn_name(name: &[u8]) -> Option<&[u8]> {
         .or_else(|| name.strip_prefix(b".nv.merc.text."))
 }
 
+fn is_capmerc_text_section(section: &Section, name: &[u8]) -> bool {
+    section.kind == SHT_CUDA_CAPMERC_TEXT || name.starts_with(b".nv.capmerc.text.")
+}
+
 fn reloc_stride_and_mercury(kind: u32) -> Option<(usize, bool)> {
     match kind {
         SHT_REL => Some((16, false)),
@@ -848,6 +852,18 @@ fn parse_prunable_layout<'a>(
             let Some(&std_si) = text_by_fn.get(fn_name) else {
                 return Ok(None);
             };
+            // Capsule Mercury (.nv.capmerc.text.<fn>) sections store the paired .text.<fn>
+            // ELF section index in their leading little-endian u32 word; bail if the layout
+            // does not match so unknown capsule formats fall back to debug-stripping.
+            if is_capmerc_text_section(&elf.sections[merc_si], sec_names[merc_si]) {
+                let bytes = elf.contents(merc_si)?;
+                if bytes.len() < 4
+                    || u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+                        != std_si
+                {
+                    return Ok(None);
+                }
+            }
             merc_text_to_std_text.insert(merc_si, std_si);
         }
     }
@@ -1241,6 +1257,21 @@ fn emit_pruned_cubin(
                 return Ok(None);
             };
             payloads.insert(old_si, filtered);
+        } else if is_capmerc_text_section(s, sec_names[old_si])
+            && let Some(&old_std_si) = layout.merc_text_to_std_text.get(&old_si)
+        {
+            let Some(new_std_si) = old_to_new_sec[old_std_si] else {
+                return Ok(None);
+            };
+            let Ok(new_std_u32) = u32::try_from(new_std_si) else {
+                return Ok(None);
+            };
+            let mut patched = elf.contents(old_si)?.to_vec();
+            if patched.len() < 4 {
+                return Ok(None);
+            }
+            patched[..4].copy_from_slice(&new_std_u32.to_le_bytes());
+            payloads.insert(old_si, patched);
         }
     }
 
@@ -1681,8 +1712,12 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
 
     let mut symtab_idx = None;
     let mut merc_symtab_idx = None;
+    let mut text_sections: BTreeMap<&[u8], usize> = BTreeMap::new();
     for (si, s) in elf.sections.iter().enumerate().skip(1) {
         let name = elf.string(elf.names, s.name)?;
+        if let Some(fn_name) = name.strip_prefix(b".text.") {
+            text_sections.insert(fn_name, si);
+        }
         let align = s.align.max(1) as usize;
         if !align.is_power_of_two() || s.offset % align != 0 {
             return Err(invalid("pruned cubin section violates alignment"));
@@ -1738,6 +1773,7 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
     };
 
     for (si, s) in elf.sections.iter().enumerate().skip(1) {
+        let name = elf.string(elf.names, s.name)?;
         if let Some((stride, is_merc)) = reloc_stride_and_mercury(s.kind) {
             let (expected_symtab, zeroed) = if is_merc {
                 let ms_idx = merc_symtab_idx
@@ -1783,6 +1819,24 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
                         return Err(invalid("pruned cubin callgraph targets dropped symbol"));
                     }
                 }
+            }
+        } else if is_capmerc_text_section(s, name) {
+            let Some(fn_name) = mercury_text_fn_name(name) else {
+                return Err(invalid("pruned cubin .nv.capmerc.text has invalid name"));
+            };
+            let Some(&expected_text_si) = text_sections.get(fn_name) else {
+                return Err(invalid(
+                    "pruned cubin .nv.capmerc.text lacks paired .text section",
+                ));
+            };
+            let bytes = elf.contents(si)?;
+            if bytes.len() < 4
+                || u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+                    != expected_text_si
+            {
+                return Err(invalid(
+                    "pruned cubin .nv.capmerc.text target .text section index mismatch",
+                ));
             }
         }
     }
@@ -2533,6 +2587,11 @@ mod tests {
             .map(|n| if n.is_empty() { 0 } else { add_sh(n) })
             .collect();
 
+        let make_capmerc = |text_si: u32, fill: u8, len: usize| {
+            let mut buf = vec![fill; len];
+            buf[..4].copy_from_slice(&text_si.to_le_bytes());
+            buf
+        };
         let payloads: Vec<Vec<u8>> = vec![
             vec![],
             shstr,
@@ -2549,32 +2608,32 @@ mod tests {
             std_callgraph,
             rela_const4,
             rela_dbg,
-            vec![0x44; 16],         // 15: .nv.constant4
-            vec![0x11; 64],         // 16: .text.live_kernel
-            vec![0x22; 32],         // 17: .text.helper_fn
-            vec![0xdd; 2048],       // 18: .text.dead_kernel
-            vec![0x55; 16],         // 19: .nv.global.init
-            vec![],                 // 20: .nv.shared.live_kernel (NOBITS)
-            vec![],                 // 21: .nv.shared.dead_kernel (NOBITS)
-            vec![0xaa; 64],         // 22: .nv.constant0.live_kernel
-            vec![0xcc; 256],        // 23: .nv.constant0.dead_kernel
-            merc_symtab,            // 24: .nv.merc.symtab
-            vec![0xdf; 32],         // 25: .nv.merc.debug_frame
-            make_global_info(),     // 26: .nv.merc.nv.info
-            merc_live_info,         // 27: .nv.merc.nv.info.live_kernel
-            vec![3, 0x19, 0x08, 0], // 28: .nv.merc.nv.info.helper_fn
-            vec![3, 0x19, 0x20, 0], // 29: .nv.merc.nv.info.dead_kernel
-            merc_callgraph,         // 30: .nv.merc.nv.callgraph
-            merc_rela_live,         // 31: .nv.merc.rela.text.live_kernel
-            merc_rela_dead,         // 32: .nv.merc.rela.text.dead_kernel
-            vec![],                 // 33: .nv.merc.nv.constant.pic (aliases 15)
-            vec![0xa1; 48],         // 34: .nv.capmerc.text.live_kernel
-            vec![0xa2; 24],         // 35: .nv.capmerc.text.helper_fn
-            vec![0xee; 1536],       // 36: .nv.capmerc.text.dead_kernel
-            vec![],                 // 37: .nv.merc.nv.global.init (aliases 19)
-            vec![],                 // 38: .nv.merc.nv.shared.reserved.0 (NOBITS 128)
-            merc_rela_pic,          // 39: .nv.merc.rela.nv.constant.pic
-            merc_rela_dbg,          // 40: .nv.merc.rela.debug_frame
+            vec![0x44; 16],               // 15: .nv.constant4
+            vec![0x11; 64],               // 16: .text.live_kernel
+            vec![0x22; 32],               // 17: .text.helper_fn
+            vec![0xdd; 2048],             // 18: .text.dead_kernel
+            vec![0x55; 16],               // 19: .nv.global.init
+            vec![],                       // 20: .nv.shared.live_kernel (NOBITS)
+            vec![],                       // 21: .nv.shared.dead_kernel (NOBITS)
+            vec![0xaa; 64],               // 22: .nv.constant0.live_kernel
+            vec![0xcc; 256],              // 23: .nv.constant0.dead_kernel
+            merc_symtab,                  // 24: .nv.merc.symtab
+            vec![0xdf; 32],               // 25: .nv.merc.debug_frame
+            make_global_info(),           // 26: .nv.merc.nv.info
+            merc_live_info,               // 27: .nv.merc.nv.info.live_kernel
+            vec![3, 0x19, 0x08, 0],       // 28: .nv.merc.nv.info.helper_fn
+            vec![3, 0x19, 0x20, 0],       // 29: .nv.merc.nv.info.dead_kernel
+            merc_callgraph,               // 30: .nv.merc.nv.callgraph
+            merc_rela_live,               // 31: .nv.merc.rela.text.live_kernel
+            merc_rela_dead,               // 32: .nv.merc.rela.text.dead_kernel
+            vec![],                       // 33: .nv.merc.nv.constant.pic (aliases 15)
+            make_capmerc(16, 0xa1, 48),   // 34: .nv.capmerc.text.live_kernel
+            make_capmerc(17, 0xa2, 24),   // 35: .nv.capmerc.text.helper_fn
+            make_capmerc(18, 0xee, 1536), // 36: .nv.capmerc.text.dead_kernel
+            vec![],                       // 37: .nv.merc.nv.global.init (aliases 19)
+            vec![],                       // 38: .nv.merc.nv.shared.reserved.0 (NOBITS 128)
+            merc_rela_pic,                // 39: .nv.merc.rela.nv.constant.pic
+            merc_rela_dbg,                // 40: .nv.merc.rela.debug_frame
         ];
 
         // (kind, flags, link, info, align, stride, explicit_size, alias_of)
@@ -2763,6 +2822,22 @@ mod tests {
             assert_eq!(elf.sections[merc_rela_live].info as usize, live_cap);
             assert_eq!(elf.sections[merc_rela_pic].link, merc_symtab);
             assert_eq!(elf.sections[merc_rela_pic].info as usize, merc_pic);
+
+            // Verify .nv.capmerc.text.* leading u32 tracks the compacted .text.* section index.
+            assert_ne!(live_text, 16);
+            assert_ne!(helper_text, 17);
+            let live_cap_bytes = elf.contents(live_cap).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(live_cap_bytes[..4].try_into().unwrap()) as usize,
+                live_text
+            );
+            assert!(live_cap_bytes[4..].iter().all(|&b| b == 0xa1));
+            let helper_cap_bytes = elf.contents(helper_cap).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(helper_cap_bytes[..4].try_into().unwrap()) as usize,
+                helper_text
+            );
+            assert!(helper_cap_bytes[4..].iter().all(|&b| b == 0xa2));
             assert_eq!(elf.sections[live_cap].link, merc_symtab);
             assert_eq!(elf.sections[live_cap].info, 1);
             assert_eq!(elf.sections[helper_cap].info, 2);
@@ -2880,6 +2955,44 @@ mod tests {
             strip_and_prune(&mismatched_capmerc, &keep).unwrap(),
             strip_debug(&mismatched_capmerc).unwrap()
         );
+
+        // Mismatched or short .nv.capmerc.text.<fn> leading target-section word must fall
+        // back to strip_debug rather than emitting stale section indices, and
+        // validate_pruned_cubin must reject a corrupted target index.
+        let mut bad_capmerc_hdr = mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph);
+        let bad_elf = Elf::parse(&bad_capmerc_hdr).unwrap();
+        let cap_off = bad_elf.sections[34].offset;
+        put(&mut bad_capmerc_hdr, cap_off, 999, 4);
+        assert_eq!(
+            strip_and_prune(&bad_capmerc_hdr, &keep).unwrap(),
+            strip_debug(&bad_capmerc_hdr).unwrap()
+        );
+
+        let mut short_capmerc = mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph);
+        let short_shoff = number(&short_capmerc, 40, 8).unwrap() as usize;
+        put(&mut short_capmerc, short_shoff + 34 * 64 + 32, 2, 8);
+        assert_eq!(
+            strip_and_prune(&short_capmerc, &keep).unwrap(),
+            strip_debug(&short_capmerc).unwrap()
+        );
+
+        let mut tampered = strip_and_prune(
+            &mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph),
+            &keep,
+        )
+        .unwrap();
+        let tampered_elf = Elf::parse(&tampered).unwrap();
+        let tampered_cap = tampered_elf
+            .sections
+            .iter()
+            .find(|s| {
+                tampered_elf.string(tampered_elf.names, s.name).unwrap()
+                    == b".nv.capmerc.text.live_kernel"
+            })
+            .unwrap();
+        let tampered_cap_off = tampered_cap.offset;
+        put(&mut tampered, tampered_cap_off, 16, 4);
+        assert!(validate_pruned_cubin(&tampered).is_err());
 
         // Partial (non-identical) section offset overlap must fall back to strip_debug.
         let mut partial_overlap = mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph);
@@ -3312,7 +3425,55 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
                     stripped.len()
                 );
 
+                let raw_elf = Elf::parse(&raw).unwrap();
+                let raw_live_text = raw_elf
+                    .sections
+                    .iter()
+                    .position(|s| {
+                        raw_elf.string(raw_elf.names, s.name).unwrap() == b".text.live_kernel"
+                    })
+                    .unwrap();
+                let raw_live_cap = raw_elf
+                    .sections
+                    .iter()
+                    .position(|s| {
+                        raw_elf.string(raw_elf.names, s.name).unwrap()
+                            == b".nv.capmerc.text.live_kernel"
+                    })
+                    .unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(raw_elf.contents(raw_live_cap).unwrap()[..4].try_into().unwrap())
+                        as usize,
+                    raw_live_text,
+                    "{arch} ({tag}): raw .nv.capmerc.text.live_kernel leading word did not match .text.live_kernel"
+                );
+
                 let elf = Elf::parse(&pruned).unwrap();
+                let pruned_live_text = elf
+                    .sections
+                    .iter()
+                    .position(|s| {
+                        elf.string(elf.names, s.name).unwrap() == b".text.live_kernel"
+                    })
+                    .unwrap();
+                let pruned_live_cap = elf
+                    .sections
+                    .iter()
+                    .position(|s| {
+                        elf.string(elf.names, s.name).unwrap()
+                            == b".nv.capmerc.text.live_kernel"
+                    })
+                    .unwrap();
+                assert_ne!(
+                    pruned_live_text, raw_live_text,
+                    "{arch} ({tag}): expected pruning to shift .text.live_kernel section index"
+                );
+                assert_eq!(
+                    u32::from_le_bytes(elf.contents(pruned_live_cap).unwrap()[..4].try_into().unwrap())
+                        as usize,
+                    pruned_live_text,
+                    "{arch} ({tag}): pruned .nv.capmerc.text.live_kernel leading word did not match new .text.live_kernel"
+                );
                 let names: BTreeSet<String> = elf
                     .sections
                     .iter()
