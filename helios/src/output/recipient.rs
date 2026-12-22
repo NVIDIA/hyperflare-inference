@@ -354,10 +354,7 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
             .filter_map(|t| t.get("function"))
             .find(|f| f["name"] == name);
         let parameters = function.and_then(|f| f.get("parameters"));
-        let properties = parameters.and_then(|p| p.get("properties"));
-        let additional_properties = parameters
-            .and_then(|p| p.get("additionalProperties"))
-            .filter(|v| v.is_object() || v.as_bool() == Some(true));
+        let mut budget = super::tagged::MAX_SCHEMA_WORK;
         let mut args = Map::new();
         loop {
             rest = rest.trim_start();
@@ -378,10 +375,12 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
             let (raw, tail) = tail
                 .split_once("</atem:parameter>")
                 .ok_or("unterminated ATEM parameter")?;
-            let schema = properties
-                .and_then(|p| p.get(&key))
-                .or(additional_properties);
-            args.insert(key.clone(), super::chatml::parameter_value(raw, schema)?);
+            let schema = parameters
+                .and_then(|p| super::tagged::lookup_property(p, parameters, &key, &mut budget));
+            args.insert(
+                key.clone(),
+                super::chatml::parameter_value(raw, schema, parameters, &mut budget)?,
+            );
             rest = tail;
         }
         calls.push((
@@ -854,5 +853,52 @@ mod tests {
                 "expected error for recipient={recipient} invoke={invoke}"
             );
         }
+    }
+
+    #[test]
+    fn atem_resolves_local_schema_refs_for_scalars_and_nested_containers() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "$defs": {
+                        "Zip": {"type": "string"},
+                        "Filter": {
+                            "type": "object",
+                            "properties": {
+                                "limit": {"type": "integer"},
+                                "zip": {"$ref": "#/$defs/Zip"}
+                            }
+                        }
+                    },
+                    "type": "object",
+                    "properties": {
+                        "zip": {"$ref": "#/$defs/Zip"},
+                        "filter": {"anyOf": [{"$ref": "#/$defs/Filter"}, {"type": "null"}]}
+                    }
+                }
+            }
+        })];
+        let mut p = parser_with_tools(tools);
+        let text = concat!(
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\">",
+            "<atem:parameter name=\"zip\">12345</atem:parameter>",
+            "<atem:parameter name=\"filter\">{\"limit\":\"10\",\"zip\":\"001\"}</atem:parameter>",
+            "</atem:invoke></atem:function_calls>"
+        );
+        let events = feed(&mut p, text, 0);
+        let raw_args = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        let args: Value = serde_json::from_str(raw_args).unwrap();
+        assert_eq!(
+            args,
+            json!({"zip": "12345", "filter": {"limit": 10, "zip": "001"}})
+        );
     }
 }
