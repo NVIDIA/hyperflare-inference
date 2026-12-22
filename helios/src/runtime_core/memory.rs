@@ -1196,8 +1196,8 @@ fn size_local_device_pools(
 #[derive(Debug, Default, serde::Serialize)]
 pub struct CacheEstimate {
     pub execution_rows: u64,
-    pub snapshot_rows: Option<u64>,
-    pub device_pools: Option<Vec<DevicePoolEstimate>>,
+    pub snapshot_rows: u64,
+    pub device_pools: Vec<DevicePoolEstimate>,
     pub ranks: Vec<RankCacheEstimate>,
 }
 
@@ -1216,8 +1216,8 @@ pub struct RankCacheEstimate {
     pub host_pool_cap_bytes: u64,
     pub host_pool_bytes: u64,
     pub bounce_bytes: u64,
-    pub state_bytes: Option<u64>,
-    pub kv_bytes: Option<u64>,
+    pub state_bytes: u64,
+    pub kv_bytes: u64,
 }
 
 /// Estimate post-pool per-rank device VRAM KV page capacity after unspilled `async_transfers`
@@ -1260,11 +1260,12 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
             .is_some_and(|exec| !exec.async_transfers.is_empty())
     });
     let execution_rows = execution_row_count(active, width)?;
-    if let Some(detail) = &mut report {
-        detail.snapshot_rows = None;
-        detail.execution_rows = execution_rows;
-        detail.ranks = cores.iter().map(|_| RankCacheEstimate::default()).collect();
-        detail.device_pools = device_pool_names.is_empty().then(Vec::new);
+    if let Some(detail) = report.as_deref_mut() {
+        *detail = CacheEstimate {
+            execution_rows,
+            ranks: cores.iter().map(|_| RankCacheEstimate::default()).collect(),
+            ..Default::default()
+        };
     }
     let min_kv_reserve = if has_async_transfers || !device_pool_names.is_empty() {
         let mut reserve_vec = Vec::with_capacity(cores.len());
@@ -1367,14 +1368,14 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
             *avail = avail.saturating_sub(total_pools);
         }
         if let Some(detail) = &mut report {
-            detail.device_pools = Some(device_pool_names.into_iter().enumerate().map(|(i, name)| {
+            detail.device_pools = device_pool_names.into_iter().enumerate().map(|(i, name)| {
                 DevicePoolEstimate {
                     name,
                     minimum_bytes: pools.minimums[i],
                     maximum_bytes: per_pool_bounds[i].per_rank.iter().map(|p| p.1).min().unwrap_or(0),
                     bytes: pools.sizes[i],
                 }
-            }).collect());
+            }).collect();
         }
     }
     let (_, pages, snapshots) = match capacities(
@@ -1384,10 +1385,10 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
         result => result?,
     };
     if let Some(detail) = report {
-        detail.snapshot_rows = Some(snapshots);
+        detail.snapshot_rows = snapshots;
         for (rank, core) in detail.ranks.iter_mut().zip(cores) {
-            rank.state_bytes = Some(row_backing_bytes(core, execution_rows)?);
-            rank.kv_bytes = Some(bytes(core, 1, pages)?);
+            rank.state_bytes = row_backing_bytes(core, execution_rows)?;
+            rank.kv_bytes = bytes(core, 1, pages)?;
         }
     }
     Ok(pages)
@@ -9416,11 +9417,11 @@ Threads:\t48
             Some(&mut report),
         )
         .unwrap();
-        let pools = report.device_pools.unwrap();
+        let pools = report.device_pools;
         assert_eq!(pools.len(), 1);
         assert!(pools[0].bytes > pools[0].minimum_bytes);
         assert!(pools[0].bytes <= pools[0].maximum_bytes);
-        assert_eq!(report.ranks[0].kv_bytes, Some(post_pool_tight * 4 * 1024 * 1024));
+        assert_eq!(report.ranks[0].kv_bytes, post_pool_tight * 4 * 1024 * 1024);
         assert!(
             post_pool_tight < floor,
             "DEVICE_POOL growth down to 128K must drop post-pool KV ({post_pool_tight}) below 256K floor ({floor})"

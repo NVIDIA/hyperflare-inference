@@ -290,10 +290,7 @@ impl Estimates {
         writeln!(
             f,
             "State rows   {} for execution · {} for snapshots (aliased)",
-            self.cache.execution_rows,
-            self.cache
-                .snapshot_rows
-                .map_or("at load".into(), |r| r.to_string())
+            self.cache.execution_rows, self.cache.snapshot_rows
         )?;
         if let Some(mode) = &self.effective_kv_limit {
             write!(f, "KV limit     {limit}")?;
@@ -317,10 +314,8 @@ impl Estimates {
             )?;
             writeln!(
                 f,
-                "Device KV    {} · minimum {} tokens",
-                self.device_kv_tokens
-                    .map_or("at load".into(), |v| format!("{v} tokens shared")),
-                self.minimum_kv_tokens
+                "Device KV    {} tokens shared · minimum {} tokens",
+                self.device_kv_tokens, self.minimum_kv_tokens
             )?;
             write!(
                 f,
@@ -330,32 +325,30 @@ impl Estimates {
             if let Some(n) = self.host_kv_floor_tokens {
                 write!(f, " · target floor {n} tokens")?;
             }
-            if let Some(n) = self.host_kv_tokens.filter(|&n| n > 0) {
+            if self.host_kv_tokens > 0 {
                 write!(
                     f,
-                    " · {n} extra tokens ({})",
-                    bytes(self.memory.host_kv_bytes)
+                    " · {} extra tokens ({})",
+                    self.host_kv_tokens,
+                    format_bytes(self.memory.host_kv_bytes)
                 )?;
             }
             writeln!(f)?;
         } else {
             writeln!(f, "Device KV    none")?;
         }
-        match &self.cache.device_pools {
-            None => writeln!(f, "Device pools determined at load")?,
-            Some(pools) if pools.is_empty() => writeln!(f, "Device pools none")?,
-            Some(pools) => {
-                for pool in pools {
-                    writeln!(
-                        f,
-                        "Device pool  {} · {} per rank · min {} · max {}",
-                        pool.name,
-                        format_bytes(pool.bytes),
-                        format_bytes(pool.minimum_bytes),
-                        format_bytes(pool.maximum_bytes)
-                    )?;
-                }
-            }
+        if self.cache.device_pools.is_empty() {
+            writeln!(f, "Device pools none")?;
+        }
+        for pool in &self.cache.device_pools {
+            writeln!(
+                f,
+                "Device pool  {} · {} per rank · min {} · max {}",
+                pool.name,
+                format_bytes(pool.bytes),
+                format_bytes(pool.minimum_bytes),
+                format_bytes(pool.maximum_bytes)
+            )?;
         }
         if let Some(n) = self.memory.async_host_pool_budget_bytes {
             writeln!(
@@ -368,8 +361,8 @@ impl Estimates {
             writeln!(
                 f,
                 "Rank {i}       {} KV · {} execution state",
-                bytes(rank.kv_bytes),
-                bytes(rank.state_bytes)
+                format_bytes(rank.kv_bytes),
+                format_bytes(rank.state_bytes)
             )?;
             if rank.async_device_reserve_bytes > 0 {
                 writeln!(

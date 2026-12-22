@@ -45,8 +45,8 @@ pub struct ServingEstimate {
     pub host_kv_floor_pages: Option<u64>,
     pub kv_limit: Option<crate::runtime_core::KvCacheLimit>,
     pub minimum_kv_pages: u64,
-    pub host_kv_pages: Option<u64>,
-    pub device_kv_pages: Option<u64>,
+    pub host_kv_pages: u64,
+    pub device_kv_pages: u64,
     pub cache_and_pool_bytes: Vec<u64>,
     pub embedding: Option<policy::ResolvedEmbeddingPlan>,
 }
@@ -69,7 +69,7 @@ pub struct MemoryEstimate {
     pub embedding_prefetch_queue_bytes: Option<u64>,
     pub embedding_promotion: Option<crate::engram::EngramPromotionSummary>,
     pub async_host_pool_budget_bytes: Option<u64>,
-    pub host_kv_bytes: Option<u64>,
+    pub host_kv_bytes: u64,
 }
 
 pub(super) struct Budgets {
@@ -195,9 +195,7 @@ impl ServingProfile<'_> {
             unified,
             options,
         )?;
-        let resolve_tables = |plan: policy::ResolvedEmbeddingPlan,
-                              detail: &mut MemoryEstimate|
-         -> Result<policy::ResolvedEmbeddingPlan> {
+        let resolve_tables = |plan| -> Result<_> {
             let base = memory::engram_host_plan_from_resolved(
                 true,
                 plan,
@@ -213,18 +211,7 @@ impl ServingProfile<'_> {
                 unified,
                 options,
             )?;
-            detail.embedding_host_bytes = Some(resolved.total_bytes);
-            detail.embedding_resident_bytes = Some(resolved.resident_bytes);
-            detail.embedding_staging_bytes = Some(resolved.staging_bytes);
-            detail.embedding_prefetch_queue_bytes = Some(resolved.prefetch_queue_bytes);
-            detail.embedding_promotion = Some(storage.promotion);
-            Ok(policy::ResolvedEmbeddingPlan {
-                storage: resolved.storage,
-                resident_scales: resolved.resident_scales,
-                prefetch_enabled: resolved.prefetch_enabled,
-                defer_row_cache: resolved.defer_row_cache,
-                cache_bytes: resolved.cache_bytes,
-            })
+            Ok((resolved, storage.promotion))
         };
         let budget = policy::ServingMemoryBudget::for_device(
             options.memory_limit,
@@ -249,7 +236,6 @@ impl ServingProfile<'_> {
                 .host_future
                 .saturating_sub(budgets.prefix.offload_host),
             embedding_full_ram_bytes: embedding.has_tables.then(|| embedding.total_ram_bytes()),
-            host_kv_bytes: Some(0),
             ..Default::default()
         };
         let mut tables = None;
@@ -282,11 +268,12 @@ impl ServingProfile<'_> {
             .map_err(invalid)?;
             detail.unified_kv_priority_bytes = (priority != u64::MAX).then_some(priority);
             detail.embedding_budget_bytes = Some(plan.surplus_above_kv);
-            tables = Some(resolve_tables(plan.embedding, &mut detail)?);
+            let resolved = resolve_tables(plan.embedding)?;
+            tables = Some(resolved);
             // The feasibility pass already charged mandatory embedding storage.
-            let extra = detail
-                .embedding_host_bytes
-                .unwrap_or_default()
+            let extra = resolved
+                .0
+                .total_bytes
                 .saturating_sub(shared.charged_embeddings)
                 .div_ceil(integrated.iter().filter(|&&i| i).count() as u64);
             for (available, &shared) in budgets.available.iter_mut().zip(&integrated) {
@@ -301,29 +288,27 @@ impl ServingProfile<'_> {
             .flat_map(|r| &r.kv_planes)
             .map(|p| p.maximum)
             .min();
-        let estimate_cache =
-            |async_host, report: &mut memory::CacheEstimate| -> Result<Option<u64>> {
-                let pages = memory::estimate_post_pool_vram_kv_pages(
-                    self.cores,
-                    &budgets.available,
-                    &totals,
-                    &integrated,
-                    active,
-                    width,
-                    cap.page_tokens,
-                    logical,
-                    minimum_kv_pages,
-                    ceiling,
-                    async_host,
-                    host.total,
-                    options,
-                    Some(report),
-                )?;
-                Ok((pages > 0 || cap.page_tokens == 0).then_some(pages))
-            };
+        let estimate_cache = |async_host, report: &mut memory::CacheEstimate| {
+            memory::estimate_post_pool_vram_kv_pages(
+                self.cores,
+                &budgets.available,
+                &totals,
+                &integrated,
+                active,
+                width,
+                cap.page_tokens,
+                logical,
+                minimum_kv_pages,
+                ceiling,
+                async_host,
+                host.total,
+                options,
+                Some(report),
+            )
+        };
         let mut cache = memory::CacheEstimate::default();
         let mut device_kv_pages = estimate_cache(budgets.async_host, &mut cache)?;
-        let mut host_kv_pages = device_kv_pages.map(|_| 0);
+        let mut host_kv_pages = 0;
         let mut host_kv_floor_pages = None;
         if !unified {
             let extent = extent.unwrap_or(0);
@@ -340,10 +325,10 @@ impl ServingProfile<'_> {
                 0
             };
             let spillable = memory::spillable_kv_bytes_per_page(self.cores);
-            // Forced storage is loaded before KV sizing. Automatic tiering only
-            // requires staging up front and consumes the remaining budget once.
-            if cap.engram.has_tables && options.embedding_table_storage.is_some() {
-                let forced = policy::resolve_auto_embedding_plan(
+            // A zero budget leaves only mandatory allocations, including explicit
+            // cache and scale overrides even when the storage tier is automatic.
+            if cap.engram.has_tables {
+                let minimum = policy::resolve_auto_embedding_plan(
                     embedding,
                     0,
                     false,
@@ -352,44 +337,45 @@ impl ServingProfile<'_> {
                     options.embedding_table_resident_scales,
                     options.no_embedding_table_prefetch,
                 );
-                tables = Some(resolve_tables(forced, &mut detail)?);
+                tables = Some(resolve_tables(minimum)?);
             }
-            let request = policy::DiscreteHostMemoryRequest {
-                host_ram_free: host.free.saturating_sub(budgets.prefix.host_future),
-                host_ram_total: host.total,
-                apply_host_reserve: true,
-                wddm_non_local_budget: None,
-                fixed_mapped_host: cap
-                    .ranks
-                    .iter()
-                    .fold(0u64, |sum, r| sum.saturating_add(r.fixed_mapped_host_bytes)),
-                local_ranks: devices.len() as u64,
-                vram_kv_pages: device_kv_pages.unwrap_or_default(),
-                kv_max_pages: ceiling.map_or(extent, |c| c.maximum.min(extent)),
-                page_width: logical,
-                kv_floor_pages: floor,
-                spillable_bytes_per_page_per_rank: spillable,
-                kv_extend_mode: options.kv_cache_extend,
-                // VMM granularity is known only after the driver opens the devices.
-                host_vmm_supported: logical > 0,
-                has_spillable_kv: memory::has_spillable_kv_plane(self.cores),
-                async_host_pool_wanted_bytes: memory::async_transfer_host_wanted_bytes(
-                    self.cores,
-                    &integrated,
-                    budgets.async_host,
-                    host.total,
-                    options.pool_ram_limit,
-                ),
-                embedding,
-                explicit_embedding_storage: options.embedding_table_storage,
-                explicit_embedding_cache_bytes: options.embedding_table_cache_bytes,
-                explicit_resident_scales: options.embedding_table_resident_scales,
-                no_embedding_prefetch: options.no_embedding_table_prefetch,
+            let reserved = tables.map_or(0, |(plan, _)| plan.total_bytes);
+            let host_plan = |vram_kv_pages, async_host| {
+                let request = policy::DiscreteHostMemoryRequest {
+                    host_ram_free: host.free.saturating_sub(budgets.prefix.host_future),
+                    host_ram_total: host.total,
+                    apply_host_reserve: true,
+                    wddm_non_local_budget: None,
+                    fixed_mapped_host: cap
+                        .ranks
+                        .iter()
+                        .fold(0u64, |sum, r| sum.saturating_add(r.fixed_mapped_host_bytes)),
+                    local_ranks: devices.len() as u64,
+                    vram_kv_pages,
+                    kv_max_pages: ceiling.map_or(extent, |c| c.maximum.min(extent)),
+                    page_width: logical,
+                    kv_floor_pages: floor,
+                    spillable_bytes_per_page_per_rank: spillable,
+                    kv_extend_mode: options.kv_cache_extend,
+                    // VMM granularity is known only after the driver opens the devices.
+                    host_vmm_supported: logical > 0,
+                    has_spillable_kv: memory::has_spillable_kv_plane(self.cores),
+                    async_host_pool_wanted_bytes: memory::async_transfer_host_wanted_bytes(
+                        self.cores,
+                        &integrated,
+                        async_host,
+                        host.total,
+                        options.pool_ram_limit,
+                    ),
+                    embedding,
+                    explicit_embedding_storage: options.embedding_table_storage,
+                    explicit_embedding_cache_bytes: options.embedding_table_cache_bytes,
+                    explicit_resident_scales: options.embedding_table_resident_scales,
+                    no_embedding_prefetch: options.no_embedding_table_prefetch,
+                };
+                policy::discrete_host_budgets(request, reserved)
             };
-            let (plan, embedding_budget) = policy::discrete_host_budgets(
-                request,
-                detail.embedding_host_bytes.unwrap_or(staging),
-            );
+            let (mut plan, mut embedding_budget) = host_plan(device_kv_pages, budgets.async_host);
             detail.host_reserve_bytes = flare_selene::offload::host_reserve_bytes(host.total);
             if cap.has_async_transfers {
                 let budget = if options.pool_ram_limit.is_none() {
@@ -399,31 +385,43 @@ impl ServingProfile<'_> {
                 };
                 detail.async_host_pool_budget_bytes = Some(budget);
                 if budget != budgets.async_host {
+                    // A smaller pool needs fewer GPU page tables. Keep the loader's
+                    // chosen pool limit fixed when accounting for the extra device pages.
                     device_kv_pages = estimate_cache(budget, &mut cache)?;
+                    (plan, embedding_budget) = host_plan(device_kv_pages, budget);
                 }
             }
             if cap.engram.has_tables {
                 detail.embedding_budget_bytes = Some(embedding_budget);
-                if tables.is_none() {
-                    tables = Some(resolve_tables(plan.embedding, &mut detail)?);
+                if options.embedding_table_storage.is_none() {
+                    let candidate = resolve_tables(plan.embedding)?;
+                    // Keep the mandatory plan if optional resident scales would
+                    // displace an explicitly sized row cache.
+                    if candidate.0.total_bytes <= embedding_budget {
+                        tables = Some(candidate);
+                    }
                 }
             }
             if logical > 0 && options.kv_cache_extend == super::super::KvCacheExtend::Auto {
                 host_kv_floor_pages = Some(floor);
             }
-            host_kv_pages = device_kv_pages.map(|pages| {
-                if plan.kv_extend_active {
-                    plan.kv_extend_target_pages.saturating_sub(pages)
-                } else {
-                    0
-                }
-            });
-            detail.host_kv_bytes = host_kv_pages.map(|pages| {
-                pages
-                    .saturating_mul(spillable)
-                    .saturating_mul(devices.len() as u64)
-            });
+            host_kv_pages = plan.kv_extend_target_pages.saturating_sub(device_kv_pages);
+            detail.host_kv_bytes = plan.kv_extend_host_bytes;
         }
+        let tables = tables.map(|(resolved, promotion)| {
+            detail.embedding_host_bytes = Some(resolved.total_bytes);
+            detail.embedding_resident_bytes = Some(resolved.resident_bytes);
+            detail.embedding_staging_bytes = Some(resolved.staging_bytes);
+            detail.embedding_prefetch_queue_bytes = Some(resolved.prefetch_queue_bytes);
+            detail.embedding_promotion = Some(promotion);
+            policy::ResolvedEmbeddingPlan {
+                storage: resolved.storage,
+                resident_scales: resolved.resident_scales,
+                prefetch_enabled: resolved.prefetch_enabled,
+                defer_row_cache: resolved.defer_row_cache,
+                cache_bytes: resolved.cache_bytes,
+            }
+        });
         for (rank, profile) in cache.ranks.iter_mut().zip(&cap.ranks) {
             rank.context_overhead_bytes =
                 memory::pre_context_overhead_bytes(cap.architecture, profile.uses_tma);

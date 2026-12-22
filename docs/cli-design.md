@@ -695,8 +695,11 @@ speculative verification widths, embedding storage and cache capacity. Use
   `estimates.host_kv_tokens` estimates extra capacity assuming compatible
   host-backed CUDA virtual memory. On discrete GPUs, the host budget reserves
   prefix-cache and input storage, fixed mappings and mandatory embedding
-  allocations before sizing KV extension and transfer pools. Automatic table
-  placement uses the remaining host memory.
+  allocations before sizing KV extension and transfer pools. An explicit row
+  cache size or a request to keep scales in RAM reserves that space even with
+  automatic table placement. If a smaller transfer pool frees GPU memory for
+  KV pages, the preview uses the revised page count to estimate host KV and
+  the remaining budget for embedding tables.
 
 Graph upload, host allocation limits, table promotion and memory use by other
 processes can change the final sizes. A failed pool or cache calculation

@@ -910,9 +910,7 @@ impl DeploymentCapabilities {
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
-        // When `--embedding-table-storage` is `auto` (`None`), feasibility checks only mandatory
-        // staging overhead because automatic tiering gracefully degrades down to uncached disk
-        // when host or unified memory is tight.
+        // Zero discretionary bytes still cover staging and any explicit cache or scale settings.
         let auto_budget = options.embedding_table_storage.is_none().then_some(0);
         super::memory::plan_engram_host_memory_with_budget(
             self.engram.has_tables,
@@ -2117,7 +2115,9 @@ fn evaluate_memory(
         total: host_ram.total,
     };
     if let Some(budgets) = &mut budgets {
-        budgets.prefix = offload_plan;
+        if budgets.unified.is_none() {
+            budgets.prefix = offload_plan;
+        }
         budgets.async_host = async_host_ram.free;
     }
     let pinned_host_for_pt = total_fixed_mapped_host.saturating_add(engram_plan.staging_bytes);
@@ -5089,9 +5089,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn preview_reserves_prefix_inputs_and_embedding_tables_before_discrete_kv_extension() {
-        use crate::engram::{Index, Plane, Planes, Storage, Table};
+    fn preview_with_tables(
+        gpu: DeviceCapability,
+        host: MemorySnapshot,
+        max_host_pool_bytes: u64,
+        options: &LoadOptions,
+    ) -> Result<plan::ServingEstimate> {
+        use crate::engram::{Index, Plane, Planes, Table};
         use crate::runtime_core::{RankNeeds, memory::tests::core};
         let mut cap = qwen38_resident(0);
         cap.ranks[0].kv_planes[0].unit_bytes = 2 * MIB;
@@ -5106,15 +5110,28 @@ mod tests {
             }],
             ..Default::default()
         });
+        if max_host_pool_bytes > 0 {
+            cap.has_async_transfers = true;
+            cap.ranks[0].async_channels.push((4096, max_host_pool_bytes));
+            rank.execution.as_mut().unwrap().async_transfers.push(rwire::AsyncTransfer {
+                name: "weights".into(),
+                alignment: 4096,
+                max_host_pool_bytes,
+                ..Default::default()
+            });
+        }
         let index = Index {
             tables: vec![Table {
                 layer: 0,
-                planes: Planes::single(Plane::single(0, 0, (40 * GIB) as usize, 64)),
+                planes: Planes::two(
+                    Plane::single(0, 0, (35 * GIB) as usize, 56),
+                    Plane::single(1, 0, (5 * GIB) as usize, 8),
+                ),
                 partition: None,
                 heads: 1,
                 per_rank: false,
                 weights: "w".into(),
-                scales: None,
+                scales: Some("scales".into()),
                 hashes: "hash".into(),
                 event: "ready".into(),
                 request: None,
@@ -5123,7 +5140,9 @@ mod tests {
         };
         cap.engram = EngramMemoryProfile {
             has_tables: true,
-            shared_weight_bytes: 40 * GIB,
+            has_scale_planes: true,
+            shared_weight_bytes: 35 * GIB,
+            shared_scale_bytes: 5 * GIB,
             shared_staging_bytes: crate::engram::staging_bytes(&index, 16, 1).unwrap(),
             ..Default::default()
         };
@@ -5138,10 +5157,16 @@ mod tests {
             cores: &[rank],
             embedding_groups: vec![(index, vec![0])],
         };
+        profile.estimate(&[gpu], host, options).map(Option::unwrap)
+    }
+
+    #[test]
+    fn preview_reserves_prefix_inputs_and_embedding_tables_before_discrete_kv_extension() {
+        use crate::engram::Storage;
         let host = ram(64 * GIB, 64 * GIB);
         let estimate = |integrated, options: &LoadOptions| {
             let gpu = DeviceCapability { integrated, ..discrete_gpu(94, 96) };
-            profile.estimate(&[gpu], host, options).map(Option::unwrap)
+            preview_with_tables(gpu, host, 0, options)
         };
         let mut options = LoadOptions {
             kv_cache_extend: KvCacheExtend::Off,
@@ -5166,10 +5191,10 @@ mod tests {
             let estimate = estimate(false, &options).unwrap();
             let m = &estimate.memory;
             let used = m.host_reserve_bytes + m.input_host_bytes + m.prefix_host_bytes
-                + m.embedding_host_bytes.unwrap() + m.host_kv_bytes.unwrap()
-                + profile.deployment.as_ref().unwrap().ranks[0].fixed_mapped_host_bytes;
-            assert!(m.host_kv_bytes.unwrap() > 0);
-            assert_eq!(m.host_kv_bytes, estimate.host_kv_pages.map(|pages| pages * 2 * MIB));
+                + m.embedding_host_bytes.unwrap() + m.host_kv_bytes
+                + qwen38_resident(0).ranks[0].fixed_mapped_host_bytes;
+            assert!(m.host_kv_bytes > 0);
+            assert_eq!(m.host_kv_bytes, estimate.host_kv_pages * 2 * MIB);
             assert!(used <= host.free && host.free - used < 2 * MIB, "{m:?}");
         }
 
@@ -5193,6 +5218,70 @@ mod tests {
         options.embedding_table_storage = None;
         options.embedding_table_share_from_config = true;
         estimate(false, &options).unwrap();
+    }
+
+    #[test]
+    fn preview_reserves_explicit_cache_and_scales_with_automatic_table_storage() {
+        let host = ram(64 * GIB, 64 * GIB);
+        for (cache, scales) in [
+            (Some(GIB), None),
+            (Some(8 * GIB), None),
+            (None, Some(true)),
+            (Some(GIB), Some(true)),
+        ] {
+            let options = LoadOptions {
+                embedding_table_cache_bytes: cache,
+                embedding_table_resident_scales: scales,
+                kv_cache_extend: KvCacheExtend::Ram,
+                ..Default::default()
+            };
+            let estimate = preview_with_tables(discrete_gpu(94, 96), host, 0, &options).unwrap();
+            let m = &estimate.memory;
+            let tables = m.embedding_host_bytes.unwrap();
+            if let Some(bytes) = cache {
+                assert_eq!(estimate.embedding.unwrap().cache_bytes, bytes);
+            }
+            if scales == Some(true) {
+                assert_eq!(m.embedding_resident_bytes, Some(5 * GIB));
+            }
+            assert!(m.host_kv_bytes > 0);
+            assert!(tables <= m.embedding_budget_bytes.unwrap(), "{m:?}");
+            let used = qwen38_resident(0).ranks[0].fixed_mapped_host_bytes
+                + m.host_reserve_bytes + m.input_host_bytes + tables + m.host_kv_bytes;
+            assert!(used <= host.free && host.free - used < 2 * MIB, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn preview_uses_final_device_pages_after_reducing_the_async_host_pool() {
+        let host = ram(64 * GIB, 64 * GIB);
+        let gpu = discrete_gpu(77, 96);
+        let preview = |kv_cache_extend| {
+            preview_with_tables(gpu, host, 64 * GIB, &LoadOptions {
+                kv_cache_extend,
+                ..Default::default()
+            }).unwrap()
+        };
+        let baseline = preview(KvCacheExtend::Off);
+        for mode in [KvCacheExtend::Ram, KvCacheExtend::Auto] {
+            let estimate = preview(mode);
+            let m = &estimate.memory;
+            let rank = &estimate.cache.ranks[0];
+            assert!(rank.host_pool_bytes < baseline.cache.ranks[0].host_pool_bytes);
+            assert!(estimate.device_kv_pages > baseline.device_kv_pages);
+            let used = qwen38_resident(0).ranks[0].fixed_mapped_host_bytes
+                + m.host_reserve_bytes + m.input_host_bytes + rank.host_pool_bytes
+                + rank.bounce_bytes + m.host_kv_bytes;
+            assert_eq!(host.free - used, m.embedding_budget_bytes.unwrap(), "{mode:?} {m:?}");
+            if mode == KvCacheExtend::Ram {
+                assert!(host.free - used - m.embedding_host_bytes.unwrap() < 2 * MIB, "{m:?}");
+            } else {
+                assert_eq!(
+                    estimate.device_kv_pages + estimate.host_kv_pages,
+                    estimate.host_kv_floor_pages.unwrap()
+                );
+            }
+        }
     }
 
     #[test]

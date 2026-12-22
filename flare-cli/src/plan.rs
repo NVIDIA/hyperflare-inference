@@ -95,8 +95,8 @@ struct Estimates {
     embedding_defer_row_cache: Option<bool>,
     effective_kv_limit: Option<String>,
     minimum_kv_tokens: u64,
-    host_kv_tokens: Option<u64>,
-    device_kv_tokens: Option<u64>,
+    host_kv_tokens: u64,
+    device_kv_tokens: u64,
     embedding_storage: Option<&'static str>,
     embedding_cache_bytes: Option<u64>,
 }
@@ -255,21 +255,16 @@ fn resolve(
         effective_kv_extension: match e.host_kv_pages {
             _ if c.page_tokens == 0 => "no KV cache",
             _ if devices.iter().any(|d| d.integrated) => "off (unified memory)",
-            Some(0) => "off",
-            Some(_) => "host RAM if VMM is supported",
-            None => "determined at load",
+            0 => "off",
+            _ => "host RAM if VMM is supported",
         },
         embedding_resident_scales: e.embedding.map(|p| p.resident_scales),
         embedding_prefetch: e.embedding.map(|p| p.prefetch_enabled),
         embedding_defer_row_cache: e.embedding.map(|p| p.defer_row_cache),
         effective_kv_limit: e.kv_limit.map(|m| m.to_string()),
-        host_kv_tokens: e
-            .host_kv_pages
-            .map(|p| p.saturating_mul(c.logical_page_tokens)),
+        host_kv_tokens: e.host_kv_pages.saturating_mul(c.logical_page_tokens),
         minimum_kv_tokens: e.minimum_kv_pages.saturating_mul(c.logical_page_tokens),
-        device_kv_tokens: e
-            .device_kv_pages
-            .map(|p| p.saturating_mul(c.logical_page_tokens)),
+        device_kv_tokens: e.device_kv_pages.saturating_mul(c.logical_page_tokens),
         embedding_storage: e.embedding.map(|p| match p.storage {
             Storage::Ram => "ram",
             Storage::Disk => "disk",
@@ -776,13 +771,13 @@ mod tests {
         assert_eq!(memory.host_reserve_bytes, 0);
         assert_eq!(estimates.effective_kv_extension, "off (unified memory)");
         assert_eq!(estimates.effective_kv_limit.as_deref(), Some("concurrency"));
-        assert_eq!(estimates.device_kv_tokens, Some(4 * 32768));
+        assert_eq!(estimates.device_kv_tokens, 4 * 32768);
         let limited = preview(&["--kv-cache-limit", "128"])
             .unwrap()
             .estimates
             .unwrap();
         assert_eq!(limited.concurrency, 2);
-        assert_eq!(limited.device_kv_tokens, Some(128));
+        assert_eq!(limited.device_kv_tokens, 128);
         assert!(preview(&["--kv-cache-limit", "128", "--max-concurrency", "3"]).is_err());
         assert!(preview(&["--max-concurrency", "5"]).is_err());
         assert!(preview(&["--memory-limit", "1M"]).is_err());
