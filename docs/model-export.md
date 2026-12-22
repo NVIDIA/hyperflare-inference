@@ -26,7 +26,7 @@ ignition export <checkpoint目录> --gpus <卡号> \
 | 磁盘 | 源 checkpoint 510 GB（92 文件）+ 产物约 483 至 509 GB（TP4）；TP8 core 目录约 575 至 594 GB（`du` 读数含与其他 core 硬链接共享的载荷，独有部分约 52 GB），落在 `paths.core_cache`（默认 `/root/.cache/flare/cores/models/<Model>/gb202-tp4-<ts>/` 或 `gb202-tp8-<ts>/`） |
 | 多 core 共享权重载荷 | 同一 checkpoint 的多个 core **硬链接共享**权重载荷（约 474 GB）。`du -sh` 一次读数是去重视觉差，删一个 core 只释放它独有的图数据（几 GB 级）——别按 `du` 读数估可回收空间 |
 | 耗时 | 27 至 54 分钟，取决于配置（见 [§4](#4-配置与性能)）。完成与否看日志末尾 `END rc=` 和 done 标记 |
-| 出网 | 首次装环境要解析 HF / GitHub 源，走代理（导出机用 `socks5h://127.0.0.1:11080` 跳板隧道）；recipes 与依赖装好、checkpoint 在本地之后，导出本身不挂代理也能跑 |
+| 出网 | 首次装环境要解析 HF / GitHub 源，走代理（导出机用跳板机 SOCKS 隧道）；recipes 与依赖装好、checkpoint 在本地之后，导出本身不挂代理也能跑 |
 
 ## 2. 步骤
 
@@ -194,8 +194,8 @@ flare run <core目录>/model.safetensors --gpus 0,1,2,3 --max-concurrency 32 \
 
 - **TP8 + row-shard 比 TP4 A2 高 15 至 20%**（16K 76k 对 66k、32K 92k 对 77k、64K 98k），每卡模型常驻 53.88 GiB（TP4 约 76 GiB）、83G 上限下 KV 池 35.0M tokens、启动 154 秒、冒烟 `12*13=156` / stop。
 - 同为无 row-shard 的默认档，TP8 比 TP4 A1（16K 42k / 32K 46k）慢约 15%：专家分片 288 被 b12x 补到 384（+33% 专家计算）、8 卡环步数更多且跨 NUMA socket；移植 row-shard 后反超。
-- 12-22 时 .111 该模型下有三个 core：`gb202-tp4-202612182217`（483G）、`gb202-tp8-202612211529`（575G）、`gb202-tp8-202612220140`（`du` 594G，与前者硬链接共享、独有约 52G）。
-- 过程记录：[.241 issue 8](http://10.10.3.241:3000/xzw/hyperflare-inference/issues/8)（.111 `/root/flare_tp68_ops_1221/`：导出日志、启停脚本 `serve_tp68.sh`、探针 `prefill_probe_tp68.py`、补丁 `.bak`）。
+- 12-22 时导出机上该模型有三个 core：`gb202-tp4-202612182217`（483G）、`gb202-tp8-202612211529`（575G）、`gb202-tp8-202612220140`（`du` 594G，与前者硬链接共享、独有约 52G）。
+- 过程记录见 .241 仓的 TP8 导出 issue（按标题找）；导出机 `/root/flare_tp68_ops_1221/` 留有导出日志、启停脚本 `serve_tp68.sh`、探针 `prefill_probe_tp68.py` 与补丁备份。
 
 ## 5. 相关
 
