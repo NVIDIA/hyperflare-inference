@@ -119,9 +119,11 @@ def test_compile_devices_validation_overlap_and_hardware_parity(tmp_path):
     assert tuple(g.index for g in single_helper.compile_gpus) == (2,)
 
     # Invalid syntax, duplicates, reversed ranges, and out-of-range indices fail closed.
-    for bad in ("", "abc", "0,0", "0-2,2", "3-1", "-1", "0,,1"):
+    for bad in ("", "abc", "0,0", "0-2,2", "3-1", "0,3-1", "-1", "0,,1"):
         with pytest.raises(UsageError, match="--compile-gpus"):
             preparation.derive(configuration, model, host, gpus="0", compile_gpus=bad)
+    with pytest.raises(UsageError, match="increasing ranges"):
+        planning.parse_gpus("0,3-1")
     with pytest.raises(UsageError, match="outside the visible device list"):
         preparation.derive(configuration, model, host, gpus="0", compile_gpus="0,4")
 
@@ -281,6 +283,50 @@ def test_unified_multi_tp_export_validates_and_preserves_compile_gpus(tmp_path, 
     assert launched_cmds == []
 
 
+def test_plan_positional_constructor_preserves_legacy_field_order(tmp_path):
+    recipe = _recipe()
+    checkpoint = recipe.checkpoints[0]
+    gpus = (_gpu(0),)
+    sentinel_replica = SimpleNamespace(index=0, count=2)
+    sentinel_selection = None
+    plan = planning.Plan(
+        recipe,
+        checkpoint,
+        gpus,
+        recipe.parameters,
+        65536,
+        8,
+        1024,
+        16 * GIB,
+        2 * GIB,
+        tmp_path,
+        (),
+        sentinel_replica,
+        sentinel_selection,
+        1,
+    )
+    assert plan.hub_cache == tmp_path
+    assert plan.tuning_gpus == ()
+    assert plan.tuning_replica is sentinel_replica
+    assert plan.benchmark_selection is None
+    assert plan.lcm_shards == 1
+    assert plan.compile_gpus == ()
+
+    with_helpers = planning.Plan(
+        recipe,
+        checkpoint,
+        gpus,
+        recipe.parameters,
+        65536,
+        8,
+        1024,
+        16 * GIB,
+        2 * GIB,
+        compile_gpus=(_gpu(0), _gpu(1)),
+    )
+    assert tuple(g.index for g in with_helpers.compile_gpus) == (0, 1)
+
+
 def _record_compile_gpus_prepare(directory, _config, *, rank, **_kwargs):
     import json
     from pathlib import Path
@@ -296,20 +342,30 @@ def _record_compile_gpus_prepare(directory, _config, *, rank, **_kwargs):
     )
 
 
-def _rank_group_compile_gpus_coordinator(directory, gpus):
+def _rank_group_compile_gpus_coordinator(directory, gpus, mode):
     from ignition.preparation import rank_group
 
-    config = SimpleNamespace(devices=(0, 1))
-    with compile_pool.bind_compile_gpus(gpus):
+    if mode == "bound":
+        config = SimpleNamespace(devices=(0, 1))
+        with compile_pool.bind_compile_gpus(gpus):
+            with rank_group.prepare_group(directory, config, _record_compile_gpus_prepare):
+                pass
+    elif mode == "config_only":
+        assert compile_pool.current_compile_gpus() == ()
+        config = SimpleNamespace(devices=(0, 1), compile_gpus=gpus)
         with rank_group.prepare_group(directory, config, _record_compile_gpus_prepare):
             pass
+        assert compile_pool.current_compile_gpus() == ()
+    else:
+        raise AssertionError(f"unexpected mode: {mode}")
 
 
 @pytest.mark.skipif(
     sys.platform != "linux",
     reason="local rank supervision requires Linux pidfds",
 )
-def test_prepare_group_propagates_compile_gpus_to_spawned_peers(tmp_path):
+@pytest.mark.parametrize("mode", ["bound", "config_only"])
+def test_prepare_group_propagates_compile_gpus_to_spawned_peers(tmp_path, mode):
     import json
     import multiprocessing
 
@@ -317,7 +373,7 @@ def test_prepare_group_propagates_compile_gpus_to_spawned_peers(tmp_path):
     gpus = tuple(_gpu(i) for i in range(4))
     proc = multiprocessing.get_context("spawn").Process(
         target=_rank_group_compile_gpus_coordinator,
-        args=(str(tmp_path), gpus),
+        args=(str(tmp_path), gpus, mode),
     )
     proc.start()
     try:

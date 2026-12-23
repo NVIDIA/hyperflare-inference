@@ -10,7 +10,7 @@ prefix snapshots borrow KV backing while retained; an idle snapshot slot costs
 no physical memory. Active requests need at least 8,192 tokens each.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 
@@ -180,7 +180,11 @@ def parse_gpus(text: str, *, flag: str = "--gpus") -> tuple[int, ...]:
         first, dash, last = part.strip().partition("-")
         if not first.isdecimal() or (dash and not last.isdecimal()):
             raise UsageError(f"{flag} expects indices such as 0, 0,1, or 0-3; got {text!r}")
-        indices.extend(range(int(first), int(last if dash else first) + 1))
+        start = int(first)
+        end = int(last) if dash else start
+        if start > end:
+            raise UsageError(f"{flag} expects distinct indices in increasing ranges; got {text!r}")
+        indices.extend(range(start, end + 1))
     if not indices or len(set(indices)) != len(indices):
         raise UsageError(f"{flag} expects distinct indices in increasing ranges; got {text!r}")
     return tuple(indices)
@@ -208,10 +212,10 @@ class Plan:
     graph_bytes: int
     hub_cache: Path | None = None
     tuning_gpus: tuple[Gpu, ...] = ()
-    compile_gpus: tuple[Gpu, ...] = ()
     tuning_replica: TuningReplica | None = None
     benchmark_selection: BenchmarkSelection | None = None
     lcm_shards: int | None = None
+    compile_gpus: tuple[Gpu, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self):
         if not isinstance(self.parameters, RecipeParameters):

@@ -298,7 +298,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
 
     if dist.is_initialized():
         raise RuntimeError("rank preparation requires exclusive ownership of the control group")
-    from .compile_pool import current_compile_gpus
+    from .compile_pool import bind_compile_gpus, current_compile_gpus
     from .core_snapshot import _OPTIONS
     from .module_images import ModuleImages
     from .source_identity import current_source_roots
@@ -341,7 +341,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             _use_loopback()
             dist.init_process_group("gloo", init_method=address, rank=0, world_size=len(config.devices),
                                     timeout=_PREPARATION_TIMEOUT)
-        with local_progress_pair(connections[0] if connections else None, _PREPARATION_TIMEOUT):
+        with bind_compile_gpus(compile_gpus or None), local_progress_pair(connections[0] if connections else None, _PREPARATION_TIMEOUT):
             model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
                             **({} if core_storage is None else {"core_storage": core_storage}))
         if getattr(config, "retain_graphs", False):

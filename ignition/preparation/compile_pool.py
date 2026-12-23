@@ -9,8 +9,11 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+import json
 import multiprocessing
 import os
+import subprocess
+import sys
 import threading
 
 import torch
@@ -31,8 +34,6 @@ _WORKER_DEVICE_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
 _COMPILE_GPUS: ContextVar[tuple[object, ...]] = ContextVar(
     "flare_compile_gpus", default=()
 )
-# Serializes transient `CUDA_VISIBLE_DEVICES` updates while spawning helper-GPU worker pools.
-_CUDA_ENV_SPAWN_LOCK = threading.Lock()
 # Linux integrated SoCs with <= 16 GiB DRAM: measured 120 MiB CUDA context and 930 MiB MemAvailable
 # delta (1000 MiB VmHWM) for one spawned Inductor worker on 8 GiB Orin Nano. Concurrent workers
 # require 2 GiB each (total shared DRAM, including device storage); the single-worker floor admits
@@ -81,7 +82,12 @@ def bind_compile_gpus(gpus=None):
     if gpus is None:
         yield
         return
-    normalized = (gpus,) if isinstance(gpus, str) else tuple(gpus)
+    if isinstance(gpus, str):
+        normalized = tuple(_parse_compile_gpu_tokens(gpus))
+    elif isinstance(gpus, (bytes, bytearray)):
+        raise TypeError("compile_gpus must be a sequence of GPU indices, UUIDs, or Gpu descriptors")
+    else:
+        normalized = tuple(gpus)
     token = _COMPILE_GPUS.set(normalized)
     try:
         yield
@@ -89,28 +95,22 @@ def bind_compile_gpus(gpus=None):
         _COMPILE_GPUS.reset(token)
 
 
-def _effective_compile_gpus(compile_gpus):
+def _resolve_effective_compile_gpus(compile_gpus) -> tuple[bool, object]:
+    """Resolve `(use_helpers, selection)` while distinguishing `None` (inherit) from `()` (disable)."""
     if compile_gpus is not None:
-        if isinstance(compile_gpus, str):
-            return compile_gpus
-        return compile_gpus if compile_gpus else None
-    bound = _COMPILE_GPUS.get()
-    return bound if bound else None
-
-
-@contextmanager
-def _scoped_cuda_visible_devices(cvd: str):
-    """Temporarily set `CUDA_VISIBLE_DEVICES` under `_CUDA_ENV_SPAWN_LOCK` while spawning workers."""
-    with _CUDA_ENV_SPAWN_LOCK:
-        previous = os.environ.get("CUDA_VISIBLE_DEVICES")
-        os.environ["CUDA_VISIBLE_DEVICES"] = cvd
+        if isinstance(compile_gpus, (str, bytes, bytearray)):
+            return True, compile_gpus
         try:
-            yield
-        finally:
-            if previous is None:
-                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-            else:
-                os.environ["CUDA_VISIBLE_DEVICES"] = previous
+            items = tuple(compile_gpus)
+        except TypeError:
+            return True, compile_gpus
+        if items:
+            return True, items
+        return False, ()
+    bound = _COMPILE_GPUS.get()
+    if bound:
+        return True, bound
+    return False, None
 
 
 def _worker_memory_budget(*, shared: bool, total_bytes: int, headroom_bytes: int) -> tuple[int, int, int, int]:
@@ -143,6 +143,24 @@ def _normalize_uuid(raw: object) -> str | None:
 
 def _is_uuid_spec(text: str) -> bool:
     return (text.startswith("GPU-") and len(text) > 4) or (text.startswith("MIG-") and len(text) > 4)
+
+
+def _format_uuid_env_entry(norm_uuid: str, *, original: str | None = None) -> str:
+    if norm_uuid.startswith("mig-"):
+        if original is not None and original.lower() == norm_uuid:
+            return original
+        return f"MIG-{norm_uuid[4:]}"
+    return f"GPU-{norm_uuid}"
+
+
+def _resolve_cuda_device_ordinal(device: torch.device) -> int:
+    """Resolve an explicit or unindexed CUDA device to its active integer ordinal."""
+    if device.index is not None:
+        return int(device.index)
+    try:
+        return int(torch.cuda.current_device())
+    except (RuntimeError, AssertionError):
+        return 0
 
 
 def _validate_rank_and_world(rank: int, world_size: int) -> tuple[int, int]:
@@ -255,6 +273,65 @@ def _nvml_cuda_cores_for_device(uuid: str | None, env_entry: str | None) -> int 
         nvml.shutdown()
 
 
+_EXTERNAL_INTEGRATED_MEMORY_SCRIPT = (
+    "import json, sys; "
+    "from ignition.planning import _integrated_memory; "
+    "bus_id = sys.argv[1] or None; "
+    "required = sys.argv[2] == '1'; "
+    "result = _integrated_memory(bus_id, required=required, index=0); "
+    "print(json.dumps(None if result is None else [int(result[0]), int(result[1])]))"
+)
+
+
+def _probe_external_integrated_memory(
+    env_entry: str,
+    bus_id: str | None,
+    *,
+    required: bool,
+) -> tuple[int, int] | None:
+    """Query integrated GPU memory in a child process where `env_entry` is CUDA-visible."""
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = env_entry
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _EXTERNAL_INTEGRATED_MEMORY_SCRIPT,
+                "" if bus_id is None else bus_id,
+                "1" if required else "0",
+            ],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception as error:  # noqa: BLE001
+        raise ValueError(f"cannot inspect integrated compile GPU {env_entry!r}: {error}") from error
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise ValueError(f"cannot inspect integrated compile GPU {env_entry!r}: {detail}")
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise ValueError(f"missing integrated memory probe output for compile GPU {env_entry!r}")
+    try:
+        parsed = json.loads(lines[-1])
+    except Exception as error:  # noqa: BLE001
+        raise ValueError(
+            f"invalid integrated memory probe output for compile GPU {env_entry!r}: {completed.stdout!r}"
+        ) from error
+    if parsed is None:
+        if required:
+            raise ValueError(f"compile GPU {env_entry!r} did not report integrated memory")
+        return None
+    total, free = int(parsed[0]), int(parsed[1])
+    if os.name != "nt":
+        # Match `host_memory.device_memory_info`: bound Linux integrated free memory by cgroup limits.
+        free = min(total, free, host_memory.available_bytes())
+    return total, free
+
+
 def _probe_external_gpu(spec: _ResolvedCompileGpu) -> _ProbedCompileGpu:
     """Query hardware properties and live free VRAM via NVML for a GPU masked from parent CUDA."""
     try:
@@ -270,20 +347,38 @@ def _probe_external_gpu(spec: _ResolvedCompileGpu) -> _ProbedCompileGpu:
             handle = nvml.device_get_handle_by_index_v2(int(spec.env_entry))
         else:
             raise ValueError(f"unsupported external compile GPU specifier {spec.env_entry!r}")
-        name = str(nvml.device_get_name(handle)).strip()
+        raw_name = nvml.device_get_name(handle)
+        name = (raw_name.decode() if isinstance(raw_name, bytes) else str(raw_name)).strip()
         major, minor = (int(v) for v in nvml.device_get_cuda_compute_capability(handle))
-        uuid = _normalize_uuid(nvml.device_get_uuid(handle))
+        raw_uuid = nvml.device_get_uuid(handle)
+        uuid = _normalize_uuid(raw_uuid.decode() if isinstance(raw_uuid, bytes) else raw_uuid)
         try:
             cuda_cores = int(nvml.device_get_num_gpu_cores(handle))
         except nvml.NotSupportedError:
             cuda_cores = None
+
+        def _pci_bus_id() -> str | None:
+            try:
+                raw_bus = nvml.device_get_pci_info_v3(handle).bus_id
+            except nvml.NotSupportedError:
+                return None
+            return raw_bus.decode() if isinstance(raw_bus, bytes) else str(raw_bus)
+
         try:
             memory = nvml.device_get_memory_info_v2(handle)
-            free_bytes, total_bytes, is_integrated = int(memory.free), int(memory.total), False
+            total_bytes, free_bytes, is_integrated = int(memory.total), int(memory.free), False
+            if os.name == "nt":
+                shared = _probe_external_integrated_memory(spec.env_entry, _pci_bus_id(), required=False)
+                if shared is not None:
+                    total_bytes, free_bytes = shared
+                    is_integrated = True
         except nvml.NotSupportedError:
-            # Integrated SoCs do not report dedicated NVML memory; parity validation rejects
-            # mixing integrated helpers with discrete targets.
-            free_bytes, total_bytes, is_integrated = 0, 0, True
+            # Integrated GPUs (GB10, Jetson Orin) allocate from system memory and may not expose PCI info.
+            shared = _probe_external_integrated_memory(spec.env_entry, _pci_bus_id(), required=True)
+            if shared is None:
+                raise ValueError(f"compile GPU {spec.label} did not report integrated memory")
+            total_bytes, free_bytes = shared
+            is_integrated = True
     except ValueError:
         raise
     except Exception as error:  # noqa: BLE001 - Any invalid UUID, ordinal, or NVML error fails closed.
@@ -324,6 +419,7 @@ def _validate_hardware_parity(
     helper: _GpuHardwareProfile,
     *,
     helper_label: str,
+    require_optin_shared_mem: bool = False,
 ) -> None:
     if (helper.major, helper.minor) != (target.major, target.minor):
         raise ValueError(
@@ -348,15 +444,18 @@ def _validate_hardware_parity(
             f"compile GPU {helper_label} multi_processor_count={helper.multi_processor_count} "
             f"does not match target device multi_processor_count={target.multi_processor_count}"
         )
-    if (
-        target.shared_memory_per_block_optin is not None
-        and helper.shared_memory_per_block_optin is not None
-        and helper.shared_memory_per_block_optin != target.shared_memory_per_block_optin
-    ):
-        raise ValueError(
-            f"compile GPU {helper_label} shared_memory_per_block_optin={helper.shared_memory_per_block_optin} "
-            f"does not match target device shared_memory_per_block_optin={target.shared_memory_per_block_optin}"
-        )
+    if target.shared_memory_per_block_optin is not None:
+        if helper.shared_memory_per_block_optin is None:
+            if require_optin_shared_mem:
+                raise ValueError(
+                    f"compile GPU {helper_label} is missing shared_memory_per_block_optin "
+                    f"(target requires {target.shared_memory_per_block_optin})"
+                )
+        elif helper.shared_memory_per_block_optin != target.shared_memory_per_block_optin:
+            raise ValueError(
+                f"compile GPU {helper_label} shared_memory_per_block_optin={helper.shared_memory_per_block_optin} "
+                f"does not match target device shared_memory_per_block_optin={target.shared_memory_per_block_optin}"
+            )
     if (
         target.cuda_cores is not None
         and helper.cuda_cores is not None
@@ -383,18 +482,27 @@ def _verify_worker_hardware(device, expected_hardware) -> None:
         shared_memory_per_block_optin=exp_optin,
         is_integrated=exp_integrated,
     )
-    _validate_hardware_parity(expected, actual, helper_label=f"worker {device}")
+    _validate_hardware_parity(
+        expected,
+        actual,
+        helper_label=f"worker {device}",
+        require_optin_shared_mem=True,
+    )
 
 
-def _visible_cuda_uuid_map(cvd_entries: tuple[str, ...] | None) -> dict[str, int]:
-    """Map normalized UUIDs of CUDA devices currently visible to this process to their logical ordinals."""
-    uuid_to_ordinal: dict[str, int] = {}
+def _visible_cuda_uuid_maps(
+    cvd_entries: tuple[str, ...] | None,
+) -> tuple[dict[int, str], dict[str, int], dict[int, str]]:
+    """Return `(ordinal_to_full_uuid, full_uuid_to_ordinal, cvd_uuid_prefixes)` for visible devices."""
+    ordinal_to_full_uuid: dict[int, str] = {}
+    full_uuid_to_ordinal: dict[str, int] = {}
+    cvd_uuid_prefixes: dict[int, str] = {}
     if cvd_entries is not None:
         for ordinal, entry in enumerate(cvd_entries):
             if _is_uuid_spec(entry):
                 norm = _normalize_uuid(entry)
                 if norm is not None:
-                    uuid_to_ordinal[norm] = ordinal
+                    cvd_uuid_prefixes[ordinal] = norm
     try:
         count = int(torch.cuda.device_count())
     except Exception:  # noqa: BLE001 - CPU-only or uninitialized driver returns no visible devices.
@@ -406,8 +514,9 @@ def _visible_cuda_uuid_map(cvd_entries: tuple[str, ...] | None) -> dict[str, int
             continue
         norm = _normalize_uuid(getattr(props, "uuid", None))
         if norm is not None:
-            uuid_to_ordinal.setdefault(norm, ordinal)
-    return uuid_to_ordinal
+            ordinal_to_full_uuid[ordinal] = norm
+            full_uuid_to_ordinal.setdefault(norm, ordinal)
+    return ordinal_to_full_uuid, full_uuid_to_ordinal, cvd_uuid_prefixes
 
 
 def _parse_compile_gpu_tokens(compile_gpus) -> list[object]:
@@ -455,7 +564,7 @@ def _resolve_compile_gpus(compile_gpus, target_device) -> tuple[_ResolvedCompile
         if parent_cvd is not None
         else None
     )
-    uuid_to_ordinal = _visible_cuda_uuid_map(cvd_entries)
+    ordinal_to_full_uuid, full_uuid_to_ordinal, cvd_uuid_prefixes = _visible_cuda_uuid_maps(cvd_entries)
 
     def resolve_logical_index(idx: int, *, label: str) -> _ResolvedCompileGpu:
         if idx < 0:
@@ -469,13 +578,15 @@ def _resolve_compile_gpus(compile_gpus, target_device) -> tuple[_ResolvedCompile
         else:
             env_entry = str(idx)
         visible_ordinal = idx
-        norm_uuid = _normalize_uuid(env_entry) if _is_uuid_spec(env_entry) else None
-        if norm_uuid is None:
-            for known_uuid, known_ord in uuid_to_ordinal.items():
-                if known_ord == visible_ordinal:
-                    norm_uuid = known_uuid
-                    break
-        dedup_key = f"uuid:{norm_uuid}" if norm_uuid is not None else f"entry:{env_entry}"
+        full_uuid = ordinal_to_full_uuid.get(visible_ordinal)
+        if full_uuid is not None:
+            dedup_key = f"uuid:{full_uuid}"
+            if _is_uuid_spec(env_entry):
+                env_entry = _format_uuid_env_entry(full_uuid, original=env_entry)
+        elif visible_ordinal in cvd_uuid_prefixes:
+            dedup_key = f"uuid:{cvd_uuid_prefixes[visible_ordinal]}"
+        else:
+            dedup_key = f"entry:{env_entry}"
         return _ResolvedCompileGpu(
             env_entry=env_entry,
             label=label,
@@ -487,12 +598,42 @@ def _resolve_compile_gpus(compile_gpus, target_device) -> tuple[_ResolvedCompile
         norm = _normalize_uuid(uuid_str)
         if norm is None:
             raise ValueError(f"invalid compile GPU UUID {uuid_str!r}")
-        visible_ordinal = uuid_to_ordinal.get(norm)
+        visible_ordinal = full_uuid_to_ordinal.get(norm)
+        canonical_uuid = norm
+        if visible_ordinal is None and ordinal_to_full_uuid:
+            prefix_matches = [
+                (ordinal, full_uuid)
+                for ordinal, full_uuid in ordinal_to_full_uuid.items()
+                if full_uuid.startswith(norm)
+            ]
+            if len(prefix_matches) > 1:
+                raise ValueError(f"ambiguous compile GPU UUID prefix {uuid_str!r}")
+            if len(prefix_matches) == 1:
+                visible_ordinal, canonical_uuid = prefix_matches[0]
+        if visible_ordinal is None and cvd_uuid_prefixes:
+            cvd_matches = [
+                (ordinal, prefix)
+                for ordinal, prefix in cvd_uuid_prefixes.items()
+                if prefix == norm or norm.startswith(prefix) or prefix.startswith(norm)
+            ]
+            if len(cvd_matches) > 1:
+                raise ValueError(f"ambiguous compile GPU UUID {uuid_str!r}")
+            if len(cvd_matches) == 1:
+                visible_ordinal, matched_prefix = cvd_matches[0]
+                if visible_ordinal in ordinal_to_full_uuid:
+                    canonical_uuid = ordinal_to_full_uuid[visible_ordinal]
+                elif len(matched_prefix) > len(canonical_uuid):
+                    canonical_uuid = matched_prefix
+        env_entry = (
+            _format_uuid_env_entry(canonical_uuid, original=uuid_str)
+            if canonical_uuid != norm
+            else uuid_str
+        )
         return _ResolvedCompileGpu(
-            env_entry=uuid_str,
+            env_entry=env_entry,
             label=label,
             visible_ordinal=visible_ordinal,
-            dedup_key=f"uuid:{norm}",
+            dedup_key=f"uuid:{canonical_uuid}",
         )
 
     resolved: list[_ResolvedCompileGpu] = []
@@ -505,7 +646,7 @@ def _resolve_compile_gpus(compile_gpus, target_device) -> tuple[_ResolvedCompile
         elif isinstance(item, torch.device):
             if item.type != "cuda":
                 raise ValueError(f"compile_gpus entries must be CUDA devices, got {item}")
-            idx = 0 if item.index is None else item.index
+            idx = _resolve_cuda_device_ordinal(item)
             spec = resolve_logical_index(idx, label=str(item))
         elif isinstance(item, str):
             text = item.strip()
@@ -536,6 +677,21 @@ def _resolve_compile_gpus(compile_gpus, target_device) -> tuple[_ResolvedCompile
     return tuple(resolved)
 
 
+def _canonicalize_resolved_spec(
+    spec: _ResolvedCompileGpu,
+    hardware_uuid: str | None,
+) -> _ResolvedCompileGpu:
+    if hardware_uuid is None:
+        return spec
+    dedup_key = f"uuid:{hardware_uuid}"
+    env_entry = spec.env_entry
+    if _is_uuid_spec(env_entry):
+        env_entry = _format_uuid_env_entry(hardware_uuid, original=env_entry)
+    if dedup_key == spec.dedup_key and env_entry == spec.env_entry:
+        return spec
+    return replace(spec, env_entry=env_entry, dedup_key=dedup_key)
+
+
 def _partition_compile_gpus(
     specs: Sequence[_ResolvedCompileGpu],
     *,
@@ -548,23 +704,65 @@ def _partition_compile_gpus(
 
 
 def _worker_cuda_env(
-    target_entry: str,
+    target: _ResolvedCompileGpu | str,
     *,
     logical_ordinal: int,
-    padding_pool: Sequence[str],
+    padding_pool: Sequence[_ResolvedCompileGpu | str],
 ) -> tuple[str, int]:
-    """Build `(CUDA_VISIBLE_DEVICES, worker_ordinal)` placing `target_entry` at `logical_ordinal` when possible.
+    """Build `(CUDA_VISIBLE_DEVICES, worker_ordinal)` placing `target` at `logical_ordinal` when possible.
 
-    CUDA reports zero devices when `CUDA_VISIBLE_DEVICES` contains duplicate entries. When fewer than
-    `logical_ordinal` distinct padding GPUs exist in `padding_pool`, expose only `target_entry` at
-    ordinal 0 so workers still initialize cleanly and `ForwardCache._load` relocates the artifact.
+    CUDA reports zero devices when `CUDA_VISIBLE_DEVICES` contains duplicate physical GPUs,
+    and stops parsing when numeric indices and UUIDs are mixed. Filter padding slots by
+    resolved physical identity and normalize mixed numeric/UUID slots to full UUIDs when
+    available. When fewer than `logical_ordinal` distinct compatible padding GPUs exist,
+    expose only `target` at ordinal 0 so workers still initialize cleanly and
+    `ForwardCache._load` relocates the artifact.
     """
+    def _entry_and_key(item: _ResolvedCompileGpu | str) -> tuple[str, str]:
+        if isinstance(item, _ResolvedCompileGpu):
+            return item.env_entry, item.dedup_key
+        return item, item
+
+    def _uuid_entry(entry: str, key: str) -> str | None:
+        if _is_uuid_spec(entry):
+            return entry
+        if key.startswith("uuid:"):
+            return _format_uuid_env_entry(key[5:])
+        return None
+
+    target_entry, target_key = _entry_and_key(target)
     if logical_ordinal == 0:
         return target_entry, 0
-    dummies = [entry for entry in padding_pool if entry != target_entry]
-    if len(dummies) >= logical_ordinal:
-        return ",".join((*dummies[:logical_ordinal], target_entry)), logical_ordinal
-    return target_entry, 0
+
+    distinct: list[tuple[str, str]] = []
+    seen_keys = {target_key}
+    for candidate in padding_pool:
+        cand_entry, cand_key = _entry_and_key(candidate)
+        if cand_key in seen_keys or cand_entry == target_entry:
+            continue
+        seen_keys.add(cand_key)
+        distinct.append((cand_entry, cand_key))
+
+    if len(distinct) < logical_ordinal:
+        return target_entry, 0
+
+    chosen = distinct[:logical_ordinal]
+    all_entries = [entry for entry, _ in chosen] + [target_entry]
+    has_uuid = any(_is_uuid_spec(entry) for entry in all_entries)
+    has_numeric = any(not _is_uuid_spec(entry) for entry in all_entries)
+    if has_uuid and has_numeric:
+        target_uuid = _uuid_entry(target_entry, target_key)
+        if target_uuid is not None:
+            uuid_dummies = []
+            for cand_entry, cand_key in distinct:
+                cand_uuid = _uuid_entry(cand_entry, cand_key)
+                if cand_uuid is not None and cand_uuid != target_uuid:
+                    uuid_dummies.append(cand_uuid)
+            if len(uuid_dummies) >= logical_ordinal:
+                return ",".join((*uuid_dummies[:logical_ordinal], target_uuid)), logical_ordinal
+        return target_entry, 0
+
+    return ",".join((*all_entries[:-1], target_entry)), logical_ordinal
 
 
 def _assign_workers_to_gpus(per_gpu_capacities: Sequence[int], total_workers: int) -> tuple[int, ...]:
@@ -579,6 +777,42 @@ def _assign_workers_to_gpus(per_gpu_capacities: Sequence[int], total_workers: in
         assigned[chosen] += 1
         remaining -= 1
     return tuple(assigned)
+
+
+def _gpu_headroom_bytes(
+    spec: _ResolvedCompileGpu,
+    *,
+    target_ordinal: int,
+    world_size: int,
+    headroom_bytes: int,
+) -> int:
+    if spec.visible_ordinal == target_ordinal:
+        return headroom_bytes
+    if world_size > 1 and spec.visible_ordinal is not None and spec.visible_ordinal < world_size:
+        return headroom_bytes
+    return 0
+
+
+def _compute_per_gpu_capacities(
+    my_probed: Sequence[_ProbedCompileGpu],
+    *,
+    target_ordinal: int,
+    world_size: int,
+    device_bytes: int,
+    headroom_bytes: int,
+    apply_default_cap: bool,
+) -> tuple[int, ...]:
+    caps = []
+    for item in my_probed:
+        reserved = _gpu_headroom_bytes(
+            item.spec,
+            target_ordinal=target_ordinal,
+            world_size=world_size,
+            headroom_bytes=headroom_bytes,
+        )
+        raw = max(0, (item.free_bytes - reserved) // device_bytes)
+        caps.append(min(_DEFAULT_MAX_WORKERS, raw) if apply_default_cap else raw)
+    return tuple(caps)
 
 
 def _validate_and_probe_compile_gpus(
@@ -596,7 +830,7 @@ def _validate_and_probe_compile_gpus(
     has_external = any(spec.visible_ordinal is None for spec in resolved_all)
     if has_external and target_hw.cuda_cores is None:
         parent_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-        target_ord = 0 if device.index is None else device.index
+        target_ord = _resolve_cuda_device_ordinal(device)
         target_env = None
         if parent_cvd is not None:
             entries = [entry.strip() for entry in parent_cvd.split(",") if entry.strip()]
@@ -607,15 +841,27 @@ def _validate_and_probe_compile_gpus(
         target_cores = _nvml_cuda_cores_for_device(target_hw.uuid, target_env)
         if target_cores is not None:
             target_hw = replace(target_hw, cuda_cores=target_cores)
-    my_specs = _partition_compile_gpus(resolved_all, rank=rank, world_size=world_size)
-    my_set = set(my_specs)
-    probed_by_spec: dict[_ResolvedCompileGpu, _ProbedCompileGpu] = {}
+    my_initial = set(_partition_compile_gpus(resolved_all, rank=rank, world_size=world_size))
+    canonical_specs: list[_ResolvedCompileGpu] = []
+    probed_all: list[_ProbedCompileGpu] = []
+    seen_canonical_keys: set[str] = set()
     for spec in resolved_all:
-        probed = _probe_compile_gpu(spec, need_memory=need_memory and spec in my_set)
-        _validate_hardware_parity(target_hw, probed.hardware, helper_label=spec.label)
-        probed_by_spec[spec] = probed
-    my_probed = tuple(probed_by_spec[spec] for spec in my_specs)
-    return target_hw, resolved_all, my_probed
+        probed = _probe_compile_gpu(spec, need_memory=need_memory and spec in my_initial)
+        _validate_hardware_parity(
+            target_hw,
+            probed.hardware,
+            helper_label=spec.label,
+            require_optin_shared_mem=spec.visible_ordinal is not None,
+        )
+        canonical_spec = _canonicalize_resolved_spec(spec, probed.hardware.uuid)
+        if canonical_spec.dedup_key in seen_canonical_keys:
+            raise ValueError(f"duplicate compile GPU specification: {spec.label}")
+        seen_canonical_keys.add(canonical_spec.dedup_key)
+        canonical_specs.append(canonical_spec)
+        probed_all.append(replace(probed, spec=canonical_spec))
+    resolved_canonical = tuple(canonical_specs)
+    my_probed = tuple(probed_all[rank::world_size])
+    return target_hw, resolved_canonical, my_probed
 
 
 @dataclass(frozen=True)
@@ -677,7 +923,7 @@ def _sample_multi_gpu_resources(
         device, effective_gpus, rank=rank, world_size=world_size, need_memory=True,
     )
     shared = target_hw.is_integrated
-    target_ordinal = 0 if device.index is None else device.index
+    target_ordinal = _resolve_cuda_device_ordinal(device)
     total_ref = min(item.total_bytes for item in my_probed) if my_probed else device_memory_info(device)[1]
     device_bytes, worker_bytes, min_worker_bytes, headroom = _worker_memory_budget(
         shared=shared, total_bytes=total_ref, headroom_bytes=headroom_bytes,
@@ -694,21 +940,14 @@ def _sample_multi_gpu_resources(
             my_probed,
         )
 
-    def gpu_headroom(spec: _ResolvedCompileGpu) -> int:
-        if spec.visible_ordinal == target_ordinal:
-            return headroom_bytes
-        if world_size > 1 and spec.visible_ordinal is not None and spec.visible_ordinal < world_size:
-            return headroom_bytes
-        return 0
-
-    def compute_caps(items: Sequence[_ProbedCompileGpu]) -> tuple[int, ...]:
-        caps = []
-        for item in items:
-            raw = max(0, (item.free_bytes - gpu_headroom(item.spec)) // device_bytes)
-            caps.append(min(_DEFAULT_MAX_WORKERS, raw) if compile_workers is None else raw)
-        return tuple(caps)
-
-    per_gpu_caps = compute_caps(my_probed)
+    per_gpu_caps = _compute_per_gpu_capacities(
+        my_probed,
+        target_ordinal=target_ordinal,
+        world_size=world_size,
+        device_bytes=device_bytes,
+        headroom_bytes=headroom_bytes,
+        apply_default_cap=compile_workers is None,
+    )
     if shared:
         available = min(available, min(item.free_bytes for item in my_probed))
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS * len(my_probed))
@@ -728,7 +967,14 @@ def _sample_multi_gpu_resources(
             else:
                 refreshed.append(item)
         my_probed = tuple(refreshed)
-        per_gpu_caps = compute_caps(my_probed)
+        per_gpu_caps = _compute_per_gpu_capacities(
+            my_probed,
+            target_ordinal=target_ordinal,
+            world_size=world_size,
+            device_bytes=device_bytes,
+            headroom_bytes=headroom_bytes,
+            apply_default_cap=compile_workers is None,
+        )
         if shared:
             available = min(host_memory.available_bytes(), min(item.free_bytes for item in my_probed))
 
@@ -761,8 +1007,8 @@ def compiler_resources(
     limit = min(cpu_workers(compile_workers), cpu_workers())
     if compile_workers is None:
         limit = min(limit, options['compile_threads'])
-    effective_gpus = _effective_compile_gpus(compile_gpus)
-    if effective_gpus is None:
+    use_helpers, effective_gpus = _resolve_effective_compile_gpus(compile_gpus)
+    if not use_helpers:
         return _sample_single_device_resources(
             device, headroom_bytes=headroom_bytes, compile_workers=compile_workers, limit=limit,
         )
@@ -867,12 +1113,15 @@ class _MultiGPUCompilePool:
     def __init__(
         self,
         logical_device: torch.device,
-        gpu_worker_plan: Sequence[tuple[str, int]],
-        padding_pool: Sequence[str],
+        gpu_worker_plan: Sequence[tuple[_ResolvedCompileGpu, int]],
+        padding_pool: Sequence[_ResolvedCompileGpu],
         *,
         expected_hardware=None,
     ):
         from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
+        from ignition.runtime_patches.workers import subprocess_env_override
+
+        from ._worker_env import set_cuda_visible_devices
 
         if not gpu_worker_plan:
             raise ValueError("multi-GPU compile pool requires at least one GPU worker slot")
@@ -882,26 +1131,31 @@ class _MultiGPUCompilePool:
         self._dispatch_lock = threading.Lock()
         self._expected_hardware = expected_hardware
         self._closed = False
-        logical_ordinal = 0 if logical_device.index is None else logical_device.index
+        logical_ordinal = _resolve_cuda_device_ordinal(logical_device)
         is_windows = os.name == "nt"
 
         try:
-            for env_entry, worker_count in gpu_worker_plan:
+            for spec, worker_count in gpu_worker_plan:
                 if worker_count <= 0:
                     continue
                 cvd, worker_ordinal = _worker_cuda_env(
-                    env_entry,
+                    spec,
                     logical_ordinal=logical_ordinal,
                     padding_pool=padding_pool,
                 )
                 worker_device = torch.device("cuda", worker_ordinal)
                 if is_windows:
+                    # Set CUDA_VISIBLE_DEVICES inside each spawned worker before Torch/CUDA imports,
+                    # leaving the parent process environment untouched.
                     subpool = ProcessPoolExecutor(
                         worker_count,
                         mp_context=multiprocessing.get_context("spawn"),
+                        initializer=set_cuda_visible_devices,
+                        initargs=(cvd,),
                     )
                 else:
-                    with _scoped_cuda_visible_devices(cvd):
+                    # Overlay CUDA_VISIBLE_DEVICES onto the child subprocess launch env only.
+                    with subprocess_env_override({"CUDA_VISIBLE_DEVICES": cvd}):
                         subpool = SubprocPool(worker_count, kind=SubprocKind.SPAWN)
                 self._entries.append(
                     _SubPoolEntry(
@@ -915,10 +1169,6 @@ class _MultiGPUCompilePool:
         except BaseException:
             self.shutdown()
             raise
-
-    @property
-    def pools(self) -> tuple[object, ...]:
-        return tuple(entry.pool for entry in self._entries)
 
     def _select_entry(self) -> tuple[int, _SubPoolEntry]:
         with self._dispatch_lock:
@@ -942,22 +1192,12 @@ class _MultiGPUCompilePool:
 
     def _submit_to_entry(self, index: int, entry: _SubPoolEntry, fn, *args):
         try:
-            if os.name == "nt":
-                # ProcessPoolExecutor spawns workers lazily during submit(); hold the env lock
-                # across CreateProcess so each Windows worker inherits its GPU's CUDA_VISIBLE_DEVICES.
-                with _scoped_cuda_visible_devices(entry.cvd):
-                    future = entry.pool.submit(fn, *args)
-            else:
-                future = entry.pool.submit(fn, *args)
+            future = entry.pool.submit(fn, *args)
         except BaseException:
             self._on_complete(index)
             raise
         future.add_done_callback(lambda _future, idx=index: self._on_complete(idx))
         return future
-
-    def submit(self, fn, *args):
-        index, entry = self._select_entry()
-        return self._submit_to_entry(index, entry, fn, *args)
 
     def submit_compile(self, payload, options, path, num_threads, grad_enabled, extra_roots, sm_budget):
         index, entry = self._select_entry()
@@ -1009,15 +1249,20 @@ class CompilePool:
         self.device = torch.device(device)
         self.pool = None
         options = _compile_options(options)
-        effective_gpus = _effective_compile_gpus(compile_gpus)
-        self._helper_plan: tuple[tuple[str, int], ...] | None = None
-        self._padding_pool: tuple[str, ...] = ()
+        use_helpers, effective_gpus = _resolve_effective_compile_gpus(compile_gpus)
+        self._helper_plan: tuple[tuple[_ResolvedCompileGpu, int], ...] | None = None
+        self._padding_pool: tuple[_ResolvedCompileGpu, ...] = ()
         self._expected_hardware = None
 
-        if effective_gpus is None:
+        if not use_helpers:
             if workers is None:
-                resources = compiler_resources(self.device, headroom_bytes=headroom_bytes, options=options,
-                                               compile_workers=compile_workers)
+                resources = compiler_resources(
+                    self.device,
+                    headroom_bytes=headroom_bytes,
+                    options=options,
+                    compile_workers=compile_workers,
+                    **({"compile_gpus": ()} if effective_gpus == () else {}),
+                )
                 workers = allocate_workers([resources], [resources.limit], ["local"])[0]
             if type(workers) is not int or workers < 1:
                 raise ValueError("forward compiler pool requires a positive admitted worker count")
@@ -1045,8 +1290,16 @@ class CompilePool:
             per_gpu_capacities = resources.per_gpu_capacities
             my_specs = tuple(item.spec for item in my_probed)
         else:
+            if type(workers) is not int or workers < 1:
+                raise ValueError("forward compiler pool requires a positive admitted worker count")
+            if per_gpu_capacities is None and (type(headroom_bytes) is not int or headroom_bytes < 0):
+                raise ValueError("headroom_bytes must be a nonnegative byte count")
             target_hw, resolved_all, my_probed = _validate_and_probe_compile_gpus(
-                self.device, effective_gpus, rank=rank, world_size=world_size, need_memory=False,
+                self.device,
+                effective_gpus,
+                rank=rank,
+                world_size=world_size,
+                need_memory=per_gpu_capacities is None,
             )
             my_specs = tuple(item.spec for item in my_probed)
 
@@ -1059,20 +1312,54 @@ class CompilePool:
             caps = tuple(per_gpu_capacities)
             if len(caps) != len(my_specs) or any(type(c) is not int or c < 0 for c in caps):
                 raise ValueError("per_gpu_capacities must match the rank's assigned helper GPUs")
-            if sum(caps) < workers:
-                raise ValueError(
-                    f"admitted worker count {workers} exceeds helper GPU capacity {sum(caps)}"
-                )
         else:
-            caps = (workers,) * len(my_specs)
+            target_ordinal = _resolve_cuda_device_ordinal(self.device)
+            total_ref = min(item.total_bytes for item in my_probed)
+            device_bytes, _, _, _ = _worker_memory_budget(
+                shared=target_hw.is_integrated,
+                total_bytes=total_ref,
+                headroom_bytes=headroom_bytes,
+            )
+            caps = _compute_per_gpu_capacities(
+                my_probed,
+                target_ordinal=target_ordinal,
+                world_size=world_size,
+                device_bytes=device_bytes,
+                headroom_bytes=headroom_bytes,
+                apply_default_cap=False,
+            )
+            owns_target = any(item.spec.visible_ordinal == target_ordinal for item in my_probed)
+            if owns_target and sum(caps) < workers:
+                torch.cuda.empty_cache()
+                refreshed = []
+                for item in my_probed:
+                    if item.spec.visible_ordinal == target_ordinal:
+                        free_now, total_now = device_memory_info(torch.device("cuda", target_ordinal))
+                        refreshed.append(_ProbedCompileGpu(item.spec, item.hardware, free_now, total_now))
+                    else:
+                        refreshed.append(item)
+                my_probed = tuple(refreshed)
+                caps = _compute_per_gpu_capacities(
+                    my_probed,
+                    target_ordinal=target_ordinal,
+                    world_size=world_size,
+                    device_bytes=device_bytes,
+                    headroom_bytes=headroom_bytes,
+                    apply_default_cap=False,
+                )
+
+        if sum(caps) < workers:
+            raise ValueError(
+                f"admitted worker count {workers} exceeds helper GPU capacity {sum(caps)}"
+            )
 
         counts = _assign_workers_to_gpus(caps, workers)
         self._helper_plan = tuple(
-            (spec.env_entry, count)
+            (spec, count)
             for spec, count in zip(my_specs, counts, strict=True)
             if count > 0
         )
-        self._padding_pool = tuple(spec.env_entry for spec in resolved_all)
+        self._padding_pool = resolved_all
         self._expected_hardware = target_hw.worker_fingerprint()
         self.workers = workers
         # Nested Inductor pools would escape the host's admitted process budget.
