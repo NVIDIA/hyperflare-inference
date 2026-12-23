@@ -915,11 +915,9 @@ impl Stream {
     }
 
     #[cfg(windows)]
-    pub(crate) fn is_single_engine_wddm_sm8x(&self, device: i32) -> Result<bool> {
+    pub(crate) fn is_single_engine_wddm(&self, device: i32) -> Result<bool> {
         const CU_DEVICE_ATTRIBUTE_TCC_DRIVER: i32 = 35;
         const CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT: i32 = 40;
-        const COMPUTE_CAPABILITY_MAJOR: i32 = 75;
-        const COMPUTE_CAPABILITY_MINOR: i32 = 76;
         let attribute = |id, name| -> Result<i32> {
             let mut value = 0;
             // SAFETY: The ordinal belongs to the bound context and the output is live.
@@ -928,19 +926,11 @@ impl Stream {
             })?;
             Ok(value)
         };
-        Ok(is_single_engine_wddm_sm8x_attributes(
+        Ok(is_single_engine_wddm_attributes(
             attribute(CU_DEVICE_ATTRIBUTE_TCC_DRIVER, "cuDeviceGetAttribute(TCC_DRIVER)")?,
             attribute(
                 CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT,
                 "cuDeviceGetAttribute(ASYNC_ENGINE_COUNT)",
-            )?,
-            attribute(
-                COMPUTE_CAPABILITY_MAJOR,
-                "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)",
-            )?,
-            attribute(
-                COMPUTE_CAPABILITY_MINOR,
-                "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MINOR)",
             )?,
         ))
     }
@@ -2223,25 +2213,15 @@ mod tests {
     }
 
     #[test]
-    fn single_engine_wddm_sm8x_matches_discrete_ampere_and_ada() {
-        assert!(is_single_engine_wddm_sm8x_attributes(0, 1, 8, 0));
-        assert!(is_single_engine_wddm_sm8x_attributes(0, 1, 8, 6));
-        assert!(is_single_engine_wddm_sm8x_attributes(0, 1, 8, 9));
-        // TCC mode, multi-engine adapters, integrated Orin (SM87), and other architectures are excluded.
-        assert!(!is_single_engine_wddm_sm8x_attributes(1, 1, 8, 6));
-        assert!(!is_single_engine_wddm_sm8x_attributes(0, 2, 8, 6));
-        assert!(!is_single_engine_wddm_sm8x_attributes(0, 1, 8, 7));
-        assert!(!is_single_engine_wddm_sm8x_attributes(0, 1, 12, 0));
-        assert!(!is_single_engine_wddm_sm8x_attributes(0, 1, 7, 5));
+    fn single_engine_wddm_matches_non_tcc_single_copy_engine() {
+        assert!(is_single_engine_wddm_attributes(0, 1));
+        assert!(!is_single_engine_wddm_attributes(1, 1));
+        assert!(!is_single_engine_wddm_attributes(0, 0));
+        assert!(!is_single_engine_wddm_attributes(0, 2));
     }
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn is_single_engine_wddm_sm8x_attributes(
-    tcc_driver: i32,
-    async_engine_count: i32,
-    major: i32,
-    minor: i32,
-) -> bool {
-    tcc_driver == 0 && async_engine_count == 1 && major == 8 && matches!(minor, 0 | 6 | 9)
+pub(crate) fn is_single_engine_wddm_attributes(tcc_driver: i32, async_engine_count: i32) -> bool {
+    tcc_driver == 0 && async_engine_count == 1
 }

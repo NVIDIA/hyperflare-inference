@@ -969,6 +969,38 @@ struct ResolvedVideoEncode {
     fps: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadbackState {
+    WaitingProduced,
+    WaitingTransferred,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WddmOffloadPolicy {
+    use_queued_sm_uploads: bool,
+    defer_readback: bool,
+    serialize_offload_frames: bool,
+}
+
+fn wddm_offload_policy(
+    single_engine_wddm: bool,
+    async_transfer_channels: usize,
+    has_queued_upload_module: bool,
+) -> WddmOffloadPolicy {
+    if !single_engine_wddm || async_transfer_channels == 0 {
+        return WddmOffloadPolicy {
+            use_queued_sm_uploads: false,
+            defer_readback: false,
+            serialize_offload_frames: false,
+        };
+    }
+    WddmOffloadPolicy {
+        use_queued_sm_uploads: has_queued_upload_module,
+        defer_readback: true,
+        serialize_offload_frames: !has_queued_upload_module,
+    }
+}
+
 struct Pending {
     logprobs: u64,
     logprob_width: usize,
@@ -979,6 +1011,7 @@ struct Pending {
     blocks_following: bool,
     dispatched: Instant,
     queued: bool,
+    readback_state: ReadbackState,
 }
 
 struct Frame {
@@ -1202,6 +1235,8 @@ pub struct GraphExecutor {
     output_readbacks: Vec<Vec<ResolvedOutputReadback>>,
     video_encodes: Vec<Vec<ResolvedVideoEncode>>,
     pub(super) copy_logprobs: bool,
+    defer_readback: bool,
+    serialize_offload_frames: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
     startup_next: usize,
@@ -1338,12 +1373,19 @@ impl GraphExecutor {
             None
         };
         #[cfg(not(windows))]
+        let single_engine_wddm = false;
+        #[cfg(windows)]
+        let single_engine_wddm = model.is_single_engine_wddm(manifest.device)?;
+        let wddm_policy = wddm_offload_policy(
+            single_engine_wddm,
+            manifest.async_transfer_channels,
+            manifest.queued_upload_module.is_some(),
+        );
+        #[cfg(not(windows))]
         let queued_copy = None;
         #[cfg(windows)]
         let queued_copy = match manifest.queued_upload_module {
-            Some(module) if manifest.async_transfer_channels != 0
-                && model.is_single_engine_wddm_sm8x(manifest.device)? =>
-            {
+            Some(module) if wddm_policy.use_queued_sm_uploads => {
                 // The signed rank owns the module until the executor drains both frames.
                 Some(crate::queued_copy::QueuedCopy::resolve(|name| unsafe {
                     model.module_function(module, name)
@@ -1352,6 +1394,8 @@ impl GraphExecutor {
             _ => None,
         };
         let queued_sm_uploads = queued_copy.is_some();
+        let defer_readback = wddm_policy.defer_readback;
+        let serialize_offload_frames = wddm_policy.serialize_offload_frames;
         let records = manifest.buffer("completion_records")?;
         let record_bytes = manifest.completion_bytes();
         let mut frame_index = 0;
@@ -1368,7 +1412,7 @@ impl GraphExecutor {
             Ok(Frame {
                 input,
                 mapped_input,
-                output: if queued_sm_uploads {
+                output: if queued_sm_uploads || defer_readback {
                     Readback::new(&model, records.address + index * record_bytes, record_bytes)?
                 } else {
                     Readback::DeviceCopy(model.host_buffer(record_bytes)?)
@@ -1473,6 +1517,8 @@ impl GraphExecutor {
             output_readbacks,
             video_encodes,
             copy_logprobs: rank_zero,
+            defer_readback,
+            serialize_offload_frames,
             resources: Some(Resources {
                 model,
                 copy,
@@ -1590,42 +1636,51 @@ impl GraphExecutor {
             // SAFETY: `status_buf.address` is a validated 4-byte Device or MappedHost buffer
             // owned by the live core, and `reset`/`readback` stay alive until `completed` drains
             // (or are retained via `mem::forget` on wake / process abort on startup if undrained).
+            // Wait for the tuning graph to finish before queuing the status download so the
+            // readback copy cannot head-of-line block in-graph `AsyncTransfer` copies on a
+            // single-copy-engine WDDM adapter.
             unsafe {
                 resources.model.upload(status_buf.address, &reset, 0, 4)?;
             }
             resources.model.launch(graph.handle)?;
+            resources.model.record(&completed)?;
+            let wait_completed = || -> Result<()> {
+                while !completed.completed()? {
+                    if deadline
+                        .checked_duration_since(Instant::now())
+                        .is_none_or(|d| d.is_zero())
+                    {
+                        if let Some(collectives) = &self.manifest.collectives {
+                            collectives.health()?;
+                        }
+                        return Err(match phase {
+                            TuningPhase::Startup => {
+                                "startup tuning graph completion deadline expired".into()
+                            }
+                            TuningPhase::Wake => Error::execution(
+                                ExecutionError::Drain,
+                                format!(
+                                    "wake tuning graph {:?} exceeded {} s aggregate completion deadline",
+                                    graph.name,
+                                    WAKE_TUNING_TIMEOUT.as_secs()
+                                ),
+                            ),
+                        });
+                    }
+                    if let Some(collectives) = &self.manifest.collectives {
+                        collectives.check_running()?;
+                    }
+                    self.manifest.check_async_transfers()?;
+                    std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
+                }
+                Ok(())
+            };
+            wait_completed()?;
             unsafe {
                 resources.model.download(&readback, status_buf.address, 4)?;
             }
             resources.model.record(&completed)?;
-            while !completed.completed()? {
-                if deadline
-                    .checked_duration_since(Instant::now())
-                    .is_none_or(|d| d.is_zero())
-                {
-                    if let Some(collectives) = &self.manifest.collectives {
-                        collectives.health()?;
-                    }
-                    return Err(match phase {
-                        TuningPhase::Startup => {
-                            "startup tuning graph completion deadline expired".into()
-                        }
-                        TuningPhase::Wake => Error::execution(
-                            ExecutionError::Drain,
-                            format!(
-                                "wake tuning graph {:?} exceeded {} s aggregate completion deadline",
-                                graph.name,
-                                WAKE_TUNING_TIMEOUT.as_secs()
-                            ),
-                        ),
-                    });
-                }
-                if let Some(collectives) = &self.manifest.collectives {
-                    collectives.check_running()?;
-                }
-                self.manifest.check_async_transfers()?;
-                std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
-            }
+            wait_completed()?;
             if let Some(collectives) = &self.manifest.collectives {
                 collectives.health()?;
             }
@@ -1891,7 +1946,7 @@ impl GraphExecutor {
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
                 .any(|pending| pending.blocks_following)
-            && (!grammar_constrained
+            && (!(grammar_constrained || self.serialize_offload_frames)
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
     /// On integrated Linux SoCs, wait briefly for the oldest pending frame so the CPU does not
@@ -2037,6 +2092,9 @@ impl GraphExecutor {
                 requires_empty_queue,
                 blocks_following,
             );
+        if self.serialize_offload_frames {
+            return Ok((true, true));
+        }
         let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
             graph.kind,
             requires_empty_queue,
@@ -2237,6 +2295,11 @@ impl GraphExecutor {
             }
             bytes / 4
         } else { 0 };
+        let readback_state = if self.defer_readback {
+            ReadbackState::WaitingProduced
+        } else {
+            ReadbackState::WaitingTransferred
+        };
         frame.pending = Some(Pending {
             logprobs,
             logprob_width,
@@ -2247,8 +2310,10 @@ impl GraphExecutor {
             blocks_following,
             dispatched,
             queued,
+            readback_state,
         });
         self.next_sequence += 1;
+        let defer_readback = self.defer_readback;
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
@@ -2284,99 +2349,17 @@ impl GraphExecutor {
             }
             resources.model.launch(graph.handle)?;
             resources.model.record(&frame.produced)?;
-            resources.copy.wait(&frame.produced)?;
-            let address = self.manifest.buffer("completion_records")?.address
-                + index * self.manifest.completion_bytes();
-            // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
-            // row in each retained allocation. The copy stream waits for the model event,
-            // and pinned destinations are not read or reused before `transferred` completes.
-            // Shutdown drains both streams before releasing any owner.
-            // Coalesce all linear DtoH telemetry readbacks into one `cuMemcpyBatchAsync_v2`
-            // submission on the copy stream.
-            unsafe {
-                let mut downloads = ReadbackCopyBatch::new();
-                let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
-                    resources.copy.copy_batch(dst, src, sizes)
-                };
-                downloads.push_readback(
-                    &frame.output,
-                    address,
-                    self.manifest.completion_bytes(),
-                    &mut submit_downloads,
+            if !defer_readback {
+                enqueue_frame_readback(
+                    &self.manifest,
+                    &self.output_readbacks[graph_index],
+                    &resources.copy,
+                    resources.output_readback.as_ref(),
+                    &resources.park_mode,
+                    frame,
+                    index,
+                    true,
                 )?;
-                if prompt_rows != 0 {
-                    let b = self.manifest.buffer("prompt_logprobs")?;
-                    downloads.push_readback(
-                        frame.prompt_logprobs.as_ref().unwrap(),
-                        b.address + index * b.nbytes / 2,
-                        prompt_rows * super::PROMPT_FIELDS * 4,
-                        &mut submit_downloads,
-                    )?;
-                }
-                if graph.confidence_width > 0 {
-                    let confidence = self.manifest.buffer("proposal_confidence")?;
-                    downloads.push_readback(
-                        frame.confidence.as_ref().unwrap(),
-                        confidence.address + index * confidence.nbytes / 2,
-                        confidence.nbytes / 2,
-                        &mut submit_downloads,
-                    )?;
-                }
-                if reads_speculative_survival(graph) {
-                    if let Some(readback) = &frame.survival {
-                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
-                        downloads.push_readback(
-                            readback,
-                            buffer.address + index * buffer.nbytes / 2,
-                            buffer.nbytes / 2,
-                            &mut submit_downloads,
-                        )?;
-                    }
-                }
-                let readiness_plan = Self::readiness_plan(&self.manifest, graph);
-                if readiness_plan.downloads_readiness() {
-                    if let Some(readback) = &frame.readiness {
-                        let buffer = self.manifest.buffer("readiness_timestamps")?;
-                        downloads.push_readback(
-                            readback,
-                            buffer.address + index * buffer.nbytes / 2,
-                            buffer.nbytes / 2,
-                            &mut submit_downloads,
-                        )?;
-                    }
-                }
-                let graph_readbacks = &self.output_readbacks[graph_index];
-                if !graph_readbacks.is_empty() {
-                    let host = resources.output_readback.as_ref().ok_or_else(|| {
-                        Error::execution(
-                            ExecutionError::State,
-                            "output readback buffer is not allocated",
-                        )
-                    })?;
-                    let base = host.address() as u64;
-                    for item in graph_readbacks {
-                        downloads.push_and_flush(
-                            base + item.host_offset as u64,
-                            item.device_address,
-                            item.nbytes,
-                            &mut submit_downloads,
-                        )?;
-                    }
-                }
-                downloads.flush(&mut submit_downloads)?;
-                if logprobs != 0 {
-                    let b = self.manifest.buffer("completion_logprobs")?;
-                    frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
-                        &resources.copy, b.address + index * b.nbytes / 2,
-                        b.shape[3] * 4, (2 + 2 * logprob_width) * 4,
-                        self.manifest.request_capacity() * self.manifest.completion_token_capacity,
-                    )?;
-                }
-            }
-            resources.copy.record(&frame.transferred)?;
-            if let Some(wake) = resources.park_mode.wake() {
-                // SAFETY: Resources retain the mapped word until close drains both streams.
-                unsafe { resources.copy.write_value(wake.device, fence.0 as u32) }?;
             }
             Ok(())
         };
@@ -2409,20 +2392,87 @@ impl GraphExecutor {
         else {
             return Ok(None);
         };
-        match resources.frames[frame_idx].transferred.completed() {
-            Ok(false) => {
-                check_collectives_for_poll(
-                    self.manifest.collectives.as_ref(),
-                    &mut self.poison,
-                    false,
-                )?;
-                return Ok(None);
+        if resources.frames[frame_idx]
+            .pending
+            .as_ref()
+            .unwrap()
+            .readback_state
+            == ReadbackState::WaitingProduced
+        {
+            match resources.frames[frame_idx].produced.completed() {
+                Ok(false) => {
+                    check_collectives_for_poll(
+                        self.manifest.collectives.as_ref(),
+                        &mut self.poison,
+                        false,
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+                Ok(true) => {}
             }
-            Err(error) => {
-                self.poison = Some(error.clone());
-                return Err(error);
+            let graph_index = resources.frames[frame_idx]
+                .pending
+                .as_ref()
+                .unwrap()
+                .graph_index;
+            let copied = match enqueue_frame_readback(
+                &self.manifest,
+                &self.output_readbacks[graph_index],
+                &resources.copy,
+                resources.output_readback.as_ref(),
+                &resources.park_mode,
+                &resources.frames[frame_idx],
+                frame_idx,
+                false,
+            ) {
+                Ok(copied) => copied,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            resources.frames[frame_idx]
+                .pending
+                .as_mut()
+                .unwrap()
+                .readback_state = ReadbackState::WaitingTransferred;
+            if copied {
+                match resources.frames[frame_idx].transferred.completed() {
+                    Ok(false) => {
+                        check_collectives_for_poll(
+                            self.manifest.collectives.as_ref(),
+                            &mut self.poison,
+                            false,
+                        )?;
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                    Ok(true) => {}
+                }
             }
-            Ok(true) => {}
+        } else {
+            match resources.frames[frame_idx].transferred.completed() {
+                Ok(false) => {
+                    check_collectives_for_poll(
+                        self.manifest.collectives.as_ref(),
+                        &mut self.poison,
+                        false,
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+                Ok(true) => {}
+            }
         }
         check_collectives_for_poll(
             self.manifest.collectives.as_ref(),
@@ -2895,6 +2945,129 @@ impl GraphExecutor {
         self.shutdown = Some(shutdown.clone());
         shutdown
     }
+}
+
+fn enqueue_frame_readback(
+    manifest: &ExecutionManifest,
+    graph_readbacks: &[ResolvedOutputReadback],
+    copy: &Stream,
+    output_readback: Option<&PinnedHost>,
+    park_mode: &ParkMode,
+    frame: &Frame,
+    index: usize,
+    wait_produced: bool,
+) -> Result<bool> {
+    let pending = frame
+        .pending
+        .as_ref()
+        .expect("enqueue_frame_readback requires a pending frame");
+    let graph = &manifest.graphs[pending.graph_index];
+    let address = manifest.buffer("completion_records")?.address + index * manifest.completion_bytes();
+    let mut submitted_copy = false;
+    if wait_produced {
+        copy.wait(&frame.produced)?;
+    }
+    // SAFETY: The manifest bounds all completion/sidecar rows; `index` selects one
+    // row in each retained allocation. When `wait_produced` is true, the copy stream waits
+    // for `frame.produced`; otherwise the caller has already observed `frame.produced` complete.
+    // Pinned destinations are not read or reused before `transferred` completes, and shutdown
+    // drains both streams before releasing any owner.
+    unsafe {
+        let mut downloads = ReadbackCopyBatch::new();
+        let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| -> Result<()> {
+            submitted_copy = true;
+            copy.copy_batch(dst, src, sizes)
+        };
+        downloads.push_readback(
+            &frame.output,
+            address,
+            manifest.completion_bytes(),
+            &mut submit_downloads,
+        )?;
+        if pending.prompt_rows != 0 {
+            let b = manifest.buffer("prompt_logprobs")?;
+            downloads.push_readback(
+                frame.prompt_logprobs.as_ref().unwrap(),
+                b.address + index * b.nbytes / 2,
+                pending.prompt_rows * super::PROMPT_FIELDS * 4,
+                &mut submit_downloads,
+            )?;
+        }
+        if graph.confidence_width > 0 {
+            let confidence = manifest.buffer("proposal_confidence")?;
+            downloads.push_readback(
+                frame.confidence.as_ref().unwrap(),
+                confidence.address + index * confidence.nbytes / 2,
+                confidence.nbytes / 2,
+                &mut submit_downloads,
+            )?;
+        }
+        if reads_speculative_survival(graph) {
+            if let Some(readback) = &frame.survival {
+                let buffer = manifest.buffer("completion_speculative_survival")?;
+                downloads.push_readback(
+                    readback,
+                    buffer.address + index * buffer.nbytes / 2,
+                    buffer.nbytes / 2,
+                    &mut submit_downloads,
+                )?;
+            }
+        }
+        let readiness_plan = GraphExecutor::readiness_plan(manifest, graph);
+        if readiness_plan.downloads_readiness() {
+            if let Some(readback) = &frame.readiness {
+                let buffer = manifest.buffer("readiness_timestamps")?;
+                downloads.push_readback(
+                    readback,
+                    buffer.address + index * buffer.nbytes / 2,
+                    buffer.nbytes / 2,
+                    &mut submit_downloads,
+                )?;
+            }
+        }
+        if !graph_readbacks.is_empty() {
+            let host = output_readback.ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "output readback buffer is not allocated",
+                )
+            })?;
+            let base = host.address() as u64;
+            for item in graph_readbacks {
+                downloads.push_and_flush(
+                    base + item.host_offset as u64,
+                    item.device_address,
+                    item.nbytes,
+                    &mut submit_downloads,
+                )?;
+            }
+        }
+        downloads.flush(&mut submit_downloads)?;
+        if pending.logprobs != 0 {
+            let b = manifest.buffer("completion_logprobs")?;
+            let readback = frame.logprobs.as_ref().unwrap();
+            if readback.device_copy_destination().is_some() {
+                submitted_copy = true;
+            }
+            readback.enqueue_pitched_copy(
+                copy,
+                b.address + index * b.nbytes / 2,
+                b.shape[3] * 4,
+                (2 + 2 * pending.logprob_width) * 4,
+                manifest.request_capacity() * manifest.completion_token_capacity,
+            )?;
+        }
+    }
+    if wait_produced || submitted_copy {
+        copy.record(&frame.transferred)?;
+    }
+    if wait_produced {
+        if let Some(wake) = park_mode.wake() {
+            // SAFETY: Resources retain the mapped word until close drains both streams.
+            unsafe { copy.write_value(wake.device, pending.fence.0 as u32) }?;
+        }
+    }
+    Ok(submitted_copy)
 }
 
 fn handle_nvenc_encode_result(
@@ -3716,6 +3889,42 @@ mod confidence_tests {
         assert_eq!(update_duration_estimate(10_000, 14_000), 11_000);
     }
 
+    #[test]
+    fn wddm_offload_policy_defers_readbacks_and_serializes_when_queued_upload_absent() {
+        assert_eq!(
+            wddm_offload_policy(false, 1, false),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: false,
+                defer_readback: false,
+                serialize_offload_frames: false,
+            }
+        );
+        assert_eq!(
+            wddm_offload_policy(true, 0, true),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: false,
+                defer_readback: false,
+                serialize_offload_frames: false,
+            }
+        );
+        assert_eq!(
+            wddm_offload_policy(true, 1, false),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: false,
+                defer_readback: true,
+                serialize_offload_frames: true,
+            }
+        );
+        assert_eq!(
+            wddm_offload_policy(true, 1, true),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: true,
+                defer_readback: true,
+                serialize_offload_frames: false,
+            }
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn handoff_sleep_is_predictive_only_even_with_a_warm_duration() {
@@ -3723,6 +3932,7 @@ mod confidence_tests {
             logprobs: 0, logprob_width: 0, logprob_token_ids: vec![], prompt_rows: 0,
             fence: Fence(2), graph_index: 0, blocks_following: false,
             dispatched: Instant::now(), queued: true,
+            readback_state: ReadbackState::WaitingTransferred,
         };
         let predictive = ParkMode::Predictive {
             #[cfg(target_arch = "aarch64")]
