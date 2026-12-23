@@ -389,19 +389,22 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   own sends to complete before publishing `pipe_done`; the GPU kernel awaits `pipe_done`
   before advancing the epoch that allows overwriting `pipe_send`. Receiving all peer outputs
   alone does not release `pipe_send`.
-- **Proxy ABI and single Rust implementation:** Helios implements both proxy ABI 15
-  (64-bit collective sequences over an 8 KiB control page with 8-byte inline RDMA flags and
-  credits) and proxy ABI 14 (32-bit collective sequences over a 4 KiB control page with
-  4-byte inline RDMA flags and credits) directly in Rust
-  ([`helios/src/execution/roce_proxy/`](../helios/src/execution/roce_proxy/)), dynamically
-  loading `libibverbs.so.1` via `dlopen`/`dlvsym` (`IBVERBS_1.1`) without a C build step.
-  Serving connects 4 queue-pair lanes per rail (`PROXY_LANES = 4`), disables all-gather
-  relay, tags queue-pair rendezvous records with the active wire ABI (`14` for cores
-  recording ABI 9, 10, 11, or 14; `15` for cores recording ABI 15) so every rank verifies
-  matching flag width before connecting, and rejects all other ABI versions (including 12,
-  13, and versions above 15) before replay. `flare_heliopause` exposes the same Rust
-  `RoceProxy` and ABI 15 layout constants directly to `ignition.components.roce` for
-  preparation (`tests/preparation/test_roce_proxy_parity.py`).
+- **Proxy ABI and single Rust implementation:** Helios implements proxy ABI 16
+  (rail-agnostic 64-bit collective sequences over an 8 KiB control page with fixed
+  `ROCE_MAX_RAILS = 2` flag stride and runtime `CTRL16_ACTIVE_RAILS` at byte `0x003C`),
+  legacy proxy ABI 15 (64-bit collective sequences over an 8 KiB control page with 8-byte
+  inline RDMA flags and credits and baked rail stride), and legacy proxy ABI 14 (32-bit
+  collective sequences over a 4 KiB control page with 4-byte inline RDMA flags and credits)
+  directly in Rust ([`helios/src/execution/roce_proxy/`](../helios/src/execution/roce_proxy/)),
+  dynamically loading `libibverbs.so.1` via `dlopen`/`dlvsym` (`IBVERBS_1.1`) without a C
+  build step. Serving connects 4 queue-pair lanes per rail (`PROXY_LANES = 4`), disables
+  all-gather relay, tags queue-pair rendezvous records with the active wire ABI (`14` for
+  cores recording ABI 9, 10, 11, or 14; `15` for cores recording ABI 15; `16` for cores
+  recording ABI 16) so every rank verifies matching flag layout before connecting, and
+  rejects all other ABI versions (including 12, 13, and versions above 16) before replay.
+  `flare_heliopause` exposes the same Rust `RoceProxy` and ABI 16 layout constants directly
+  to `ignition.components.roce` for preparation
+  (`tests/preparation/test_roce_proxy_parity.py`).
 
 ### Protocol model and runtime checks
 
@@ -426,11 +429,11 @@ Helios enforces three runtime safety boundaries around the proxy:
    proxy and destroys queue pairs before releasing memory registrations and core storage, and
    retains those owners until process exit when drain is unconfirmed.
 
-On cores with 64-bit collective sequence numbers (proxy ABI 15, 8 KiB control page), each
-collective sequence runs within `1..=2^63 - 1` (`9,223,372,036,854,775,807`; zero is reserved
-for uninitialized ready words and the healthy error sentinel). Between-frame rollover is
-disabled for ABI 15 cores; sequence exhaustion past `2^63 - 1` fails before posting with
-`RoCE sequence space exhausted`.
+On cores with 64-bit collective sequence numbers (proxy ABIs 15 and 16, 8 KiB control page),
+each collective sequence runs within `1..=2^63 - 1` (`9,223,372,036,854,775,807`; zero is
+reserved for uninitialized ready words and the healthy error sentinel). Between-frame rollover
+is disabled for ABI 15 and ABI 16 cores; sequence exhaustion past `2^63 - 1` fails before
+posting with `RoCE sequence space exhausted`.
 
 On cores with 32-bit collective sequence numbers (proxy ABIs 9, 10, 11, and 14, 4 KiB control
 page), each collective generation runs within `1..=2,147,483,647` across mesh, ring, and chain
@@ -520,7 +523,7 @@ unsupported; stop and restart all ranks together.
 
 | Symptom | Check |
 | --- | --- |
-| `core RoCE kernels use proxy ABI ...` | Align preparation build (`ignition/components/roce`) and serving build; runtime loads ABI 9, 10, 11, 14, or 15. |
+| `core RoCE kernels use proxy ABI ...` | Align preparation build (`ignition/components/roce`) and serving build; runtime loads ABI 9, 10, 11, 14, 15, or 16. |
 | `RoCE endpoint record has no PCIe link field` | Run matching builds with the same route planner on every rank. |
 | `selected RoCE device NAME ...` | The host's `[roce] devices` names a device that does not exist, whose port is not active, or that has no RoCEv2 IPv4 GID; compare with `flare doctor`. |
 | `rank R selected RoCE transport shape ... traffic-class N ...` | Set the same `[roce] traffic_class` on every host. |

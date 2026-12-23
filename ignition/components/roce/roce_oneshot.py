@@ -744,7 +744,7 @@ class RoceOneshotAllReduce:
             self._counters_u64 = self._counters[:32].view(torch.uint64)
         host_ptr = self._region.data_ptr()
         if host_ptr % 8 != 0 or self._region.storage_offset() % 8 != 0:
-            raise ValueError("RoCE region must be 8-byte aligned for ABI 15 64-bit control words")
+            raise ValueError("RoCE region must be 8-byte aligned for ABI 16 64-bit control words")
         device_ptr = self._device_pointer(host_ptr)
         if device_ptr != host_ptr:
             raise RuntimeError(
@@ -755,7 +755,7 @@ class RoceOneshotAllReduce:
         self._flag_base = host_ptr + self._layout.flag_off
         self._send_base = host_ptr + self._layout.send_off
         self._ctrl_base = host_ptr + self._layout.ctrl_off
-        # ABI 15 stores seq/error as u64 and diagnostics at bytes 0x30..0x3b.
+        # ABI 16 stores seq/error as u64, diagnostics at bytes 0x30..0x3b, and active_rails at 0x3c.
         ctrl_offset = self._layout.ctrl_off
         self._ctrl_u64 = self._region[ctrl_offset : ctrl_offset + 16].view(torch.uint64)
         self._ctrl_u32 = self._region[ctrl_offset : ctrl_offset + 64].view(torch.uint32)

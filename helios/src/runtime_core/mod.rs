@@ -397,8 +397,9 @@ pub struct NativeResources {
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
-    /// First captured 2-slot RoCE collective kernel node retained during `prepare_graphs` so
-    /// legacy ABI <= 15 multi-host cores can auto-detect their baked rail count before connect.
+    /// First captured engine-owned two-slot RoCE collective kernel node retained during
+    /// `prepare_graphs` so legacy ABI <= 15 multi-host cores can auto-detect their baked rail
+    /// count before connect.
     legacy_roce_probe: Option<LegacyRoceProbe>,
 }
 
@@ -408,130 +409,6 @@ struct LegacyRoceProbe {
     block: [u32; 3],
     shared: u32,
     arguments: Vec<Vec<u8>>,
-}
-
-/// Priority of a captured CUDA function symbol as a 2-slot legacy ABI <= 15 RoCE rail probe.
-///
-/// All matching kernels index flags as `((peer * 2 + (seq & 1)) * hca_count + hca) * 128`
-/// and take `spin_limit: u32` as their final parameter. Priority 2 kernels are never runtime-gated;
-/// priority 1 (`RoceAllGatherLaunch`) may carry a runtime gate pointer.
-fn legacy_roce_2slot_probe_priority(symbol: &str) -> u8 {
-    if symbol.contains("RoceOneshotLaunch")
-        || symbol.contains("RoceRing2AllReduceLaunch")
-        || symbol.contains("RoceOneshotMhcPostYNormLaunch")
-    {
-        2
-    } else if symbol.contains("RoceAllGatherLaunch") {
-        1
-    } else {
-        0
-    }
-}
-
-/// Zero `region` and populate only the 2-rail `hca = 0` slot-1 flags (`seq = 1`) for every peer.
-///
-/// In a 2-slot layout with `seq = 1` (`slot = 1`):
-/// - 1-rail kernels poll ODD flag index `(peer * 2 + 1) * 1 = 2 * peer + 1` (`hca = 0`).
-/// - 2-rail kernels poll EVEN index `(peer * 2 + 1) * 2 = 4 * peer + 2` (`hca = 0`, pre-filled
-///   with `1`, so it succeeds) and ODD index `4 * peer + 3` (`hca = 1`, left `0`, so it times out).
-///
-/// Because even and odd indices are disjoint for every `world >= 2` and every `rank`, both 1-rail
-/// and 2-rail legacy kernels deterministically time out on `spin_limit = 1` (skipping all output
-/// stores and epoch updates) and write `hca_count - 1` into `CTRL_ERROR_HCA`.
-fn write_legacy_rail_probe_flags(
-    region: &mut [u8],
-    seq_abi: crate::execution::roce_proxy::RoceSeqAbi,
-    layout: &crate::execution::roce_proxy::RoceLayout,
-    world: usize,
-    rank: usize,
-) {
-    use crate::execution::roce_proxy::RoceSeqAbi;
-    use crate::execution::roce_proxy::abi::{ROCE_FLAG_STRIDE, ROCE_MAX_RAILS, ROCE_SLOTS};
-
-    region.fill(0);
-    for peer in 0..world {
-        if peer == rank {
-            continue;
-        }
-        let flag_idx = (peer * ROCE_SLOTS + 1) * ROCE_MAX_RAILS;
-        let byte_off = (layout.flag_off + (flag_idx as u64) * ROCE_FLAG_STRIDE) as usize;
-        match seq_abi {
-            RoceSeqAbi::V14U32 => {
-                region[byte_off..byte_off + 4].copy_from_slice(&1u32.to_ne_bytes());
-            }
-            RoceSeqAbi::V15U64 => {
-                region[byte_off..byte_off + 8].copy_from_slice(&1u64.to_ne_bytes());
-            }
-            RoceSeqAbi::V16U64 => {}
-        }
-    }
-}
-
-/// Decode the baked rail count (`1` or `2`) from the control page written by a parity-timeout probe.
-fn decode_legacy_rail_probe_result(
-    ctrl_page: &[u8],
-    seq_abi: crate::execution::roce_proxy::RoceSeqAbi,
-) -> Option<usize> {
-    use crate::execution::roce_proxy::RoceSeqAbi;
-    use crate::execution::roce_proxy::abi::{
-        CTRL_ERROR, CTRL_ERROR_HCA, CTRL15_ERROR, CTRL15_ERROR_HCA,
-    };
-
-    let (err_seq, err_hca) = match seq_abi {
-        RoceSeqAbi::V14U32 => {
-            let seq = u32::from_ne_bytes(
-                ctrl_page.get(CTRL_ERROR * 4..CTRL_ERROR * 4 + 4)?.try_into().ok()?,
-            ) as u64;
-            let hca = u32::from_ne_bytes(
-                ctrl_page
-                    .get(CTRL_ERROR_HCA * 4..CTRL_ERROR_HCA * 4 + 4)?
-                    .try_into()
-                    .ok()?,
-            );
-            (seq, hca)
-        }
-        RoceSeqAbi::V15U64 => {
-            let seq = u64::from_ne_bytes(
-                ctrl_page.get(CTRL15_ERROR..CTRL15_ERROR + 8)?.try_into().ok()?,
-            );
-            let hca = u32::from_ne_bytes(
-                ctrl_page
-                    .get(CTRL15_ERROR_HCA..CTRL15_ERROR_HCA + 4)?
-                    .try_into()
-                    .ok()?,
-            );
-            (seq, hca)
-        }
-        RoceSeqAbi::V16U64 => return None,
-    };
-    if err_seq != 1 {
-        return None;
-    }
-    match err_hca {
-        0 => Some(1),
-        1 => Some(2),
-        _ => None,
-    }
-}
-
-fn probe_arguments_match_roce_spec(
-    arguments: &[Vec<u8>],
-    spec: &model::RoceSpec,
-    layout: &crate::execution::roce_proxy::RoceLayout,
-) -> bool {
-    let Some(last) = arguments.last() else {
-        return false;
-    };
-    if last.len() != 4 {
-        return false;
-    }
-    let has_u64 = |needle: u64| {
-        let bytes = needle.to_ne_bytes();
-        arguments.iter().any(|arg| arg.as_slice() == bytes)
-    };
-    has_u64(spec.region_address + layout.flag_off)
-        && has_u64(spec.region_address + layout.ctrl_off)
-        && has_u64(spec.counters_address)
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -2840,15 +2717,32 @@ impl NativeResources {
         Ok(())
     }
 
-    /// Detect the baked `hca_count` (`1` or `2`) of a legacy ABI <= 15 RoCE core by running a
-    /// single-CTA parity-timeout probe on a captured 2-slot RoCE collective kernel (`spin_limit = 1`)
-    /// before clearing loaded function handles.
+    /// Best-effort detection of the baked `hca_count` (`1` or `2`) for a legacy ABI <= 15 RoCE
+    /// core via a single-CTA parity-timeout probe (`spin_limit = 1`) before clearing loaded
+    /// function handles.
     ///
-    /// Returns `Ok(None)` for ABI 16 cores (which adapt natively via `CTRL16_ACTIVE_RAILS`) or
-    /// when no compatible 2-slot RoCE kernel node was captured. Always leaves `spec.region_address`
-    /// and `spec.counters_address` zeroed before returning.
+    /// Returns `Ok(None)` for ABI 16 cores, when no compatible two-slot RoCE kernel node was
+    /// captured, or if any probe driver call fails (never aborting `NativeModel::open`). Always
+    /// restores `self.context` and zeroes `spec.region_address` and `spec.counters_address`.
     unsafe fn probe_legacy_roce_rails(&mut self, spec: &model::RoceSpec) -> Result<Option<usize>> {
+        use crate::execution::roce_proxy::abi::{
+            decode_legacy_rail_probe_result, probe_arguments_match_roce_layout,
+            write_legacy_rail_probe_flags,
+        };
         use crate::execution::roce_proxy::{RoceSeqAbi, roce_layout_for_abi};
+
+        struct RestoreCtxGuard<'a> {
+            driver: &'a Driver,
+            saved_ctx: Handle,
+            switched: bool,
+        }
+        impl Drop for RestoreCtxGuard<'_> {
+            fn drop(&mut self) {
+                if self.switched {
+                    let _ = unsafe { (self.driver.context_set)(self.saved_ctx) };
+                }
+            }
+        }
 
         let Some(mut probe) = self.legacy_roce_probe.take() else {
             return Ok(None);
@@ -2873,7 +2767,12 @@ impl NativeResources {
             || spec.region_address == 0
             || spec.counters_address == 0
             || spec.counters_bytes < 64
-            || !probe_arguments_match_roce_spec(&probe.arguments, spec, &layout)
+            || !probe_arguments_match_roce_layout(
+                &probe.arguments,
+                spec.region_address,
+                spec.counters_address,
+                &layout,
+            )
         {
             return Ok(None);
         }
@@ -2887,20 +2786,37 @@ impl NativeResources {
             });
 
         unsafe {
-            driver.check("cuCtxSetCurrent(roce_probe)", (driver.context_set)(probe_ctx))?;
-            driver.check(
-                "cuMemsetD8Async(roce_probe_counters_init)",
-                (driver.memset_d8_async)(
-                    spec.counters_address,
-                    0,
-                    spec.counters_bytes as usize,
-                    probe_stream,
-                ),
-            )?;
-            driver.check(
-                "cuStreamSynchronize(roce_probe_init)",
-                (driver.stream_sync)(probe_stream),
-            )?;
+            let _ctx_guard = RestoreCtxGuard {
+                driver: &driver,
+                saved_ctx: self.context,
+                switched: probe_ctx != self.context,
+            };
+            if driver
+                .check("cuCtxSetCurrent(roce_probe)", (driver.context_set)(probe_ctx))
+                .is_err()
+            {
+                return Ok(None);
+            }
+            let init_ok = driver
+                .check(
+                    "cuMemsetD8Async(roce_probe_counters_init)",
+                    (driver.memset_d8_async)(
+                        spec.counters_address,
+                        0,
+                        spec.counters_bytes as usize,
+                        probe_stream,
+                    ),
+                )
+                .and_then(|()| {
+                    driver.check(
+                        "cuStreamSynchronize(roce_probe_init)",
+                        (driver.stream_sync)(probe_stream),
+                    )
+                })
+                .is_ok();
+            if !init_ok {
+                return Ok(None);
+            }
 
             let region_slice = std::slice::from_raw_parts_mut(
                 spec.region_address as *mut u8,
@@ -2928,26 +2844,26 @@ impl NativeResources {
                 attrs: null_mut(),
                 num_attrs: 0,
             };
-            let launch_res = driver.check(
-                "cuLaunchKernelEx(roce_rail_probe)",
-                (driver.launch_kernel_ex)(
-                    &config,
-                    probe.function_handle,
-                    pointers.as_mut_ptr(),
-                    null_mut(),
-                ),
-            );
-            let sync_res = if launch_res.is_ok() {
-                driver.check(
-                    "cuStreamSynchronize(roce_rail_probe)",
-                    (driver.stream_sync)(probe_stream),
+            let launch_ok = driver
+                .check(
+                    "cuLaunchKernelEx(roce_rail_probe)",
+                    (driver.launch_kernel_ex)(
+                        &config,
+                        probe.function_handle,
+                        pointers.as_mut_ptr(),
+                        null_mut(),
+                    ),
                 )
-            } else {
-                Ok(())
-            };
+                .and_then(|()| {
+                    driver.check(
+                        "cuStreamSynchronize(roce_rail_probe)",
+                        (driver.stream_sync)(probe_stream),
+                    )
+                })
+                .is_ok();
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
 
-            let detected = if launch_res.is_ok() && sync_res.is_ok() {
+            let detected = if launch_ok {
                 let ctrl_slice = std::slice::from_raw_parts(
                     (spec.region_address + spec.ctrl_offset) as *const u8,
                     seq_abi.ctrl_bytes() as usize,
@@ -2972,8 +2888,6 @@ impl NativeResources {
             );
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-            launch_res?;
-            sync_res?;
             Ok(detected)
         }
     }
@@ -3154,7 +3068,10 @@ impl NativeResources {
                             ));
                         }
                         let symbol = function_symbols.get(function).copied().unwrap_or("");
-                        let priority = legacy_roce_2slot_probe_priority(symbol);
+                        let priority =
+                            crate::execution::roce_proxy::abi::legacy_roce_2slot_probe_priority(
+                                symbol,
+                            );
                         if priority > 0
                             && self
                                 .legacy_roce_probe
@@ -14435,108 +14352,5 @@ mod early_tuning_tests {
             vec![0u8; 64],
             reloc,
         )]));
-    }
-
-    #[test]
-    fn legacy_roce_rail_probe_parity_disjoint_and_decodes_abi14_and_abi15() {
-        use crate::execution::roce_proxy::abi::{
-            CTRL_ERROR, CTRL_ERROR_HCA, CTRL15_ERROR, CTRL15_ERROR_HCA, ROCE_FLAG_STRIDE,
-            ROCE_SLOTS,
-        };
-        use crate::execution::roce_proxy::{RoceSeqAbi, roce_layout_for_abi};
-
-        assert_eq!(
-            legacy_roce_2slot_probe_priority(
-                "kernel_cutlass_kernel_b12xcommroce_oneshot_cute_RoceOneshotLaunch_object_at__0"
-            ),
-            2
-        );
-        assert_eq!(
-            legacy_roce_2slot_probe_priority(
-                "kernel_cutlass_kernel_hyperflare_recipescomponents_roce_mhc_post_y_norm_cuteRoceOneshotMhcPostYNormLaunch_object_at__0"
-            ),
-            2
-        );
-        assert_eq!(
-            legacy_roce_2slot_probe_priority(
-                "kernel_cutlass_kernel_b12xcommroce_ring2_cuteRoceRing2AllReduceLaunch_object_at__0"
-            ),
-            2
-        );
-        assert_eq!(
-            legacy_roce_2slot_probe_priority(
-                "kernel_cutlass_kernel_b12xcommroce_allgather_cute_RoceAllGatherLaunch_object_at__0"
-            ),
-            1
-        );
-        assert_eq!(
-            legacy_roce_2slot_probe_priority(
-                "kernel_cutlass_kernel_b12xcommroce_twoshot_cute_RoceTwoshotLaunch_object_at__0"
-            ),
-            0
-        );
-
-        for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
-            for world in [2usize, 4, 8, 16] {
-                for rank in [0usize, world - 1] {
-                    let layout = roce_layout_for_abi(seq_abi, world, 4096, 0, 0).unwrap();
-                    let mut region = vec![0xaa; layout.total_bytes as usize];
-                    write_legacy_rail_probe_flags(&mut region, seq_abi, &layout, world, rank);
-
-                    let read_flag = |idx: usize| -> u64 {
-                        let off = (layout.flag_off + (idx as u64) * ROCE_FLAG_STRIDE) as usize;
-                        match seq_abi {
-                            RoceSeqAbi::V14U32 => {
-                                u32::from_ne_bytes(region[off..off + 4].try_into().unwrap()) as u64
-                            }
-                            RoceSeqAbi::V15U64 => {
-                                u64::from_ne_bytes(region[off..off + 8].try_into().unwrap())
-                            }
-                            RoceSeqAbi::V16U64 => unreachable!(),
-                        }
-                    };
-
-                    for peer in 0..world {
-                        if peer == rank {
-                            continue;
-                        }
-                        // 1-rail kernel polls (peer * 2 + 1) * 1 -> must be 0 so hca=0 times out.
-                        let idx_1rail = peer * ROCE_SLOTS + 1;
-                        assert_eq!(read_flag(idx_1rail), 0, "1-rail must time out");
-                        // 2-rail kernel polls (peer * 2 + 1) * 2 + {0,1}: hca=0 must be 1, hca=1 must be 0.
-                        let idx_2rail_hca0 = (peer * ROCE_SLOTS + 1) * 2;
-                        let idx_2rail_hca1 = idx_2rail_hca0 + 1;
-                        assert_eq!(read_flag(idx_2rail_hca0), 1, "2-rail hca=0 must match");
-                        assert_eq!(read_flag(idx_2rail_hca1), 0, "2-rail hca=1 must time out");
-                    }
-                }
-            }
-
-            // Decode control page outcomes for both ABIs.
-            let mut ctrl = vec![0u8; seq_abi.ctrl_bytes() as usize];
-            assert_eq!(decode_legacy_rail_probe_result(&ctrl, seq_abi), None);
-            for (hca, expected) in [(0u32, Some(1)), (1u32, Some(2)), (2u32, None)] {
-                ctrl.fill(0);
-                match seq_abi {
-                    RoceSeqAbi::V14U32 => {
-                        ctrl[CTRL_ERROR * 4..CTRL_ERROR * 4 + 4]
-                            .copy_from_slice(&1u32.to_ne_bytes());
-                        ctrl[CTRL_ERROR_HCA * 4..CTRL_ERROR_HCA * 4 + 4]
-                            .copy_from_slice(&hca.to_ne_bytes());
-                    }
-                    RoceSeqAbi::V15U64 => {
-                        ctrl[CTRL15_ERROR..CTRL15_ERROR + 8].copy_from_slice(&1u64.to_ne_bytes());
-                        ctrl[CTRL15_ERROR_HCA..CTRL15_ERROR_HCA + 4]
-                            .copy_from_slice(&hca.to_ne_bytes());
-                    }
-                    RoceSeqAbi::V16U64 => unreachable!(),
-                }
-                assert_eq!(decode_legacy_rail_probe_result(&ctrl, seq_abi), expected);
-            }
-        }
-        assert_eq!(
-            decode_legacy_rail_probe_result(&vec![0u8; 8192], RoceSeqAbi::V16U64),
-            None
-        );
     }
 }

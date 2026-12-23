@@ -64,9 +64,6 @@ fn routes_for_proxy(topology: &Topology, rank: usize, core_rails: usize) -> Resu
     if !(1..=super::roce_fabric::MAX_RAILS).contains(&core_rails) {
         return Err(failure(format!("invalid core RoCE rail count {core_rails}")));
     }
-    if core_rails > topology.rails && topology.shape != Shape::Mesh {
-        return Err(failure("reusing RoCE routes requires a mesh topology"));
-    }
     let mut routes = Vec::with_capacity(topology.routes.len() * core_rails * 2);
     for (peer, links) in topology.routes.iter().enumerate() {
         for rail in 0..core_rails {
@@ -94,7 +91,7 @@ pub struct RoceTransport {
     spec: RoceSpec,
     seq_abi: RoceSeqAbi,
     topology: Topology,
-    core_rails: usize,
+    rail_plan: crate::runtime_core::policy::RoceRailPlan,
     routes: Vec<i32>,
     // Base pointer of the live control page (`ctrl_off`, 4 KiB for V14U32, 8 KiB for V15U64/V16U64).
     control: *const u8,
@@ -180,8 +177,7 @@ impl RoceTransport {
             topology.rails,
         )
         .map_err(failure)?;
-        let core_rails = rail_plan.core_rails;
-        let routes = routes_for_proxy(topology, spec.rank, core_rails)?;
+        let routes = routes_for_proxy(topology, spec.rank, rail_plan.core_rails)?;
         if topology.direct.len() != spec.world {
             return Err(failure(format!(
                 "RoCE topology has {} direct-link flags for {} ranks",
@@ -255,7 +251,7 @@ impl RoceTransport {
             spec: spec.clone(),
             seq_abi,
             topology: topology.clone(),
-            core_rails,
+            rail_plan,
             routes,
             control: (spec.region_address + spec.ctrl_offset) as *const u8,
         })
@@ -269,8 +265,12 @@ impl RoceTransport {
         &self.topology
     }
 
+    pub fn rail_plan(&self) -> crate::runtime_core::policy::RoceRailPlan {
+        self.rail_plan
+    }
+
     pub fn core_rails(&self) -> usize {
-        self.core_rails
+        self.rail_plan.core_rails
     }
 
     /// This rank's queue-pair record, sent to every peer.
@@ -289,7 +289,7 @@ impl RoceTransport {
     pub fn connect(&mut self, records: &[Vec<u8>]) -> Result<()> {
         let joined = peer_blobs(records, self.spec.world, self.seq_abi.wire_abi())?;
         self.proxy
-            .connect(&joined, &self.routes, self.core_rails)
+            .connect(&joined, &self.routes, self.rail_plan.core_rails)
             .map_err(|err| failure(format!("RoCE queue-pair connect failed: {err}")))?;
         self.proxy
             .start()
@@ -453,10 +453,6 @@ mod tests {
         let (_, _, topology) = specification();
         assert!(routes_for_proxy(&topology, 0, 0).is_err());
         assert!(routes_for_proxy(&topology, 0, 3).is_err());
-        let mut ring = topology.clone();
-        ring.rails = 1;
-        ring.routes = vec![vec![], vec![(0, 0)], vec![], vec![(0, 0)]];
-        assert!(routes_for_proxy(&ring, 0, 2).is_err());
         let mut mesh = topology.clone();
         mesh.shape = Shape::Mesh;
         mesh.routes[1].clear();

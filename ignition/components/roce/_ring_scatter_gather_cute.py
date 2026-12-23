@@ -8,7 +8,7 @@
 
 """CuTe DSL kernels for 1-hop dual-direction RoCE closed-ring collectives.
 
-Implements ABI-15 ``run_ring_bidir_op`` GPU kernels for closed rings
+Implements ABI-16 ``run_ring_bidir_op`` GPU kernels for closed rings
 (``ring=True, ring_open=False, world_size >= 3``):
 
 * ``ring_rs`` (ctrl kind 7): 1-hop bidirectional reduce-scatter;
@@ -24,7 +24,7 @@ packs is split into two equal halves of ``half_shard = shard_packs // 2`` packs:
 ``dir=0`` (CW) carries the lower half ``[0, half_shard)`` and ``dir=1`` (CCW)
 carries the upper half ``[half_shard, shard_packs)``.  The proxy operates on
 ``pipe_send`` and ``pipe_recv`` using ``ring_dir_shard_bounds`` over the
-existing ABI-15 layout while the GPU maps caller shards directly into
+ABI-16 layout while the GPU maps caller shards directly into
 contiguous output shards.
 """
 
@@ -73,7 +73,7 @@ from ._twoshot_cute import (
     _RoceTwoshotLaunch,
 )
 
-# Control-record op kinds (see helios/src/execution/roce_proxy/abi.rs ABI 15; 5..6 are KIND_RING2_STEP1/2).
+# Control-record op kinds (see helios/src/execution/roce_proxy/abi.rs; 5..6 are KIND_RING2_STEP1/2).
 KIND_RING_RS = 7
 KIND_RING_AG = 8
 KIND_RING_RSAG = 9

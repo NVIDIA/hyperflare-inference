@@ -93,20 +93,24 @@ fn open(
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn format_connected(topology: &flare_helios::execution::roce_fabric::Topology, core_rails: usize) -> String {
-    let rails_desc = if core_rails != topology.rails {
+fn format_connected(
+    topology: &flare_helios::execution::roce_fabric::Topology,
+    rail_plan: flare_helios::runtime_core::policy::RoceRailPlan,
+) -> String {
+    let rails_desc = if rail_plan.folded_shared_hca || rail_plan.core_rails != rail_plan.physical_rails
+    {
         format!(
             "{} core rail{} over {} physical rail{}",
-            core_rails,
-            if core_rails == 1 { "" } else { "s" },
-            topology.rails,
-            if topology.rails == 1 { "" } else { "s" },
+            rail_plan.core_rails,
+            if rail_plan.core_rails == 1 { "" } else { "s" },
+            rail_plan.physical_rails,
+            if rail_plan.physical_rails == 1 { "" } else { "s" },
         )
     } else {
         format!(
             "{} rail{}",
-            topology.rails,
-            if topology.rails == 1 { "" } else { "s" },
+            rail_plan.physical_rails,
+            if rail_plan.physical_rails == 1 { "" } else { "s" },
         )
     };
     format!(
@@ -132,7 +136,7 @@ fn format_connected(topology: &flare_helios::execution::roce_fabric::Topology, c
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
 fn connected(transport: &RoceTransport) -> String {
-    format_connected(transport.topology(), transport.core_rails())
+    format_connected(transport.topology(), transport.rail_plan())
 }
 
 /// The transport shape a rank was started with, the links it may route over, and the traffic class
@@ -487,11 +491,25 @@ mod routing_tests {
             links: Links::All,
         };
         assert_eq!(
-            format_connected(&topology, 1),
+            format_connected(
+                &topology,
+                flare_helios::runtime_core::policy::RoceRailPlan {
+                    core_rails: 1,
+                    physical_rails: 1,
+                    folded_shared_hca: false,
+                },
+            ),
             "1 rail per peer, traffic class 106: rank 1 direct rocep1s0f0"
         );
         assert_eq!(
-            format_connected(&topology, 2),
+            format_connected(
+                &topology,
+                flare_helios::runtime_core::policy::RoceRailPlan {
+                    core_rails: 2,
+                    physical_rails: 1,
+                    folded_shared_hca: true,
+                },
+            ),
             "2 core rails over 1 physical rail per peer, traffic class 106: rank 1 direct rocep1s0f0"
         );
     }
