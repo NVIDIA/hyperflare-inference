@@ -141,8 +141,8 @@ pub struct ServerConfig {
     pub event_capacity: usize,
     pub frontend_workers: usize,
     pub max_body_bytes: usize,
-    /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
-    /// are unauthenticated.
+    /// Serving key accepted via `Authorization: Bearer` or `x-api-key` on every
+    /// authenticated route. `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
     pub api_key: Option<String>,
     /// Exact browser origins (`http://host[:port]` or `https://host[:port]`) allowed
     /// for cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
@@ -2313,20 +2313,22 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
     let protocol = protocol::Protocol::from_path(request.uri().path());
     if let Some(key) = &state.api_key {
-        let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
-        let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
-        let anthropic = (protocol == protocol::Protocol::Messages)
-            .then(|| request.headers().get("x-api-key"))
-            .flatten()
-            .map(|v| v.as_bytes());
-        let valid = (authorization.is_none() || bearer.is_some())
-            && bearer
-                .or(anthropic)
-                .is_some_and(|v| constant_time_eq(v, key.as_bytes()))
-            && bearer
-                .into_iter()
-                .chain(anthropic)
-                .all(|v| constant_time_eq(v, key.as_bytes()));
+        let mut auth_header_valid = true;
+        let mut presented = 0usize;
+        let mut all_match = true;
+        for value in request.headers().get_all(axum::http::header::AUTHORIZATION) {
+            if let Some(token) = value.as_bytes().strip_prefix(b"Bearer ") {
+                presented += 1;
+                all_match &= constant_time_eq(token, key.as_bytes());
+            } else {
+                auth_header_valid = false;
+            }
+        }
+        for value in request.headers().get_all("x-api-key") {
+            presented += 1;
+            all_match &= constant_time_eq(value.as_bytes(), key.as_bytes());
+        }
+        let valid = auth_header_valid && presented > 0 && all_match;
         if !valid {
             if request
                 .headers()

@@ -297,10 +297,56 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
             pending: String::new(),
             last_action: OutputAction::Skip,
             call: None,
-            strict_tools: config.tools.iter().filter_map(|tool| {
-                let f = tool.get("function")?;
-                (f["strict"].as_bool() == Some(true)).then(|| f["name"].as_str()).flatten().map(str::to_owned)
-            }).collect(),
+            strict_tools: {
+                let has_ns = config.tools.iter().any(|tool| {
+                    tool.get("function")
+                        .and_then(|f| f.get("namespace"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                });
+                let mut exact_names = std::collections::HashSet::new();
+                let mut bare_ns_counts: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::new();
+                if has_ns {
+                    exact_names.reserve(config.tools.len());
+                    for tool in &config.tools {
+                        let Some(f) = tool.get("function") else { continue };
+                        let Some(full) = f.get("name").and_then(serde_json::Value::as_str) else {
+                            continue;
+                        };
+                        exact_names.insert(full);
+                        if let Some(ns) = f.get("namespace").and_then(serde_json::Value::as_str)
+                            && let Some(bare) = full
+                                .strip_prefix(ns)
+                                .and_then(|rest| rest.strip_prefix("__"))
+                        {
+                            *bare_ns_counts.entry(bare).or_insert(0) += 1;
+                        }
+                    }
+                }
+                let mut strict_tools = std::collections::HashSet::new();
+                for tool in &config.tools {
+                    let Some(f) = tool.get("function") else { continue };
+                    if f["strict"].as_bool() != Some(true) {
+                        continue;
+                    }
+                    let Some(full) = f.get("name").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    strict_tools.insert(full.to_owned());
+                    if has_ns
+                        && let Some(ns) = f.get("namespace").and_then(serde_json::Value::as_str)
+                        && let Some(bare) = full
+                            .strip_prefix(ns)
+                            .and_then(|rest| rest.strip_prefix("__"))
+                        && !exact_names.contains(bare)
+                        && bare_ns_counts.get(bare).copied() == Some(1)
+                    {
+                        strict_tools.insert(bare.to_owned());
+                    }
+                }
+                strict_tools
+            },
             calls: 0,
             structured: config.structured,
             verbatim: false,
@@ -1022,5 +1068,89 @@ mod rejection_tests {
         );
         let err = parser.push(Input::Text(&text[first_value..])).unwrap_err();
         assert!(err.to_string().contains("unique"), "{err}");
+    }
+
+    #[test]
+    fn strict_tools_tracks_unambiguous_bare_namespaced_aliases_only() {
+        let unique = DsmlOutput::<false>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![json!({
+                "type": "function",
+                "function": {"name": "db__lookup", "namespace": "db", "strict": true}
+            })],
+        });
+        assert!(unique.strict_tools.contains("db__lookup"));
+        assert!(unique.strict_tools.contains("lookup"));
+
+        let ambiguous = DsmlOutput::<false>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![
+                json!({
+                    "type": "function",
+                    "function": {"name": "db__lookup", "namespace": "db", "strict": true}
+                }),
+                json!({
+                    "type": "function",
+                    "function": {"name": "cache__lookup", "namespace": "cache", "strict": false}
+                }),
+            ],
+        });
+        assert!(ambiguous.strict_tools.contains("db__lookup"));
+        assert!(!ambiguous.strict_tools.contains("lookup"));
+
+        let shadowed = DsmlOutput::<false>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![
+                json!({
+                    "type": "function",
+                    "function": {"name": "lookup", "strict": false}
+                }),
+                json!({
+                    "type": "function",
+                    "function": {"name": "db__lookup", "namespace": "db", "strict": true}
+                }),
+            ],
+        });
+        assert!(shadowed.strict_tools.contains("db__lookup"));
+        assert!(!shadowed.strict_tools.contains("lookup"));
+
+        // End-to-end check: bare `lookup` call resolves as strict so embedded `｜DSML｜`
+        // inside a JSON literal string is treated as plain text rather than a control token.
+        let mut live = unique.with_special_tokens(vec![(300, "｜DSML｜".into())]);
+        let mut events = Vec::new();
+        for piece in [
+            "<",
+            "｜DSML｜",
+            "tool_calls><",
+            "｜DSML｜",
+            "invoke name=\"lookup\"><",
+            "｜DSML｜",
+            "parameter name=\"q\" string=\"false\">\"a",
+            "｜DSML｜",
+            "b\"</",
+            "｜DSML｜",
+            "parameter></",
+            "｜DSML｜",
+            "invoke></",
+            "｜DSML｜",
+            "tool_calls>",
+        ] {
+            if piece == "｜DSML｜" {
+                live.push(Input::Token(300)).unwrap();
+            }
+            events.extend(live.push(Input::Text(piece)).unwrap());
+        }
+        events.extend(live.finish(Termination::Eos).unwrap());
+        let args: String = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(args, "{\"q\": \"a｜DSML｜b\"}");
     }
 }

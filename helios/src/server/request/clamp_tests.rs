@@ -409,3 +409,201 @@ fn ingress_counts_each_clamped_parameter_once_per_accepted_request() {
         .unwrap();
     assert_eq!(counts_of(&counts), vec![2, 1, 2, 0, 0, 0, 0]);
 }
+
+#[test]
+fn filtered_parser_tools_stamp_namespace_only_when_bare_name_is_unique_in_full_catalog() {
+    let tok_bytes = crate::grammar::tests::byte_tokenizer()
+        .to_string(false)
+        .unwrap();
+    let tpl_bytes = "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}";
+    let tok_path = std::env::temp_dir().join(format!(
+        "flare-ns-stamp-tok-{}-{:?}.json",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let tpl_path = std::env::temp_dir().join(format!(
+        "flare-ns-stamp-tpl-{}-{:?}.jinja",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&tok_path, &tok_bytes).unwrap();
+    std::fs::write(&tpl_path, tpl_bytes).unwrap();
+    let frontend = Frontend::load(
+        FrontendAssets {
+            tokenizer: Asset {
+                sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                path: tok_path.clone(),
+                range: None,
+            },
+            tokens: Default::default(),
+            chat_template: Some(Asset {
+                sha256: format!("{:x}", Sha256::digest(tpl_bytes.as_bytes())),
+                path: tpl_path.clone(),
+                range: None,
+            }),
+        },
+        Default::default(),
+    )
+    .unwrap();
+    std::fs::remove_file(&tok_path).unwrap();
+    std::fs::remove_file(&tpl_path).unwrap();
+    let mut config = crate::frontend::test_support::model_config(crate::model::testing::metadata());
+    config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+    config.contract.input_vocabulary = config.contract.vocabulary;
+    config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+        kind: crate::model::contract::ToolParserKind::QwenCoder,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
+    });
+    config.eos_token_ids = vec![256];
+    config.limits.max_sequence_tokens = 2048;
+    let compiler = crate::grammar::GrammarCompiler::new(
+        frontend.tokenizer(),
+        config.contract.vocabulary,
+        &config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    let prepare_tools = |body: Value| {
+        let decoded = decode(Protocol::Responses, body, false).unwrap();
+        let prepared = prepare_validated_inference_with_prefix(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        prepared.output.unwrap().content.tools
+    };
+
+    // 1. Exact bare `lookup` + namespaced `db__lookup` under Named("db__lookup"):
+    // parser tool must NOT receive `namespace`, preserving exact-match precedence.
+    let exact_tools = prepare_tools(json!({
+        "input": "hi",
+        "tools": [
+            {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}},
+            {"type": "namespace", "name": "db", "tools": [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+            ]}
+        ],
+        "tool_choice": {"type": "function", "name": "db__lookup"}
+    }));
+    assert_eq!(exact_tools.len(), 1);
+    assert_eq!(exact_tools[0]["function"]["name"], "db__lookup");
+    assert!(exact_tools[0]["function"].get("namespace").is_none());
+
+    // 2. Ambiguous `a__lookup` + `b__lookup` under Named("a__lookup"):
+    // parser tool must NOT receive `namespace`, preserving ambiguity rejection.
+    let ambig_tools = prepare_tools(json!({
+        "input": "hi",
+        "tools": [
+            {"type": "namespace", "name": "a", "tools": [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+            ]},
+            {"type": "namespace", "name": "b", "tools": [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+            ]}
+        ],
+        "tool_choice": {"type": "function", "name": "a__lookup"}
+    }));
+    assert_eq!(ambig_tools.len(), 1);
+    assert_eq!(ambig_tools[0]["function"]["name"], "a__lookup");
+    assert!(ambig_tools[0]["function"].get("namespace").is_none());
+
+    // 3. Unique `db__lookup` + unrelated `other__fetch` under Named("db__lookup"):
+    // parser tool DOES receive `namespace: "db"`.
+    let unique_tools = prepare_tools(json!({
+        "input": "hi",
+        "tools": [
+            {"type": "namespace", "name": "db", "tools": [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+            ]},
+            {"type": "namespace", "name": "other", "tools": [
+                {"type": "function", "name": "fetch", "parameters": {"type": "object", "properties": {}}}
+            ]}
+        ],
+        "tool_choice": {"type": "function", "name": "db__lookup"}
+    }));
+    assert_eq!(unique_tools.len(), 1);
+    assert_eq!(unique_tools[0]["function"]["name"], "db__lookup");
+    assert_eq!(unique_tools[0]["function"]["namespace"], "db");
+
+    // 4. Strict namespaced tool under ToolChoice::Auto wires bare_alias into the
+    // compiled Qwen grammar so bare `<function=lookup>` cannot bypass strict constraints.
+    let auto_decoded = decode(
+        Protocol::Responses,
+        json!({
+            "input": "hi",
+            "tools": [
+                {"type": "namespace", "name": "db", "tools": [
+                    {
+                        "type": "function",
+                        "name": "lookup",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"q": {"type": "string", "pattern": "^ok$"}},
+                            "required": ["q"],
+                            "additionalProperties": false
+                        }
+                    }
+                ]}
+            ]
+        }),
+        false,
+    )
+    .unwrap();
+    let accepts = |wire: &[u8]| -> bool {
+        let prepared = prepare_validated_inference_with_prefix(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &auto_decoded.request,
+            0,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut grammar = prepared.prompt.grammar.expect("strict grammar must compile");
+        for &byte in wire {
+            if grammar.advance(u32::from(byte)).is_err() {
+                return false;
+            }
+        }
+        grammar.allows(256)
+    };
+    assert!(
+        accepts(b"<tool_call><function=db__lookup><parameter=q>ok</parameter></function></tool_call>"),
+        "canonical namespaced strict tool with valid arg must be accepted"
+    );
+    assert!(
+        !accepts(b"<tool_call><function=db__lookup><parameter=q>bad</parameter></function></tool_call>"),
+        "canonical namespaced strict tool with invalid arg must be rejected"
+    );
+    assert!(
+        !accepts(b"<tool_call><function=lookup><parameter=q>ok</parameter></function></tool_call>"),
+        "ToolChoice::Auto must exclude unambiguous bare alias of strict namespaced tool even with valid arg"
+    );
+    assert!(
+        !accepts(b"<tool_call><function=lookup><parameter=q>bad</parameter></function></tool_call>"),
+        "ToolChoice::Auto must exclude unambiguous bare alias of strict namespaced tool from qwen_other_name"
+    );
+    assert!(
+        accepts(b"<tool_call><function=other><parameter=q>any</parameter></function></tool_call>"),
+        "unrelated undeclared tool must remain accepted under ToolChoice::Auto"
+    );
+}

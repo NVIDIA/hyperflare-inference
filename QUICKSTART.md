@@ -113,7 +113,8 @@ native GPU work drains before resources are released.
 
 To accept requests from other machines, use `--host 0.0.0.0` and connect clients
 to the serving host's address. Use `--api-key-file /path/to/api-key` to enable
-authentication; clients then send `Authorization: Bearer KEY`. The file contains
+authentication; clients then send `Authorization: Bearer KEY` or
+`x-api-key: KEY`. The file contains
 the key itself. Serving has no authentication by default unless configured.
 
 ## Cluster through Orbit
@@ -236,9 +237,10 @@ curl --fail http://spark1:8000/v1/chat/completions \
   -d '{"model":"model","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
 ```
 
-Point clients at `http://spark1:8000/v1`. To require a bearer key, add
+Point clients at `http://spark1:8000/v1`. To require an API key, add
 `--api-key-file /path/on/spark1/api-key` to the Orbit launch. The key file must
-exist on rank zero's host; supply the key in client requests.
+exist on rank zero's host; supply the key via `Authorization: Bearer KEY` or
+`x-api-key: KEY` in client requests.
 
 ### Monitor and stop
 

@@ -270,10 +270,14 @@ impl Encoder {
                         .ok()
                         .filter(Value::is_object)
                         .unwrap_or_else(|| json!({}));
-                    let is_custom = self.tool(name).is_some_and(|t| t.custom);
+                    let resolved = self.tool(name);
+                    let is_custom = resolved.is_some_and(|t| t.custom);
+                    let canonical_name = resolved
+                        .map(Tool::native_name)
+                        .unwrap_or_else(|| name.clone());
                     parts.push(Part::ToolCall {
                         id: Some(id.clone()),
-                        name: name.clone(),
+                        name: canonical_name,
                         arguments: parsed,
                         arguments_source: (!is_custom).then(|| arguments.clone()),
                     });
@@ -422,7 +426,15 @@ impl Encoder {
         }
     }
     fn tool(&self, name: &str) -> Option<&Tool> {
-        self.tools.iter().find(|t| t.native_name() == name)
+        if let Some(exact) = self.tools.iter().find(|t| t.matches_native_name(name)) {
+            return Some(exact);
+        }
+        let mut bare_matches = self
+            .tools
+            .iter()
+            .filter(|t| t.namespace.is_some() && t.name == name);
+        let first = bare_matches.next()?;
+        bare_matches.next().is_none().then_some(first)
     }
     fn item_id(&self, index: usize) -> String {
         format!("item_{}_{index}", self.id)
@@ -563,7 +575,8 @@ impl Encoder {
                 let abandoned = self.outputs[0].is_abandoned(i);
                 let mut custom = false;
                 if let Block::Tool { name, arguments, .. } = &self.outputs[0].blocks[i]
-                    && self.tool(name).is_some_and(|tool| tool.custom)
+                    && let Some(tool) = self.tool(name)
+                    && tool.custom
                 {
                     custom = true;
                     if !abandoned {
@@ -572,7 +585,8 @@ impl Encoder {
                         if !value.get("input").is_some_and(Value::is_string) {
                             return Err("custom tool input must be text".into());
                         }
-                        if let Some(grammar) = self.tool_grammars.get(name) {
+                        let native_name = tool.native_name();
+                        if let Some(grammar) = self.tool_grammars.get(&native_name) {
                             grammar.validate(value["input"].as_str().unwrap())?;
                         }
                     }
@@ -665,11 +679,12 @@ impl Encoder {
                 }
                 _ => {}
             }
+            let mut event = event;
             if let Event::ToolBegin {
                 index: call_idx,
                 name,
                 id,
-            } = &event
+            } = &mut event
             {
                 if self.pending_strict_calls[index].is_some() {
                     return Err("tool call began before the pending strict call ended".into());
@@ -679,8 +694,14 @@ impl Encoder {
                     self.usage[index].cancelled = true;
                     break;
                 }
+                let resolved = self.tool(name).map(|t| (t.native_name(), t.strict));
+                if let Some((canonical, _)) = &resolved
+                    && *canonical != *name
+                {
+                    *name = canonical.clone();
+                }
                 if let ToolChoice::Named(selected) = &self.tool_choice {
-                    if name != selected {
+                    if *name != *selected {
                         return Err(format!("model emitted tool {name:?}, but tool_choice selects {selected:?}").into());
                     }
                 }
@@ -689,10 +710,10 @@ impl Encoder {
                 {
                     return Err(format!("model emitted tool {name:?}, which is outside allowed_tools").into());
                 }
-                if self.tool_choice != ToolChoice::Auto && self.tool(name).is_none() {
+                if self.tool_choice != ToolChoice::Auto && resolved.is_none() {
                     return Err(format!("model emitted undeclared tool {name}").into());
                 }
-                if self.tool(name).is_some_and(|t| t.strict) {
+                if resolved.is_some_and(|(_, strict)| strict) {
                     self.pending_strict_calls[index] =
                         Some((*call_idx, name.clone(), id.clone(), String::new()));
                     continue;

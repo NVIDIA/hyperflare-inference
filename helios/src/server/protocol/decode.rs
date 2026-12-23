@@ -349,7 +349,45 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
-fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
+fn append_responses_tools(
+    raw_tools: &[Value],
+    namespaces: &mut std::collections::HashSet<String>,
+    tools: &mut Vec<Tool>,
+) -> Result<()> {
+    for v in raw_tools {
+        if v["type"] == "namespace" {
+            if flag(v, "defer_loading", false)? {
+                return Err(unsupported(
+                    "defer_loading is only supported on /v1/messages",
+                ));
+            }
+            let namespace = field(v, "name")?;
+            if !namespaces.insert(namespace.to_owned()) {
+                return Err(format!("duplicate tool namespace {namespace:?}").into());
+            }
+            let namespace_description = v
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            for nested in array(v, "tools")? {
+                let mut t = tool(nested, Protocol::Responses, Some(namespace))?;
+                t.namespace_description = namespace_description.clone();
+                tools.push(t);
+            }
+        } else {
+            tools.push(tool(v, Protocol::Responses, None)?);
+        }
+    }
+    Ok(())
+}
+
+fn responses_messages(
+    body: &Value,
+    allow_empty_input: bool,
+    namespaces: &mut std::collections::HashSet<String>,
+    tools: &mut Vec<Tool>,
+) -> Result<(Option<String>, Vec<Message>)> {
     let instructions = if present(body, "instructions") {
         Some(field(body, "instructions")?.to_owned())
     } else {
@@ -456,6 +494,10 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
                     ));
                 }
                 (Role::Assistant, parts)
+            }
+            "additional_tools" => {
+                append_responses_tools(array(&item, "tools")?, namespaces, tools)?;
+                continue;
             }
             _ => {
                 return Err(unsupported(format!(
@@ -916,10 +958,18 @@ fn generation_logprobs(protocol: Protocol, body: &Value) -> Result<Option<Logpro
 
 pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Decoded> {
     body.as_object().ok_or("request must be a JSON object")?;
-    reject(
-        &body,
-        &["logit_bias", "guided_json"],
-    )?;
+    reject(&body, &["guided_json"])?;
+    if present(&body, "logit_bias") {
+        let Some(map) = body["logit_bias"].as_object() else {
+            return Err(crate::error::Error::admission(
+                crate::error::AdmissionError::Invalid,
+                "logit_bias must be a JSON object",
+            ));
+        };
+        if !map.is_empty() {
+            return Err(unsupported("logit_bias is not supported"));
+        }
+    }
     let mut previous_response_id = None;
     let mut store = false;
     let mut generate = true;
@@ -1033,30 +1083,12 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         reject(&body, &["tools", "tool_choice"])?;
     }
     let mut tools = vec![];
+    let mut namespaces = std::collections::HashSet::new();
     if present(&body, "tools") {
-        let mut namespaces = std::collections::HashSet::new();
-        for v in array(&body, "tools")? {
-            if protocol == Protocol::Responses && v["type"] == "namespace" {
-                if flag(v, "defer_loading", false)? {
-                    return Err(unsupported(
-                        "defer_loading is only supported on /v1/messages",
-                    ));
-                }
-                let namespace = field(v, "name")?;
-                if !namespaces.insert(namespace) {
-                    return Err(format!("duplicate tool namespace {namespace:?}").into());
-                }
-                let namespace_description = v
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                for nested in array(v, "tools")? {
-                    let mut t = tool(nested, protocol, Some(namespace))?;
-                    t.namespace_description = namespace_description.clone();
-                    tools.push(t);
-                }
-            } else {
+        if protocol == Protocol::Responses {
+            append_responses_tools(array(&body, "tools")?, &mut namespaces, &mut tools)?;
+        } else {
+            for v in array(&body, "tools")? {
                 tools.push(tool(v, protocol, None)?);
             }
         }
@@ -1080,8 +1112,12 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             Input::Conversation(messages)
         }
         Protocol::Responses => {
-            let (inst, mut messages) =
-                responses_messages(&body, previous_response_id.is_some())?;
+            let (inst, mut messages) = responses_messages(
+                &body,
+                previous_response_id.is_some(),
+                &mut namespaces,
+                &mut tools,
+            )?;
             if previous_response_id.is_none()
                 && let Some(ref text) = inst
             {
@@ -1093,6 +1129,12 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
                         phase: None,
                     },
                 );
+            }
+            if previous_response_id.is_none() && messages.is_empty() {
+                return Err(crate::error::Error::admission(
+                    crate::error::AdmissionError::Invalid,
+                    "input must contain at least one message",
+                ));
             }
             instructions = inst;
             Input::Conversation(messages)
@@ -1141,31 +1183,12 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     })
 }
 
-pub(crate) fn attach_raw_strict_tool_parameters(
+fn scan_raw_strict_tool_entries(
     protocol: Protocol,
-    raw_bytes: &[u8],
+    raw_tools: &[&str],
     tools: &mut [Tool],
+    index: &mut usize,
 ) -> Result<()> {
-    if !tools.iter().any(|t| t.strict && t.declared_parameters) {
-        return Ok(());
-    }
-    if !matches!(
-        protocol,
-        Protocol::Chat | Protocol::Responses | Protocol::Messages
-    ) {
-        return Err(unsupported(
-            "strict tool schemas are supported only on Chat Completions, Responses function tools, and Messages tools",
-        ));
-    }
-    let raw = std::str::from_utf8(raw_bytes)
-        .map_err(|_| "strict tool request body must be valid UTF-8")?;
-    let root = crate::grammar::strict::raw_json_object_fields(raw)
-        .ok_or("failed to scan strict tool request JSON object")?;
-    let raw_tools = root
-        .get("tools")
-        .and_then(|v| crate::grammar::strict::raw_json_array_elements(v))
-        .ok_or("failed to scan strict tool declarations from request JSON")?;
-    let mut index = 0usize;
     for raw_entry in raw_tools {
         let entry = crate::grammar::strict::raw_json_object_fields(raw_entry)
             .ok_or("failed to scan strict tool entry JSON")?;
@@ -1186,7 +1209,7 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                 .ok_or("failed to scan namespaced strict tool entries")?;
             for raw_nested in nested_tools {
                 let tool = tools
-                    .get_mut(index)
+                    .get_mut(*index)
                     .ok_or("strict tool count mismatch while scanning request JSON")?;
                 if tool.strict && tool.declared_parameters {
                     if tool.namespace.as_deref() != Some(raw_namespace.as_str()) {
@@ -1208,11 +1231,11 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                         .ok_or("missing strict tool parameters in raw request JSON")?;
                     tool.raw_parameters = Some((*params).to_owned());
                 }
-                index += 1;
+                *index += 1;
             }
         } else {
             let tool = tools
-                .get_mut(index)
+                .get_mut(*index)
                 .ok_or("strict tool count mismatch while scanning request JSON")?;
             if tool.strict && tool.declared_parameters {
                 let definition = match protocol {
@@ -1240,7 +1263,61 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                     .ok_or("missing strict tool parameters in raw request JSON")?;
                 tool.raw_parameters = Some((*params).to_owned());
             }
-            index += 1;
+            *index += 1;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn attach_raw_strict_tool_parameters(
+    protocol: Protocol,
+    raw_bytes: &[u8],
+    tools: &mut [Tool],
+) -> Result<()> {
+    if !tools.iter().any(|t| t.strict && t.declared_parameters) {
+        return Ok(());
+    }
+    if !matches!(
+        protocol,
+        Protocol::Chat | Protocol::Responses | Protocol::Messages
+    ) {
+        return Err(unsupported(
+            "strict tool schemas are supported only on Chat Completions, Responses function tools, and Messages tools",
+        ));
+    }
+    let raw = std::str::from_utf8(raw_bytes)
+        .map_err(|_| "strict tool request body must be valid UTF-8")?;
+    let root = crate::grammar::strict::raw_json_object_fields(raw)
+        .ok_or("failed to scan strict tool request JSON object")?;
+    let mut index = 0usize;
+    if let Some(raw_tools_val) = root.get("tools").copied().filter(|v| v.trim() != "null") {
+        let raw_tools = crate::grammar::strict::raw_json_array_elements(raw_tools_val)
+            .ok_or("failed to scan strict tool declarations from request JSON")?;
+        scan_raw_strict_tool_entries(protocol, &raw_tools, tools, &mut index)?;
+    } else if protocol != Protocol::Responses {
+        return Err("failed to scan strict tool declarations from request JSON".into());
+    }
+    if protocol == Protocol::Responses
+        && index < tools.len()
+        && let Some(raw_input_val) = root.get("input").copied()
+        && let Some(raw_items) = crate::grammar::strict::raw_json_array_elements(raw_input_val)
+    {
+        for raw_item in raw_items {
+            let Some(item_fields) = crate::grammar::strict::raw_json_object_fields(raw_item) else {
+                continue;
+            };
+            let is_additional = item_fields
+                .get("type")
+                .and_then(|v| serde_json::from_str::<String>(v).ok())
+                .as_deref()
+                == Some("additional_tools");
+            if is_additional {
+                let raw_additional = item_fields
+                    .get("tools")
+                    .and_then(|v| crate::grammar::strict::raw_json_array_elements(v))
+                    .ok_or("failed to scan additional_tools declarations from request JSON")?;
+                scan_raw_strict_tool_entries(protocol, &raw_additional, tools, &mut index)?;
+            }
         }
     }
     if index != tools.len() {

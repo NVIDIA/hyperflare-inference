@@ -159,10 +159,7 @@ impl MiniMaxXml {
             if name.is_empty() {
                 return Err("tool function name is empty".into());
             }
-            let function = tools
-                .iter()
-                .filter_map(|tool| tool.get("function"))
-                .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
+            let (name, function) = crate::output::resolve_tool(tools, name);
             let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
             let schema = function.and_then(|tool| tool.get("parameters"));
             let (mut parameters, next, closed) = match tail.split_once(INVOKE_END) {

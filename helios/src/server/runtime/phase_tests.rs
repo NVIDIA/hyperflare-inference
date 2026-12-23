@@ -6773,7 +6773,7 @@ async fn http_disconnect_while_waiting_cancels_queued_generation() {
 }
 
 #[tokio::test]
-async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
+async fn authenticated_routes_accept_bearer_or_x_api_key_without_generation_admission() {
     use std::io::{Read, Write};
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state(sender, Some("serving-key".into()));
@@ -6791,12 +6791,40 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
         for (method, path, body) in [
             ("GET", "/api/tags", ""),
             ("POST", "/api/show", r#"{"model":"discovery-model"}"#),
+            ("GET", "/v1/models", ""),
+            ("GET", "/v1/sleep", ""),
         ] {
             for (auth, expected) in [
                 ("", 401),
                 ("Authorization: Bearer wrong-key\r\n", 401),
-                ("x-api-key: serving-key\r\n", 401),
+                ("x-api-key: wrong-key\r\n", 401),
+                ("Authorization: Basic serving-key\r\n", 401),
+                (
+                    "Authorization: Basic serving-key\r\nx-api-key: serving-key\r\n",
+                    401,
+                ),
+                (
+                    "Authorization: Bearer wrong-key\r\nx-api-key: serving-key\r\n",
+                    401,
+                ),
+                (
+                    "Authorization: Bearer serving-key\r\nx-api-key: wrong-key\r\n",
+                    401,
+                ),
+                (
+                    "Authorization: Bearer serving-key\r\nAuthorization: Bearer wrong-key\r\n",
+                    401,
+                ),
+                (
+                    "x-api-key: serving-key\r\nx-api-key: wrong-key\r\n",
+                    401,
+                ),
+                ("x-api-key: serving-key\r\n", 200),
                 ("Authorization: Bearer serving-key\r\n", 200),
+                (
+                    "Authorization: Bearer serving-key\r\nx-api-key: serving-key\r\n",
+                    200,
+                ),
             ] {
                 let mut stream = std::net::TcpStream::connect(address).unwrap();
                 stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
@@ -6809,14 +6837,18 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
                 stream.read_to_string(&mut response).unwrap();
                 let (head, body) = response.split_once("\r\n\r\n").unwrap();
                 let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-                assert_eq!(status, expected, "{path}: {body}");
+                assert_eq!(status, expected, "{path} ({auth:?}): {body}");
                 let value: serde_json::Value = serde_json::from_str(body).unwrap();
-                if status == 200 {
-                    if path == "/api/tags" {
-                        assert_eq!(value["models"][0]["model"], "discovery-model");
-                    } else {
-                        assert_eq!(value["model_info"]["general.name"], "discovery-model");
-                    }
+                if status == 401 {
+                    assert_eq!(value["error"]["type"], "authentication_error", "{path}: {body}");
+                } else if path == "/api/tags" {
+                    assert_eq!(value["models"][0]["model"], "discovery-model");
+                } else if path == "/api/show" {
+                    assert_eq!(value["model_info"]["general.name"], "discovery-model");
+                } else if path == "/v1/models" {
+                    assert_eq!(value["data"][0]["id"], "discovery-model");
+                } else if path == "/v1/sleep" {
+                    assert_eq!(value["is_sleeping"], false);
                 }
             }
         }

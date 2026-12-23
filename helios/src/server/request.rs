@@ -405,6 +405,36 @@ fn prepare_inference_inner(
             ToolChoice::Auto | ToolChoice::Required => true,
         }
     };
+    let unique_bare_aliases: std::collections::HashMap<String, (&str, &str)> =
+        if request.tools.iter().any(|t| t.namespace.is_some()) {
+            let mut exact_native_names =
+                std::collections::HashSet::with_capacity(request.tools.len());
+            let mut bare_ns_counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for tool in &request.tools {
+                exact_native_names.insert(tool.native_name());
+                if tool.namespace.is_some() {
+                    *bare_ns_counts.entry(tool.name.as_str()).or_insert(0) += 1;
+                }
+            }
+            request
+                .tools
+                .iter()
+                .filter_map(|tool| {
+                    let ns = tool.namespace.as_deref()?;
+                    let bare = tool.name.as_str();
+                    if !exact_native_names.contains(bare)
+                        && bare_ns_counts.get(bare).copied() == Some(1)
+                    {
+                        Some((tool.native_name(), (ns, bare)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
     if let Some(out) = output.as_mut() {
         if has_deferred_tools && request.tool_choice != ToolChoice::None {
             out.content.tools = request
@@ -421,6 +451,16 @@ fn prepare_inference_inner(
                     .and_then(Value::as_str)
                     .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
             });
+        }
+        if !unique_bare_aliases.is_empty() {
+            for entry in &mut out.content.tools {
+                if let Some(function) = entry.get_mut("function").and_then(Value::as_object_mut)
+                    && let Some(native_name) = function.get("name").and_then(Value::as_str)
+                    && let Some(&(ns, _)) = unique_bare_aliases.get(native_name)
+                {
+                    function.insert("namespace".into(), Value::String(ns.to_owned()));
+                }
+            }
         }
     }
     let has_active_strict_tool = allows_any_tools
@@ -468,18 +508,25 @@ fn prepare_inference_inner(
                 .tools
                 .iter()
                 .filter(|tool| selected_tool(tool))
-                .map(|tool| crate::grammar::strict::StrictToolSpec {
-                    name: tool.native_name(),
-                    constraint: if tool.strict {
-                        crate::grammar::strict::ToolConstraint::StrictSchema(&tool.parameters)
-                    } else if let Some(grammar) = &tool.grammar {
-                        crate::grammar::strict::ToolConstraint::CustomGrammar {
-                            syntax: &grammar.syntax,
-                            source: &grammar.source,
-                        }
-                    } else {
-                        crate::grammar::strict::ToolConstraint::Free
-                    },
+                .map(|tool| {
+                    let name = tool.native_name();
+                    let bare_alias = unique_bare_aliases
+                        .get(&name)
+                        .map(|&(_, bare)| bare.to_owned());
+                    crate::grammar::strict::StrictToolSpec {
+                        name,
+                        bare_alias,
+                        constraint: if tool.strict {
+                            crate::grammar::strict::ToolConstraint::StrictSchema(&tool.parameters)
+                        } else if let Some(grammar) = &tool.grammar {
+                            crate::grammar::strict::ToolConstraint::CustomGrammar {
+                                syntax: &grammar.syntax,
+                                source: &grammar.source,
+                            }
+                        } else {
+                            crate::grammar::strict::ToolConstraint::Free
+                        },
+                    }
                 })
                 .collect()
         } else {

@@ -5080,3 +5080,693 @@ fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers
     assert_eq!(resp["usage"]["completion_tokens"], 10);
     assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
 }
+
+#[test]
+fn empty_logit_bias_is_treated_as_absent_while_nonempty_and_malformed_fail_closed() {
+    for (protocol, base) in [
+        (
+            Protocol::Chat,
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (Protocol::Completions, json!({"prompt": "hi"})),
+        (Protocol::Responses, json!({"input": "hi"})),
+        (
+            Protocol::Messages,
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}),
+        ),
+    ] {
+        let mut with_empty = base.clone();
+        with_empty["logit_bias"] = json!({});
+        assert!(decode(protocol, with_empty, false).is_ok());
+
+        let mut with_null = base.clone();
+        with_null["logit_bias"] = Value::Null;
+        assert!(decode(protocol, with_null, false).is_ok());
+
+        let mut with_nonempty = base.clone();
+        with_nonempty["logit_bias"] = json!({"0": 1});
+        let err = decode(protocol, with_nonempty, false)
+            .err()
+            .expect("nonempty logit_bias must fail");
+        assert!(
+            matches!(
+                err,
+                crate::error::Error::Admission(crate::error::AdmissionError::Feature(_))
+            ),
+            "expected unsupported_feature for nonempty logit_bias, got {err:?}"
+        );
+
+        for bad in [json!(123), json!("0"), json!([]), json!(false), json!(true)] {
+            let mut malformed = base.clone();
+            malformed["logit_bias"] = bad;
+            let err = decode(protocol, malformed, false)
+                .err()
+                .expect("malformed logit_bias must fail");
+            assert!(
+                matches!(
+                    err,
+                    crate::error::Error::Admission(crate::error::AdmissionError::Invalid(_))
+                ),
+                "expected invalid_request for malformed logit_bias, got {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_additional_tools_hoists_function_custom_namespace_and_strict_tools() {
+    let raw = br#"{
+        "tools": [
+            {
+                "type": "function",
+                "name": "top_strict",
+                "strict": true,
+                "parameters": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "additionalProperties": false}
+            }
+        ],
+        "input": [
+            {"type": "message", "role": "user", "content": "run tools"},
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "hoisted_strict",
+                        "strict": true,
+                        "parameters": {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"], "additionalProperties": false}
+                    },
+                    {
+                        "type": "custom",
+                        "name": "shell"
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "fs",
+                        "description": "filesystem tools",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "read",
+                                "strict": true,
+                                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": false}
+                            }
+                        ]
+                    }
+                ]
+            },
+            {"type": "additional_tools", "tools": []}
+        ],
+        "tool_choice": {"type": "custom", "name": "shell"}
+    }"#;
+    let mut decoded = decode(Protocol::Responses, serde_json::from_slice(raw).unwrap(), false).unwrap();
+    super::attach_raw_strict_tool_parameters(Protocol::Responses, raw, &mut decoded.request.tools)
+        .unwrap();
+
+    let names: Vec<String> = decoded
+        .request
+        .tools
+        .iter()
+        .map(crate::server::inference::Tool::native_name)
+        .collect();
+    assert_eq!(names, vec!["top_strict", "hoisted_strict", "shell", "fs__read"]);
+    assert!(decoded.request.tools[0].raw_parameters.as_deref().is_some_and(|s| s.contains("\"a\"")));
+    assert!(decoded.request.tools[1].raw_parameters.as_deref().is_some_and(|s| s.contains("\"b\"")));
+    assert!(decoded.request.tools[2].custom);
+    assert!(decoded.request.tools[3].raw_parameters.as_deref().is_some_and(|s| s.contains("\"path\"")));
+    assert_eq!(
+        decoded.request.tools[3].namespace_description.as_deref(),
+        Some("filesystem tools")
+    );
+    // `additional_tools` items do not emit conversation messages.
+    match &decoded.request.input {
+        crate::server::inference::Input::Conversation(messages) => {
+            assert_eq!(messages.len(), 1);
+        }
+        other => panic!("expected Conversation input, got {other:?}"),
+    }
+
+    // `instructions` alone with `input: []` remains valid when `previous_response_id` is absent.
+    let inst_only = decode(
+        Protocol::Responses,
+        json!({"instructions": "Hello", "input": []}),
+        false,
+    )
+    .unwrap();
+    match &inst_only.request.input {
+        crate::server::inference::Input::Conversation(messages) => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].role, crate::server::inference::Role::System);
+        }
+        other => panic!("expected Conversation input, got {other:?}"),
+    }
+
+    // Strict tools work even when top-level `tools` is absent and tools come solely from `additional_tools`.
+    let additional_only_raw = br#"{
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "only_hoisted",
+                        "strict": true,
+                        "parameters": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"], "additionalProperties": false}
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let mut decoded_only = decode(
+        Protocol::Responses,
+        serde_json::from_slice(additional_only_raw).unwrap(),
+        false,
+    )
+    .unwrap();
+    super::attach_raw_strict_tool_parameters(
+        Protocol::Responses,
+        additional_only_raw,
+        &mut decoded_only.request.tools,
+    )
+    .unwrap();
+    assert_eq!(decoded_only.request.tools.len(), 1);
+    assert!(decoded_only.request.tools[0].raw_parameters.is_some());
+}
+
+#[test]
+fn responses_additional_tools_rejects_malformed_duplicates_and_unsupported_fields() {
+    // Missing `tools` field.
+    assert!(decode(
+        Protocol::Responses,
+        json!({"input": [{"type": "additional_tools"}]}),
+        false,
+    )
+    .is_err());
+    // Non-array `tools` field.
+    assert!(decode(
+        Protocol::Responses,
+        json!({"input": [{"type": "additional_tools", "tools": "bad"}]}),
+        false,
+    )
+    .is_err());
+    // Duplicate tool name across top-level `tools` and `additional_tools`.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "tools": [{"type": "function", "name": "dup"}],
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "dup"}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+    // Duplicate namespace across top-level `tools` and `additional_tools`.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "a"}]}],
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "b"}]}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+    // `defer_loading: true` rejected on Responses.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "f", "defer_loading": true}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+    // `additional_tools`-only `input` without `previous_response_id` fails closed on empty conversation.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "f"}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+    // Hosted tool type rejected inside `additional_tools`.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "web_search"}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+}
+
+#[test]
+fn encoder_bare_tool_name_fallback_resolves_unique_namespaced_tools_and_enforces_validators() {
+    use crate::server::inference::Tool;
+    let make_tool = |name: &str, ns: Option<&str>, custom: bool, strict: bool| Tool {
+        name: name.into(),
+        namespace: ns.map(str::to_owned),
+        namespace_description: None,
+        description: String::new(),
+        parameters: json!({"type": "object", "properties": {}}),
+        raw_parameters: None,
+        declared_parameters: true,
+        defer_loading: false,
+        strict,
+        custom,
+        grammar: None,
+    };
+    let make_encoder = |tools: Vec<Tool>, choice: ToolChoice| {
+        Encoder::new(
+            Protocol::Responses,
+            "resp_bare".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 10,
+                image_tokens: 0,
+            }],
+            tools,
+            choice,
+            true,
+            true,
+            json!({}),
+        )
+    };
+
+    // 1. Unique namespaced function tool resolves bare name, emits namespace, and canonicalizes stored turn.
+    let mut enc = make_encoder(
+        vec![make_tool("exec", Some("functions"), false, false)],
+        ToolChoice::Named("functions__exec".into()),
+    );
+    let _ = enc.start();
+    enc.apply(
+        0,
+        vec![
+            Event::ToolBegin {
+                index: 0,
+                name: "exec".into(),
+                id: Some("call_1".into()),
+            },
+            Event::ToolArguments {
+                index: 0,
+                text: r#"{"cmd":"ls"}"#.into(),
+            },
+            Event::ToolEnd { index: 0 },
+        ],
+    )
+    .unwrap();
+    enc.finish(0, Termination::Eos, 4, 0, None).unwrap();
+    let resp = enc.complete_response();
+    assert_eq!(resp["output"][0]["type"], "function_call");
+    assert_eq!(resp["output"][0]["name"], "exec");
+    assert_eq!(resp["output"][0]["namespace"], "functions");
+    let assistant = enc.assistant_message().unwrap();
+    match &assistant.parts[0] {
+        crate::server::inference::Part::ToolCall { name, .. } => {
+            assert_eq!(name, "functions__exec");
+        }
+        other => panic!("expected ToolCall, got {other:?}"),
+    }
+
+    // 2. Unique namespaced custom tool resolves bare name and enforces custom grammar keyed by native_name().
+    let compiler = crate::grammar::GrammarCompiler::new(
+        &crate::grammar::tests::byte_tokenizer(),
+        320,
+        &[256, 257],
+        &[],
+    )
+    .unwrap();
+    let mut custom_enc = make_encoder(
+        vec![make_tool("shell", Some("tools"), true, false)],
+        ToolChoice::Allowed {
+            tools: vec!["tools__shell".into()],
+            required: true,
+        },
+    );
+    custom_enc.set_tool_grammars(std::collections::HashMap::from([(
+        "tools__shell".to_owned(),
+        compiler.compile_text("regex", "echo [a-z]+").unwrap(),
+    )]));
+    let _ = custom_enc.start();
+    assert!(custom_enc
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "shell".into(),
+                    id: Some("call_2".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"input":"BAD 123"}"#.into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .is_err());
+
+    let mut custom_ok = make_encoder(
+        vec![make_tool("shell", Some("tools"), true, false)],
+        ToolChoice::Allowed {
+            tools: vec!["tools__shell".into()],
+            required: true,
+        },
+    );
+    custom_ok.set_tool_grammars(std::collections::HashMap::from([(
+        "tools__shell".to_owned(),
+        compiler.compile_text("regex", "echo [a-z]+").unwrap(),
+    )]));
+    let _ = custom_ok.start();
+    custom_ok
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "shell".into(),
+                    id: Some("call_3".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"input":"echo ok"}"#.into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .unwrap();
+    custom_ok.finish(0, Termination::Eos, 4, 0, None).unwrap();
+    let custom_resp = custom_ok.complete_response();
+    assert_eq!(custom_resp["output"][0]["type"], "custom_tool_call");
+    assert_eq!(custom_resp["output"][0]["name"], "shell");
+    assert_eq!(custom_resp["output"][0]["namespace"], "tools");
+
+    // 3. Unique namespaced strict tool resolves bare name and runs strict_validators keyed by native_name().
+    let strict_schema = compiler
+        .compile_text("regex", r#"\{"k":"[a-z]+"\}"#)
+        .unwrap();
+    let mut strict_enc = make_encoder(
+        vec![make_tool("lookup", Some("db"), false, true)],
+        ToolChoice::Auto,
+    );
+    strict_enc.set_strict_validators(std::collections::HashMap::from([(
+        "db__lookup".to_owned(),
+        strict_schema,
+    )]));
+    let _ = strict_enc.start();
+    assert!(strict_enc
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: Some("call_4".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"k":"123"}"#.into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .is_err());
+
+    // 4. Exact native_name() match wins over namespaced bare fallback.
+    let mut exact_enc = make_encoder(
+        vec![
+            make_tool("exec", None, false, false),
+            make_tool("exec", Some("functions"), false, false),
+        ],
+        ToolChoice::Auto,
+    );
+    let _ = exact_enc.start();
+    exact_enc
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "exec".into(),
+                    id: Some("call_5".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .unwrap();
+    exact_enc.finish(0, Termination::Eos, 2, 0, None).unwrap();
+    let exact_resp = exact_enc.complete_response();
+    assert_eq!(exact_resp["output"][0]["name"], "exec");
+    assert!(exact_resp["output"][0].get("namespace").is_none());
+
+    // 5. Ambiguous bare name across multiple namespaces stays unresolved (Auto keeps bare without namespace; Required rejects).
+    let ambig_tools = vec![
+        make_tool("exec", Some("ns1"), false, false),
+        make_tool("exec", Some("ns2"), false, false),
+    ];
+    let mut ambig_auto = make_encoder(ambig_tools.clone(), ToolChoice::Auto);
+    let _ = ambig_auto.start();
+    ambig_auto
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "exec".into(),
+                    id: Some("call_6".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .unwrap();
+    ambig_auto.finish(0, Termination::Eos, 2, 0, None).unwrap();
+    let ambig_resp = ambig_auto.complete_response();
+    assert_eq!(ambig_resp["output"][0]["name"], "exec");
+    assert!(ambig_resp["output"][0].get("namespace").is_none());
+
+    let mut ambig_req = make_encoder(ambig_tools, ToolChoice::Required);
+    let _ = ambig_req.start();
+    assert!(ambig_req
+        .apply(
+            0,
+            vec![Event::ToolBegin {
+                index: 0,
+                name: "exec".into(),
+                id: Some("call_7".into()),
+            }],
+        )
+        .is_err());
+}
+
+#[test]
+fn output_parsers_resolve_unique_bare_namespaced_tools_with_typed_args_into_encoder() {
+    use crate::{
+        model::contract::{ToolParser, ToolParserKind},
+        output::{
+            Input as OutputInput, OutputConfig, OutputPipeline,
+            tagged::{self, OutputStart},
+        },
+        server::inference::Tool,
+    };
+
+    let parser_tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "db__lookup",
+            "namespace": "db",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "count": {"type": "integer"},
+                    "verbose": {"type": "boolean"}
+                },
+                "required": ["count"]
+            }
+        }
+    })];
+    let encoder_tools = vec![Tool {
+        name: "lookup".into(),
+        namespace: Some("db".into()),
+        namespace_description: None,
+        description: String::new(),
+        parameters: parser_tools[0]["function"]["parameters"].clone(),
+        raw_parameters: None,
+        declared_parameters: true,
+        defer_loading: false,
+        strict: false,
+        custom: false,
+        grammar: None,
+    }];
+
+    // Unit-check shared parser resolver invariants: exact wins, unique bare resolves,
+    // ambiguous bare and plain un-namespaced `a__b` stay unresolved.
+    let exact_vs_ns = vec![
+        json!({"type": "function", "function": {"name": "lookup"}}),
+        parser_tools[0].clone(),
+    ];
+    assert_eq!(crate::output::resolve_tool_name(&exact_vs_ns, "lookup"), Some("lookup"));
+    let ambig = vec![
+        parser_tools[0].clone(),
+        json!({"type": "function", "function": {"name": "cache__lookup", "namespace": "cache"}}),
+    ];
+    assert_eq!(crate::output::resolve_tool_name(&ambig, "lookup"), None);
+    let plain_dunder = vec![json!({"type": "function", "function": {"name": "plain__lookup"}})];
+    assert_eq!(crate::output::resolve_tool_name(&plain_dunder, "lookup"), None);
+    assert_eq!(crate::output::resolve_tool_name(&parser_tools, "lookup"), Some("db__lookup"));
+
+    let run_case = |kind: ToolParserKind,
+                    start: OutputStart,
+                    controls: Vec<(u32, String)>,
+                    inputs: Vec<OutputInput<'_>>|
+     -> Value {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = None;
+        syntax.tools = Some(ToolParser {
+            kind,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let mut parser = OutputPipeline::new(OutputConfig {
+            syntax,
+            control_tokens: controls,
+            content: tagged::OutputConfig {
+                structured: false,
+                start,
+                tools: parser_tools.clone(),
+            },
+        });
+        let mut enc = Encoder::new(
+            Protocol::Responses,
+            "resp_parser".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 8,
+                image_tokens: 0,
+            }],
+            encoder_tools.clone(),
+            ToolChoice::Named("db__lookup".into()),
+            true,
+            true,
+            json!({}),
+        );
+        let _ = enc.start();
+        for inp in inputs {
+            let evs = parser.push(inp).unwrap();
+            enc.apply(0, evs).unwrap();
+        }
+        let tail = parser.finish(Termination::Eos).unwrap();
+        enc.apply(0, tail).unwrap();
+        enc.finish(0, Termination::Eos, 6, 0, None).unwrap();
+        enc.complete_response()
+    };
+
+    // 1. QwenCoder (`chatml.rs`): typed integer & boolean coercion on bare `lookup` -> `db__lookup`.
+    let qwen_resp = run_case(
+        ToolParserKind::QwenCoder,
+        OutputStart::Content,
+        vec![],
+        vec![OutputInput::Text(
+            "<tool_call><function=lookup><parameter=count>7</parameter><parameter=verbose>true</parameter></function></tool_call>",
+        )],
+    );
+    assert_eq!(qwen_resp["output"][0]["type"], "function_call");
+    assert_eq!(qwen_resp["output"][0]["name"], "lookup");
+    assert_eq!(qwen_resp["output"][0]["namespace"], "db");
+    let qwen_args: Value =
+        serde_json::from_str(qwen_resp["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(qwen_args, json!({"count": 7, "verbose": true}));
+
+    // 2. GlmArgumentTags (`argument_tags.rs`): typed integer coercion on bare `lookup` -> `db__lookup`.
+    let glm_resp = run_case(
+        ToolParserKind::GlmArgumentTags,
+        OutputStart::Content,
+        vec![],
+        vec![OutputInput::Text(
+            "<tool_call>lookup<arg_key>count</arg_key><arg_value>7</arg_value></tool_call>",
+        )],
+    );
+    assert_eq!(glm_resp["output"][0]["name"], "lookup");
+    assert_eq!(glm_resp["output"][0]["namespace"], "db");
+    let glm_args: Value =
+        serde_json::from_str(glm_resp["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(glm_args, json!({"count": 7}));
+
+    // 3. Atem (`recipient.rs`): bare recipient & invoke `lookup` -> `db__lookup` with typed integer arg.
+    let atem_resp = run_case(
+        ToolParserKind::Atem,
+        OutputStart::RecipientFrame,
+        vec![
+            (1, "<|start|>".into()),
+            (2, "<|message|>".into()),
+            (3, "<|eom|>".into()),
+        ],
+        vec![
+            OutputInput::Token(1),
+            OutputInput::Text("<|start|>assistant to=lookup"),
+            OutputInput::Token(2),
+            OutputInput::Text(
+                r#"<|message|><atem:function_calls><atem:invoke name="lookup"><atem:parameter name="count">7</atem:parameter></atem:invoke></atem:function_calls>"#,
+            ),
+            OutputInput::Token(3),
+            OutputInput::Text("<|eom|>"),
+        ],
+    );
+    assert_eq!(atem_resp["output"][0]["name"], "lookup");
+    assert_eq!(atem_resp["output"][0]["namespace"], "db");
+    let atem_args: Value =
+        serde_json::from_str(atem_resp["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(atem_args, json!({"count": 7}));
+
+    // 4. TmlJson (`tml.rs`): bare `lookup` resolves to registered `db__lookup` instead of plain text.
+    let tml_resp = run_case(
+        ToolParserKind::TmlJson,
+        OutputStart::RecipientFrame,
+        vec![
+            (1, "<|message_model|>".into()),
+            (2, "<|content_invoke_tool_json|>".into()),
+            (3, "<|end_message|>".into()),
+        ],
+        vec![
+            OutputInput::Token(1),
+            OutputInput::Text("<|message_model|>"),
+            OutputInput::Token(2),
+            OutputInput::Text(r#"<|content_invoke_tool_json|>{"name":"lookup","args":{"count":7}}"#),
+            OutputInput::Token(3),
+            OutputInput::Text("<|end_message|>"),
+        ],
+    );
+    assert_eq!(tml_resp["output"][0]["type"], "function_call");
+    assert_eq!(tml_resp["output"][0]["name"], "lookup");
+    assert_eq!(tml_resp["output"][0]["namespace"], "db");
+    let tml_args: Value =
+        serde_json::from_str(tml_resp["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(tml_args, json!({"count": 7}));
+}
