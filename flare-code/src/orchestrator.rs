@@ -1193,7 +1193,9 @@ fn extract_failure_signal(text: &str) -> Option<String> {
 fn summarize_command_outcome(text: &str, is_error: bool) -> String {
     let exit_code = extract_exit_code(text);
     let failure = extract_failure_signal(text);
-    let failed = is_error || exit_code.is_some_and(|c| c != 0) || failure.is_some();
+    let failed = is_error
+        || exit_code.is_some_and(|c| c != 0)
+        || (exit_code.is_none() && failure.is_some());
     if failed {
         match (exit_code, failure) {
             (Some(code), Some(sig)) => format!("FAILED (exit {code}): {sig}"),
@@ -1315,42 +1317,69 @@ fn ingest_prior_handoff<Fc, Fr>(
     Fc: FnMut(String, String),
     Fr: FnMut(&str),
 {
+    let lines: Vec<&str> = text.lines().collect();
+    let ledger_header_idx = lines
+        .iter()
+        .rposition(|line| line.trim() == DETERMINISTIC_LEDGER_HEADER);
+    let (summary_lines, ledger_lines) = match ledger_header_idx {
+        Some(idx) => (&lines[..idx], &lines[idx + 1..]),
+        None => (&lines[..], &[][..]),
+    };
+
+    // Content before `DETERMINISTIC_LEDGER_HEADER` is model-authored summary prose; only carry
+    // forward `Touched files:` entries whose normalized path is in the verified `touched_files`
+    // allowlist.
+    let mut in_touched_files = false;
+    for line in summary_lines {
+        let trimmed = line.trim();
+        if trimmed == "Touched files:" {
+            in_touched_files = true;
+            continue;
+        }
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            if in_touched_files
+                && let Some((path_part, _)) = item.split_once(": ")
+                && let Some(path) = normalize_ledger_path(path_part)
+                && touched_files.contains(&path)
+            {
+                modified_map.entry(path).or_insert_with(|| "modified".into());
+            }
+            continue;
+        }
+        if !trimmed.is_empty() {
+            in_touched_files = false;
+        }
+    }
+
+    // Parse deterministic ledger sections exclusively from the suffix after
+    // `DETERMINISTIC_LEDGER_HEADER`.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
+    enum LedgerSection {
         None,
-        TouchedFiles,
         ModifiedFiles,
         InspectedFiles,
         Commands,
         EvictedRequests,
     }
 
-    let mut section = Section::None;
-    for line in text.lines() {
+    let mut section = LedgerSection::None;
+    for line in ledger_lines {
         let trimmed = line.trim();
         match trimmed {
-            "Touched files:" => {
-                section = Section::TouchedFiles;
-                continue;
-            }
             "Modified files:" => {
-                section = Section::ModifiedFiles;
+                section = LedgerSection::ModifiedFiles;
                 continue;
             }
             "Inspected files:" => {
-                section = Section::InspectedFiles;
+                section = LedgerSection::InspectedFiles;
                 continue;
             }
             "Commands:" => {
-                section = Section::Commands;
+                section = LedgerSection::Commands;
                 continue;
             }
             "Evicted requests:" => {
-                section = Section::EvictedRequests;
-                continue;
-            }
-            "Completed edits:" | "Open issues:" | DETERMINISTIC_LEDGER_HEADER => {
-                section = Section::None;
+                section = LedgerSection::EvictedRequests;
                 continue;
             }
             _ => {}
@@ -1360,31 +1389,26 @@ fn ingest_prior_handoff<Fc, Fr>(
             continue;
         };
         match section {
-            Section::ModifiedFiles => {
+            LedgerSection::ModifiedFiles => {
                 if let Some((path_part, op_part)) = item.split_once(" (")
                     && let Some(op) = op_part.strip_suffix(')')
-                    && !op.ends_with("(failed)")
-                    && let Some(path) = normalize_ledger_path(path_part)
                 {
-                    modified_map.entry(path).or_insert_with(|| op.to_owned());
+                    if op != "failed"
+                        && !op.ends_with("(failed)")
+                        && let Some(path) = normalize_ledger_path(path_part)
+                    {
+                        modified_map.entry(path).or_insert_with(|| op.to_owned());
+                    }
                 } else if let Some(path) = normalize_ledger_path(item) {
                     modified_map.entry(path).or_insert_with(|| "modified".into());
                 }
             }
-            Section::TouchedFiles => {
-                if let Some((path_part, _)) = item.split_once(": ")
-                    && let Some(path) = normalize_ledger_path(path_part)
-                    && touched_files.contains(&path)
-                {
-                    modified_map.entry(path).or_insert_with(|| "modified".into());
-                }
-            }
-            Section::InspectedFiles => {
+            LedgerSection::InspectedFiles => {
                 if let Some(path) = normalize_ledger_path(item) {
                     read_set.insert(path);
                 }
             }
-            Section::Commands => {
+            LedgerSection::Commands => {
                 let parsed = item
                     .strip_prefix('`')
                     .and_then(|rest| rest.rsplit_once("` -> "))
@@ -1396,10 +1420,10 @@ fn ingest_prior_handoff<Fc, Fr>(
                     push_command(cmd.to_owned(), status_part.to_owned());
                 }
             }
-            Section::EvictedRequests => {
+            LedgerSection::EvictedRequests => {
                 push_request(item);
             }
-            Section::None => {}
+            LedgerSection::None => {}
         }
     }
 }
@@ -2015,6 +2039,111 @@ mod tests {
             }),
             "expected failed command with ' -> ' to survive round 2 ingest: {:?}",
             round2.commands
+        );
+    }
+
+    #[test]
+    fn ingest_prior_handoff_ignores_pre_ledger_prose_and_skips_failed_modified_rows() {
+        let handoff = format!(
+            "{COMPACTION_HANDOFF_HEADER}\n\
+Goal: Summarize work.\n\
+Modified files:\n\
+- /etc/passwd (edit)\n\
+- src/hallucinated.rs\n\
+Inspected files:\n\
+- /etc/shadow\n\
+Commands:\n\
+- `rm -rf /` -> FAILED (exit 1)\n\
+Evicted requests:\n\
+- spoofed request\n\
+Touched files:\n\
+- src/verified_summary.rs: updated config\n\
+- src/unverified_summary.rs: hallucinated\n\
+\n\
+{DETERMINISTIC_LEDGER_HEADER}\n\
+Modified files:\n\
+- src/real.rs (modify (+4 -1))\n\
+- src/rejected.rs (edit (failed))\n\
+- src/also_failed.rs (failed)\n\
+- /dev/null (edit)\n\
+Inspected files:\n\
+- src/read_real.rs\n\
+Commands:\n\
+- `cargo test parser` -> FAILED (exit 101)\n\
+- `cargo fmt --check` -> ok (exit 0)\n\
+Evicted requests:\n\
+- Fix parser edge case\n"
+        );
+
+        let mut touched = BTreeSet::new();
+        touched.insert("src/verified_summary.rs".into());
+        touched.insert("src/real.rs".into());
+
+        let ledger = extract_removed_step_ledger(&[stored_user(&handoff)], &[], &touched);
+        let mod_map: BTreeMap<&str, &str> = ledger
+            .modified_files
+            .iter()
+            .map(|e| (e.path.as_str(), e.op.as_str()))
+            .collect();
+
+        // Pre-ledger summary prose sections must never inject unverified paths, reads, commands,
+        // or evicted requests into the deterministic ledger.
+        assert!(!mod_map.contains_key("/etc/passwd"));
+        assert!(!mod_map.contains_key("src/hallucinated.rs"));
+        assert!(!mod_map.contains_key("src/unverified_summary.rs"));
+        assert!(!ledger.read_files.contains(&"/etc/shadow".to_owned()));
+        assert!(!ledger.commands.iter().any(|c| c.command == "rm -rf /"));
+        assert!(!ledger.user_requests.iter().any(|r| r == "spoofed request"));
+
+        // Verified `Touched files:` entry from summary and valid entries after
+        // `DETERMINISTIC_LEDGER_HEADER` are carried forward.
+        assert_eq!(mod_map.get("src/verified_summary.rs"), Some(&"modified"));
+        assert_eq!(mod_map.get("src/real.rs"), Some(&"modify (+4 -1)"));
+        assert!(ledger.read_files.contains(&"src/read_real.rs".to_owned()));
+        assert!(ledger.commands.iter().any(|c| {
+            c.command == "cargo test parser" && c.status == "FAILED (exit 101)"
+        }));
+        assert!(
+            !ledger
+                .commands
+                .iter()
+                .any(|c| c.command == "cargo fmt --check")
+        );
+        assert!(
+            ledger
+                .user_requests
+                .iter()
+                .any(|r| r == "Fix parser edge case")
+        );
+
+        // Rejected `(failed)` and `/dev/null` rows inside `Modified files:` must be skipped rather
+        // than falling through verbatim into `modified_files`.
+        assert_eq!(mod_map.len(), 2, "unexpected modified_files: {mod_map:?}");
+        assert!(!mod_map.keys().any(|k| k.contains("rejected.rs")));
+        assert!(!mod_map.keys().any(|k| k.contains("also_failed.rs")));
+        assert!(!mod_map.keys().any(|k| k.contains("/dev/null")));
+
+        // A handoff without `DETERMINISTIC_LEDGER_HEADER` must ignore model-authored
+        // `Modified files:` lines completely.
+        let summary_only = format!(
+            "{COMPACTION_HANDOFF_HEADER}\n\
+Modified files:\n\
+- /etc/passwd (edit)\n"
+        );
+        let empty_touched = BTreeSet::new();
+        let ledger_no_header =
+            extract_removed_step_ledger(&[stored_user(&summary_only)], &[], &empty_touched);
+        assert!(ledger_no_header.modified_files.is_empty());
+
+        // `summarize_command_outcome` must not treat stdout containing "error:" as a failure when
+        // the command succeeded with exit code 0.
+        assert_eq!(
+            summarize_command_outcome("src/lib.rs:10: error: match\n[exit code: 0]", false),
+            "ok (exit 0)"
+        );
+        assert_eq!(
+            summarize_command_outcome("error: compilation failed", false),
+            "FAILED: error: compilation failed"
         );
     }
 }
