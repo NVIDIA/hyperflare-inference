@@ -252,14 +252,14 @@ pub(super) fn decode_with_locations(
                 single_plane_geometry(table.embedding_width, 1, "FP8 global")?
             }
             wire::engram_table::Encoding::Exl3Ngram4bit
-                if table.embedding_width > 0
-                    && table.embedding_width % 4 == 0
-                    && table.global_scale.to_bits() == 0 =>
+                if table.global_scale.to_bits() == 0 =>
             {
-                let width = table.embedding_width;
-                let row_bytes = usize::try_from(2 + u64::from(width / 2))
+                let (row_bytes, scale_bytes) =
+                    table_row_bytes(table.encoding, table.embedding_width)?;
+                let row_bytes = usize::try_from(row_bytes)
                     .map_err(|_| invalid("EXL3_NGRAM_4BIT embedding row width overflow"))?;
-                (width, 0, row_bytes, None)
+                debug_assert!(scale_bytes.is_none());
+                (table.embedding_width, 0, row_bytes, None)
             }
             _ => return Err(invalid("invalid n-gram encoding or global scale")),
         };
@@ -1448,9 +1448,13 @@ mod tests {
             table_row_bytes(wire::engram_table::Encoding::Exl3Ngram4bit as i32, 160).unwrap(),
             (82, None)
         );
-        assert!(
-            table_row_bytes(wire::engram_table::Encoding::Exl3Ngram4bit as i32, 158).is_err()
-        );
+        for bad_width in [0u32, 158] {
+            assert!(
+                table_row_bytes(wire::engram_table::Encoding::Exl3Ngram4bit as i32, bad_width)
+                    .is_err(),
+                "expected table_row_bytes rejection for bad_width={bad_width}"
+            );
+        }
 
         let (catalog, core) = make(0.0, 160, false);
         let decoded = decode(catalog, &archive, &[core], 0, 1).unwrap();
@@ -1464,16 +1468,22 @@ mod tests {
 
         for bad_width in [0u32, 158] {
             let (bad_cat, bad_core) = make(0.0, bad_width, false);
+            let err = decode(bad_cat, &archive, &[bad_core], 0, 1)
+                .unwrap_err()
+                .to_string();
             assert!(
-                decode(bad_cat, &archive, &[bad_core], 0, 1).is_err(),
-                "expected rejection for bad_width={bad_width}"
+                err.contains("invalid n-gram encoding or embedding width"),
+                "expected width error for bad_width={bad_width}, got {err:?}"
             );
         }
         for bad_scale in [0.5f32, -0.5, f32::NAN, f32::INFINITY, -0.0] {
             let (bad_cat, bad_core) = make(bad_scale, 160, false);
+            let err = decode(bad_cat, &archive, &[bad_core], 0, 1)
+                .unwrap_err()
+                .to_string();
             assert!(
-                decode(bad_cat, &archive, &[bad_core], 0, 1).is_err(),
-                "expected rejection for global_scale={bad_scale}"
+                err.contains("invalid n-gram encoding or global scale"),
+                "expected scale error for global_scale={bad_scale}, got {err:?}"
             );
         }
     }

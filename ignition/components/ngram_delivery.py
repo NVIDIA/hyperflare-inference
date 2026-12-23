@@ -124,6 +124,14 @@ def _ple_lookup_planes(
             raise ValueError("exl3_ngram_4bit PLE lookup does not accept a scales plane")
         if scale is None:
             raise ValueError("exl3_ngram_4bit PLE lookup requires a head_bias tensor")
+        if scale.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError(
+                f"exl3_ngram_4bit PLE lookup requires a float16 or bfloat16 head_bias tensor, got {scale.dtype}"
+            )
+        if scale.ndim != 2:
+            raise ValueError(
+                f"exl3_ngram_4bit PLE lookup requires a 2-D head_bias tensor, got shape {tuple(scale.shape)}"
+            )
         return weight.view(torch.int16), scale, None
     if mode == "nvfp4_group16":
         if scales is None:

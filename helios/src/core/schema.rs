@@ -622,7 +622,7 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                 {
                     return Err(invalid("single-plane engram table cannot carry scale metadata"));
                 }
-                if table.embedding_width == 0 || table.embedding_width % 4 != 0 {
+                if table.embedding_width % 4 != 0 {
                     return Err(invalid(
                         "EXL3_NGRAM_4BIT engram table requires an embedding width divisible by four",
                     ));
@@ -3025,11 +3025,13 @@ mod tests {
         with_scales.tables[0].scales = Some(use_(2, 64));
         assert_err(&with_scales, 1, "cannot carry scales plane");
 
-        for bad_width in [0u32, 158] {
-            let mut bad = engram.clone();
-            bad.tables[0].embedding_width = bad_width;
-            assert!(validate_engram(&bad, 1, &catalog).is_err());
-        }
+        let mut zero_width = engram.clone();
+        zero_width.tables[0].embedding_width = 0;
+        assert_err(&zero_width, 1, "no rows or width");
+
+        let mut unaligned_width = engram.clone();
+        unaligned_width.tables[0].embedding_width = 158;
+        assert_err(&unaligned_width, 1, "divisible by four");
 
         let mut bad_size = engram.clone();
         bad_size.tables[0].weights = Some(use_(1, nbytes - 1));

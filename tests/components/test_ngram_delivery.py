@@ -78,7 +78,15 @@ def test_prepared_ple_lookup_views_and_fx_tracing(
             table_offsets=(0, 11),
             multipliers=(3, 5),
         ),
-        scale=None if scale_dtype is None else torch.tensor([0.25], dtype=scale_dtype),
+        scale=(
+            None
+            if scale_dtype is None
+            else (
+                torch.zeros((heads, 160), dtype=scale_dtype)
+                if mode == "exl3_ngram_4bit"
+                else torch.tensor([0.25], dtype=scale_dtype)
+            )
+        ),
         mailbox=SimpleNamespace(device_view=torch.zeros(tokens * heads + 1, dtype=torch.int64)),
         sequence=torch.zeros(1, dtype=torch.int64),
         layout=SimpleNamespace(caps=SimpleNamespace(head_count=heads)),
@@ -159,9 +167,10 @@ def test_ple_lookup_planes_rejects_invalid_mode_or_planes(mode, has_scales, has_
         ngram_delivery._ple_lookup_planes(mode, weight, scales, scale)
 
 
-def test_ple_lookup_planes_exl3_ngram_4bit_returns_int16_weight_and_head_bias():
+@pytest.mark.parametrize("head_bias_dtype", [torch.float16, torch.bfloat16])
+def test_ple_lookup_planes_exl3_ngram_4bit_returns_int16_weight_and_head_bias(head_bias_dtype):
     weight = torch.zeros((4, 82), dtype=torch.uint8)
-    head_bias = torch.zeros((4, 160), dtype=torch.float16)
+    head_bias = torch.zeros((4, 160), dtype=head_bias_dtype)
     lookup_weight, lookup_scale, lookup_scale_2 = ngram_delivery._ple_lookup_planes(
         "exl3_ngram_4bit", weight, None, head_bias
     )
@@ -170,3 +179,16 @@ def test_ple_lookup_planes_exl3_ngram_4bit_returns_int16_weight_and_head_bias():
     assert lookup_weight.data_ptr() == weight.data_ptr()
     assert lookup_scale is head_bias
     assert lookup_scale_2 is None
+
+
+@pytest.mark.parametrize(
+    ("head_bias", "match"),
+    [
+        (torch.zeros((4, 160), dtype=torch.float32), "requires a float16 or bfloat16 head_bias tensor"),
+        (torch.zeros((160,), dtype=torch.float16), "requires a 2-D head_bias tensor"),
+    ],
+)
+def test_ple_lookup_planes_exl3_ngram_4bit_rejects_invalid_head_bias(head_bias, match):
+    weight = torch.zeros((4, 82), dtype=torch.uint8)
+    with pytest.raises(ValueError, match=match):
+        ngram_delivery._ple_lookup_planes("exl3_ngram_4bit", weight, None, head_bias)
