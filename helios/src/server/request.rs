@@ -973,6 +973,16 @@ pub(super) fn template_inputs<'a>(
             Some(Constraint::Json(schema)) => {
                 if frontend.renders_json_schema() {
                     options.insert("json_schema".into(), schema.clone());
+                } else if schema.is_object() && frontend.renders_response_format_json_schema() {
+                    options.insert(
+                        "response_format".into(),
+                        serde_json::json!({
+                            "type": "json_schema",
+                            "json_schema": {
+                                "schema": schema,
+                            },
+                        }),
+                    );
                 } else {
                     system_schema = Some(schema.clone());
                 }

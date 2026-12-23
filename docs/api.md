@@ -895,8 +895,9 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
 - **Grammars & stops.** JSON Schema (`response_format`, `text.format`,
   `output_config.format`) and Lark `grammar` constrain final answers while
   permitting reasoning and tool calls (conversational JSON forwards
-  `json_schema` or `response_format = "json_object"` natively when a Jinja
-  template renders it—or `response_format = "json_object"` on native DeepSeek
+  `json_schema`, an OpenAI `response_format` JSON-schema mapping for object
+  schemas, or `response_format = "json_object"` natively when a Jinja template
+  renders it—or `response_format = "json_object"` on native DeepSeek
   encoders—and otherwise injects schema + JSON-only instruction into the system
   prompt). Schema nodes may be booleans or objects whose keys belong to the
   closed allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), with

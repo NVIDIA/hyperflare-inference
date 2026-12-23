@@ -5853,4 +5853,297 @@ SOURCE: /[\s\S]+/
             );
         }
     }
+
+    #[test]
+    fn response_format_json_schema_forwarding_and_prefix_invariance_on_kimi31() {
+        let (frontend, compiler, mut config) = renderer(
+            PromptEncoder::Jinja,
+            Some(include_str!(
+                "../../../tests/fixtures/templates/kimi31/chat_template.jinja"
+            )),
+            TemplateEncoding::TokenSegments,
+        );
+        config.contract.frontend.rejected_tokens.clear();
+        config.contract.frontend.assistant_marker =
+            "<|open|>message role=\"assistant\"<|sep|>".into();
+        config.contract.frontend.message_end_markers =
+            vec!["<|close|>message<|sep|><|end_of_msg|>".into()];
+        config.contract.frontend.reasoning = Some(crate::model::contract::ReasoningParser {
+            kind: crate::model::contract::ReasoningParserKind::XtmlThink,
+            open: "<|open|>think<|sep|>".into(),
+            close: "<|close|>think<|sep|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: Vec::new(),
+        });
+        assert!(!frontend.renders_json_schema());
+        assert!(frontend.renders_response_format_json_schema());
+        assert!(frontend.renders_json_object_format());
+
+        let prepare = |body| {
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+
+        // Without `response_format`, Kimi K3.1's reasoning-start generation prompt is prefix-invariant.
+        let plain = prepare(json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "add_generation_prompt": true
+        }));
+        assert!(!plain.prompt.preserve_message_anchor);
+
+        // Object JSON schema forwards natively to Kimi K3.1's `response_format` branch and
+        // disables generation-prompt prefix invariance because Kimi K3.1 appends a post-message
+        // `response-format` block.
+        let with_obj_schema = prepare(json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "add_generation_prompt": true,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }
+            }
+        }));
+        assert!(
+            with_obj_schema
+                .rendered_prompt
+                .contains("response_format=json_schema"),
+            "{}",
+            with_obj_schema.rendered_prompt
+        );
+        assert!(with_obj_schema.rendered_prompt.contains("\"city\""));
+        assert!(
+            !with_obj_schema
+                .rendered_prompt
+                .contains("Return the final answer as a JSON value")
+        );
+        assert!(with_obj_schema.prompt.grammar.is_some());
+        assert!(with_obj_schema.prompt.preserve_message_anchor);
+
+        let mut plain_options = serde_json::Map::new();
+        plain_options.insert("add_generation_prompt".into(), json!(true));
+        assert!(frontend.generation_prompt_is_prefix_invariant(&plain_options));
+        let mut rf_options = plain_options.clone();
+        rf_options.insert(
+            "response_format".into(),
+            json!({
+                "type": "json_schema",
+                "json_schema": {"schema": {"type": "object"}}
+            }),
+        );
+        assert!(!frontend.generation_prompt_is_prefix_invariant(&rf_options));
+
+        // Boolean schemas keep the system-prompt fallback instead of forwarding to a
+        // mapping-only `response_format` template branch.
+        let with_bool_schema = prepare(json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "any", "schema": true}
+            }
+        }));
+        assert!(
+            with_bool_schema
+                .rendered_prompt
+                .contains("Return the final answer as a JSON value")
+        );
+
+        // `ToolChoice::Allowed` preserves exact continuation prefixes by skipping both
+        // `response_format` forwarding and system-prompt schema injection.
+        let mut allowed_req = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "answer",
+                        "schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+                    }
+                }
+            }),
+            false,
+        )
+        .unwrap()
+        .request;
+        allowed_req.tool_choice = crate::server::inference::ToolChoice::Allowed {
+            tools: vec!["lookup".into()],
+            required: false,
+        };
+        let (normalized, _, allowed_options) =
+            crate::server::request::template_inputs(&frontend, &allowed_req, 0).unwrap();
+        assert!(!allowed_options.contains_key("response_format"));
+        assert!(!normalized.iter().any(|m| {
+            m.get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("Return the final answer as a JSON value"))
+        }));
+    }
+
+    #[test]
+    fn response_format_json_schema_suffix_probes_and_default_sanitization() {
+        // 1. Template emitting `json_schema` after messages disables generation-prompt prefix
+        //    invariance when `json_schema` is set while remaining invariant without it.
+        let suffix_schema_template = concat!(
+            "{%- for m in messages -%}{{ m['role'] }}:{{ m['content'] }}|{%- mark -%}{%- endfor -%}",
+            "{%- if json_schema is defined and json_schema -%}SCHEMA={{ json_schema | tojson }}|{%- endif -%}",
+            "{%- if add_generation_prompt -%}assistant:{%- endif -%}"
+        );
+        let (suffix_fe, _, _) = renderer(
+            PromptEncoder::Jinja,
+            Some(suffix_schema_template),
+            TemplateEncoding::Text,
+        );
+        assert!(suffix_fe.renders_json_schema());
+        let mut plain_opts = serde_json::Map::new();
+        plain_opts.insert("add_generation_prompt".into(), json!(true));
+        assert!(suffix_fe.generation_prompt_is_prefix_invariant(&plain_opts));
+        let mut schema_opts = plain_opts.clone();
+        schema_opts.insert("json_schema".into(), json!({"type": "object"}));
+        assert!(!suffix_fe.generation_prompt_is_prefix_invariant(&schema_opts));
+
+        // 2. Template that renders the schema before messages (leaving the `add_generation_prompt=false`
+        //    suffix unchanged) but appends a post-message suffix only when `add_generation_prompt=true`
+        //    still disables prefix invariance via the second probe pass.
+        let gen_only_suffix_template = concat!(
+            "{%- if response_format is mapping and response_format.type == 'json_schema' -%}",
+            "SYS={{ response_format.json_schema.schema | tojson }}|",
+            "{%- endif -%}",
+            "{%- for m in messages -%}{{ m['role'] }}:{{ m['content'] }}|{%- mark -%}{%- endfor -%}",
+            "{%- if add_generation_prompt -%}",
+            "{%- if response_format is mapping and response_format.type == 'json_schema' -%}JSON:{%- endif -%}",
+            "assistant:",
+            "{%- endif -%}"
+        );
+        let (gen_suffix_fe, _, _) = renderer(
+            PromptEncoder::Jinja,
+            Some(gen_only_suffix_template),
+            TemplateEncoding::Text,
+        );
+        assert!(gen_suffix_fe.renders_response_format_json_schema());
+        assert!(gen_suffix_fe.generation_prompt_is_prefix_invariant(&plain_opts));
+        let mut gen_rf_opts = plain_opts.clone();
+        gen_rf_opts.insert(
+            "response_format".into(),
+            json!({"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}),
+        );
+        assert!(!gen_suffix_fe.generation_prompt_is_prefix_invariant(&gen_rf_opts));
+
+        // 3. Server-configured `template_defaults` carrying `response_format` or `response_schema`
+        //    must not poison capability probing or suffix mutation detection.
+        let kimi_src = include_str!("../../../tests/fixtures/templates/kimi31/chat_template.jinja");
+        let load_kimi_with_defaults = |defaults: serde_json::Map<String, Value>| {
+            let root = std::env::temp_dir().join(format!(
+                "flare-rf-defaults-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let asset = |name: &str, bytes: &[u8]| {
+                use crate::frontend::Asset;
+                use sha2::{Digest, Sha256};
+                let path = root.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                Asset {
+                    range: None,
+                    path,
+                    sha256: format!("{:x}", Sha256::digest(bytes)),
+                }
+            };
+            let tok_bytes = crate::grammar::tests::byte_tokenizer()
+                .to_string(false)
+                .unwrap()
+                .into_bytes();
+            let fe = crate::frontend::Frontend::load(
+                crate::frontend::FrontendAssets {
+                    tokenizer: asset("tokenizer.json", &tok_bytes),
+                    tokens: crate::frontend::TokenizerSettings::default(),
+                    chat_template: Some(asset("chat_template.jinja", kimi_src.as_bytes())),
+                },
+                defaults,
+            )
+            .unwrap()
+            .with_template_encoding(TemplateEncoding::TokenSegments);
+            let _ = std::fs::remove_dir_all(&root);
+            fe
+        };
+
+        let mut defaults = serde_json::Map::new();
+        defaults.insert("response_format".into(), json!("json_object"));
+        defaults.insert(
+            "response_schema".into(),
+            json!({"type": "object", "properties": {"default_only": {"type": "string"}}}),
+        );
+        let fe_with_defaults = load_kimi_with_defaults(defaults);
+        assert!(fe_with_defaults.renders_response_format_json_schema());
+        assert!(fe_with_defaults.renders_json_object_format());
+        // Inherited non-null `response_format` default conservatively disables prefix invariance.
+        assert!(!fe_with_defaults.generation_prompt_is_prefix_invariant(&plain_opts));
+
+        let mut schema_only_defaults = serde_json::Map::new();
+        schema_only_defaults.insert(
+            "response_schema".into(),
+            json!({"type": "object", "properties": {"default_only": {"type": "string"}}}),
+        );
+        let fe_with_schema_default = load_kimi_with_defaults(schema_only_defaults);
+        assert!(fe_with_schema_default.renders_response_format_json_schema());
+        assert!(fe_with_schema_default.generation_prompt_is_prefix_invariant(&plain_opts));
+        assert!(!fe_with_schema_default.generation_prompt_is_prefix_invariant(&gen_rf_opts));
+
+        // Request-supplied `response_format` must clear shadowed `response_schema` defaults at
+        // render time so the prompt schema matches the compiled grammar.
+        let (_, compiler, mut config) = renderer(
+            PromptEncoder::Jinja,
+            Some(kimi_src),
+            TemplateEncoding::TokenSegments,
+        );
+        config.contract.frontend.rejected_tokens.clear();
+        let req_body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "add_generation_prompt": true,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }
+            }
+        });
+        for fe in [&fe_with_defaults, &fe_with_schema_default] {
+            let decoded = decode(Protocol::Chat, req_body.clone(), false).unwrap();
+            let prepared = crate::server::request::prepare_inference(
+                fe,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert!(prepared.rendered_prompt.contains("\"city\""));
+            assert!(!prepared.rendered_prompt.contains("default_only"));
+            assert!(prepared.prompt.grammar.is_some());
+        }
+
+        // A template that omits the user probe text must fail closed on suffix invariance.
+        let opaque_tmpl = "{%- for m in messages -%}{{ m['role'] }}|{%- mark -%}{%- endfor -%}{%- if response_format is mapping and response_format.type == 'json_schema' -%}<schema>{{ response_format.json_schema.schema | tojson }}</schema>{%- endif -%}<assistant>";
+        let (opaque_fe, _, _) =
+            renderer(PromptEncoder::Jinja, Some(opaque_tmpl), TemplateEncoding::Text);
+        assert!(opaque_fe.renders_response_format_json_schema());
+        assert!(!opaque_fe.generation_prompt_is_prefix_invariant(&gen_rf_opts));
+    }
 }
