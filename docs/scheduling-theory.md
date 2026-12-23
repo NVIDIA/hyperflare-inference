@@ -57,6 +57,16 @@ graph deltas plus per-rank live-row and KV-page headroom estimates using
 the advisor uses synthetic timing curves (`blackwell`, `gb10`, or `synthetic`),
 which do not establish hardware-exact GPU latencies.
 
+For synthetic packed verification, the text report and the JSON
+`stock.packed_coverage` and `recommended.packed_coverage` fields show how
+the simulator approximates exported shapes. Each modeled bucket represents
+one batch size and a uniform width per request. The simulator skips shapes
+below width two and keeps the first shape in each remaining bucket.
+`combined_shapes` counts extra shapes in those buckets and
+`combined_buckets` counts buckets with multiple shapes. For example, six
+and seven tokens across two requests both map to width three. Exporting
+both can increase the graph count without changing simulated latency.
+
 Reproducible example converting the built-in `workloads.py::workloads()["burst_eight"]`
 fixture to JSONL and running both CLIs:
 

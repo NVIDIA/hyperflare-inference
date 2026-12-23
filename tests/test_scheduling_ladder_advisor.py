@@ -331,6 +331,41 @@ def test_build_synthetic_catalog_packed_verification_shapes_and_costs():
     assert all(g.name != "packed-b4-w2-t6" for g in c4_packed)
 
 
+def test_packed_catalog_coverage_explains_identical_simulations():
+    records = _make_session_trace(num_sessions=1, turns_per_session=2)
+    stock = LadderSpec(max_concurrency=4, draft_tokens=5, token_capacity=12, packed_verification=True, graph_budget=15)
+    expanded = replace(stock, graph_budget=16)
+    # Seven tokens across two requests share the same rectangular width as six.
+    assert set(cap.packed_speculative_shapes(4, 6, 12, 16)) - set(cap.packed_speculative_shapes(4, 6, 12, 15)) == {(2, 7)}
+    assert build_synthetic_catalog(stock) == build_synthetic_catalog(expanded)
+    before = recommend_ladder(records, stock=stock)
+    after = recommend_ladder(records, stock=expanded)
+    assert before["stock"]["simulation"] == after["stock"]["simulation"]
+    assert before["stock"]["packed_coverage"] == {
+        "modeled_buckets": 12, "skipped_shapes": 1, "combined_shapes": 2, "combined_buckets": 2,
+    }
+    assert after["stock"]["packed_coverage"] == {
+        "modeled_buckets": 12, "skipped_shapes": 1, "combined_shapes": 3, "combined_buckets": 3,
+    }
+    assert after["recommended"]["packed_coverage"] == {
+        "modeled_buckets": 7, "skipped_shapes": 1, "combined_shapes": 0, "combined_buckets": 0,
+    }
+    text = format_report(after)
+    assert "Stock packed verification | modeled buckets=12" in text
+    assert "extra shapes=3 in 3 shared buckets" in text
+    assert "Recommended packed verification | modeled buckets=7" in text
+
+    # A single bucket can combine more than two shapes.
+    full = recommend_ladder(records, stock=replace(stock, graph_budget=21))
+    assert full["stock"]["packed_coverage"] == {
+        "modeled_buckets": 12, "skipped_shapes": 2, "combined_shapes": 7, "combined_buckets": 5,
+    }
+    measured = recommend_ladder(records, stock=expanded, measured_catalog=build_synthetic_catalog(expanded))
+    for arm in ("stock", "recommended"):
+        assert "packed_coverage" not in measured[arm]
+    assert "packed verification" not in format_report(measured)
+
+
 def test_replay_trace_heap_matches_simulator_on_out_of_order_clipping_and_large_traces():
     # Out-of-order arrivals with identical timestamps match simulator.run bit-for-bit.
     unsorted_records = [
@@ -445,6 +480,7 @@ def test_recommend_ladder_trims_single_user_and_workstation_without_penalty():
     stock = LadderSpec(max_concurrency=32, prefill_chunk=4096, draft_tokens=7, token_capacity=128)
     report = recommend_ladder(single_user, stock=stock, timing_model="blackwell", decode_value=4.0, seed=42)
 
+    assert "packed_coverage" not in report["stock"]
     assert report["replay_mode"] == "closed"
     assert report["profile"] == "single-user"
     assert report["guardrail_passed"] is True
