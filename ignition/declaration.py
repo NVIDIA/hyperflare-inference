@@ -8,7 +8,7 @@ Declarations import no model code, so planning and model listing run without
 PyTorch.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, replace
 import math
 from pathlib import Path, PurePosixPath
@@ -270,6 +270,11 @@ class Recipe:
     checkpoint root for plain checkpoints, `metadata/` for MXFP4-CSF containers,
     and `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
+    `shard_names`, when provided, is called as `shard_names(snapshot)` to return
+    canonical relative `.safetensors` shard filenames for an unindexed multi-file
+    checkpoint directory, or `None` when the directory does not use a
+    recipe-owned unindexed layout. It is consulted only when CSF, Diffusers,
+    indexed safetensors, and single-file safetensors probes do not match.
     """
 
     name: str
@@ -298,6 +303,7 @@ class Recipe:
     # Whether standalone benchmark preparation prepares text-only graphs without a vision encoder.
     benchmark_language_model_only: bool = False
     inspect_replacement: Callable[[Path, Checkpoint], Checkpoint | None] | None = None
+    shard_names: Callable[[Path], Sequence[str] | None] | None = None
     # Bytes per rank that the recipe parks in device-visible host memory instead of VRAM,
     # subtracted from the planner's resident-weight estimate. Called with the world size.
     host_offload_bytes: Callable[[int], int] | None = None
@@ -311,6 +317,8 @@ class Recipe:
             raise TypeError("recipe parameters must be a RecipeParameters instance")
         if self.inspect_replacement is not None and not callable(self.inspect_replacement):
             raise TypeError("recipe inspect_replacement must be callable")
+        if self.shard_names is not None and not callable(self.shard_names):
+            raise TypeError("recipe shard_names must be callable")
         if self.host_offload_bytes is not None and not callable(self.host_offload_bytes):
             raise TypeError("recipe host_offload_bytes must be callable")
         if self.export_repository:
