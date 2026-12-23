@@ -206,8 +206,8 @@ errors, and resolved values serialize into `PreparationManifest`.
   at concurrency 64).
 - **Prompt scoring & tuning resources.** `--prompt-logprobs` captures scored
   prefill graphs ([prompt scoring](logprobs-design.md#prompt-scoring)).
-  `--tuning-gpus`, `--compile-workers`, `--autotune-effort`, and
-  `--lock-gpu-clocks` are documented in
+  `--tuning-gpus`, `--compile-gpus`, `--compile-workers`, `--autotune-effort`,
+  and `--lock-gpu-clocks` are documented in
   [preparation resources](model-preparation.md#preparation-resources).
 
 #### Development without core export

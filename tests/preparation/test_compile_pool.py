@@ -956,3 +956,494 @@ def test_small_integrated_compile_pool_boundaries_resampling_and_multi_rank(monk
         compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20)
     with pytest.raises(ValueError, match="positive"):
         compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20, 0)
+
+
+def _gpu_props(
+    *,
+    name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    major=12,
+    minor=0,
+    multi_processor_count=188,
+    shared_memory_per_block_optin=101376,
+    is_integrated=False,
+    uuid=None,
+):
+    return SimpleNamespace(
+        name=name,
+        major=major,
+        minor=minor,
+        multi_processor_count=multi_processor_count,
+        shared_memory_per_block_optin=shared_memory_per_block_optin,
+        is_integrated=is_integrated,
+        uuid=uuid,
+    )
+
+
+def test_resolve_compile_gpus_handles_cuda_visible_devices_and_rejects_invalid_or_duplicates(monkeypatch):
+    from ignition.planning import Gpu
+    from ignition.preparation import compile_pool
+
+    # Without CUDA_VISIBLE_DEVICES, logical ints map to their numeric strings.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: _gpu_props(uuid=f"0000000{idx}-0000-0000-0000-000000000000"),
+    )
+    resolved = compile_pool._resolve_compile_gpus((0, 1, 2, 3), "cuda:0")
+    assert [(item.env_entry, item.visible_ordinal) for item in resolved] == [
+        ("0", 0), ("1", 1), ("2", 2), ("3", 3),
+    ]
+
+    # With CUDA_VISIBLE_DEVICES set, logical indices map through parent entries unambiguously.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "8,9,10,11")
+    resolved_cvd = compile_pool._resolve_compile_gpus("0-3", "cuda:0")
+    assert [(item.env_entry, item.visible_ordinal) for item in resolved_cvd] == [
+        ("8", 0), ("9", 1), ("10", 2), ("11", 3),
+    ]
+    with pytest.raises(ValueError, match="outside CUDA_VISIBLE_DEVICES"):
+        compile_pool._resolve_compile_gpus((0, 4), "cuda:0")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    with pytest.raises(ValueError, match="outside CUDA_VISIBLE_DEVICES"):
+        compile_pool._resolve_compile_gpus((0,), "cuda:0")
+
+    # After environment.apply restricts CUDA_VISIBLE_DEVICES to serving UUIDs, Gpu descriptors
+    # keep visible_ordinal for serving GPUs and mark masked helpers as external (visible_ordinal=None).
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaaa,GPU-bbbb")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: _gpu_props(uuid=("aaaa", "bbbb")[idx]),
+    )
+    descriptors = (
+        Gpu(0, "RTX", "GPU-aaaa", 96 << 30, 80 << 30, (12, 0)),
+        Gpu(1, "RTX", "GPU-bbbb", 96 << 30, 80 << 30, (12, 0)),
+        Gpu(2, "RTX", "GPU-cccc", 96 << 30, 95 << 30, (12, 0)),
+        Gpu(3, "RTX", "GPU-dddd", 96 << 30, 95 << 30, (12, 0)),
+    )
+    resolved_uuids = compile_pool._resolve_compile_gpus(descriptors, "cuda:0")
+    assert [(item.env_entry, item.visible_ordinal) for item in resolved_uuids] == [
+        ("GPU-aaaa", 0), ("GPU-bbbb", 1), ("GPU-cccc", None), ("GPU-dddd", None),
+    ]
+
+    # Duplicates (by index, by UUID, and mixed index + same GPU's UUID) fail closed.
+    with pytest.raises(ValueError, match="duplicate compile GPU"):
+        compile_pool._resolve_compile_gpus((0, 0), "cuda:0")
+    with pytest.raises(ValueError, match="duplicate compile GPU"):
+        compile_pool._resolve_compile_gpus(("GPU-cccc", "GPU-cccc"), "cuda:0")
+    with pytest.raises(ValueError, match="duplicate compile GPU"):
+        compile_pool._resolve_compile_gpus((0, "GPU-aaaa"), "cuda:0")
+
+    # Invalid types, values, and non-CUDA targets fail closed.
+    for bad in ("", "   ", (True,), (-1,), ("",), ("gpu-bad",), ("0,1",), (torch.device("cpu"),)):
+        with pytest.raises(ValueError):
+            compile_pool._resolve_compile_gpus(bad, "cuda:0")
+    with pytest.raises(ValueError, match="non-empty"):
+        compile_pool.CompilePool("cuda:0", compile_gpus="")
+    with pytest.raises(ValueError, match="CUDA target device"):
+        compile_pool._resolve_compile_gpus((0,), "cpu")
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ({"major": 8, "minor": 9}, "compute capability"),
+        ({"multi_processor_count": 144}, "multi_processor_count"),
+        ({"name": "NVIDIA GeForce RTX 5090"}, "model"),
+        ({"shared_memory_per_block_optin": 65536}, "shared_memory_per_block_optin"),
+        ({"is_integrated": True}, "memory topology"),
+    ],
+)
+def test_compile_pool_hardware_parity_rejects_mismatched_helper_gpu(monkeypatch, override, match):
+    from ignition.preparation import compile_pool, host_memory
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "8,9")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    props_by_dev = {
+        0: _gpu_props(uuid="aaaa"),
+        1: _gpu_props(uuid="bbbb", **override),
+    }
+
+    def fake_props(dev):
+        idx = dev.index if isinstance(dev, torch.device) else int(dev)
+        return props_by_dev[idx]
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fake_props)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (90 << 30, 96 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 512 << 30)
+
+    with pytest.raises(ValueError, match=match):
+        compile_pool.compiler_resources("cuda:0", compile_gpus=(0, 1))
+    with pytest.raises(ValueError, match=match):
+        compile_pool.CompilePool("cuda:0", compile_gpus=(0, 1), workers=2)
+
+
+def test_external_helper_gpu_parity_and_worker_side_hardware_guard(monkeypatch):
+    from ignition.preparation import compile_pool
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaaa")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: _gpu_props(uuid="aaaa"))
+    monkeypatch.setattr(compile_pool, "_nvml_cuda_cores_for_device", lambda _uuid, _env: 24064)
+
+    mismatched_external = compile_pool._ProbedCompileGpu(
+        spec=compile_pool._ResolvedCompileGpu("GPU-bbbb", "GPU-bbbb", None, "uuid:bbbb"),
+        hardware=compile_pool._GpuHardwareProfile(
+            name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            major=12,
+            minor=0,
+            multi_processor_count=None,
+            shared_memory_per_block_optin=None,
+            is_integrated=False,
+            cuda_cores=16384,
+            uuid="bbbb",
+        ),
+        free_bytes=95 << 30,
+        total_bytes=96 << 30,
+    )
+    monkeypatch.setattr(compile_pool, "_probe_external_gpu", lambda _spec: mismatched_external)
+    with pytest.raises(ValueError, match="CUDA core count"):
+        compile_pool.CompilePool("cuda:0", compile_gpus=("GPU-aaaa", "GPU-bbbb"), workers=2)
+
+    # Worker-side guard fails closed before compilation if bound worker GPU differs.
+    expected = _gpu_props().name, 12, 0, 188, 101376, False
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: _gpu_props(multi_processor_count=170))
+    with pytest.raises(ValueError, match="multi_processor_count"):
+        compile_pool._verify_worker_hardware(torch.device("cuda:0"), expected)
+
+
+def test_rank_sharding_and_cuda_visible_devices_ordinal_padding():
+    from ignition.preparation import compile_pool
+
+    specs = tuple(
+        compile_pool._ResolvedCompileGpu(entry, f"gpu{i}", i, f"entry:{entry}")
+        for i, entry in enumerate(("8", "9", "10", "11"))
+    )
+    # Disjoint strided partitioning across world_size=1, 2, 4.
+    assert [s.env_entry for s in compile_pool._partition_compile_gpus(specs, rank=0, world_size=1)] == [
+        "8", "9", "10", "11",
+    ]
+    assert [s.env_entry for s in compile_pool._partition_compile_gpus(specs, rank=0, world_size=2)] == ["8", "10"]
+    assert [s.env_entry for s in compile_pool._partition_compile_gpus(specs, rank=1, world_size=2)] == ["9", "11"]
+    assert [
+        [s.env_entry for s in compile_pool._partition_compile_gpus(specs, rank=r, world_size=4)]
+        for r in range(4)
+    ] == [["8"], ["9"], ["10"], ["11"]]
+    # Fewer helper GPUs than ranks leaves higher ranks with an empty slice (no VRAM double-counting).
+    assert compile_pool._partition_compile_gpus(specs[:1], rank=0, world_size=2) == (specs[0],)
+    assert compile_pool._partition_compile_gpus(specs[:1], rank=1, world_size=2) == ()
+
+    # Ordinal padding preserves logical_ordinal for ranks 0..3 with strictly distinct entries.
+    pool = ("8", "9", "10", "11")
+    assert compile_pool._worker_cuda_env("8", logical_ordinal=0, padding_pool=pool) == ("8", 0)
+    assert compile_pool._worker_cuda_env("9", logical_ordinal=1, padding_pool=pool) == ("8,9", 1)
+    assert compile_pool._worker_cuda_env("10", logical_ordinal=2, padding_pool=pool) == ("8,9,10", 2)
+    assert compile_pool._worker_cuda_env("11", logical_ordinal=3, padding_pool=pool) == ("8,9,10,11", 3)
+    for target, ordinal in (("8", 0), ("9", 1), ("10", 2), ("11", 3)):
+        cvd, resolved_ord = compile_pool._worker_cuda_env(target, logical_ordinal=ordinal, padding_pool=pool)
+        parts = cvd.split(",")
+        assert len(parts) == len(set(parts))
+        assert parts[resolved_ord] == target
+
+    # Edge cases: fewer distinct GPUs than logical_ordinal + 1 fall back to ordinal 0 without duplicates.
+    assert compile_pool._worker_cuda_env("9", logical_ordinal=1, padding_pool=("9",)) == ("9", 0)
+    assert compile_pool._worker_cuda_env("9", logical_ordinal=2, padding_pool=("8", "9")) == ("9", 0)
+
+
+def test_multi_gpu_worker_sizing_bounds_vram_host_ram_and_compile_workers(monkeypatch):
+    from ignition.preparation import compile_pool, host_memory
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "8,9,10,11")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: _gpu_props(uuid=f"0000000{dev.index if isinstance(dev, torch.device) else int(dev)}"),
+    )
+    monkeypatch.setattr(compile_pool, "cpu_workers", lambda requested=None: requested or 64)
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+
+    # Serving GPU 0 has only 2 GiB free (1 GiB headroom -> cap 1); idle GPUs 1..3 have 95 GiB free.
+    free_by_idx = {0: 2 << 30, 1: 95 << 30, 2: 95 << 30, 3: 95 << 30}
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda dev: (free_by_idx[dev.index if isinstance(dev, torch.device) else int(dev)], 96 << 30),
+    )
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 512 << 30)
+
+    res = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30, compile_gpus=(0, 1, 2, 3))
+    assert res.per_gpu_capacities == (1, 8, 8, 8)
+    assert res.capacity == 25
+    pool = compile_pool.CompilePool("cuda:0", headroom_bytes=1 << 30, compile_gpus=(0, 1, 2, 3))
+    # Host RAM (512 - 8) // 32 = 15 workers; GPU 0 capped at 1, remaining 14 spread across GPUs 1..3.
+    assert pool.workers == 15
+    assert pool._helper_plan == (("8", 1), ("9", 5), ("10", 5), ("11", 4))
+
+    # Tight host RAM (140 GiB -> 4 workers) bounds total workers across all 4 helper GPUs.
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 140 << 30)
+    tight_ram_pool = compile_pool.CompilePool("cuda:0", headroom_bytes=1 << 30, compile_gpus=(0, 1, 2, 3))
+    assert tight_ram_pool.workers == 4
+    assert tight_ram_pool._helper_plan == (("8", 1), ("9", 1), ("10", 1), ("11", 1))
+
+    # Explicit --compile-workers caps total workers and skips zero-worker sub-pools.
+    capped_pool = compile_pool.CompilePool(
+        "cuda:0", headroom_bytes=1 << 30, compile_workers=2, compile_gpus=(0, 1, 2, 3),
+    )
+    assert capped_pool.workers == 2
+    assert capped_pool._helper_plan == (("8", 1), ("9", 1))
+
+    # Full serving GPU (cap 0) receives zero workers; idle helpers carry all admitted workers.
+    free_by_idx[0] = 512 << 20
+    idle_only = compile_pool.CompilePool("cuda:0", headroom_bytes=1 << 30, compile_gpus=(0, 1, 2, 3))
+    assert idle_only.workers == 4
+    assert idle_only._helper_plan == (("9", 2), ("10", 1), ("11", 1))
+
+    # Multi-rank TP2 disjointly splits GPUs and shares host RAM and --compile-workers cap.
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 512 << 30)
+    free_by_idx[0] = 2 << 30
+    free_by_idx[1] = 2 << 30
+    res_r0 = compile_pool.compiler_resources(
+        "cuda:0", headroom_bytes=1 << 30, compile_workers=10, compile_gpus=(0, 1, 2, 3), rank=0, world_size=2,
+    )
+    res_r1 = compile_pool.compiler_resources(
+        "cuda:1", headroom_bytes=1 << 30, compile_workers=10, compile_gpus=(0, 1, 2, 3), rank=1, world_size=2,
+    )
+    assert res_r0.per_gpu_capacities == (1, 95)
+    assert res_r1.per_gpu_capacities == (1, 95)
+    admitted = compile_pool.allocate_workers([res_r0, res_r1], [12, 12], ["host", "host"])
+    assert admitted == [5, 5]
+    pool_r1 = compile_pool.CompilePool(
+        "cuda:1", workers=5, compile_gpus=(0, 1, 2, 3), rank=1, world_size=2,
+        per_gpu_capacities=res_r1.per_gpu_capacities,
+    )
+    assert pool_r1._helper_plan == (("9", 1), ("11", 4))
+
+
+def test_multi_gpu_compile_pool_posix_dispatch_env_restoration_and_shutdown(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from torch._inductor.compile_worker import subproc_pool
+    from ignition.preparation import compile_pool
+
+    monkeypatch.setattr(compile_pool.os, "name", "posix")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "8,9,10,11")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: _gpu_props(uuid=f"0000000{dev.index if isinstance(dev, torch.device) else int(dev)}"),
+    )
+    monkeypatch.setattr(compile_pool.runtime_patches, "apply", lambda: None)
+    monkeypatch.setattr("ignition.preparation.kv_codec.snapshot_active_sm_budget", lambda _dev: (None, None))
+
+    created = []
+
+    class FakeSubprocPool:
+        def __init__(self, nprocs, *, kind=None):
+            assert kind == subproc_pool.SubprocKind.SPAWN
+            self.nprocs = nprocs
+            self.cvd = compile_pool.os.environ.get("CUDA_VISIBLE_DEVICES")
+            self.calls = []
+            self.closed = False
+            created.append(self)
+
+        def submit(self, fn, *args):
+            self.calls.append((fn, args))
+            fut = Future()
+            fut.set_result(None)
+            return fut
+
+        def shutdown(self):
+            self.closed = True
+
+    monkeypatch.setattr(subproc_pool, "SubprocPool", FakeSubprocPool)
+
+    # Rank 1 with 4-GPU pool gets GPUs ("9", "11") padded at logical ordinal 1.
+    with compile_pool.CompilePool("cuda:1", workers=4, compile_gpus=(0, 1, 2, 3), rank=1, world_size=2) as pool:
+        for idx in range(6):
+            pool.submit_payload(f"p{idx}".encode(), tmp_path / f"f{idx}.bin")
+        # Parent CUDA_VISIBLE_DEVICES was restored immediately after spawning sub-pools.
+        assert compile_pool.os.environ["CUDA_VISIBLE_DEVICES"] == "8,9,10,11"
+
+    assert len(created) == 2
+    assert [(p.cvd, p.nprocs) for p in created] == [("8,9", 2), ("8,11", 2)]
+    assert all(p.closed for p in created)
+    # Round-robin dispatch across sub-pools preserves worker_device=cuda:1 and expected_hardware.
+    assert [len(p.calls) for p in created] == [3, 3]
+    for sub in created:
+        for fn, args in sub.calls:
+            assert fn is compile_pool._compile_forward
+            assert args[1] == torch.device("cuda:1")
+            assert args[8] == (
+                "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 12, 0, 188, 101376, False,
+            )
+
+    # Shutdown still closes every remaining sub-pool if one sub-pool raises during shutdown.
+    created.clear()
+    with pytest.raises(RuntimeError, match="boom"):
+        with compile_pool.CompilePool("cuda:0", workers=2, compile_gpus=(0, 1)) as pool:
+            pool.submit_payload(b"p", tmp_path / "x.bin")
+
+            def failing_shutdown():
+                created[0].closed = True
+                raise RuntimeError("boom")
+
+            created[0].shutdown = failing_shutdown
+    assert all(p.closed for p in created)
+
+
+def test_multi_gpu_compile_pool_windows_sets_env_during_lazy_submit(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from ignition.preparation import compile_pool
+
+    monkeypatch.setattr(compile_pool, "os", SimpleNamespace(name="nt", environ=dict(compile_pool.os.environ)))
+    compile_pool.os.environ["CUDA_VISIBLE_DEVICES"] = "8,9"
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: _gpu_props(uuid=f"0000000{dev.index if isinstance(dev, torch.device) else int(dev)}"),
+    )
+    monkeypatch.setattr(compile_pool.runtime_patches, "apply", lambda: None)
+    monkeypatch.setattr("ignition.preparation.kv_codec.snapshot_active_sm_budget", lambda _dev: (None, None))
+
+    submit_cvds = []
+    closed = []
+
+    class FakeProcessPoolExecutor:
+        def __init__(self, max_workers, *, mp_context=None):
+            assert mp_context.get_start_method() == "spawn"
+            self.max_workers = max_workers
+
+        def submit(self, fn, *args):
+            submit_cvds.append(compile_pool.os.environ.get("CUDA_VISIBLE_DEVICES"))
+            fut = Future()
+            fut.set_result(None)
+            return fut
+
+        def shutdown(self):
+            closed.append(True)
+
+    monkeypatch.setattr(compile_pool, "ProcessPoolExecutor", FakeProcessPoolExecutor)
+
+    with compile_pool.CompilePool("cuda:0", workers=2, compile_gpus=(0, 1)) as pool:
+        pool.submit_payload(b"a", tmp_path / "a.bin")
+        pool.submit_payload(b"b", tmp_path / "b.bin")
+        assert compile_pool.os.environ["CUDA_VISIBLE_DEVICES"] == "8,9"
+
+    assert submit_cvds == ["8", "9"]
+    assert len(closed) == 2
+
+
+def test_forward_cache_root_ignores_compile_gpus(monkeypatch, tmp_path):
+    from ignition.preparation import aot
+
+    monkeypatch.setattr(aot.runtime_patches, "apply", lambda: None)
+    monkeypatch.setattr(aot.runtime_patches, "identity", lambda: "patch-id")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: _gpu_props())
+    monkeypatch.setattr("ignition.preparation.kv_codec.effective_device_sm_count", lambda _dev, sms: sms)
+
+    single = aot.ForwardCache(namespace={"model": "demo"}, device="cuda:0", root=tmp_path)
+    multi = aot.ForwardCache(
+        namespace={"model": "demo"}, device="cuda:0", root=tmp_path, compile_gpus=(0, 1, 2, 3),
+    )
+    assert single.root == multi.root
+
+
+def test_multi_gpu_compile_pool_dynamic_dispatch_and_partial_spawn_cleanup(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from torch._inductor.compile_worker import subproc_pool
+    from ignition.preparation import compile_pool
+
+    monkeypatch.setattr(compile_pool.os, "name", "posix")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "8,9")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: _gpu_props(uuid=f"0000000{dev.index if isinstance(dev, torch.device) else int(dev)}"),
+    )
+    monkeypatch.setattr(compile_pool.runtime_patches, "apply", lambda: None)
+    monkeypatch.setattr("ignition.preparation.kv_codec.snapshot_active_sm_budget", lambda _dev: (None, None))
+
+    # Dynamic least-busy dispatch: pool 0 holds an unfinished job while pool 1 completes immediately.
+    created = []
+
+    class ControlledPool:
+        def __init__(self, nprocs, *, kind=None):
+            self.nprocs = nprocs
+            self.calls = []
+            self.closed = False
+            created.append(self)
+
+        def submit(self, fn, *args):
+            fut = Future()
+            self.calls.append((args[3], fut))
+            return fut
+
+        def shutdown(self):
+            self.closed = True
+
+    monkeypatch.setattr(subproc_pool, "SubprocPool", ControlledPool)
+    with compile_pool.CompilePool(
+        "cuda:0", workers=3, compile_gpus=(0, 1), per_gpu_capacities=(1, 2),
+    ) as pool:
+        f0 = pool.submit_payload(b"0", tmp_path / "0.bin")  # pool 0 (1/1 busy)
+        f1 = pool.submit_payload(b"1", tmp_path / "1.bin")  # pool 1 (1/2 busy)
+        f2 = pool.submit_payload(b"2", tmp_path / "2.bin")  # pool 1 (2/2 busy, lower ratio than pool 0)
+        f1.set_result(None)  # frees a slot on pool 1 while pool 0 is still busy
+        f3 = pool.submit_payload(b"3", tmp_path / "3.bin")  # routes to pool 1 (1/2 < 1/1)
+        f0.set_result(None)
+        f2.set_result(None)
+        f3.set_result(None)
+
+    assert [path for path, _ in created[0].calls] == [str(tmp_path / "0.bin")]
+    assert [path for path, _ in created[1].calls] == [
+        str(tmp_path / "1.bin"), str(tmp_path / "2.bin"), str(tmp_path / "3.bin"),
+    ]
+    assert all(p.closed for p in created)
+
+    # Partial spawn failure shuts down already-created sub-pools and restores CUDA_VISIBLE_DEVICES.
+    created.clear()
+
+    class FailingSecondPool(ControlledPool):
+        def __init__(self, nprocs, *, kind=None):
+            if len(created) == 1:
+                raise OSError("spawn failed on second GPU")
+            super().__init__(nprocs, kind=kind)
+
+    monkeypatch.setattr(subproc_pool, "SubprocPool", FailingSecondPool)
+    with pytest.raises(OSError, match="spawn failed on second GPU"):
+        with compile_pool.CompilePool("cuda:0", workers=2, compile_gpus=(0, 1)) as pool:
+            pool.submit_payload(b"a", tmp_path / "a.bin")
+    assert len(created) == 1 and created[0].closed
+    assert compile_pool.os.environ["CUDA_VISIBLE_DEVICES"] == "8,9"
+
+
+def test_prepare_ranks_uses_disjoint_compile_gpus_and_lends_when_helpers_fewer_than_ranks(monkeypatch, tmp_path):
+    from ignition.preparation import compile_pool, host_memory
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "8,9")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: _gpu_props(uuid=f"0000000{dev.index if isinstance(dev, torch.device) else int(dev)}"),
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (90 << 30, 96 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 256 << 30)
+    monkeypatch.setattr(compile_pool, "cpu_workers", lambda requested=None: requested or 16)
+
+    # Single helper GPU shared across a 2-rank local host: rank 0 owns it, rank 1 gets capacity 0
+    # and lends its missing forwards to rank 0 without double-counting VRAM.
+    r0 = compile_pool.compiler_resources("cuda:0", compile_gpus=(0,), rank=0, world_size=2)
+    r1 = compile_pool.compiler_resources("cuda:1", compile_gpus=(0,), rank=1, world_size=2)
+    assert r0.per_gpu_capacities == (8,) and r0.capacity == 8
+    assert r1.per_gpu_capacities == () and r1.capacity == 0
+    workers = compile_pool.allocate_workers([r0, r1], [4, 4], ["host", "host"])
+    assert workers == [7, 0]
+
+

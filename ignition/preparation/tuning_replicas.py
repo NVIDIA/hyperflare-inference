@@ -187,8 +187,18 @@ def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options,
 
 def prepare_recipe(prepare, snapshot, plan, **options):
     """Prepare serving ranks while optional replicas contribute kernel candidates."""
+    from contextlib import nullcontext
+
+    compile_gpus = getattr(plan, "compile_gpus", ())
+    if compile_gpus:
+        from .compile_pool import bind_compile_gpus
+
+        compile_scope = bind_compile_gpus(compile_gpus)
+    else:
+        compile_scope = nullcontext()
     if not plan.tuning_gpus:
-        return prepare(snapshot, plan, **options)
+        with compile_scope:
+            return prepare(snapshot, plan, **options)
     if options.get("ranks") is not None:
         raise ValueError("local tuning replicas cannot replace multi-host preparation")
     from .core_snapshot import _OPTIONS
@@ -218,7 +228,8 @@ def prepare_recipe(prepare, snapshot, plan, **options):
                           extra_source_roots, initial_options), name=f"flare-tuning-{replica}")
                 worker.start()
                 processes.append(worker)
-            prepared = prepare(snapshot, root, **options)
+            with compile_scope:
+                prepared = prepare(snapshot, root, **options)
             for worker in processes:
                 worker.join(timeout=60)
                 if worker.exitcode != 0:
