@@ -201,6 +201,21 @@ def prepare_recipe(prepare, snapshot, plan, **options):
             return prepare(snapshot, plan, **options)
     if options.get("ranks") is not None:
         raise ValueError("local tuning replicas cannot replace multi-host preparation")
+    from .compile_pool import current_compile_gpus
+
+    effective_compile_gpus = compile_gpus or current_compile_gpus()
+    if effective_compile_gpus:
+        non_serving_tuning = plan.tuning_gpus[plan.world_size:]
+        tuning_indices = {gpu.index for gpu in non_serving_tuning}
+        tuning_uuids = {gpu.uuid.strip().lower() for gpu in non_serving_tuning if getattr(gpu, "uuid", None)}
+        for gpu in effective_compile_gpus:
+            gpu_idx = getattr(gpu, "index", gpu if type(gpu) is int else None)
+            gpu_uuid = getattr(gpu, "uuid", gpu if isinstance(gpu, str) else None)
+            if (
+                (gpu_idx is not None and gpu_idx in tuning_indices)
+                or (isinstance(gpu_uuid, str) and gpu_uuid.strip().lower() in tuning_uuids)
+            ):
+                raise ValueError("compile_gpus cannot overlap non-serving tuning_gpus replicas")
     from .core_snapshot import _OPTIONS
     from .prepared_weights import PreparedWeightImporter
     from .source_identity import current_source_roots
@@ -220,7 +235,7 @@ def prepare_recipe(prepare, snapshot, plan, **options):
         try:
             for replica in range(1, replicas):
                 gpus = plan.tuning_gpus[replica * plan.world_size:(replica + 1) * plan.world_size]
-                peer = dict(values, gpus=gpus, tuning_replica=replace(role, index=replica))
+                peer = dict(values, gpus=gpus, tuning_replica=replace(role, index=replica), compile_gpus=())
                 worker = context.Process(target=_replica,
                     args=(os.getpid(), prepare, plan.recipe.name, worker_snapshot, peer,
                           tuple(gpu.uuid for gpu in gpus),

@@ -62,7 +62,7 @@ def _receive_embedding_tables(control, model, catalog, count):
 
 
 def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepare, exporting, recording,
-          extra_roots=(), initial_options=None, compile_gpus=()):
+          extra_roots=(), initial_options=None, compile_gpus=None):
     import flare_heliopause
 
     flare_heliopause.bind_parent_lifetime(parent)
@@ -80,7 +80,7 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
                                 timeout=_PREPARATION_TIMEOUT)
         recorder = storage = None
         with (bind_source_roots(extra_roots), bind_export_options(initial_options),
-              bind_compile_gpus(compile_gpus or None),
+              bind_compile_gpus(compile_gpus),
               local_progress_pair(connection, _PREPARATION_TIMEOUT)):
             if exporting:
                 from .module_images import ModuleImages
@@ -305,7 +305,13 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
 
     extra_roots = current_source_roots()
     initial_options = _OPTIONS.get()
-    compile_gpus = current_compile_gpus() or getattr(config, "compile_gpus", ())
+    config_compile_gpus = getattr(config, "compile_gpus", None)
+    if config_compile_gpus is None:
+        compile_gpus = current_compile_gpus() or None
+    elif isinstance(config_compile_gpus, str):
+        compile_gpus = config_compile_gpus
+    else:
+        compile_gpus = tuple(config_compile_gpus)
     recording = core_storage is not None and ModuleImages.current() is not None
     rendezvous = TemporaryDirectory(prefix="flare-ranks-")
     address = Path(rendezvous.name, "gloo").as_uri()
@@ -341,7 +347,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             _use_loopback()
             dist.init_process_group("gloo", init_method=address, rank=0, world_size=len(config.devices),
                                     timeout=_PREPARATION_TIMEOUT)
-        with bind_compile_gpus(compile_gpus or None), local_progress_pair(connections[0] if connections else None, _PREPARATION_TIMEOUT):
+        with bind_compile_gpus(compile_gpus), local_progress_pair(connections[0] if connections else None, _PREPARATION_TIMEOUT):
             model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
                             **({} if core_storage is None else {"core_storage": core_storage}))
         if getattr(config, "retain_graphs", False):

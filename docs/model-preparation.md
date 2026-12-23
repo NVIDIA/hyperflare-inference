@@ -117,7 +117,8 @@ changing serving tensor parallelism: every helper GPU is validated fail-closed
 against the serving GPU hardware properties (compute capability, device model,
 SM count, opt-in shared memory, and memory topology), partitioned disjointly
 across local ranks, and bounded by per-GPU free VRAM, shared host RAM, and
-`--compile-workers`. See
+`--compile-workers`. Helper GPUs may include the serving GPUs but must stay
+disjoint from non-serving `--tuning-gpus` replicas. See
 [CLI flags](cli-design.md#31-ignition-command-line-flags) for
 `--autotune-effort`, `--lock-gpu-clocks`, `--tuning-gpus`, `--compile-gpus`,
 `--gpus`, and runtime memory or capacity flags.

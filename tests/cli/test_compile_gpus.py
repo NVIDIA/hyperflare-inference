@@ -140,6 +140,29 @@ def test_compile_devices_validation_overlap_and_hardware_parity(tmp_path):
     with pytest.raises(UsageError, match="does not match serving GPU"):
         preparation.derive(configuration, model, mixed_topology_host, gpus="0", compile_gpus="0,1")
 
+    # --compile-gpus may include serving GPUs but must stay disjoint from non-serving --tuning-gpus replicas.
+    disjoint_tuning = preparation.derive(
+        configuration, model, host, gpus="0", tuning_gpus="0,1", compile_gpus="0,2",
+    )
+    assert tuple(g.index for g in disjoint_tuning.tuning_gpus) == (0, 1)
+    assert tuple(g.index for g in disjoint_tuning.compile_gpus) == (0, 2)
+
+    with pytest.raises(UsageError, match="overlaps non-serving --tuning-gpus"):
+        preparation.derive(configuration, model, host, gpus="0", tuning_gpus="0,1", compile_gpus="0,1")
+
+    # Physical UUID overlap is rejected even when indices differ.
+    alias_tuning_gpu = planning.Gpu(
+        index=9,
+        name=gpus[1].name,
+        uuid=gpus[1].uuid,
+        total_bytes=gpus[1].total_bytes,
+        free_bytes=gpus[1].free_bytes,
+        capability=gpus[1].capability,
+    )
+    plan_with_alias_tuning = planning.replace(default_plan, gpus=(gpus[0],), tuning_gpus=(gpus[0], alias_tuning_gpu))
+    with pytest.raises(UsageError, match="overlaps non-serving --tuning-gpus"):
+        preparation.compile_devices(plan_with_alias_tuning, host, "0,1")
+
 
 def test_compile_gpus_rejected_with_multi_host_export_and_debug_serve(tmp_path):
     from ignition.registry import active_recipes
@@ -187,14 +210,26 @@ def test_compile_gpus_propagates_through_bootstrap_prepare_recipe_and_preserves_
         rebuild_manifest.from_plan(SimpleNamespace(directory=None), sharded_plan)
     )
 
-    # kw_only=True on BasePreparationConfig.compile_gpus keeps positional recipe subclasses valid.
+    # kw_only=True on BasePreparationConfig.compile_gpus keeps positional recipe subclasses valid
+    # and uses None as the unset sentinel matching ForwardCache and CompilePool.
     @dataclass(frozen=True)
     class RecipeConfig(BasePreparationConfig):
         devices: tuple[int, ...] = (0,)
 
+    default_kwargs = common_preparation_kwargs(base_plan, compile_forwards=True, kernel_cache=None, retain_graphs=False)
+    assert default_kwargs["compile_gpus"] is None
+    default_config = RecipeConfig(devices=(0,), **default_kwargs)
+    assert default_config.compile_gpus is None
+
     kwargs = common_preparation_kwargs(sharded_plan, compile_forwards=True, kernel_cache=None, retain_graphs=False)
     config = RecipeConfig(devices=(0,), **kwargs)
     assert config.compile_gpus == sharded_plan.compile_gpus
+
+    # Default config.compile_gpus=None inherits outer bind_compile_gpus(...), while explicit () disables it.
+    with compile_pool.bind_compile_gpus((1,)):
+        assert compile_pool._resolve_effective_compile_gpus(default_config.compile_gpus) == (True, (1,))
+        disabled_config = RecipeConfig(devices=(0,), compile_gpus=())
+        assert compile_pool._resolve_effective_compile_gpus(disabled_config.compile_gpus) == (False, ())
 
     # prepare_recipe binds compile_gpus for serving preparation and restores context afterward.
     observed: list[tuple[object, ...]] = []
@@ -207,6 +242,65 @@ def test_compile_gpus_propagates_through_bootstrap_prepare_recipe_and_preserves_
     assert tuning_replicas.prepare_recipe(fake_prepare, tmp_path, sharded_plan) == "prepared"
     assert observed == [sharded_plan.compile_gpus]
     assert compile_pool.current_compile_gpus() == ()
+
+
+def test_prepare_recipe_clears_compile_gpus_on_tuning_peers_and_rejects_overlap(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    recipe = _recipe()
+    model = ResolvedModel(recipe, recipe.checkpoints[0])
+    gpus = tuple(_gpu(i) for i in range(4))
+    host = preparation.Host(gpus, None)
+
+    plan = preparation.derive(
+        configuration, model, host, gpus="0", tuning_gpus="0,1", compile_gpus="0,2",
+    )
+
+    # Direct Python Plan overlapping non-serving tuning replica fails closed before spawning.
+    overlapping = planning.replace(plan, compile_gpus=(gpus[0], gpus[1]))
+    with pytest.raises(ValueError, match="cannot overlap non-serving tuning_gpus"):
+        tuning_replicas.prepare_recipe(lambda *a, **k: None, tmp_path, overlapping)
+
+    # Outer bind_compile_gpus overlapping non-serving tuning replica also fails closed.
+    plain_tuning_plan = planning.replace(plan, compile_gpus=())
+    with compile_pool.bind_compile_gpus((gpus[1],)):
+        with pytest.raises(ValueError, match="cannot overlap non-serving tuning_gpus"):
+            tuning_replicas.prepare_recipe(lambda *a, **k: None, tmp_path, plain_tuning_plan)
+
+    # Non-serving tuning peers always receive compile_gpus=() while root binds plan.compile_gpus.
+    spawned_peers = []
+    root_observed = []
+
+    class FakeProcess:
+        def __init__(self, *, target, args, name):
+            self.name = name
+            self.exitcode = 0
+            spawned_peers.append(args[4])
+
+        def start(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(
+        tuning_replicas.multiprocessing,
+        "get_context",
+        lambda _method: SimpleNamespace(Process=FakeProcess),
+    )
+
+    def fake_prepare(_snapshot, root_plan, **_options):
+        root_observed.append((root_plan.compile_gpus, compile_pool.current_compile_gpus()))
+        return SimpleNamespace(close=lambda: None)
+
+    tuning_replicas.prepare_recipe(fake_prepare, tmp_path, plan)
+    assert len(spawned_peers) == 1
+    assert spawned_peers[0]["compile_gpus"] == ()
+    assert root_observed == [(plan.compile_gpus, plan.compile_gpus)]
 
 
 def test_unified_multi_tp_export_validates_and_preserves_compile_gpus(tmp_path, monkeypatch):
@@ -346,7 +440,7 @@ def _rank_group_compile_gpus_coordinator(directory, gpus, mode):
     from ignition.preparation import rank_group
 
     if mode == "bound":
-        config = SimpleNamespace(devices=(0, 1))
+        config = SimpleNamespace(devices=(0, 1), compile_gpus=None)
         with compile_pool.bind_compile_gpus(gpus):
             with rank_group.prepare_group(directory, config, _record_compile_gpus_prepare):
                 pass
@@ -356,6 +450,12 @@ def _rank_group_compile_gpus_coordinator(directory, gpus, mode):
         with rank_group.prepare_group(directory, config, _record_compile_gpus_prepare):
             pass
         assert compile_pool.current_compile_gpus() == ()
+    elif mode == "explicit_empty":
+        config = SimpleNamespace(devices=(0, 1), compile_gpus=())
+        with compile_pool.bind_compile_gpus(gpus):
+            with rank_group.prepare_group(directory, config, _record_compile_gpus_prepare):
+                pass
+            assert compile_pool.current_compile_gpus() == gpus
     else:
         raise AssertionError(f"unexpected mode: {mode}")
 
@@ -364,7 +464,7 @@ def _rank_group_compile_gpus_coordinator(directory, gpus, mode):
     sys.platform != "linux",
     reason="local rank supervision requires Linux pidfds",
 )
-@pytest.mark.parametrize("mode", ["bound", "config_only"])
+@pytest.mark.parametrize("mode", ["bound", "config_only", "explicit_empty"])
 def test_prepare_group_propagates_compile_gpus_to_spawned_peers(tmp_path, mode):
     import json
     import multiprocessing
@@ -384,7 +484,7 @@ def test_prepare_group_propagates_compile_gpus_to_spawned_peers(tmp_path, mode):
             proc.kill()
         proc.join()
 
-    expected = [{"index": g.index, "uuid": g.uuid} for g in gpus]
+    expected = [] if mode == "explicit_empty" else [{"index": g.index, "uuid": g.uuid} for g in gpus]
     for rank in (0, 1):
         assert json.loads((tmp_path / f"rank-{rank}.json").read_text()) == expected
 

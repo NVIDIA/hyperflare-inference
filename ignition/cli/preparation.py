@@ -143,7 +143,18 @@ def compile_devices(plan: planning.Plan, host: Host, flag: str | None) -> planni
     if any(index not in available for index in indices):
         raise UsageError("--compile-gpus names a GPU outside the visible device list")
     selected = tuple(available[index] for index in indices)
+    non_serving_tuning = plan.tuning_gpus[plan.world_size:]
+    tuning_by_index = {gpu.index: gpu for gpu in non_serving_tuning}
+    tuning_by_uuid = {gpu.uuid.strip().lower(): gpu for gpu in non_serving_tuning if gpu.uuid}
     for gpu in selected:
+        matched = tuning_by_index.get(gpu.index)
+        if matched is None and gpu.uuid:
+            matched = tuning_by_uuid.get(gpu.uuid.strip().lower())
+        if matched is not None:
+            raise UsageError(
+                f"compile GPU {gpu.index} overlaps non-serving --tuning-gpus replica GPU "
+                f"{matched.index}; choose disjoint GPUs or omit --tuning-gpus"
+            )
         for owner in plan.gpus:
             if (gpu.name, gpu.capability, gpu.integrated) != (
                 owner.name,

@@ -147,7 +147,7 @@ def _is_uuid_spec(text: str) -> bool:
 
 def _format_uuid_env_entry(norm_uuid: str, *, original: str | None = None) -> str:
     if norm_uuid.startswith("mig-"):
-        if original is not None and original.lower() == norm_uuid:
+        if original is not None and original.startswith("MIG-") and original.lower() == norm_uuid:
             return original
         return f"MIG-{norm_uuid[4:]}"
     return f"GPU-{norm_uuid}"
@@ -178,11 +178,11 @@ class _GpuHardwareProfile:
     minor: int
     multi_processor_count: int | None
     shared_memory_per_block_optin: int | None
-    is_integrated: bool
+    is_integrated: bool | None
     cuda_cores: int | None = None
     uuid: str | None = None
 
-    def worker_fingerprint(self) -> tuple[str, int, int, int | None, int | None, bool]:
+    def worker_fingerprint(self) -> tuple[str, int, int, int | None, int | None, bool | None]:
         return (
             self.name.strip(),
             self.major,
@@ -244,21 +244,49 @@ def _probe_target_hardware(device: torch.device) -> _GpuHardwareProfile:
     return _hardware_from_torch_props(props, label=f"target device {device}")
 
 
-def _nvml_cuda_cores_for_device(uuid: str | None, env_entry: str | None) -> int | None:
-    try:
-        from cuda.bindings import nvml
+class _NvmlSession:
+    """Lazily initialize NVML once across a probe sweep and shut down cleanly on exit."""
 
-        nvml.init_v2()
-    except Exception:  # noqa: BLE001 - NVML is optional when all devices are CUDA-visible.
-        return None
+    def __init__(self) -> None:
+        self._nvml = None
+
+    def acquire(self):
+        if self._nvml is None:
+            from cuda.bindings import nvml
+
+            nvml.init_v2()
+            self._nvml = nvml
+        return self._nvml
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        if self._nvml is not None:
+            nvml = self._nvml
+            self._nvml = None
+            nvml.shutdown()
+
+
+def _nvml_cuda_cores_for_device(
+    uuid: str | None,
+    env_entry: str | None,
+    *,
+    nvml_session: _NvmlSession | None = None,
+) -> int | None:
+    local_session = _NvmlSession() if nvml_session is None else None
+    session = local_session if local_session is not None else nvml_session
     try:
+        nvml = session.acquire()
         handle = None
         if uuid is not None:
-            formatted = uuid if uuid.startswith(("GPU-", "MIG-")) else f"GPU-{uuid}"
-            try:
-                handle = nvml.device_get_handle_by_uuid(formatted)
-            except Exception:  # noqa: BLE001 - Fall through to index lookup.
-                handle = None
+            norm = _normalize_uuid(uuid)
+            if norm is not None:
+                formatted = _format_uuid_env_entry(norm, original=uuid)
+                try:
+                    handle = nvml.device_get_handle_by_uuid(formatted)
+                except Exception:  # noqa: BLE001 - Fall through to index lookup.
+                    handle = None
         if handle is None and env_entry is not None:
             if _is_uuid_spec(env_entry):
                 handle = nvml.device_get_handle_by_uuid(env_entry)
@@ -267,10 +295,11 @@ def _nvml_cuda_cores_for_device(uuid: str | None, env_entry: str | None) -> int 
         if handle is None:
             return None
         return int(nvml.device_get_num_gpu_cores(handle))
-    except Exception:  # noqa: BLE001 - Not all devices/drivers expose num_gpu_cores.
+    except Exception:  # noqa: BLE001 - NVML/num_gpu_cores are optional when unavailable.
         return None
     finally:
-        nvml.shutdown()
+        if local_session is not None:
+            local_session.__exit__(None, None, None)
 
 
 _EXTERNAL_INTEGRATED_MEMORY_SCRIPT = (
@@ -332,15 +361,17 @@ def _probe_external_integrated_memory(
     return total, free
 
 
-def _probe_external_gpu(spec: _ResolvedCompileGpu) -> _ProbedCompileGpu:
+def _probe_external_gpu(
+    spec: _ResolvedCompileGpu,
+    *,
+    need_memory: bool = True,
+    nvml_session: _NvmlSession | None = None,
+) -> _ProbedCompileGpu:
     """Query hardware properties and live free VRAM via NVML for a GPU masked from parent CUDA."""
+    local_session = _NvmlSession() if nvml_session is None else None
+    session = local_session if local_session is not None else nvml_session
     try:
-        from cuda.bindings import nvml
-
-        nvml.init_v2()
-    except Exception as error:  # noqa: BLE001 - Map NVML loader/init faults to fail-closed ValueError.
-        raise ValueError(f"cannot inspect compile GPU {spec.label} through NVML: {error}") from error
-    try:
+        nvml = session.acquire()
         if _is_uuid_spec(spec.env_entry):
             handle = nvml.device_get_handle_by_uuid(spec.env_entry)
         elif spec.env_entry.isdecimal():
@@ -357,34 +388,38 @@ def _probe_external_gpu(spec: _ResolvedCompileGpu) -> _ProbedCompileGpu:
         except nvml.NotSupportedError:
             cuda_cores = None
 
-        def _pci_bus_id() -> str | None:
-            try:
-                raw_bus = nvml.device_get_pci_info_v3(handle).bus_id
-            except nvml.NotSupportedError:
-                return None
-            return raw_bus.decode() if isinstance(raw_bus, bytes) else str(raw_bus)
+        if need_memory:
+            def _pci_bus_id() -> str | None:
+                try:
+                    raw_bus = nvml.device_get_pci_info_v3(handle).bus_id
+                except nvml.NotSupportedError:
+                    return None
+                return raw_bus.decode() if isinstance(raw_bus, bytes) else str(raw_bus)
 
-        try:
-            memory = nvml.device_get_memory_info_v2(handle)
-            total_bytes, free_bytes, is_integrated = int(memory.total), int(memory.free), False
-            if os.name == "nt":
-                shared = _probe_external_integrated_memory(spec.env_entry, _pci_bus_id(), required=False)
-                if shared is not None:
-                    total_bytes, free_bytes = shared
-                    is_integrated = True
-        except nvml.NotSupportedError:
-            # Integrated GPUs (GB10, Jetson Orin) allocate from system memory and may not expose PCI info.
-            shared = _probe_external_integrated_memory(spec.env_entry, _pci_bus_id(), required=True)
-            if shared is None:
-                raise ValueError(f"compile GPU {spec.label} did not report integrated memory")
-            total_bytes, free_bytes = shared
-            is_integrated = True
+            try:
+                memory = nvml.device_get_memory_info_v2(handle)
+                total_bytes, free_bytes, is_integrated = int(memory.total), int(memory.free), False
+                if os.name == "nt":
+                    shared = _probe_external_integrated_memory(spec.env_entry, _pci_bus_id(), required=False)
+                    if shared is not None:
+                        total_bytes, free_bytes = shared
+                        is_integrated = True
+            except nvml.NotSupportedError:
+                # Integrated GPUs (GB10, Jetson Orin) allocate from system memory and may not expose PCI info.
+                shared = _probe_external_integrated_memory(spec.env_entry, _pci_bus_id(), required=True)
+                if shared is None:
+                    raise ValueError(f"compile GPU {spec.label} did not report integrated memory")
+                total_bytes, free_bytes = shared
+                is_integrated = True
+        else:
+            total_bytes, free_bytes, is_integrated = 0, 0, None
     except ValueError:
         raise
     except Exception as error:  # noqa: BLE001 - Any invalid UUID, ordinal, or NVML error fails closed.
         raise ValueError(f"cannot inspect compile GPU {spec.label} through NVML: {error}") from error
     finally:
-        nvml.shutdown()
+        if local_session is not None:
+            local_session.__exit__(None, None, None)
     hardware = _GpuHardwareProfile(
         name=name,
         major=major,
@@ -398,9 +433,14 @@ def _probe_external_gpu(spec: _ResolvedCompileGpu) -> _ProbedCompileGpu:
     return _ProbedCompileGpu(spec=spec, hardware=hardware, free_bytes=free_bytes, total_bytes=total_bytes)
 
 
-def _probe_compile_gpu(spec: _ResolvedCompileGpu, *, need_memory: bool = True) -> _ProbedCompileGpu:
+def _probe_compile_gpu(
+    spec: _ResolvedCompileGpu,
+    *,
+    need_memory: bool = True,
+    nvml_session: _NvmlSession | None = None,
+) -> _ProbedCompileGpu:
     if spec.visible_ordinal is None:
-        return _probe_external_gpu(spec)
+        return _probe_external_gpu(spec, need_memory=need_memory, nvml_session=nvml_session)
     dev = torch.device("cuda", spec.visible_ordinal)
     try:
         props = torch.cuda.get_device_properties(spec.visible_ordinal)
@@ -426,7 +466,11 @@ def _validate_hardware_parity(
             f"compile GPU {helper_label} compute capability SM{helper.major}{helper.minor} "
             f"does not match target device SM{target.major}{target.minor}"
         )
-    if helper.is_integrated != target.is_integrated:
+    if (
+        target.is_integrated is not None
+        and helper.is_integrated is not None
+        and helper.is_integrated != target.is_integrated
+    ):
         raise ValueError(
             f"compile GPU {helper_label} memory topology (integrated={helper.is_integrated}) "
             f"does not match target device (integrated={target.is_integrated})"
@@ -521,6 +565,9 @@ def _visible_cuda_uuid_maps(
 
 def _parse_compile_gpu_tokens(compile_gpus) -> list[object]:
     if isinstance(compile_gpus, str):
+        from ignition.errors import UsageError
+        from ignition.planning import parse_gpus
+
         raw_parts = [part.strip() for part in compile_gpus.split(",")]
         if not raw_parts or any(not part for part in raw_parts):
             raise ValueError(f"compile_gpus expects non-empty GPU indices or UUIDs, got {compile_gpus!r}")
@@ -528,18 +575,11 @@ def _parse_compile_gpu_tokens(compile_gpus) -> list[object]:
         for part in raw_parts:
             if _is_uuid_spec(part):
                 tokens.append(part)
-            elif "-" in part:
-                first, _, last = part.partition("-")
-                if not first.isdecimal() or not last.isdecimal():
-                    raise ValueError(f"invalid compile_gpus range {part!r}")
-                start, end = int(first), int(last)
-                if start > end:
-                    raise ValueError(f"compile_gpus range must be increasing, got {part!r}")
-                tokens.extend(range(start, end + 1))
-            elif part.isdecimal():
-                tokens.append(int(part))
             else:
-                raise ValueError(f"invalid compile_gpus entry {part!r}")
+                try:
+                    tokens.extend(parse_gpus(part, flag="compile_gpus"))
+                except UsageError as error:
+                    raise ValueError(str(error)) from error
         return tokens
     if isinstance(compile_gpus, (bytes, bytearray)):
         raise TypeError("compile_gpus must be a sequence of GPU indices, UUIDs, or Gpu descriptors")
@@ -614,15 +654,14 @@ def _resolve_compile_gpus(compile_gpus, target_device) -> tuple[_ResolvedCompile
             cvd_matches = [
                 (ordinal, prefix)
                 for ordinal, prefix in cvd_uuid_prefixes.items()
-                if prefix == norm or norm.startswith(prefix) or prefix.startswith(norm)
+                if ordinal not in ordinal_to_full_uuid
+                and (prefix == norm or norm.startswith(prefix) or prefix.startswith(norm))
             ]
             if len(cvd_matches) > 1:
                 raise ValueError(f"ambiguous compile GPU UUID {uuid_str!r}")
             if len(cvd_matches) == 1:
                 visible_ordinal, matched_prefix = cvd_matches[0]
-                if visible_ordinal in ordinal_to_full_uuid:
-                    canonical_uuid = ordinal_to_full_uuid[visible_ordinal]
-                elif len(matched_prefix) > len(canonical_uuid):
+                if len(matched_prefix) > len(canonical_uuid):
                     canonical_uuid = matched_prefix
         env_entry = (
             _format_uuid_env_entry(canonical_uuid, original=uuid_str)
@@ -828,37 +867,44 @@ def _validate_and_probe_compile_gpus(
     resolved_all = _resolve_compile_gpus(compile_gpus, device)
     target_hw = _probe_target_hardware(device)
     has_external = any(spec.visible_ordinal is None for spec in resolved_all)
-    if has_external and target_hw.cuda_cores is None:
-        parent_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-        target_ord = _resolve_cuda_device_ordinal(device)
-        target_env = None
-        if parent_cvd is not None:
-            entries = [entry.strip() for entry in parent_cvd.split(",") if entry.strip()]
-            if target_ord < len(entries):
-                target_env = entries[target_ord]
-        else:
-            target_env = str(target_ord)
-        target_cores = _nvml_cuda_cores_for_device(target_hw.uuid, target_env)
-        if target_cores is not None:
-            target_hw = replace(target_hw, cuda_cores=target_cores)
     my_initial = set(_partition_compile_gpus(resolved_all, rank=rank, world_size=world_size))
     canonical_specs: list[_ResolvedCompileGpu] = []
     probed_all: list[_ProbedCompileGpu] = []
     seen_canonical_keys: set[str] = set()
-    for spec in resolved_all:
-        probed = _probe_compile_gpu(spec, need_memory=need_memory and spec in my_initial)
-        _validate_hardware_parity(
-            target_hw,
-            probed.hardware,
-            helper_label=spec.label,
-            require_optin_shared_mem=spec.visible_ordinal is not None,
-        )
-        canonical_spec = _canonicalize_resolved_spec(spec, probed.hardware.uuid)
-        if canonical_spec.dedup_key in seen_canonical_keys:
-            raise ValueError(f"duplicate compile GPU specification: {spec.label}")
-        seen_canonical_keys.add(canonical_spec.dedup_key)
-        canonical_specs.append(canonical_spec)
-        probed_all.append(replace(probed, spec=canonical_spec))
+    with _NvmlSession() as nvml_session:
+        if has_external and target_hw.cuda_cores is None:
+            parent_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+            target_ord = _resolve_cuda_device_ordinal(device)
+            target_env = None
+            if parent_cvd is not None:
+                entries = [entry.strip() for entry in parent_cvd.split(",") if entry.strip()]
+                if target_ord < len(entries):
+                    target_env = entries[target_ord]
+            else:
+                target_env = str(target_ord)
+            target_cores = _nvml_cuda_cores_for_device(
+                target_hw.uuid, target_env, nvml_session=nvml_session,
+            )
+            if target_cores is not None:
+                target_hw = replace(target_hw, cuda_cores=target_cores)
+        for spec in resolved_all:
+            probed = _probe_compile_gpu(
+                spec,
+                need_memory=need_memory and spec in my_initial,
+                nvml_session=nvml_session,
+            )
+            _validate_hardware_parity(
+                target_hw,
+                probed.hardware,
+                helper_label=spec.label,
+                require_optin_shared_mem=spec.visible_ordinal is not None,
+            )
+            canonical_spec = _canonicalize_resolved_spec(spec, probed.hardware.uuid)
+            if canonical_spec.dedup_key in seen_canonical_keys:
+                raise ValueError(f"duplicate compile GPU specification: {spec.label}")
+            seen_canonical_keys.add(canonical_spec.dedup_key)
+            canonical_specs.append(canonical_spec)
+            probed_all.append(replace(probed, spec=canonical_spec))
     resolved_canonical = tuple(canonical_specs)
     my_probed = tuple(probed_all[rank::world_size])
     return target_hw, resolved_canonical, my_probed

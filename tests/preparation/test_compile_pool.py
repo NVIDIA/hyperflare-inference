@@ -1088,7 +1088,7 @@ def test_external_helper_gpu_parity_and_worker_side_hardware_guard(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: _gpu_props(uuid="aaaa"))
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (90 << 30, 96 << 30))
-    monkeypatch.setattr(compile_pool, "_nvml_cuda_cores_for_device", lambda _uuid, _env: 24064)
+    monkeypatch.setattr(compile_pool, "_nvml_cuda_cores_for_device", lambda _uuid, _env, **_kw: 24064)
 
     mismatched_external = compile_pool._ProbedCompileGpu(
         spec=compile_pool._ResolvedCompileGpu("GPU-bbbb", "GPU-bbbb", None, "uuid:bbbb"),
@@ -1105,7 +1105,7 @@ def test_external_helper_gpu_parity_and_worker_side_hardware_guard(monkeypatch):
         free_bytes=95 << 30,
         total_bytes=96 << 30,
     )
-    monkeypatch.setattr(compile_pool, "_probe_external_gpu", lambda _spec: mismatched_external)
+    monkeypatch.setattr(compile_pool, "_probe_external_gpu", lambda _spec, **_kw: mismatched_external)
     with pytest.raises(ValueError, match="CUDA core count"):
         compile_pool.CompilePool("cuda:0", compile_gpus=("GPU-aaaa", "GPU-bbbb"), workers=2)
 
@@ -1671,7 +1671,7 @@ def test_external_integrated_gpu_memory_rules_and_worker_optin_shared_mem_guard(
             uuid="aaaa-1111",
         ),
     )
-    monkeypatch.setattr(compile_pool, "_nvml_cuda_cores_for_device", lambda _u, _e: 4096)
+    monkeypatch.setattr(compile_pool, "_nvml_cuda_cores_for_device", lambda _u, _e, **_kw: 4096)
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 96 << 30)
     monkeypatch.setattr(compile_pool, "cpu_workers", lambda requested=None: requested or 16)
     monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
@@ -1771,6 +1771,15 @@ def test_unindexed_cuda_uses_current_device_and_prefix_mask_dedups_full_uuid(mon
         (f"GPU-{full_u1}", None, f"uuid:{full_u1}"),
     ]
 
+    # Distinct masked external GPU sharing the same parent prefix as visible GPU 0 is NOT hijacked
+    # as visible ordinal 0 once full visible UUIDs are known.
+    full_u0_sibling = "aaaa-2222-3333-4444-555555555555"
+    resolved_sibling = compile_pool._resolve_compile_gpus((0, f"GPU-{full_u0_sibling}"), "cuda:0")
+    assert [(s.env_entry, s.visible_ordinal, s.dedup_key) for s in resolved_sibling] == [
+        (f"GPU-{full_u0}", 0, f"uuid:{full_u0}"),
+        (f"GPU-{full_u0_sibling}", None, f"uuid:{full_u0_sibling}"),
+    ]
+
     # Ordinal padding keys on full physical identity and upgrades mixed numeric+UUID slots to full UUIDs.
     spec_prefix = compile_pool._ResolvedCompileGpu("GPU-aaaa", "GPU-aaaa", 0, f"uuid:{full_u0}")
     spec_full = compile_pool._ResolvedCompileGpu(f"GPU-{full_u0}", f"GPU-{full_u0}", 0, f"uuid:{full_u0}")
@@ -1783,6 +1792,71 @@ def test_unindexed_cuda_uses_current_device_and_prefix_mask_dedups_full_uuid(mon
     assert compile_pool._worker_cuda_env(
         spec_ext1, logical_ordinal=1, padding_pool=(spec_num0, spec_ext1),
     ) == (f"GPU-{full_u0},GPU-{full_u1}", 1)
+
+
+def test_nvml_session_is_hoisted_honors_need_memory_false_and_formats_mig_uuids(monkeypatch):
+    import sys
+    from ignition.preparation import compile_pool
+
+    class FakeNotSupportedError(Exception):
+        pass
+
+    counts = {"init": 0, "shutdown": 0, "mem_info": 0, "integrated_probe": 0}
+    seen_uuid_lookups: list[str] = []
+
+    def fake_handle_by_uuid(uuid_str: str):
+        seen_uuid_lookups.append(uuid_str)
+        return uuid_str
+
+    fake_nvml = SimpleNamespace(
+        NotSupportedError=FakeNotSupportedError,
+        init_v2=lambda: counts.__setitem__("init", counts["init"] + 1),
+        shutdown=lambda: counts.__setitem__("shutdown", counts["shutdown"] + 1),
+        device_get_handle_by_uuid=fake_handle_by_uuid,
+        device_get_name=lambda _h: "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        device_get_cuda_compute_capability=lambda _h: (12, 0),
+        device_get_uuid=lambda h: h,
+        device_get_num_gpu_cores=lambda _h: 24064,
+        device_get_memory_info_v2=lambda _h: (
+            counts.__setitem__("mem_info", counts["mem_info"] + 1),
+            SimpleNamespace(total=96 << 30, free=95 << 30),
+        )[1],
+        device_get_pci_info_v3=lambda _h: SimpleNamespace(bus_id="0000:01:00.0"),
+    )
+    monkeypatch.setitem(sys.modules, "cuda", SimpleNamespace(bindings=SimpleNamespace(nvml=fake_nvml)))
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvml=fake_nvml))
+    monkeypatch.setitem(sys.modules, "cuda.bindings.nvml", fake_nvml)
+    monkeypatch.setattr(
+        compile_pool,
+        "_probe_external_integrated_memory",
+        lambda *_a, **_kw: (
+            counts.__setitem__("integrated_probe", counts["integrated_probe"] + 1),
+            (32 << 30, 24 << 30),
+        )[1],
+    )
+
+    # One hoisted init/shutdown across target + two external helpers, skipping memory & Windows probes
+    # when need_memory=False (e.g., already-admitted per_gpu_capacities).
+    monkeypatch.setattr(compile_pool, "os", SimpleNamespace(name="nt", environ={"CUDA_VISIBLE_DEVICES": "GPU-aaaa"}))
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: _gpu_props(uuid="aaaa"))
+
+    pool = compile_pool.CompilePool(
+        "cuda:0",
+        workers=2,
+        compile_gpus=("GPU-aaaa", "GPU-bbbb", "GPU-cccc"),
+        per_gpu_capacities=(0, 4, 4),
+    )
+    assert pool.workers == 2
+    assert counts["init"] == 1
+    assert counts["shutdown"] == 1
+    assert counts["mem_info"] == 0
+    assert counts["integrated_probe"] == 0
+
+    # _nvml_cuda_cores_for_device formats normalized MIG UUIDs via _format_uuid_env_entry.
+    seen_uuid_lookups.clear()
+    assert compile_pool._nvml_cuda_cores_for_device("mig-1234", None) == 24064
+    assert seen_uuid_lookups == ["MIG-1234"]
 
 
 def test_bind_compile_gpus_normalizes_range_grammar(monkeypatch):
