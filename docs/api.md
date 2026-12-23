@@ -738,7 +738,18 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   without overriding anchor priority
   ([exact endpoint capture](gpu-prefix-cache.md#exact-endpoint-capture));
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
-  thinking from other providers replays normally).
+  thinking from other providers replays normally); deferred tool loading honors
+  `defer_loading: true` on client tool declarations (requiring at least one
+  non-deferred tool), omits deferred schemas from the initial prompt until
+  referenced by `{"type": "tool_reference", "tool_name": "..."}` inside a
+  `tool_result` or `{"type": "tool_addition", "tool": {"type": "tool_reference",
+  "name": "..."}}` inside a `system` message (or explicitly selected by a named
+  `tool_choice`), renders activated schemas at the point of reference in the
+  active prompt encoder's format (native mid-conversation system tool blocks on
+  DeepSeek V4.1 and TMLv0, inline system or `<system>`/`<system-reminder>`
+  blocks on Jinja and DeepSeek V4), and activates their output parsing and
+  strict-schema grammars only once loaded. Non-custom hosted tool declarations
+  remain rejected with HTTP 400 (`unsupported_feature`).
 
 ## Responses storage, chaining, and WebSocket mode
 

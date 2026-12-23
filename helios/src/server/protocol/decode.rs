@@ -227,6 +227,30 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>> {
         })
         .collect()
 }
+fn anthropic_tool_result_parts(value: &Value) -> Result<Vec<Part>> {
+    if value.is_null() {
+        return Ok(vec![]);
+    }
+    if let Some(text) = value.as_str() {
+        return Ok(vec![Part::Text(text.into())]);
+    }
+    let blocks = value
+        .as_array()
+        .ok_or("content must be text or an array")?;
+    let mut parts = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if field(block, "type")? == "tool_reference" {
+            let name = field(block, "tool_name")?;
+            if name.is_empty() {
+                return Err("tool_reference tool_name must be nonempty".into());
+            }
+            parts.push(Part::ToolReference(name.to_owned()));
+        } else {
+            parts.extend(plain_parts(&json!([block]), Protocol::Messages)?);
+        }
+    }
+    Ok(parts)
+}
 fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<Vec<Message>> {
     let mut messages = vec![];
     if present(body, "system") {
@@ -260,9 +284,31 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
                     "tool_result" => vec![Part::ToolResult {
                         id: Some(field(block, "tool_use_id")?.into()),
                         name: None,
-                        content: plain_parts(&block["content"], Protocol::Messages)?,
+                        content: anthropic_tool_result_parts(&block["content"])?,
                         is_error: flag(block, "is_error", false)?,
                     }],
+                    "tool_addition" => {
+                        if role != Role::System {
+                            return Err(
+                                "tool_addition blocks are only allowed in system messages".into(),
+                            );
+                        }
+                        let tool = &block["tool"];
+                        if field(tool, "type")? != "tool_reference" {
+                            return Err(
+                                "tool_addition.tool must have type tool_reference".into(),
+                            );
+                        }
+                        let name = if present(tool, "name") {
+                            field(tool, "name")?
+                        } else {
+                            field(tool, "tool_name")?
+                        };
+                        if name.is_empty() {
+                            return Err("tool_addition tool name must be nonempty".into());
+                        }
+                        vec![Part::ToolReference(name.to_owned())]
+                    }
                     _ => plain_parts(&json!([block]), Protocol::Messages)?,
                 });
                 if role == Role::User
@@ -280,10 +326,17 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
             parts = plain_parts(&v["content"], Protocol::Messages)?;
         }
         if role == Role::System {
-            if parts.iter().any(|part| !matches!(part, Part::Text(_))) {
-                return Err("system messages require text content".into());
+            if parts
+                .iter()
+                .any(|part| !matches!(part, Part::Text(_) | Part::ToolReference(_)))
+            {
+                return Err("system messages require text or tool_addition content".into());
             }
-            parts.retain(|part| matches!(part, Part::Text(text) if !text.is_empty()));
+            parts.retain(|part| match part {
+                Part::Text(text) => !text.is_empty(),
+                Part::ToolReference(_) => true,
+                _ => false,
+            });
             if parts.is_empty() {
                 continue;
             }
@@ -436,6 +489,11 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
         v
     };
     let strict = flag(definition, "strict", false)?;
+    let defer_loading = if protocol == Protocol::Messages {
+        flag(definition, "defer_loading", false)?
+    } else {
+        false
+    };
     if strict && custom {
         return Err(unsupported(
             "strict tool schemas are not supported on Responses custom tools",
@@ -487,6 +545,7 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
         parameters,
         raw_parameters: None,
         declared_parameters: custom || declared.is_some(),
+        defer_loading,
         strict,
         custom,
         grammar,
@@ -4933,5 +4992,504 @@ SOURCE: /[\s\S]+/
         assert!(!with_obj.rendered_prompt.contains("<schema>"));
         assert!(with_obj.rendered_prompt.contains("Return the final answer as a JSON value"));
         assert!(with_obj.prompt.grammar.is_some());
+    }
+
+    #[test]
+    fn messages_deferred_tool_loading_validates_declarations_references_and_hosted_tools() {
+        let search = json!({
+            "name": "tool_search",
+            "description": "Search available tools",
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}
+        });
+        let weather = json!({
+            "type": "custom",
+            "name": "get_weather",
+            "description": "Get weather for a city",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+            "defer_loading": true
+        });
+
+        // Valid deferred tool declaration + tool_reference inside tool_result.
+        let decoded = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "messages": [
+                    {"role": "user", "content": "Weather in NYC?"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {"query": "weather"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                            {"type": "text", "text": "Matched:"},
+                            {"type": "tool_reference", "tool_name": "get_weather"}
+                        ]}
+                    ]}
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(!decoded.request.tools[0].defer_loading);
+        assert!(decoded.request.tools[1].defer_loading);
+        assert!(decoded.request.activated_deferred_tools().contains("get_weather"));
+
+        // Valid tool_addition inside a system message.
+        let added = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "messages": [
+                    {"role": "user", "content": "Weather in NYC?"},
+                    {"role": "system", "content": [
+                        {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "get_weather"}}
+                    ]}
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(added.request.activated_deferred_tools().contains("get_weather"));
+
+        // Reject all-deferred tools.
+        let all_deferred = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 16,
+                "tools": [weather],
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+            false,
+        );
+        assert!(all_deferred.is_err());
+
+        // Reject non-boolean defer_loading.
+        let bad_flag = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 16,
+                "tools": [search, {"name": "get_weather", "input_schema": {"type": "object"}, "defer_loading": "yes"}],
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+            false,
+        );
+        assert!(bad_flag.is_err());
+
+        // Reject tool_reference referencing an undeclared tool.
+        let unknown_ref = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                            {"type": "tool_reference", "tool_name": "nonexistent_tool"}
+                        ]}
+                    ]}
+                ]
+            }),
+            false,
+        );
+        assert!(unknown_ref.is_err());
+
+        // Reject tool_reference directly in a user message outside tool_result.
+        let bare_ref = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "tool_reference", "tool_name": "get_weather"}
+                    ]}
+                ]
+            }),
+            false,
+        );
+        assert!(bare_ref.is_err());
+
+        // Reject tool_addition outside a system message.
+        let user_addition = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "get_weather"}}
+                    ]}
+                ]
+            }),
+            false,
+        );
+        assert!(user_addition.is_err());
+
+        // Non-custom hosted tool declarations stay fail-closed with unsupported_feature.
+        for hosted in [
+            json!({"type": "web_search_20250305", "name": "web_search"}),
+            json!({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}),
+        ] {
+            let err = decode(
+                Protocol::Messages,
+                json!({
+                    "max_tokens": 16,
+                    "tools": [search, hosted],
+                    "messages": [{"role": "user", "content": "Hi"}]
+                }),
+                false,
+            )
+            .err()
+            .expect("expected hosted tool rejection");
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected unsupported_feature for hosted tool, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_deferred_tool_loading_omits_upfront_and_activates_on_reference_across_encoders() {
+        use crate::frontend::{PromptEncoder, TemplateEncoding};
+
+        let search = json!({
+            "name": "tool_search",
+            "description": "Search deferred tools",
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}
+        });
+        let weather = json!({
+            "name": "get_weather",
+            "description": "Fetch weather forecast for a location",
+            "input_schema": {
+                "type": "object",
+                "properties": {"location": {"type": "string"}},
+                "required": ["location"],
+                "additionalProperties": false
+            },
+            "defer_loading": true
+        });
+        let read_file = json!({
+            "name": "read_file",
+            "description": "Read file contents from disk",
+            "input_schema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "defer_loading": true
+        });
+
+        let jinja_inline = "{%- if tools is defined and tools -%}<tools>{{ tools | tojson }}</tools>{%- endif -%}{%- for m in messages -%}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{%- mark -%}{%- endfor -%}<assistant>";
+        let jinja_no_inline = "{%- if messages and messages[0].role == 'system' -%}<system>{{ messages[0].content }}</system>{%- mark -%}{%- endif -%}{%- if tools is defined and tools -%}<tools>{{ tools | tojson }}</tools>{%- endif -%}{%- for m in messages -%}{%- if m.role != 'system' -%}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{%- mark -%}{%- endif -%}{%- endfor -%}<assistant>";
+
+        let encoders = [
+            ("deepseek_v41", native(PromptEncoder::DeepseekV41)),
+            ("deepseek_v4", native(PromptEncoder::DeepseekV4)),
+            (
+                "jinja_inline",
+                renderer(PromptEncoder::Jinja, Some(jinja_inline), TemplateEncoding::Text),
+            ),
+            (
+                "jinja_no_inline",
+                renderer(PromptEncoder::Jinja, Some(jinja_no_inline), TemplateEncoding::Text),
+            ),
+        ];
+
+        for (label, (frontend, compiler, config)) in &encoders {
+            let prepare = |body: Value| {
+                let decoded = decode(Protocol::Messages, body, false).unwrap();
+                crate::server::request::prepare_inference(
+                    frontend,
+                    None,
+                    compiler,
+                    config,
+                    &decoded.request,
+                    0,
+                    false,
+                )
+                .unwrap()
+            };
+
+            // Baseline with only the non-deferred search tool.
+            let only_search = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search],
+                "messages": [{"role": "user", "content": "Weather in Boston?"}]
+            }));
+
+            // Adding deferred tools must NOT increase initial prompt tokens or leak their schemas.
+            let with_deferred = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search, weather, read_file],
+                "messages": [{"role": "user", "content": "Weather in Boston?"}]
+            }));
+            assert_eq!(
+                with_deferred.prompt.tokens.len(),
+                only_search.prompt.tokens.len(),
+                "{label}: deferred tools should not add upfront prompt tokens"
+            );
+            assert!(
+                !with_deferred.rendered_prompt.contains("get_weather"),
+                "{label}: deferred tool schema leaked into initial prompt"
+            );
+            assert!(
+                !with_deferred.rendered_prompt.contains("read_file"),
+                "{label}: deferred tool schema leaked into initial prompt"
+            );
+            let upfront_tool_names: Vec<&str> = with_deferred
+                .output
+                .as_ref()
+                .unwrap()
+                .content
+                .tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(upfront_tool_names, vec!["tool_search"], "{label}");
+
+            // Turn 2: tool_reference inside tool_result activates get_weather at that position.
+            let turn2 = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search, weather, read_file],
+                "messages": [
+                    {"role": "user", "content": "Weather in Boston?"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {"query": "weather"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                            {"type": "tool_reference", "tool_name": "get_weather"}
+                        ]}
+                    ]}
+                ]
+            }));
+            assert!(
+                turn2.rendered_prompt.contains("get_weather"),
+                "{label}: activated tool should appear in prompt"
+            );
+            assert!(
+                turn2.rendered_prompt.contains("Fetch weather forecast for a location"),
+                "{label}: activated tool schema description should appear in prompt"
+            );
+            assert!(
+                !turn2.rendered_prompt.contains("read_file"),
+                "{label}: unreferenced deferred tool should remain omitted"
+            );
+            if *label == "deepseek_v41" {
+                assert!(
+                    turn2.rendered_prompt.contains("### Updated Tool Schemas"),
+                    "DeepSeek V4.1 should render native Updated Tool Schemas section"
+                );
+            }
+            if *label == "jinja_no_inline" {
+                assert!(
+                    turn2.rendered_prompt.contains("<system>### Updated Tool Schemas"),
+                    "Jinja without inline system support should wrap schema update in <system>"
+                );
+            }
+            let turn2_tools: Vec<&str> = turn2
+                .output
+                .as_ref()
+                .unwrap()
+                .content
+                .tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(turn2_tools, vec!["tool_search", "get_weather"], "{label}");
+
+            // Turn 3: referencing a second deferred tool keeps Turn 2's prefix intact.
+            let turn3 = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search, weather, read_file],
+                "messages": [
+                    {"role": "user", "content": "Weather in Boston?"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {"query": "weather"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                            {"type": "tool_reference", "tool_name": "get_weather"}
+                        ]}
+                    ]},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_2", "name": "tool_search", "input": {"query": "read"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_2", "content": [
+                            {"type": "tool_reference", "tool_name": "read_file"}
+                        ]}
+                    ]}
+                ]
+            }));
+            assert!(turn3.rendered_prompt.contains("read_file"), "{label}");
+            let turn3_tools: Vec<&str> = turn3
+                .output
+                .as_ref()
+                .unwrap()
+                .content
+                .tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(
+                turn3_tools,
+                vec!["tool_search", "get_weather", "read_file"],
+                "{label}"
+            );
+            // Prefix before the generation prompt on Turn 2 stays identical in Turn 3.
+            let weather_pos_2 = turn2.rendered_prompt.find("Fetch weather forecast for a location").unwrap();
+            let weather_pos_3 = turn3.rendered_prompt.find("Fetch weather forecast for a location").unwrap();
+            assert_eq!(
+                &turn2.rendered_prompt[..weather_pos_2],
+                &turn3.rendered_prompt[..weather_pos_3],
+                "{label}: prompt prefix must stay stable across deferred tool turns"
+            );
+
+            // tool_addition inside a system message also activates the deferred tool.
+            let via_addition = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search, weather, read_file],
+                "messages": [
+                    {"role": "user", "content": "Weather in Boston?"},
+                    {"role": "system", "content": [
+                        {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "get_weather"}}
+                    ]}
+                ]
+            }));
+            assert!(via_addition.rendered_prompt.contains("Fetch weather forecast for a location"), "{label}");
+            assert!(!via_addition.rendered_prompt.contains("read_file"), "{label}");
+
+            // Named tool_choice forces a deferred tool into the prompt and active tools.
+            let forced_deferred = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search, weather, read_file],
+                "tool_choice": {"type": "tool", "name": "get_weather"},
+                "messages": [{"role": "user", "content": "Weather in Boston?"}]
+            }));
+            assert!(forced_deferred.rendered_prompt.contains("get_weather"), "{label}");
+            assert!(!forced_deferred.rendered_prompt.contains("tool_search"), "{label}");
+            let forced_tools: Vec<&str> = forced_deferred
+                .output
+                .as_ref()
+                .unwrap()
+                .content
+                .tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(forced_tools, vec!["get_weather"], "{label}");
+
+            // tool_choice: none with tool_reference in history omits schemas and disables tools.
+            let choice_none = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "tool_choice": {"type": "none"},
+                "messages": [
+                    {"role": "user", "content": "Weather in Boston?"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {"query": "weather"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                            {"type": "tool_reference", "tool_name": "get_weather"}
+                        ]}
+                    ]}
+                ]
+            }));
+            assert!(!choice_none.rendered_prompt.contains("Fetch weather forecast for a location"), "{label}");
+            assert!(choice_none.output.as_ref().unwrap().content.tools.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn messages_deferred_strict_tool_compiles_grammar_only_after_activation() {
+        use crate::frontend::PromptEncoder;
+
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+        let search = json!({
+            "name": "tool_search",
+            "description": "Search deferred tools",
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}
+        });
+        let strict_weather = json!({
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "strict": true,
+            "defer_loading": true,
+            "input_schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+                "additionalProperties": false
+            }
+        });
+
+        let before = {
+            let decoded = decode(
+                Protocol::Messages,
+                json!({
+                    "max_tokens": 16,
+                    "tools": [search, strict_weather],
+                    "messages": [{"role": "user", "content": "Weather?"}]
+                }),
+                false,
+            )
+            .unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+        assert!(
+            before.prompt.grammar.is_none(),
+            "unactivated deferred strict tool must not compile an active generation grammar"
+        );
+
+        let after = {
+            let decoded = decode(
+                Protocol::Messages,
+                json!({
+                    "max_tokens": 16,
+                    "tools": [search, strict_weather],
+                    "messages": [
+                        {"role": "user", "content": "Weather?"},
+                        {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {"query": "weather"}}
+                        ]},
+                        {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                                {"type": "tool_reference", "tool_name": "get_weather"}
+                            ]}
+                        ]}
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+        assert!(
+            after.prompt.grammar.is_some(),
+            "activated deferred strict tool must compile its generation grammar"
+        );
     }
 }

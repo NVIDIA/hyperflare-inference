@@ -1829,6 +1829,10 @@ fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::P
                 hash_part_for_prefix(hasher, nested);
             }
         }
+        inference::Part::ToolReference(name) => {
+            7u8.hash(hasher);
+            name.hash(hasher);
+        }
     }
 }
 
@@ -1908,6 +1912,7 @@ fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
         tool.name.hash(&mut head);
         tool.namespace.hash(&mut head);
         tool.description.hash(&mut head);
+        tool.defer_loading.hash(&mut head);
         tool.strict.hash(&mut head);
         match &tool.raw_parameters {
             Some(raw) => {
@@ -2026,6 +2031,7 @@ mod chat_prefix_cache_tests {
             parameters: serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
             raw_parameters: None,
             declared_parameters: true,
+            defer_loading: false,
             strict: false,
             custom: false,
             grammar: None,
