@@ -104,6 +104,14 @@ struct Estimates {
     embedding_cache_bytes: Option<u64>,
 }
 
+enum PlanCoreTarget {
+    Local(std::path::PathBuf, Option<Entry>),
+    Remote {
+        source: String,
+        hub_options: flare::options::HubOptions,
+    },
+}
+
 pub fn run(
     mut args: Run,
     config: &Configuration,
@@ -115,7 +123,7 @@ pub fn run(
     }
     let mut progress = StartupProgress::silent();
     let plan = match try_local_core(&args, &mut progress)? {
-        Some((root, lease)) => {
+        PlanCoreTarget::Local(root, lease) => {
             crate::apply_catalog_config(&root, &mut args, config, &mut progress)?;
             let (selection, _, topology) = trust::build_capability_selection(&args);
             resolve(
@@ -128,7 +136,10 @@ pub fn run(
                 topology.as_ref(),
             )?
         }
-        None => {
+        PlanCoreTarget::Remote {
+            source,
+            hub_options,
+        } => {
             if args.verify_weights {
                 return Err(
                     "--verify-weights requires a local or cached core; remote planning reads signed metadata only"
@@ -138,9 +149,7 @@ pub fn run(
             if args.hub.tensor_parallel.len() > 1 {
                 return Err("select one tensor-parallel size for a run".into());
             }
-            let core = args.core.as_ref().ok_or("rank zero requires a core")?;
-            let source = core.to_str().ok_or("repository must be UTF-8")?.to_owned();
-            let fetched = crate::hub::remote_metadata(&source, &args)?;
+            let fetched = crate::hub::remote_metadata(&source, &hub_options, args.gpus.len())?;
             let resolved = resolve_remote_identity(&fetched, &args)?;
             let catalog = VerifiedCore::authenticate_metadata_catalog(
                 &fetched.manifest,
@@ -181,10 +190,7 @@ pub fn run(
     Ok(())
 }
 
-fn try_local_core(
-    args: &Run,
-    progress: &mut StartupProgress,
-) -> Result<Option<(std::path::PathBuf, Option<Entry>)>> {
+fn try_local_core(args: &Run, progress: &mut StartupProgress) -> Result<PlanCoreTarget> {
     let core = args.core.as_ref().ok_or("rank zero requires a core")?;
     if crate::hub::is_repository(core) && !args.hub.offline {
         let text = core.to_str().ok_or("repository must be UTF-8")?;
@@ -206,23 +212,30 @@ fn try_local_core(
                 let root = entry.directory().canonicalize().map_err(|e| {
                     format!("cannot access core {}: {e}", entry.directory().display())
                 })?;
-                return Ok(Some((root, Some(entry))));
+                return Ok(PlanCoreTarget::Local(root, Some(entry)));
             }
         }
-        return match crate::hub::cached_for_plan(text, args) {
+        // Resolve hardware options once and reuse them if the cache lookup misses.
+        let hub_options = crate::hub::resolve_hardware(text, &args.hub, args.gpus.len())?;
+        return match crate::hub::cached_for_plan(text, &hub_options, args) {
             Ok(entry) => {
                 let root = entry.directory().canonicalize().map_err(|e| {
                     format!("cannot access core {}: {e}", entry.directory().display())
                 })?;
-                Ok(Some((root, Some(entry))))
+                Ok(PlanCoreTarget::Local(root, Some(entry)))
             }
-            Err(error) if error.is::<flare::hub::MissingCachedSource>() => Ok(None),
+            Err(error) if error.is::<flare::hub::MissingCachedSource>() => {
+                Ok(PlanCoreTarget::Remote {
+                    source: text.to_owned(),
+                    hub_options,
+                })
+            }
             Err(error) => Err(error),
         };
     }
     let (root, _, lease) =
         crate::resolve_core_path(args, crate::CoreSource::Installed, progress)?;
-    Ok(Some((root, lease)))
+    Ok(PlanCoreTarget::Local(root, lease))
 }
 
 fn resolve_remote_identity(
@@ -260,20 +273,19 @@ fn resolve_remote(
         catalog,
         &fetched.locations,
         Some(&fetched.primary_tensors),
-        args.deployment.as_deref(),
-        tensor_parallel,
-        (!pinned).then_some(&selection),
-        args.rank.filter(|&rank| rank != 0 || args.prestaged),
+        flare_helios::runtime_core::MetadataSelection {
+            deployment_id: args.deployment.as_deref(),
+            tensor_parallel,
+            capability_selection: (!pinned).then_some(&selection),
+            rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
+        },
     )?;
     let identity = core.identity()?;
     if identity.cluster.is_some() {
         return Err(MULTI_HOST.into());
     }
-    let (download_bytes, download_files) = core.download_closure(
-        fetched.primary_size,
-        &fetched.filename,
-        &fetched.sibling_sizes,
-    )?;
+    let companions = core.required_companions()?;
+    let (download_bytes, download_files) = fetched.download_closure(&companions)?;
     let source = Source::remote(
         fetched,
         &core.publisher().name,
@@ -1847,9 +1859,15 @@ mod tests {
             .to_string();
         assert!(err.contains("--filename"), "{err}");
 
-        // Uncached Hub repository with valid flags returns Ok(None) without creating cache root.
+        // Uncached Hub repository with valid flags returns PlanCoreTarget::Remote without
+        // creating cache root, carrying resolved HubOptions for reuse by remote_metadata.
         let uncached_args = online_arguments(Path::new("org/uncached-valid@gb202"), &[]);
-        assert!(try_local_core(&uncached_args, &mut progress).unwrap().is_none());
+        match try_local_core(&uncached_args, &mut progress).unwrap() {
+            PlanCoreTarget::Remote { source, .. } => {
+                assert_eq!(source, "org/uncached-valid@gb202");
+            }
+            PlanCoreTarget::Local(..) => panic!("expected remote fallback for uncached Hub repo"),
+        }
         assert!(!dir.join("cache").exists());
 
         // --offline on an uncached Hub repository must fail immediately without remote fallback.

@@ -27,7 +27,7 @@ pub fn run_download(args: crate::cli::Download) -> Result<()> {
     Ok(())
 }
 
-fn resolve_hardware(
+pub fn resolve_hardware(
     source: &str,
     options: &HubOptions,
     gpu_count: usize,
@@ -72,16 +72,16 @@ pub fn cached(source: &str, args: &crate::cli::Run) -> Result<flare_helios::core
     )
 }
 
-/// Resolve a bound cache entry for `flare plan` without downloading a core, while preserving
-/// `args.hub.offline` for publisher identity lookups.
+/// Resolve a bound cache entry for `flare plan` without downloading a core, reusing
+/// pre-resolved hardware options while preserving `options.offline` for publisher lookups.
 pub fn cached_for_plan(
     source: &str,
+    options: &flare::options::HubOptions,
     args: &crate::cli::Run,
 ) -> Result<flare_helios::core::cache::Entry> {
-    let options = resolve_hardware(source, &args.hub, args.gpus.len())?;
     flare::hub::cached_entry(
         source,
-        &options,
+        options,
         args.gpus.len(),
         &args.publisher_keys,
         args.trust_store.as_deref(),
@@ -89,13 +89,14 @@ pub fn cached_for_plan(
     )
 }
 
-/// Fetch only signed primary metadata for a Hugging Face repository via HTTP Range requests.
+/// Fetch only signed primary metadata for a Hugging Face repository via HTTP Range requests,
+/// reusing pre-resolved hardware options.
 pub fn remote_metadata(
     source: &str,
-    args: &crate::cli::Run,
+    options: &flare::options::HubOptions,
+    gpu_count: usize,
 ) -> Result<flare::hub::RemoteCoreMetadata> {
-    let options = resolve_hardware(source, &args.hub, args.gpus.len())?;
-    flare::hub::fetch_remote_metadata(source, &options, args.gpus.len())
+    flare::hub::fetch_remote_metadata(source, options, gpu_count)
 }
 
 pub fn download(

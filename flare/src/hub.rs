@@ -45,11 +45,6 @@ impl std::fmt::Display for MissingCachedSource {
 
 impl std::error::Error for MissingCachedSource {}
 
-/// Validate a `--filename` value before performing cache or network work.
-pub fn validate_requested_filename(filename: &str) -> Result<String> {
-    choose_file([], Some(filename))
-}
-
 /// Acquisition cannot verify the core until a matching public profile is supplied.
 #[derive(Debug)]
 pub struct PublisherKeyRequired {

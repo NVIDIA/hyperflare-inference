@@ -12,7 +12,11 @@ use flare_helios::core::{
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::options::HubOptions;
 
@@ -21,6 +25,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 const API_RESPONSE_LIMIT: u64 = 16 << 20;
 const INITIAL_RANGE_BYTES: u64 = 64 << 10;
+const LEGACY_HEADER_INSPECT_LIMIT: u64 = 256 << 10;
 const COALESCE_GAP_BYTES: u64 = 16 << 10;
 const MAX_REDIRECTS: usize = 6;
 const MAX_SHORT_RANGE_CHUNKS: usize = 64;
@@ -29,6 +34,8 @@ const MAX_TOTAL_METADATA_BYTES: u64 = (schema::MAX_ENVELOPE as u64) + (schema::M
 
 /// Authenticated-ready metadata slices fetched via HTTP Range without downloading bulk weights.
 pub struct RemoteCoreMetadata {
+    endpoint: String,
+    token: Option<String>,
     pub repository: String,
     pub revision: String,
     pub commit: String,
@@ -49,6 +56,146 @@ impl RemoteCoreMetadata {
     pub fn body_store(&self) -> Option<Arc<dyn BodyStore>> {
         self.body_store.clone()
     }
+
+    /// Resolve exact full-file download bytes and file count for the primary container plus all
+    /// required same-repository and external-repository companion files.
+    ///
+    /// Fails closed when any required companion is absent from its revision listing, when an
+    /// external repository revision cannot be fetched, or when an external commit mismatches.
+    pub fn download_closure(
+        &self,
+        companions: &[flare_helios::runtime_core::CompanionFile],
+    ) -> Result<(u64, usize)> {
+        let prefix = self
+            .filename
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir);
+        let mut total_bytes = self.primary_size;
+        let mut file_count = 1usize;
+        let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+        seen.insert((
+            self.repository.clone(),
+            self.commit.to_ascii_lowercase(),
+            self.filename.clone(),
+        ));
+        let mut external_siblings: BTreeMap<(String, String), BTreeMap<String, u64>> =
+            BTreeMap::new();
+        let mut client: Option<RangeClient<'_>> = None;
+
+        for companion in companions {
+            super::validate_relative(&companion.relative)?;
+            let (target_repo, target_commit, remote_path, bytes) = match &companion
+                .external_repository
+            {
+                None => {
+                    let repo_path = if prefix.is_empty() {
+                        companion.relative.clone()
+                    } else {
+                        format!("{prefix}/{}", companion.relative)
+                    };
+                    let bytes = self
+                        .sibling_sizes
+                        .get(&repo_path)
+                        .copied()
+                        .ok_or_else(|| {
+                            format!(
+                                "remote revision is missing companion file {repo_path:?} required by the selected deployment"
+                            )
+                        })?;
+                    (
+                        self.repository.clone(),
+                        self.commit.to_ascii_lowercase(),
+                        repo_path,
+                        bytes,
+                    )
+                }
+                Some((ext_repo, ext_commit)) => {
+                    super::validate_commit(ext_commit)?;
+                    let target_repo = if ext_repo.is_empty() {
+                        self.repository.as_str()
+                    } else {
+                        if !schema::is_valid_repository_id(ext_repo) {
+                            return Err(format!(
+                                "invalid external repository identifier {ext_repo:?}"
+                            )
+                            .into());
+                        }
+                        ext_repo.as_str()
+                    };
+                    let normalized_commit = ext_commit.to_ascii_lowercase();
+                    let bytes = if target_repo == self.repository
+                        && normalized_commit == self.commit.to_ascii_lowercase()
+                    {
+                        self.sibling_sizes
+                            .get(&companion.relative)
+                            .copied()
+                            .ok_or_else(|| {
+                                format!(
+                                    "remote revision is missing companion file {:?} required by the selected deployment",
+                                    companion.relative
+                                )
+                            })?
+                    } else {
+                        let key = (target_repo.to_owned(), normalized_commit.clone());
+                        if !external_siblings.contains_key(&key) {
+                            let http = client.get_or_insert_with(|| {
+                                RangeClient::new(&self.endpoint, self.token.as_deref())
+                            });
+                            let info = match http.get_revision_json(target_repo, ext_commit)? {
+                                Ok(info) => info,
+                                Err(status) => {
+                                    return Err(
+                                        http_status_error(target_repo, ext_commit, status).into()
+                                    );
+                                }
+                            };
+                            super::validate_commit(&info.sha)?;
+                            if !info.sha.eq_ignore_ascii_case(ext_commit) {
+                                return Err(format!(
+                                    "external repository {target_repo}@{ext_commit} resolved to unexpected commit {}",
+                                    info.sha
+                                )
+                                .into());
+                            }
+                            external_siblings.insert(key.clone(), sibling_sizes_from_info(&info));
+                        }
+                        external_siblings[&key]
+                            .get(&companion.relative)
+                            .copied()
+                            .ok_or_else(|| {
+                                format!(
+                                    "remote external repository {target_repo}@{ext_commit} is missing companion file {:?} required by the selected deployment",
+                                    companion.relative
+                                )
+                            })?
+                    };
+                    (
+                        target_repo.to_owned(),
+                        normalized_commit,
+                        companion.relative.clone(),
+                        bytes,
+                    )
+                }
+            };
+            if seen.insert((target_repo, target_commit, remote_path)) {
+                file_count += 1;
+                total_bytes = total_bytes
+                    .checked_add(bytes)
+                    .ok_or("download closure size overflow")?;
+            }
+        }
+        Ok((total_bytes, file_count))
+    }
+}
+
+fn sibling_sizes_from_info(info: &RevisionResponse) -> BTreeMap<String, u64> {
+    let mut sibling_sizes = BTreeMap::new();
+    for sibling in &info.siblings {
+        if let Some(size) = sibling.lfs.as_ref().map(|lfs| lfs.size).or(sibling.size) {
+            sibling_sizes.insert(sibling.rfilename.clone(), size);
+        }
+    }
+    sibling_sizes
 }
 
 #[derive(Deserialize)]
@@ -100,6 +247,9 @@ pub fn fetch_remote_metadata_at(
     requested_filename: Option<&str>,
     token: Option<&str>,
 ) -> Result<RemoteCoreMetadata> {
+    if !schema::is_valid_repository_id(repo_id) {
+        return Err("expected a Hugging Face repository as ORG/NAME".into());
+    }
     super::validate_relative(revision)?;
     if let Some(filename) = requested_filename {
         super::choose_file([], Some(filename))?;
@@ -111,12 +261,7 @@ pub fn fetch_remote_metadata_at(
         client.fetch_revision_info(repo_id, revision, fallback_max_tp)?;
     super::validate_commit(&info.sha)?;
 
-    let mut sibling_sizes = BTreeMap::new();
-    for sibling in &info.siblings {
-        if let Some(size) = sibling.lfs.as_ref().map(|lfs| lfs.size).or(sibling.size) {
-            sibling_sizes.insert(sibling.rfilename.clone(), size);
-        }
-    }
+    let sibling_sizes = sibling_sizes_from_info(&info);
     let filename = super::choose_file(
         info.siblings.into_iter().map(|s| s.rfilename),
         requested_filename,
@@ -155,6 +300,11 @@ pub fn fetch_remote_metadata_at(
     let data_start_usize = usize::try_from(data_start)
         .map_err(|_| "remote core header exceeds addressable memory")?;
     if header_len % container::ALIGNMENT != container::ALIGNMENT - 8 {
+        if (initial_buf.len() as u64) < data_start && data_start <= LEGACY_HEADER_INSPECT_LIMIT {
+            let missing_start = initial_buf.len() as u64;
+            let (rest, _) = client.get_range_exact(&resolve_url, missing_start, data_start - 1)?;
+            initial_buf.extend_from_slice(&rest);
+        }
         if let Some(header_slice) = initial_buf.get(8..data_start_usize)
             && let Some(err) = non_payload_format_error(header_slice)
         {
@@ -268,6 +418,8 @@ pub fn fetch_remote_metadata_at(
     };
 
     Ok(RemoteCoreMetadata {
+        endpoint: endpoint.to_owned(),
+        token: token.map(str::to_owned),
         repository: repo_id.to_owned(),
         revision: resolved_revision,
         commit: info.sha,
@@ -435,38 +587,58 @@ impl<'a> RangeClient<'a> {
         repo_id: &str,
         revision: &str,
     ) -> Result<std::result::Result<RevisionResponse, u16>> {
-        let url = format!(
+        let original_url = format!(
             "{}/api/models/{repo_id}/revision/{}?blobs=true",
             self.endpoint,
             encode_segment(revision)
         );
-        let mut req = self
-            .agent
-            .get(&url)
-            .header("User-Agent", "flare")
-            .header("Accept", "application/json");
-        if let Some(token) = self.token {
-            req = req.header("Authorization", &format!("Bearer {token}"));
-        }
-        let mut response = req
-            .call()
-            .map_err(|e| format!("failed to contact Hugging Face for {repo_id}@{revision}: {e}"))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Ok(Err(status));
-        }
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(API_RESPONSE_LIMIT)
-            .read_to_vec()
-            .map_err(|e| {
-                format!("failed to read revision metadata for {repo_id}@{revision}: {e}")
+        let mut current = original_url.clone();
+        for _ in 0..=MAX_REDIRECTS {
+            let mut req = self
+                .agent
+                .get(&current)
+                .header("User-Agent", "flare")
+                .header("Accept", "application/json");
+            if let Some(token) = self.token
+                && super::authenticated_redirect(&original_url, &current)
+            {
+                req = req.header("Authorization", &format!("Bearer {token}"));
+            }
+            let mut response = req.call().map_err(|e| {
+                format!("failed to contact Hugging Face for {repo_id}@{revision}: {e}")
             })?;
-        let parsed: RevisionResponse = serde_json::from_slice(&body).map_err(|e| {
-            format!("invalid Hugging Face revision response for {repo_id}@{revision}: {e}")
-        })?;
-        Ok(Ok(parsed))
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 307 | 308) {
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or("remote server sent a redirect without a Location header")?;
+                let next = super::redirect_target(&current, location)
+                    .ok_or("remote server redirected to an unsupported target")?;
+                if !super::authenticated_redirect(&original_url, &next) {
+                    return Err("remote Hub API redirected to a different origin".into());
+                }
+                current = next;
+                continue;
+            }
+            if status != 200 {
+                return Ok(Err(status));
+            }
+            let body = response
+                .body_mut()
+                .with_config()
+                .limit(API_RESPONSE_LIMIT)
+                .read_to_vec()
+                .map_err(|e| {
+                    format!("failed to read revision metadata for {repo_id}@{revision}: {e}")
+                })?;
+            let parsed: RevisionResponse = serde_json::from_slice(&body).map_err(|e| {
+                format!("invalid Hugging Face revision response for {repo_id}@{revision}: {e}")
+            })?;
+            return Ok(Ok(parsed));
+        }
+        Err(format!("too many HTTP redirects while querying {repo_id}@{revision}").into())
     }
 
     /// Fetch the exact inclusive byte range `[start, end]`, continuing across RFC 9110 short
@@ -537,11 +709,30 @@ impl<'a> RangeClient<'a> {
         if expected_max > MAX_TOTAL_METADATA_BYTES {
             return Err("requested HTTP Range exceeds metadata safety limit".into());
         }
-        let mut current = self
-            .resolved_urls
-            .get(original_url)
-            .cloned()
-            .unwrap_or_else(|| original_url.to_owned());
+        if let Some(cached) = self.resolved_urls.get(original_url).cloned() {
+            match self.get_range_from(original_url, &cached, start, end, true)? {
+                Some(result) => return Ok(result),
+                None => {
+                    // Presigned redirect URL expired; evict and re-resolve once from origin.
+                    self.resolved_urls.remove(original_url);
+                }
+            }
+        }
+        match self.get_range_from(original_url, original_url, start, end, false)? {
+            Some(result) => Ok(result),
+            None => Err(format!("HTTP Range request failed for {original_url}").into()),
+        }
+    }
+
+    fn get_range_from(
+        &mut self,
+        original_url: &str,
+        initial_url: &str,
+        start: u64,
+        end: u64,
+        allow_expired_redirect_refresh: bool,
+    ) -> Result<Option<(Vec<u8>, Option<u64>)>> {
+        let mut current = initial_url.to_owned();
         let range_header = format!("bytes={start}-{end}");
 
         for _ in 0..=MAX_REDIRECTS {
@@ -570,6 +761,9 @@ impl<'a> RangeClient<'a> {
                 current = super::redirect_target(&current, location)
                     .ok_or("remote server redirected to an unsupported target")?;
                 continue;
+            }
+            if allow_expired_redirect_refresh && matches!(status, 401 | 403 | 410) {
+                return Ok(None);
             }
             if status == 200 {
                 // Refuse to drain an unbounded 200 OK body that could be hundreds of gigabytes.
@@ -634,7 +828,7 @@ impl<'a> RangeClient<'a> {
             if current != original_url {
                 self.resolved_urls.insert(original_url.to_owned(), current);
             }
-            return Ok((bytes, total));
+            return Ok(Some((bytes, total)));
         }
 
         Err(format!("too many HTTP redirects while fetching {original_url}").into())
@@ -1035,5 +1229,605 @@ mod tests {
         .expect("legacy format core must fail closed")
         .to_string();
         assert!(err.contains("payload-format cores only"), "{err}");
+    }
+
+    #[test]
+    fn legacy_unaligned_header_without_known_size_reports_payload_format_only_error() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let header = br#"{"__metadata__":{"format":"flare"},"flare.payload":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#;
+        let mut legacy = (header.len() as u64).to_le_bytes().to_vec();
+        legacy.extend_from_slice(header);
+        legacy.extend_from_slice(&[0u8; 4]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bytes_bg = Arc::new(legacy);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut range_hdr: Option<String> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                    {
+                        range_hdr = Some(v.trim().to_owned());
+                    }
+                }
+                if path == "/api/models/org/legacy-nosize/revision/gb202?blobs=true" {
+                    // Omit size and lfs so known_primary_size is None (initial range is 0..=7).
+                    let body = serde_json::json!({
+                        "sha": commit,
+                        "siblings": [{ "rfilename": "model.safetensors" }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path == format!("/org/legacy-nosize/resolve/{commit}/model.safetensors")
+                {
+                    let total = bytes_bg.len() as u64;
+                    let range = range_hdr.as_deref().unwrap().strip_prefix("bytes=").unwrap();
+                    let (s, e) = range.split_once('-').unwrap();
+                    let start: u64 = s.parse().unwrap();
+                    let end: u64 = e.parse::<u64>().unwrap().min(total - 1);
+                    let slice = &bytes_bg[start as usize..=end as usize];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(slice);
+                }
+            }
+        });
+
+        let err = fetch_remote_metadata_at(
+            &endpoint,
+            "org/legacy-nosize",
+            "gb202",
+            1,
+            None,
+            None,
+        )
+        .err()
+        .expect("legacy core without sibling size must report payload-format only")
+        .to_string();
+        assert!(err.contains("payload-format cores only"), "{err}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn fetch_remote_metadata_at_rejects_invalid_repo_id() {
+        for bad in ["org/repo@rev", "../escape", "no-slash", "a/b/c", ""] {
+            let err = fetch_remote_metadata_at(
+                "http://127.0.0.1:1",
+                bad,
+                "gb202",
+                1,
+                None,
+                None,
+            )
+            .err()
+            .expect("invalid repo_id must be rejected before network I/O")
+            .to_string();
+            assert!(err.contains("ORG/NAME"), "unexpected error for {bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn expired_presigned_cdn_redirect_evicts_and_refreshes_once() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let primary_bytes = Arc::new(minimal_payload_container_with_layout(64 << 10));
+
+        let run_case = |expired_status: u16, fail_second_cdn: bool| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let endpoint = format!("http://{addr}");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let bytes_bg = Arc::clone(&primary_bytes);
+            let origin_redirects = Arc::new(AtomicUsize::new(0));
+            let origin_redirects_bg = Arc::clone(&origin_redirects);
+            let cdn1_hits = Arc::new(AtomicUsize::new(0));
+            let cdn1_hits_bg = Arc::clone(&cdn1_hits);
+            let cdn2_hits = Arc::new(AtomicUsize::new(0));
+            let cdn2_hits_bg = Arc::clone(&cdn2_hits);
+
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .to_owned();
+                    let mut range_hdr: Option<String> = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("range")
+                        {
+                            range_hdr = Some(v.trim().to_owned());
+                        }
+                    }
+
+                    let api_path = "/api/models/org/cdn-refresh/revision/gb202?blobs=true";
+                    let resolve_path =
+                        format!("/org/cdn-refresh/resolve/{commit}/model.safetensors");
+                    if path == api_path {
+                        let body = serde_json::json!({
+                            "sha": commit,
+                            "siblings": [{
+                                "rfilename": "model.safetensors",
+                                "size": bytes_bg.len() as u64,
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if path == resolve_path {
+                        let n = origin_redirects_bg.fetch_add(1, Ordering::Relaxed);
+                        let target = if n == 0 { "/cdn/v1" } else { "/cdn/v2" };
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if path == "/cdn/v1" {
+                        let hit = cdn1_hits_bg.fetch_add(1, Ordering::Relaxed);
+                        if hit >= 1 {
+                            let resp = format!(
+                                "HTTP/1.1 {expired_status} Expired\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        let total = bytes_bg.len() as u64;
+                        let range = range_hdr.as_deref().unwrap().strip_prefix("bytes=").unwrap();
+                        let (s, e) = range.split_once('-').unwrap();
+                        let start: u64 = s.parse().unwrap();
+                        let end: u64 = e.parse::<u64>().unwrap().min(total - 1);
+                        let slice = &bytes_bg[start as usize..=end as usize];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else if path == "/cdn/v2" {
+                        cdn2_hits_bg.fetch_add(1, Ordering::Relaxed);
+                        if fail_second_cdn {
+                            let resp = format!(
+                                "HTTP/1.1 {expired_status} Still Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        let total = bytes_bg.len() as u64;
+                        let range = range_hdr.as_deref().unwrap().strip_prefix("bytes=").unwrap();
+                        let (s, e) = range.split_once('-').unwrap();
+                        let start: u64 = s.parse().unwrap();
+                        let end: u64 = e.parse::<u64>().unwrap().min(total - 1);
+                        let slice = &bytes_bg[start as usize..=end as usize];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(slice);
+                    }
+                }
+            });
+
+            let result = fetch_remote_metadata_at(
+                &endpoint,
+                "org/cdn-refresh",
+                "gb202",
+                1,
+                None,
+                None,
+            );
+            stop.store(true, Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = handle.join();
+            (
+                result,
+                origin_redirects.load(Ordering::Relaxed),
+                cdn1_hits.load(Ordering::Relaxed),
+                cdn2_hits.load(Ordering::Relaxed),
+            )
+        };
+
+        for status in [403, 410] {
+            let (res, redirects, v1_hits, v2_hits) = run_case(status, false);
+            assert!(res.is_ok(), "status {status} should refresh once and succeed");
+            assert_eq!(redirects, 2, "expected initial redirect + one refresh");
+            assert_eq!(v1_hits, 2, "expected 1 success + 1 expired hit on v1");
+            assert_eq!(v2_hits, 2, "expected refreshed v2 to serve remaining spans");
+        }
+
+        // If the refreshed CDN URL also returns 403, fail closed without looping.
+        let (res, redirects, _v1_hits, v2_hits) = run_case(403, true);
+        let err = res.err().expect("double 403 must fail closed").to_string();
+        assert!(err.contains("HTTP 403"), "{err}");
+        assert_eq!(redirects, 2);
+        assert_eq!(v2_hits, 1);
+    }
+
+    #[test]
+    fn revision_json_follows_same_origin_redirect_and_rejects_cross_origin_redirect() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let primary_bytes = Arc::new(minimal_payload_container_with_layout(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bytes_bg = Arc::clone(&primary_bytes);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut range_hdr: Option<String> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                    {
+                        range_hdr = Some(v.trim().to_owned());
+                    }
+                }
+                if path == "/api/models/org/old-name/revision/gb202?blobs=true" {
+                    let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /api/models/org/new-name/revision/gb202?blobs=true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path == "/api/models/org/new-name/revision/gb202?blobs=true" {
+                    let body = serde_json::json!({
+                        "sha": commit,
+                        "siblings": [{ "rfilename": "model.safetensors", "size": bytes_bg.len() as u64 }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path == "/api/models/org/cross-origin/revision/gb202?blobs=true" {
+                    let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://evil.example/api\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path == format!("/org/old-name/resolve/{commit}/model.safetensors") {
+                    let total = bytes_bg.len() as u64;
+                    let range = range_hdr.as_deref().unwrap().strip_prefix("bytes=").unwrap();
+                    let (s, e) = range.split_once('-').unwrap();
+                    let start: u64 = s.parse().unwrap();
+                    let end: u64 = e.parse::<u64>().unwrap().min(total - 1);
+                    let slice = &bytes_bg[start as usize..=end as usize];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(slice);
+                }
+            }
+        });
+
+        let ok = fetch_remote_metadata_at(
+            &endpoint,
+            "org/old-name",
+            "gb202",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.commit, commit);
+
+        let err = fetch_remote_metadata_at(
+            &endpoint,
+            "org/cross-origin",
+            "gb202",
+            1,
+            None,
+            None,
+        )
+        .err()
+        .expect("cross-origin Hub API redirect must fail closed")
+        .to_string();
+        assert!(err.contains("different origin"), "{err}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn download_closure_resolves_subdirectory_and_external_repository_file_sizes_and_fails_closed()
+    {
+        use flare_helios::runtime_core::CompanionFile;
+
+        let main_commit = "0123456789abcdef0123456789abcdef01234567";
+        let ext_commit = "1111111111111111111111111111111111111111";
+        let alt_commit = "2222222222222222222222222222222222222222";
+        let bad_sha_commit = "3333333333333333333333333333333333333333";
+        let primary_bytes = Arc::new(minimal_payload_container_with_layout(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bytes_bg = Arc::clone(&primary_bytes);
+        let ext_api_hits = Arc::new(AtomicUsize::new(0));
+        let ext_api_hits_bg = Arc::clone(&ext_api_hits);
+
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut range_hdr: Option<String> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                    {
+                        range_hdr = Some(v.trim().to_owned());
+                    }
+                }
+
+                let json_reply = |s: &mut std::net::TcpStream, body: serde_json::Value| {
+                    let text = body.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        text.len(),
+                        text
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                };
+
+                if path == "/api/models/org/main-core/revision/gb202?blobs=true" {
+                    json_reply(
+                        &mut stream,
+                        serde_json::json!({
+                            "sha": main_commit,
+                            "siblings": [
+                                { "rfilename": "sub/model.safetensors", "size": bytes_bg.len() as u64 },
+                                { "rfilename": "sub/graphs/g0.safetensors", "lfs": { "size": 50_000u64 } },
+                            ]
+                        }),
+                    );
+                } else if path
+                    == format!("/api/models/org/ext-weights/revision/{ext_commit}?blobs=true")
+                {
+                    ext_api_hits_bg.fetch_add(1, Ordering::Relaxed);
+                    json_reply(
+                        &mut stream,
+                        serde_json::json!({
+                            "sha": ext_commit,
+                            "siblings": [
+                                // Full companion file size including framing and sibling tensors.
+                                { "rfilename": "weights/shared.safetensors", "lfs": { "size": 123_456_789u64 } },
+                            ]
+                        }),
+                    );
+                } else if path
+                    == format!("/api/models/org/main-core/revision/{alt_commit}?blobs=true")
+                {
+                    json_reply(
+                        &mut stream,
+                        serde_json::json!({
+                            "sha": alt_commit,
+                            "siblings": [
+                                { "rfilename": "weights/alt.safetensors", "size": 98_765u64 },
+                            ]
+                        }),
+                    );
+                } else if path
+                    == format!("/api/models/org/bad-sha/revision/{bad_sha_commit}?blobs=true")
+                {
+                    json_reply(
+                        &mut stream,
+                        serde_json::json!({
+                            "sha": ext_commit,
+                            "siblings": [
+                                { "rfilename": "weights/x.safetensors", "size": 1024u64 },
+                            ]
+                        }),
+                    );
+                } else if path
+                    == format!("/org/main-core/resolve/{main_commit}/sub/model.safetensors")
+                {
+                    let total = bytes_bg.len() as u64;
+                    let range = range_hdr.as_deref().unwrap().strip_prefix("bytes=").unwrap();
+                    let (s, e) = range.split_once('-').unwrap();
+                    let start: u64 = s.parse().unwrap();
+                    let end: u64 = e.parse::<u64>().unwrap().min(total - 1);
+                    let slice = &bytes_bg[start as usize..=end as usize];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(slice);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let fetched = fetch_remote_metadata_at(
+            &endpoint,
+            "org/main-core",
+            "gb202",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let companions = vec![
+            CompanionFile {
+                relative: "graphs/g0.safetensors".into(),
+                external_repository: None,
+            },
+            CompanionFile {
+                relative: "weights/shared.safetensors".into(),
+                external_repository: Some(("org/ext-weights".into(), ext_commit.into())),
+            },
+            // Duplicate external reference must be deduplicated and hit the revision API once.
+            CompanionFile {
+                relative: "weights/shared.safetensors".into(),
+                external_repository: Some(("org/ext-weights".into(), ext_commit.into())),
+            },
+            // Empty repository names the primary repository at an alternate commit.
+            CompanionFile {
+                relative: "weights/alt.safetensors".into(),
+                external_repository: Some((String::new(), alt_commit.into())),
+            },
+        ];
+        let (total_bytes, total_files) = fetched.download_closure(&companions).unwrap();
+        assert_eq!(
+            total_bytes,
+            fetched.primary_size + 50_000 + 123_456_789 + 98_765
+        );
+        assert_eq!(total_files, 4);
+        assert_eq!(ext_api_hits.load(Ordering::Relaxed), 1);
+
+        // Missing same-repo companion fails closed.
+        let err = fetched
+            .download_closure(&[CompanionFile {
+                relative: "graphs/missing.safetensors".into(),
+                external_repository: None,
+            }])
+            .err()
+            .expect("missing same-repo companion must fail closed")
+            .to_string();
+        assert!(err.contains("missing companion file"), "{err}");
+
+        // Missing external companion fails closed.
+        let err = fetched
+            .download_closure(&[CompanionFile {
+                relative: "weights/absent.safetensors".into(),
+                external_repository: Some(("org/ext-weights".into(), ext_commit.into())),
+            }])
+            .err()
+            .expect("missing external companion must fail closed")
+            .to_string();
+        assert!(err.contains("missing companion file"), "{err}");
+
+        // Missing external repository (404) fails closed.
+        let err = fetched
+            .download_closure(&[CompanionFile {
+                relative: "weights/x.safetensors".into(),
+                external_repository: Some(("org/does-not-exist".into(), ext_commit.into())),
+            }])
+            .err()
+            .expect("404 external repo must fail closed")
+            .to_string();
+        assert!(err.contains("HTTP 404"), "{err}");
+
+        // External revision resolving to a different commit SHA fails closed.
+        let err = fetched
+            .download_closure(&[CompanionFile {
+                relative: "weights/x.safetensors".into(),
+                external_repository: Some(("org/bad-sha".into(), bad_sha_commit.into())),
+            }])
+            .err()
+            .expect("external commit mismatch must fail closed")
+            .to_string();
+        assert!(err.contains("unexpected commit"), "{err}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = handle.join();
     }
 }
