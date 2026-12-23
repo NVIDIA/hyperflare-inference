@@ -743,8 +743,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   non-deferred tool), omits deferred schemas from the initial prompt until
   referenced by `{"type": "tool_reference", "tool_name": "..."}` inside a
   `tool_result` or `{"type": "tool_addition", "tool": {"type": "tool_reference",
-  "name": "..."}}` inside a `system` message (or explicitly selected by a named
-  `tool_choice`), renders activated schemas at the point of reference in the
+  "name": "..."}}` inside a `messages[]` `system` message (or explicitly
+  selected by a named `tool_choice`), renders activated schemas at the point of reference in the
   active prompt encoder's format (native mid-conversation system tool blocks on
   DeepSeek V4.1 and TMLv0, inline system or `<system>`/`<system-reminder>`
   blocks on Jinja and DeepSeek V4), and activates their output parsing and

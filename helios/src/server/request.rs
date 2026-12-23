@@ -368,11 +368,11 @@ fn prepare_inference_inner(
         .tools
         .as_ref()
         .map(|t| (t.kind, t.wrapping_newlines as usize, t.tag_separator.clone()));
-    let activated_deferred = request.activated_deferred_tools();
-    let is_tool_active = |tool: &super::inference::Tool| {
-        !tool.defer_loading
-            || activated_deferred.contains(tool.native_name().as_str())
-            || matches!(&request.tool_choice, ToolChoice::Named(name) if name == &tool.native_name())
+    let has_deferred_tools = request.tools.iter().any(|tool| tool.defer_loading);
+    let activated_deferred = if has_deferred_tools {
+        request.activated_deferred_tools()
+    } else {
+        std::collections::HashSet::new()
     };
     let allows_any_tools = match &request.tool_choice {
         ToolChoice::None => false,
@@ -380,23 +380,33 @@ fn prepare_inference_inner(
         ToolChoice::Auto | ToolChoice::Required | ToolChoice::Named(_) => true,
     };
     let selected_tool = |tool: &super::inference::Tool| {
-        if !is_tool_active(tool) {
+        if !has_deferred_tools {
+            return match &request.tool_choice {
+                ToolChoice::Named(name) => tool.native_name() == *name,
+                ToolChoice::Allowed { tools, .. } => {
+                    let native = tool.native_name();
+                    tools.iter().any(|allowed| allowed == &native)
+                }
+                ToolChoice::None => false,
+                ToolChoice::Auto | ToolChoice::Required => true,
+            };
+        }
+        let native = tool.native_name();
+        let active = !tool.defer_loading
+            || activated_deferred.contains(native.as_str())
+            || matches!(&request.tool_choice, ToolChoice::Named(name) if name == &native);
+        if !active {
             return false;
         }
         match &request.tool_choice {
-            ToolChoice::Named(name) => tool.native_name() == *name,
-            ToolChoice::Allowed { tools, .. } => {
-                let native = tool.native_name();
-                tools.iter().any(|allowed| allowed == &native)
-            }
+            ToolChoice::Named(name) => native == *name,
+            ToolChoice::Allowed { tools, .. } => tools.iter().any(|allowed| allowed == &native),
             ToolChoice::None => false,
             ToolChoice::Auto | ToolChoice::Required => true,
         }
     };
     if let Some(out) = output.as_mut() {
-        if request.tools.iter().any(|tool| tool.defer_loading)
-            && request.tool_choice != ToolChoice::None
-        {
+        if has_deferred_tools && request.tool_choice != ToolChoice::None {
             out.content.tools = request
                 .tools
                 .iter()
@@ -821,17 +831,50 @@ fn append_message_text(message: &mut Value, section: &str) -> Result<()> {
     Ok(())
 }
 
+fn message_text_content(content: &Value) -> Result<String> {
+    match content {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(parts) => Ok(parts
+            .iter()
+            .map(|part| {
+                if part["type"] != "text" {
+                    return Err("system message content must be text".into());
+                }
+                part["text"]
+                    .as_str()
+                    .ok_or_else(|| "system message content must be text".into())
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("\n\n")),
+        _ => Err("system message content must be text".into()),
+    }
+}
+
 fn lower_tool_additions(
     normalized: &mut Vec<Value>,
     request: &super::inference::Request,
     encoder: crate::frontend::PromptEncoder,
 ) -> Result<()> {
-    use crate::frontend::PromptEncoder;
-    let tools_by_name: std::collections::HashMap<String, &super::inference::Tool> = request
-        .tools
+    use crate::frontend::ToolAdditionFormat;
+    if !normalized
         .iter()
-        .map(|tool| (tool.native_name(), tool))
-        .collect();
+        .any(|message| message.get("_tool_additions").is_some())
+    {
+        return Ok(());
+    }
+    let emit_additions = !matches!(request.tool_choice, ToolChoice::None | ToolChoice::Named(_));
+    let tools_by_name: std::collections::HashMap<String, &super::inference::Tool> =
+        if emit_additions {
+            request
+                .tools
+                .iter()
+                .filter(|tool| tool.defer_loading)
+                .map(|tool| (tool.native_name(), tool))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+    let mut seen = std::collections::HashSet::<&str>::new();
     let mut index = 0usize;
     while index < normalized.len() {
         let Some(names) = normalized[index]
@@ -844,18 +887,15 @@ fn lower_tool_additions(
         let names = names
             .as_array()
             .ok_or("internal _tool_additions must be an array")?;
-        let selected: Vec<Value> = if request.tool_choice == ToolChoice::None {
+        let selected: Vec<Value> = if !emit_additions {
             Vec::new()
         } else {
             names
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|name| match &request.tool_choice {
-                    ToolChoice::Named(selected) => *name == selected.as_str(),
-                    _ => true,
-                })
-                .filter_map(|name| tools_by_name.get(name).copied())
-                .map(|tool| tool_definition_value(tool, encoder, false))
+                .filter_map(|name| tools_by_name.get_key_value(name))
+                .filter(|(canonical, _)| seen.insert(canonical.as_str()))
+                .map(|(_, tool)| tool_definition_value(tool, encoder, false))
                 .collect()
         };
         if selected.is_empty() {
@@ -870,24 +910,21 @@ fn lower_tool_additions(
             index += 1;
             continue;
         }
-        match encoder {
-            PromptEncoder::DeepseekV41 | PromptEncoder::TmlV0 => {
+        match encoder.tool_addition_format() {
+            ToolAdditionFormat::SystemTools => {
                 normalized[index]["tools"] = Value::Array(selected);
             }
-            PromptEncoder::DeepseekV4 => {
+            ToolAdditionFormat::SystemReminder => {
                 let section = format_updated_tool_schemas(&selected);
                 append_message_text(&mut normalized[index], &section)?;
                 if index > 0 {
-                    let body = normalized[index]["content"]
-                        .as_str()
-                        .unwrap_or(&section)
-                        .to_owned();
+                    let body = message_text_content(&normalized[index]["content"])?;
                     normalized[index]["role"] = Value::String("user".into());
                     normalized[index]["content"] =
                         Value::String(format!("<system-reminder>\n{body}\n</system-reminder>"));
                 }
             }
-            PromptEncoder::Jinja | PromptEncoder::RawText => {
+            ToolAdditionFormat::InlineSystemText => {
                 let section = format_updated_tool_schemas(&selected);
                 append_message_text(&mut normalized[index], &section)?;
             }
@@ -990,10 +1027,7 @@ pub(super) fn template_inputs<'a>(
     if request.tool_choice == ToolChoice::None {
         options.insert("tools".into(), Value::Array(vec![]));
     } else if !request.tools.is_empty() {
-        let native_defer = matches!(
-            encoder,
-            crate::frontend::PromptEncoder::DeepseekV4 | crate::frontend::PromptEncoder::DeepseekV41
-        );
+        let native_defer = encoder.renders_deferred_tool_flag();
         options.insert(
             "tools".into(),
             Value::Array(

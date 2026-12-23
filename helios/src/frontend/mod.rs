@@ -155,6 +155,20 @@ pub enum PromptEncoder {
     RawText = 4,
 }
 
+/// How a prompt encoder represents mid-conversation tool schema additions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolAdditionFormat {
+    /// Attach activated tool definitions on `message["tools"]` for native
+    /// mid-conversation system tool blocks.
+    SystemTools,
+    /// Append formatted schemas as text and wrap mid-conversation updates in a
+    /// `<system-reminder>` user turn.
+    SystemReminder,
+    /// Append formatted schemas as text on the system message, letting
+    /// inline-system normalization wrap when the template requires it.
+    InlineSystemText,
+}
+
 impl PromptEncoder {
     /// Whether the encoder renders `tool_choice` and JSON response formats in its
     /// own syntax. Other encoders receive the shared instruction messages instead.
@@ -166,6 +180,21 @@ impl PromptEncoder {
     /// encoders receive them prefixed with a text part saying the tool failed.
     pub fn renders_tool_errors(self) -> bool {
         matches!(self, Self::TmlV0)
+    }
+
+    /// Whether the encoder accepts `defer_loading: true` on upfront tool
+    /// declarations and suppresses deferred schemas internally.
+    pub fn renders_deferred_tool_flag(self) -> bool {
+        matches!(self, Self::DeepseekV4 | Self::DeepseekV41)
+    }
+
+    /// How the encoder renders mid-conversation tool schema additions.
+    pub fn tool_addition_format(self) -> ToolAdditionFormat {
+        match self {
+            Self::DeepseekV41 | Self::TmlV0 => ToolAdditionFormat::SystemTools,
+            Self::DeepseekV4 => ToolAdditionFormat::SystemReminder,
+            Self::Jinja | Self::RawText => ToolAdditionFormat::InlineSystemText,
+        }
     }
 }
 

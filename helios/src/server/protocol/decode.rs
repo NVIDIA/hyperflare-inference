@@ -489,11 +489,18 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
         v
     };
     let strict = flag(definition, "strict", false)?;
-    let defer_loading = if protocol == Protocol::Messages {
-        flag(definition, "defer_loading", false)?
+    let defer_loading = if protocol == Protocol::Chat {
+        let inner = flag(definition, "defer_loading", false)?;
+        let outer = flag(v, "defer_loading", false)?;
+        inner || outer
     } else {
-        false
+        flag(definition, "defer_loading", false)?
     };
+    if defer_loading && protocol != Protocol::Messages {
+        return Err(unsupported(
+            "defer_loading is only supported on /v1/messages",
+        ));
+    }
     if strict && custom {
         return Err(unsupported(
             "strict tool schemas are not supported on Responses custom tools",
@@ -1030,6 +1037,11 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         let mut namespaces = std::collections::HashSet::new();
         for v in array(&body, "tools")? {
             if protocol == Protocol::Responses && v["type"] == "namespace" {
+                if flag(v, "defer_loading", false)? {
+                    return Err(unsupported(
+                        "defer_loading is only supported on /v1/messages",
+                    ));
+                }
                 let namespace = field(v, "name")?;
                 if !namespaces.insert(namespace) {
                     return Err(format!("duplicate tool namespace {namespace:?}").into());
@@ -1406,12 +1418,28 @@ mod native_prompt_tests {
                     "<|media_end|>",
                     "<｜System｜>",
                     "<｜User｜>",
+                    "<|message_user|>",
+                    "<|message_model|>",
+                    "<|message_system|>",
+                    "<|message_tool|>",
+                    "<|content_text|>",
+                    "<|content_thinking|>",
+                    "<|content_xml|>",
+                    "<|content_image|>",
+                    "<|content_invoke_tool_json|>",
+                    "<|content_tool_error|>",
+                    "<|end_message|>",
+                    "<|content_model_end_sampling|>",
                 ]
                 .map(|s| AddedToken::from(s, true)),
             )
             .unwrap();
         tokenizer.add_tokens([AddedToken::from("｜DSML｜", false)]).unwrap();
-        let eos = tokenizer.token_to_id("<｜end▁of▁sentence｜>").unwrap();
+        let eos = if encoder == PromptEncoder::TmlV0 {
+            tokenizer.token_to_id("<|content_model_end_sampling|>").unwrap()
+        } else {
+            tokenizer.token_to_id("<｜end▁of▁sentence｜>").unwrap()
+        };
         let bytes = tokenizer.to_string(false).unwrap();
         let path = std::env::temp_dir().join(format!(
             "flare-native-protocol-{}-{:?}.json",
@@ -5188,6 +5216,7 @@ SOURCE: /[\s\S]+/
         let encoders = [
             ("deepseek_v41", native(PromptEncoder::DeepseekV41)),
             ("deepseek_v4", native(PromptEncoder::DeepseekV4)),
+            ("tml_v0", native(PromptEncoder::TmlV0)),
             (
                 "jinja_inline",
                 renderer(PromptEncoder::Jinja, Some(jinja_inline), TemplateEncoding::Text),
@@ -5282,6 +5311,14 @@ SOURCE: /[\s\S]+/
                 assert!(
                     turn2.rendered_prompt.contains("### Updated Tool Schemas"),
                     "DeepSeek V4.1 should render native Updated Tool Schemas section"
+                );
+            }
+            if *label == "tml_v0" {
+                assert!(
+                    turn2
+                        .rendered_prompt
+                        .contains("<|message_system|>tool_declare<|content_xml|>"),
+                    "TMLv0 should render native tool_declare XML system frame"
                 );
             }
             if *label == "jinja_no_inline" {
@@ -5491,5 +5528,329 @@ SOURCE: /[\s\S]+/
             after.prompt.grammar.is_some(),
             "activated deferred strict tool must compile its generation grammar"
         );
+    }
+
+    #[test]
+    fn defer_loading_rejected_on_chat_and_responses() {
+        let chat_cases = [
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {"type": "object"},
+                        "defer_loading": true
+                    }
+                }]
+            }),
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [{
+                    "type": "function",
+                    "defer_loading": true,
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {"type": "object"}
+                    }
+                }]
+            }),
+        ];
+        for body in chat_cases {
+            let err = decode(Protocol::Chat, body, false)
+                .err()
+                .expect("expected Chat defer_loading: true rejection");
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected unsupported_feature on Chat, got {err:?}"
+            );
+        }
+
+        let responses_cases = [
+            json!({
+                "input": "Hi",
+                "tools": [{
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {"type": "object"},
+                    "defer_loading": true
+                }]
+            }),
+            json!({
+                "input": "Hi",
+                "tools": [{
+                    "type": "custom",
+                    "name": "run_sql",
+                    "defer_loading": true
+                }]
+            }),
+            json!({
+                "input": "Hi",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "weather",
+                    "defer_loading": true,
+                    "tools": [{
+                        "type": "function",
+                        "name": "get_weather",
+                        "parameters": {"type": "object"}
+                    }]
+                }]
+            }),
+            json!({
+                "input": "Hi",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "weather",
+                    "tools": [{
+                        "type": "function",
+                        "name": "get_weather",
+                        "parameters": {"type": "object"},
+                        "defer_loading": true
+                    }]
+                }]
+            }),
+        ];
+        for body in responses_cases {
+            let err = decode(Protocol::Responses, body, false)
+                .err()
+                .expect("expected Responses defer_loading: true rejection");
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected unsupported_feature on Responses, got {err:?}"
+            );
+        }
+
+        // Non-boolean defer_loading is rejected on Chat and Responses too.
+        assert!(
+            decode(
+                Protocol::Chat,
+                json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "tools": [{
+                        "type": "function",
+                        "defer_loading": "yes",
+                        "function": {"name": "get_weather", "parameters": {"type": "object"}}
+                    }]
+                }),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            decode(
+                Protocol::Responses,
+                json!({
+                    "input": "Hi",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "weather",
+                        "defer_loading": "yes",
+                        "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]
+                    }]
+                }),
+                false,
+            )
+            .is_err()
+        );
+
+        // Explicit defer_loading: false remains accepted on Chat and Responses.
+        assert!(
+            decode(
+                Protocol::Chat,
+                json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "tools": [{
+                        "type": "function",
+                        "defer_loading": false,
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {"type": "object"},
+                            "defer_loading": false
+                        }
+                    }]
+                }),
+                false,
+            )
+            .is_ok()
+        );
+        assert!(
+            decode(
+                Protocol::Responses,
+                json!({
+                    "input": "Hi",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "weather",
+                        "defer_loading": false,
+                        "tools": [{
+                            "type": "function",
+                            "name": "get_weather",
+                            "parameters": {"type": "object"},
+                            "defer_loading": false
+                        }]
+                    }]
+                }),
+                false,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn messages_deferred_tool_loading_preserves_deepseek_v4_multi_text_and_dedups_schemas() {
+        use crate::frontend::PromptEncoder;
+
+        let search = json!({
+            "name": "tool_search",
+            "description": "Search deferred tools uniquely",
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}
+        });
+        let weather = json!({
+            "name": "get_weather",
+            "description": "Fetch weather forecast uniquely",
+            "input_schema": {"type": "object", "properties": {"location": {"type": "string"}}},
+            "defer_loading": true
+        });
+
+        // DeepSeek V4 mid-conversation system tool_addition with two text blocks must keep both.
+        let (ds4_frontend, ds4_compiler, ds4_config) = native(PromptEncoder::DeepseekV4);
+        let decoded = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "messages": [
+                    {"role": "user", "content": "Weather in Boston?"},
+                    {"role": "system", "content": [
+                        {"type": "text", "text": "First system note."},
+                        {"type": "text", "text": "Second system note."},
+                        {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "get_weather"}}
+                    ]}
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let prepared = crate::server::request::prepare_inference(
+            &ds4_frontend,
+            None,
+            &ds4_compiler,
+            &ds4_config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(
+            prepared.rendered_prompt.contains("<system-reminder>\nFirst system note.\n\nSecond system note.\n\n### Updated Tool Schemas"),
+            "DeepSeek V4 must preserve all text blocks in mid-conversation system tool_addition: {}",
+            prepared.rendered_prompt
+        );
+
+        // Deduplication across turns, non-deferred references, and named tool_choice.
+        for (label, (frontend, compiler, config)) in [
+            ("deepseek_v41", native(PromptEncoder::DeepseekV41)),
+            ("deepseek_v4", native(PromptEncoder::DeepseekV4)),
+            ("tml_v0", native(PromptEncoder::TmlV0)),
+        ] {
+            let prepare = |body: Value| {
+                let decoded = decode(Protocol::Messages, body, false).unwrap();
+                crate::server::request::prepare_inference(
+                    &frontend,
+                    None,
+                    &compiler,
+                    &config,
+                    &decoded.request,
+                    0,
+                    false,
+                )
+                .unwrap()
+            };
+
+            // Referencing a non-deferred tool must not re-emit its schema mid-conversation.
+            let ref_non_deferred = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "messages": [
+                    {"role": "user", "content": "Search tools"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {"query": "search"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                            {"type": "tool_reference", "tool_name": "tool_search"}
+                        ]}
+                    ]}
+                ]
+            }));
+            assert_eq!(
+                ref_non_deferred
+                    .rendered_prompt
+                    .matches("Search deferred tools uniquely")
+                    .count(),
+                1,
+                "{label}: non-deferred tool schema should only appear upfront"
+            );
+
+            // Re-referencing the same deferred tool on a later turn emits its schema only once.
+            let repeated = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "messages": [
+                    {"role": "user", "content": "Weather in Boston?"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {"query": "weather"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                            {"type": "tool_reference", "tool_name": "get_weather"}
+                        ]}
+                    ]},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_2", "name": "tool_search", "input": {"query": "weather again"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_2", "content": [
+                            {"type": "tool_reference", "tool_name": "get_weather"}
+                        ]}
+                    ]}
+                ]
+            }));
+            assert_eq!(
+                repeated
+                    .rendered_prompt
+                    .matches("Fetch weather forecast uniquely")
+                    .count(),
+                1,
+                "{label}: repeated deferred tool reference should emit schema only once"
+            );
+
+            // Named tool_choice promotes the deferred tool upfront and must not re-emit it mid-conversation.
+            let named_forced = prepare(json!({
+                "max_tokens": 16,
+                "tools": [search, weather],
+                "tool_choice": {"type": "tool", "name": "get_weather"},
+                "messages": [
+                    {"role": "user", "content": "Weather in Boston?"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {"query": "weather"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                            {"type": "tool_reference", "tool_name": "get_weather"}
+                        ]}
+                    ]}
+                ]
+            }));
+            assert_eq!(
+                named_forced
+                    .rendered_prompt
+                    .matches("Fetch weather forecast uniquely")
+                    .count(),
+                1,
+                "{label}: named-forced deferred tool should only appear upfront"
+            );
+        }
     }
 }

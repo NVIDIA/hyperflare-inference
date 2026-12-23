@@ -229,38 +229,36 @@ impl Request {
                 }
             }
         }
-        if let Input::Conversation(messages) = &self.input {
-            for message in messages {
-                for part in &message.parts {
-                    match part {
-                        Part::ToolReference(name) => {
-                            if message.role != Role::System {
-                                return Err(
-                                    "tool_addition blocks are only allowed in system messages"
-                                        .into(),
-                                );
-                            }
-                            if !names.contains(name) {
-                                return Err(format!(
-                                    "referenced tool {name:?} is not declared in tools"
-                                )
-                                .into());
-                            }
-                        }
-                        Part::ToolResult { content, .. } => {
-                            for nested in content {
-                                if let Part::ToolReference(name) = nested
-                                    && !names.contains(name)
-                                {
-                                    return Err(format!(
-                                        "referenced tool {name:?} is not declared in tools"
-                                    )
-                                    .into());
-                                }
+        self.for_each_tool_reference::<Error>(|role, top_level, name| {
+            if top_level && role != Role::System {
+                return Err("tool_addition blocks are only allowed in system messages".into());
+            }
+            if !names.contains(name) {
+                return Err(format!("referenced tool {name:?} is not declared in tools").into());
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+    fn for_each_tool_reference<'a, E>(
+        &'a self,
+        mut f: impl FnMut(Role, bool, &'a str) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let Input::Conversation(messages) = &self.input else {
+            return Ok(());
+        };
+        for message in messages {
+            for part in &message.parts {
+                match part {
+                    Part::ToolReference(name) => f(message.role, true, name.as_str())?,
+                    Part::ToolResult { content, .. } => {
+                        for nested in content {
+                            if let Part::ToolReference(name) = nested {
+                                f(message.role, false, name.as_str())?;
                             }
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
         }
@@ -270,26 +268,10 @@ impl Request {
     /// `tool_addition` blocks in the conversation history.
     pub fn activated_deferred_tools(&self) -> std::collections::HashSet<&str> {
         let mut activated = std::collections::HashSet::new();
-        let Input::Conversation(messages) = &self.input else {
-            return activated;
-        };
-        for message in messages {
-            for part in &message.parts {
-                match part {
-                    Part::ToolReference(name) => {
-                        activated.insert(name.as_str());
-                    }
-                    Part::ToolResult { content, .. } => {
-                        for nested in content {
-                            if let Part::ToolReference(name) = nested {
-                                activated.insert(name.as_str());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let _ = self.for_each_tool_reference::<std::convert::Infallible>(|_, _, name| {
+            activated.insert(name);
+            Ok(())
+        });
         activated
     }
     pub fn generation_count(&self) -> Result<usize> {
