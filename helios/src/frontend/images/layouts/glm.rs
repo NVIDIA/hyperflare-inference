@@ -10,24 +10,10 @@ use crate::{
     cache::ConditioningEvent,
     frontend::{
         Frontend, RenderedPrompt,
-        images::{ImageDescription, ImageProcessor, video::VideoFramingKind},
+        images::{ImageDescription, ImageProcessor, glm, video::VideoFramingKind},
     },
     model::PreparedInput,
 };
-
-const IMAGE_TOKEN: &str = "<|image|>";
-const VIDEO_TOKEN: &str = "<|video|>";
-const BEGIN_IMAGE_TOKEN: &str = "<|begin_of_image|>";
-const END_IMAGE_TOKEN: &str = "<|end_of_image|>";
-const BEGIN_VIDEO_TOKEN: &str = "<|begin_of_video|>";
-const END_VIDEO_TOKEN: &str = "<|end_of_video|>";
-
-fn single_token(frontend: &Frontend, marker: &str) -> Result<Option<u32>> {
-    Ok(match frontend.encode(marker, false)?.as_slice() {
-        [token] => Some(*token),
-        _ => None,
-    })
-}
 
 pub(crate) fn prepare_input(
     frontend: &Frontend,
@@ -39,25 +25,19 @@ pub(crate) fn prepare_input(
     if position_dimensions != 0 && position_dimensions != 3 {
         return Err(format!("unsupported GLM position_dimensions {position_dimensions}").into());
     }
-    let image_token = single_token(frontend, IMAGE_TOKEN)?
-        .ok_or("image placeholder must encode one token")?;
-
-    let video_token = single_token(frontend, VIDEO_TOKEN)?
-        .filter(|&token| token != image_token);
+    let markers = match processor {
+        Some(proc) => proc.resolve_glm_markers(frontend)?,
+        None => glm::resolve_markers(frontend)?,
+    };
+    let image_token = markers.image_id;
+    let video_token = markers.video_id;
 
     if images.is_empty() {
-        let disallowed: Vec<u32> = [
-            Some(image_token),
-            video_token,
-            single_token(frontend, BEGIN_IMAGE_TOKEN)?,
-            single_token(frontend, END_IMAGE_TOKEN)?,
-            single_token(frontend, BEGIN_VIDEO_TOKEN)?,
-            single_token(frontend, END_VIDEO_TOKEN)?,
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if rendered.token_ids.iter().any(|id| disallowed.contains(id)) {
+        if rendered
+            .token_ids
+            .iter()
+            .any(|&id| markers.is_disallowed_without_media(id))
+        {
             return Err("image placeholders require matching image inputs".into());
         }
         let positions = if position_dimensions == 3 {
@@ -107,26 +87,7 @@ pub(crate) fn prepare_input(
         .is_some_and(|cfg| cfg.framing == VideoFramingKind::TimestampedBracketed);
     let needs_frame_delimiters = use_timestamps && has_video_inputs;
     let (begin_image_token, end_image_token) = if needs_frame_delimiters {
-        let begin_ids = frontend.encode(BEGIN_IMAGE_TOKEN, false)?;
-        let end_ids = frontend.encode(END_IMAGE_TOKEN, false)?;
-        let ([begin], [end]) = (begin_ids.as_slice(), end_ids.as_slice()) else {
-            return Err(
-                "GLM video timestamp framing requires single-token <|begin_of_image|> and <|end_of_image|> markers"
-                    .into(),
-            );
-        };
-        if *begin == *end
-            || *begin == image_token
-            || *end == image_token
-            || video_token == Some(*begin)
-            || video_token == Some(*end)
-        {
-            return Err(
-                "GLM video frame delimiters must be distinct from image and video placeholder tokens"
-                    .into(),
-            );
-        }
-        (*begin, *end)
+        markers.timestamp_delimiters()?
     } else {
         (0, 0)
     };

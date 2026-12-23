@@ -416,11 +416,35 @@ fn glm_layout_position_dimensions_zero_bc_and_three_mrope_parity() {
         ordinary: vec![],
     };
 
-    // 1. GLM-5.3 BC: position_dimensions == 0 leaves data.positions empty.
+    // 1. GLM-5.3 BC: position_dimensions == 0 leaves data.positions empty and rejects stray media
+    // markers on media-free prompts even when video_feature_token is None.
     let cfg_bc = synthetic_glm_config(0, img_id, None);
     let prep_bc_text = model::prepare_input(&cfg_bc, &frontend, Some(&processor), &text_only, vec![]).unwrap();
     assert!(prep_bc_text.data.positions.is_empty());
     model::validate_prompt_data(&cfg_bc, &prep_bc_text.tokens, &prep_bc_text.data).unwrap();
+    for stray in [
+        "<|image|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+        "<|video|>",
+        "<|begin_of_video|>",
+        "<|end_of_video|>",
+    ] {
+        let prompt_text = format!("hi {stray} bye");
+        let stray_rendered = RenderedPrompt {
+            text: prompt_text.clone(),
+            token_ids: frontend.encode(&prompt_text, false).unwrap(),
+            message_boundaries: vec![],
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let err = model::prepare_input(&cfg_bc, &frontend, Some(&processor), &stray_rendered, vec![])
+            .err()
+            .unwrap_or_else(|| panic!("expected stray marker {stray} to fail closed"))
+            .to_string();
+        assert!(err.contains("image placeholders require matching image inputs"), "{stray}: {err}");
+    }
 
     let prep_bc_img = model::prepare_input(
         &cfg_bc,
@@ -1066,12 +1090,31 @@ fn canonical_transformers_glm54_video_preprocessing_prompt_expansion_and_3d_mrop
                 let spec = vid_iter.next().unwrap();
                 let w = spec["width"].as_u64().unwrap() as usize;
                 let h = spec["height"].as_u64().unwrap() as usize;
-                let ts_ms: Vec<u64> = spec["chunk_timestamps_ms"]
+                let frame_pts_secs: Vec<f64> = spec["frame_pts_secs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_f64().unwrap())
+                    .collect();
+                let ts_ms = flare_helios::frontend::images::video::chunk_timestamps_ms_for_mode(
+                    &frame_pts_secs,
+                    2,
+                    flare_helios::frontend::images::video::ChunkTimestampMode::ChunkStart,
+                );
+                let expected_ts_ms: Vec<u64> = spec["chunk_timestamps_ms"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|v| v.as_u64().unwrap())
                     .collect();
+                assert_eq!(ts_ms, expected_ts_ms, "{name} ChunkStart frame-PTS parity");
+                let midpoint_ts_ms =
+                    flare_helios::frontend::images::video::chunk_timestamps_ms_for_mode(
+                        &frame_pts_secs,
+                        2,
+                        flare_helios::frontend::images::video::ChunkTimestampMode::Midpoint,
+                    );
+                assert_ne!(ts_ms, midpoint_ts_ms, "{name} Midpoint would shift GLM labels");
                 let chunk_count = ts_ms.len();
                 let geo = proc.video_clip_geometry(w, h, chunk_count).unwrap();
                 let chunk_ids: Vec<[u8; 32]> = (0..chunk_count)

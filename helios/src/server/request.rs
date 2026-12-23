@@ -2038,7 +2038,9 @@ mod tests {
                 _bytes: &[u8],
                 video: &VideoConfig,
                 _limits: ImageLimits,
+                timestamp_mode: crate::frontend::images::video::ChunkTimestampMode,
             ) -> Result<VideoTrackProbe> {
+                assert_eq!(timestamp_mode, crate::frontend::images::video::ChunkTimestampMode::Midpoint);
                 let chunks = self.frames.div_ceil(video.chunk_frames);
                 Ok(VideoTrackProbe {
                     width: self.width,
@@ -2449,8 +2451,8 @@ mod tests {
     #[test]
     fn glm_video_end_to_end_admission_expansion_chunk_splitting_and_packing() {
         use crate::frontend::images::video::{
-            VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings, VideoSeekPlan,
-            VideoTrackProbe,
+            ChunkTimestampMode, VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings,
+            VideoSeekPlan, VideoTrackProbe, chunk_timestamps_ms_for_mode,
         };
         use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings, RgbImage};
         use crate::frontend::{Asset, Frontend, FrontendAssets};
@@ -2468,9 +2470,11 @@ mod tests {
             fn probe_mp4(
                 &self,
                 _bytes: &[u8],
-                _cfg: &VideoConfig,
+                cfg: &VideoConfig,
                 _limits: ImageLimits,
+                timestamp_mode: ChunkTimestampMode,
             ) -> Result<VideoTrackProbe> {
+                assert_eq!(timestamp_mode, ChunkTimestampMode::ChunkStart);
                 Ok(VideoTrackProbe {
                     width: 120,
                     height: 120,
@@ -2479,7 +2483,11 @@ mod tests {
                         keep_indices: vec![0, 1, 2, 3],
                         closed_gop_keyframes: vec![0],
                     },
-                    chunk_timestamps_ms: vec![250, 1250],
+                    chunk_timestamps_ms: chunk_timestamps_ms_for_mode(
+                        &[0.0, 0.5, 1.0, 1.5],
+                        cfg.chunk_frames,
+                        timestamp_mode,
+                    ),
                 })
             }
 
@@ -2608,6 +2616,7 @@ mod tests {
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
         assert_eq!(described.len(), 1);
         assert_eq!(described[0].description.geometry.grid_thw, [2, 10, 10]);
+        assert_eq!(described[0].description.video_chunk_timestamps_ms, vec![0, 1000]);
 
         let raw_messages = vec![
             json!({"role": "user", "content": [
@@ -2647,8 +2656,12 @@ mod tests {
             described,
         )
         .unwrap();
-        // Split into 2 independent VideoChunk PreparedImageInputs!
+        // Split into 2 independent VideoChunk PreparedImageInputs with ChunkStart labels!
         assert_eq!(prepared.conditioned_inputs.len(), 2);
+        let ts0 = frontend.encode("0.0 seconds", false).unwrap();
+        let ts1 = frontend.encode("1.0 seconds", false).unwrap();
+        assert!(prepared.tokens.windows(ts0.len()).any(|w| w == ts0.as_slice()));
+        assert!(prepared.tokens.windows(ts1.len()).any(|w| w == ts1.as_slice()));
         assert_eq!(prepared.conditioning.len(), 2);
         assert_eq!(prepared.data.positions.len(), prepared.tokens.len());
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);

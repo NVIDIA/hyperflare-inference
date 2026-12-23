@@ -619,7 +619,7 @@ impl ImageProcessor {
             )))
         })?;
 
-        let probe = decoder.probe_mp4(&mp4_bytes, &cfg, self.limits)?;
+        let probe = decoder.probe_mp4(&mp4_bytes, &cfg, self.limits, self.video_chunk_timestamp_mode())?;
         let frame_count = probe.seek_plan.keep_indices.len();
         if frame_count == 0 || probe.chunk_timestamps_ms.is_empty() {
             return Err("video clip contains zero frames".into());
@@ -1222,7 +1222,9 @@ mod tests {
                 _: &[u8],
                 cfg: &VideoConfig,
                 _: ImageLimits,
+                timestamp_mode: crate::frontend::images::video::ChunkTimestampMode,
             ) -> Result<VideoTrackProbe> {
+                assert_eq!(timestamp_mode, crate::frontend::images::video::ChunkTimestampMode::Midpoint);
                 self.probe_calls.fetch_add(1, Ordering::Relaxed);
                 let chunk_count = self.frames.len().div_ceil(cfg.chunk_frames);
                 Ok(VideoTrackProbe {
@@ -1524,8 +1526,8 @@ mod tests {
     #[test]
     fn glm_video_clip_is_lazy_and_decodes_at_pre_pad_content_dimensions() {
         use crate::frontend::images::video::{
-            VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings, VideoSeekPlan,
-            VideoTrackProbe,
+            ChunkTimestampMode, VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings,
+            VideoSeekPlan, VideoTrackProbe, chunk_timestamps_ms_for_mode,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1537,9 +1539,11 @@ mod tests {
             fn probe_mp4(
                 &self,
                 _mp4_bytes: &[u8],
-                _cfg: &VideoConfig,
+                cfg: &VideoConfig,
                 _limits: ImageLimits,
+                timestamp_mode: ChunkTimestampMode,
             ) -> Result<VideoTrackProbe> {
+                assert_eq!(timestamp_mode, ChunkTimestampMode::ChunkStart);
                 Ok(VideoTrackProbe {
                     width: 640,
                     height: 360,
@@ -1548,7 +1552,11 @@ mod tests {
                         keep_indices: vec![0, 1, 2, 3],
                         closed_gop_keyframes: vec![0],
                     },
-                    chunk_timestamps_ms: vec![250, 1250],
+                    chunk_timestamps_ms: chunk_timestamps_ms_for_mode(
+                        &[0.0, 0.5, 1.0, 1.5],
+                        cfg.chunk_frames,
+                        timestamp_mode,
+                    ),
                 })
             }
 
@@ -1621,6 +1629,7 @@ mod tests {
         assert!(admitted.description.is_video());
         assert_eq!((admitted.description.geometry.width, admitted.description.geometry.height), (644, 364));
         assert_eq!(admitted.description.geometry.grid_thw, [2, 26, 46]);
+        assert_eq!(admitted.description.video_chunk_timestamps_ms, vec![0, 1000]);
         let chunk_geo = ImageGeometry {
             height: 364,
             width: 644,

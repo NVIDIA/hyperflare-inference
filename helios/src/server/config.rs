@@ -983,6 +983,33 @@ pub(crate) fn validate_loaded_image_processor(
             .into());
         }
     }
+    if let Some(frontend) = frontend
+        && let Some(resolved) = processor.bind_glm_frontend(frontend)?
+        && let Some(tokens) = image_tokens
+    {
+        if resolved.image_id != tokens.feature_token {
+            return Err(format!(
+                "GLM image placeholder token ID ({}) differs from declared frontend.image_tokens.feature_token ({})",
+                resolved.image_id, tokens.feature_token
+            )
+            .into());
+        }
+        if let Some(video_token) = tokens.video_feature_token {
+            if resolved.video_id != Some(video_token) {
+                return Err(format!(
+                    "GLM video placeholder token ID ({:?}) differs from declared frontend.image_tokens.video_feature_token ({video_token})",
+                    resolved.video_id
+                )
+                .into());
+            }
+            if processor.video_config().is_some_and(|cfg| {
+                cfg.framing
+                    == crate::frontend::images::video::VideoFramingKind::TimestampedBracketed
+            }) {
+                resolved.timestamp_delimiters()?;
+            }
+        }
+    }
     if let Some(video_token) = image_tokens.and_then(|layout| layout.video_feature_token) {
         if processor.video_config().is_none() {
             return Err(
@@ -1021,41 +1048,6 @@ pub(crate) fn validate_loaded_image_processor(
                     tokens.feature_token
                 )
                 .into());
-            }
-            if let Some(frontend) = frontend {
-                if frontend.encode("<|image|>", false)? != [tokens.feature_token] {
-                    return Err(format!(
-                        "GLM <|image|> token differs from declared frontend.image_tokens.feature_token ({})",
-                        tokens.feature_token
-                    )
-                    .into());
-                }
-                if frontend.encode("<|video|>", false)? != [video_token] {
-                    return Err(format!(
-                        "GLM <|video|> token differs from declared frontend.image_tokens.video_feature_token ({video_token})"
-                    )
-                    .into());
-                }
-                if processor.video_config().is_some_and(|cfg| {
-                    cfg.framing
-                        == crate::frontend::images::video::VideoFramingKind::TimestampedBracketed
-                }) {
-                    let begin = frontend.encode("<|begin_of_image|>", false)?;
-                    let end = frontend.encode("<|end_of_image|>", false)?;
-                    if begin.len() != 1
-                        || end.len() != 1
-                        || begin[0] == end[0]
-                        || begin[0] == tokens.feature_token
-                        || end[0] == tokens.feature_token
-                        || begin[0] == video_token
-                        || end[0] == video_token
-                    {
-                        return Err(
-                            "GLM video timestamp framing requires distinct single-token <|begin_of_image|> and <|end_of_image|> markers"
-                                .into(),
-                        );
-                    }
-                }
             }
         }
     } else if processor.video_config().is_some() {
@@ -2804,7 +2796,14 @@ mod tests {
         let err = validate_loaded_image_processor(&bad_token_model, &mut proc, Some(&frontend))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("GLM <|video|> token"), "{err}");
+        assert!(err.contains("GLM video placeholder token ID"), "{err}");
+
+        // Startup validation caches resolved GLM markers on `proc` so request preparation reuses them.
+        validate_loaded_image_processor(&model, &mut proc, Some(&frontend)).unwrap();
+        let cached = proc.resolve_glm_markers(&frontend).unwrap();
+        assert_eq!(cached.image_id, image_id);
+        assert_eq!(cached.video_id, Some(video_id));
+        assert!(cached.timestamp_delimiters().is_ok());
 
         // Missing <|begin_of_image|> / <|end_of_image|> fails closed for TimestampedBracketed.
         let no_delims = make_frontend(&["<|image|>", "<|video|>"]);

@@ -168,8 +168,7 @@ def generate(snapshot: Path, output: Path) -> None:
             frames = [frame_pattern(w, h, f, 100 + v_idx) for f in range(num_frames)]
             videos.append(torch.from_numpy(np.stack(frames, axis=0)).permute(0, 3, 1, 2))
             # Build per-frame timestamps so timestamps[::2] == timestamps_sec
-            frame_indices = list(range(num_frames))
-            # Use fps=1000 so frame_indices / fps gives exact millisecond timestamps!
+            # Use fps=1000 so frames_indices / fps gives exact millisecond timestamps.
             fps = 1000.0
             ts_ms = [int(round(t * 1000)) for t in timestamps_sec]
             frame_indices_ms = []
@@ -221,6 +220,11 @@ def generate(snapshot: Path, output: Path) -> None:
                 {
                     "width": w,
                     "height": h,
+                    "frame_pts_secs": [
+                        (int(round(t * 1000)) + offset) / 1000.0
+                        for t in ts
+                        for offset in (0, 500)
+                    ],
                     "chunk_timestamps_ms": [int(round(t * 1000)) for t in ts],
                 }
                 for w, h, ts in video_specs
@@ -239,6 +243,12 @@ def generate(snapshot: Path, output: Path) -> None:
             "<|user|>\n<|begin_of_image|><|image|><|end_of_image|>Describe.<|assistant|>\n",
             images_specs=[(112, 168)],
             video_specs=[],
+        ),
+        run_prompt_case(
+            "video_2fps_standard_pts",
+            "<|user|>\n<|begin_of_video|><|video|><|end_of_video|>Describe.<|assistant|>\n",
+            images_specs=[],
+            video_specs=[(112, 168, [0.0, 1.0])],
         ),
         run_prompt_case(
             "video_timestamped_2chunks",

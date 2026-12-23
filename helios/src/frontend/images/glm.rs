@@ -5,9 +5,105 @@
 
 //! GLM5Next aligned canvas resize, black padding, and CLIP normalization profile.
 
-use super::{ImageGeometry, ImageLimits, ProcessedImages, RgbImage, resize as bicubic};
-use crate::{Error, Failure, FrontendError, Result};
+use super::{
+    ImageGeometry, ImageLimits, ProcessedImages, RgbImage, resize as bicubic, video::VideoConfig,
+};
+use crate::{Error, Failure, FrontendError, Result, frontend::Frontend};
 use std::borrow::Cow;
+
+const IMAGE_TOKEN: &str = "<|image|>";
+const VIDEO_TOKEN: &str = "<|video|>";
+const BEGIN_IMAGE_TOKEN: &str = "<|begin_of_image|>";
+const END_IMAGE_TOKEN: &str = "<|end_of_image|>";
+const BEGIN_VIDEO_TOKEN: &str = "<|begin_of_video|>";
+const END_VIDEO_TOKEN: &str = "<|end_of_video|>";
+
+/// GLM placeholder and frame delimiter token IDs resolved once from the loaded tokenizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedMarkers {
+    pub(crate) image_id: u32,
+    pub(crate) video_id: Option<u32>,
+    pub(crate) begin_image_id: Option<u32>,
+    pub(crate) end_image_id: Option<u32>,
+    pub(crate) begin_video_id: Option<u32>,
+    pub(crate) end_video_id: Option<u32>,
+}
+
+impl ResolvedMarkers {
+    pub(crate) fn is_disallowed_without_media(&self, token_id: u32) -> bool {
+        token_id == self.image_id
+            || self.video_id == Some(token_id)
+            || self.begin_image_id == Some(token_id)
+            || self.end_image_id == Some(token_id)
+            || self.begin_video_id == Some(token_id)
+            || self.end_video_id == Some(token_id)
+    }
+
+    /// Validate and return `(begin_image_id, end_image_id)` required for `TimestampedBracketed`
+    /// GLM video framing, ensuring both encode as single tokens distinct from image/video placeholders.
+    pub(crate) fn timestamp_delimiters(&self) -> Result<(u32, u32)> {
+        let (Some(begin), Some(end)) = (self.begin_image_id, self.end_image_id) else {
+            return Err(
+                "GLM video timestamp framing requires single-token <|begin_of_image|> and <|end_of_image|> markers"
+                    .into(),
+            );
+        };
+        if begin == end
+            || begin == self.image_id
+            || end == self.image_id
+            || self.video_id == Some(begin)
+            || self.video_id == Some(end)
+        {
+            return Err(
+                "GLM video frame delimiters must be distinct from image and video placeholder tokens"
+                    .into(),
+            );
+        }
+        Ok((begin, end))
+    }
+}
+
+/// Cached GLM marker bindings attached to `Profile::Glm` once during startup validation.
+#[derive(Clone, Default)]
+pub(super) struct Markers {
+    resolved: Option<ResolvedMarkers>,
+}
+
+impl Markers {
+    pub(super) fn resolve(&self, frontend: &Frontend) -> Result<ResolvedMarkers> {
+        if let Some(resolved) = self.resolved {
+            return Ok(resolved);
+        }
+        resolve_markers(frontend)
+    }
+
+    pub(super) fn bind_frontend(&mut self, frontend: &Frontend) -> Result<ResolvedMarkers> {
+        self.resolved = None;
+        let resolved = resolve_markers(frontend)?;
+        self.resolved = Some(resolved);
+        Ok(resolved)
+    }
+}
+
+pub(crate) fn resolve_markers(frontend: &Frontend) -> Result<ResolvedMarkers> {
+    let single_token = |marker: &str| -> Result<Option<u32>> {
+        Ok(match frontend.encode(marker, false)?.as_slice() {
+            [token] => Some(*token),
+            _ => None,
+        })
+    };
+    let image_id = single_token(IMAGE_TOKEN)?
+        .ok_or("image placeholder must encode one token")?;
+    let video_id = single_token(VIDEO_TOKEN)?.filter(|&token| token != image_id);
+    Ok(ResolvedMarkers {
+        image_id,
+        video_id,
+        begin_image_id: single_token(BEGIN_IMAGE_TOKEN)?,
+        end_image_id: single_token(END_IMAGE_TOKEN)?,
+        begin_video_id: single_token(BEGIN_VIDEO_TOKEN)?,
+        end_video_id: single_token(END_VIDEO_TOKEN)?,
+    })
+}
 
 pub(super) const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 pub(super) const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
@@ -141,20 +237,11 @@ pub(super) fn video_geometry(
     limits: ImageLimits,
     width: usize,
     height: usize,
+    cfg: &VideoConfig,
     chunk_count: usize,
-    temporal_patch_size: usize,
-    min_pixels: usize,
-    max_pixels: usize,
 ) -> Result<ImageGeometry> {
-    if chunk_count == 0 || temporal_patch_size == 0 {
-        return Err(Error::frontend(FrontendError::Input(Failure::new(
-            "invalid GLM video geometry parameters",
-        ))));
-    }
-    let aligned_frames = chunk_count
-        .checked_mul(temporal_patch_size)
-        .ok_or_else(|| Error::frontend(FrontendError::Input(Failure::new("video frame count overflow"))))?;
-    aligned_geometry(limits, width, height, aligned_frames, min_pixels, max_pixels)
+    let aligned_frames = cfg.aligned_frames(chunk_count)?;
+    aligned_geometry(limits, width, height, aligned_frames, cfg.min_pixels, cfg.max_pixels)
 }
 
 /// Compute aspect-preserving `(content_width, content_height)` prior to black padding, matching
@@ -417,6 +504,8 @@ mod tests {
 
     #[test]
     fn video_geometry_matches_glm5_next_smart_resize() {
+        use crate::frontend::images::video::VideoFramingKind;
+
         let limits = ImageLimits {
             max_patches_per_image: 32_768,
             max_total_patches: 1_000_000,
@@ -426,44 +515,48 @@ mod tests {
         let min_video_pixels = 16 * 2 * FACTOR * FACTOR;
         let max_image_spatiotemporal = 8000 * 2 * FACTOR * FACTOR;
         let max_video_pixels = 240_000 * 2 * FACTOR * FACTOR;
+        let make_cfg = |min_pixels, max_pixels| VideoConfig {
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            fps: 2.0,
+            min_frames: 2,
+            max_frames: 2048,
+            min_pixels,
+            max_pixels,
+            framing: VideoFramingKind::TimestampedBracketed,
+        };
+        let img_budget_cfg = make_cfg(min_video_pixels, max_image_spatiotemporal);
+        let vid_budget_cfg = make_cfg(min_video_pixels, max_video_pixels);
 
         // Single-chunk video with image token bounds matches still-image geometry identically.
         for (w, h) in [(16, 16), (64, 48), (640, 360), (1920, 1080), (4000, 3000)] {
             let still = geometry(limits, w, h).unwrap();
-            let vid = video_geometry(
-                limits,
-                w,
-                h,
-                1,
-                2,
-                min_video_pixels,
-                max_image_spatiotemporal,
-            )
-            .unwrap();
+            let vid = video_geometry(limits, w, h, &img_budget_cfg, 1).unwrap();
             assert_eq!(vid, still, "{w}x{h}");
         }
 
         // 1080p @ 10 chunks stays full aligned resolution (1092x1932); @ 120 chunks downscales
         // within the 240,000-token total spatiotemporal budget (aligned_frames = 240).
-        let short_clip = video_geometry(limits, 1920, 1080, 10, 2, min_video_pixels, max_video_pixels).unwrap();
+        let short_clip = video_geometry(limits, 1920, 1080, &vid_budget_cfg, 10).unwrap();
         assert_eq!((short_clip.width, short_clip.height), (1932, 1092));
         assert_eq!(short_clip.grid_thw, [1, 78, 138]);
         assert_eq!(short_clip.tokens, 39 * 69);
 
-        let long_clip = video_geometry(limits, 1920, 1080, 120, 2, min_video_pixels, max_video_pixels).unwrap();
+        let long_clip = video_geometry(limits, 1920, 1080, &vid_budget_cfg, 120).unwrap();
         assert_eq!((long_clip.width, long_clip.height), (1652, 924));
         assert!(240u128 * (long_clip.width as u128) * (long_clip.height as u128) <= max_video_pixels as u128);
         assert_eq!(video_content_size(1920, 1080, long_clip, 240, min_video_pixels), (1642, 924));
 
         // Tiny 32x32 clip: 1 chunk upscales to meet min_image_tokens=16 (112x112), while
         // 10 chunks already satisfies 20 * 56 * 56 = 62,720 >= 25,088 and stays 56x56.
-        let tiny_1 = video_geometry(limits, 32, 32, 1, 2, min_video_pixels, max_video_pixels).unwrap();
+        let tiny_1 = video_geometry(limits, 32, 32, &vid_budget_cfg, 1).unwrap();
         assert_eq!((tiny_1.width, tiny_1.height), (112, 112));
-        let tiny_10 = video_geometry(limits, 32, 32, 10, 2, min_video_pixels, max_video_pixels).unwrap();
+        let tiny_10 = video_geometry(limits, 32, 32, &vid_budget_cfg, 10).unwrap();
         assert_eq!((tiny_10.width, tiny_10.height), (56, 56));
 
         // Budget smaller than one aligned patch per chunk fails closed.
-        assert!(video_geometry(limits, 64, 64, 4, 2, 1568, 4 * 2 * FACTOR * FACTOR - 1).is_err());
+        let too_small_cfg = make_cfg(1568, 4 * 2 * FACTOR * FACTOR - 1);
+        assert!(video_geometry(limits, 64, 64, &too_small_cfg, 4).is_err());
     }
 
     #[test]

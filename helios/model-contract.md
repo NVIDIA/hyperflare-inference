@@ -498,8 +498,10 @@ are declared together (with `video_token_id` parity on profiles that carry one),
 enforces layout-specific placeholder and framing delimiter requirements (for
 `ImageLayoutKind::Glm`, `video_feature_token` must differ from `feature_token`,
 both must match single-token `<|video|>` and `<|image|>` tokenizer encodings,
-and `TimestampedBracketed` framing requires distinct single-token
-`<|begin_of_image|>` and `<|end_of_image|>` markers), and fails closed for image
+`TimestampedBracketed` framing requires distinct single-token
+`<|begin_of_image|>` and `<|end_of_image|>` markers, and expanded video chunk
+feature positions emit `feature_token` (`<|image|>`) even though unexpanded
+prompts carry `video_feature_token` (`<|video|>`)), and fails closed for image
 preparation profiles and layouts whose video preprocessing or multi-chunk layout
 expansion is not implemented (currently accepting `ImagePreparationKind::Qwen`
 paired with `ImageLayoutKind::Qwen` and `ImagePreparationKind::Glm` paired with
