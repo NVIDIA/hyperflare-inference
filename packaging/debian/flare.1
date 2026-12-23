@@ -43,9 +43,12 @@ Manage remembered publisher trust.
 Search Hugging Face for prepared cores and manage local models.
 Use \fBflare models search\fR [\fIQUERY\fR] to find single-GPU builds for
 the detected platform, or specify \fB\-\-platform\fR \fINAME\fR.
-Use \fB\-\-gpus\fR \fI0,1\fR to select visible GPUs on one platform.
+Use \fB\-\-gpus\fR \fI0,1\fR to select two local GPUs on one platform.
 Use \fB\-\-tensor\-parallel\fR \fIN\fR (alias \fB\-\-tp\fR) to search for
-N ranks on N hosts for integrated GPUs and GB300 or N local GPUs otherwise.
+N ranks. Selecting multiple GPUs requests a single host. Otherwise, for
+N greater than one, integrated GPUs and GB300 default to N hosts.
+Use \fB\-\-topology\fR \fIsingle\-host\fR or \fImulti\-host\fR to
+override the platform default.
 Use \fB\-\-all\fR to include repositories with unknown or unavailable builds.
 .TP
 .B parallax

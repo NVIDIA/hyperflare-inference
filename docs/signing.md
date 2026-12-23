@@ -68,9 +68,13 @@ key on the official source's `main` branch still governs publisher identity.
 
 For tensor-parallel discovery, preserve the default deployment IDs and the
 directory layout under `deployments/<id>/rank-<n>/graphs.safetensors`.
-The CLI checks for consecutive ranks from zero through N minus one.
+The CLI checks that a default ID declaring TP size N has graph files
+for exactly ranks zero through N minus one.
 For example, `gb202-tp2` identifies two local GPUs and `gb10-tp2-cluster`
 identifies two hosts. Both forms accept the exporter's `-pool` suffix.
+With `device_identity: "none"`, a default ID such as
+`unknown-device-tp2-cluster` describes the two-host layout but leaves GPU
+compatibility unknown. Use `--all` to see these deployments.
 Custom IDs and packed files can leave the host layout unknown. A TP count
 in `config.json` alone cannot establish the layout.
 

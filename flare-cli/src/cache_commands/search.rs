@@ -6,7 +6,7 @@ use crate::{
     hardware::{detect_hub_plan_isolated, probe_capabilities_isolated},
     inspect::{Canvas, bytes, text, thousands},
 };
-use flare::catalog::{self, CatalogEntry, PublishedBuild, Topology};
+use flare::catalog::{self, CatalogEntry, DeploymentMatch, PublishedBuild, SearchTarget, Topology};
 use flare_helios::runtime_core::policy::{VisibleGpu, plan_hub_hardware};
 use serde_json::{Value, json};
 
@@ -38,25 +38,46 @@ fn target_platform(args: &ModelSearch) -> Result<Option<String>, Box<dyn std::er
     }
     match detect_hub_plan_isolated(None) {
         Ok(plan) => Ok(Some(plan.platform)),
-        Err(_) if args.tensor_parallel.is_none() => Ok(None),
+        Err(_) if args.tensor_parallel.is_none() && args.topology.is_none() => Ok(None),
         Err(_) => Err(
             "Select a GPU platform with --platform or --gpus for a tensor-parallel search.".into(),
         ),
     }
 }
 
-pub(super) fn run(args: ModelSearch, plain: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let query = args.query.as_deref().unwrap_or_default().trim();
-    let platform = target_platform(&args)?;
+fn search_target<'a>(
+    args: &ModelSearch,
+    platform: &'a str,
+) -> Result<SearchTarget<'a>, &'static str> {
     let tp = args
         .tensor_parallel
         .map_or(args.gpus.len().max(1) as u32, |n| n.get());
-    let entries = match platform.as_deref() {
-        Some(platform) => catalog::search_for_tensor_parallel(query, platform, tp),
-        None => catalog::search(query),
+    let mut target = SearchTarget::new(platform, tp);
+    if let Some(topology) = args.topology {
+        if topology == Topology::MultiHost && tp == 1 {
+            return Err("--topology multi-host requires --tp greater than one");
+        }
+        target.topology = topology;
     }
-    .map_err(|error| format!("Hugging Face search failed: {error}"))?;
-    let results = report(query, platform.as_deref(), tp, args.all, &entries);
+    if args.gpus.len() > 1 {
+        if args.topology == Some(Topology::MultiHost) {
+            return Err("Select at most one local GPU for --topology multi-host");
+        }
+        target.topology = Topology::SingleHost;
+    }
+    Ok(target)
+}
+
+pub(super) fn run(args: ModelSearch, plain: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let query = args.query.as_deref().unwrap_or_default().trim();
+    let platform = target_platform(&args)?;
+    let target = platform
+        .as_deref()
+        .map(|p| search_target(&args, p))
+        .transpose()?;
+    let entries = catalog::search_for_target(query, target)
+        .map_err(|error| format!("Hugging Face search failed: {error}"))?;
+    let results = report(query, target, args.all, &entries);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&results)?);
     } else {
@@ -67,65 +88,60 @@ pub(super) fn run(args: ModelSearch, plain: bool) -> Result<(), Box<dyn std::err
 
 fn availability(
     entry: &CatalogEntry,
-    tp: u32,
-    target: Option<Topology>,
-) -> (bool, &'static str, &'static str) {
-    if tp == 1 {
-        let status = match entry.published_build {
-            PublishedBuild::SingleGpu => "single_gpu",
-            PublishedBuild::Unavailable(_) => "unavailable",
-            PublishedBuild::Unknown => "unknown",
-        };
-        return (
-            entry.published_build == PublishedBuild::SingleGpu,
-            status,
-            entry.published_build.reason(),
-        );
-    }
-    if let Some(target) = target
-        && entry.lists_deployment(tp, target)
-    {
-        return match target {
-            Topology::SingleHost => (true, "single_host", "Local TP build listed"),
-            Topology::MultiHost => (true, "multi_host", "Multi-host TP build listed"),
-        };
-    }
-    let unknown = entry
-        .deployments
-        .iter()
-        .any(|d| d.tensor_parallel == tp && d.topology.is_none());
-    if unknown {
-        (
-            false,
-            "unknown",
-            "Rank count matches but host topology is unknown",
-        )
-    } else if entry.deployments.is_empty() {
-        match entry.published_build {
-            PublishedBuild::Unavailable(reason) => (false, "unavailable", reason),
-            _ => (false, "unknown", "TP deployments unknown"),
+    target: Option<SearchTarget<'_>>,
+    evidence: DeploymentMatch,
+) -> (&'static str, &'static str) {
+    let Some(target) = target else {
+        return ("unknown", PublishedBuild::Unknown.reason());
+    };
+    match evidence {
+        DeploymentMatch::Listed if target.tensor_parallel == 1 => {
+            ("single_gpu", PublishedBuild::SingleGpu.reason())
         }
-    } else {
-        (false, "unavailable", "No matching TP deployment listed")
+        DeploymentMatch::Listed => match target.topology {
+            Topology::SingleHost => ("single_host", "Local TP build listed"),
+            Topology::MultiHost => ("multi_host", "Multi-host TP build listed"),
+        },
+        DeploymentMatch::UnknownTopology => {
+            ("unknown", "Rank count matches but host topology is unknown")
+        }
+        DeploymentMatch::UnknownPlatform => (
+            "unknown",
+            "Rank count and host layout match but the GPU platform is unspecified",
+        ),
+        DeploymentMatch::Unknown if target.tensor_parallel == 1 => {
+            ("unknown", PublishedBuild::Unknown.reason())
+        }
+        DeploymentMatch::Unknown => (
+            "unknown",
+            "TP deployment metadata unavailable or incomplete",
+        ),
+        DeploymentMatch::Unavailable => match entry.published_build {
+            PublishedBuild::Unavailable(reason)
+                if target.tensor_parallel == 1 || entry.deployments.is_empty() =>
+            {
+                ("unavailable", reason)
+            }
+            _ => ("unavailable", "No matching TP deployment listed"),
+        },
     }
 }
 
 fn report(
     query: &str,
-    platform: Option<&str>,
-    tp: u32,
+    target: Option<SearchTarget<'_>>,
     all: bool,
     entries: &[CatalogEntry],
 ) -> Value {
-    let target = platform.map(|platform| Topology::for_search(platform, tp));
     let filtered = target.is_some() && !all;
     let models: Vec<_> = entries
         .iter()
         .filter_map(|entry| {
-            let (matches, status, reason) = availability(entry, tp, target);
-            if filtered && !matches {
+            let evidence = target.map_or(DeploymentMatch::Unknown, |t| entry.deployment_match(t));
+            if filtered && evidence != DeploymentMatch::Listed {
                 return None;
             }
+            let (status, reason) = availability(entry, target, evidence);
             Some(json!({
                 "id": entry.id,
                 "downloads": entry.downloads,
@@ -148,10 +164,10 @@ fn report(
         .collect();
     json!({
         "query": query,
-        "platform": platform,
-        "single_gpu_only": filtered && tp == 1,
-        "tensor_parallel": platform.map(|_| tp),
-        "topology": target,
+        "platform": target.map(|t| t.platform),
+        "single_gpu_only": filtered && target.is_some_and(|t| t.tensor_parallel == 1),
+        "tensor_parallel": target.map(|t| t.tensor_parallel),
+        "topology": target.map(|t| t.topology),
         "filtered": filtered,
         "metadata": "unverified",
         "hidden": entries.len() - models.len(),
@@ -265,6 +281,55 @@ mod tests {
     use flare::catalog::PublishedDeployment;
 
     #[test]
+    fn explicit_gpus_and_layout_reach_the_filter_and_report() {
+        use crate::cli::{CacheCommand, Cli, Command};
+        use clap::Parser;
+        let parse = |flags: &[&str]| {
+            let args = ["flare", "models", "search"].iter().chain(flags);
+            let Command::Models(models) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected models");
+            };
+            let CacheCommand::Search(search) = models.command else {
+                panic!("expected search");
+            };
+            search
+        };
+        let local = parse(&["--gpus", "0,1"]);
+        let target = search_target(&local, "gb300").unwrap();
+        assert_eq!(target.tensor_parallel, 2);
+        assert_eq!(target.topology, Topology::SingleHost);
+        let station = parse(&["--gpus", "0", "--tp", "2"]);
+        assert_eq!(
+            search_target(&station, "gb300").unwrap().topology,
+            Topology::MultiHost
+        );
+        for (platform, layout, expected) in [
+            ("gb300", "single-host", Topology::SingleHost),
+            ("gb202", "multi-host", Topology::MultiHost),
+        ] {
+            let args = parse(&["--platform", platform, "--tp", "2", "--topology", layout]);
+            let target = search_target(&args, args.platform.as_deref().unwrap()).unwrap();
+            assert_eq!(target.topology, expected);
+            let entry = CatalogEntry {
+                deployments: vec![PublishedDeployment {
+                    id: "test".into(),
+                    tensor_parallel: 2,
+                    topology: Some(expected),
+                    platform: Some(platform),
+                }],
+                ..Default::default()
+            };
+            let results = report("", Some(target), false, &[entry]);
+            assert_eq!(results["topology"], json!(expected));
+            assert_eq!(results["models"][0]["published_build"], json!(expected));
+        }
+        let conflict = parse(&["--gpus", "0,1", "--topology", "multi-host"]);
+        assert!(search_target(&conflict, "gb300").is_err());
+        let single = parse(&["--tp", "1", "--topology", "multi-host"]);
+        assert!(search_target(&single, "gb10").is_err());
+    }
+
+    #[test]
     fn mixed_station_uses_the_selected_platform_for_tp() {
         let gpu = |ordinal, platform, architecture| VisibleGpu {
             ordinal,
@@ -281,30 +346,35 @@ mod tests {
         ];
         let rtx = selected_platform(&station, &[2, 1]).unwrap();
         let gb300 = selected_platform(&station, &[0]).unwrap();
-        assert_eq!(Topology::for_search(rtx, 2), Topology::SingleHost);
-        assert_eq!(Topology::for_search(gb300, 2), Topology::MultiHost);
-        assert_eq!(Topology::for_search(gb300, 1), Topology::SingleHost);
+        assert_eq!(SearchTarget::new(rtx, 2).topology, Topology::SingleHost);
+        assert_eq!(SearchTarget::new(gb300, 2).topology, Topology::MultiHost);
+        assert_eq!(SearchTarget::new(gb300, 1).topology, Topology::SingleHost);
         assert!(selected_platform(&station, &[0, 2]).is_err());
         assert!(selected_platform(&station, &[3]).is_err());
     }
 
     #[test]
     fn tp_search_requires_both_requested_width_and_host_layout() {
-        let build = |id: &str, width, layout| CatalogEntry {
+        let build = |id: &str, width, layout, platform| CatalogEntry {
             id: id.into(),
+            published_build: PublishedBuild::Unavailable("Only multi-GPU deployments listed"),
             deployments: vec![PublishedDeployment {
                 id: id.into(),
                 tensor_parallel: width,
                 topology: layout,
+                platform,
             }],
             ..Default::default()
         };
-        let entries = [
-            build("local", 2, Some(Topology::SingleHost)),
-            build("cluster", 2, Some(Topology::MultiHost)),
-            build("opaque", 2, None),
-            build("larger", 4, Some(Topology::MultiHost)),
-        ];
+        let entries = |platform| {
+            [
+                build("local", 2, Some(Topology::SingleHost), Some(platform)),
+                build("cluster", 2, Some(Topology::MultiHost), Some(platform)),
+                build("opaque", 2, None, None),
+                build("larger", 4, Some(Topology::MultiHost), Some(platform)),
+                build("anonymous", 2, Some(Topology::MultiHost), None),
+            ]
+        };
         for (platform, expected, layout, title) in [
             ("gb202", "local", "single_host", "2 local GPUs"),
             ("gb10", "cluster", "multi_host", "2 hosts"),
@@ -312,19 +382,37 @@ mod tests {
             ("ga10b", "cluster", "multi_host", "2 hosts"),
             ("gb300", "cluster", "multi_host", "2 hosts"),
         ] {
-            let filtered = report("", Some(platform), 2, false, &entries);
-            assert_eq!(filtered["hidden"], 3);
+            let filtered = report(
+                "",
+                Some(SearchTarget::new(platform, 2)),
+                false,
+                &entries(platform),
+            );
+            assert_eq!(filtered["hidden"], 4);
             assert_eq!(filtered["single_gpu_only"], false);
             assert_eq!(filtered["topology"], layout);
             assert_eq!(filtered["models"][0]["id"], expected);
             assert_eq!(filtered["models"][0]["published_build"], layout);
             assert!(render(&filtered, Canvas::sized(80, false)).contains(title));
         }
-        let all = report("", Some("gb10"), 2, true, &entries);
+        let all = report(
+            "",
+            Some(SearchTarget::new("gb10", 2)),
+            true,
+            &entries("gb10"),
+        );
         assert_eq!(all["hidden"], 0);
         assert_eq!(all["models"][0]["published_build"], "unavailable");
         assert_eq!(all["models"][2]["published_build"], "unknown");
         assert_eq!(all["models"][3]["published_build"], "unavailable");
+        assert_eq!(all["models"][4]["published_build"], "unknown");
+        assert_eq!(all["models"][4]["deployments"][0]["topology"], "multi_host");
+        assert!(
+            all["models"][4]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("GPU platform")
+        );
         let plain = render(&all, Canvas::sized(80, false));
         assert!(plain.contains("TP2 multi-host"));
         assert!(plain.contains("TP4 multi-host"));
@@ -357,7 +445,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let filtered = report("core", Some("gb10"), 1, false, &entries);
+        let filtered = report("core", Some(SearchTarget::new("gb10", 1)), false, &entries);
         assert_eq!(filtered["metadata"], "unverified");
         assert_eq!(filtered["hidden"], 2);
         assert_eq!(filtered["models"].as_array().unwrap().len(), 1);
@@ -374,7 +462,7 @@ mod tests {
         assert!(plain.contains("--all"));
         assert!(!plain.contains("core-multi"));
 
-        let all = report("core", Some("gb10"), 1, true, &entries);
+        let all = report("core", Some(SearchTarget::new("gb10", 1)), true, &entries);
         assert_eq!(all["hidden"], 0);
         assert_eq!(all["models"][0]["published_build"], "unavailable");
         assert_eq!(all["models"][1], *model);
@@ -393,7 +481,7 @@ mod tests {
             hardware: "GB202".into(),
             ..Default::default()
         }];
-        let results = report("", None, 1, false, &entries);
+        let results = report("", None, false, &entries);
         assert!(results["platform"].is_null());
         assert_eq!(results["single_gpu_only"], false);
         assert_eq!(results["models"][0]["revision"], entries[0].revision);
@@ -403,10 +491,10 @@ mod tests {
         assert!(plain.contains(r"gb202-\u{1b}[2J\n"));
         assert!(!plain.contains('\x1b'));
 
-        let filtered = report("", Some("gb10"), 1, false, &entries);
+        let filtered = report("", Some(SearchTarget::new("gb10", 1)), false, &entries);
         assert_eq!(filtered["models"], json!([]));
         assert!(render(&filtered, Canvas::sized(80, false)).contains("--all"));
-        let empty = report("absent", Some("gb10"), 1, false, &[]);
+        let empty = report("absent", Some(SearchTarget::new("gb10", 1)), false, &[]);
         assert!(render(&empty, Canvas::sized(80, false)).contains("No matching repositories"));
     }
 }

@@ -180,15 +180,24 @@ pub struct ModelSearch {
             .map(|value| value.to_ascii_lowercase()))]
     pub platform: Option<String>,
 
-    /// Select visible GPU indices on one platform. Defaults TP to the number selected.
+    /// Select visible GPU indices on one platform. Multiple indices request local TP.
+    /// Defaults TP to the number selected.
     #[arg(long, value_name = "N[,N...]", value_delimiter = ',', action = clap::ArgAction::Set,
         value_parser = clap::value_parser!(i32).range(0..))]
     pub gpus: Vec<i32>,
 
-    /// Match exactly N ranks. For N > 1, look for N hosts on integrated GPUs
-    /// and GB300, or N local GPUs on other platforms.
+    /// Match exactly N ranks. For N > 1, integrated GPUs and GB300 default to
+    /// multi-host. Other platforms default to single-host.
     #[arg(long, visible_alias = "tp", value_name = "N")]
     pub tensor_parallel: Option<std::num::NonZeroU32>,
+
+    /// Override the default layout for a tensor-parallel search.
+    #[arg(long, value_parser = PossibleValuesParser::new(["single-host", "multi-host"])
+        .map(|layout| match layout.as_str() {
+            "multi-host" => flare::catalog::Topology::MultiHost,
+            _ => flare::catalog::Topology::SingleHost,
+        }))]
+    pub topology: Option<flare::catalog::Topology>,
 
     /// Include repositories with unknown or unavailable builds for this target.
     #[arg(long)]

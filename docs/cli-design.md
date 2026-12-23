@@ -506,6 +506,8 @@ from `ignition export` and `debug-serve`.
 flare models search
 flare models search qwen --platform gb10
 flare models search --platform gb202 --tp 2
+flare models search --platform gb202 --tp 2 --topology multi-host
+flare models search --platform gb300 --tp 2 --topology single-host
 flare models search --gpus 1,2
 flare models search --platform gb10 --tensor-parallel 4
 flare models search qwen --all --json
@@ -529,10 +531,13 @@ matches. An explicit TP request requires a detected or selected platform.
 
 `--tensor-parallel N` (alias `--tp N`) requests exactly N ranks. With
 `--gpus`, N defaults to the number of selected GPUs. An explicit N overrides
-that count. For N greater than one, the selected platform determines the
-layout, even when a host contains GPUs from several platforms.
+that count. Selecting multiple local GPUs requests a single-host deployment.
+With one or no GPU indices and N greater than one, the platform sets the
+default layout. Use `--topology single-host` or `--topology multi-host` to
+choose a layout explicitly. Multi-host searches require at least two ranks
+and accept at most one local GPU index.
 
-| Selected platform | TP2 search target |
+| Selected platform | Default TP2 search target |
 |---|---|
 | `gb10`, `ga10b`, `gb10b` | Two hosts with one integrated GPU each |
 | `gb300` | Two hosts with one GB300 each, including DGX Station searches |
@@ -540,7 +545,8 @@ layout, even when a host contains GPUs from several platforms.
 
 For example, on a DGX Station with GB300 at ordinal 0 and two GB202 cards
 at ordinals 1 and 2, `--gpus 1,2` searches for local TP2. `--gpus 0 --tp 2`
-searches for a two-host GB300 deployment. Search does not check peer
+searches for a two-host GB300 deployment. On a host with two GB300 GPUs,
+`--gpus 0,1` searches for local TP2. Search does not check peer
 availability, transport support, local capacity or memory fit.
 
 For TP1, search checks the platform revision or its `-tp1` fallback. For
@@ -549,15 +555,20 @@ is listed, the exact `<platform>-tp<N>` revision when present. To download
 a match on a separate revision, select it with `ORG/MODEL@REVISION`.
 Search checks each deployment's rank files against the
 [exporter's naming convention](signing.md#make-a-core-discoverable-on-hugging-face).
-Use `--all` to include other matches and see why they were excluded.
+Use `--all` to include other matches and see why they were excluded. If
+neither revision confirms a match, the CLI favors a revision listing the
+requested rank count with uncertain layout or platform. An unreadable
+revision leaves availability unknown even if the other revision lists
+only incompatible builds.
 
 `--json` reports `platform`, `tensor_parallel` and `topology` (null without a
 target), whether results are `filtered`, whether `single_gpu_only` is active,
 the number of matches `hidden` and a `models` array. Each entry gives the
 repository `id`, the target's `published_build` status (`single_gpu`,
 `single_host`, `multi_host`, `unavailable` or `unknown`), a `reason` and the
-`deployments` observed on the target revision. A different platform's
-`revision` may supply display metadata.
+`deployments` observed on the target revision. Each deployment lists
+its ID, rank count, platform and topology. An unknown platform or topology
+is null. A different platform's `revision` may supply display metadata.
 When the Hub reports an update time for the displayed revision, the terminal
 shows its UTC date as `Hub updated YYYY-MM-DD`. JSON preserves the full
 timestamp in `revision_updated_at` or an empty string if unavailable.
