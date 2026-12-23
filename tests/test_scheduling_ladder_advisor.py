@@ -4,15 +4,27 @@
 import json
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 
+from ignition import planning
 from ignition.components import capacity as cap
+from ignition.declaration import Checkpoint, RankCosts, Recipe
+from ignition.parameters import (
+    MixedPrefillParameters,
+    ParameterContext,
+    PromptLogprobsParameters,
+    RecipeParameters,
+    SpeculationParameters,
+)
 from scripts.scheduling_sim.ladder_advisor import (
     GIB,
+    HEADROOM_CHUNK_TOKEN_BYTES,
+    HEADROOM_CHUNK_TOKENS,
     KIB,
     MIB,
+    MINIMUM_REQUEST_TOKENS,
     LadderSpec,
     MemoryModel,
     build_synthetic_catalog,
@@ -164,6 +176,18 @@ def test_load_trace_supports_json_object_and_nanosecond_origin(tmp_path):
             [{"prompt_tokens": 100, "cached_prefix_tokens": 10, "prefix_tokens": 20, "output_tokens": 10}],
             "conflicting",
         ),
+        (
+            [{"prompt_tokens": 100, "cached_prefix_tokens": 20, "computed_prompt_tokens": 30, "output_tokens": 10}],
+            "must equal",
+        ),
+        (
+            [{"prompt_tokens": 100, "cached_prefix_tokens": 60, "computed_prompt_tokens": 60, "output_tokens": 10}],
+            "must equal",
+        ),
+        (
+            [{"total_prompt_tokens": 100, "prefix_tokens": 10, "computed_prompt_tokens": 80, "output_tokens": 10}],
+            "must equal",
+        ),
         ([{"prompt_tokens": 100, "output_tokens": 0}], "integer >= 1"),
         (
             [
@@ -184,7 +208,54 @@ def test_load_trace_rejects_invalid_inputs(tmp_path, rows, match):
         load_trace(trace_file)
 
 
+def test_load_trace_accepts_consistent_prompt_cached_computed_triple(tmp_path):
+    trace_file = tmp_path / "consistent.jsonl"
+    _write_jsonl(
+        trace_file,
+        [
+            {
+                "arrival_s": 0.0,
+                "prompt_tokens": 1024,
+                "cached_prefix_tokens": 768,
+                "computed_prompt_tokens": 256,
+                "output_tokens": 16,
+            },
+            {
+                "arrival_s": 0.1,
+                "total_prompt_tokens": 512,
+                "reused_prompt_tokens": 0,
+                "computed_prompt_tokens": 512,
+                "output_tokens": 8,
+            },
+        ],
+    )
+    records = load_trace(trace_file)
+    assert [(r.prompt_tokens, r.cached_prefix_tokens, r.computed_prompt_tokens) for r in records] == [
+        (1024, 768, 256),
+        (512, 0, 512),
+    ]
+    with pytest.raises(ValueError, match="must equal"):
+        TraceRecord(
+            name="bad-direct",
+            arrival_ms=0.0,
+            prompt_tokens=100,
+            cached_prefix_tokens=30,
+            computed_prompt_tokens=40,
+            output_tokens=8,
+        )
+
+
 def test_ladder_spec_matches_ignition_capacity_invariants():
+    rect_spec = LadderSpec(
+        max_concurrency=8,
+        prefill_chunk=4096,
+        draft_tokens=7,
+        token_capacity=64,
+        packed_verification=False,
+    )
+    assert rect_spec.speculative_widths == cap.sparse_speculative_widths(7) == (1, 2, 4, 8)
+    assert rect_spec.effective_graph_budget is None
+
     spec = LadderSpec(
         max_concurrency=8,
         prefill_chunk=4096,
@@ -194,7 +265,9 @@ def test_ladder_spec_matches_ignition_capacity_invariants():
     )
     assert spec.decode_batches == cap.batch_capacities(8) == (1, 2, 4, 6, 8)
     assert spec.prefill_ladder == cap.prefill_capacities(4096) == (256, 512, 1024, 2048, 3072, 4096)
-    assert spec.speculative_widths == cap.sparse_speculative_widths(7) == (1, 2, 4, 8)
+    assert spec.speculative_widths == SpeculationParameters(draft_tokens=7, packed_verification=True).widths == (
+        1, 2, 3, 4, 5, 6, 7, 8,
+    )
     assert spec.effective_graph_budget == cap.default_packed_graph_budget(8, 8, 64)
     flags = spec.export_flags()
     assert "--max-concurrency" in flags and "8" in flags
@@ -206,6 +279,120 @@ def test_ladder_spec_matches_ignition_capacity_invariants():
         LadderSpec(prefill_chunk=100)
     with pytest.raises(ValueError, match="draft_tokens > 0"):
         LadderSpec(draft_tokens=0, graph_budget=8)
+
+
+def test_build_synthetic_catalog_packed_verification_shapes_and_costs():
+    spec = LadderSpec(
+        max_concurrency=32,
+        prefill_chunk=4096,
+        draft_tokens=7,
+        token_capacity=128,
+        packed_verification=True,
+        graph_budget=64,
+    )
+    packed_cat = build_synthetic_catalog(spec, timing_model="blackwell")
+    rect_cat = build_synthetic_catalog(replace(spec, packed_verification=False, graph_budget=None), timing_model="blackwell")
+
+    by_name = {g.name: g for g in packed_cat}
+    # Sub-2x packed shapes (1.5x floors) must not be inflated into width-2 rectangular graphs.
+    for inflated in ("packed-b4-w2-t6", "packed-b8-w2-t12", "packed-b16-w2-t24", "packed-b32-w2-t48"):
+        assert inflated not in by_name
+
+    # True width-2 shapes must be preserved and priced at their exact packed token counts.
+    rect_by_bw = {(g.decode_capacity, g.width): g for g in rect_cat if g.decode_capacity and not g.prefill_capacity}
+    for batch in (4, 8, 16, 32):
+        name = f"packed-b{batch}-w2-t{batch * 2}"
+        assert name in by_name
+        g = by_name[name]
+        assert g.decode_capacity == batch
+        assert g.width == 2
+        assert g.duration_ms == rect_by_bw[(batch, 2)].duration_ms
+
+    # Every packed graph must cover decode_capacity * width <= packed_tokens and count only distinct >=2x widths.
+    packed_shapes = cap.packed_speculative_shapes(32, 8, 128, 64)
+    expected_keys = {
+        (batch, min(8, tokens // batch))
+        for batch, tokens in packed_shapes
+        if tokens // batch >= 2
+    }
+    packed_graphs = [g for g in packed_cat if g.name.startswith("packed-")]
+    assert len(packed_graphs) == len(expected_keys)
+    for g in packed_graphs:
+        packed_tokens = int(g.name.rsplit("-t", 1)[1])
+        assert g.decode_capacity * g.width <= packed_tokens
+        expected_ms = round(10.5 + 1.4 * g.decode_capacity + 0.95 * packed_tokens + 1.2 * (g.width - 1), 2)
+        assert g.duration_ms == expected_ms
+
+    # Default budget at C=4 omits the single 1.5x shape (4, 6) and retains the 9 >=2x packed shapes.
+    c4_spec = LadderSpec(max_concurrency=4, prefill_chunk=4096, draft_tokens=7, token_capacity=32, packed_verification=True)
+    c4_cat = build_synthetic_catalog(c4_spec, timing_model="gb10")
+    c4_packed = [g for g in c4_cat if g.name.startswith("packed-")]
+    assert len(c4_packed) == 9
+    assert all(g.name != "packed-b4-w2-t6" for g in c4_packed)
+
+
+def test_replay_trace_heap_matches_simulator_on_out_of_order_clipping_and_large_traces():
+    # Out-of-order arrivals with identical timestamps match simulator.run bit-for-bit.
+    unsorted_records = [
+        TraceRecord(
+            name=f"ooo-{i}",
+            arrival_ms=float((15 - i) // 3 * 40),
+            prompt_tokens=2048,
+            cached_prefix_tokens=1024,
+            computed_prompt_tokens=1024,
+            output_tokens=32 + (i % 5) * 8,
+            max_new_tokens=256,
+            acceptance=(0.75, 0.65, 0.55, 0.45, 0.35, 0.25, 0.15),
+        )
+        for i in range(16)
+    ]
+    graphs = synthetic_catalog()
+    val = Value(8.0)
+    ref = sim_run([r.to_request() for r in unsorted_records], graphs, val, seed=11, horizon_ms=1e9, max_steps=100_000)
+    rep = replay_trace(unsorted_records, graphs, val, max_active=64, replay_mode="open", seed=11)
+    assert rep.unfinished == ref.summary["unfinished"] == 0
+    assert rep.launches == ref.summary["launches"]
+    assert rep.busy_ms == pytest.approx(round(ref.summary["busy_ms"], 2))
+    assert rep.elapsed_ms == pytest.approx(round(ref.summary["elapsed_ms"], 2))
+
+    # Admission clipping accurately tracks max_queue_depth and distinct clipped requests.
+    burst = [
+        TraceRecord(
+            name=f"b-{i}",
+            arrival_ms=0.0,
+            prompt_tokens=1024,
+            cached_prefix_tokens=0,
+            computed_prompt_tokens=1024,
+            output_tokens=24,
+            max_new_tokens=256,
+            acceptance=(0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1),
+        )
+        for i in range(6)
+    ]
+    clipped = replay_trace(burst, graphs, val, max_active=2, replay_mode="open", seed=3)
+    assert clipped.completed == 6
+    assert clipped.max_queue_depth == 4
+    assert clipped.clipped_requests == 4
+    assert clipped.queue_wait_ms["max"] > 0.0
+
+    # Large trace completes with O(N log N) arrival handling.
+    large = [
+        TraceRecord(
+            name=f"lg-{i:04d}",
+            arrival_ms=float(i * 120.0),
+            prompt_tokens=512,
+            cached_prefix_tokens=256,
+            computed_prompt_tokens=256,
+            output_tokens=16,
+            max_new_tokens=128,
+            acceptance=(0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1),
+        )
+        for i in range(1500)
+    ]
+    large_rep = replay_trace(large, graphs, val, max_active=16, replay_mode="open", seed=5)
+    assert large_rep.completed == 1500
+    assert large_rep.unfinished == 0
+    assert large_rep.launches > 1500
 
 
 def test_open_loop_replay_matches_simulator_run_bit_exact():
@@ -361,6 +548,154 @@ def test_recommend_ladder_widens_underprovisioned_stock_and_respects_no_widen():
 
     capped = recommend_ladder(bursty, stock=tight_stock, allow_widen=False)
     assert capped["recommended"]["ladder"]["max_concurrency"] == 4
+
+
+def test_no_widen_enforces_non_power_of_two_stock_ceiling():
+    # Non-power-of-two stock concurrency=6 with 6 active sessions: next power-of-two is 8,
+    # which --no-widen must never recommend.
+    six_sessions = _make_session_trace(num_sessions=6, turns_per_session=4)
+    stock_c6 = LadderSpec(max_concurrency=6, prefill_chunk=4096, draft_tokens=7, token_capacity=64)
+    rep_c6 = recommend_ladder(six_sessions, stock=stock_c6, allow_widen=False)
+    assert rep_c6["recommended"]["ladder"]["max_concurrency"] <= 6
+    assert rep_c6["recommended"]["ladder"]["max_concurrency"] == 6
+    assert all(ev["max_concurrency"] <= 6 for ev in rep_c6["evaluations"])
+
+    # Non-power-of-two stock concurrency=12 with 10 active sessions: next power-of-two is 16,
+    # which --no-widen must cap at 12.
+    ten_sessions = _make_session_trace(num_sessions=10, turns_per_session=3)
+    stock_c12 = LadderSpec(max_concurrency=12, prefill_chunk=4096, draft_tokens=7, token_capacity=128)
+    rep_c12 = recommend_ladder(ten_sessions, stock=stock_c12, allow_widen=False)
+    assert rep_c12["recommended"]["ladder"]["max_concurrency"] <= 12
+    assert rep_c12["recommended"]["ladder"]["max_concurrency"] == 12
+    assert all(ev["max_concurrency"] <= 12 for ev in rep_c12["evaluations"])
+
+    # Guardrail promotion from C=4 on a rare 6-way burst under stock C=6 must cap at 6, never 8.
+    records: list[TraceRecord] = []
+    t = 0.0
+    for i in range(220):
+        records.append(
+            TraceRecord(
+                name=f"solo-{i:03d}",
+                arrival_ms=t,
+                prompt_tokens=2048,
+                cached_prefix_tokens=1024,
+                computed_prompt_tokens=1024,
+                output_tokens=48,
+                max_new_tokens=512,
+                acceptance=(0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1),
+            )
+        )
+        t += 3000.0
+    burst_t = t + 2000.0
+    for j in range(6):
+        records.append(
+            TraceRecord(
+                name=f"burst6-{j}",
+                arrival_ms=burst_t,
+                prompt_tokens=1024,
+                cached_prefix_tokens=0,
+                computed_prompt_tokens=1024,
+                output_tokens=8,
+                max_new_tokens=512,
+                acceptance=(0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1),
+            )
+        )
+    promo_c6 = recommend_ladder(records, stock=stock_c6, replay_mode="open", allow_widen=False)
+    assert promo_c6["guardrail_promotions"] >= 1
+    assert promo_c6["recommended"]["ladder"]["max_concurrency"] == 6
+    assert all(ev["max_concurrency"] <= 6 for ev in promo_c6["evaluations"])
+
+    # Even when min_concurrency exceeds stock.max_concurrency, --no-widen never exceeds stock.
+    clamped_min = recommend_ladder(six_sessions, stock=stock_c6, min_concurrency=8, allow_widen=False)
+    assert clamped_min["recommended"]["ladder"]["max_concurrency"] == 6
+
+
+def test_ladder_advisor_matches_ignition_planning_and_parameters_contract():
+    assert HEADROOM_CHUNK_TOKENS == planning.HEADROOM_CHUNK_TOKENS
+    assert HEADROOM_CHUNK_TOKEN_BYTES == planning.HEADROOM_CHUNK_TOKEN_BYTES
+    assert MINIMUM_REQUEST_TOKENS == planning.MINIMUM_REQUEST_TOKENS
+
+    gpu = planning.Gpu(0, "Test GPU", "GPU-0", 96 * GIB, 94 * GIB, (12, 0))
+    state_row_bytes = 40 * MIB
+    page_bytes = 256 * KIB
+    graph_bytes = 2 * GIB
+    weights_bytes = 87 * GIB
+
+    for prefill_chunk, mixed_prefill, draft_tokens, verification_rows in (
+        (4096, False, 7, None),
+        (8192, False, 5, 1),
+        (4096, True, 7, None),
+        (8192, True, 0, None),
+    ):
+        spec = LadderSpec(
+            max_concurrency=8,
+            prefill_chunk=prefill_chunk,
+            draft_tokens=draft_tokens,
+            token_capacity=64 if draft_tokens > 0 else None,
+            mixed_prefill=mixed_prefill,
+        )
+        params = spec.to_recipe_parameters()
+        rank_cost = RankCosts(state_row_bytes=state_row_bytes, page_bytes=page_bytes, graph_bytes=graph_bytes)
+        checkpoint = Checkpoint(
+            alias="contract-ckpt",
+            repository="nvidia/contract",
+            revision="rev0",
+            architecture="test",
+            stored_bytes=weights_bytes,
+            device_bytes=weights_bytes,
+        )
+        recipe = Recipe(
+            name="contract-recipe",
+            served_model_name="contract",
+            checkpoints=(checkpoint,),
+            context=262_144,
+            page_tokens=128,
+            ranks={1: rank_cost},
+            plain_ranks={1: rank_cost},
+            prepare=lambda *args, **kwargs: None,
+            usage=lambda *args, **kwargs: (),
+            parameters=params,
+            verification_rows=verification_rows,
+        )
+        plan = planning.fit(recipe, checkpoint, (gpu,), parameters=params, lcm_shards=1)
+        mem = MemoryModel(
+            state_row_bytes=state_row_bytes,
+            page_bytes=page_bytes,
+            page_tokens=128,
+            verification_rows=verification_rows,
+            free_vram_bytes=gpu.free_bytes,
+            fixed_base_bytes=weights_bytes + graph_bytes + planning.base_headroom_bytes((gpu,)),
+        )
+        assert mem.live_rows(spec) == plan.live_rows
+        assert mem.live_bytes(spec) == plan.live_bytes
+        assert mem.chunk_extra_headroom_bytes(spec) == plan.headroom_bytes - planning.base_headroom_bytes((gpu,))
+
+        rec = LadderSpec(
+            max_concurrency=4,
+            prefill_chunk=4096,
+            draft_tokens=draft_tokens,
+            token_capacity=32 if draft_tokens > 0 else None,
+            mixed_prefill=mixed_prefill,
+        )
+        est = mem.estimate_reclamation(spec, rec, graphs_eliminated=0)
+        assert est["stock_fits"] == plan.fits
+        assert est["stock_kv_pages"] == plan.pages
+        assert est["stock_guaranteed_tokens_per_req"] == plan.guaranteed_tokens
+
+    # Every CLI flag emitted by LadderSpec.export_flags must be recognized by ignition RecipeParameters.
+    full_proto = RecipeParameters(
+        speculation=SpeculationParameters(draft_tokens=7, packed_verification=True, graph_budget=10),
+        prompt_logprobs=PromptLogprobsParameters(),
+        mixed_prefill=MixedPrefillParameters(),
+    )
+    known_flags = set(full_proto.option_arities(ParameterContext(root=full_proto)))
+    for candidate in (
+        LadderSpec(max_concurrency=4, draft_tokens=0),
+        LadderSpec(max_concurrency=8, draft_tokens=7, packed_verification=True, mtp_only=False),
+        LadderSpec(max_concurrency=16, draft_tokens=7, mixed_prefill=True, prompt_logprobs=True),
+    ):
+        emitted_flags = {tok for tok in candidate.export_flags() if tok.startswith("--")}
+        assert emitted_flags <= known_flags
 
 
 def test_recommend_ladder_preserves_prefill_chunk_floor_and_trims_oversized_chunk():

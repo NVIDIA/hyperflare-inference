@@ -46,10 +46,13 @@ class TraceRecord:
             self.prompt_tokens < 0
             or self.cached_prefix_tokens < 0
             or self.computed_prompt_tokens < 0
-            or self.cached_prefix_tokens > self.prompt_tokens
-            or self.computed_prompt_tokens > self.prompt_tokens
+            or self.cached_prefix_tokens + self.computed_prompt_tokens != self.prompt_tokens
         ):
-            raise ValueError(f"{self.name}: invalid prompt or cached prefix token counts")
+            raise ValueError(
+                f"{self.name}: prompt_tokens ({self.prompt_tokens}) must equal "
+                f"cached_prefix_tokens ({self.cached_prefix_tokens}) + "
+                f"computed_prompt_tokens ({self.computed_prompt_tokens})"
+            )
         if self.output_tokens < 1 or self.max_new_tokens < 1:
             raise ValueError(f"{self.name}: output_tokens and max_new_tokens must be positive")
         if self.think_ms is not None and (not isfinite(self.think_ms) or self.think_ms < 0):
@@ -149,8 +152,11 @@ def _parse_prompt_counts(row: dict[str, Any], *, context: str) -> tuple[int, int
     if prompt_key is not None:
         prompt = _require_int(row, prompt_key, context=context, minimum=0)
         if computed is not None and cached is not None:
-            if cached > prompt or computed > prompt:
-                raise ValueError(f"{context}: cached/computed prompt tokens exceed prompt_tokens")
+            if cached + computed != prompt:
+                raise ValueError(
+                    f"{context}: cached prefix ({cached}) + computed_prompt_tokens ({computed}) "
+                    f"must equal {prompt_key} ({prompt})"
+                )
         elif computed is not None:
             if computed > prompt:
                 raise ValueError(f"{context}: computed_prompt_tokens exceeds {prompt_key}")

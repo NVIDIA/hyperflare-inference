@@ -13,9 +13,10 @@ headroom deltas.
 from __future__ import annotations
 
 import argparse
+import heapq
 import itertools
 import json
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from math import ceil, isfinite
@@ -23,7 +24,15 @@ from pathlib import Path
 from random import Random
 from typing import Any
 
+from ignition import planning
 from ignition.components import capacity as cap
+from ignition.parameters import (
+    MixedPrefillParameters,
+    ParameterContext,
+    PromptLogprobsParameters,
+    RecipeParameters,
+    SpeculationParameters,
+)
 
 from .model import Graph, Value, View
 from .scheduler import choose
@@ -34,12 +43,11 @@ GIB = 1 << 30
 MIB = 1 << 20
 KIB = 1 << 10
 
-# Empirical per-graph capture delta from ignition/planning.py (68 MiB / 21 graphs).
+# Empirical per-graph capture delta from the 21-graph Orin Nano measurement noted in ignition/planning.py.
 EST_BYTES_PER_GRAPH = round((68 * MIB) / 21)
-# Preparation chunk-headroom constants mirrored from ignition/planning.py.
-HEADROOM_CHUNK_TOKENS = 4096
-HEADROOM_CHUNK_TOKEN_BYTES = 128 * KIB
-MINIMUM_REQUEST_TOKENS = 8192
+HEADROOM_CHUNK_TOKENS = planning.HEADROOM_CHUNK_TOKENS
+HEADROOM_CHUNK_TOKEN_BYTES = planning.HEADROOM_CHUNK_TOKEN_BYTES
+MINIMUM_REQUEST_TOKENS = planning.MINIMUM_REQUEST_TOKENS
 
 DEFAULT_SPECULATIVE_ACCEPTANCE: tuple[float, ...] = (0.78, 0.72, 0.66, 0.60, 0.54, 0.48, 0.42)
 DEFAULT_THINK_MS = 250.0
@@ -72,12 +80,39 @@ class LadderSpec:
         if self.vision_graphs < 0 or self.terminal_prefill_graphs < 0:
             raise ValueError("static graph counts must be nonnegative")
         if self.draft_tokens > 0:
-            max_width = self.draft_tokens + 1
-            eff_cap = cap.speculative_token_capacity(self.max_concurrency, max_width, self.token_capacity)
+            spec_params = self._speculation_parameters()
+            assert spec_params is not None
+            eff_cap = spec_params.effective_token_capacity(self.max_concurrency)
             if self.packed_verification and self.graph_budget is not None:
-                cap.packed_speculative_shapes(self.max_concurrency, max_width, eff_cap, self.graph_budget)
+                cap.packed_speculative_shapes(
+                    self.max_concurrency,
+                    self.draft_tokens + 1,
+                    eff_cap,
+                    self.graph_budget,
+                )
         elif self.graph_budget is not None:
             raise ValueError("graph_budget requires draft_tokens > 0")
+
+    def _speculation_parameters(self) -> SpeculationParameters | None:
+        if self.draft_tokens == 0:
+            return None
+        return SpeculationParameters(
+            draft_tokens=self.draft_tokens,
+            token_capacity=self.token_capacity,
+            packed_verification=self.packed_verification,
+            graph_budget=self.graph_budget,
+            mtp_only=self.mtp_only,
+        )
+
+    def to_recipe_parameters(self) -> RecipeParameters:
+        """Build the matching ``ignition.parameters.RecipeParameters`` descriptor."""
+        return RecipeParameters(
+            max_concurrency=self.max_concurrency,
+            prefill_chunk=self.prefill_chunk,
+            speculation=self._speculation_parameters(),
+            prompt_logprobs=PromptLogprobsParameters(enabled=self.prompt_logprobs) if self.prompt_logprobs else None,
+            mixed_prefill=MixedPrefillParameters(enabled=self.mixed_prefill) if self.mixed_prefill else None,
+        )
 
     @property
     def request_slots(self) -> int:
@@ -93,30 +128,31 @@ class LadderSpec:
 
     @property
     def speculative_widths(self) -> tuple[int, ...]:
-        if self.draft_tokens == 0:
-            return (1,)
-        return cap.sparse_speculative_widths(self.draft_tokens)
+        spec = self._speculation_parameters()
+        return (1,) if spec is None else spec.widths
 
     @property
     def effective_token_capacity(self) -> int:
-        if self.draft_tokens == 0:
+        spec = self._speculation_parameters()
+        if spec is None:
             return self.request_slots
-        return cap.speculative_token_capacity(
-            self.max_concurrency,
-            self.draft_tokens + 1,
-            self.token_capacity,
-        )
+        return spec.effective_token_capacity(self.max_concurrency)
 
     @property
     def effective_graph_budget(self) -> int | None:
-        if not self.packed_verification or self.draft_tokens == 0:
+        spec = self._speculation_parameters()
+        if spec is None:
             return None
-        if self.graph_budget is not None:
-            return self.graph_budget
-        return cap.default_packed_graph_budget(
+        return spec.effective_graph_budget(self.max_concurrency)
+
+    @property
+    def mixed_shapes(self) -> tuple[tuple[bool, int, int, int], ...]:
+        if not self.mixed_prefill:
+            return ()
+        return MixedPrefillParameters(enabled=True).shapes(
             self.max_concurrency,
-            self.draft_tokens + 1,
-            self.effective_token_capacity,
+            self.prefill_chunk,
+            self._speculation_parameters(),
         )
 
     def graph_breakdown(self) -> dict[str, int]:
@@ -147,17 +183,7 @@ class LadderSpec:
         else:
             speculative_count = len(cap.speculative_shapes(self.max_concurrency, widths, eff_tok_cap))
 
-        mixed_count = 0
-        if self.mixed_prefill:
-            for enabled in modes:
-                mixed_count += len(
-                    cap.mixed_shapes(
-                        self.max_concurrency,
-                        self.prefill_chunk,
-                        widths if enabled else (1,),
-                        eff_tok_cap if enabled else None,
-                    )
-                )
+        mixed_count = len(self.mixed_shapes)
 
         total = (
             self.vision_graphs
@@ -255,7 +281,12 @@ class MemoryModel:
         return self.live_rows(spec) * self.state_row_bytes
 
     def chunk_extra_headroom_bytes(self, spec: LadderSpec) -> int:
-        return max(0, spec.prefill_chunk - HEADROOM_CHUNK_TOKENS) * HEADROOM_CHUNK_TOKEN_BYTES
+        base_extra = max(0, spec.prefill_chunk - HEADROOM_CHUNK_TOKENS) * HEADROOM_CHUNK_TOKEN_BYTES
+        if not spec.mixed_prefill:
+            return base_extra
+        params = spec.to_recipe_parameters()
+        assert params.mixed_prefill is not None
+        return params.mixed_prefill.adjust_headroom_bytes(base_extra, ParameterContext(root=params))
 
     def estimate_reclamation(
         self,
@@ -360,7 +391,12 @@ def build_synthetic_catalog(spec: LadderSpec, *, timing_model: str = "blackwell"
         )
         seen_bw: set[tuple[int, int]] = set()
         for batch, packed_tokens in packed:
-            eff_width = min(max_width, max(2, packed_tokens // batch))
+            eff_width = min(max_width, packed_tokens // batch)
+            if eff_width < 2:
+                # Rectangular simulator graphs assign every lane the same verification
+                # width; sub-2x packed shapes (such as 1.5x floors) cannot serve a full
+                # batch at width 2, and width 1 is already covered by decode-b{batch}-w1.
+                continue
             key = (batch, eff_width)
             if key in seen_bw:
                 continue
@@ -389,12 +425,12 @@ def build_synthetic_catalog(spec: LadderSpec, *, timing_model: str = "blackwell"
             )
 
     if spec.mixed_prefill:
-        for batch, width, prompt in cap.mixed_shapes(
-            spec.max_concurrency,
-            spec.prefill_chunk,
-            spec.speculative_widths,
-            spec.effective_token_capacity if spec.draft_tokens > 0 else None,
-        ):
+        seen_mixed: set[tuple[int, int, int]] = set()
+        for _, batch, width, prompt in spec.mixed_shapes:
+            key = (batch, width, prompt)
+            if key in seen_mixed:
+                continue
+            seen_mixed.add(key)
             duration = round(
                 max(prefill_ms(prompt), decode_ms(batch, width)) + 1.0 + 0.15 * (prompt / 64.0 + batch * width),
                 2,
@@ -544,6 +580,8 @@ def replay_trace(
     """
     if not records:
         raise ValueError("cannot replay an empty trace")
+    if len({r.name for r in records}) != len(records):
+        raise ValueError("request names must be unique")
     if type(max_active) is not int or max_active < 1:
         raise ValueError("max_active must be a positive integer")
     if max_steps < 1:
@@ -553,8 +591,11 @@ def replay_trace(
 
     mode = _resolve_replay_mode(records, replay_mode)
     min_arr = min(r.arrival_ms for r in records)
-    ready_events: list[tuple[float, str, TraceRecord]] = []
-    group_queues: dict[str, list[tuple[TraceRecord, float]]] = {}
+    # Min-heaps keyed by (arrival_ms, record.name, group_key, record).
+    # Record names are unique, so the first two fields define a total order.
+    future_heap: list[tuple[float, str, str, TraceRecord]] = []
+    waiting_heap: list[tuple[float, str, str, TraceRecord]] = []
+    group_queues: dict[str, deque[tuple[TraceRecord, float]]] = {}
 
     if mode == "closed":
         by_group: dict[str, list[TraceRecord]] = defaultdict(list)
@@ -563,16 +604,17 @@ def replay_trace(
             by_group[key].append(rec)
         for group_key, turns in by_group.items():
             turns.sort(key=lambda r: (r.raw_arrival_ms if r.raw_arrival_ms is not None else r.arrival_ms, r.name))
-            ready_events.append((turns[0].arrival_ms - min_arr, group_key, turns[0]))
-            group_queues[group_key] = [
+            first = turns[0]
+            future_heap.append((first.arrival_ms - min_arr, first.name, group_key, first))
+            group_queues[group_key] = deque(
                 (next_t, _step_think_ms(prev_t, next_t))
                 for prev_t, next_t in itertools.pairwise(turns)
-            ]
+            )
     else:
         for rec in records:
-            ready_events.append((rec.arrival_ms - min_arr, rec.name, rec))
+            future_heap.append((rec.arrival_ms - min_arr, rec.name, rec.name, rec))
 
-    ready_events.sort(key=lambda item: (item[0], item[2].name))
+    heapq.heapify(future_heap)
     admitted: list[_ReplayState] = []
     finished: list[_ReplayState] = []
     rngs = {rec.name: Random(f"{seed}:{rec.name}") for rec in records}
@@ -584,44 +626,55 @@ def replay_trace(
     graph_hits: Counter[str] = Counter()
     max_queue_depth = 0
     clipped_names: set[str] = set()
+    pending_clip_check: list[str] = []
     queue_waits: list[float] = []
     concurrency_samples: list[int] = []
     decode_batch_samples: list[int] = []
     prefill_chunk_samples: list[int] = []
 
-    while ready_events or admitted:
+    while future_heap or waiting_heap or admitted:
         if horizon_ms is not None and now >= horizon_ms:
             break
-        if ready_events:
-            ready_events.sort(key=lambda item: (item[0], item[2].name))
-        while ready_events and ready_events[0][0] <= now and len(admitted) < max_active:
-            arr_t, group_key, rec = ready_events.pop(0)
+        while future_heap and future_heap[0][0] <= now:
+            event = heapq.heappop(future_heap)
+            heapq.heappush(waiting_heap, event)
+            pending_clip_check.append(event[1])
+
+        admitted_now: set[str] | None = set() if pending_clip_check and len(admitted) < max_active else None
+        while waiting_heap and len(admitted) < max_active:
+            arr_t, name, group_key, rec = heapq.heappop(waiting_heap)
+            if admitted_now is not None:
+                admitted_now.add(name)
             wait = now - arr_t
             queue_waits.append(wait)
-            state = _ReplayState(
-                record=rec,
-                remaining_prefill=rec.computed_prompt_tokens,
-                arrival_ms=arr_t,
-                last_service_ms=arr_t,
-                group_key=group_key,
+            admitted.append(
+                _ReplayState(
+                    record=rec,
+                    remaining_prefill=rec.computed_prompt_tokens,
+                    arrival_ms=arr_t,
+                    last_service_ms=arr_t,
+                    group_key=group_key,
+                )
             )
-            admitted.append(state)
 
         if not admitted:
-            next_arrival = ready_events[0][0]
+            pending_clip_check.clear()
+            next_arrival = future_heap[0][0]
             now = min(next_arrival, horizon_ms) if horizon_ms is not None else next_arrival
             continue
 
         if steps >= max_steps:
             raise RuntimeError("replay exceeded max_steps graph launch limit")
 
-        waiting = 0
-        for arr_t, _, rec in ready_events:
-            if arr_t <= now:
-                waiting += 1
-                clipped_names.add(rec.name)
-            else:
-                break
+        waiting = len(waiting_heap)
+        if waiting > 0 and pending_clip_check:
+            for name in pending_clip_check:
+                if admitted_now is None or name not in admitted_now:
+                    clipped_names.add(name)
+            pending_clip_check.clear()
+        elif waiting == 0:
+            pending_clip_check.clear()
+
         max_queue_depth = max(max_queue_depth, waiting)
         concurrency_samples.append(len(admitted) + waiting)
 
@@ -691,8 +744,11 @@ def replay_trace(
                     if mode == "closed":
                         q = group_queues.get(st.group_key)
                         if q:
-                            next_rec, think_ms = q.pop(0)
-                            ready_events.append((end + think_ms, st.group_key, next_rec))
+                            next_rec, think_ms = q.popleft()
+                            heapq.heappush(
+                                future_heap,
+                                (end + think_ms, next_rec.name, st.group_key, next_rec),
+                            )
                 else:
                     still_active.append(st)
             admitted = still_active
@@ -782,8 +838,10 @@ def _build_candidate_spec(
     *,
     target_concurrency: int,
     prefill_chunk: int,
+    max_concurrency_ceiling: int = cap.MAX_CONCURRENCY,
 ) -> LadderSpec:
-    rec_c = cap.request_capacity(min(cap.MAX_CONCURRENCY, max(1, target_concurrency)))
+    bounded = min(cap.MAX_CONCURRENCY, max(1, target_concurrency))
+    rec_c = min(max_concurrency_ceiling, cap.request_capacity(bounded))
     if stock.draft_tokens == 0:
         return replace(
             stock,
@@ -897,11 +955,10 @@ def recommend_ladder(
         utility_config=utility_config,
     )
 
+    upper_c = cap.MAX_CONCURRENCY if allow_widen else stock_spec.max_concurrency
     sim_p99 = max(1, int(baseline.sim_concurrency["p99"]))
     raw_target_c = max(min_concurrency, ceil(sim_p99 * headroom_multiplier))
-    if not allow_widen:
-        raw_target_c = min(raw_target_c, stock_spec.max_concurrency)
-    target_c = cap.request_capacity(min(cap.MAX_CONCURRENCY, raw_target_c))
+    target_c = min(upper_c, cap.request_capacity(min(cap.MAX_CONCURRENCY, raw_target_c)))
 
     rec_chunk = _candidate_prefill_chunk(
         stock_spec,
@@ -919,12 +976,12 @@ def recommend_ladder(
     promotions = 0
 
     cand_c = target_c
-    upper_c = cap.MAX_CONCURRENCY if allow_widen else stock_spec.max_concurrency
     while True:
         cand_spec = _build_candidate_spec(
             stock_spec,
             target_concurrency=cand_c,
             prefill_chunk=rec_chunk,
+            max_concurrency_ceiling=upper_c,
         )
         if cand_spec == stock_spec:
             cand_metrics = baseline
@@ -969,13 +1026,12 @@ def recommend_ladder(
             guardrail_passed = True
             break
 
-        next_c = cand_spec.request_slots * 2
-        if next_c > upper_c:
+        if cand_spec.max_concurrency >= upper_c:
             chosen_spec = stock_spec
             chosen_metrics = baseline
             guardrail_passed = False
             break
-        cand_c = next_c
+        cand_c = min(upper_c, cand_spec.request_slots * 2)
         promotions += 1
 
     stock_breakdown = stock_spec.graph_breakdown()

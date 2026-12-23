@@ -24,6 +24,7 @@ modeled as one execution resource.
 | `analysis.py` | Offline exact references: `fair_allocation`, `prefill_completion_ms`, `conditional_remaining`, `output_age_area` |
 | `oracle.py`, `continuation.py`, `oracle_sweep.py` | Finite-episode backward DP oracle, rollout improvement, `SerialReference`, and 11-workload sweep CLI |
 | `timing.py`, `learning_policy.py`, `learning_run.py`, `learning_scenarios.py`, `learning_analysis.py`, `learning.py` | Synthetic timing-learning estimators, exploration/refresh policies (including `retained-refresh`), scenario suite, paired bootstrap gates, and CLI |
+| `trace.py`, `ladder_advisor.py` | Prompt-free JSON/JSONL trace loader (`--requests PATH`), open- and closed-loop replay, and CUDA-graph ladder advisor aligned with `ignition.components.capacity` and `ignition.planning` |
 
 The 21 workloads in `workloads.py::workloads()` cover solo and concurrent
 prefills, prompt tails (`64` and `576` tokens), low/high/heterogeneous
@@ -31,6 +32,52 @@ acceptance, up to 16 concurrent requests, mixed prefill/decode phases, delayed
 arrivals, short and continuous decodes, and 4- and 8-request prompt bursts.
 Durations are synthetic unless `--catalog` supplies measured complete-graph
 JSON timings (`[{"name", "duration_ms", "prefill_capacity", "decode_capacity", "width"}, ...]`).
+
+## Trace replay and graph-ladder sizing
+
+`scripts/scheduling_sim/trace.py` loads prompt-free request-shape traces from
+JSONL, a JSON array, or `{"requests": [...]}` JSON objects. Each entry carries
+an arrival timestamp (`arrival_s`, `arrival_ms`, or `arrival_ns`), prompt token
+counts (`prompt_tokens` or `total_prompt_tokens`, optional cached prefix
+`cached_prefix_tokens` / `prefix_tokens` / `reused_prompt_tokens`, and optional
+`computed_prompt_tokens`, which must sum to `prompt_tokens` when all three are
+supplied), `output_tokens`, and optional session or concurrency-group metadata.
+
+Passing `--requests PATH` to `python3 -m scripts.scheduling_sim` replays the
+trace through `simulator.run` in open-loop arrival order instead of a built-in
+`--workload` fixture (`--requests` and `--workload` are mutually exclusive).
+
+`python3 -m scripts.scheduling_sim.ladder_advisor` replays a trace in open-loop
+or closed-loop (per-session) mode, evaluates candidate `ignition` graph ladders
+(`--max-concurrency`, `--prefill-chunk-size`, `--speculative-token-capacity`,
+and optional packed `--speculative-graph-budget`) against a TTFT, TPOT, and
+queue-clipping guardrail relative to the baseline ladder, and reports captured
+graph deltas plus per-rank live-row and KV-page headroom estimates using
+`ignition.planning` and `ignition.parameters` formulas. Without `--catalog`,
+the advisor uses synthetic timing curves (`blackwell`, `gb10`, or `synthetic`),
+which do not establish hardware-exact GPU latencies.
+
+Reproducible example converting the built-in `workloads.py::workloads()["burst_eight"]`
+fixture to JSONL and running both CLIs:
+
+```sh
+python3 -c '
+import json
+from pathlib import Path
+from scripts.scheduling_sim.workloads import workloads
+rows = [
+    {"name": r.name, "arrival_ms": r.arrival_ms, "prompt_tokens": r.prompt_tokens,
+     "cached_prefix_tokens": 0, "output_tokens": r.output_tokens}
+    for r in workloads()["burst_eight"]
+]
+Path("/tmp/flare-burst-eight.jsonl").write_text("\n".join(json.dumps(x) for x in rows) + "\n")
+'
+
+python3 -m scripts.scheduling_sim --requests /tmp/flare-burst-eight.jsonl \
+  --decode-values 4,16 --output /tmp/flare-trace-sim
+
+python3 -m scripts.scheduling_sim.ladder_advisor --requests /tmp/flare-burst-eight.jsonl
+```
 
 ## Helios versus simulator divergences
 
