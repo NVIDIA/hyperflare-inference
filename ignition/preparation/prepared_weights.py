@@ -597,6 +597,16 @@ class PreparedWeightImporter:
     ) -> PreparedWeightImporter:
         import flare_heliopause
 
+        if tensor_parallel is not None:
+            if type(tensor_parallel) is not int or not (1 <= tensor_parallel <= 0xFFFF_FFFF):
+                raise ValueError(
+                    f"tensor_parallel must be a positive 32-bit integer, got {tensor_parallel!r}"
+                )
+        if rank is not None:
+            if type(rank) is not int or not (0 <= rank <= 0xFFFF_FFFF):
+                raise ValueError(
+                    f"rank must be a non-negative 32-bit integer, got {rank!r}"
+                )
         normalized_profiles = tuple(dict(profile) for profile in profiles)
         source_text = str(source)
         cache_path = None if cache is None else Path(cache)

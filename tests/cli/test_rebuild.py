@@ -603,3 +603,170 @@ def test_select_rebuild_gpus_prefers_matching_fitting_gpus_and_rejects_mixed_arc
     )
     with pytest.raises(UsageError, match="incompatible GPU"):
         check_rebuild_gpu_architectures(fake_plan, tp2_imp)
+
+
+def test_resolve_rebuild_parameters_clears_roce_flags_for_single_host_rebuild(tmp_path):
+    from ignition.preparation.bootstrap import validate_host_topology
+
+    recipe = _fixture_recipe()
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+
+    for roce_flag in ("roce_ring", "roce_chain"):
+        imp = _StubImporter(
+            preparation={
+                "version": 1,
+                "recipe": "fixture_rebuild",
+                "checkpoint_repository": "example/Fixture-Rebuild",
+                "checkpoint_revision": "0123456789abcdef0123456789abcdef01234567",
+                "local_checkpoint": False,
+                "parameters": [
+                    {"key": "max_concurrency", "scope": "deployment", "value": 8},
+                    {"key": roce_flag, "scope": "deployment", "value": True},
+                ],
+            }
+        )
+        model = resolve_rebuild_model(imp, recipes=(recipe,))
+        resolved, _ = resolve_rebuild_parameters(model, imp, SimpleNamespace(_explicit_flags={}), configuration)
+        assert resolved.multi_host is False
+        assert resolved.roce_ring is False
+        assert resolved.roce_chain is False
+        validate_host_topology(resolved.roce_ring, resolved.roce_chain, None)
+
+
+def test_resolve_rebuild_model_matches_multi_checkpoint_by_repo_and_served_name():
+    small = Checkpoint(
+        alias="fixture-8b",
+        repository="example/Fixture-8B",
+        revision="1111111111111111111111111111111111111111",
+        architecture="FixtureModel",
+        stored_bytes=16 * GIB,
+        device_bytes=16 * GIB,
+        served_model_name="Fixture-8B",
+    )
+    large = Checkpoint(
+        alias="fixture-32b",
+        repository="example/Fixture-32B",
+        revision="2222222222222222222222222222222222222222",
+        architecture="FixtureModel",
+        stored_bytes=64 * GIB,
+        device_bytes=64 * GIB,
+        served_model_name="Fixture-32B",
+    )
+    recipe = Recipe(
+        name="fixture_multi",
+        served_model_name="Fixture",
+        checkpoints=(small, large),
+        context=65536,
+        page_tokens=64,
+        parameters=RecipeParameters(max_concurrency=4, max_concurrency_limit=32, prefill_chunk=4096),
+        ranks=MappingProxyType({1: RankCosts(64 * MIB, 2 * MIB, 1 * GIB)}),
+        prepare=lambda *args, **kwargs: None,
+        rebuild=lambda *args, **kwargs: None,
+        usage=lambda _prepared: (),
+        sampling_defaults=SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1),
+    )
+
+    # Same Hub repository with an unpinned revision still inherits the 32B checkpoint metadata.
+    unpinned_rev = _StubImporter(
+        preparation={
+            "version": 1,
+            "recipe": "fixture_multi",
+            "checkpoint_repository": "example/Fixture-32B",
+            "checkpoint_revision": "3333333333333333333333333333333333333333",
+            "local_checkpoint": False,
+            "parameters": [],
+        },
+        contract={"served_names": ["Fixture-32B"], "max_sequence_tokens": 65536},
+    )
+    resolved_hub = resolve_rebuild_model(unpinned_rev, recipes=(recipe,))
+    assert resolved_hub.checkpoint.alias == "fixture-32b"
+    assert resolved_hub.checkpoint.device_bytes == 64 * GIB
+    assert resolved_hub.checkpoint.revision == "3333333333333333333333333333333333333333"
+
+    # Local checkpoint matches uniquely by served_name rather than falling back to checkpoints[0].
+    local_32b = _StubImporter(
+        preparation={
+            "version": 1,
+            "recipe": "fixture_multi",
+            "checkpoint_repository": "/tmp/local 32b (rev2)",
+            "checkpoint_revision": "",
+            "local_checkpoint": True,
+            "parameters": [],
+        },
+        contract={"served_names": ["Fixture-32B"], "max_sequence_tokens": 65536},
+    )
+    resolved_local = resolve_rebuild_model(local_32b, recipes=(recipe,))
+    assert resolved_local.checkpoint.alias == "fixture-32b"
+    assert resolved_local.checkpoint.device_bytes == 64 * GIB
+    assert resolved_local.directory is not None
+
+
+def test_rebuild_cli_rejects_invalid_tensor_parallel_and_handles_bad_config_help(tmp_path, capsys):
+    recipe = _fixture_recipe()
+    for bad_tp in ("-1", "0", "5000000000", "abc"):
+        with pytest.raises(UsageError, match="--tensor-parallel must be a positive 32-bit integer"):
+            parse_args(["rebuild", "some-core", "--tensor-parallel", bad_tp], recipes=(recipe,))
+
+    missing_cfg = tmp_path / "does-not-exist.toml"
+    with pytest.raises(SystemExit) as exc:
+        parse_args(
+            ["rebuild", str(tmp_path / "missing-core"), "--config", str(missing_cfg), "--help"],
+            recipes=(recipe,),
+        )
+    assert exc.value.code == 0
+    assert "CORE" in capsys.readouterr().out
+
+
+def test_rebuild_allows_non_repo_local_model_identity_when_repo_id_omitted(tmp_path, monkeypatch):
+    from ignition.cli import rebuild as rebuild_mod
+
+    recipe = _fixture_recipe()
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+
+    class _LocalIdentityImporter(_StubImporter):
+        def __init__(self):
+            super().__init__(
+                preparation={
+                    "version": 1,
+                    "recipe": "fixture_rebuild",
+                    "checkpoint_repository": "/tmp/local model (v2)",
+                    "checkpoint_revision": "",
+                    "local_checkpoint": True,
+                    "parameters": [{"key": "max_concurrency", "scope": "deployment", "value": 4}],
+                }
+            )
+            self.model_identity = "local model (v2)"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+    sentinel = RuntimeError("reached GPU selection")
+    monkeypatch.setattr(rebuild_mod.PreparedWeightImporter, "open", classmethod(lambda cls, *a, **k: _LocalIdentityImporter()))
+    monkeypatch.setattr(rebuild_mod, "_rebuild_publisher", lambda *_a, **_k: SimpleNamespace())
+    monkeypatch.setattr(rebuild_mod, "resolve_rebuild_model", lambda imp, **_k: resolve_rebuild_model(imp, recipes=(recipe,)))
+    monkeypatch.setattr(rebuild_mod.Host, "discover", classmethod(lambda cls: (_ for _ in ()).throw(sentinel)))
+
+    args = SimpleNamespace(
+        core="dummy",
+        config=cfg_path,
+        output=tmp_path / "out-core",
+        form="directory",
+        deployment=None,
+        tensor_parallel=None,
+        publisher_keys=[],
+        development_publisher=None,
+        repo_id=None,
+        official_source=None,
+        gpus=None,
+        tuning_gpus=None,
+        verbose=False,
+        _explicit_flags={},
+    )
+    with pytest.raises(RuntimeError, match="reached GPU selection"):
+        run_rebuild(args)

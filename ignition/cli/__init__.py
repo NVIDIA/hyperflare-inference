@@ -63,7 +63,7 @@ def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
     )
     subparser.add_argument(
         "--repo-id", metavar="NAMESPACE/REPOSITORY",
-        help="Hugging Face target used to organize local cache publication (default: source core model identity)",
+        help="Hugging Face target used to organize local cache publication (default: recipe target)",
     )
     subparser.add_argument("--official-source", metavar="URL", help="published checkpoint repository URL")
     subparser.add_argument(
@@ -421,13 +421,13 @@ def _match_offline(model: str, recipes: Sequence):
 
 def _prescan_rebuild(
     tokens: Sequence[str], arities: Mapping[str, OptionArity],
-) -> tuple[bool, Path | None, str | None, str | None, int | None, list[Path], Path | None]:
+) -> tuple[bool, Path | None, str | None, str | None, str | None, list[Path], Path | None]:
     """Scan `ignition rebuild` tokens for help, config, core locator, deployment, and profiles."""
     wants_help = False
     config_path: Path | None = None
     raw_core: str | None = None
     deployment: str | None = None
-    tensor_parallel: int | None = None
+    raw_tensor_parallel: str | None = None
     publisher_keys: list[Path] = []
     development_publisher: Path | None = None
     i = 0
@@ -472,12 +472,7 @@ def _prescan_rebuild(
                 deployment = _take_value()
                 continue
             if flag == "--tensor-parallel":
-                val = _take_value()
-                if val is not None:
-                    try:
-                        tensor_parallel = int(val)
-                    except ValueError:
-                        tensor_parallel = None
+                raw_tensor_parallel = _take_value()
                 continue
             if flag == "--publisher-key":
                 val = _take_value()
@@ -512,7 +507,7 @@ def _prescan_rebuild(
             raw_core = tok
         i += 1
     return (
-        wants_help, config_path, raw_core, deployment, tensor_parallel,
+        wants_help, config_path, raw_core, deployment, raw_tensor_parallel,
         publisher_keys, development_publisher,
     )
 
@@ -532,7 +527,7 @@ def _parse_rebuild_args(tokens: list[str], *, recipes: Sequence, prog: str):
     combined_arities = {**recipe_arities, **base_arities}
 
     (
-        wants_help, config_path, raw_core, deployment, tensor_parallel,
+        wants_help, config_path, raw_core, deployment, raw_tensor_parallel,
         publisher_keys, development_publisher,
     ) = _prescan_rebuild(rest, combined_arities)
 
@@ -543,12 +538,30 @@ def _parse_rebuild_args(tokens: list[str], *, recipes: Sequence, prog: str):
     if raw_core is None:
         return bare_root.parse_args(tokens)
 
-    configuration = Configuration.load(config_path)
+    tensor_parallel: int | None = None
+    if raw_tensor_parallel is not None:
+        try:
+            parsed_tp = int(raw_tensor_parallel)
+        except ValueError as error:
+            if not wants_help:
+                raise UsageError(
+                    f"--tensor-parallel must be a positive 32-bit integer, got {raw_tensor_parallel!r}"
+                ) from error
+        else:
+            if not (1 <= parsed_tp <= 0xFFFF_FFFF):
+                if not wants_help:
+                    raise UsageError(
+                        f"--tensor-parallel must be a positive 32-bit integer, got {raw_tensor_parallel!r}"
+                    )
+            else:
+                tensor_parallel = parsed_tp
+
     profile_args = SimpleNamespace(
         publisher_keys=publisher_keys,
         development_publisher=development_publisher,
     )
     try:
+        configuration = Configuration.load(config_path)
         profiles = _public_profiles(profile_args, configuration)
         with PreparedWeightImporter.open(
             raw_core,

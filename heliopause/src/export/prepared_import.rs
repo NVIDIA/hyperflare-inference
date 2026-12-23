@@ -728,6 +728,16 @@ fn read_span_into(
     Ok(())
 }
 
+fn is_explicit_core_path(source: &str) -> bool {
+    let path = Path::new(source);
+    path.is_absolute()
+        || source.starts_with("./")
+        || source.starts_with("../")
+        || source.starts_with(".\\")
+        || source.starts_with("..\\")
+        || source.ends_with(".safetensors")
+}
+
 fn resolve_source_path(
     source: &str,
     cache_dir: Option<&Path>,
@@ -736,9 +746,18 @@ fn resolve_source_path(
     if direct.exists() {
         return Ok((direct, None));
     }
+    if is_explicit_core_path(source) {
+        return Err(invalid(format!("core path does not exist: {source}")));
+    }
     let Some(cache_dir) = cache_dir else {
         return Err(invalid(format!("core path does not exist: {source}")));
     };
+    if !cache_dir.is_dir() {
+        return Err(invalid(format!(
+            "core {source:?} was not found on disk or in local model cache {}",
+            cache_dir.display()
+        )));
+    }
     let root = cache::Root::open(cache_dir)?;
     let (model, version) = match source.rsplit_once('@') {
         Some((m, v)) if !m.is_empty() && !v.is_empty() => (m, Some(v)),
@@ -2664,6 +2683,44 @@ mod tests {
                 false,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_source_path_rejects_missing_explicit_paths_without_creating_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uncreated_cache = tmp.path().join("uncreated-core-cache");
+        assert!(!uncreated_cache.exists());
+
+        for missing in [
+            tmp.path().join("missing-core").to_str().unwrap(),
+            "./definitely-missing-core-path",
+            "../definitely-missing-core-path",
+            "missing-core.safetensors",
+        ] {
+            let err = resolve_source_path(missing, Some(&uncreated_cache))
+                .err()
+                .expect("missing explicit path must fail");
+            assert!(
+                err.to_string().contains("core path does not exist"),
+                "unexpected error for {missing}: {err}"
+            );
+            assert!(
+                !uncreated_cache.exists(),
+                "resolve_source_path must not create cache directories for missing path {missing}"
+            );
+        }
+
+        let err = resolve_source_path("org/nonexistent-model@v1", Some(&uncreated_cache))
+            .err()
+            .expect("missing cache directory must fail cleanly");
+        assert!(
+            err.to_string().contains("was not found on disk or in local model cache"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !uncreated_cache.exists(),
+            "resolve_source_path must not create a missing cache directory on lookup"
         );
     }
 }

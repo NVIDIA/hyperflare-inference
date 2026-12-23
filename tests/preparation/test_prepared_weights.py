@@ -270,6 +270,16 @@ def test_recipe_parameters_from_manifest_hydrates_scopes_and_speculation():
         defaults.from_manifest({"online_mxfp8": "yes"})
 
 
+def test_prepared_weight_importer_open_rejects_invalid_tp_and_rank_bounds():
+    for bad_tp in (-1, 0, 1 << 32, True):
+        with pytest.raises(ValueError, match="tensor_parallel must be a positive 32-bit integer"):
+            PreparedWeightImporter.open("dummy", profiles=(), tensor_parallel=bad_tp)
+
+    for bad_rank in (-1, 1 << 32, False):
+        with pytest.raises(ValueError, match="rank must be a non-negative 32-bit integer"):
+            PreparedWeightImporter.open("dummy", profiles=(), rank=bad_rank)
+
+
 # ---------------------------------------------------------------------------
 # End-to-end GPU signed core export -> delete checkpoint -> ignition rebuild
 # ---------------------------------------------------------------------------

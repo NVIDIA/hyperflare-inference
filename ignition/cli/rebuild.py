@@ -97,7 +97,27 @@ def resolve_rebuild_model(
             valid_context = raw_context
         decode_weight_bytes = int(contract.get("decode_weight_bytes") or 0)
         if recipe.checkpoints:
-            base = recipe.checkpoints[0]
+            base: Checkpoint | None = None
+            if not local_checkpoint:
+                for candidate in recipe.checkpoints:
+                    same_repo = (
+                        candidate.repository == repo
+                        if Path(candidate.repository).is_absolute()
+                        else candidate.repository.casefold() == repo.casefold()
+                    )
+                    if same_repo:
+                        base = candidate
+                        break
+            if base is None and served_names:
+                name_matches = [
+                    candidate
+                    for candidate in recipe.checkpoints
+                    if recipe.served_name(candidate).casefold() == served_name.casefold()
+                ]
+                if len(name_matches) == 1:
+                    base = name_matches[0]
+            if base is None:
+                base = recipe.checkpoints[0]
             # Do not clamp the checkpoint context down to a page-limited source contract;
             # only widen when the source core declared a larger context than the fallback base.
             base_ctx = recipe.base_context(base)
@@ -185,8 +205,8 @@ def resolve_rebuild_parameters(
     else:
         resolved = base_params.resolve(args, host_config, model.checkpoint.alias, context)
         effective_explicit = context.explicit_flags
-    if resolved.multi_host:
-        resolved = replace(resolved, multi_host=False)
+    if resolved.multi_host or resolved.roce_ring or resolved.roce_chain:
+        resolved = replace(resolved, multi_host=False, roce_ring=False, roce_chain=False)
     resolved.validate(
         replace(
             context,
@@ -332,7 +352,7 @@ def rebuild(args) -> int:
             raise UsageError(
                 f"recipe {model.recipe.name!r} does not implement prepared-weight rebuild"
             )
-        repository = getattr(args, "repo_id", None) or model.recipe.export_repository or importer.model_identity
+        repository = getattr(args, "repo_id", None) or model.recipe.export_repository
         if repository:
             validate_repository(repository)
 
