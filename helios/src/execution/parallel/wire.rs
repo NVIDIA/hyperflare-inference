@@ -37,6 +37,7 @@ pub(super) const PAUSE_ROCE: u8 = 20;
 pub(super) const PAUSED_ROCE: u8 = 21;
 pub(super) const RESET_ROCE: u8 = 22;
 pub(super) const RESUMED_ROCE: u8 = 23;
+pub(super) const GRAMMAR_MASKS: u8 = 24;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -602,6 +603,23 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
             }
         }
     }
+    if let Some(gd) = &manifest.grammar_delivery {
+        let desc = gd.controller.descriptor();
+        let index_bytes = desc
+            .row_mask_index_bytes()
+            .ok_or_else(|| invalid("grammar delivery row_mask_index size overflow"))?;
+        let masks_bytes = desc
+            .masks_bytes()
+            .ok_or_else(|| invalid("grammar delivery masks size overflow"))?;
+        let packet_bytes = 24usize
+            .checked_add(index_bytes)
+            .and_then(|n| n.checked_add(masks_bytes));
+        if packet_bytes.is_none_or(|n| n > MAX_PACKET) {
+            return Err(invalid(
+                "grammar delivery compact mask payload exceeds the tensor-parallel control packet capacity",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -609,7 +627,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        14,
+        15,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -639,6 +657,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             graph.confidence_width,
             graph.packed_token_capacity,
             graph.prefill_capacity,
+            usize::from(graph.grammar_delivery),
             graph.input_bindings.len(),
         ] {
             number(&mut bytes, value);
@@ -676,6 +695,22 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         string(&mut bytes, &worker.graph);
         number(&mut bytes, worker.metrics_count);
     }
+    number(&mut bytes, usize::from(manifest.grammar_delivery.is_some()));
+    if let Some(gd) = &manifest.grammar_delivery {
+        let d = gd.controller.descriptor();
+        string(&mut bytes, &d.mailbox_buffer);
+        string(&mut bytes, &d.row_mask_index_buffer);
+        string(&mut bytes, &d.masks_buffer);
+        string(&mut bytes, &d.ready_event);
+        for value in [
+            d.max_packed_rows,
+            d.mask_words,
+            d.commit_token_capacity,
+            d.readiness_interval.unwrap_or(usize::MAX),
+        ] {
+            number(&mut bytes, value);
+        }
+    }
     number(&mut bytes, usize::from(manifest.async_transfers.is_some()));
     number(&mut bytes, manifest.async_transfer_channels);
     number(&mut bytes, usize::from(manifest.cache.is_some()));
@@ -694,6 +729,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
 
 /// Split validated uploads into bounded packets while preserving element alignment,
 /// reusing `packet` across steps.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_into(
     packet: &mut Vec<u8>,
@@ -703,27 +739,64 @@ pub(super) fn prepare_into(
     requires_empty_queue: bool,
     blocks_following: bool,
     uploads: &[Upload<'_>],
+    send: impl FnMut(u8, &[u8]) -> Result<()>,
+) -> Result<()> {
+    prepare_with_grammar_into(
+        packet,
+        manifest,
+        fence,
+        graph,
+        requires_empty_queue,
+        blocks_following,
+        0,
+        uploads,
+        send,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_with_grammar_into(
+    packet: &mut Vec<u8>,
+    manifest: &ExecutionManifest,
+    fence: Fence,
+    graph: usize,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    grammar_dma_rows: usize,
+    uploads: &[Upload<'_>],
     mut send: impl FnMut(u8, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let capacity = uploads.iter().fold(32usize, |size, upload| {
-        size.saturating_add(24).saturating_add(upload.bytes.len())
-    }).min(MAX_PACKET);
+    let has_grammar = manifest.grammar_delivery.is_some();
+    let header_bytes = if has_grammar { 40usize } else { 32usize };
+    let count_offset = header_bytes - 8;
+    let capacity = uploads
+        .iter()
+        .fold(header_bytes, |size, upload| {
+            size.saturating_add(24).saturating_add(upload.bytes.len())
+        })
+        .min(MAX_PACKET);
     packet.clear();
     packet.reserve(capacity);
     let step_flags = (usize::from(requires_empty_queue) << 1) | usize::from(blocks_following);
-    for value in [fence.0 as usize, graph, step_flags, 0] {
+    for value in [fence.0 as usize, graph, step_flags] {
         number(packet, value);
     }
+    if has_grammar {
+        number(packet, grammar_dma_rows);
+    }
+    number(packet, 0);
     let mut count = 0;
     let mut flush = |packet: &mut Vec<u8>, count: &mut usize, tag| -> Result<()> {
-        packet[24..32].copy_from_slice(&(*count as u64).to_le_bytes());
+        packet[count_offset..header_bytes].copy_from_slice(&(*count as u64).to_le_bytes());
         send(tag, packet)?;
-        packet.truncate(32);
+        packet.truncate(header_bytes);
         *count = 0;
         Ok(())
     };
     for upload in uploads {
-        let index = manifest.buffers.iter()
+        let index = manifest
+            .buffers
+            .iter()
             .position(|buffer| buffer.name == upload.buffer)
             .ok_or_else(|| invalid("rank upload buffer is absent"))?;
         let alignment = manifest.buffers[index].dtype.size();
@@ -753,12 +826,25 @@ pub(super) fn prepare_into(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn receive_prepare(
+    channel: &mut Channel,
+    manifest: &ExecutionManifest,
+    tag: u8,
+    bytes: Vec<u8>,
+) -> Result<(Fence, usize, bool, bool, Vec<OwnedUpload>)> {
+    let (fence, graph, requires_empty_queue, blocks_following, _grammar_dma_rows, owned) =
+        receive_prepare_with_grammar(channel, manifest, tag, bytes)?;
+    Ok((fence, graph, requires_empty_queue, blocks_following, owned))
+}
+
+pub(super) fn receive_prepare_with_grammar(
     channel: &mut Channel,
     manifest: &ExecutionManifest,
     mut tag: u8,
     mut bytes: Vec<u8>,
-) -> Result<(Fence, usize, bool, bool, Vec<OwnedUpload>)> {
+) -> Result<(Fence, usize, bool, bool, usize, Vec<OwnedUpload>)> {
+    let has_grammar = manifest.grammar_delivery.is_some();
     let mut identity = None;
     let mut remaining = manifest.input_frame_bytes;
     let mut owned: Vec<OwnedUpload> = Vec::new();
@@ -776,7 +862,14 @@ pub(super) fn receive_prepare(
             3 => (true, true),
             _ => return Err(invalid("invalid step barrier flags")),
         };
-        let received = (fence, graph, requires_empty_queue, blocks_following);
+        let grammar_dma_rows = if has_grammar { reader.number()? } else { 0 };
+        let received = (
+            fence,
+            graph,
+            requires_empty_queue,
+            blocks_following,
+            grammar_dma_rows,
+        );
         if identity.is_some_and(|expected| expected != received) {
             return Err(invalid("rank prepare packet identity differs"));
         }
@@ -797,10 +890,73 @@ pub(super) fn receive_prepare(
             }
         }
         if tag == PREPARE {
-            return Ok((fence, graph, requires_empty_queue, blocks_following, owned));
+            return Ok((
+                fence,
+                graph,
+                requires_empty_queue,
+                blocks_following,
+                grammar_dma_rows,
+                owned,
+            ));
         }
         (tag, bytes) = channel.wait(false)?;
     }
+}
+
+pub(super) fn encode_grammar_masks_into(
+    bytes: &mut Vec<u8>,
+    frame: &crate::grammar_delivery::ReplicatedFrame,
+) {
+    bytes.clear();
+    let total = 24
+        + frame.row_mask_index.len() * 4
+        + frame.compact_masks.len() * 4;
+    bytes.reserve(total);
+    number(bytes, frame.sequence as usize);
+    number(bytes, frame.dma_rows);
+    number(bytes, frame.used_compact_rows);
+    for &idx in &frame.row_mask_index {
+        bytes.extend_from_slice(&idx.to_le_bytes());
+    }
+    for &word in &frame.compact_masks {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+pub(super) fn decode_grammar_masks(
+    bytes: &[u8],
+    manifest: &ExecutionManifest,
+) -> Result<(Fence, usize, usize, Vec<i32>, Vec<i32>)> {
+    let gd = manifest
+        .grammar_delivery
+        .as_ref()
+        .ok_or_else(|| invalid("unexpected grammar masks without Execution.grammar_delivery"))?;
+    let desc = gd.controller.descriptor();
+    let mut reader = Reader(bytes);
+    let fence = Fence(reader.number()? as u64);
+    let dma_rows = reader.number()?;
+    let used_compact_rows = reader.number()?;
+    if dma_rows > desc.max_packed_rows || used_compact_rows > dma_rows {
+        return Err(invalid("replicated grammar mask row count exceeds descriptor bounds"));
+    }
+    let index_bytes = desc
+        .row_mask_index_bytes()
+        .ok_or_else(|| invalid("grammar delivery row_mask_index size overflow"))?;
+    let masks_bytes = used_compact_rows
+        .checked_mul(desc.mask_row_bytes().ok_or_else(|| invalid("grammar mask row overflow"))?)
+        .ok_or_else(|| invalid("replicated grammar masks size overflow"))?;
+    let raw_index = reader.bytes(index_bytes)?;
+    let raw_masks = reader.bytes(masks_bytes)?;
+    reader.end()?;
+    let row_mask_index: Vec<i32> = raw_index
+        .chunks_exact(4)
+        .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect();
+    let compact_masks: Vec<i32> = raw_masks
+        .chunks_exact(4)
+        .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect();
+    Ok((fence, dma_rows, used_compact_rows, row_mask_index, compact_masks))
 }
 
 pub(super) fn uploads(

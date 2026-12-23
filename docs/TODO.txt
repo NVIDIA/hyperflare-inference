@@ -5,10 +5,11 @@
     exclusion in runtime_core/stack_limit.rs as a proven portable bound or
     allowing automatic sizing to lower a printf-bearing core's recorded limit.
 
-[ ] Extend Execution.grammar_delivery to multi-rank single-host TP and
-    multi-host RoCE topologies (removing the single-rank load-time rejection in
-    helios/src/runtime_core/model.rs and verifying multi-GPU mask delivery and
-    teardown on real TP hardware).
+[ ] Qualify Execution.grammar_delivery on a two-host RoCE deployment with an
+    exported multi-host TP core (single-host multi-GPU TP and multi-GPU socket
+    parallel mask replication/teardown are implemented and verified on multi-GPU
+    CUDA hardware; cross-host RoCE fabric latency and end-to-end exported TP
+    core serving remain to be measured on a two-host pair).
 
 [ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,

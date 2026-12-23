@@ -16,7 +16,11 @@ pub(super) mod wire;
 
 use std::{
     collections::VecDeque,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -114,6 +118,8 @@ struct Pending {
     graph: usize,
     requires_empty_queue: bool,
     blocks_following: bool,
+    grammar_dma_rows: usize,
+    grammar_masks_sent: bool,
     uploads: Vec<OwnedUpload>,
     dispatched: Instant,
     committed: bool,
@@ -259,6 +265,18 @@ trait ParallelRankEngine {
     fn reset_collectives(&mut self) -> Result<()> {
         Ok(())
     }
+    fn deliver_grammar_masks(
+        &self,
+        _fence: Fence,
+        _dma_rows: usize,
+        _used_compact_rows: usize,
+        _row_mask_index: &[i32],
+        _compact_masks: &[i32],
+    ) -> Result<()> {
+        Err(invalid(
+            "executor does not support replicated grammar masks",
+        ))
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -364,6 +382,23 @@ impl ParallelRankEngine for GraphExecutor {
     fn reset_collectives(&mut self) -> Result<()> {
         GraphExecutor::reset_collectives(self)
     }
+    fn deliver_grammar_masks(
+        &self,
+        fence: Fence,
+        dma_rows: usize,
+        used_compact_rows: usize,
+        row_mask_index: &[i32],
+        compact_masks: &[i32],
+    ) -> Result<()> {
+        GraphExecutor::deliver_grammar_masks(
+            self,
+            fence,
+            dma_rows,
+            used_compact_rows,
+            row_mask_index,
+            compact_masks,
+        )
+    }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
     }
@@ -386,6 +421,9 @@ struct ParallelCoordinator<E: ParallelRankEngine> {
     pending: VecDeque<Pending>,
     migration: Option<InFlightParallelMigration>,
     prepare_buf: Vec<u8>,
+    grammar_buf: Vec<u8>,
+    grammar_rx: Option<mpsc::Receiver<crate::grammar_delivery::ReplicatedFrame>>,
+    grammar_ready_count: Arc<AtomicUsize>,
     #[cfg(unix)]
     last_activity: Instant,
     watchdog_state: Arc<WatchdogState>,
@@ -432,9 +470,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
-        if manifest.grammar_delivery.is_some() {
+        if let Some(gd) = &manifest.grammar_delivery
+            && (gd.controller.is_peer() || gd.rank != 0 || gd.controller.world() != 1)
+        {
             return Err(invalid(
-                "grammar_delivery is only supported on single-rank cores",
+                "multi-host rank 0 requires a rank-0 coordinator grammar_delivery controller",
             ));
         }
         manifest.validate()?;
@@ -536,12 +576,22 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 std::process::abort();
             },
         )?;
+        let grammar_ready_count = Arc::new(AtomicUsize::new(0));
+        let grammar_rx = local.manifest().grammar_delivery.as_ref().map(|gd| {
+            let (tx, rx) = mpsc::channel();
+            gd.controller
+                .set_replication_sink(tx, Arc::clone(&grammar_ready_count));
+            rx
+        });
         Ok(Self {
             local,
             peers,
             pending: VecDeque::with_capacity(2),
             migration: None,
             prepare_buf: Vec::new(),
+            grammar_buf: Vec::new(),
+            grammar_rx,
+            grammar_ready_count,
             #[cfg(unix)]
             last_activity: Instant::now(),
             watchdog_state,
@@ -743,6 +793,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         if self.pending.is_empty() && self.migration.is_none() {
             return false;
         }
+        if self.grammar_ready_count.load(Ordering::Acquire) > 0 {
+            return true;
+        }
         if self
             .peers
             .iter()
@@ -751,10 +804,15 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return true;
         }
         // A local fence wake on an active frame cannot signal peer READY for a
-        // second, uncommitted frame or an in-flight KV migration; service peer
-        // sockets instead of local.park().
+        // second, uncommitted frame, an in-flight KV migration, or pending
+        // replicated grammar masks; service peer sockets instead of local.park().
+        let awaiting_grammar_masks = self
+            .pending
+            .iter()
+            .any(|frame| frame.committed && frame.grammar_dma_rows > 0 && !frame.grammar_masks_sent);
         let awaiting_peer_handoff = self.local.outstanding() == 0
-            || self.pending.iter().any(|frame| !frame.committed);
+            || self.pending.iter().any(|frame| !frame.committed)
+            || awaiting_grammar_masks;
         #[cfg(unix)]
         {
             let slice = if self.pending.is_empty() {
@@ -768,6 +826,8 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 } else {
                     COORDINATOR_HANDOFF_POLL_SLICE
                 })
+            } else if awaiting_grammar_masks {
+                Some(Duration::from_micros(50))
             } else if awaiting_peer_handoff {
                 Some(COORDINATOR_HANDOFF_POLL_SLICE)
             } else {
@@ -886,6 +946,8 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         };
         let (requires_empty_queue, blocks_following) =
             protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
+        let graph_grammar_delivery = descriptor.grammar_delivery;
+        let graph_sampling_rows = descriptor.sampling_rows();
         if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
             return Ok(None);
         }
@@ -914,12 +976,23 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }) else {
             return Ok(None);
         };
+        let grammar_dma_rows = if graph_grammar_delivery
+            && let Some(gd) = &self.local.manifest().grammar_delivery
+        {
+            let rows = gd.controller.peek_step_hint(fence.0, graph_sampling_rows);
+            gd.controller.stage_step_hint(fence.0, rows);
+            rows
+        } else {
+            0
+        };
         let queued = !self.pending.is_empty();
         self.pending.push_back(Pending {
             fence,
             graph,
             requires_empty_queue,
             blocks_following,
+            grammar_dma_rows,
+            grammar_masks_sent: grammar_dma_rows == 0,
             dispatched: Instant::now(),
             committed: false,
             queued,
@@ -935,13 +1008,14 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             completions: (0..=self.peers.len()).map(|_| None).collect(),
             peer_output_digests: vec![Vec::new(); self.peers.len()],
         });
-        let result = wire::prepare_into(
+        let result = wire::prepare_with_grammar_into(
             &mut self.prepare_buf,
             self.local.manifest(),
             fence,
             graph,
             requires_empty_queue,
             blocks_following,
+            grammar_dma_rows,
             uploads,
             |tag, bytes| {
                 for peer in &mut self.peers {
@@ -1252,7 +1326,34 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         Ok(())
     }
 
+    fn flush_grammar_masks(&mut self) -> Result<()> {
+        let Some(rx) = self.grammar_rx.as_ref() else {
+            return Ok(());
+        };
+        while let Ok(frame) = rx.try_recv() {
+            self.grammar_ready_count.fetch_sub(1, Ordering::AcqRel);
+            wire::encode_grammar_masks_into(&mut self.grammar_buf, &frame);
+            for peer in &mut self.peers {
+                peer.channel.send(GRAMMAR_MASKS, &self.grammar_buf)?;
+            }
+            if let Some(pending) = self
+                .pending
+                .iter_mut()
+                .find(|pending| pending.fence.0 == frame.sequence)
+            {
+                pending.grammar_masks_sent = true;
+            }
+            #[cfg(unix)]
+            {
+                self.last_activity = Instant::now();
+            }
+            self.watchdog_state.record_progress();
+        }
+        Ok(())
+    }
+
     fn poll_ranks(&mut self, allow_rollover: bool) -> Result<Option<FrameCompletion>> {
+        self.flush_grammar_masks()?;
         if allow_rollover
             && self.reset_pending
             && self.pending.is_empty()
@@ -1327,6 +1428,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             self.watchdog_state.record_progress();
         }
+        self.flush_grammar_masks()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
             return Ok(None);
         };
@@ -1871,6 +1973,10 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 let _ = peer.channel.send(RELEASE, &[]);
             }
         }
+        if let Some(gd) = &self.local.manifest().grammar_delivery {
+            gd.controller.clear_replication_sink();
+        }
+        self.grammar_rx = None;
         for peer in &self.peers {
             let _ = peer.channel.stream.shutdown(std::net::Shutdown::Both);
         }
@@ -2043,7 +2149,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
 ) -> Result<()> {
     #[cfg(unix)]
     channel.nonblocking(true)?;
-    let mut prepared: Option<(Fence, usize, bool, bool, Vec<OwnedUpload>)> = None;
+    let mut prepared: Option<(Fence, usize, bool, bool, usize, Vec<OwnedUpload>)> = None;
     let mut ready_pending = false;
     let mut prepared_at: Option<Instant> = None;
     let mut migration_started: Option<Instant> = None;
@@ -2174,8 +2280,14 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         return Err(invalid("rank prepare arrived while RoCE collectives are paused"));
                     }
                     if prepared.is_some() { return Err(invalid("rank already has a prepared frame")); }
-                    let (fence, graph, requires_empty_queue, blocks_following, owned) =
-                        receive_prepare(channel, executor.manifest(), tag, bytes)?;
+                    let (
+                        fence,
+                        graph,
+                        requires_empty_queue,
+                        blocks_following,
+                        grammar_dma_rows,
+                        owned,
+                    ) = receive_prepare_with_grammar(channel, executor.manifest(), tag, bytes)?;
                     let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                         buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                     }).collect();
@@ -2188,7 +2300,14 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     {
                         return Err(invalid("rank submission sequence or capacity differs"));
                     }
-                    prepared = Some((fence, graph, requires_empty_queue, blocks_following, owned));
+                    prepared = Some((
+                        fence,
+                        graph,
+                        requires_empty_queue,
+                        blocks_following,
+                        grammar_dma_rows,
+                        owned,
+                    ));
                     if leases.should_drain_for_offload() {
                         ready_pending = true;
                         prepared_at = None;
@@ -2208,8 +2327,14 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                     let (fence, graph) = read_identity(&bytes)?;
                     prepared_at = None;
-                    let (expected, expected_graph, requires_empty_queue, blocks_following, owned) =
-                        prepared.take()
+                    let (
+                        expected,
+                        expected_graph,
+                        requires_empty_queue,
+                        blocks_following,
+                        grammar_dma_rows,
+                        owned,
+                    ) = prepared.take()
                             .ok_or_else(|| invalid("rank commit arrived without preparation"))?;
                     if fence != expected || graph != expected_graph {
                         return Err(invalid("rank commit identity differs"));
@@ -2217,6 +2342,14 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                         buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                     }).collect();
+                    let staged_grammar_hint = if executor.manifest().graphs[graph].grammar_delivery
+                        && let Some(gd) = &executor.manifest().grammar_delivery
+                    {
+                        gd.controller.stage_step_hint(fence.0, grammar_dma_rows);
+                        true
+                    } else {
+                        false
+                    };
                     let submitted = leases.with_submit_lease(
                         graph,
                         executor,
@@ -2233,7 +2366,14 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                             Ok(Some(fence))
                         },
                         |_| true,
-                    )?;
+                    );
+                    if submitted.is_err()
+                        && staged_grammar_hint
+                        && let Some(gd) = &executor.manifest().grammar_delivery
+                    {
+                        gd.controller.clear_step_hint(fence.0);
+                    }
+                    let submitted = submitted?;
                     debug_assert_eq!(submitted, Some(fence));
                     started.push_back(Instant::now());
                     watchdog_state.record_progress();
@@ -2252,6 +2392,18 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         );
                         return Err(finish_undrained_migration_exit(error, drain));
                     }
+                }
+                GRAMMAR_MASKS => {
+                    let (fence, dma_rows, used_compact_rows, row_mask_index, compact_masks) =
+                        wire::decode_grammar_masks(&bytes, executor.manifest())?;
+                    executor.deliver_grammar_masks(
+                        fence,
+                        dma_rows,
+                        used_compact_rows,
+                        &row_mask_index,
+                        &compact_masks,
+                    )?;
+                    watchdog_state.record_progress();
                 }
                 SLEEP => {
                     if roce_paused {
@@ -2527,7 +2679,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             && !leases.should_drain_for_offload()
         {
             progress = true;
-            if let Some((fence, graph, _, _, _)) = prepared.as_ref() {
+            if let Some((fence, graph, _, _, _, _)) = prepared.as_ref() {
                 let payload = identity(*fence, *graph);
                 channel.send(READY, &payload)?;
                 prepared_at = Some(Instant::now());
@@ -2700,11 +2852,13 @@ pub unsafe fn serve_rank_with_sleep(
             )),
         };
     }
-    if manifest.grammar_delivery.is_some() {
+    if let Some(gd) = &manifest.grammar_delivery
+        && (!gd.controller.is_peer() || gd.rank != 0 || gd.controller.world() != 1)
+    {
         return Shutdown {
             drained: true,
             error: Some(invalid(
-                "grammar_delivery is only supported on single-rank cores",
+                "multi-host peer rank requires a peer-mode grammar_delivery controller",
             )),
         };
     }
@@ -2759,9 +2913,11 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
         if world < 2 || !(1..world).contains(&rank) {
             return Err(invalid("invalid tensor-parallel peer identity"));
         }
-        if executor.manifest().grammar_delivery.is_some() {
+        if let Some(gd) = &executor.manifest().grammar_delivery
+            && (!gd.controller.is_peer() || gd.rank != 0 || gd.controller.world() != 1)
+        {
             return Err(invalid(
-                "grammar_delivery is only supported on single-rank cores",
+                "multi-host peer rank requires a peer-mode grammar_delivery controller",
             ));
         }
         let mut channel = Channel::new(socket)?;

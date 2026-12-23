@@ -315,17 +315,35 @@ fn validate_persistent_worker_topology(
 
 fn validate_grammar_delivery_topology(
     cores: &[Core],
-    cluster: Option<&ClusterRank>,
+    _cluster: Option<&ClusterRank>,
 ) -> Result<()> {
-    let has_grammar_delivery = cores.iter().any(|core| {
-        core.execution
+    let Some(first) = cores.first() else {
+        return Ok(());
+    };
+    let expected = first
+        .execution
+        .as_ref()
+        .and_then(|execution| execution.grammar_delivery.as_ref());
+    let expected_graphs: Vec<bool> = first
+        .execution
+        .as_ref()
+        .map(|execution| execution.graphs.iter().map(|g| g.grammar_delivery).collect())
+        .unwrap_or_default();
+    for core in &cores[1..] {
+        let actual = core
+            .execution
             .as_ref()
-            .is_some_and(|execution| execution.grammar_delivery.is_some())
-    });
-    if has_grammar_delivery && (cores.len() > 1 || cluster.is_some()) {
-        return Err(invalid(
-            "grammar_delivery is only supported on single-rank cores",
-        ));
+            .and_then(|execution| execution.grammar_delivery.as_ref());
+        let actual_graphs: Vec<bool> = core
+            .execution
+            .as_ref()
+            .map(|execution| execution.graphs.iter().map(|g| g.grammar_delivery).collect())
+            .unwrap_or_default();
+        if actual != expected || actual_graphs != expected_graphs {
+            return Err(invalid(
+                "grammar_delivery configuration must match across all tensor-parallel ranks",
+            ));
+        }
     }
     Ok(())
 }
@@ -1227,8 +1245,60 @@ impl NativeModel {
         self.parallel(cores, files, |rank, core, files| unsafe {
             rank.prepare_graphs(files, core, &phase)
         })?;
+        self.attach_grammar_delivery(cores)?;
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
         phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        Ok(())
+    }
+
+    fn attach_grammar_delivery(&mut self, cores: &[Core]) -> Result<()> {
+        if self.ranks.is_empty() {
+            return Ok(());
+        }
+        // Release any controller bound during an earlier batch-sizing probe before rebinding.
+        for rank in self.ranks.iter_mut().rev() {
+            rank.release_grammar_delivery();
+        }
+        let Some((descriptor, req_cap, completion_cap, rank0_event)) =
+            self.ranks[0].resolve_grammar_delivery_event(&cores[0])?
+        else {
+            return Ok(());
+        };
+        let is_remote_peer = self.cluster.as_ref().is_some_and(|c| c.rank > 0);
+        if is_remote_peer {
+            let controller = crate::grammar_delivery::Controller::new_peer(
+                descriptor,
+                req_cap,
+                completion_cap,
+                self.ranks[0].execution_context() as usize,
+                self.ranks[0].device,
+            )?;
+            self.ranks[0].bind_grammar_delivery(crate::grammar_delivery::Binding {
+                controller,
+                rank: 0,
+                event: rank0_event,
+            });
+            return Ok(());
+        }
+        let world = self.ranks.len();
+        let controller = crate::grammar_delivery::Controller::new_with_world(
+            descriptor,
+            req_cap,
+            completion_cap,
+            world,
+            self.ranks[0].execution_context() as usize,
+            self.ranks[0].device,
+        )?;
+        for (rank_idx, (rank, core)) in self.ranks.iter_mut().zip(cores.iter()).enumerate() {
+            let (_, _, _, event) = rank
+                .resolve_grammar_delivery_event(core)?
+                .ok_or_else(|| invalid("rank missing grammar_delivery descriptor"))?;
+            rank.bind_grammar_delivery(crate::grammar_delivery::Binding {
+                controller: std::sync::Arc::clone(&controller),
+                rank: rank_idx,
+                event,
+            });
+        }
         Ok(())
     }
 
@@ -5697,7 +5767,7 @@ mod identity_tests {
     }
 
     #[test]
-    fn grammar_delivery_topology_rejects_multi_rank_topologies() {
+    fn grammar_delivery_topology_validates_multi_rank_and_cluster_agreement() {
         let make_core = |gd: Option<protobuf::wire::GrammarDelivery>| Core {
             resources: std::collections::HashMap::new(),
             events: vec![],
@@ -5725,6 +5795,8 @@ mod identity_tests {
             commit_token_capacity: 8,
             readiness_interval: None,
         };
+        let mut mismatched_gd = replicated_gd.clone();
+        mismatched_gd.max_packed_rows = 16;
 
         // Single-rank cores accept grammar_delivery.
         validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))], None)
@@ -5733,7 +5805,17 @@ mod identity_tests {
         // Multi-rank cores without grammar_delivery continue to succeed.
         validate_grammar_delivery_topology(&[make_core(None), make_core(None)], None).unwrap();
 
-        // Single-host multi-GPU TP rejects grammar_delivery on rank 0 or peer ranks.
+        // Single-host multi-GPU TP accepts matching grammar_delivery on all ranks.
+        validate_grammar_delivery_topology(
+            &[
+                make_core(Some(replicated_gd.clone())),
+                make_core(Some(replicated_gd.clone())),
+            ],
+            None,
+        )
+        .unwrap();
+
+        // Single-host multi-GPU TP rejects asymmetric or mismatched grammar_delivery across ranks.
         assert!(validate_grammar_delivery_topology(
             &[make_core(Some(replicated_gd.clone())), make_core(None)],
             None,
@@ -5744,8 +5826,17 @@ mod identity_tests {
             None,
         )
         .is_err());
+        assert!(validate_grammar_delivery_topology(
+            &[
+                make_core(Some(replicated_gd.clone())),
+                make_core(Some(mismatched_gd)),
+            ],
+            None,
+        )
+        .is_err());
 
-        // Multi-host cluster rejects grammar_delivery on every rank.
+        // Multi-host cluster accepts grammar_delivery on rank 0 and peer ranks (cross-host
+        // agreement is enforced during HELLO via wire::layout).
         let rank0 = ClusterRank {
             world: 2,
             rank: 0,
@@ -5757,15 +5848,10 @@ mod identity_tests {
             export_id: "cluster-export".into(),
         };
         validate_grammar_delivery_topology(&[make_core(None)], Some(&rank0)).unwrap();
-        assert!(validate_grammar_delivery_topology(
-            &[make_core(Some(replicated_gd.clone()))],
-            Some(&rank0),
-        )
-        .is_err());
-        assert!(
-            validate_grammar_delivery_topology(&[make_core(Some(replicated_gd))], Some(&rank1))
-                .is_err()
-        );
+        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))], Some(&rank0))
+            .unwrap();
+        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd))], Some(&rank1))
+            .unwrap();
     }
 
     #[test]

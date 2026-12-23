@@ -2715,6 +2715,35 @@ impl GraphExecutor {
         Ok(())
     }
 
+    /// Deliver compact grammar bitmasks replicated from rank zero into this peer rank's
+    /// active staging frame and release its readiness flag.
+    pub(crate) fn deliver_grammar_masks(
+        &self,
+        fence: Fence,
+        dma_rows: usize,
+        used_compact_rows: usize,
+        row_mask_index: &[i32],
+        compact_masks: &[i32],
+    ) -> Result<()> {
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let gd = resources.grammar_delivery.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "received replicated grammar masks without Execution.grammar_delivery",
+            )
+        })?;
+        gd.deliver_replicated(
+            fence.0,
+            dma_rows,
+            used_compact_rows,
+            row_mask_index,
+            compact_masks,
+        )
+    }
+
     /// True when the rank's collective transport requests a between-frame sequence rollover.
     pub(crate) fn needs_collective_rollover(&self) -> bool {
         self.manifest

@@ -1137,17 +1137,30 @@ impl ThreadedExecutor {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
-        if manifest.grammar_delivery.is_some()
-            || ranks.iter().any(|rank| rank.grammar_delivery.is_some())
-        {
-            return Err(invalid(
-                "grammar_delivery is only supported on single-rank cores",
-            ));
+        let world = ranks.len() + 1;
+        if let Some(root_gd) = &manifest.grammar_delivery {
+            if root_gd.controller.is_peer() {
+                return Err(invalid(
+                    "rank 0 grammar_delivery controller must not be in peer mode",
+                ));
+            }
+            if root_gd.rank != 0 || root_gd.controller.world() != world {
+                return Err(invalid(
+                    "rank 0 grammar_delivery binding rank or world size disagrees with tensor-parallel group",
+                ));
+            }
         }
-        for rank in &ranks {
+        for (index, rank) in ranks.iter().enumerate() {
             rank.validate()?;
             if !same_layout(&manifest, rank) {
                 return Err(invalid("rank graph I/O schemas differ"));
+            }
+            if let Some(peer_gd) = &rank.grammar_delivery
+                && peer_gd.rank != index + 1
+            {
+                return Err(invalid(
+                    "peer rank grammar_delivery binding rank differs from its position",
+                ));
             }
         }
         let max_uploads = manifest
@@ -1847,6 +1860,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             )
         })();
         if result.is_err() {
+            if let Some(gd) = &self.local.manifest().grammar_delivery {
+                gd.controller.cancel();
+            }
             self.watchdog_state.record_progress();
             // Best-effort drain and join of any peers that can still exit cleanly so live
             // peer threads are not detached on poisoned teardown.
@@ -2356,6 +2372,13 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         (Some(_), None) | (None, Some(_)) => return false,
         _ => {}
     }
+    match (&a.grammar_delivery, &b.grammar_delivery) {
+        (Some(a), Some(b)) if !Arc::ptr_eq(&a.controller, &b.controller) || a.rank == b.rank => {
+            return false;
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        _ => {}
+    }
     match (&a.offload, &b.offload) {
         (Some(a), Some(b)) if !a.shares(b) || a.rank() == b.rank() => return false,
         (Some(_), None) | (None, Some(_)) => return false,
@@ -2401,6 +2424,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
             a.name == b.name
                 && a.kind == b.kind
                 && a.sampling_mode == b.sampling_mode
+                && a.grammar_delivery == b.grammar_delivery
                 && a.batch_capacity == b.batch_capacity
                 && a.token_capacity == b.token_capacity
                 && a.draft_tokens == b.draft_tokens
@@ -2437,48 +2461,117 @@ mod tests {
     }
 
     #[test]
-    fn threaded_executor_rejects_grammar_delivery_on_any_rank() {
-        let make_binding = || {
-            let controller = crate::grammar_delivery::Controller::new_for_test(
-                crate::grammar_delivery::Descriptor {
-                    mailbox_buffer: "grammar_proposal_mailbox".into(),
-                    row_mask_index_buffer: "grammar_row_mask_index".into(),
-                    masks_buffer: "grammar_masks".into(),
-                    ready_event: "grammar_ready".into(),
-                    max_packed_rows: 8,
-                    mask_words: 4,
-                    commit_token_capacity: 8,
-                    readiness_interval: Some(0),
-                },
-                4,
-                8,
-            )
-            .unwrap();
-            crate::grammar_delivery::Binding {
-                controller,
-                event: 0x1234,
-            }
+    fn threaded_executor_validates_shared_multi_rank_grammar_delivery() {
+        let make_descriptor = || crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "grammar_proposal_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        };
+        let add_gd_buffers = |m: &mut ExecutionManifest| {
+            let mb_words = crate::grammar_delivery::mailbox_words(m.request_capacity(), 8).unwrap();
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "grammar_proposal_mailbox".into(),
+                address: 0x40_0000,
+                nbytes: mb_words * 8,
+                dtype: crate::execution::Dtype::Int64,
+                shape: vec![mb_words],
+                strides: vec![1],
+            });
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "grammar_row_mask_index".into(),
+                address: 0x50_0000,
+                nbytes: 8 * 4,
+                dtype: crate::execution::Dtype::Int32,
+                shape: vec![8],
+                strides: vec![1],
+            });
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "grammar_masks".into(),
+                address: 0x60_0000,
+                nbytes: 8 * 4 * 4,
+                dtype: crate::execution::Dtype::Int32,
+                shape: vec![8, 4],
+                strides: vec![4, 1],
+            });
         };
 
-        let base = super::super::tests::manifest();
+        let mut base = super::super::tests::manifest();
+        add_gd_buffers(&mut base);
+        let shared =
+            crate::grammar_delivery::Controller::new_for_test_with_world(make_descriptor(), 4, 8, 2)
+                .unwrap();
+        let other =
+            crate::grammar_delivery::Controller::new_for_test_with_world(make_descriptor(), 4, 8, 2)
+                .unwrap();
+        let wrong_world =
+            crate::grammar_delivery::Controller::new_for_test_with_world(make_descriptor(), 4, 8, 1)
+                .unwrap();
+        let peer_mode =
+            crate::grammar_delivery::Controller::new_peer_for_test(make_descriptor(), 4, 8)
+                .unwrap();
 
-        // Rank 0 declaring grammar_delivery is rejected in multi-rank execution.
-        let mut rank0_replicated = base.clone();
-        rank0_replicated.grammar_delivery = Some(make_binding());
-        let err = unsafe { ThreadedExecutor::new(rank0_replicated, vec![base.clone()]) }
-            .err()
-            .expect("rank-0 grammar_delivery must be rejected in multi-rank execution")
-            .to_string();
-        assert!(err.contains("single-rank"), "{err}");
+        let mut r0 = base.clone();
+        r0.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&shared),
+            rank: 0,
+            event: 0x1234,
+        });
+        let mut r1 = base.clone();
+        r1.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&shared),
+            rank: 1,
+            event: 0x5678,
+        });
+        assert!(same_layout(&r0, &r1));
 
-        // Peer ranks declaring grammar_delivery are rejected.
-        let mut peer_with_gd = base.clone();
-        peer_with_gd.grammar_delivery = Some(make_binding());
-        let err = unsafe { ThreadedExecutor::new(base, vec![peer_with_gd]) }
-            .err()
-            .expect("peer grammar_delivery must be rejected in multi-rank execution")
-            .to_string();
-        assert!(err.contains("single-rank"), "{err}");
+        // Asymmetric presence is rejected.
+        assert!(!same_layout(&r0, &base));
+        assert!(!same_layout(&base, &r1));
+
+        // Unshared controllers or duplicate ranks are rejected.
+        let mut r1_unshared = r1.clone();
+        r1_unshared.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: other,
+            rank: 1,
+            event: 0x5678,
+        });
+        assert!(!same_layout(&r0, &r1_unshared));
+        let mut r1_dup_rank = r1.clone();
+        r1_dup_rank.grammar_delivery.as_mut().unwrap().rank = 0;
+        assert!(!same_layout(&r0, &r1_dup_rank));
+
+        // Mismatched graph grammar_delivery flag is rejected.
+        let mut r1_flag = r1.clone();
+        r1_flag.graphs[0].grammar_delivery = true;
+        assert!(!same_layout(&r0, &r1_flag));
+
+        // ThreadedExecutor::new rejects peer-mode and wrong-world controllers before CUDA init.
+        let mut r0_peer = base.clone();
+        r0_peer.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: peer_mode,
+            rank: 0,
+            event: 0x1234,
+        });
+        assert!(unsafe { ThreadedExecutor::new(r0_peer, vec![base.clone()]) }.is_err());
+
+        let mut r0_wrong_world = base.clone();
+        r0_wrong_world.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&wrong_world),
+            rank: 0,
+            event: 0x1234,
+        });
+        let mut r1_wrong_world = base.clone();
+        r1_wrong_world.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: wrong_world,
+            rank: 1,
+            event: 0x5678,
+        });
+        assert!(unsafe { ThreadedExecutor::new(r0_wrong_world, vec![r1_wrong_world]) }.is_err());
     }
 
     #[test]
