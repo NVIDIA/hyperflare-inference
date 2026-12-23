@@ -117,9 +117,16 @@ fn help_exits_successfully_before_accessing_files() {
         assert!(output.status.success(), "{arguments:?}: {output:?}");
         assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
-        assert!(help.contains("Usage: flare"), "{arguments:?}: {help}");
+        let exe = std::env::consts::EXE_SUFFIX;
+        assert!(
+            help.contains(&format!("Usage: flare{exe}")),
+            "{arguments:?}: {help}"
+        );
         if arguments.contains(&"plan") {
-            assert!(help.contains("flare plan [OPTIONS] <CORE>"), "{help}");
+            assert!(
+                help.contains(&format!("flare{exe} plan [OPTIONS] <CORE>")),
+                "{help}"
+            );
             assert!(help.contains("--max-concurrency"), "{help}");
             assert!(help.contains("--json"), "{help}");
             assert!(!help.contains("--hosts"), "{help}");

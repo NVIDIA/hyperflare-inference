@@ -212,6 +212,10 @@ fn resolve(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let options = args.load_options();
     let estimate = profile.estimate(&devices, selection.host_ram.unwrap_or_default(), &options)?;
+    let unified_budget = policy::ServingMemoryBudget::for_unified_host(
+        options.memory_limit,
+        devices.iter().map(|d| (d.memory_class, d.memory)),
+    );
     let ranks = devices
         .iter()
         .enumerate()
@@ -226,12 +230,16 @@ fn resolve(
                 c.ranks[i].fixed_device_bytes
             }),
             fixed_mapped_host_bytes: cap.map(|c| c.ranks[i].fixed_mapped_host_bytes),
-            occupied_limit_bytes: policy::ServingMemoryBudget::for_device(
-                options.memory_limit,
-                d.memory_class,
-                d.memory.total,
-            )
-            .occupied,
+            occupied_limit_bytes: if d.is_unified() {
+                unified_budget.and_then(|(_, _, budget)| budget.occupied)
+            } else {
+                policy::ServingMemoryBudget::for_device(
+                    options.memory_limit,
+                    d.memory_class,
+                    d.memory.total,
+                )
+                .occupied
+            },
             estimated_cache_and_pool_bytes: estimate.as_ref().map(|e| e.cache_and_pool_bytes[i]),
         })
         .collect();
@@ -832,5 +840,50 @@ mod tests {
         std::fs::write(&profile, "[]").unwrap();
         assert!(plan(unverified, &config, vec![device([12, 0], false)]).is_err());
         assert!(!dir.join("trust.toml").exists());
+    }
+
+    #[test]
+    fn multi_rank_unified_preview_reports_shared_host_occupied_ceiling_across_ranks() {
+        use flare_helios::core::export::PublishRank;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (core, profile, _, _) =
+            crate::hub::tests::publish_fixture(dir, "test-tp2", "sm121", "org/test", |req| {
+                let dep = &mut req.deployments[0];
+                dep.body.tensor_parallel = 2;
+                dep.body.architecture = vec![12, 1];
+                configure_caches(dep, 8);
+                let mut rank1_body = dep.ranks[0].body.clone();
+                rank1_body.rank = 1;
+                let mut rank1_payloads = dep.ranks[0].payloads.clone();
+                rank1_payloads[0].relative = "weights/rank1.safetensors".into();
+                let resources = dep.ranks[0].resources.clone();
+                dep.ranks.push(PublishRank {
+                    body: rank1_body,
+                    payloads: rank1_payloads,
+                    resources,
+                });
+            });
+        let config = Configuration::default();
+        let shared_rank = |total_gib: u64, free_gib: u64| DeviceCapability {
+            architecture: [12, 1],
+            memory_class: DeviceMemoryClass::UnifiedShared,
+            memory: MemorySnapshot {
+                free: free_gib << 30,
+                total: total_gib << 30,
+            },
+            multi_processor_count: None,
+        };
+        let report = plan(
+            arguments(dir, &core, &profile, &config, &[]),
+            &config,
+            vec![shared_rank(16, 12), shared_rank(14, 12)],
+        )
+        .unwrap();
+        assert_eq!(report.ranks.len(), 2);
+        assert_eq!(report.ranks[0].occupied_limit_bytes, Some(7 << 30));
+        assert_eq!(report.ranks[1].occupied_limit_bytes, Some(7 << 30));
+        assert!(report.to_string().contains("Rank 0"));
+        assert!(report.to_string().contains("7.0 GiB cap"));
     }
 }

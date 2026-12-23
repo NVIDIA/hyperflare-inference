@@ -218,17 +218,16 @@ impl ServingProfile<'_> {
             )?;
             Ok((resolved, storage.promotion))
         };
-        let explicit_numeric_limit = matches!(
-            options.memory_limit,
-            Some(limit) if limit != crate::runtime_core::MemoryLimit::Greedy
-        );
+        let numeric_limit = options
+            .memory_limit
+            .and_then(crate::runtime_core::MemoryLimit::numeric);
         let mut detail = MemoryEstimate {
             device_headroom_bytes: memory::device_headroom(
-                options.memory_limit,
+                numeric_limit,
                 cap.serving_headroom_bytes(),
             ),
             host_reserve_bytes: budgets.unified.as_ref().map_or(0, |shared| {
-                memory::unified_reserve(shared.memory.total, true, explicit_numeric_limit)
+                memory::unified_reserve(shared.memory.total, true, numeric_limit.is_some())
             }),
             prefix_device_bytes_per_rank: budgets.prefix.device_bytes,
             prefix_host_bytes: budgets.prefix.offload_host,

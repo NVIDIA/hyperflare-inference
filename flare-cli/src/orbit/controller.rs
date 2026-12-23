@@ -3658,8 +3658,8 @@ fn async_transfer_host_reserve_for_channels(
         let max_host_pool = (host_ram_available / ranks).saturating_sub(total_bounce);
         match pool_ram_limit {
             Some(limit) => {
-                let host_cap = match limit.0 {
-                    MemoryLimit::Reserve(reserve) => host_ram_available
+                let host_cap = match limit.limit() {
+                    runtime_core::NumericMemoryLimit::Reserve(reserve) => host_ram_available
                         .saturating_sub(host_bounce)
                         .saturating_sub(reserve),
                     _ => limit.cap_bytes(host_ram_available, host_ram_total),
@@ -8009,9 +8009,7 @@ mod tests {
             vec![res.clone(), pooled.clone()],
             Some(2),
             &runtime_core::LoadOptions {
-                pool_vram_limit: Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(
-                    100 * MIB_U64,
-                ))),
+                pool_vram_limit: Some(runtime_core::PoolMemoryLimit::bytes(100 * MIB_U64)),
                 ..Default::default()
             },
             Some(&ctx),
@@ -8032,9 +8030,7 @@ mod tests {
                 Some(2),
                 &runtime_core::LoadOptions {
                     memory_limit: Some(MemoryLimit::Bytes(40 * GIB_U64)),
-                    pool_ram_limit: Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(
-                        64 * GIB_U64
-                    ))),
+                    pool_ram_limit: Some(runtime_core::PoolMemoryLimit::bytes(64 * GIB_U64)),
                     ..Default::default()
                 },
                 Some(&ctx),
@@ -8308,7 +8304,9 @@ mod tests {
             &pool_vram_statuses,
             &plan::Constraints::default(),
             &runtime_core::LoadOptions {
-                pool_vram_limit: Some(runtime_core::PoolMemoryLimit(MemoryLimit::Fraction(0.25))),
+                pool_vram_limit: Some(
+                    runtime_core::PoolMemoryLimit::fraction(0.25).unwrap(),
+                ),
                 ..Default::default()
             },
             "pooled-export-123".into(),
@@ -9462,11 +9460,11 @@ mod tests {
         assert_eq!(opts.memory_limit, Some(MemoryLimit::Bytes(32 << 30)));
         assert_eq!(
             opts.pool_vram_limit,
-            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(16 << 30)))
+            Some(runtime_core::PoolMemoryLimit::bytes(16 << 30))
         );
         assert_eq!(
             opts.pool_ram_limit,
-            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(48 << 30)))
+            Some(runtime_core::PoolMemoryLimit::bytes(48 << 30))
         );
         assert_eq!(opts.kv_cache_limit, runtime_core::KvCacheLimit::Concurrency);
         assert_eq!(opts.max_concurrency, Some(8));
@@ -12873,11 +12871,11 @@ mod tests {
         assert_eq!(opts.memory_limit, Some(MemoryLimit::Bytes(40 << 30)));
         assert_eq!(
             opts.pool_vram_limit,
-            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(512 << 20)))
+            Some(runtime_core::PoolMemoryLimit::bytes(512 << 20))
         );
         assert_eq!(
             opts.pool_ram_limit,
-            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(64 << 30)))
+            Some(runtime_core::PoolMemoryLimit::bytes(64 << 30))
         );
         assert_eq!(opts.max_concurrency, Some(8));
         assert!(defaults.serving.verify_weights);
@@ -12892,7 +12890,7 @@ mod tests {
         );
         assert_eq!(
             overridden.load_options().pool_ram_limit,
-            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(64 << 30)))
+            Some(runtime_core::PoolMemoryLimit::bytes(64 << 30))
         );
     }
 
@@ -13023,7 +13021,7 @@ mod tests {
 
         // --pool-ram=0: 2 ranks * (2 GiB mapped + 512 MiB bounce) = 5 GiB (0 pool bytes).
         let opts_zero = runtime_core::LoadOptions {
-            pool_ram_limit: Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            pool_ram_limit: Some(runtime_core::PoolMemoryLimit::bytes(0)),
             ..Default::default()
         };
         assert_eq!(
@@ -13034,7 +13032,7 @@ mod tests {
         // --pool-ram=16G is per-host (8 GiB per rank), NOT 16 GiB per rank:
         // 4 GiB mapped + 16 GiB host pool + 2 * 512 MiB bounce = 21 GiB.
         let opts_16g = runtime_core::LoadOptions {
-            pool_ram_limit: Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(16 * GIB))),
+            pool_ram_limit: Some(runtime_core::PoolMemoryLimit::bytes(16 * GIB)),
             ..Default::default()
         };
         let debits =

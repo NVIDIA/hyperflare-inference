@@ -35,8 +35,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Version 4 adds the prefix pool offer and approval to the rendezvous.
-const VERSION: u32 = 4;
+// Version 5 carries `DeviceMemoryClass` in `Join` and adds the pre-load concurrency-cap exchange.
+const VERSION: u32 = 5;
 const TIMEOUT: Duration = Duration::from_secs(1800);
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FRAME: usize = 16 << 20;
@@ -46,8 +46,8 @@ struct Join {
     version: u32,
     rank: usize,
     endpoint: Endpoint,
-    /// Pre-context GPU and host-RAM capabilities probed on this rank's host; absent on older
-    /// version-4 peers.
+    /// Pre-context GPU and host-RAM capabilities probed on this rank's host; optional when
+    /// omitted by a peer.
     #[serde(flatten)]
     capability: runtime_core::RankCapability,
 }

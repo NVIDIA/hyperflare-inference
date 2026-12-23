@@ -1076,6 +1076,12 @@ fn format_engram_startup_summary(summary: &EngramStartupSummary) -> String {
     }
 }
 impl NativeModel {
+    pub(super) fn host_memory_class(&self) -> super::policy::DeviceMemoryClass {
+        super::policy::most_conservative_memory_class(
+            self.ranks.iter().map(|rank| rank.memory_class),
+        )
+    }
+
     /// Load as [`NativeModel::load`] does, sizing caches through `agree`.
     ///
     /// # Safety
@@ -1584,9 +1590,7 @@ impl NativeModel {
                 .map(NativeResources::pci_bus_id)
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
-            let host_class = super::policy::most_conservative_memory_class(
-                model.ranks.iter().map(|rank| rank.memory_class),
-            );
+            let host_class = model.host_memory_class();
             if options.max_concurrency.is_none() && active > 1 {
                 let local_cap = (active as u64).min(
                     super::policy::automatic_concurrency_ceiling(

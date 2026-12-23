@@ -202,8 +202,8 @@ pub(super) fn async_transfer_device_reserve_from_specs(
         let max_host_pool = (host_ram_available / ranks).saturating_sub(total_bounce);
         match pool_ram_limit {
             Some(limit) => {
-                let host_cap = match limit.0 {
-                    MemoryLimit::Reserve(reserve) => host_ram_available
+                let host_cap = match limit.limit() {
+                    super::NumericMemoryLimit::Reserve(reserve) => host_ram_available
                         .saturating_sub(host_bounce)
                         .saturating_sub(reserve),
                     _ => limit.cap_bytes(host_ram_available, host_ram_total),
@@ -698,10 +698,10 @@ pub(super) fn unified_reserve(total: u64, integrated: bool, explicit_limit: bool
     if integrated && !explicit_limit { host_reserve_bytes(total) } else { 0 }
 }
 
-pub(super) fn device_headroom(limit: Option<MemoryLimit>, default: u64) -> u64 {
+pub(super) fn device_headroom(limit: Option<super::NumericMemoryLimit>, default: u64) -> u64 {
     match limit {
-        None | Some(MemoryLimit::Greedy) => default,
-        Some(MemoryLimit::Reserve(reserve)) => reserve,
+        None => default,
+        Some(super::NumericMemoryLimit::Reserve(reserve)) => reserve,
         Some(_) => 0,
     }
 }
@@ -721,7 +721,7 @@ pub(super) fn integrated_offload_host_budget(
             future,
             true,
         ),
-        Some(MemoryLimit::Reserve(reserve)) => memory
+        Some(super::NumericMemoryLimit::Reserve(reserve)) => memory
             .free
             .min(memory.total)
             .saturating_sub(reserve)
@@ -3608,12 +3608,24 @@ impl NativeModel {
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
     ) -> Result<()> {
+        let unified_policy = ServingMemoryBudget::for_unified_host(
+            options.memory_limit,
+            self.ranks
+                .iter()
+                .zip(initial)
+                .map(|(rank, &mem)| (rank.memory_class, mem)),
+        )
+        .map(|(_, _, budget)| budget);
         for ((rank, core), &memory) in self.ranks.iter().zip(cores).zip(initial) {
-            let policy = ServingMemoryBudget::for_device(
-                options.memory_limit,
-                rank.memory_class,
-                memory.total,
-            );
+            let policy = if rank.is_unified() {
+                unified_policy.unwrap()
+            } else {
+                ServingMemoryBudget::for_device(
+                    options.memory_limit,
+                    rank.memory_class,
+                    memory.total,
+                )
+            };
             if policy.occupied.is_none() {
                 continue;
             }
@@ -3747,22 +3759,15 @@ impl NativeModel {
             }
         }
         let integrated = self.ranks.iter().filter(|rank| rank.is_unified()).count() as u64;
-        let integrated_state = (integrated > 0)
-            .then(|| -> Result<(MemorySnapshot, u64, u64)> {
-                let free = observations
-                    .iter()
-                    .zip(&self.ranks)
-                    .filter(|(_, r)| r.is_unified())
-                    .map(|(m, _)| m.free)
-                    .min()
-                    .unwrap();
-                let total = observations
-                    .iter()
-                    .zip(&self.ranks)
-                    .filter(|(_, r)| r.is_unified())
-                    .map(|(m, _)| m.total)
-                    .min()
-                    .unwrap();
+        let unified_host = ServingMemoryBudget::for_unified_host(
+            options.memory_limit,
+            observations
+                .iter()
+                .zip(&self.ranks)
+                .map(|(&mem, rank)| (rank.memory_class, mem)),
+        );
+        let integrated_state = unified_host
+            .map(|(_, memory, _)| -> Result<(MemorySnapshot, u64, u64)> {
                 let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
@@ -3777,21 +3782,24 @@ impl NativeModel {
                     .iter()
                     .zip(&self.ranks)
                     .filter(|(_, r)| r.is_unified())
-                    .map(|(m, _)| m.free.saturating_sub(free))
+                    .map(|(m, _)| m.free.saturating_sub(memory.free))
                     .max()
                     .unwrap_or(0);
                 let (loaded, deferred) =
                     integrated_cache_accounting(cores_fixed, observed_drop, 0, embedding_memory)?;
-                Ok((MemorySnapshot { free, total }, loaded, deferred))
+                Ok((memory, loaded, deferred))
             })
             .transpose()?;
-        let host_class = super::policy::most_conservative_memory_class(
-            self.ranks.iter().map(|rank| rank.memory_class),
-        );
-        let policy = ServingMemoryBudget::for_device(
-            options.memory_limit,
-            host_class,
-            integrated_state.map_or(observations[0].total, |(memory, _, _)| memory.total),
+        let host_class = self.host_memory_class();
+        let policy = unified_host.map_or_else(
+            || {
+                ServingMemoryBudget::for_device(
+                    options.memory_limit,
+                    host_class,
+                    observations[0].total,
+                )
+            },
+            |(_, _, budget)| budget,
         );
         let host_budget_for = |future: u64| -> Result<u64> {
             match integrated_state {
@@ -3971,17 +3979,8 @@ impl NativeModel {
         let mut available = Vec::new();
         let mut loaded_bytes = Vec::new();
         for (index, (rank, core)) in self.ranks.iter().zip(cores.iter()).enumerate() {
-            let (memory, loaded, future, share) = if rank.is_unified() {
-                let memory = MemorySnapshot {
-                    free: observations
-                        .iter()
-                        .zip(&self.ranks)
-                        .filter(|(_, r)| r.is_unified())
-                        .map(|(m, _)| m.free)
-                        .min()
-                        .unwrap(),
-                    total: observations[index].total,
-                };
+            let (memory, loaded, future, share, rank_policy) = if rank.is_unified() {
+                let (_, memory, unified_policy) = unified_host.unwrap();
                 let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
@@ -4002,7 +4001,7 @@ impl NativeModel {
                     other_future,
                     embedding_memory,
                 )?;
-                (memory, loaded, future, integrated)
+                (memory, loaded, future, integrated, unified_policy)
             } else {
                 (
                     observations[index],
@@ -4010,15 +4009,16 @@ impl NativeModel {
                         .max(initial[index].free.saturating_sub(observations[index].free)),
                     offload_bytes,
                     1,
+                    ServingMemoryBudget::for_device(
+                        options.memory_limit,
+                        rank.memory_class,
+                        observations[index].total,
+                    ),
                 )
             };
-            let policy = ServingMemoryBudget::for_device(
-                options.memory_limit,
-                rank.memory_class,
-                memory.total,
-            );
             if can_decline_locally
-                && policy.occupied
+                && rank_policy
+                    .occupied
                     .is_some_and(|limit| loaded.saturating_add(future) > limit)
             {
                 return Ok(CacheSizing::CandidateFits(false));
@@ -4027,7 +4027,7 @@ impl NativeModel {
                 limited_budget(
                     memory,
                     loaded,
-                    policy,
+                    rank_policy,
                     reserve,
                     rank.is_unified(),
                     future,
@@ -4718,15 +4718,24 @@ impl NativeModel {
         } else if options.memory_limit == Some(MemoryLimit::Greedy) {
             summary.push_str(" · greedy");
         }
-        match policy.numeric.unwrap_or(MemoryLimit::Reserve(reserve - HEADROOM_BYTES)) {
-            MemoryLimit::Greedy | MemoryLimit::Reserve(0) => {}
-            MemoryLimit::Reserve(bytes) => {
-                summary.push_str(&format!(" · reserve {}", MemoryLimit::Bytes(bytes)));
+        match policy
+            .numeric
+            .unwrap_or(super::NumericMemoryLimit::Reserve(reserve - HEADROOM_BYTES))
+        {
+            super::NumericMemoryLimit::Reserve(0) => {}
+            super::NumericMemoryLimit::Reserve(bytes) => {
+                summary.push_str(&format!(
+                    " · reserve {}",
+                    super::NumericMemoryLimit::Bytes(bytes)
+                ));
             }
-            MemoryLimit::Bytes(bytes) => {
-                summary.push_str(&format!(" · limit {}", MemoryLimit::Bytes(bytes)));
+            super::NumericMemoryLimit::Bytes(bytes) => {
+                summary.push_str(&format!(
+                    " · limit {}",
+                    super::NumericMemoryLimit::Bytes(bytes)
+                ));
             }
-            MemoryLimit::Fraction(fraction) => {
+            super::NumericMemoryLimit::Fraction(fraction) => {
                 summary.push_str(&format!(" · limit {}% of GPU memory", fraction * 100.0));
             }
         }
@@ -6385,7 +6394,7 @@ pub(super) mod tests {
     #[test]
     fn async_transfer_device_reserve_accounts_for_pinned_host_page_tables() {
         use super::super::{
-            MemoryLimit, PoolMemoryLimit,
+            PoolMemoryLimit,
             protobuf::wire::{AsyncTransfer, Execution},
         };
 
@@ -6421,7 +6430,7 @@ pub(super) mod tests {
             200 * gib,
             256 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(160 * gib))),
+            Some(PoolMemoryLimit::bytes(160 * gib)),
             false,
         );
         assert_eq!(b160.host_cap, 160 * gib);
@@ -6438,7 +6447,7 @@ pub(super) mod tests {
             200 * gib,
             256 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            Some(PoolMemoryLimit::bytes(0)),
             false,
         );
         assert_eq!(b0.host_cap, 0);
@@ -6454,7 +6463,7 @@ pub(super) mod tests {
             100 * gib,
             256 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Reserve(20 * gib))),
+            Some(PoolMemoryLimit::reserve(20 * gib)),
             false,
         );
         assert_eq!(bres.host_cap, 80 * gib - bounce);
@@ -6471,7 +6480,7 @@ pub(super) mod tests {
             224 * gib,
             256 * gib,
             8,
-            Some(PoolMemoryLimit(MemoryLimit::Reserve(8 * gib))),
+            Some(PoolMemoryLimit::reserve(8 * gib)),
             false,
         );
         assert_eq!(b_tp8_res.host_cap, (224 * gib - 8 * bounce - 8 * gib) / 8);
@@ -6485,7 +6494,7 @@ pub(super) mod tests {
             224 * gib,
             256 * gib,
             8,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(64 * gib))),
+            Some(PoolMemoryLimit::bytes(64 * gib)),
             false,
         );
         assert_eq!(b_tp8_abs.host_cap, 8 * gib);
@@ -6502,7 +6511,7 @@ pub(super) mod tests {
             200 * gib,
             256 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            Some(PoolMemoryLimit::bytes(0)),
             false,
         );
         assert_eq!(b_align.device_reserve, ASYNC_TRANSFER_DEVICE_MARGIN_BYTES);
@@ -6532,7 +6541,7 @@ pub(super) mod tests {
             4 * gib,
             8 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            Some(PoolMemoryLimit::bytes(0)),
             false,
         );
         assert_eq!(b_low_ram.host_cap, 0);
@@ -6546,7 +6555,7 @@ pub(super) mod tests {
     #[test]
     fn integrated_async_transfer_deducts_full_unified_dram_and_avoids_double_spend() {
         use super::super::{
-            MemoryLimit, PoolMemoryLimit,
+            PoolMemoryLimit,
             protobuf::wire::{AsyncTransfer, Execution},
         };
 
@@ -6586,7 +6595,7 @@ pub(super) mod tests {
             avail_above_kv,
             128 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(16 * gib))),
+            Some(PoolMemoryLimit::bytes(16 * gib)),
             true,
         );
         assert_eq!(explicit_16g.host_cap, 16 * gib);
@@ -6605,7 +6614,7 @@ pub(super) mod tests {
             avail_above_kv,
             128 * gib,
             1,
-            Some(PoolMemoryLimit(MemoryLimit::Bytes(100 * gib))),
+            Some(PoolMemoryLimit::bytes(100 * gib)),
             true,
         );
         assert!(

@@ -19,7 +19,7 @@ use crate::{
     engram::Storage,
     execution::roce_fabric::Shape,
     runtime_core::{
-        KvCacheExtend, KvCacheLimit, MemoryLimit,
+        KvCacheExtend, KvCacheLimit, MemoryLimit, NumericMemoryLimit,
         memory::{DEFAULT_KV_TARGET, MemorySnapshot, limited_budget},
     },
 };
@@ -239,7 +239,7 @@ impl std::fmt::Display for PlacementError {
 /// shared unified-memory 50% ceiling and available memory after reserves are independent bounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServingMemoryBudget {
-    pub(super) numeric: Option<MemoryLimit>,
+    pub(super) numeric: Option<NumericMemoryLimit>,
     /// Maximum occupied bytes, shared across local ranks on integrated GPUs.
     pub occupied: Option<u64>,
 }
@@ -250,15 +250,31 @@ impl ServingMemoryBudget {
         memory_class: DeviceMemoryClass,
         total: u64,
     ) -> Self {
-        let occupied = match limit {
-            None if memory_class == DeviceMemoryClass::UnifiedShared => Some(total / 2),
-            None => None,
-            Some(limit) => limit.occupied_bytes(total),
+        let numeric = limit.and_then(MemoryLimit::numeric);
+        let occupied = match (limit, numeric) {
+            (None, _) if memory_class == DeviceMemoryClass::UnifiedShared => Some(total / 2),
+            (_, Some(limit)) => limit.occupied_bytes(total),
+            _ => None,
         };
-        Self {
-            numeric: limit.filter(|&l| l != MemoryLimit::Greedy),
-            occupied,
+        Self { numeric, occupied }
+    }
+
+    /// Resolve the shared serving memory budget across all unified-memory ranks on one host,
+    /// combining their most conservative unified memory class with the smallest observed
+    /// `free` and `total` snapshots.
+    pub fn for_unified_host(
+        limit: Option<MemoryLimit>,
+        devices: impl IntoIterator<Item = (DeviceMemoryClass, MemorySnapshot)>,
+    ) -> Option<(DeviceMemoryClass, MemorySnapshot, Self)> {
+        let mut iter = devices.into_iter().filter(|(class, _)| class.is_unified());
+        let (mut unified_class, mut memory) = iter.next()?;
+        for (class, snap) in iter {
+            unified_class = most_conservative_memory_class([unified_class, class]);
+            memory.free = memory.free.min(snap.free);
+            memory.total = memory.total.min(snap.total);
         }
+        let budget = Self::for_device(limit, unified_class, memory.total);
+        Some((unified_class, memory, budget))
     }
 
     pub fn shared_unified_ceiling(self) -> bool {
@@ -275,7 +291,7 @@ impl ServingMemoryBudget {
 
     fn bound(self, bytes: u64) -> u64 {
         match self.numeric {
-            Some(MemoryLimit::Reserve(reserve)) => bytes.saturating_sub(reserve),
+            Some(NumericMemoryLimit::Reserve(reserve)) => bytes.saturating_sub(reserve),
             _ => bytes.min(self.occupied.unwrap_or(bytes)),
         }
     }
@@ -1703,7 +1719,7 @@ mod tests {
                         (MemoryLimit::Reserve(4 * GIB), total - 5 * GIB),
                     ] {
                         let policy = resolve(Some(limit));
-                        assert_eq!(policy.numeric, Some(limit));
+                        assert_eq!(policy.numeric, limit.numeric());
                         assert_eq!(policy.bound(total - GIB), expected);
                         assert!(!policy.shared_unified_ceiling());
                     }
@@ -1734,6 +1750,55 @@ mod tests {
             DeviceMemoryClass::UnifiedDedicated
         );
         assert_eq!(most_conservative_memory_class([]), DeviceMemoryClass::Discrete);
+        let (class, snap, budget) = ServingMemoryBudget::for_unified_host(
+            None,
+            [
+                (
+                    DeviceMemoryClass::Discrete,
+                    MemorySnapshot {
+                        free: 4 * GIB,
+                        total: 8 * GIB,
+                    },
+                ),
+                (
+                    DeviceMemoryClass::UnifiedDedicated,
+                    MemorySnapshot {
+                        free: 15 * GIB,
+                        total: 16 * GIB,
+                    },
+                ),
+                (
+                    DeviceMemoryClass::UnifiedShared,
+                    MemorySnapshot {
+                        free: 12 * GIB,
+                        total: 14 * GIB,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(class, DeviceMemoryClass::UnifiedShared);
+        assert_eq!(
+            snap,
+            MemorySnapshot {
+                free: 12 * GIB,
+                total: 14 * GIB,
+            }
+        );
+        assert_eq!(budget.occupied, Some(7 * GIB));
+        assert!(
+            ServingMemoryBudget::for_unified_host(
+                None,
+                [(
+                    DeviceMemoryClass::Discrete,
+                    MemorySnapshot {
+                        free: 8 * GIB,
+                        total: 8 * GIB,
+                    },
+                )],
+            )
+            .is_none()
+        );
     }
 
     #[test]

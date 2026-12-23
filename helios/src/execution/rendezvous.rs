@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use super::RankStream;
 use crate::{Error, ExecutionError, Result};
 
-// Version 4 negotiates capacity, device-tier boundary, and discovered fabric endpoints.
-const MAGIC: &[u8; 8] = b"FLARERV4";
+// Version 5 adds the pre-load automatic concurrency-cap exchange before weight loading.
+const MAGIC: &[u8; 8] = b"FLARERV5";
 const ADMITTED: u8 = 0;
 const REFUSED: u8 = 1;
 const CONNECTED: &[u8] = b"connected";
@@ -540,7 +540,7 @@ mod tests {
             parse_hello(&hello(1, 2, "export-a")),
             Some((1, 2, "export-a"))
         );
-        for version in [b"FLARERV1", b"FLARERV2", b"FLARERV3"] {
+        for version in [b"FLARERV1", b"FLARERV2", b"FLARERV3", b"FLARERV4"] {
             let mut old = hello(1, 2, "export-a");
             old[..8].copy_from_slice(version);
             assert!(parse_hello(&old).is_none());
