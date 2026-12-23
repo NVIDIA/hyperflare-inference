@@ -1,0 +1,417 @@
+[ ] Establish CUDA's stack-accounting contract for driver-provided `vprintf`
+    beyond caller ELF metadata, including printf followed by a trap and printf
+    returning to computation. Qualify primary and Green Context execution on
+    supported Windows/Linux drivers and architectures before treating its
+    exclusion in runtime_core/stack_limit.rs as a proven portable bound or
+    allowing automatic sizing to lower a printf-bearing core's recorded limit.
+
+[ ] Extend Execution.grammar_delivery to multi-rank single-host TP and
+    multi-host RoCE topologies (removing the single-rank load-time rejection in
+    helios/src/runtime_core/model.rs and verifying multi-GPU mask delivery and
+    teardown on real TP hardware).
+
+[ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
+    A/B startup timing checks against `main` under Linux THP `enabled=madvise,
+    defrag=madvise` on fragmented and unfragmented memory, plus live RDMA
+    `ibv_reg_mr` registration and 16 KiB/64 KiB ARM64 Linux kernel validation
+    for `eos::map_host` (#616).
+
+[ ] Qualify a CheckpointOverlay checkpoint on a second model recipe beyond the
+    glm53 recipe in local-inference-lab/hyperflare-recipes (which declares
+    brandonmusic/glm-5.3-flash-tr3-fp8 and
+    brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC) end to end through
+    resolution, export, and `flare run` serving; remove when two distinct
+    recipes have qualified overlay checkpoints.
+
+[ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
+    after server drain with Inkling 2 cores. Reproduces with compiled and
+    uncompiled graphs; preserve the successful request drain and GPU release.
+    (`helios::os::cuda_library()` now caches and pins `libcuda.so.1` via
+    `OnceLock` + `RTLD_NODELETE` so production `helios` paths never call
+    `dlclose("libcuda.so.1")`; live 4-GPU Inkling 2 TP4 drain verification
+    is still required.)
+
+[ ] Qualify `strict: true` function tools on a TMLv0 core (ToolParserKind::TmlJson,
+    e.g. Inkling 2) served by `flare run`. Check Chat Completions and Responses,
+    buffered and streamed, including max_tokens and max_output_tokens truncation.
+    Close when a served TMLv0 core passes those checks and the result is recorded.
+
+[ ] Finish remaining GPU qualification of core-declared FP32 `core_parameters`:
+    run a fresh in-tree `ignition export`, verify joint per-row output parity
+    inside a proven co-batched `batch >= 2` native `flare run` wave, and
+    verify full-recipe `--direct` GPU execution. Pre-exported SM120 `flare run`
+    serving (declaring core + pre-existing declaration-free core) and
+    fixture-based `DirectServer` CUDA-graph / `--eager` GPU runs are covered in
+    tests/server/test_core_parameters.py and
+    tests/direct/test_core_parameters_cuda.py. Close when the remaining GPU
+    runs pass and the notes in docs/api.md and docs/direct-execution.md are
+    updated.
+
+[ ] Restore loading and serving for cores with separate proposal and verification
+    graphs, whose operation identifiers 10, 11, and 13 are reserved in
+    helios/proto/runtime_core.proto. Validate their original captured graphs
+    through native serving without re-export or re-signing.
+
+[ ] Verify threaded-rank agreement/timing rejection after pop_completed_front
+    and poison teardown through poll_ranks, rank_loop, and close in
+    helios/src/execution/threaded.rs against real multi-GPU CUDA executors
+    (beyond the bounded TLA+ models and CPU coordinator tests).
+
+[ ] Qualify threaded executor multi-GPU collective, failure-after-local-enqueue,
+    and graph/cache/input-frame storage-lifetime protection on a real exported
+    TP core via FLARE_THREADED_TEST_CORE in
+    helios/src/execution/threaded/cuda_tests.rs (synthetic 4-GPU CUDA tests
+    now cover pipelining, barrier/window backpressure, coordinate_step
+    cancel, peer-validation failure, failure at local_submit after commit,
+    in-flight drain, poison, and repeated checked teardown). See
+    verification/helios-lifecycle/README.md#assumptions-and-limits.
+
+[ ] Qualify measured-work checkpoint selection and history-rewrite reuse through
+    Qwen, GLM, DeepSeek, MiMo, Step, and Nemotron services with warm timing
+    catalogs, host copy-out pressure, and tensor-parallel execution. See
+    gpu-prefix-cache.md#exact-endpoint-capture and scheduling-runtime-design.md.
+
+[ ] Validate multi-window image prefill, prefix skipping, and CPU record reuse
+    through DeepSeek, MiMo, Kimi, and Nemotron services. Extend Step TP4 coverage
+    to host cache tiers and image-request preemption, cancellation, and shallower
+    restore. See prefix-cache-offload.md.
+
+[ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
+    and the desktop application on Windows, where flare/src/mdns.rs is
+    type-checked only. See api.md#mdns-advertisement.
+
+[ ] Orbit Phase 2 hardware qualification: extend `FABRIC_CHECK` with direct
+    RDMA one-shot queue-pair rail exercise on RoCE hardware
+    and qualify end-to-end `flare orbit prepare` signed TP4 export + serving on
+    a multi-node GPU cluster.
+
+[ ] Validate the unbuffered Windows core guard and parallel disk workers with
+    complete DeepSeek Engram serving and with complete Qwen PLE serving;
+    fixture tests cover row delivery only. See windows.md#serve-a-prepared-core
+    and cli-design.md.
+
+[ ] Validate Windows prefix-cache offload across the other recipes and TP ranks;
+    Qwen3.8 Flash TP1 disk-only and RAM/disk round trips are the only validated
+    configurations. See windows.md#serve-a-prepared-core.
+
+[ ] Validate numeric weight metadata in complete model exports across packed
+    formats and TP ranks, including a fresh Nemotron Bolt Spark export and
+    Windows text/image/speculative replay. SM103 execution and CSF repacking
+    need GPU validation beyond metadata tests. See windows.md#serve-a-prepared-core.
+
+[ ] Validate native runtime-core export on Windows, including unbuffered
+    bulk I/O, positioned tails, and cache reuse.
+
+[ ] Confirm fixed external-address core loading with the native exporter under
+    repeated `test_core_replays_without_python` + `exec_handover` runs
+    (`helios/src/runtime_core/va_guard.rs` now places best-effort exterior
+    one-page `PROT_NONE` bookends before `cuInit(0)` on Linux to block
+    contiguous `mmap(NULL, L)` placements larger than each `< 8.0625 GiB`
+    merged interval without mapping the recorded interiors; qualified live on
+    SM120 / CUDA 13.2 across `fixed_core_fixture.py` legacy/payload + 5x
+    `exec_handover` + 25x fresh-process replays).
+
+[ ] Qualify retained graph costs and funded remeasurement in live Helios:
+    idle/resume, concurrent decode latency, cost-change recovery, and queued
+    generation transitions. Use per-fence scheduler traces and request
+    latency measurements; measure GPU replay, queueing, and host planning separately.
+    See scheduling-runtime-design.md#funded-timing-refresh.
+
+[ ] Extend the two-frame submission window to nonterminal prefill with
+    device-owned continuation positions and fenced cache reservations.
+
+[ ] Qualify prompt scoring on remaining recipes and cache lifecycles;
+    see docs/logprobs-design.md#prompt-scoring for contract and numerical limits.
+
+[ ] Measure cross-host rank handoff polling and completion yielding across
+    physical multi-host clusters: CPU time, request p99, and complete-round
+    latency under active and idle workloads (scripts/benchmark_rank_handoff.py
+    and the 4-GPU loopback TCP harness cover single-host loopback TCP and
+    synthetic 10 ms tests; physical multi-host serving remains unmeasured).
+    See helios/src/execution/parallel.rs and performance-work.md.
+
+[ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
+    512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
+
+[ ] Replace "package" with "core" in Ignition help text: the `--mtp-only`
+    description in ignition/cli/__init__.py and ignition/cli/help.py reads
+    "package requires speculation at runtime".
+
+[ ] Reduce export memory with deferred graph executables and packed sparse
+    initializers. Preserve core compatibility. See runtime-core-design.md.
+
+[ ] Measure the serving cost of the 258-field completion_logprobs output and of
+    width-masked mixed-graph merges on an exported core against a core whose
+    last extent is 42. Close when the cost is measured and accepted or reduced.
+    See docs/logprobs-design.md.
+
+[ ] Re-measure scored-prefill throughput for DeepSeek V4.1 Flash TP4 with
+    requests that do not set echo. The measured 0.50x (K=0) and 0.37x (K=20)
+    ratios include Completions echo-array formatting.
+
+[ ] Decide whether default request parameters (thinking, reasoning effort,
+    sampling, output limit) get a configuration mechanism beyond
+    [server] thinking_token_budget. Close when cli-design.md specifies the keys
+    and precedence or states that none exist.
+
+[ ] Qualify one-process multi-context process images beyond two GPUs: four
+    ranks, graphs containing b12x spin-barrier collectives, and fixed-address
+    import of a shareable handle in a second process. See same-process-tp.md.
+
+[ ] Verify the gb202_pcie_tp4.json profile menus by independent replay on each
+    PCIe topology class, and add a procedure that regenerates the ladder files
+    in ignition/preparation/ladders/; the repository has none.
+
+[ ] Budget the SM120 TMA tile path's device reservation, about 3.6 GiB per
+    context when loaded, in the Helios memory plan, or establish that no
+    prepared b12x kernel loads that path. See runtime-core-design.md.
+
+[x] Deduplicate received CX7 peer rank companions into the shared model cache
+    blob store and unify Orbit pre-staging reuse so peer serving receivers read
+    Orbit-staged entries and verified `blobs/` companions through
+    `helios/src/core/cache.rs` instead of `flare-cli/src/core_cache.rs`
+    (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`). See
+    core-format-design.md and orbit.md.
+
+[x] Implement the recipe importer that validates a prepared-weight catalog and
+    the core rebuild command designed in runtime-core-design.md.
+
+[ ] Implement multi-host core rebuild (`--ranks > 1`) and `Recipe.rebuild`
+    callbacks in external recipe packages (`hyperflare-recipes`) consuming
+    `PreparedWeightImporter`. See runtime-core-design.md.
+
+[ ] Run the host offload isolation measurements for the memory tier and the
+    composite store with qualify/host_cache_isolation.py in
+    local-inference-lab/hyperflare-recipes. Every threshold in
+    prefix-cache-offload.md section 4 must hold before enabling derived host
+    prefix-cache defaults (centralized `~/.cache/flare/prefix-cache`, discrete
+    single-host warm DRAM with 0 on unified/multi-host, `--lossless-kv-compression
+    auto`, bounded 15s-30s shutdown drain, and graceful degradation under tight
+    `--memory-limit`).
+
+[ ] Qualify automatic embedding-table tiering (`--embedding-table-storage auto`),
+    copy-engine background batch sizing, adaptive MTP verification, and RoCE
+    ring/chain topology inference across Linux discrete, Windows WDDM, DGX/RTX
+    Spark unified memory, and multi-host ring/chain hardware before removing
+    the transitional hidden CLI overrides
+    (`--[no-]embedding-table-resident-scales`, `--no-embedding-table-prefetch`,
+    `--embedding-table-workers`, `--prefix-cache-background-batch-bytes`,
+    `--[no-]mtp-adaptive-verification`, `--roce-ring`, `--roce-chain`,
+    `--roce-proxy`, `--roce-hairpin`, `--roce-switch-only`).
+
+[ ] Forward `[server] scheduler_policy`, `[models.<name>] served_model_name`,
+    and `[models.<name>] embedding_table_storage` from `config.toml` through
+    the desktop `flare` controller (`flare/src/settings.rs`,
+    `flare/src/controller.rs`); `flare run` already applies all three keys and
+    desktop `Configuration` already parses and validates them.
+
+[ ] Decide whether flare-code bounds a trunk or forked worker loop that makes
+    progress without repeating itself: neither the trunk turn loop nor worker
+    fork loops have a round or time cap, so a turn ends only when the model
+    completes (or calls `finish`), the user cancels, LoopGuard exhausts
+    repetition recovery, context compaction runs, or a stream error closes it.
+    Close when an action-bounded progress guard (no round that changed the
+    workspace, produced a new pin, or advanced the conversation) is specified,
+    or the unbounded loops are accepted.
+
+[ ] Decide whether flare-code delivers `AGENTS.md` files located below the
+    repository root. Message 0 carries the repository root's file plus up to
+    eight ancestor directories (`flare-code/src/agents_md.rs`), so a
+    subdirectory file is unseen unless the model reads it, because the trunk
+    does not know which subdirectories a turn will touch. Close when nested
+    guidance reaches the workers that touch those subdirectories, or nested
+    loading is rejected in docs/transactional-continuations.md.
+
+[ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
+    `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
+    `--prefix-cache-disk`) on live multi-host GPUs; in-process CPU tests cover
+    multi-process ZKV1 envelopes over shared memory and per-rank TCP (and
+    single-process tests cover mixed ZKV1/GKV1 profiles), while spawned-process
+    packed pool runs and physical multi-host CUDA GKV1 encode/decode require
+    separate qualification.
+
+[ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
+    Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:
+    other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.
+    Close each when preparation, export, native serving, signed-core
+    verification, and coordinated shutdown complete on that configuration.
+    See multi-host.md#roce-ring-and-chain-transport.
+
+[ ] Verify ConnectX-7 peer reachability and measure throughput with MTU 1500
+    and MTU 9000 on direct and switched DGX Spark fabrics before preferring
+    an MTU in flare doctor. Run the local preflight on Linux RTX Spark N1X
+    hardware and verify that hosts without a ConnectX-7 adapter skip it.
+    See cli-design.md#54-flare-doctor.
+
+[ ] Qualify x86_64 RoCE serving on RDMA hardware; its coverage is functional,
+    over Soft-RoCE. See multi-host.md.
+
+[ ] Decide whether flare orbit run passes the operator's --transfer-streams to
+    serving ranks. It passes 1 unless prestaging or fetching from a node other
+    than rank zero (flare-cli/src/orbit/controller.rs), while orbit.md gives a
+    default of 8.
+
+[ ] Qualify the remaining Windows serving configurations on RTX Spark N1X:
+    concurrent generation, where Qwen3.8 27B requests can emit EOS early and
+    tests/server/test_scheduler.py does not pass in full; repeatable loading
+    of Linux-prepared cores, whose device reservations can fail with an
+    address collision; and format-4 and format-6 container loading. See
+    windows.md#serve-a-prepared-core.
+
+[ ] Qualify the selene test suite on Windows ARM64 (cargo test --locked
+    --release --manifest-path selene/Cargo.toml) and investigate the cache
+    read-ahead test stalls on ARM64; Windows x86_64 selene passes in
+    .github/workflows/rust-cpu.yml under --test-threads=1. See windows.md.
+
+[ ] Run the Helios release tests on Windows ARM64 (cargo test --locked
+    --release --manifest-path helios/Cargo.toml --features runtime-core,server)
+    to qualify the full test suite on an ARM64 Windows host; Windows x86_64
+    Helios passes in .github/workflows/rust-cpu.yml.
+
+[ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
+    inference, flare-app.exe on a machine without the development environment,
+    transfer interruption, switching under load, accessibility, and recovery
+    from sleep or GPU reset. See flare-winui/README.md.
+
+[ ] Qualify WinUI Serving GPU selection on a host with two CUDA GPUs. Load a
+    single-GPU core on GPU 1, save a different selection while serving, reload,
+    and verify that execution and dashboard memory move to the selected GPU.
+    Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
+    to check device numbering, download selection, and compatibility filtering.
+
+[ ] Update the hardcoded 31-element dense_gemm parameter-size list in
+    helios/tests/runtime_core_fixture.py so it matches the parameter sizes
+    emitted by b12x kernels, and re-enable
+    tests/preparation/test_core_snapshot.py and
+    tests/preparation/test_runtime_core.py in .github/workflows/gpu-tests.yml.
+
+[ ] Review THIRD_PARTY_NOTICES.md's statement of the terms under which the
+    Windows desktop archive redistributes the Windows App SDK and Visual C++
+    runtime files. Close when the project owner has approved the wording.
+
+[ ] Publish Debian packages with releases and update the APT repository from
+    them. release.yml builds no .deb, and no tracked tool builds or signs an
+    APT index. See packaging-and-release.md#debian-package.
+
+[ ] Add a parser-start test in helios/tests/parser_start.rs for Muse Spark,
+    whose Jinja prompt skips a marker spelled by request text, with the gated
+    checkpoint tokenizer and prepared chat template; Muse Spark remains
+    inaccessible in this test environment. Close when Muse Spark has a
+    generation-prompt case and a continued-message case.
+
+[ ] Run helios/tests/ordinary_tokens.rs against the gated Muse Spark tokenizer
+    and read its pre-tokenizer for prefix-prepending Metaspace (see the test
+    header). Close when Muse Spark passes and does not use prefix-prepending
+    Metaspace, or loading rejects it.
+
+[ ] Qualify --row-shard-prefill on SM103 GPUs and remove the SM103 planning
+    refusal in ignition/planning.py once tensor-parallel export and native
+    serving pass on SM103.
+
+[ ] Qualify --row-shard-attention on SM121 and multi-host RoCE topologies, and
+    on SM103 GPUs alongside --row-shard-prefill. Close each target when
+    tensor-parallel export with replicated attention weights and native flare
+    run serving pass on that hardware and transport.
+
+[ ] Measure the unresolved kernel-argument diagnostic on a four-GPU DeepSeek
+    V4.1 export (issue #266) and an eight-GPU W4A8 MoE export, recording
+    per-rank aligned occurrence and distinct-address counts. Close when both
+    exports have run on four-GPU and eight-GPU hardware and the per-rank
+    counts and printed per-kernel examples have been reviewed.
+
+[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
+    `flare orbit wake`) on a two-host physical RoCE RDMA deployment (verifying
+    that RDMA memory-region-backed allocations stay mapped across peer sleep
+    and wake and that post-wake collectives match pre-sleep output) and on
+    TP4 Level-1 sleep on a host with enough free DRAM to back up all four
+    ranks. Close when both configurations pass end-to-end on hardware.
+
+[ ] Qualify cluster placement on a count-split GB10 partition that reports
+    co-scheduled alignment 2; record actual SM geometry and confirm cluster-4
+    occupancy on the compute partition. Load and replay the TP4 core from #807
+    with --lossless-kv-compression gpu. Also qualify structured partition
+    placement on CUDA 13.1 and clustered cooperative replay with an effective
+    preferred cluster dimension (attribute 11).
+
+[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`) on a physical
+    unified-memory integrated GPU host (GB10 or Jetson with
+    `CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`), verifying HTTP 400 rejection of
+    level-1 sleep and physical unified-DRAM reclamation plus post-wake serving
+    under level-2 sleep (including an `Execution.async_transfers` core). Close
+    when verified on physical GB10 or Jetson hardware.
+
+[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
+    `flare orbit wake`) for `Execution.async_transfers` cores on a multi-host
+    RoCE cluster. Cross-host VMM remap/channel-start barrier, concurrent
+    per-graph `TUNE`/`TUNED` replay with collective and async-transfer health
+    polling, and runtime/controller admission support are in place across
+    `helios/src/runtime_core/sleep.rs`, `helios/src/execution/{transport,parallel,ranks}.rs`,
+    and `helios/src/server/{runtime,diffusion_runtime}.rs`. Close when verified
+    end-to-end on physical multi-host RoCE hardware.
+
+[ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
+    standalone `AUDIO_PCM_F32` (without a co-emitted `VIDEO_NV12_U8` track).
+    Close each modality when implemented, covered by scheduler/API and
+    lifecycle tests, and the corresponding `designed, not implemented` marker
+    in helios/model-contract.md is removed.
+
+[ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`,
+    `--sleep-on-idle`, and `--wake-on-request`) for pure-diffusion runtimes
+    (`ServingRuntime::Diffusion`) against a full exported pure-diffusion core on
+    Blackwell GPU hardware. `DiffusionRuntime` drain, `SleepController`
+    coordination, idle sleep and coalesced wake-on-request wiring, CPU/HTTP
+    lifecycle coverage, `live_cuda_vmm_pure_diffusion_runtime_sleep_wake_roundtrip`,
+    `live_cuda_vmm_pure_diffusion_http_idle_sleep_and_wake_on_request_roundtrip`,
+    and `docs/api.md` / `docs/cli-design.md` updates are in place.
+
+[x] Support cross-rank bulk output gathering and agreement for `OutputReadback`
+    bindings with `rank_zero_only = false` on multi-rank deployments
+    (`world_size > 1`, previously rejected at core selection and executor
+    startup). Rank zero gathers every peer copy and verifies it against its own
+    copy (helios/manifest.md). CPU coordinator and socket tests cover agreement,
+    divergence, absent, and malformed payloads; live multi-GPU and multi-host
+    qualification remain open below.
+
+[ ] Qualify all-rank `OutputReadback` agreement (`rank_zero_only = false`) on
+    real multi-GPU and multi-host deployments. Close when a tensor-parallel
+    core that serves replicated diffusion outputs passes agreement on live
+    GPUs and a core whose ranks hold different bytes for one binding fails
+    closed without publishing the frame.
+
+[ ] Decide whether `OutputReadback` declares a shard layout so ranks that hold
+    different bytes of one binding can be assembled into one output on
+    multi-rank deployments. Assembly changes the captured-graph output
+    contract and needs project-owner approval; until then such buffers must
+    declare `rank_zero_only = true`, and differing bytes fail the frame. Close
+    when the contract is approved and specified in helios/manifest.md, or
+    rejected.
+
+[ ] Qualify remaining Gemma 4 vision configurations (`vision.patch_features = 768`
+    alongside `ImageLayoutKind::Bracketed` and `ImagePreparationKind::AreaBudget`).
+    Only 31B NVFP4 (FP8 KV) and 31B BF16 (BF16 KV) on SM120 TP1 have been
+    qualified on the companion recipe stack; TP2/TP4, SM103/SM121, 26B-A4B,
+    E2B/E4B (768-dim clipped-linear vision towers), and partial-span
+    prefix-cache hits ending inside an atomic image envelope remain unverified.
+    Close when the remaining hardware targets, model variants, and partial-span
+    prefix-cache behavior are qualified or explicitly rejected.
+[ ] Measure same-stream programmatic dependent launch on an exported Inkling 2
+    core: export with `triton.enable_pdl`, confirm the decode graphs carry
+    programmatic edge annotations, compare token ids against the same model
+    exported without the option, and record the nsys same-stream overlap. Close
+    when the overlap is above the run-to-run noise and the token ids match.
+
+[ ] Diagnose why batched `AsyncTransfer` H2D copies (`cuMemcpyBatchAsync_v2` in
+    `helios/src/async_transfer/worker.rs`) hang on Windows, fix the underlying
+    WDDM or registration hazard, and re-enable Windows batching once qualified
+    on live Windows serving workloads without hangs. Close when Windows
+    `AsyncTransfer` H2D batching is re-enabled and verified on Windows hardware.
+
+[ ] Qualify hardware NVDEC MP4 decoding and live `flare run` video serving on
+    an exported Qwen VL core declaring `image_tokens.video_feature_token` and
+    `FrontendSettings.video` (`VideoInputSettings`), including
+    `FLARE_RUN_CUDA_TESTS=1` test
+    `frontend::images::video::tests::nvdec_probes_and_decodes_h264_mp4_on_gpu`
+    plus end-to-end `/v1/chat/completions` `video_url` serving, and measure
+    CPU NV12-to-RGB8 conversion plus bicubic resize latency on target hardware.
+    Close when live GPU NVDEC decode, live Qwen VL `video_url` serving, and
+    conversion latency measurements are recorded.

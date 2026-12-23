@@ -1,0 +1,1024 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Direct execution's scheduling, prefix bookkeeping and Helios-equivalent input packing, on the CPU."""
+
+import numpy as np
+import pytest
+
+from ignition.direct.scheduler import (
+    Acceptance,
+    AdmissionError,
+    CompletionError,
+    Layout,
+    Request,
+    SamplingParameters,
+    Scheduler,
+)
+
+VOCABULARY, EOS = 1000, (7,)
+
+
+def layout(**overrides):
+    graphs = {("prefill", 1, tokens): f"prefill{tokens}" for tokens in (128, 256, 512)}
+    for kind in ("init", "restore", "snapshot", "resume"):
+        graphs.update({(kind, batch, 1): f"{kind}{batch}" for batch in (1, 2, 4)})
+    graphs.update({("speculative", batch, width): f"speculative{batch}x{width}"
+                   for batch in (1, 2, 4) for width in (1, 2, 3)})
+    values = dict(capacity=4, max_active=4, context=4096, page_tokens=256, table_width=16, pages=64,
+                  snapshots=2, prefill_chunk=512, vocabulary=VOCABULARY, eos=EOS, graphs=graphs,
+                  widths=(1, 2, 3), state_rows_per_request=1, draft_pages=1, record_fields=32)
+    values.update(overrides)
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+    bindings = {name: list(c.text_inputs(key[0]).values()) for key, name in values["graphs"].items()}
+    for name in values.get("confidence_widths", {}):
+        bindings[name] = [b for b in bindings[name] if b["buffer"] != "query_lengths"]
+        bindings[name].append(c.binding("speculative_prefix_limits", p.SPECULATIVE_PREFIX_LIMIT))
+    specs = {}
+    for fields in bindings.values():
+        for b in fields:
+            source, name = b["source"], b["buffer"]
+            width = {p.SAMPLING_PARAMETERS: 6, p.EOS_TOKEN_IDS: 8, p.LIVE_STATE_ROWS: 8,
+                     p.PROMPT_HISTOGRAM: values["vocabulary"], p.GRAMMAR_MASK: -(-values["vocabulary"] // 32),
+                     p.PAGE_TABLE: values["table_width"], p.PROMPT_POSITION: 3}.get(source, 1)
+            dtype = np.float32 if source == p.SAMPLING_PARAMETERS else np.int64 if name in _INT64 or source == p.PROMPT_POSITION else np.int32
+            rows = values["prefill_chunk"] if b["indexing"] == p.PACKED_TOKEN else values["capacity"]
+            shape = (1,) if b["indexing"] == p.SCALAR else (rows, width) if width > 1 else (rows,)
+            if name not in specs or np.prod(shape) > np.prod(specs[name][1]):
+                specs[name] = (np.dtype(dtype), shape)
+    return Layout(**values, bindings=bindings, buffer_specs=specs,
+                  page_views={"page_tables": 0, "draft_page_tables": 1})
+
+
+def request(ident, prompt, limit=8, seed=0):
+    return Request(ident, prompt, limit, SamplingParameters(seed=seed, temperature=1., top_p=.95))
+
+
+def uploads(scheduler, step):
+    """Decode a step's uploads into {buffer: {element offset: values}}."""
+    types = {"admission_parameters": np.float32}
+    result = {}
+    for name, offset, data in scheduler.pack(step):
+        dtype = types.get(name, np.int64 if name in _INT64 else np.int32)
+        values = np.frombuffer(data, dtype=dtype)
+        result.setdefault(name, {})[offset // np.dtype(dtype).itemsize] = values.tolist()
+    return result
+
+
+_INT64 = {"request_state_rows", "row_generations", "token_ids", "state_request_slots", "state_source_slots",
+          "state_destination_slots", "state_expected_consumed", "admission_generations", "admission_seed_bits",
+          "admission_max_new_tokens", "admission_eos_token_ids"}
+
+
+def records(scheduler, step, results):
+    """Completion rows for `results`: {request: (status, consumed, generated tokens, error, offered, accepted)}."""
+    rows = np.zeros((scheduler.layout.capacity, scheduler.layout.record_fields), dtype=np.int64)
+    rows[:, 4] = -1
+    rows[:, 16:] = -1
+    for request, (status, consumed, tokens, error, *acceptance) in results.items():
+        row = rows[request.slot]
+        emitted = len(tokens)
+        row[:8] = (request.generation, step.sequence, consumed, len(request.generated) + emitted,
+                   tokens[-1] if tokens else -1, status, error, 0)
+        row[8] = emitted
+        row[9:11] = acceptance or (0, 0)
+        row[12], row[13], row[15] = -1, max(consumed - 1, 0), step.width
+        row[16:16 + emitted] = tokens
+    return rows
+
+
+def test_a_cold_request_initializes_prefills_in_chunks_snapshots_and_decodes():
+    scheduler = Scheduler(layout())
+    first = request(1, list(range(10, 710)), limit=4, seed=3)
+    scheduler.submit(first)
+
+    step = scheduler.plan()
+    assert (step.kind, step.graph, [lane.request for lane in step.lanes]) == ("init", "init1", [first])
+    packed = uploads(scheduler, step)
+    assert packed["request_state_rows"] == {0: [1, 0, 0, 0, 0, 0, 0, 0]}
+    assert packed["state_source_slots"] == {0: [-1, -1, -1, -1]}
+    assert packed["state_destination_slots"] == {0: [1, -1, -1, -1]}
+    assert packed["state_operation"] == {0: [1, 0, 0, 0]} and packed["state_expected_consumed"] == {0: [0, -1, -1, -1]}
+    assert packed["admission_slots"] == {0: [0, -1, -1, -1]} and packed["admission_generations"] == {0: [1, 0, 0, 0]}
+    assert packed["admission_seed_bits"] == {0: [3]} and packed["admission_max_new_tokens"] == {0: [4]}
+    assert packed["admission_eos_token_ids"] == {0: [7, -1, -1, -1, -1, -1, -1, -1]}
+    assert packed["admission_eos_count"] == {0: [1]}
+    assert np.allclose(packed["admission_parameters"][0], [1., .95, 0., 1., 0., 0.])
+    histogram = packed["admission_histogram"][0]
+    assert len(histogram) == VOCABULARY and histogram[10] == 1 and sum(histogram) == 700
+    assert packed["admission_grammar_mask"] == {0: [-1] * 32}
+    # Pages through prompt, output limit and the widest round, plus the draft page: ceil(706 / 256) + 1.
+    assert first.pages == [0, 1, 2, 3]
+    assert packed["page_tables"] == {0: [0, 1, 2, 3]} and packed["draft_page_tables"] == {0: [1, 2, 3]}
+    assert "row_slot_ids" not in packed
+    assert scheduler.complete(step, records(scheduler, step, {first: (1, 0, [], 0)})) == []
+
+    step = scheduler.plan()
+    assert (step.graph, step.lanes[0].start, step.lanes[0].tokens) == ("prefill512", 0, 512)
+    packed = uploads(scheduler, step)
+    assert packed["token_ids"] == {0: list(range(10, 522))}
+    assert packed["query_lengths"] == {0: [512, 0, 0, 0]} and packed["sample_enabled"] == {0: [0, 0, 0, 0]}
+    assert packed["row_slot_ids"] == {0: [0, -1, -1, -1]} and packed["live_rows"] == {0: [1]}
+    scheduler.complete(step, records(scheduler, step, {first: (1, 512, [], 0)}))
+
+    step = scheduler.plan()
+    assert (step.graph, step.lanes[0].start, step.lanes[0].tokens) == ("prefill256", 512, 188)
+    assert uploads(scheduler, step)["sample_enabled"] == {0: [1, 0, 0, 0]}
+    scheduler.complete(step, records(scheduler, step, {first: (1, 700, [42], 0)}))
+    assert first.phase == "snapshot" and first.generated == [42]
+
+    step = scheduler.plan()
+    assert step.graph == "snapshot1"
+    packed = uploads(scheduler, step)
+    assert packed["state_source_slots"] == {0: [1, -1, -1, -1]}
+    assert packed["state_destination_slots"] == {0: [5, -1, -1, -1]}
+    assert packed["state_expected_consumed"] == {0: [700, -1, -1, -1]}
+    assert packed["row_slot_ids"] == {0: [0, -1, -1, -1]}
+    scheduler.complete(step, records(scheduler, step, {first: (1, 700, [], 0)}))
+    checkpoint = scheduler.cache[tuple(first.prompt)]
+    assert (checkpoint.snapshot, checkpoint.pages, checkpoint.consumed) == (0, (0, 1), 700)
+
+    step = scheduler.plan()
+    assert (step.kind, step.graph, step.lanes[0].tokens) == ("speculative", "speculative1x3", 3)
+    packed = uploads(scheduler, step)
+    assert "token_ids" not in packed and packed["query_lengths"] == {0: [3, 0, 0, 0]}
+    assert packed["sample_enabled"] == {0: [1, 0, 0, 0]}
+    scheduler.complete(step, records(scheduler, step, {first: (1, 702, [43, 44], 0, 2, 1)}))
+    assert first.generated == [42, 43, 44] and first.consumed == 702 and first.pending_token == 44
+
+    step = scheduler.plan()
+    # One output token remains, so the row offers no drafts though the graph is wider.
+    assert step.lanes[0].tokens == 1
+    retired = scheduler.complete(step, records(scheduler, step, {first: (2, 703, [7], 0)}))
+    assert retired == [first] and first.finish_reason == "stop" and first.slot == 0
+    assert scheduler.idle and scheduler.page_pool.available == 64 - 2
+
+
+def test_an_identical_prompt_restores_its_checkpoint_and_shares_its_complete_pages():
+    scheduler = Scheduler(layout())
+    prompt = list(range(10, 610))
+    first = request(1, prompt, limit=1)
+    scheduler.submit(first)
+    for result in ((1, 0, []), (1, 512, []), (2, 600, [42])):
+        step = scheduler.plan()
+        scheduler.complete(step, records(scheduler, step, {first: (*result, 0)}))
+    step = scheduler.plan()
+    assert step.graph == "snapshot1"
+    assert scheduler.complete(step, records(scheduler, step, {first: (2, 600, [], 0)})) == [first]
+    shared = scheduler.cache[tuple(prompt)].pages
+    assert len(shared) == 2 and scheduler.page_pool.references[shared[0]] == 1
+
+    copies = [request(2 + index, prompt, limit=6, seed=index) for index in range(3)]
+    for copy in copies:
+        scheduler.submit(copy)
+    step = scheduler.plan()
+    assert (step.graph, [lane.request for lane in step.lanes]) == ("restore4", copies)
+    packed = uploads(scheduler, step)
+    assert packed["state_source_slots"] == {0: [5, 5, 5, -1]}
+    assert packed["state_destination_slots"] == {0: [1, 2, 3, -1]}
+    assert packed["state_expected_consumed"] == {0: [600, 600, 600, -1]}
+    assert packed["admission_count"] == {0: [3]} and packed["admission_slots"] == {0: [0, 1, 2, -1]}
+    assert packed["admission_generations"] == {0: [2, 1, 1, 0]}
+    for copy in copies:
+        assert copy.pages[:2] == list(shared) and len(set(copy.pages[2:]) & set(shared)) == 0
+        assert copy.reused == 600 and scheduler.page_pool.references[shared[0]] == 4
+    tables = packed["page_tables"]
+    assert tables[0][:2] == list(shared) and tables[16][:2] == list(shared)
+    scheduler.complete(step, records(scheduler, step, {copy: (1, 600, [], 0) for copy in copies}))
+
+    step = scheduler.plan()
+    assert (step.graph, [lane.tokens for lane in step.lanes]) == ("resume4", [0, 0, 0])
+    packed = uploads(scheduler, step)
+    assert "page_tables" not in packed and "query_lengths" not in packed
+    assert packed["row_slot_ids"] == {0: [0, 1, 2, -1]}
+    scheduler.complete(step, records(scheduler, step, {copy: (1, 600, [50 + i], 0) for i, copy in enumerate(copies)}))
+
+    step = scheduler.plan()
+    assert step.graph == "speculative4x3"
+    assert "token_ids" not in uploads(scheduler, step)
+    assert scheduler.stats["prefix_hits"] == 3
+
+
+def respond(scheduler, step):
+    """Plausible device results: prefill consumes its chunk, rounds accept every draft."""
+    results = {}
+    for lane in step.lanes:
+        current = lane.request
+        if step.kind == "prefill":
+            end = lane.start + lane.tokens
+            results[current] = (1, end, [9] if end == len(current.prompt) else [], 0)
+        elif step.kind in ("speculative", "decode"):
+            results[current] = (1, current.consumed + lane.tokens, [8] * lane.tokens, 0, lane.tokens - 1,
+                                lane.tokens - 1)
+        elif step.kind == "resume":
+            results[current] = (1, current.consumed, [9], 0)
+        else:
+            results[current] = (1, current.consumed, [], 0)
+    return records(scheduler, step, results)
+
+
+def test_device_errors_retire_the_failed_request_and_free_its_pages():
+    scheduler = Scheduler(layout())
+    failing, healthy = request(1, [1, 2, 3], limit=64), request(2, [4, 5, 6], limit=64)
+    scheduler.submit(failing)
+    scheduler.submit(healthy)
+    while not (failing.phase == healthy.phase == "decode"):
+        step = scheduler.plan()
+        scheduler.complete(step, respond(scheduler, step))
+    step = scheduler.plan()
+    assert step.graph == "speculative2x3"
+    before = dict(scheduler.rounds)
+    retired = scheduler.complete(step, records(scheduler, step, {
+        failing: (3, failing.consumed, [], 6), healthy: (1, healthy.consumed + 2, [10, 11], 0, 2, 2)}))
+    assert retired == [failing] and failing.error == 6 and failing.finish_reason == "error"
+    assert scheduler.device_errors == {6: 1} and scheduler.rounds[(2, 3)] == before.get((2, 3), 0) + 1
+    assert failing.pages == [] and scheduler.slots[0] is None
+    assert scheduler.plan().graph == "speculative1x3"
+
+
+def test_completion_records_must_match_the_submitted_step():
+    scheduler = Scheduler(layout())
+    current = request(1, [1, 2, 3])
+    scheduler.submit(current)
+    step = scheduler.plan()
+    stale = records(scheduler, step, {current: (1, 0, [], 0)})
+    stale[current.slot, 1] -= 1
+    with pytest.raises(CompletionError, match="inactive or stale"):
+        scheduler.complete(step, stale)
+    stray = records(scheduler, step, {current: (1, 0, [], 0)})
+    stray[3, 5] = 1
+    with pytest.raises(CompletionError, match="outside step"):
+        scheduler.complete(step, stray)
+
+
+def test_admission_rejects_what_the_prepared_capacities_cannot_hold():
+    scheduler = Scheduler(layout(pages=8))
+    with pytest.raises(AdmissionError, match="exceeds this server's context"):
+        scheduler.submit(request(1, [1] * 4000, limit=200))
+    with pytest.raises(AdmissionError, match="more KV pages"):
+        scheduler.submit(request(2, [1] * 3000, limit=8))
+    with pytest.raises(AdmissionError, match="vocabulary"):
+        scheduler.submit(request(3, [VOCABULARY]))
+    with pytest.raises(AdmissionError, match="greedy"):
+        SamplingParameters(temperature=0.)
+
+
+def test_requests_wait_for_slots_and_pages_and_rounds_alternate_with_prefill():
+    scheduler = Scheduler(layout(max_active=2, pages=12))
+    requests = [request(index, list(range(1, 600)), limit=4) for index in range(3)]
+    for current in requests:
+        scheduler.submit(current)
+    step = scheduler.plan()
+    # Each request reserves ceil(605 / 256) + 1 pages; the third waits for a slot.
+    assert step.graph == "init2" and len(scheduler.queue) == 1
+    scheduler.complete(step, records(scheduler, step, {r: (1, 0, [], 0) for r in requests[:2]}))
+    step = scheduler.plan()
+    assert step.lanes[0].request is requests[0]
+    scheduler.complete(step, records(scheduler, step, {requests[0]: (1, 512, [], 0)}))
+    step = scheduler.plan()
+    scheduler.complete(step, records(scheduler, step, {requests[0]: (1, 599, [5], 0)}))
+    step = scheduler.plan()
+    assert step.graph == "snapshot1"
+    scheduler.complete(step, records(scheduler, step, {requests[0]: (1, 599, [], 0)}))
+    kinds = []
+    for _ in range(4):
+        step = scheduler.plan()
+        kinds.append(step.kind)
+        lanes = {lane.request: lane for lane in step.lanes}
+        if step.kind == "prefill":
+            results = {requests[1]: (1, lanes[requests[1]].start + lanes[requests[1]].tokens, [], 0)}
+            if results[requests[1]][1] == 599:
+                results[requests[1]] = (1, 599, [6], 0)
+        else:
+            results = {r: (1, r.consumed + 1, [8], 0, 2, 0) for r in lanes}
+        scheduler.complete(step, records(scheduler, step, results))
+    assert kinds == ["speculative", "prefill", "speculative", "prefill"]
+    # The second prompt is cached already, so it decodes without a snapshot.
+    assert requests[1].phase == "decode"
+
+
+def decoding(scheduler, count, limit=1000):
+    """`count` requests decoding from the first round, as Helios's policy tests set them up."""
+    requests = [request(index, [1, 2, 3], limit=limit) for index in range(count)]
+    for current in requests:
+        scheduler.submit(current)
+    scheduler._admit()
+    for current in requests:
+        current.phase, current.consumed, current.generated = "decode", 3, [5]
+    return requests
+
+
+def decode_round(scheduler, nanos, accepted):
+    """Plan, time and complete one round; each row accepts up to `accepted` drafts."""
+    step = scheduler.plan()
+    scheduler.advance_to(scheduler.now_ns + nanos(step))
+    results = {}
+    for lane in step.lanes:
+        offered = lane.tokens - 1
+        emitted = min(accepted, offered) + 1
+        results[lane.request] = (1, lane.request.consumed + emitted, [8] * emitted, 0, offered, emitted - 1)
+    scheduler.complete(step, records(scheduler, step, results), nanos(step))
+    return step.batch, step.width, len(step.lanes)
+
+
+def test_decode_rounds_explore_unmeasured_graphs_then_follow_graph_time_and_acceptance():
+    scheduler = Scheduler(layout())
+    decoding(scheduler, 2)
+    cost = lambda step: (2 + step.width + step.batch) * 1_000_000
+    # Every unmeasured graph is explored once before any measured one runs, the most valuable first:
+    # both rows at the widest verification in the smallest batch that holds them.
+    explored = [decode_round(scheduler, cost, 2) for _ in range(9)]
+    assert explored[0] == (2, 3, 2)
+    assert sorted(shape[:2] for shape in explored) == [(batch, width) for batch in (1, 2, 4) for width in (1, 2, 3)]
+    # Then the measured graph with the best expected value per graph time serves both rows.
+    assert decode_round(scheduler, cost, 2) == (2, 3, 2)
+    # Rejected drafts lower the expected tokens until the narrowest round is worth the most per time.
+    assert [decode_round(scheduler, cost, 0) for _ in range(40)][-1] == (2, 1, 2)
+    # Estimates expire after 30 s without an observation, and expired graphs are explored again.
+    scheduler.advance_to(scheduler.now_ns + 31_000_000_000)
+    assert decode_round(scheduler, cost, 0) == (2, 3, 2)
+
+
+def test_a_fixed_width_still_chooses_batch_capacity_and_rows_by_value():
+    scheduler = Scheduler(layout(fixed_width=2))
+    requests = decoding(scheduler, 3)
+    # Three rows need batch four; a two-row graph costing a quarter as much carries the two most valuable rows.
+    cost = lambda step: {1: 10, 2: 10, 4: 40}[step.batch] * 1_000_000
+    shapes = [decode_round(scheduler, cost, 1) for _ in range(12)]
+    assert {width for _, width, _ in shapes} == {2} and scheduler.rounds[(4, 2)] == 1
+    assert shapes[3:] == [(2, 2, 2)] * 9
+    # Fairness prices and output age rotate the rows, so no request waits indefinitely.
+    assert all(len(current.generated) > 4 for current in requests)
+
+
+def test_acceptance_follows_helios_depth_estimates():
+    acceptance = Acceptance()
+    assert acceptance.expected(1) == 1 and acceptance.expected(3) == 1.75
+    acceptance.observe(2, 0, True)
+    assert acceptance.depths[0][0] == pytest.approx(.5 - .5 / 3)
+    acceptance.observe(0, 0, True)
+    assert acceptance.depths[0][1] == 3
+
+
+@pytest.mark.parametrize("prefill_only", [False, True])
+def test_layout_selects_the_serving_variant_of_each_graph(prefill_only):
+    from ignition.preparation.execution import GraphSignature
+
+    def Signature(kind, batch, tokens, enabled):
+        return GraphSignature(kind, batch, tokens, speculation_enabled=enabled)
+
+    class Tensor:
+        def __init__(self, *shape):
+            self.shape = shape
+
+        def numel(self):
+            return int(np.prod(self.shape))
+
+    class Model:
+        max_active = 3
+        signatures = {"prefill128": Signature("prefill", 1, 128, True),
+                      "prefill128-no-mtp": Signature("prefill", 1, 128, False),
+                      "decode4": Signature("decode", 4, 1, False), "init4": Signature("init", 4, 1, True),
+                      "speculative4x2": Signature("speculative", 4, 2, True)}
+        buffers = {"row_slot_ids": Tensor(4), "page_tables": Tensor(4, 32), "draft_page_tables": Tensor(4, 32),
+                   "completion_records": Tensor(2, 4, 32)}
+        server_config = {"max_sequence_tokens": 8192, "page_tokens": 256, "pages": 100, "snapshots": 5,
+                         "prefill_chunk_size": 128, "model_contract": {"vocabulary": VOCABULARY},
+                         "frontend": {"eos_token_ids": [7, 8]}, "speculative_widths": [1, 2],
+                         "speculative_fixed_width": None, "state_rows_per_request": 1}
+
+    if prefill_only:
+        del Model.signatures["speculative4x2"]
+    fixture = layout(context=8192, table_width=32, graphs={
+        (v.kind, v.batch_capacity, v.token_capacity): name for name, v in Model.signatures.items()
+        if v.speculation_enabled in (None, True)})
+    Model.server_config["model_contract"].update(cache={"page_tokens": 256,
+        "page_tables": [{"buffer": name, "page_offset": shift} for name, shift in fixture.page_views.items()]},
+        graphs=[{"graph": name, "inputs": fields, "state_rows_per_request": 1} for name, fields in fixture.bindings.items()])
+    for name, (dtype, shape) in fixture.buffer_specs.items():
+        tensor = Tensor(*shape)
+        tensor.dtype = dtype
+        Model.buffers[name] = tensor
+    result = Layout.of(Model())
+    expected = {("prefill", 1, 128): "prefill128", ("init", 4, 1): "init4"}
+    if not prefill_only:
+        expected[("speculative", 4, 2, 8, 1)] = "speculative4x2"
+    assert result.graphs == expected
+    assert (result.capacity, result.max_active, result.table_width, result.draft_pages) == (4, 3, 32, 1)
+    assert (result.execution_width, result.state_row(2), result.snapshot_row(1)) == (2, 3, 5)
+
+
+
+def test_native_confidence_uses_conditional_survival_without_observed_acceptance_updates():
+    acceptance = Acceptance()
+    acceptance.confidence([.8, .25, .5])
+    assert acceptance.expected(4) == pytest.approx(1 + .8 + .8 * .25 + .8 * .25 * .5)
+    acceptance.observe(3, 0, True)
+    assert acceptance.expected(4) == pytest.approx(2.1)
+
+
+def packed_layout(*, gpu_prefix=True):
+    kind = "speculative"
+    graphs = {("speculative", batch, 1): f"width-one-{batch}" for batch in (1, 2, 4)}
+    graphs.update({(kind, 4, 6, capacity, 5): f"packed-{capacity}"
+                   for capacity in (4, 8, 16, 24)})
+    return layout(graphs=graphs, widths=(1, 6),
+                  confidence_widths={f"packed-{p}": 5 for p in (4, 8, 16, 24)} if gpu_prefix else {},
+                  completion_cursors={f"packed-{p}": 1 for p in (4, 8, 16, 24)})
+
+
+def ready_packed(*, gpu_prefix=True, capacity=4, remaining=(20, 20, 20)):
+    scheduler = Scheduler(packed_layout(gpu_prefix=gpu_prefix), prefix_cache=False)
+    requests = [request(i, [10, 11], limit=n + 1) for i, n in enumerate(remaining)]
+    for current in requests:
+        scheduler.submit(current)
+    scheduler._admit()
+    for current in requests:
+        current.phase, current.consumed, current.generated = "decode", 2, [42]
+    for shape in scheduler.layout.graphs:
+        scheduler.policy.costs.observe(shape, 1_000_000 if len(shape) == 5 and shape[3] == capacity else 100_000_000)
+    return scheduler, requests
+
+
+def packed_records(scheduler, step, offers=(1, 0, 0)):
+    rows = records(scheduler, step, {
+        lane.request: (1, lane.start + offered + 1, [43] * (offered + 1), 0, offered, offered)
+        for lane, offered in zip(step.lanes, offers)})
+    return rows
+
+
+def test_packed_round_selects_each_physical_capacity_and_uploads_immutable_ceilings():
+    from dataclasses import FrozenInstanceError
+    for capacity in (4, 8, 16, 24):
+        scheduler, requests = ready_packed(capacity=capacity)
+        step = scheduler.plan()
+        assert (step.kind, step.graph, step.batch, step.width, step.packed_tokens, step.draft_tokens) == (
+            "speculative", f"packed-{capacity}", 4, 6, capacity, 5)
+        assert step.sequence == 1 and tuple(lane.tokens for lane in step.lanes) == (6, 6, 6)
+        packed = uploads(scheduler, step)
+        assert packed["speculative_prefix_limits"] == {0: [6, 6, 6, 0]}
+        assert "query_lengths" not in packed
+        with pytest.raises(FrozenInstanceError):
+            step.lanes[0].tokens = 1
+        assert all(len(r.pages) >= scheduler._pages_needed(r, 0) for r in requests)
+
+
+def test_packed_round_commits_ragged_terminal_feedback_and_confidence_once():
+    scheduler, requests = ready_packed()
+    step = scheduler.plan()
+    rows = packed_records(scheduler, step)
+    confidence = [[.8] * 5, [.4] * 5, [.2] * 5, [float('nan')] * 5]
+    scheduler.complete(step, rows, 2_000_000, confidence=confidence)
+    assert [len(r.generated) for r in requests] == [3, 2, 2]
+    assert [r.consumed for r in requests] == [4, 3, 3]
+    assert [r.rounds for r in requests] == [1, 1, 1]
+    assert requests[0].acceptance.expected(3) == pytest.approx(1 + .8 + .8 ** 2)
+    assert scheduler.policy.costs.duration(*step.shape) > 1_000_000
+    with pytest.raises(CompletionError, match="stale"):
+        scheduler.complete(step, rows, confidence=confidence)
+    assert [len(r.generated) for r in requests] == [3, 2, 2]
+
+
+@pytest.mark.parametrize('damage', ['generation', 'sequence', 'status', 'negative-offer', 'ceiling', 'accepted',
+                                   'physical', 'width', 'token', 'tail', 'reserved', 'base-reserved', 'model-reserved', 'copy-mask',
+                                   'cursor', 'output', 'confidence', 'sidecar'])
+def test_invalid_packed_terminal_batch_changes_no_request_or_cost(damage):
+    scheduler, requests = ready_packed()
+    step = scheduler.plan()
+    rows = packed_records(scheduler, step)
+    confidence = np.full((4, 5), .75)
+    row = rows[requests[-1].slot]
+    if damage == 'generation': row[0] += 1
+    elif damage == 'sequence': row[1] += 1
+    elif damage == 'status': row[5] = 0
+    elif damage == 'negative-offer': row[9] = -1
+    elif damage == 'ceiling': row[9] = 6
+    elif damage == 'accepted': row[10] = 1
+    elif damage == 'physical': row[9] = 1
+    elif damage == 'width': row[15] = 5
+    elif damage == 'token': row[4] = row[16] = VOCABULARY
+    elif damage == 'tail': row[17] = 0
+    elif damage == 'reserved': row[14] = 1
+    elif damage == 'base-reserved': row[7] = 1
+    elif damage == 'model-reserved': row[12] = 0
+    elif damage == 'copy-mask':
+        rows = packed_records(scheduler, step, (0, 0, 1))
+        rows[requests[-1].slot, 11] = 1
+    elif damage == 'cursor': row[13] += 1
+    elif damage == 'output': row[3] = requests[-1].max_new_tokens + 1
+    elif damage == 'confidence': confidence[2, 4] = float('nan')
+    elif damage == 'sidecar': confidence = None
+    before = [(r.consumed, list(r.generated), r.rounds, r.acceptance.expected(6)) for r in requests]
+    costs = scheduler.policy.costs.estimates()
+    with pytest.raises(CompletionError):
+        scheduler.complete(step, rows, 7_000_000, confidence=confidence)
+    assert before == [(r.consumed, r.generated, r.rounds, r.acceptance.expected(6)) for r in requests]
+    assert scheduler.policy.costs.estimates() == costs
+    assert not scheduler.rounds and not scheduler.steps
+
+
+def test_packed_ceilings_bound_output_context_and_device_errors_remain_visible():
+    scheduler, requests = ready_packed(remaining=(1, 2, 20))
+    requests[2].consumed = scheduler.layout.context - 2
+    step = scheduler.plan()
+    assert step.kind == 'speculative'
+    assert [lane.tokens for lane in step.lanes] == [1, 2, 2]
+    rows = packed_records(scheduler, step, (0, 0, 0))
+    rows[requests[0].slot, 5] = 2
+    row = rows[requests[1].slot]
+    row[:8] = (requests[1].generation, step.sequence, requests[1].consumed, len(requests[1].generated), -1, 3, 256, 0)
+    row[8:16] = (0, 0, 0, 0, -1, -1, 0, 1)
+    row[16:] = -1
+    confidence = np.full((4, 5), .75)
+    confidence[1] = float('nan')
+    retired = scheduler.complete(step, rows, confidence=confidence)
+    assert retired == requests[:2]
+    assert requests[0].finish_reason == 'length' and requests[1].error == 256
+    assert scheduler.device_errors[256] == 1
+
+
+def test_cpu_packed_round_keeps_capacity_and_allocates_exact_host_lengths():
+    scheduler, _ = ready_packed(gpu_prefix=False)
+    step = scheduler.plan()
+    assert (step.kind, step.graph, step.sequence, step.packed_tokens) == ('speculative', 'packed-4', 1, 4)
+    assert sum(lane.tokens for lane in step.lanes) == 4
+    packed = uploads(scheduler, step)
+    assert packed['query_lengths'] == {0: [2, 1, 1, 0]}
+    assert 'speculative_prefix_limits' not in packed
+
+
+def test_fixed_host_round_preserves_full_prefixes_and_selects_sufficient_rows():
+    from dataclasses import replace
+
+    scheduler = Scheduler(replace(packed_layout(gpu_prefix=False), fixed_width=6), prefix_cache=False)
+    members = [request(i, [10, 11], limit=20) for i in range(3)]
+    for member in members:
+        scheduler.submit(member)
+    scheduler._admit()
+    for member in members:
+        member.phase, member.consumed, member.generated = "decode", 2, [42]
+    for shape in scheduler.layout.graphs:
+        scheduler.policy.costs.observe(shape, 1_000_000 if len(shape) == 5 and shape[3] == 4 else 100_000_000)
+    step = scheduler.plan()
+    assert step.packed_tokens == 24 and [lane.tokens for lane in step.lanes] == [6, 6, 6]
+    assert uploads(scheduler, step)["query_lengths"] == {0: [6, 6, 6, 0]}
+
+
+def test_layout_reads_complete_catalog_and_retains_all_c32_p128_shapes():
+    from types import SimpleNamespace
+    import torch
+    from ignition.components.capacity import speculative_shapes
+    from ignition.preparation.execution import GraphSignature
+
+    shapes = speculative_shapes(32, (1, 2, 3, 4, 5, 6), 128)
+    graphs = {('speculative', batch, 1, batch, 0): f'width-one-{batch}' for batch, width in shapes if width == 1}
+    graphs.update({('speculative', batch, 6, batch * width, 5): f'packed-{batch}-{batch * width}'
+                   for batch, width in shapes if width > 1})
+    fixture = layout(capacity=32, max_active=32, widths=(1, 2, 3, 4, 5, 6), graphs=graphs,
+                     confidence_widths={name: key[4] for key, name in graphs.items() if key[4]})
+    signatures = {name: GraphSignature(*key[:3], tuple(fixture.bindings[name][i]['buffer']
+                  for i in range(len(fixture.bindings[name]))), speculation_enabled=True,
+                  packed_token_capacity=key[3] if len(key) == 5 else 0,
+                  draft_tokens=key[4] if len(key) == 5 else None,
+                  confidence_width=key[4] if len(key) == 5 else 0)
+                  for key, name in graphs.items()}
+    buffers = {name: torch.from_numpy(np.zeros(shape, dtype=dtype))
+               for name, (dtype, shape) in fixture.buffer_specs.items()}
+    buffers['completion_records'] = torch.zeros((2, 32, 32), dtype=torch.int64)
+    config = dict(max_sequence_tokens=4096, pages=64, snapshots=2, prefill_chunk_size=512,
+                  speculative_widths=[1, 2, 3, 4, 5, 6], frontend=dict(eos_token_ids=[7]),
+                  model_contract=dict(vocabulary=VOCABULARY,
+                    cache=dict(page_tokens=256, page_tables=[dict(buffer=name, page_offset=offset)
+                               for name, offset in fixture.page_views.items()]),
+                    graphs=[dict(graph=name, inputs=bindings, state_rows_per_request=1, draft_cursor=dict(lag_tokens=1))
+                            for name, bindings in fixture.bindings.items()]))
+    actual = Layout.of(SimpleNamespace(server_config=config, buffers=buffers,
+                                       signatures=signatures, max_active=32))
+    assert actual.graphs == graphs and len(actual.packed_shapes) == len(shapes) == 40
+    assert all(lag == 1 for lag in actual.completion_cursors.values())
+    assert len(actual.confidence_widths) == 33
+    scheduler = Scheduler(actual, prefix_cache=False)
+    requests = [request(i, [10, 11], limit=20) for i in range(32)]
+    for current in requests:
+        scheduler.submit(current)
+    scheduler._admit()
+    for current in requests:
+        current.phase, current.consumed, current.generated = 'decode', 2, [42]
+    step = scheduler.plan()
+    assert (step.kind, step.batch, step.width, step.packed_tokens, step.draft_tokens) == (
+        'speculative', 32, 6, 128, 5)
+    assert len(step.lanes) == 32 and sum(lane.tokens for lane in step.lanes) == 192
+    assert uploads(scheduler, step)['speculative_prefix_limits'] == {0: [6] * 32}
+
+
+@pytest.mark.parametrize('bad_cursor', [False, True])
+def test_packed_completion_honors_explicit_absence_of_a_draft_cursor(bad_cursor):
+    scheduler, requests = ready_packed()
+    step = scheduler.plan()
+    scheduler.layout.completion_cursors[step.graph] = None
+    rows = packed_records(scheduler, step)
+    for lane in step.lanes:
+        rows[lane.request.slot, 13] = -1
+    if bad_cursor:
+        rows[requests[-1].slot, 13] = 0
+        with pytest.raises(CompletionError, match='history cursor'):
+            scheduler.complete(step, rows, confidence=np.full((4, 5), .75))
+        assert all(r.generated == [42] for r in requests)
+    else:
+        scheduler.complete(step, rows, confidence=np.full((4, 5), .75))
+        assert [len(r.generated) for r in requests] == [3, 2, 2]
+
+
+@pytest.mark.parametrize("width", [8, 13, 16, 32])
+def test_core_token_capacity_bounds_packed_upload_and_publication(width):
+    graphs = {("speculative", b, 1): f"width-one-{b}" for b in (1, 2, 4)}
+    graphs[("speculative", 4, width, 4 * width, width - 1)] = "packed"
+    scheduler = Scheduler(layout(graphs=graphs, widths=(1, width), record_fields=16 + width,
+        confidence_widths={"packed": width - 1}, completion_cursors={"packed": 1}), prefix_cache=False)
+    requests = [request(0, [10, 11], limit=80), request(1, [10, 11], limit=min(width, 9) + 1)]
+    for current in requests:
+        scheduler.submit(current)
+    scheduler._admit()
+    for current in requests:
+        current.phase, current.consumed, current.generated = "decode", 2, [42]
+    for shape in graphs:
+        scheduler.policy.costs.observe(shape, 1_000 if len(shape) == 5 else 100_000_000)
+    step = scheduler.plan()
+    assert (step.width, step.draft_tokens, step.packed_tokens) == (width, width - 1, 4 * width)
+    assert [lane.tokens for lane in step.lanes] == [width, min(width, 9)]
+    assert uploads(scheduler, step)["speculative_prefix_limits"] == {0: [width, min(width, 9), 0, 0]}
+    tokens = list(range(100, 100 + width))
+    rows = records(scheduler, step, {
+        requests[0]: (1, 2 + width, tokens, 0, width - 1, width - 1),
+        requests[1]: (2, 2 + min(width, 9), tokens[:9], 0, min(width, 9) - 1, min(width, 9) - 1),
+    })
+    scheduler.complete(step, rows, confidence=[[1.] * (width - 1)] * 4)
+    assert requests[0].generated == [42] + tokens
+    assert requests[0].pending_token == 99 + width and requests[0].consumed == 2 + width
+    assert requests[1].generated == [42] + tokens[:9] and requests[1].done
+    assert requests[0].acceptance.expected(width) == width
+    assert len(requests[0].acceptance.expectations(width)) == width + 1
+
+
+def test_terminal_prefill_selects_last_chunk_and_tail_window_with_fallback():
+    base = layout()
+    # Without terminal_prefill graphs, all chunks fall back to normal prefill.
+    assert base.terminal_prefill_window == 0
+    assert base.prefill_kind(0, 512, 512) == "prefill"
+
+    graphs = dict(base.graphs)
+    graphs[("terminal_prefill", 1, 256)] = "terminal_prefill256"
+    graphs[("terminal_prefill", 1, 512)] = "terminal_prefill512"
+    with_terminal = layout(graphs=graphs)
+    assert with_terminal.terminal_prefill_window == 128
+    # 1536 = 3 * 512: chunks 0 and 1 are prefill, chunk 2 is terminal_prefill.
+    assert with_terminal.prefill_kind(0, 512, 1536) == "prefill"
+    assert with_terminal.prefill_kind(512, 512, 1536) == "prefill"
+    assert with_terminal.prefill_kind(1024, 512, 1536) == "terminal_prefill"
+    # 640 = 512 + 128: chunk 0 leaves 128 <= window -> terminal_prefill; chunk 1 falls back to prefill128.
+    assert with_terminal.prefill_kind(0, 512, 640) == "terminal_prefill"
+    assert with_terminal.prefill_kind(512, 128, 640) == "prefill"
+    # 641 = 512 + 129: chunk 0 leaves 129 > window -> prefill; chunk 1 uses terminal_prefill256.
+    assert with_terminal.prefill_kind(0, 512, 641) == "prefill"
+    assert with_terminal.prefill_kind(512, 129, 641) == "terminal_prefill"
+
+    scheduler = Scheduler(with_terminal, prefix_cache=False)
+    req = request(1, [i % VOCABULARY for i in range(1536)], limit=2, seed=1)
+    scheduler.submit(req)
+    init = scheduler.plan()
+    scheduler.complete(init, records(scheduler, init, {req: (1, 0, [], 0)}))
+    observed = []
+    for consumed, emitted in ((512, []), (1024, []), (1536, [42])):
+        step = scheduler.plan()
+        observed.append((step.kind, step.graph, step.lanes[0].tokens, uploads(scheduler, step)["sample_enabled"][0][0]))
+        scheduler.complete(step, records(scheduler, step, {req: (1, consumed, emitted, 0)}))
+    assert observed == [
+        ("prefill", "prefill512", 512, 0),
+        ("prefill", "prefill512", 512, 0),
+        ("terminal_prefill", "terminal_prefill512", 512, 1),
+    ]
+    assert req.phase == "decode" and req.generated == [42]
+
+
+def test_terminal_prefill_contract_and_signature():
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+    from ignition.preparation.execution import GraphSignature
+
+    sig = GraphSignature("terminal_prefill", 1, 256, ("token_ids", "sample_enabled", "query_lengths"))
+    assert sig.kind == "terminal_prefill"
+    inputs = {"terminal_prefill": c.text_inputs("terminal_prefill")}
+    contracts = c.graph_contracts(
+        {"terminal_prefill256": sig},
+        inputs,
+        continuation=c.state_view("state_pool", 64),
+        pending=c.state_view("request_pending_token", 8),
+        embedding_tables=(0, 1),
+    )
+    assert len(contracts) == 1
+    assert contracts[0]["kind"] == p.TERMINAL_PREFILL == 14
+    assert contracts[0]["embedding_tables"] == [0, 1]
+    assert contracts[0]["pending_token"] is not None
+
+
+def _core_parameter_layout(
+    *,
+    default=0.0,
+    minimum=None,
+    maximum=None,
+    indexing=None,
+    rows=None,
+    column=False,
+    contiguity=True,
+    tensor="",
+    omit_graph=None,
+    extra_graph_kind=None,
+):
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+
+    base = layout()
+    indexing = p.REQUEST_ROW if indexing is None else indexing
+    param = c.core_parameter("alpha", default, minimum=minimum, maximum=maximum)
+    bindings = {name: list(fields) for name, fields in base.bindings.items()}
+    graph_kinds = {name: key[0] for key, name in base.graphs.items()}
+    text_forward = {"prefill", "terminal_prefill", "scored_prefill", "resume", "decode", "speculative", "mixed"}
+    param_binding = c.binding("request_alpha", p.CORE_PARAMETER, indexing, tensor=tensor, parameter="alpha")
+    for name in bindings:
+        if graph_kinds.get(name) in text_forward and name != omit_graph:
+            bindings[name].append(param_binding)
+        elif extra_graph_kind is not None and graph_kinds.get(name) == extra_graph_kind:
+            bindings[name].append(param_binding)
+    specs = dict(base.buffer_specs)
+    row_count = base.capacity if rows is None else rows
+    specs["request_alpha"] = (np.dtype(np.float32), (row_count, 1) if column else (row_count,))
+    return Layout(
+        capacity=base.capacity,
+        max_active=base.max_active,
+        context=base.context,
+        page_tokens=base.page_tokens,
+        table_width=base.table_width,
+        pages=base.pages,
+        snapshots=base.snapshots,
+        prefill_chunk=base.prefill_chunk,
+        vocabulary=base.vocabulary,
+        eos=base.eos,
+        graphs=base.graphs,
+        bindings=bindings,
+        buffer_specs=specs,
+        page_views=base.page_views,
+        widths=base.widths,
+        fixed_width=base.fixed_width,
+        state_rows_per_request=base.state_rows_per_request,
+        draft_pages=base.draft_pages,
+        record_fields=base.record_fields,
+        confidence_widths=base.confidence_widths,
+        completion_cursors=base.completion_cursors,
+        buffer_contiguity={"request_alpha": contiguity},
+        core_parameters=(param,),
+    )
+
+
+def test_layout_constructor_preserves_positional_fields_and_keeps_extensions_keyword_only():
+    import inspect
+
+    parameters = inspect.signature(Layout).parameters
+    assert parameters["buffer_contiguity"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert parameters["core_parameters"].kind == inspect.Parameter.KEYWORD_ONLY
+
+
+def test_core_parameter_helper_validates_and_reaches_wire_contract():
+    from google.protobuf import json_format
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+
+    assert p.CORE_PARAMETER == 43
+    param = c.core_parameter("gain", -0.0, minimum=-0.0, maximum=1.5)
+    assert param == {"name": "gain", "default_value": 0.0, "range": {"min": 0.0, "max": 1.5}}
+    assert np.float32(param["default_value"]).view(np.uint32) == 0
+
+    unbounded = c.core_parameter("offset", 0.25)
+    assert unbounded == {"name": "offset", "default_value": 0.25}
+
+    param_binding = c.binding("request_gain", p.CORE_PARAMETER, p.REQUEST_ROW, parameter="gain")
+    plain_binding = c.binding("row_slot_ids", p.REQUEST_SLOT)
+    assert "parameter" not in plain_binding
+    declaring = c.model_contract(
+        vocabulary=100,
+        page_tokens=64,
+        page_tables=[],
+        regions=[],
+        graphs=[{"graph": "decode1", "kind": p.DECODE, "inputs": [param_binding], "state": [], "state_rows_per_request": 1}],
+        frontend=c.frontend(tools=p.QWEN_CODER, assistant_marker="<assistant>", message_end_markers=[], prefix_boundary=None),
+        core_parameters=[param, unbounded],
+    )
+    wire = json_format.ParseDict(declaring, p.ModelContract())
+    assert [(a.name, a.default_value, a.HasField("range")) for a in wire.core_parameters] == [
+        ("gain", 0.0, True),
+        ("offset", 0.25, False),
+    ]
+    assert wire.graphs[0].inputs[0].source == p.CORE_PARAMETER
+    assert wire.graphs[0].inputs[0].parameter == "gain"
+
+    plain = c.model_contract(
+        vocabulary=100,
+        page_tokens=64,
+        page_tables=[],
+        regions=[],
+        graphs=[{"graph": "decode1", "kind": p.DECODE, "inputs": [plain_binding], "state": [], "state_rows_per_request": 1}],
+        frontend=c.frontend(tools=p.QWEN_CODER, assistant_marker="<assistant>", message_end_markers=[], prefix_boundary=None),
+    )
+    assert "core_parameters" not in plain
+    plain_wire = json_format.ParseDict(plain, p.ModelContract())
+    assert list(plain_wire.core_parameters) == []
+    assert plain_wire.graphs[0].inputs[0].parameter == ""
+
+    for bad in [
+        lambda: c.core_parameter("", 0.0),
+        lambda: c.core_parameter("gain", True),
+        lambda: c.core_parameter("gain", float("nan")),
+        lambda: c.core_parameter("gain", float("inf")),
+        lambda: c.core_parameter("gain", 1e-100),
+        lambda: c.core_parameter("gain", 0.5, minimum=0.0),
+        lambda: c.core_parameter("gain", 2.0, minimum=0.0, maximum=1.0),
+        lambda: c.core_parameter("gain", 0.5, minimum=1.0, maximum=0.0),
+    ]:
+        with pytest.raises(ValueError):
+            bad()
+
+
+def test_direct_core_parameter_bindings_require_every_text_forward_graph_and_forbid_maintenance_graphs():
+    _core_parameter_layout()
+    with pytest.raises(ValueError, match="every selected text forward graph"):
+        _core_parameter_layout(omit_graph="prefill128")
+    for forbidden in ("init", "restore", "snapshot"):
+        with pytest.raises(ValueError, match="text forward graphs"):
+            _core_parameter_layout(extra_graph_kind=forbidden)
+
+
+def test_direct_packing_and_checkpoint_isolation_for_core_parameters():
+    from ignition.preparation import runtime_core_pb2 as p
+
+    for indexing in (p.SUBMISSION_ROW, p.ACTIVE_ROW, p.REQUEST_ROW):
+        lay = _core_parameter_layout(default=0.25, minimum=0.0, maximum=1.0, indexing=indexing)
+        sched = Scheduler(lay)
+        req = Request(1, [1, 2, 3, 4], 4, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 2.0})
+        sched.submit(req)
+        assert req.core_parameters["alpha"] == 1.0
+        with pytest.raises(TypeError):
+            req.core_parameters["alpha"] = 0.0
+
+        init = sched.plan()
+        assert init.kind == "init"
+        assert "request_alpha" not in {name for name, _, _ in sched.pack(init)}
+        sched.complete(init, respond(sched, init))
+
+        prefill = sched.plan()
+        assert prefill.kind == "prefill"
+        packed = {
+            name: np.frombuffer(data, dtype=np.float32).tolist()
+            for name, _, data in sched.pack(prefill)
+            if name == "request_alpha"
+        }
+        expected = [1.0, 0.0, 0.0, 0.0] if indexing == p.SUBMISSION_ROW else [1.0]
+        assert packed["request_alpha"] == expected
+
+    # Two requests with different core-parameter values do not reuse each other's checkpoints or coalesce captures.
+    lay = _core_parameter_layout(default=0.25, minimum=0.0, maximum=1.0)
+    sched = Scheduler(lay)
+    prompt = [10] * 300
+    r1 = Request(1, prompt, 64, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 0.25})
+    r2 = Request(2, prompt, 64, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 0.75})
+    sched.submit(r1)
+    sched.submit(r2)
+    while not (r1.phase == "decode" and r2.phase == "decode"):
+        step = sched.plan()
+        assert step is not None
+        sched.complete(step, respond(sched, step))
+    assert len(sched.cache) == 2
+
+    # A third request matching r2's parameter hits r2's checkpoint; a fourth with 0.5 misses both.
+    r3 = Request(3, prompt, 64, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 0.75})
+    r4 = Request(4, prompt, 64, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 0.5})
+    sched.submit(r3)
+    sched.submit(r4)
+    sched._admit()
+    assert r3.reused == len(prompt)
+    assert r4.reused == 0
+
+
+def test_direct_server_core_parameters_and_model_card():
+    from ignition.direct.server import _core_parameters
+
+    lay = _core_parameter_layout(default=0.25, minimum=0.0, maximum=1.0)
+    body = {"messages": [{"role": "user", "content": "hi"}], "core_parameters": {"alpha": 2.0}}
+    before = dict(body)
+    assert _core_parameters(body, lay) == {"alpha": 1.0}
+    assert body == before
+    assert _core_parameters({"core_parameters": None}, lay) == {"alpha": 0.25}
+    assert _core_parameters({}, lay) == {"alpha": 0.25}
+    assert _core_parameters({"core_parameters": {"alpha": -0.0}}, lay)["alpha"] == 0.0
+    for invalid in [
+        {"core_parameters": []},
+        {"core_parameters": {"unknown": 0.5}},
+        {"core_parameters": {"alpha": True}},
+        {"core_parameters": {"alpha": "0.5"}},
+        {"core_parameters": {"alpha": 1e100}},
+        {"core_parameters": {"alpha": 1e-100}},
+    ]:
+        with pytest.raises(AdmissionError):
+            _core_parameters(invalid, lay)
+
+
+def test_direct_core_parameter_destination_buffer_validation():
+    from types import SimpleNamespace
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+    from ignition.preparation.execution import GraphSignature
+
+    _core_parameter_layout(column=True)
+    with pytest.raises(ValueError):
+        _core_parameter_layout(tensor="some_tensor")
+    with pytest.raises(ValueError):
+        _core_parameter_layout(rows=1)
+    with pytest.raises(ValueError):
+        _core_parameter_layout(column=True, contiguity=False)
+    with pytest.raises(ValueError):
+        _core_parameter_layout(column=True, contiguity=None)
+
+    lay = layout()
+    param = c.core_parameter("alpha", 0.0)
+    first_graph = "prefill128"
+    param_binding = c.binding("request_alpha", p.CORE_PARAMETER, p.REQUEST_ROW, parameter="alpha")
+    inputs_with = list(lay.bindings[first_graph]) + [param_binding]
+    inputs_plain = list(lay.bindings[first_graph])
+
+    class FakeTensor:
+        def __init__(self, arr):
+            self.arr, self.shape, self.dtype = arr, arr.shape, "torch.float32"
+
+        def numel(self):
+            return self.arr.size
+
+    def model(buffer, declared):
+        return SimpleNamespace(
+            server_config={
+                "max_sequence_tokens": 4096,
+                "pages": 64,
+                "snapshots": 2,
+                "prefill_chunk_size": 512,
+                "model_contract": {
+                    "vocabulary": 1000,
+                    "cache": {"page_tokens": 256, "page_tables": [{"buffer": "page_tables", "page_offset": 0}]},
+                    "graphs": [{"graph": first_graph, "inputs": inputs_with if declared else inputs_plain, "state_rows_per_request": 1}],
+                    "core_parameters": [param] if declared else [],
+                },
+                "frontend": {"eos_token_ids": [7]},
+            },
+            buffers={
+                "row_slot_ids": FakeTensor(np.zeros(4, dtype=np.int32)),
+                "page_tables": np.zeros((64, 16), dtype=np.int32),
+                "completion_records": np.zeros((4, 32), dtype=np.int64),
+                "request_alpha": buffer,
+            },
+            signatures={first_graph: GraphSignature("prefill", 1, 128)},
+            max_active=4,
+        )
+
+    backing = np.zeros(19, dtype=np.uint8)
+    column = backing[:16].view(np.float32).reshape(4, 1)
+    assert Layout.of(model(column, True)).buffer_contiguity["request_alpha"] is True
+    strided = np.lib.stride_tricks.as_strided(column, shape=(4, 1), strides=(5, 4))
+    with pytest.raises(ValueError, match="one named FP32 value per request row"):
+        Layout.of(model(strided, True))
+    opaque = FakeTensor(np.zeros(4, dtype=np.float32))
+    with pytest.raises(ValueError, match="one named FP32 value per request row"):
+        Layout.of(model(opaque, True))
+    assert "request_alpha" not in Layout.of(model(opaque, False)).buffer_contiguity
+
+
+def test_wire_fp32_binary32_boundaries_and_type_gate():
+    import math
+
+    from ignition.preparation.contract import wire_fp32
+
+    f32_max = float(np.finfo(np.float32).max)
+    assert math.copysign(1.0, wire_fp32(-0.0)) == 1.0
+    assert wire_fp32(f32_max) == f32_max
+    assert wire_fp32(2**-149) == float(np.float32(2**-149))
+    assert wire_fp32(-(2**-149)) == float(np.float32(-(2**-149)))
+    assert wire_fp32(3 * 2**-150) == float(np.float32(3 * 2**-150))
+    assert wire_fp32(1.0 + 2**-24) == float(np.float32(1.0 + 2**-24))
+    assert wire_fp32(np.float64(0.5)) == 0.5
+    for invalid in (
+        True,
+        False,
+        np.float32(0.5),
+        np.int64(1),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        math.nextafter(f32_max, math.inf),
+        10**400,
+        2**-150,
+        -(2**-150),
+    ):
+        with pytest.raises(ValueError):
+            wire_fp32(invalid)

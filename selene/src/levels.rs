@@ -1,0 +1,225 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! Fixed copy priority and costs observed from completed restores.
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Level {
+    ThisGpu,
+    NeighbourGpu,
+    HostDram,
+    HostNvme,
+    RemoteNvme,
+}
+impl Level {
+    fn index(self) -> usize {
+        match self {
+            Self::ThisGpu => 0,
+            Self::NeighbourGpu => 1,
+            Self::HostDram => 2,
+            Self::HostNvme => 3,
+            Self::RemoteNvme => 4,
+        }
+    }
+}
+
+/// A pessimistic rate doubles back toward its seed every interval without a
+/// new sample: a tier refused on its estimate would otherwise never be read
+/// again, so one slow transfer would refuse its restores for good. A restore
+/// in flight holds the estimate, so a slow device is probed once per interval.
+/// Two slow samples in the median need two probe cycles to be outvoted.
+const RECOVERY: Duration = Duration::from_secs(10);
+
+/// Bytes per second, using the median of the last three completed transfers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Rate {
+    seed: f64,
+    median: f64,
+    samples: [f64; 3],
+    count: usize,
+    next: usize,
+    last: Option<Instant>,
+    #[cfg(test)]
+    aged: Duration,
+}
+impl Rate {
+    pub(crate) fn new(seed: f64) -> Self {
+        Self {
+            seed,
+            median: seed,
+            samples: [0.0; 3],
+            count: 0,
+            next: 0,
+            last: None,
+            #[cfg(test)]
+            aged: Duration::ZERO,
+        }
+    }
+    pub(crate) fn observe(&mut self, bytes: u64, elapsed: Duration) {
+        if bytes == 0 || elapsed.is_zero() {
+            return;
+        }
+        self.samples[self.next] = bytes as f64 / elapsed.as_secs_f64();
+        self.next = (self.next + 1) % 3;
+        self.count = (self.count + 1).min(3);
+        self.last = Some(Instant::now());
+        #[cfg(test)]
+        {
+            self.aged = Duration::ZERO;
+        }
+        let mut values = self.samples;
+        values[..self.count].sort_by(f64::total_cmp);
+        self.median = values[self.count / 2];
+    }
+    pub(crate) fn get(&self) -> f64 {
+        match self.last {
+            Some(last) if self.median < self.seed => {
+                #[cfg(test)]
+                let elapsed = last.elapsed().saturating_add(self.aged);
+                #[cfg(not(test))]
+                let elapsed = last.elapsed();
+                (self.median * 2f64.powf(elapsed.as_secs_f64() / RECOVERY.as_secs_f64()))
+                    .min(self.seed)
+            }
+            _ => self.median,
+        }
+    }
+    /// A restore started: hold the estimate at the median until it reports.
+    pub(crate) fn started(&mut self) {
+        if self.median < self.seed {
+            self.last = Some(Instant::now());
+            #[cfg(test)]
+            {
+                self.aged = Duration::ZERO;
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn age(&mut self, by: Duration) {
+        if self.last.is_some() {
+            self.aged = self.aged.saturating_add(by);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ranking {
+    rates: [Rate; 5],
+}
+impl Default for Ranking {
+    fn default() -> Self {
+        use crate::store::{INITIAL_MEMORY_RATE, INITIAL_STAGED_DISK_RATE};
+        Self {
+            rates: [
+                Rate::new(INITIAL_MEMORY_RATE),
+                Rate::new(INITIAL_MEMORY_RATE),
+                Rate::new(INITIAL_MEMORY_RATE),
+                Rate::new(INITIAL_STAGED_DISK_RATE),
+                Rate::new(400.0 * 1024.0 * 1024.0),
+            ],
+        }
+    }
+}
+/// Pool restore levels paired with their metric labels, in the exact order
+/// returned by [`Ranking::rates`].
+pub const POOL_LEVELS: [(Level, &str); 4] = [
+    (Level::NeighbourGpu, "neighbour_gpu"),
+    (Level::HostDram, "host_dram"),
+    (Level::HostNvme, "host_nvme"),
+    (Level::RemoteNvme, "remote_nvme"),
+];
+
+impl Ranking {
+    pub(crate) fn observe(&mut self, level: Level, bytes: u64, elapsed: Duration) {
+        if level != Level::ThisGpu {
+            self.rates[level.index()].observe(bytes, elapsed);
+        }
+    }
+    pub(crate) fn started(&mut self, level: Level) {
+        self.rates[level.index()].started();
+    }
+    pub fn part_seconds(&self, level: Level, bytes: u64) -> f64 {
+        bytes as f64 / self.rates[level.index()].get()
+    }
+    /// Current transfer rates in bytes per second for pool restore levels,
+    /// ordered by [`POOL_LEVELS`].
+    pub fn rates(&self) -> [f64; 4] {
+        POOL_LEVELS.map(|(level, _)| self.rates[level.index()].get())
+    }
+    pub(crate) fn is_degraded(&self, level: Level) -> bool {
+        let rate = &self.rates[level.index()];
+        rate.get() < rate.seed
+    }
+    #[cfg(test)]
+    pub(crate) fn for_test(costs: &[(Level, f64)]) -> Self {
+        let mut ranking = Self::default();
+        for (level, us) in costs {
+            ranking.rates[level.index()] = Rate::new(4096.0 * 1e6 / us);
+        }
+        ranking
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rates_use_recent_completed_transfers_and_ignore_empty_samples() {
+        let mut rate = Rate::new(1000.0);
+        rate.observe(0, Duration::from_secs(1));
+        rate.observe(500, Duration::ZERO);
+        assert_eq!(rate.get(), 1000.0);
+        for bytes in [4000, 1000, 100000, 2000] {
+            rate.observe(bytes, Duration::from_secs(1));
+        }
+        assert_eq!(rate.get(), 2000.0);
+    }
+    #[test]
+    fn a_slow_rate_recovers_toward_its_seed_without_new_samples() {
+        let mut rate = Rate::new(3000.0);
+        rate.observe(100, Duration::from_secs(1));
+        assert!((rate.get() - 100.0).abs() < 1.0);
+        rate.age(RECOVERY * 2);
+        assert!((rate.get() - 400.0).abs() < 1.0);
+        rate.age(RECOVERY * 10);
+        assert_eq!(rate.get(), 3000.0);
+        let mut fast = Rate::new(3000.0);
+        fast.observe(9000, Duration::from_secs(1));
+        fast.age(RECOVERY * 10);
+        assert_eq!(fast.get(), 9000.0);
+    }
+    #[test]
+    fn a_restore_in_flight_holds_a_slow_estimate() {
+        let mut rate = Rate::new(3000.0);
+        rate.observe(100, Duration::from_secs(1));
+        rate.age(RECOVERY * 10);
+        assert_eq!(rate.get(), 3000.0);
+        rate.started();
+        assert!((rate.get() - 100.0).abs() < 1.0);
+        let mut fast = Rate::new(3000.0);
+        fast.observe(9000, Duration::from_secs(1));
+        fast.started();
+        assert_eq!(fast.get(), 9000.0);
+    }
+    #[test]
+    fn two_slow_samples_need_two_fast_ones_to_be_outvoted() {
+        let mut rate = Rate::new(3000.0);
+        rate.observe(100, Duration::from_secs(1));
+        rate.observe(100, Duration::from_secs(1));
+        rate.observe(9000, Duration::from_secs(1));
+        assert!((rate.get() - 100.0).abs() < 1.0);
+        rate.observe(9000, Duration::from_secs(1));
+        assert_eq!(rate.get(), 9000.0);
+    }
+    #[test]
+    fn unmeasured_levels_use_the_seeded_bandwidth() {
+        let rates = Ranking::default();
+        assert_eq!(rates.part_seconds(Level::HostDram, 20_000), 1e-6);
+        assert_eq!(
+            rates.part_seconds(Level::RemoteNvme, 400 * 1024 * 1024),
+            1.0
+        );
+    }
+}

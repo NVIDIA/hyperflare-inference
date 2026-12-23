@@ -1,0 +1,62 @@
+[package]
+name = "flare"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[features]
+# Multi-host collectives on Linux x86_64; loads libibverbs.so.1 at run time.
+roce = ["flare-helios/roce"]
+# The prefix cache pool's data channel may use RDMA when its manager offers it (experimental).
+rdma = ["flare-helios/rdma"]
+
+[profile.release]
+strip = "symbols"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+log = "0.4"
+ring = "0.17.14"
+flare-helios = { path = "../helios", features = ["runtime-core", "server"] }
+libc = "0.2.189"
+serde_json = "1.0"
+sha2 = "0.10.9"
+hf-hub = { version = "0.5", default-features = false, features = ["ureq"] }
+# Fetches each publisher's key file from its official source; TLS features unify with hf-hub's.
+ureq = "3"
+# HTTP/2 and HTTP/1.1 pooled client for Hugging Face core transfers (reuses crates already locked via Helios/ureq).
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tower-service = "0.3"
+webpki-roots = "1"
+# Parses the untrusted Retry-After date form without arithmetic of our own.
+httpdate = "1"
+# Resolves untrusted redirect targets with a standards-compliant URL join.
+url = "2"
+libloading = "0.8.9"
+tempfile = "3"
+# Advertises the HTTP serving endpoint over mDNS/DNS-SD; its daemon thread needs no async runtime.
+mdns-sd = { version = "0.22", default-features = false }
+
+[dev-dependencies]
+prost = "0.14"
+
+# DGX Spark and Grace hosts serve multi-host cores over RoCEnante, which loads libibverbs.so.1 lazily at run time.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+flare-helios = { path = "../helios", features = ["runtime-core", "server", "roce"] }
+# sha2 0.10 gates ARM SHA-256 instructions behind its asm feature.
+sha2 = { version = "0.10.9", features = ["asm"] }
+
+[target.'cfg(windows)'.dependencies]
+if-addrs = { version = "0.15", features = ["link-local"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_UI_Shell", "Win32_Security", "Win32_Security_Authorization"] }

@@ -1,0 +1,2262 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! A multi-process instance against the real manager, in process: rank 0 and the peer
+//! ranks' agents, each with its own simulated GPU, restore records a single-process
+//! instance of the same shape holds, slice by slice.
+
+use super::{Manager, OkRegistrar, PT, history_of, network_manager, remote, wait};
+use flare_selene::shared::Scope;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use flare_selene::{
+    CacheGeometry, History, PageId, PrefixKey, Result, StateSlotId,
+    geometry::fingerprint,
+    plan::{self, Identity, Request},
+    pool::{
+        AgentConfig, Checksums, FetchPart, HostChain, HostPin, HostRecord, HostWindow, IndexEntry,
+        LookupState, PoolAddress, PoolClient, PoolConfig, PoolEvent, PoolFetch, PoolStatus,
+        PutBytes, RankAgent, RankRecords, Tier, rank::memory_links,
+    },
+    record::{self, checksum},
+    testing::{GpuMemory, SimulatedGpu, TestHistory, geometry},
+};
+
+/// One rank's pages: two planes of 4 KiB, and a 4 KiB row.
+fn local() -> CacheGeometry {
+    geometry(PT, &[("k", 4096), ("v", 4096)], 4096)
+}
+
+fn ranks(world: usize) -> Vec<CacheGeometry> {
+    vec![local(); world]
+}
+
+/// Bytes of a whole page record of a `world`-rank instance, and of its row.
+fn whole(world: usize) -> (usize, usize) {
+    (world * 8192, world * 4096)
+}
+
+fn scope(world: usize) -> Scope {
+    let geometry = ranks(world);
+    Scope::new([7; 32], fingerprint(&geometry), &geometry).unwrap()
+}
+
+fn config(manager: &Manager, world: usize, gpus: Vec<[u8; 16]>) -> PoolConfig {
+    config_at(
+        PoolAddress::Unix(manager.config.socket.clone()),
+        world,
+        gpus,
+    )
+}
+
+fn config_at(address: PoolAddress, world: usize, gpus: Vec<[u8; 16]>) -> PoolConfig {
+    PoolConfig {
+        address,
+        ca: None,
+        scope: scope(world),
+        gpu_uuids: gpus,
+        export_slots: 2,
+        claim_slots: 2,
+
+        registration_context: 0,
+        approve: None,
+    }
+}
+
+fn bytes_of(world: usize, pages: usize) -> Vec<u8> {
+    let (page, row) = whole(world);
+    (0..pages * page + row)
+        .map(|i| (i.wrapping_mul(31) + i / 4096 * 7 + 5) as u8)
+        .collect()
+}
+
+use flare_selene::testing::{BytesPin as Pin, RecordBytes};
+
+fn pin(world: usize, key: PrefixKey, pages: usize) -> Box<dyn HostPin> {
+    let (page, row) = whole(world);
+    let data = bytes_of(world, pages);
+    let sums = (0..pages)
+        .map(|p| checksum(&data[p * page..(p + 1) * page]))
+        .collect();
+    let row_sum = checksum(&data[pages * page..]);
+    Box::new(Pin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key,
+                first_page: 0,
+                pages: pages as u32,
+                row: true,
+            }],
+            total_pages: pages as u64,
+            row: true,
+        },
+        bytes: RecordBytes { data, sums, row: row_sum, page_bytes: page, row_bytes: row },
+    })
+}
+
+struct Source {
+    client: PoolClient,
+    _gpu: GpuMemory,
+}
+
+fn source(manager: &Manager, world: usize) -> Source {
+    let (copier, gpu) = SimulatedGpu::shared(&ranks(world)).unwrap();
+    let client = PoolClient::start(
+        config(manager, world, vec![[1; 16]]),
+        None,
+        copier,
+        Arc::new(OkRegistrar),
+        flare_selene::pool::Roots::System,
+        flare_selene::pool::STARTUP_WAIT,
+    )
+    .unwrap();
+    Source { client, _gpu: gpu }
+}
+
+/// Puts the record ending at `tokens` from `writer`, with or without its row, and waits
+/// for the manager's answer.
+fn put_and_wait(
+    writer: &mut Source,
+    history: &TestHistory,
+    world: usize,
+    tokens: u64,
+    parent: Option<PrefixKey>,
+    row: bool,
+    capture_role: flare_selene::CaptureRole,
+    child_paths: u32,
+) -> flare_selene::pool::PutOutcome {
+    let (page, row_bytes) = whole(world);
+    let pages = (tokens / PT) as usize;
+    let data = bytes_of(world, pages);
+    let sums = data[..pages * page]
+        .chunks_exact(page)
+        .map(checksum)
+        .collect();
+    let row_sum = checksum(&data[pages * page..]);
+    let key = history.key_at(tokens).unwrap();
+    writer
+        .client
+        .put(PutRequest {
+            ancestor_keys: Vec::new(),
+            key,
+            parent,
+            bucket: history.bucket_at(tokens).unwrap(),
+            chain_pages: pages as u64,
+            tail_pages: pages as u64 - parent.map_or(0, |p| p.consumed_tokens / PT),
+            row,
+            capture_role,
+            child_paths,
+            descendant_row: child_paths == 1,
+            next_child: None,
+            packed: None,
+            source: PutSource::Host(Box::new(RecordBytes {
+                data,
+                sums,
+                row: row_sum,
+                page_bytes: page,
+                row_bytes,
+            })),
+        })
+        .unwrap();
+    let mut outcome = None;
+    wait("the manager's answer to the put", || {
+        let mut events = Vec::new();
+        writer.client.poll(&mut events).unwrap();
+        for event in events {
+            if let PoolEvent::Put { outcome: done, .. } = event {
+                outcome = Some(done);
+            }
+        }
+        outcome.is_some()
+    });
+    outcome.unwrap()
+}
+
+/// A multi-process requester: rank 0's client and the agents of ranks `1..world`.
+struct Instance {
+    rank0: PoolClient,
+    memory: Vec<GpuMemory>,
+    agents: Vec<RankAgent>,
+    events: Vec<PoolEvent>,
+}
+
+/// How each rank of an instance reaches the manager: over its Unix socket (shared memory)
+/// or over the network (its own data channel).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Local,
+    Network,
+}
+
+fn instance(manager: &Manager, world: usize) -> Instance {
+    instance_reaching(manager, world, &vec![Reach::Local; world])
+}
+
+fn address_for(manager: &Manager, reach: Reach) -> PoolAddress {
+    match reach {
+        Reach::Local => PoolAddress::Unix(manager.config.socket.clone()),
+        Reach::Network => remote(&manager).expect("a network manager").0,
+    }
+}
+
+fn instance_reaching(manager: &Manager, world: usize, reach: &[Reach]) -> Instance {
+    instance_seeded(manager, world, reach, 2)
+}
+
+/// As [`instance_reaching`]; the GPUs, and so the instance, differ with `seed`.
+fn instance_seeded(manager: &Manager, world: usize, reach: &[Reach], seed: u8) -> Instance {
+    instance_with(manager, world, reach, seed, &Faults::default())
+}
+
+/// What a test does to a rank of an instance.
+#[derive(Default)]
+struct Faults {
+    /// Rank r's copier holds its replies while the gate is shut, and fails them when asked.
+    gates: Vec<(usize, Arc<Gate>)>,
+    /// Rank r's link to rank 0 can be cut.
+    cuts: Vec<(usize, Arc<Mutex<Option<std::net::TcpStream>>>)>,
+    /// The peers keep a host-tier record of this many pages in their own files; the rank
+    /// listed has a wrong persisted checksum in its files.
+    host: Option<(usize, Option<usize>)>,
+    /// What the peers' agents register through.
+    registrar: Option<Arc<dyn flare_selene::HostRegistrar + Send + Sync>>,
+    /// The peers' agents ask this before registering.
+    approve: Option<flare_selene::pool::Approve>,
+}
+
+struct Gate {
+    held: AtomicUsize,
+    open: AtomicBool,
+    fail: AtomicBool,
+    active_elapsed: Option<Duration>,
+}
+
+impl Gate {
+    /// Hold copier replies without reporting `Reply::active_elapsed`, which causes
+    /// `CopierWaitTracker` to conservatively report `Duration::ZERO` excluded wait.
+    fn shut() -> Arc<Self> {
+        Self::shut_with_active(None)
+    }
+
+    /// Hold copier replies and report `active_elapsed` on release so `CopierWaitTracker`
+    /// separates active copy time from gate wait.
+    fn shut_with_active(active_elapsed: Option<Duration>) -> Arc<Self> {
+        Arc::new(Self {
+            held: AtomicUsize::new(0),
+            open: AtomicBool::new(false),
+            fail: AtomicBool::new(false),
+            active_elapsed,
+        })
+    }
+}
+
+/// A simulated GPU whose completions wait for a gate.
+struct GatedGpu {
+    inner: SimulatedGpu,
+    gate: Arc<Gate>,
+    held: Vec<flare_selene::Reply>,
+}
+
+impl flare_selene::PageCopier for GatedGpu {
+    fn layout(&self) -> &flare_selene::Layout {
+        self.inner.layout()
+    }
+    fn submit(&mut self, job: flare_selene::Job) -> Result<()> {
+        self.inner.submit(job)
+    }
+    fn poll(&mut self, replies: &mut Vec<flare_selene::Reply>) {
+        self.inner.poll(&mut self.held);
+        self.gate.held.store(self.held.len(), Ordering::SeqCst);
+        if self.gate.open.load(Ordering::SeqCst) {
+            for mut reply in self.held.drain(..) {
+                if self.gate.fail.load(Ordering::SeqCst) {
+                    reply.result = Err("injected copy failure".into());
+                }
+                if let Some(active) = self.gate.active_elapsed {
+                    reply.active_elapsed = Some(active);
+                }
+                replies.push(reply);
+            }
+        }
+    }
+    fn in_flight(&self) -> usize {
+        self.inner.in_flight() + self.held.len()
+    }
+    fn close(&mut self) -> Result<()> {
+        self.inner.close()
+    }
+}
+
+fn instance_with(
+    manager: &Manager,
+    world: usize,
+    reach: &[Reach],
+    seed: u8,
+    faults: &Faults,
+) -> Instance {
+    let mut links = Vec::new();
+    let mut peer_ends = Vec::new();
+    for rank in 1..world {
+        let (zero, peer) = memory_links();
+        match faults.cuts.iter().find(|(r, _)| *r == rank) {
+            Some((_, cut)) => {
+                *cut.lock().unwrap() = Some(zero.shutdown_handle().unwrap());
+                links.push(zero);
+                peer_ends.push(peer);
+            }
+            None => {
+                links.push(zero);
+                peer_ends.push(peer);
+            }
+        }
+    }
+    let (copier, gpu0) = match faults.gates.iter().find(|(r, _)| *r == 0) {
+        Some((_, gate)) => {
+            let (inner, gpu) = SimulatedGpu::new(&[local()]).unwrap();
+            let copier: flare_selene::SharedCopier = Arc::new(std::sync::Mutex::new(GatedGpu {
+                inner,
+                gate: gate.clone(),
+                held: Vec::new(),
+            }));
+            (copier, gpu)
+        }
+        None => SimulatedGpu::shared(&[local()]).unwrap(),
+    };
+    let gpus: Vec<[u8; 16]> = (0..world).map(|r| [seed + r as u8; 16]).collect();
+    let rank0 = PoolClient::start(
+        config_at(address_for(manager, reach[0]), world, gpus.clone()),
+        (world > 1).then_some(links),
+        copier,
+        Arc::new(OkRegistrar),
+        flare_selene::pool::Roots::System,
+        flare_selene::pool::STARTUP_WAIT,
+    )
+    .unwrap();
+    let mut memory = vec![gpu0];
+    let mut agents = Vec::new();
+    for (index, link) in peer_ends.into_iter().enumerate() {
+        let rank = index + 1;
+        let (copier, gpu) = match faults.gates.iter().find(|(r, _)| *r == rank) {
+            Some((_, gate)) => {
+                let (inner, gpu) = SimulatedGpu::new(&[local()]).unwrap();
+                let copier: flare_selene::SharedCopier = Arc::new(std::sync::Mutex::new(GatedGpu {
+                    inner,
+                    gate: gate.clone(),
+                    held: Vec::new(),
+                }));
+                (copier, gpu)
+            }
+            None => SimulatedGpu::shared(&[local()]).unwrap(),
+        };
+        memory.push(gpu);
+        agents.push(
+            RankAgent::start(AgentConfig {
+                address: address_for(manager, reach[rank]),
+                ca: None,
+                scope: scope(world),
+                rank,
+                world,
+                link,
+                copier,
+                registrar: match &faults.registrar {
+                    Some(counting) => counting.clone(),
+                    None => Arc::new(OkRegistrar),
+                },
+                registration_context: 0,
+                gpu_uuid: gpus[rank],
+                approve: faults.approve.clone(),
+                records: faults.host.map(|(pages, bad)| -> Box<dyn RankRecords> {
+                    Box::new(RankFiles {
+                        world,
+                        rank,
+                        pages,
+                        bad: bad == Some(rank),
+                    })
+                }),
+            })
+            .unwrap(),
+        );
+    }
+    Instance {
+        rank0,
+        memory,
+        agents,
+        events: Vec::new(),
+    }
+}
+
+impl Instance {
+    fn ready(&self) {
+        wait("rank 0 to be Ready", || {
+            self.rank0.status() == PoolStatus::Ready
+        });
+    }
+
+    fn poll(&mut self) {
+        let mut events = Vec::new();
+        self.rank0.poll(&mut events).unwrap();
+        self.events.extend(events);
+    }
+
+    fn event<T>(&mut self, what: &str, mut take: impl FnMut(&PoolEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.poll();
+            if let Some(position) = self.events.iter().position(|e| take(e).is_some()) {
+                let event = self.events.remove(position);
+                return take(&event).unwrap();
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn close(mut self) {
+        let _ = self.rank0.close();
+        for agent in &mut self.agents { let _ = agent.close(); }
+    }
+}
+
+fn identity(world: usize) -> Identity {
+    Identity {
+        model: [7; 32],
+        layout: fingerprint(&ranks(world)),
+    }
+}
+
+fn fetch_for(
+    client: &PoolClient,
+    world: usize,
+    history: &TestHistory,
+    pages: usize,
+    scratch: &[u32],
+) -> PoolFetch {
+    let ticket = client.begin_lookup(history, 0);
+    wait("the lookup", || {
+        !matches!(ticket.state(), LookupState::Pending)
+    });
+    let LookupState::Ready(answer) = ticket.state() else {
+        panic!("the lookup has no answer");
+    };
+    assert!(
+        !answer.candidates.is_empty(),
+        "the manager offered a candidate"
+    );
+    let request = Request {
+        history,
+        identity: &identity(world),
+        page_tokens: PT,
+        resident: 0,
+        before: u64::MAX,
+    };
+    let plan = plan::plan(&request, &answer.plan_candidates()).expect("a plan");
+    assert_eq!(plan.pages(), pages);
+    let part = plan.part.clone();
+    let candidate = answer
+        .candidates
+        .iter()
+        .find(|c| c.plan.source == part.source)
+        .unwrap()
+        .clone();
+    PoolFetch {
+        id: 0,
+        page_tokens: PT,
+        part: FetchPart {
+            candidate,
+            part,
+            pages: scratch.iter().map(|p| PageId(*p)).collect(),
+            slot: Some(StateSlotId(9)),
+        },
+    }
+}
+
+/// Every rank's destination pages and row hold exactly its slice of the source record.
+fn assert_slices(instance: &Instance, world: usize, pages: usize, scratch: &[u32]) {
+    let data = bytes_of(world, pages);
+    let (page, row) = whole(world);
+    for (rank, memory) in instance.memory.iter().enumerate() {
+        let landed = memory.pages.lock().unwrap();
+        for (i, id) in scratch.iter().enumerate() {
+            let from = i * page + rank * 8192;
+            assert_eq!(
+                landed.get(id).map(Vec::as_slice),
+                Some(&data[from..from + 8192]),
+                "rank {rank} page {i}"
+            );
+        }
+        let rows = memory.rows.lock().unwrap();
+        let from = pages * page + rank * 4096;
+        assert_eq!(
+            rows.get(&9).map(Vec::as_slice),
+            Some(&data[from..from + 4096]),
+            "rank {rank}'s row (of {row})"
+        );
+    }
+}
+
+fn offer(source: &Source, history: &TestHistory, world: usize, pages: usize) -> PrefixKey {
+    let key = history.key_at(pages as u64 * PT).unwrap();
+    let (page, row) = whole(world);
+    source.client.saved(IndexEntry {
+        key,
+        parent: None,
+        bucket: history.bucket_at(key.consumed_tokens).unwrap(),
+        tail_pages: pages as u32,
+        row: true,
+        tier: Tier::Dram,
+        bytes: (pages * page + row) as u64,
+        packed: false,
+        required_profiles: Vec::new(),
+    });
+    key
+}
+
+#[test]
+fn a_two_rank_instance_restores_a_single_process_record_slice_by_slice() {
+    restore_through(&Manager::start(), 2, &[Reach::Local, Reach::Local]);
+}
+
+#[test]
+fn every_rank_on_its_own_data_channel_restores_a_record() {
+    let manager = network_manager(false);
+    restore_through(&manager, 2, &[Reach::Network, Reach::Network]);
+}
+
+#[test]
+fn rank_agents_restore_manager_records_after_every_window_is_assembled() {
+    let manager = network_manager(false);
+    let world = 2;
+    // Four windows exceed the two credits; the last carries the row.
+    let pages = 193;
+    let history = history_of(4000);
+    let (page, row) = whole(world);
+    let mut writer = source(&manager, world);
+    wait("the writer", || writer.client.status() == PoolStatus::Ready);
+    let outcome = put_and_wait(
+        &mut writer,
+        &history,
+        world,
+        pages as u64 * PT,
+        None,
+        true,
+        Default::default(),
+        0,
+    );
+    assert!(
+        matches!(outcome, flare_selene::pool::PutOutcome::Stored { .. }),
+        "{outcome:?}"
+    );
+    writer.client.close().unwrap();
+    let scratch: Vec<_> = (100..100 + pages as u32).collect();
+    for reach in [
+        [Reach::Network, Reach::Network],
+        [Reach::Local, Reach::Network],
+        [Reach::Local, Reach::Local],
+    ] {
+        let mut requester = instance_reaching(&manager, world, &reach);
+        requester.ready();
+        wait_offered(&requester.rank0, &history);
+        for _ in 0..2 {
+            let fetch = fetch_for(&requester.rank0, world, &history, pages, &scratch);
+            requester.rank0.fetch(fetch).unwrap();
+            let result = requester.event("the manager restore", |e| match e {
+                PoolEvent::Fetched { result, .. } => Some(
+                    result
+                        .as_ref()
+                        .map(|bytes| *bytes)
+                        .map_err(|failure| failure.error.to_string()),
+                ),
+                _ => None,
+            });
+            assert_eq!(result, Ok((pages * page + row) as u64));
+            assert_slices(&requester, world, pages, &scratch);
+        }
+        requester.close();
+    }
+}
+
+#[test]
+fn rank_agents_restore_an_anchor_below_page_only_tails() {
+    // Without a disk tier every record is served from the arena. On disk the manager
+    // restarts first, so no record is resident and every one streams, whatever the
+    // arena size; a restore does not read records into the arena.
+    for (disk, memory, world) in [
+        (false, 0, 2),
+        (true, 4096, 2),
+        (true, 64 << 20, 2),
+        (true, 64 << 20, 1),
+    ] {
+        let mut manager = network_manager(false);
+        if disk {
+            manager.stop();
+            manager.config.root = Some(manager.base.join("records"));
+            manager.config.memory = memory;
+            manager.config.nvme = 64 << 20;
+            manager.run();
+        }
+        let history = history_of(4000);
+        let (page, row) = whole(world);
+        let mut writer = source(&manager, world);
+        wait("the writer", || writer.client.status() == PoolStatus::Ready);
+        let mut parent = None;
+        // A record is an anchor exactly when it is put with its row. The zero-page
+        // record carries nothing without its row, so it is answered Present and the
+        // chain continues from its parent.
+        for (tokens, anchor) in [
+            (2 * PT, true),
+            (2 * PT + 1, false),
+            (4 * PT, false),
+            (5 * PT, true),
+            (6 * PT, false),
+            (7 * PT, false),
+        ] {
+            let key = history.key_at(tokens).unwrap();
+            let tail_pages = tokens / PT - parent.map_or(0, |p: PrefixKey| p.consumed_tokens / PT);
+            let outcome = put_and_wait(
+                &mut writer,
+                &history,
+                world,
+                tokens,
+                parent,
+                anchor,
+                Default::default(),
+                0,
+            );
+            if tail_pages == 0 && !anchor {
+                assert!(
+                    matches!(outcome, flare_selene::pool::PutOutcome::Present),
+                    "{tokens}: {outcome:?}, expected Present"
+                );
+            } else {
+                let expected =
+                    8192 + tail_pages * page as u64 + if anchor { row as u64 } else { 0 };
+                assert!(
+                    matches!(outcome, flare_selene::pool::PutOutcome::Stored { bytes, .. } if bytes == expected),
+                    "{tokens}: {outcome:?}, expected {expected} bytes"
+                );
+            }
+            if tail_pages > 0 || anchor {
+                parent = Some(key);
+            }
+        }
+        writer.client.close().unwrap();
+        let metrics = manager.metrics();
+        assert!(metrics.contains("selene_put_shapes_total{shape=\"row\"} 2\n"));
+        assert!(metrics.contains("selene_put_shapes_total{shape=\"page_only\"} 3\n"));
+        assert!(metrics.contains("selene_put_shapes_total{shape=\"empty\"} 1\n"));
+        assert!(metrics.contains(&format!(
+            "selene_put_bytes_total{{part=\"rows\"}} {}\n",
+            2 * row
+        )));
+        assert!(metrics.contains(&format!(
+            "selene_put_bytes_total{{part=\"pages\"}} {}\n",
+            7 * page
+        )));
+        if disk {
+            manager.stop();
+            let directory = manager.base.join("records").join(record::directory_name(
+                &[7; 32],
+                &fingerprint(&ranks(world)),
+            ));
+            let checkpoints: std::collections::HashSet<_> = std::fs::read_dir(directory)
+                .unwrap()
+                .filter_map(|entry| {
+                    record::parse_file_name(entry.unwrap().file_name().to_str().unwrap())
+                })
+                .collect();
+            // Streaming already wrote both trailing records. The arena flush stops at
+            // the last anchor, including the page-only predecessor it needs.
+            let pages: &[u64] = if memory == 4096 {
+                &[2, 4, 5, 6, 7]
+            } else {
+                &[2, 4, 5]
+            };
+            let expected = pages.iter()
+                .map(|p| history.key_at(p * PT).unwrap())
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(checkpoints, expected);
+            manager.run();
+            // Recovery also drops any streamed page-only suffix.
+            wait("the three records through the last anchor", || {
+                manager
+                    .metrics()
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with("selene_records{") && line.contains("tier=\"disk\"")
+                    })
+                    .filter_map(|line| line.rsplit(' ').next().unwrap().parse::<usize>().ok())
+                    .sum::<usize>()
+                    == 3
+            });
+        }
+        let scratch = [100, 101, 102, 103, 104];
+        let reaches: &[&[Reach]] = if world == 1 {
+            &[&[Reach::Local], &[Reach::Network]]
+        } else {
+            &[
+                &[Reach::Local, Reach::Local],
+                &[Reach::Local, Reach::Network],
+                &[Reach::Network, Reach::Network],
+            ]
+        };
+        for reach in reaches {
+            let mut requester = instance_reaching(&manager, world, reach);
+            requester.ready();
+            wait_offered(&requester.rank0, &history);
+            let fetch = fetch_for(&requester.rank0, world, &history, 5, &scratch);
+            assert_eq!(fetch.part.part.end, history.key_at(5 * PT).unwrap());
+            requester.rank0.fetch(fetch).unwrap();
+            let result = requester.event("the anchor restore", |event| match event {
+                PoolEvent::Fetched { result, .. } => Some(
+                    result
+                        .as_ref()
+                        .map(|bytes| *bytes)
+                        .map_err(|failure| failure.error.to_string()),
+                ),
+                _ => None,
+            });
+            assert_eq!(result, Ok((5 * page + row) as u64));
+            assert_slices(&requester, world, 5, &scratch);
+            requester.close();
+        }
+    }
+}
+
+#[test]
+fn rank_writers_send_only_the_pages_of_a_single_child_endpoint() {
+    use flare_selene::CaptureRole::{Anchor, Endpoint};
+    use flare_selene::pool::PutOutcome;
+    let manager = network_manager(false);
+    let world = 2;
+    let history = history_of(4000);
+    let (page, row) = whole(world);
+    let mut writer = source(&manager, world);
+    wait("the writer", || writer.client.status() == PoolStatus::Ready);
+    let root = put_and_wait(&mut writer, &history, world, 2 * PT, None, true, Anchor, 1);
+    assert!(
+        matches!(root, PutOutcome::Stored { bytes, .. } if bytes == (8192 + 2 * page + row) as u64)
+    );
+    let parent = history.key_at(2 * PT);
+    let child = put_and_wait(
+        &mut writer,
+        &history,
+        world,
+        4 * PT,
+        parent,
+        true,
+        Endpoint,
+        1,
+    );
+    assert!(matches!(child, PutOutcome::Stored { bytes, .. } if bytes == (8192 + 2 * page) as u64));
+    writer.client.close().unwrap();
+    let metrics = manager.metrics();
+    assert!(metrics.contains("selene_put_shapes_total{shape=\"row\"} 1\n"));
+    assert!(metrics.contains("selene_put_shapes_total{shape=\"page_only\"} 1\n"));
+    assert!(metrics.contains(&format!("selene_put_bytes_total{{part=\"rows\"}} {row}\n")));
+    assert!(metrics.contains(&format!(
+        "selene_put_bytes_total{{part=\"pages\"}} {}\n",
+        4 * page
+    )));
+}
+
+#[test]
+fn rank_agents_restore_through_a_zero_page_middle_record() {
+    let mut manager = network_manager(false);
+    manager.stop();
+    manager.config.root = Some(manager.base.join("records"));
+    manager.config.nvme = 64 << 20;
+    let world = 2;
+    let geometry = ranks(world);
+    let fingerprint = fingerprint(&geometry);
+    let directory = manager
+        .config
+        .root
+        .as_ref()
+        .unwrap()
+        .join(flare_selene::record::directory_name(&[7; 32], &fingerprint));
+    std::fs::create_dir_all(&directory).unwrap();
+    let history = history_of(4000);
+    let (page, row) = whole(world);
+    let mut parent = None;
+    // Recover a persisted chain so the claim checks zero-page traversal
+    // independently of Put window offsets.
+    for tokens in [2 * PT, 2 * PT + 1, 4 * PT] {
+        let pages = (tokens / PT) as usize;
+        let first = parent.map_or(0, |p: PrefixKey| p.consumed_tokens / PT) as usize;
+        let key = history.key_at(tokens).unwrap();
+        let data = bytes_of(world, pages);
+        let mut header = flare_selene::record::Header::new(
+            &geometry,
+            [7; 32],
+            fingerprint,
+            key,
+            parent,
+            history.bucket_at(tokens).unwrap(),
+            (pages - first) as u32,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        header.row_checksum = checksum(&data[pages * page..]);
+        let mut bytes = vec![0; header.length_with_row() as usize];
+        bytes[..4096].copy_from_slice(&header.encode().unwrap());
+        for (index, chunk) in data[first * page..pages * page]
+            .chunks_exact(page)
+            .enumerate()
+        {
+            bytes[4096 + index * 8..4104 + index * 8]
+                .copy_from_slice(&checksum(chunk).to_le_bytes());
+        }
+        bytes[header.page_segment as usize..header.row_segment as usize]
+            .copy_from_slice(&data[first * page..pages * page]);
+        bytes[header.row_segment as usize..].copy_from_slice(&data[pages * page..]);
+        std::fs::write(directory.join(flare_selene::record::file_name(&key)), bytes).unwrap();
+        parent = Some(key);
+    }
+    manager.run();
+    let scratch = [100, 101, 102, 103];
+    for reach in [
+        [Reach::Local, Reach::Local],
+        [Reach::Local, Reach::Network],
+        [Reach::Network, Reach::Network],
+    ] {
+        let mut requester = instance_reaching(&manager, world, &reach);
+        requester.ready();
+        wait_offered(&requester.rank0, &history);
+        let fetch = fetch_for(&requester.rank0, world, &history, 4, &scratch);
+        assert_eq!(fetch.part.candidate.plan.nodes.len(), 2);
+        requester.rank0.fetch(fetch).unwrap();
+        let result = requester.event(
+            "the restore past the row-only record",
+            |event| match event {
+                PoolEvent::Fetched { result, .. } => Some(
+                    result
+                        .as_ref()
+                        .map(|bytes| *bytes)
+                        .map_err(|failure| failure.error.to_string()),
+                ),
+                _ => None,
+            },
+        );
+        assert_eq!(result, Ok((4 * page + row) as u64));
+        assert_slices(&requester, world, 4, &scratch);
+        requester.close();
+    }
+}
+
+#[test]
+fn three_ranks_mix_shared_memory_and_channels() {
+    let manager = network_manager(false);
+    restore_through(&manager, 3, &[Reach::Local, Reach::Network, Reach::Local]);
+}
+
+fn restore_through(manager: &Manager, world: usize, reach: &[Reach]) {
+    let mut source = source(manager, world);
+    let mut requester = instance_reaching(manager, world, reach);
+    wait("the source", || source.client.status() == PoolStatus::Ready);
+    requester.ready();
+    let history = history_of(4000);
+    let pages = 4;
+    let key = offer(&source, &history, world, pages);
+    let scratch = [100, 101, 102, 103];
+    wait("the offer to be indexed", || {
+        let ticket = requester.rank0.begin_lookup(&history, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(ticket.state(), LookupState::Pending) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        matches!(ticket.state(), LookupState::Ready(a) if !a.candidates.is_empty())
+    });
+    let fetch = fetch_for(&requester.rank0, world, &history, pages, &scratch);
+    requester.rank0.fetch(fetch).unwrap();
+    let export = loop {
+        let mut events = Vec::new();
+        source.client.poll(&mut events).unwrap();
+        if let Some(request) = events.into_iter().find_map(|e| match e {
+            PoolEvent::Export(request) => Some(request),
+            _ => None,
+        }) {
+            break request;
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    source
+        .client
+        .host_pinned(export.export, pin(world, key, pages));
+    let (page, row) = whole(world);
+    let result = requester.event("the restore", |e| match e {
+        PoolEvent::Fetched { result, .. } => {
+            Some(result.as_ref().map(|b| *b).map_err(|f| f.error.to_string()))
+        }
+        _ => None,
+    });
+    assert_eq!(result, Ok((pages * page + row) as u64));
+    assert_slices(&requester, world, pages, &scratch);
+    requester.close();
+    let _ = source.client.close();
+}
+
+// ---- exports from a multi-process instance ---------------------------------------
+
+use flare_selene::{ExportChain, ExportNode};
+
+/// Put a GPU checkpoint of `pages` pages and its row on every rank of `source`, in the
+/// pages `first..` and slot 5, and announce it. Returns its key.
+fn publish(source: &Instance, history: &TestHistory, world: usize, pages: usize) -> PrefixKey {
+    let data = bytes_of(world, pages);
+    let (page, _) = whole(world);
+    for (rank, memory) in source.memory.iter().enumerate() {
+        for p in 0..pages {
+            let from = p * page + rank * 8192;
+            memory
+                .pages
+                .lock()
+                .unwrap()
+                .insert(20 + p as u32, data[from..from + 8192].to_vec());
+        }
+        let from = pages * page + rank * 4096;
+        memory
+            .rows
+            .lock()
+            .unwrap()
+            .insert(5, data[from..from + 4096].to_vec());
+    }
+    let key = history.key_at(pages as u64 * PT).unwrap();
+    let (page, row) = whole(world);
+    source.rank0.saved(IndexEntry {
+        key,
+        parent: None,
+        bucket: history.bucket_at(key.consumed_tokens).unwrap(),
+        tail_pages: pages as u32,
+        row: true,
+        tier: Tier::Gpu,
+        bytes: (pages * page + row) as u64,
+        packed: false,
+        required_profiles: Vec::new(),
+    });
+    key
+}
+
+fn wait_offered(client: &PoolClient, history: &TestHistory) {
+    wait("the offer to be indexed", || {
+        let ticket = client.begin_lookup(history, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(ticket.state(), LookupState::Pending) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        matches!(ticket.state(), LookupState::Ready(a) if !a.candidates.is_empty())
+    });
+}
+
+/// The worker's side of a GPU export: pin the chain, answer, and wait for the pin to end.
+fn serve_export(source: &mut Instance, key: PrefixKey, pages: usize) {
+    let export = source.event("an export request", |e| match e {
+        PoolEvent::Export(request) => {
+            assert_eq!(request.tier, Tier::Gpu);
+            Some(request.export)
+        }
+        _ => None,
+    });
+    source.rank0.export_pinned(
+        export,
+        ExportChain {
+            nodes: vec![ExportNode {
+                key,
+                pages: (0..pages).map(|p| PageId(20 + p as u32)).collect(),
+            }],
+            skip_pages: 0,
+            row: Some(StateSlotId(5)),
+        },
+    );
+    source.event("the pin to be released", |e| match e {
+        PoolEvent::ExportEnded { export: ended } if *ended == export => Some(()),
+        _ => None,
+    });
+}
+
+/// A plain single-process instance of the same shape, as a requester.
+struct Plain {
+    client: PoolClient,
+    memory: GpuMemory,
+}
+
+fn plain(manager: &Manager, world: usize, reach: Reach) -> Plain {
+    let (copier, memory) = SimulatedGpu::shared(&ranks(world)).unwrap();
+    let client = PoolClient::start(
+        config_at(address_for(manager, reach), world, vec![[9; 16]]),
+        None,
+        copier,
+        Arc::new(OkRegistrar),
+        flare_selene::pool::Roots::System,
+        flare_selene::pool::STARTUP_WAIT,
+    )
+    .unwrap();
+    Plain { client, memory }
+}
+
+fn expect_fetched(client: &mut PoolClient, what: &str, want: u64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut events = Vec::new();
+        client.poll(&mut events).unwrap();
+        for event in events {
+            if let PoolEvent::Fetched { result, .. } = event {
+                assert_eq!(
+                    result.as_ref().map(|b| *b).map_err(|f| f.error.to_string()),
+                    Ok(want),
+                    "{what}"
+                );
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn export_to_plain(manager: &Manager, world: usize, source_reach: &[Reach], plain_reach: Reach) {
+    let mut source = instance_reaching(manager, world, source_reach);
+    let mut requester = plain(manager, world, plain_reach);
+    source.ready();
+    wait("the requester", || {
+        requester.client.status() == PoolStatus::Ready
+    });
+    let history = history_of(4000);
+    let pages = 4;
+    let key = publish(&source, &history, world, pages);
+    wait_offered(&requester.client, &history);
+    let scratch = [300, 301, 302, 303];
+    let fetch = fetch_for(&requester.client, world, &history, pages, &scratch);
+    requester.client.fetch(fetch).unwrap();
+    serve_export(&mut source, key, pages);
+    let (page, row) = whole(world);
+    expect_fetched(
+        &mut requester.client,
+        "the restore",
+        (pages * page + row) as u64,
+    );
+    let data = bytes_of(world, pages);
+    let landed = requester.memory.pages.lock().unwrap();
+    for (i, id) in scratch.iter().enumerate() {
+        assert_eq!(
+            landed.get(id).map(Vec::as_slice),
+            Some(&data[i * page..(i + 1) * page]),
+            "page {i} of the whole record"
+        );
+    }
+    assert_eq!(
+        requester
+            .memory
+            .rows
+            .lock()
+            .unwrap()
+            .get(&9)
+            .map(Vec::as_slice),
+        Some(&data[pages * page..]),
+        "the whole row"
+    );
+    drop(landed);
+    source.close();
+    let _ = requester.client.close();
+}
+
+#[test]
+fn a_two_rank_instance_exports_a_gpu_checkpoint_to_a_single_process_instance() {
+    export_to_plain(
+        &Manager::start(),
+        2,
+        &[Reach::Local, Reach::Local],
+        Reach::Local,
+    );
+}
+
+#[test]
+fn a_whole_instance_on_channels_exports_to_a_remote_single_process_instance() {
+    let manager = network_manager(false);
+    export_to_plain(&manager, 3, &[Reach::Network; 3], Reach::Network);
+}
+
+#[test]
+fn three_ranks_mixing_shared_memory_and_channels_export_to_a_multi_process_instance() {
+    let manager = network_manager(false);
+    let world = 3;
+    let mut source = instance_reaching(
+        &manager,
+        world,
+        &[Reach::Local, Reach::Network, Reach::Local],
+    );
+    let mut requester = instance_seeded(
+        &manager,
+        world,
+        &[Reach::Local, Reach::Local, Reach::Network],
+        40,
+    );
+    source.ready();
+    requester.ready();
+    let history = history_of(4000);
+    let pages = 4;
+    let key = publish(&source, &history, world, pages);
+    wait_offered(&requester.rank0, &history);
+    let scratch = [300, 301, 302, 303];
+    let fetch = fetch_for(&requester.rank0, world, &history, pages, &scratch);
+    requester.rank0.fetch(fetch).unwrap();
+    serve_export(&mut source, key, pages);
+    let (page, row) = whole(world);
+    let result = requester.event("the restore", |e| match e {
+        PoolEvent::Fetched { result, .. } => {
+            Some(result.as_ref().map(|b| *b).map_err(|f| f.error.to_string()))
+        }
+        _ => None,
+    });
+    assert_eq!(result, Ok((pages * page + row) as u64));
+    assert_slices(&requester, world, pages, &scratch);
+    source.close();
+    requester.close();
+}
+
+// ---- puts from a multi-process instance -------------------------------------------
+
+use flare_selene::pool::{PutRequest, PutSource};
+
+// ---- faults ------------------------------------------------------------------------
+
+/// A single-process source offering a four-page host record, a multi-process requester
+/// with `faults`, and a fetch of the record that the source's pin has not yet served.
+struct Scenario {
+    source: Source,
+    requester: Instance,
+    world: usize,
+    pages: usize,
+    key: PrefixKey,
+    scratch: [u32; 4],
+}
+
+fn scenario(manager: &Manager, world: usize, reach: &[Reach], faults: &Faults) -> Scenario {
+    let source = source(manager, world);
+    let mut requester = instance_with(manager, world, reach, 2, faults);
+    wait("the source", || source.client.status() == PoolStatus::Ready);
+    requester.ready();
+    let history = history_of(4000);
+    let pages = 4;
+    let key = offer(&source, &history, world, pages);
+    wait_offered(&requester.rank0, &history);
+    let scratch = [100, 101, 102, 103];
+    let fetch = fetch_for(&requester.rank0, world, &history, pages, &scratch);
+    requester.rank0.fetch(fetch).unwrap();
+    Scenario {
+        source,
+        requester,
+        world,
+        pages,
+        key,
+        scratch,
+    }
+}
+
+impl Scenario {
+    /// The source pins and serves the record, with `pin` unless a test supplies its own.
+    fn serve(&mut self, pin_for: Option<Box<dyn HostPin>>) {
+        let export = loop {
+            let mut events = Vec::new();
+            self.source.client.poll(&mut events).unwrap();
+            if let Some(request) = events.into_iter().find_map(|e| match e {
+                PoolEvent::Export(request) => Some(request),
+                _ => None,
+            }) {
+                break request;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        let pin = pin_for.unwrap_or_else(|| pin(self.world, self.key, self.pages));
+        self.source.client.host_pinned(export.export, pin);
+    }
+
+    fn fetched(&mut self) -> std::result::Result<u64, String> {
+        self.requester.event("the restore", |e| match e {
+            PoolEvent::Fetched { result, .. } => {
+                Some(result.as_ref().map(|b| *b).map_err(|f| f.error.to_string()))
+            }
+            _ => None,
+        })
+    }
+
+    /// No further `Fetched` is ever reported for this restore.
+    fn assert_no_more_events(&mut self) {
+        let history = history_of(4000);
+        let ticket = self.requester.rank0.begin_lookup(&history, 0);
+        wait("an ordered lookup after the verdict", || {
+            !matches!(ticket.state(), LookupState::Pending)
+        });
+        self.requester.poll();
+        assert!(
+            !self
+                .requester
+                .events
+                .iter()
+                .any(|e| matches!(e, PoolEvent::Fetched { .. })),
+            "a second result"
+        );
+    }
+}
+
+#[test]
+fn a_restore_is_reported_only_after_every_rank_drained_and_no_rank_is_read_early() {
+    let manager = Manager::start();
+    let gate = Gate::shut();
+    let faults = Faults {
+        gates: vec![(1, gate.clone())],
+        cuts: Vec::new(),
+        host: None,
+        registrar: None,
+        approve: None,
+    };
+    let mut scenario = scenario(&manager, 2, &[Reach::Local, Reach::Local], &faults);
+    scenario.serve(None);
+    // Rank 0 finishes its own copies; rank 1's replies are held by its gate.
+    wait("rank 0 to have its pages", || {
+        scenario.requester.memory[0].pages.lock().unwrap().len() == scenario.pages
+    });
+    wait("rank 1 to have started its copies", || {
+        !scenario.requester.memory[1]
+            .pages
+            .lock()
+            .unwrap()
+            .is_empty()
+    });
+    wait("rank 1 to hold its completions", || {
+        gate.held.load(Ordering::SeqCst) > 0
+    });
+    scenario.requester.poll();
+    assert!(
+        !scenario
+            .requester
+            .events
+            .iter()
+            .any(|e| matches!(e, PoolEvent::Fetched { .. })),
+        "nothing is reported while a rank has not drained: {:?}",
+        scenario.requester.events
+    );
+    gate.open.store(true, Ordering::SeqCst);
+    let (page, row) = whole(2);
+    assert_eq!(scenario.fetched(), Ok((scenario.pages * page + row) as u64));
+    assert_slices(&scenario.requester, 2, scenario.pages, &scenario.scratch);
+    scenario.assert_no_more_events();
+    scenario.requester.close();
+}
+
+#[test]
+fn a_rank_whose_copy_fails_fails_the_whole_restore_once_and_the_next_restore_works() {
+    let manager = Manager::start();
+    let gate = Gate::shut();
+    gate.fail.store(true, Ordering::SeqCst);
+    gate.open.store(true, Ordering::SeqCst);
+    let faults = Faults {
+        gates: vec![(1, gate.clone())],
+        cuts: Vec::new(),
+        host: None,
+        registrar: None,
+        approve: None,
+    };
+    let mut scenario = scenario(&manager, 2, &[Reach::Local, Reach::Local], &faults);
+    scenario.serve(None);
+    let failure = scenario.fetched().expect_err("a rank failed");
+    assert!(failure.contains("rank 1"), "{failure}");
+    scenario.assert_no_more_events();
+    // Nothing is left leased: the same restore, with the rank healthy again, succeeds.
+    gate.fail.store(false, Ordering::SeqCst);
+    let history = history_of(4000);
+    let scratch = [200, 201, 202, 203];
+    let fetch = fetch_for(
+        &scenario.requester.rank0,
+        2,
+        &history,
+        scenario.pages,
+        &scratch,
+    );
+    scenario.requester.rank0.fetch(fetch).unwrap();
+    scenario.serve(None);
+    let (page, row) = whole(2);
+    assert_eq!(scenario.fetched(), Ok((scenario.pages * page + row) as u64));
+    assert_slices(&scenario.requester, 2, scenario.pages, &scratch);
+    scenario.requester.close();
+}
+
+#[test]
+fn a_cut_link_with_a_rank_still_copying_stops_the_pool_and_reports_nothing() {
+    let manager = Manager::start();
+    let gate = Gate::shut();
+    let cut = Arc::new(Mutex::new(None));
+    let faults = Faults {
+        gates: vec![(1, gate.clone())],
+        cuts: vec![(1, cut.clone())],
+        host: None,
+        registrar: None,
+        approve: None,
+    };
+    let mut scenario = scenario(&manager, 2, &[Reach::Local, Reach::Local], &faults);
+    scenario.serve(None);
+    wait("rank 0 to have its pages", || {
+        scenario.requester.memory[0].pages.lock().unwrap().len() == scenario.pages
+    });
+    wait("rank 1 to have started its copies", || {
+        !scenario.requester.memory[1]
+            .pages
+            .lock()
+            .unwrap()
+            .is_empty()
+    });
+    cut.lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    // The pool can no longer account for rank 1's copies: polling fails, as a copy that
+    // cannot be drained does, and no result is ever given for pages it may still write.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut events = Vec::new();
+        match scenario.requester.rank0.poll(&mut events) {
+            Err(_) => break,
+            Ok(()) => assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, PoolEvent::Fetched { .. })),
+                "a result was given for pages a rank may still write"
+            ),
+        }
+        assert!(Instant::now() < deadline, "the pool was not stopped");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Let the stuck rank finish so the test can clean up.
+    gate.open.store(true, Ordering::SeqCst);
+    let _ = scenario.requester.rank0.close();
+}
+
+#[test]
+fn a_stored_checksum_that_is_wrong_fails_the_restore_before_any_rank_copies() {
+    let manager = Manager::start();
+    let mut scenario = scenario(
+        &manager,
+        2,
+        &[Reach::Local, Reach::Local],
+        &Faults::default(),
+    );
+    // The source's pin states a wrong persisted checksum for page 2.
+    let mut bad = pin(2, scenario.key, scenario.pages);
+    // SAFETY of the downcast: `pin` builds a `Pin`; flip a sum through its serving side by
+    // reading through a wrapper instead.
+    struct Corrupt(Box<dyn HostPin>);
+    impl HostPin for Corrupt {
+        fn chain(&self) -> &HostChain {
+            self.0.chain()
+        }
+        fn read(&mut self, window: &HostWindow, dst: &mut [u8]) -> Result<Checksums> {
+            let mut sums = self.0.read(window, dst)?;
+            if let Some(sum) = sums
+                .pages
+                .get_mut(2usize.saturating_sub(window.first_page as usize))
+            {
+                *sum ^= 1;
+            }
+            Ok(sums)
+        }
+    }
+    bad = Box::new(Corrupt(bad));
+    scenario.serve(Some(bad));
+    let failure = scenario.fetched().expect_err("the checksum is wrong");
+    assert!(
+        failure.contains("Checksum") || failure.contains("Failed"),
+        "{failure}"
+    );
+    for (rank, memory) in scenario.requester.memory.iter().enumerate() {
+        assert!(
+            memory.pages.lock().unwrap().is_empty(),
+            "rank {rank} copied a page of a window that failed its checksum"
+        );
+    }
+    scenario.assert_no_more_events();
+    scenario.requester.close();
+}
+
+#[test]
+fn a_manager_that_restarts_is_reattached_by_every_rank_and_restores_again() {
+    let mut manager = Manager::start();
+    let mut requester = instance(&manager, 2);
+    requester.ready();
+    manager.restart();
+    // Rank 0 reconnects and every agent attaches again, then a restore from a fresh source
+    // works.
+    let mut scenario_source = source(&manager, 2);
+    wait("the source", || {
+        scenario_source.client.status() == PoolStatus::Ready
+    });
+    wait("rank 0 to be Ready again", || {
+        requester.rank0.status() == PoolStatus::Ready
+    });
+    let history = history_of(4000);
+    let pages = 4;
+    let key = offer(&scenario_source, &history, 2, pages);
+    wait_offered(&requester.rank0, &history);
+    let scratch = [100, 101, 102, 103];
+    let fetch = fetch_for(&requester.rank0, 2, &history, pages, &scratch);
+    requester.rank0.fetch(fetch).unwrap();
+    let export = loop {
+        let mut events = Vec::new();
+        scenario_source.client.poll(&mut events).unwrap();
+        if let Some(request) = events.into_iter().find_map(|e| match e {
+            PoolEvent::Export(request) => Some(request),
+            _ => None,
+        }) {
+            break request;
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    scenario_source
+        .client
+        .host_pinned(export.export, pin(2, key, pages));
+    let (page, row) = whole(2);
+    let result = requester.event("the restore", |e| match e {
+        PoolEvent::Fetched { result, .. } => {
+            Some(result.as_ref().map(|b| *b).map_err(|f| f.error.to_string()))
+        }
+        _ => None,
+    });
+    assert_eq!(result, Ok((pages * page + row) as u64));
+    assert_slices(&requester, 2, pages, &scratch);
+    requester.close();
+}
+
+// ---- the host tier ------------------------------------------------------------------
+
+/// One rank's record files: its slices of the checkpoint `bytes_of` makes, with the slice
+/// checksums persisted beside them (one of which is wrong when `bad`).
+struct RankFiles {
+    world: usize,
+    rank: usize,
+    pages: usize,
+    bad: bool,
+}
+
+impl RankFiles {
+    fn serve(&self, first_page: u32, pages: u32, row: bool, dst: &mut [u8]) -> Result<Checksums> {
+        let data = bytes_of(self.world, self.pages);
+        let (page, _) = whole(self.world);
+        let (mut at, mut sums) = (0, Vec::new());
+        for p in first_page as usize..(first_page + pages) as usize {
+            let from = p * page + self.rank * 8192;
+            dst[at..at + 8192].copy_from_slice(&data[from..from + 8192]);
+            sums.push(checksum(&data[from..from + 8192]));
+            at += 8192;
+        }
+        let row_sum = row.then(|| {
+            let from = self.pages * page + self.rank * 4096;
+            dst[at..at + 4096].copy_from_slice(&data[from..from + 4096]);
+            checksum(&data[from..from + 4096])
+        });
+        if self.bad {
+            sums[0] ^= 1;
+        }
+        Ok(Checksums {
+            pages: sums,
+            row: row_sum,
+        })
+    }
+}
+
+impl RankRecords for RankFiles {
+    fn read(
+        &mut self,
+        _key: PrefixKey,
+        first_page: u32,
+        pages: u32,
+        row: bool,
+        dst: &mut [u8],
+    ) -> Result<Checksums> {
+        self.serve(first_page, pages, row, dst)
+    }
+    fn fill(
+        &mut self,
+        _key: PrefixKey,
+        first_page: u32,
+        pages: u32,
+        row: bool,
+        dst: &mut [u8],
+    ) -> Result<Checksums> {
+        self.serve(first_page, pages, row, dst)
+    }
+}
+
+/// Rank 0's pin over its own files, as a store hands the engine: its slices, packed.
+struct ZeroPin {
+    chain: HostChain,
+    files: RankFiles,
+}
+
+impl HostPin for ZeroPin {
+    fn chain(&self) -> &HostChain {
+        &self.chain
+    }
+    fn read(&mut self, window: &HostWindow, dst: &mut [u8]) -> Result<Checksums> {
+        self.files
+            .serve(window.first_page, window.page_count, window.row, dst)
+    }
+}
+
+fn zero_pin(world: usize, key: PrefixKey, pages: usize) -> Box<dyn HostPin> {
+    Box::new(ZeroPin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key,
+                first_page: 0,
+                pages: pages as u32,
+                row: true,
+            }],
+            total_pages: pages as u64,
+            row: true,
+        },
+        files: RankFiles {
+            world,
+            rank: 0,
+            pages,
+            bad: false,
+        },
+    })
+}
+
+/// Rank 0's bytes of a host put.
+struct ZeroBytes(RankFiles);
+
+impl PutBytes for ZeroBytes {
+    fn fill(
+        &mut self,
+        first_page: u64,
+        page_count: u32,
+        row: bool,
+        dst: &mut [u8],
+    ) -> Result<Checksums> {
+        self.0.serve(first_page as u32, page_count, row, dst)
+    }
+}
+
+/// A multi-process source whose records are in its ranks' files exports one to a plain
+/// instance; `bad` names a rank whose persisted checksum is wrong. Returns the fetch result.
+fn host_export(
+    manager: &Manager,
+    world: usize,
+    source_reach: &[Reach],
+    bad: Option<usize>,
+) -> std::result::Result<u64, String> {
+    let pages = 4;
+    let faults = Faults {
+        host: Some((pages, bad)),
+        ..Default::default()
+    };
+    let mut source = instance_with(manager, world, source_reach, 2, &faults);
+    let mut requester = plain(manager, world, Reach::Local);
+    source.ready();
+    wait("the requester", || {
+        requester.client.status() == PoolStatus::Ready
+    });
+    let history = history_of(4000);
+    let key = history.key_at(pages as u64 * PT).unwrap();
+    let (page, row) = whole(world);
+    source.rank0.saved(IndexEntry {
+        key,
+        parent: None,
+        bucket: history.bucket_at(key.consumed_tokens).unwrap(),
+        tail_pages: pages as u32,
+        row: true,
+        tier: Tier::Dram,
+        bytes: (pages * page + row) as u64,
+        packed: false,
+        required_profiles: Vec::new(),
+    });
+    wait_offered(&requester.client, &history);
+    let scratch = [300, 301, 302, 303];
+    let fetch = fetch_for(&requester.client, world, &history, pages, &scratch);
+    requester.client.fetch(fetch).unwrap();
+    let export = source.event("an export request", |e| match e {
+        PoolEvent::Export(request) => Some(request.export),
+        _ => None,
+    });
+    source
+        .rank0
+        .host_pinned(export, zero_pin(world, key, pages));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let result = loop {
+        let mut events = Vec::new();
+        requester.client.poll(&mut events).unwrap();
+        source.poll();
+        if let Some(result) = events.into_iter().find_map(|e| match e {
+            PoolEvent::Fetched { result, .. } => {
+                Some(result.as_ref().map(|b| *b).map_err(|f| f.error.to_string()))
+            }
+            _ => None,
+        }) {
+            break result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the restore"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    if result.is_ok() {
+        let data = bytes_of(world, pages);
+        let landed = requester.memory.pages.lock().unwrap();
+        for (i, id) in scratch.iter().enumerate() {
+            assert_eq!(
+                landed.get(id).map(Vec::as_slice),
+                Some(&data[i * page..(i + 1) * page]),
+                "page {i} of the whole record"
+            );
+        }
+        assert_eq!(
+            requester
+                .memory
+                .rows
+                .lock()
+                .unwrap()
+                .get(&9)
+                .map(Vec::as_slice),
+            Some(&data[pages * page..]),
+            "the whole row"
+        );
+    }
+    source.close();
+    let _ = requester.client.close();
+    result
+}
+
+#[test]
+fn a_two_rank_instance_exports_a_record_from_its_ranks_files() {
+    let (page, row) = whole(2);
+    assert_eq!(
+        host_export(&Manager::start(), 2, &[Reach::Local, Reach::Local], None),
+        Ok((4 * page + row) as u64)
+    );
+}
+
+#[test]
+fn three_ranks_mixing_shared_memory_and_channels_export_from_their_files() {
+    let manager = network_manager(false);
+    let (page, row) = whole(3);
+    assert_eq!(
+        host_export(
+            &manager,
+            3,
+            &[Reach::Network, Reach::Local, Reach::Network],
+            None
+        ),
+        Ok((4 * page + row) as u64)
+    );
+}
+
+#[test]
+fn a_peers_wrong_persisted_checksum_fails_the_export_from_its_files() {
+    for reach in [Reach::Local, Reach::Network] {
+        let manager = network_manager(false);
+        let result = host_export(&manager, 2, &[Reach::Local, reach], Some(1));
+        assert!(result.is_err(), "a corrupted file reached the requester");
+    }
+}
+
+/// A multi-process writer puts a record from its ranks' files; a plain instance restores it.
+fn host_put(manager: &Manager, world: usize, reach: &[Reach]) {
+    let pages = 4;
+    let faults = Faults {
+        host: Some((pages, None)),
+        ..Default::default()
+    };
+    let mut writer = instance_with(manager, world, reach, 2, &faults);
+    writer.ready();
+    let history = history_of(4000);
+    let key = history.key_at(pages as u64 * PT).unwrap();
+    writer
+        .rank0
+        .put(PutRequest {
+            ancestor_keys: Vec::new(),
+            key,
+            parent: None,
+            bucket: history.bucket_at(key.consumed_tokens).unwrap(),
+            chain_pages: pages as u64,
+            tail_pages: pages as u64,
+            capture_role: Default::default(),
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Host(Box::new(ZeroBytes(RankFiles {
+                world,
+                rank: 0,
+                pages,
+                bad: false,
+            }))),
+        })
+        .unwrap();
+    let outcome = writer.event("the put", |e| match e {
+        PoolEvent::Put { outcome, .. } => Some(format!("{outcome:?}")),
+        _ => None,
+    });
+    assert!(outcome.starts_with("Stored"), "{outcome}");
+    let (page, row) = whole(world);
+    let mut plain = plain(manager, world, Reach::Local);
+    wait("the reader", || plain.client.status() == PoolStatus::Ready);
+    wait_offered(&plain.client, &history);
+    let scratch = [300, 301, 302, 303];
+    let fetch = fetch_for(&plain.client, world, &history, pages, &scratch);
+    plain.client.fetch(fetch).unwrap();
+    expect_fetched(
+        &mut plain.client,
+        "the restore",
+        (pages * page + row) as u64,
+    );
+    let data = bytes_of(world, pages);
+    let landed = plain.memory.pages.lock().unwrap();
+    for (i, id) in scratch.iter().enumerate() {
+        assert_eq!(
+            landed.get(id).map(Vec::as_slice),
+            Some(&data[i * page..(i + 1) * page]),
+            "page {i}"
+        );
+    }
+    assert_eq!(
+        plain.memory.rows.lock().unwrap().get(&9).map(Vec::as_slice),
+        Some(&data[pages * page..])
+    );
+    drop(landed);
+    let _ = plain.client.close();
+    writer.close();
+}
+
+#[test]
+fn a_two_rank_instance_spills_a_record_from_its_ranks_files() {
+    host_put(&Manager::start(), 2, &[Reach::Local, Reach::Local]);
+}
+
+#[test]
+fn three_ranks_mixing_shared_memory_and_channels_spill_their_files_slices() {
+    let manager = network_manager(false);
+    host_put(&manager, 3, &[Reach::Local, Reach::Network, Reach::Local]);
+}
+
+#[test]
+fn slow_agent_registration_keeps_its_runtime_responsive_and_attaches() {
+    let manager = super::short_keepalive_manager();
+    let registrar = super::SlowRegistrar::new();
+    let faults = Faults {
+        registrar: Some(registrar.clone()),
+        ..Default::default()
+    };
+    let requester = instance_with(&manager, 2, &[Reach::Local, Reach::Local], 2, &faults);
+    requester.ready();
+    wait("the agent to attach", || {
+        requester.agents[0].status() == PoolStatus::Ready
+    });
+    assert_eq!(requester.agents[0].registered_regions().len(), 2);
+    assert_eq!(registrar.counting.calls.lock().unwrap().len(), 2);
+    assert!(registrar.runtime_progress.load(Ordering::SeqCst));
+    requester.close();
+}
+
+#[test]
+fn an_agent_registers_at_startup_and_never_again_across_a_manager_restart() {
+    let mut manager = Manager::start();
+    let counting = Arc::new(super::CountingRegistrar::default());
+    let faults = Faults {
+        registrar: Some(counting.clone()),
+        ..Default::default()
+    };
+    let requester = instance_with(&manager, 2, &[Reach::Local, Reach::Local], 2, &faults);
+    requester.ready();
+    assert_eq!(
+        requester.agents[0]
+            .registered_regions()
+            .iter()
+            .map(|r| r.name)
+            .collect::<Vec<_>>(),
+        ["arena", "staging"],
+        "the agent registered the manager's two regions at startup"
+    );
+    assert_eq!(counting.calls.lock().unwrap().len(), 2);
+    manager.stop();
+    wait("rank 0 and its agent to disconnect", || {
+        requester.rank0.status() != PoolStatus::Ready && requester.agents[0].status() != PoolStatus::Ready
+    });
+    manager.run();
+    wait("rank 0 and its agent to attach again", || {
+        requester.rank0.status() == PoolStatus::Ready
+            && requester.agents[0].status() == PoolStatus::Ready
+    });
+    assert_eq!(
+        counting.calls.lock().unwrap().len(),
+        2,
+        "nothing was registered after startup"
+    );
+    requester.close();
+}
+
+#[test]
+fn an_agent_is_asked_about_its_whole_plan_before_it_registers_anything() {
+    let manager = Manager::start();
+    let counting = Arc::new(super::CountingRegistrar::default());
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, registered_when_asked) = (asked.clone(), counting.clone());
+    let faults = Faults {
+        registrar: Some(counting.clone()),
+        approve: Some(Arc::new(move |plan: &[flare_selene::pool::PlannedRegion]| {
+            seen.lock().unwrap().push((
+                plan.iter().map(|r| r.name).collect::<Vec<_>>(),
+                registered_when_asked.calls.lock().unwrap().len(),
+            ));
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let requester = instance_with(&manager, 2, &[Reach::Local, Reach::Local], 2, &faults);
+    requester.ready();
+    assert_eq!(*asked.lock().unwrap(), vec![(vec!["arena", "staging"], 0)]);
+    assert_eq!(counting.calls.lock().unwrap().len(), 2);
+    requester.close();
+}
+
+#[test]
+fn an_agent_waits_for_rank_zero_to_open_late() {
+    let manager = Manager::start();
+    let (zero, peer) = memory_links();
+    let counting = Arc::new(super::CountingRegistrar::default());
+    let registered = counting.clone();
+    let address = PoolAddress::Unix(manager.config.socket.clone());
+    let (copier, _gpu1) = SimulatedGpu::shared(&[local()]).unwrap();
+    let agent = thread::spawn(move || {
+        RankAgent::start(AgentConfig {
+            address,
+            ca: None,
+            scope: scope(2),
+            rank: 1,
+            world: 2,
+            link: peer,
+            copier,
+            registrar: counting,
+            registration_context: 0,
+            gpu_uuid: [3; 16],
+            records: None,
+            approve: None,
+        })
+    });
+    wait("the agent's registration", || {
+        registered.calls.lock().unwrap().len() == 2
+    });
+    thread::sleep(Duration::from_millis(100));
+    let waiting = !agent.is_finished();
+    let (copier, _gpu0) = SimulatedGpu::shared(&[local()]).unwrap();
+    let mut rank0 = PoolClient::start(
+        config(&manager, 2, vec![[2; 16], [3; 16]]),
+        Some(vec![zero]),
+        copier,
+        Arc::new(OkRegistrar),
+        flare_selene::pool::Roots::System,
+        flare_selene::pool::STARTUP_WAIT,
+    )
+    .unwrap();
+    let result = agent.join().unwrap();
+    assert!(waiting, "the agent stopped before rank zero opened");
+    let mut agent = result.unwrap();
+    assert_eq!(agent.status(), PoolStatus::Ready);
+    agent.close().unwrap();
+    rank0.close().unwrap();
+}
+
+#[test]
+fn an_agent_refused_by_the_manager_fails_startup_after_registration() {
+    use flare_selene::shard::{Reader, Writer};
+    let manager = Manager::start();
+    let (zero, mut peer) = memory_links();
+    let (copier, _gpu0) = SimulatedGpu::shared(&[local()]).unwrap();
+    let mut rank0 = PoolClient::start(
+        config(&manager, 2, vec![[2; 16], [3; 16]]),
+        Some(vec![zero]),
+        copier,
+        Arc::new(OkRegistrar),
+        flare_selene::pool::Roots::System,
+        flare_selene::pool::STARTUP_WAIT,
+    )
+    .unwrap();
+    let (mut forwarding, agent_link) = memory_links();
+    // Complete the rank-link greeting so rank zero sends its session binding.
+    let mut greeting = Writer::new(18);
+    greeting
+        .u32(1)
+        .u32(2)
+        .blob(&[9; 16])
+        .blob(&scope(2).layout_fingerprint)
+        .blob(&[3; 16]);
+    peer.enqueue(&greeting.finish()).unwrap();
+    for _ in 0..2 {
+        wait("rank zero's Hello and Bind", || {
+            let Some((tag, bytes)) = peer.receive().unwrap() else {
+                return false;
+            };
+            let mut frame = Writer::new(tag);
+            if tag == 13 {
+                // Keep the real session identity but make the manager reject the secret.
+                let mut reader = Reader(&bytes);
+                let mut secret = reader.blob().unwrap().to_vec();
+                secret[0] ^= 1;
+                frame.blob(&secret).blob(reader.blob().unwrap());
+            } else {
+                frame.bytes(&bytes);
+            }
+            forwarding.enqueue(&frame.finish()).unwrap();
+            true
+        });
+    }
+    let counting = Arc::new(super::CountingRegistrar::default());
+    let (copier, _gpu1) = SimulatedGpu::shared(&[local()]).unwrap();
+    let result = RankAgent::start(AgentConfig {
+        address: PoolAddress::Unix(manager.config.socket.clone()),
+        ca: None,
+        scope: scope(2),
+        rank: 1,
+        world: 2,
+        link: agent_link,
+        copier,
+        registrar: counting.clone(),
+        registration_context: 0,
+        gpu_uuid: [3; 16],
+        records: None,
+        approve: None,
+    });
+    let reason = result
+        .err()
+        .expect("manager rejection must fail agent startup")
+        .to_string();
+    assert!(reason.contains("RankBadSecret"), "{reason}");
+    assert_eq!(counting.calls.lock().unwrap().len(), 2);
+    assert_eq!(*counting.drops.lock().unwrap(), 2);
+    rank0.close().unwrap();
+}
+
+#[test]
+fn closed_rank_links_fail_agent_startup_with_the_cause() {
+    let manager = Manager::start();
+    let (zero, peer) = memory_links();
+    drop(zero);
+    let (copier, _gpu) = SimulatedGpu::shared(&[local()]).unwrap();
+    let reason = RankAgent::start(AgentConfig {
+        address: PoolAddress::Unix(manager.config.socket.clone()),
+        ca: None,
+        scope: scope(2),
+        rank: 1,
+        world: 2,
+        link: peer,
+        copier,
+        registrar: Arc::new(OkRegistrar),
+        registration_context: 0,
+        gpu_uuid: [3; 16],
+        records: None,
+        approve: None,
+    })
+    .err()
+    .expect("closed rank links must fail startup")
+    .to_string();
+    assert!(
+        reason.contains("rank links closed") || reason.contains("rank link failed"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn an_agent_whose_plan_is_refused_fails_startup() {
+    let manager = Manager::start();
+    let counting = Arc::new(super::CountingRegistrar::default());
+    let (_zero, peer) = memory_links();
+    let (copier, _gpu) = SimulatedGpu::shared(&[local()]).unwrap();
+    let reason = RankAgent::start(AgentConfig {
+        address: PoolAddress::Unix(manager.config.socket.clone()),
+        ca: None,
+        scope: scope(2),
+        rank: 1,
+        world: 2,
+        link: peer,
+        copier,
+        registrar: counting.clone(),
+        registration_context: 0,
+        gpu_uuid: [3; 16],
+        records: None,
+        approve: Some(Arc::new(|_| Err("over the memory budget".into()))),
+    })
+    .err()
+    .expect("a refused rank must fail startup")
+    .to_string();
+    assert!(reason.contains("over the memory budget"), "{reason}");
+    assert!(reason.contains("remove --prefix-cache-pool"), "{reason}");
+    assert!(counting.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn rank_zero_approval_rejection_fails_startup_and_stops_its_agents() {
+    let manager = Manager::start();
+    let (copier, _gpu) = SimulatedGpu::shared(&[local()]).unwrap();
+    let (zero, peer) = memory_links();
+    let mut config = config(&manager, 2, vec![[2; 16], [3; 16]]);
+    config.approve = Some(Arc::new(|_: &[flare_selene::pool::PlannedRegion]| {
+        Err("over the memory budget".to_string())
+    }));
+    let rank0 = PoolClient::start(
+        config,
+        Some(vec![zero]),
+        copier,
+        Arc::new(OkRegistrar),
+        flare_selene::pool::Roots::System,
+        flare_selene::pool::STARTUP_WAIT,
+    )
+    .err()
+    .expect("rank zero must fail startup")
+    .to_string();
+    assert!(rank0.contains("over the memory budget"), "{rank0}");
+    let (copier, _gpu1) = SimulatedGpu::shared(&[local()]).unwrap();
+    let agent = RankAgent::start(AgentConfig {
+        address: PoolAddress::Unix(manager.config.socket.clone()),
+        ca: None,
+        scope: scope(2),
+        rank: 1,
+        world: 2,
+        link: peer,
+        copier,
+        registrar: Arc::new(OkRegistrar),
+        registration_context: 0,
+        gpu_uuid: [3; 16],
+        records: None,
+        approve: None,
+    })
+    .err()
+    .expect("rank zero's refusal must fail agent startup")
+    .to_string();
+    assert!(
+        agent.contains("rank 0 is not using the pool")
+            || agent.contains("rank links closed")
+            || agent.contains("rank link failed"),
+        "{agent}"
+    );
+}
+
+#[test]
+fn peer_rank_copier_wait_is_forwarded_in_shared_channel_and_mixed_restores() {
+    let cases: &[(&str, &[Reach], usize)] = &[
+        ("shared-rank0", &[Reach::Local, Reach::Local], 0),
+        ("shared-peer1", &[Reach::Local, Reach::Local], 1),
+        ("channel-rank0", &[Reach::Network, Reach::Network], 0),
+        ("channel-peer1", &[Reach::Network, Reach::Network], 1),
+        (
+            "mixed-rank0",
+            &[Reach::Local, Reach::Local, Reach::Network],
+            0,
+        ),
+        (
+            "mixed-shared-peer1",
+            &[Reach::Local, Reach::Local, Reach::Network],
+            1,
+        ),
+        (
+            "mixed-channel-peer2",
+            &[Reach::Local, Reach::Local, Reach::Network],
+            2,
+        ),
+    ];
+    for &(label, reach, gated_rank) in cases {
+        let world = reach.len();
+        let manager = if reach.contains(&Reach::Network) {
+            network_manager(false)
+        } else {
+            Manager::start()
+        };
+        let mut src = source(&manager, world);
+        wait("the source", || src.client.status() == PoolStatus::Ready);
+        let gate = Gate::shut_with_active(Some(Duration::from_millis(2)));
+        let faults = Faults {
+            gates: vec![(gated_rank, gate.clone())],
+            ..Default::default()
+        };
+        let mut requester = instance_with(&manager, world, reach, 2, &faults);
+        requester.ready();
+
+        let history = history_of(PT as u32);
+        let key = offer(&src, &history, world, 1);
+        wait_offered(&requester.rank0, &history);
+        let scratch = [10];
+        let fetch = fetch_for(&requester.rank0, world, &history, 1, &scratch);
+        let hold_start = Instant::now();
+        let id = requester.rank0.fetch(fetch).unwrap();
+
+        let src_client = &mut src.client;
+        wait("ungated ranks to finish and gated rank to hold", || {
+            let mut events = Vec::new();
+            src_client.poll(&mut events).unwrap();
+            for event in events {
+                if let PoolEvent::Export(req) = event {
+                    src_client.host_pinned(req.export, pin(world, key, 1));
+                }
+            }
+            requester.poll();
+            let ungated_landed = (0..world).filter(|&r| r != gated_rank).all(|r| {
+                requester.memory[r]
+                    .pages
+                    .lock()
+                    .unwrap()
+                    .contains_key(&scratch[0])
+            });
+            ungated_landed && gate.held.load(Ordering::SeqCst) > 0
+        });
+        // Give rank zero a brief settle pass to observe ungated completions before timing the hold.
+        thread::sleep(Duration::from_millis(15));
+        requester.poll();
+        thread::sleep(Duration::from_millis(90));
+        gate.open.store(true, Ordering::SeqCst);
+
+        let (result, excluded_wait) = requester.event("fetch completion", |event| match event {
+            PoolEvent::Fetched {
+                id: got,
+                result,
+                excluded_wait,
+            } if *got == id => Some((result.clone(), *excluded_wait)),
+            _ => None,
+        });
+        let total_elapsed = hold_start.elapsed();
+        assert!(
+            result.is_ok(),
+            "{label}: unexpected fetch failure: {result:?}"
+        );
+        assert!(
+            excluded_wait >= Duration::from_millis(50) && excluded_wait <= total_elapsed,
+            "{label}: expected copier wait (~90 ms) within total {total_elapsed:?}, got {excluded_wait:?}"
+        );
+        assert_slices(&requester, world, 1, &scratch);
+        requester.close();
+        let _ = src.client.close();
+    }
+}
+
+#[test]
+fn peer_rank_without_active_elapsed_does_not_fabricate_excluded_wait() {
+    let manager = Manager::start();
+    let mut src = source(&manager, 2);
+    wait("the source", || src.client.status() == PoolStatus::Ready);
+    let gate = Gate::shut();
+    let faults = Faults {
+        gates: vec![(1, gate.clone())],
+        ..Default::default()
+    };
+    let mut requester = instance_with(&manager, 2, &[Reach::Local, Reach::Local], 2, &faults);
+    requester.ready();
+
+    let history = history_of(3 * PT as u32);
+    let key = offer(&src, &history, 2, 3);
+    wait_offered(&requester.rank0, &history);
+    let scratch = [20, 21, 22];
+    let fetch = fetch_for(&requester.rank0, 2, &history, 3, &scratch);
+    let id = requester.rank0.fetch(fetch).unwrap();
+
+    let src_client = &mut src.client;
+    wait("peer rank 1 to hold copier job", || {
+        let mut events = Vec::new();
+        src_client.poll(&mut events).unwrap();
+        for event in events {
+            if let PoolEvent::Export(req) = event {
+                src_client.host_pinned(req.export, pin(2, key, 3));
+            }
+        }
+        requester.poll();
+        gate.held.load(Ordering::SeqCst) > 0
+    });
+    thread::sleep(Duration::from_millis(60));
+    gate.open.store(true, Ordering::SeqCst);
+
+    let (result, excluded_wait) = requester.event("fetch completion", |event| match event {
+        PoolEvent::Fetched {
+            id: got,
+            result,
+            excluded_wait,
+        } if *got == id => Some((result.clone(), *excluded_wait)),
+        _ => None,
+    });
+    assert!(result.is_ok(), "unexpected fetch failure: {result:?}");
+    assert_eq!(excluded_wait, Duration::ZERO);
+    assert_slices(&requester, 2, 3, &scratch);
+    requester.close();
+    let _ = src.client.close();
+}
+
+#[test]
+fn unattributed_peer_delay_is_not_masked_by_rank_zero_copier_wait() {
+    let manager = Manager::start();
+    let mut src = source(&manager, 2);
+    wait("the source", || src.client.status() == PoolStatus::Ready);
+    let gate0 = Gate::shut_with_active(Some(Duration::from_millis(2)));
+    let gate1 = Gate::shut();
+    let faults = Faults {
+        gates: vec![(0, gate0.clone()), (1, gate1.clone())],
+        ..Default::default()
+    };
+    let mut requester = instance_with(&manager, 2, &[Reach::Local, Reach::Local], 2, &faults);
+    requester.ready();
+
+    // Single page + row fits in one shared-memory window, eliminating multi-window races.
+    let history = history_of(PT as u32);
+    let key = offer(&src, &history, 2, 1);
+    wait_offered(&requester.rank0, &history);
+    let scratch = [30];
+    let fetch = fetch_for(&requester.rank0, 2, &history, 1, &scratch);
+    let id = requester.rank0.fetch(fetch).unwrap();
+
+    let src_client = &mut src.client;
+    wait("both ranks to hold copier jobs", || {
+        let mut events = Vec::new();
+        src_client.poll(&mut events).unwrap();
+        for event in events {
+            if let PoolEvent::Export(req) = event {
+                src_client.host_pinned(req.export, pin(2, key, 1));
+            }
+        }
+        requester.poll();
+        gate0.held.load(Ordering::SeqCst) > 0 && gate1.held.load(Ordering::SeqCst) > 0
+    });
+    thread::sleep(Duration::from_millis(80));
+    // Release rank 0 first and wait for its copier job to drain while peer 1 remains held
+    // without `active_elapsed`, so peer 1 is deterministically the window bottleneck.
+    gate0.open.store(true, Ordering::SeqCst);
+    wait("rank 0 copier to drain before releasing peer 1", || {
+        requester.poll();
+        gate0.held.load(Ordering::SeqCst) == 0
+    });
+    thread::sleep(Duration::from_millis(20));
+    gate1.open.store(true, Ordering::SeqCst);
+
+    let (result, excluded_wait) = requester.event("fetch completion", |event| match event {
+        PoolEvent::Fetched {
+            id: got,
+            result,
+            excluded_wait,
+        } if *got == id => Some((result.clone(), *excluded_wait)),
+        _ => None,
+    });
+    assert!(result.is_ok(), "unexpected fetch failure: {result:?}");
+    assert_eq!(
+        excluded_wait,
+        Duration::ZERO,
+        "unattributed peer bottleneck must not be masked by rank 0 wait"
+    );
+    assert_slices(&requester, 2, 1, &scratch);
+    requester.close();
+    let _ = src.client.close();
+}

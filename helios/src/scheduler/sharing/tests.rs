@@ -1,0 +1,745 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+use super::super::tests::{scheduler, spec};
+use super::*;
+use crate::cache::{Publication, StateSnapshot};
+
+fn history(blocks: u32) -> PrefixHistory {
+    let mut history = PrefixHistory::new([9; 32]);
+    history
+        .append(&(0..blocks * 64).collect::<Vec<_>>(), &[])
+        .unwrap();
+    history
+}
+
+fn tail(publication: &PublishedCheckpoint) -> &[PageId] {
+    &publication.chain_pages[publication.chain_pages.len() - publication.tail_pages..]
+}
+
+/// Publishes a checkpoint ending at `end` tokens with the given tail pages.
+fn publish(
+    s: &mut RequestScheduler,
+    history: &PrefixHistory,
+    parent: Option<CheckpointId>,
+    end: u64,
+    pages: &[u32],
+    ready_after: u64,
+) -> CheckpointId {
+    let snapshot = s.reserve_snapshot(0).unwrap();
+    for page in pages {
+        assert!(s.free_pages.remove(&PageId(*page)));
+    }
+    s.cache
+        .publish(
+            history,
+            &Publication {
+                parent,
+                consumed_tokens: end,
+                tail_pages: pages.iter().copied().map(PageId).collect(),
+                snapshot: StateSnapshot {
+                    id: snapshot,
+                    consumed_tokens: end,
+                },
+                ready_after: Fence(ready_after),
+            },
+        )
+        .unwrap()
+        .id()
+}
+
+#[test]
+fn publication_keeps_the_nearest_256_offered_ancestors() {
+    let mut scheduler = scheduler(1, 8, 260);
+    scheduler.enable_publications();
+    let history = history(5);
+    let mut parent = None;
+    for end in 1..=260 {
+        let tail: Vec<_> = ((end - 1) as u32 / 64..end as u32 / 64).collect();
+        let id = publish(&mut scheduler, &history, parent, end, &tail, 0);
+        scheduler.record_publication(id);
+        parent = Some(id);
+    }
+    let publication = scheduler.publication(parent.unwrap()).unwrap();
+    let nearest: Vec<_> = (4..260).rev().map(|n| history.key_at(n).unwrap()).collect();
+    assert_eq!(publication.ancestors, nearest);
+    assert_eq!(publication.parent(), nearest.first().copied());
+}
+
+#[test]
+fn offered_ancestors_skip_keys_at_or_above_the_child() {
+    let mut scheduler = scheduler(1, 8, 4);
+    scheduler.enable_publications();
+    let history = history(1);
+    let root = publish(&mut scheduler, &history, None, 10, &[], 0);
+    let middle = publish(&mut scheduler, &history, Some(root), 20, &[], 0);
+    let tip = publish(&mut scheduler, &history, Some(middle), 30, &[], 0);
+    for id in [root, middle, tip] {
+        scheduler.record_publication(id);
+    }
+    assert_eq!(
+        scheduler.offered_ancestors(Some(tip), 20).unwrap(),
+        [history.key_at(10).unwrap()]
+    );
+}
+
+#[test]
+fn cached_rows_beyond_eight_per_request_yield_backing_to_admission() {
+    let mut s = scheduler(1, 64, 64);
+    let aliases: Vec<_> = (0..64).map(|i| 63 - i..64 - i).collect();
+    s.share_snapshot_pages(&aliases).unwrap();
+    let h = history(1);
+    for end in 1..=48 {
+        publish(&mut s, &h, None, end, &[], 0);
+    }
+    assert_eq!(s.stats().snapshot_backing_pages, 48);
+    assert_eq!(s.free_page_count(), 16);
+    let mut request = spec(1984, 1);
+    request.prompt.fill(999);
+    let handle = s.admit(request).unwrap();
+    assert_eq!(s.request(handle).unwrap().reused_prompt_tokens(), 0);
+    assert_eq!(s.request(handle).unwrap().reserved_pages.len(), 32);
+    assert_eq!(s.stats().snapshot_backing_pages, 32);
+    assert_eq!(s.stats().snapshot_evictions, 16);
+    s.cancel(handle).unwrap();
+    assert_eq!(s.free_page_count(), 32);
+}
+
+#[test]
+fn compaction_and_leaf_eviction_are_reported_with_the_heir() {
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    s.enable_evictions();
+    let h = history(3);
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let b = publish(&mut s, &h, Some(a), 128, &[1], 0);
+    let c = publish(&mut s, &h, Some(b), 192, &[2], 0);
+    for id in [a, b, c] {
+        s.record_publication(id);
+    }
+    let keys: Vec<_> = [a, b, c]
+        .into_iter()
+        .map(|id| s.cache.checkpoint(id).unwrap().prefix())
+        .collect();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let heir = s.publication(b).unwrap();
+    assert_eq!(heir.chain_pages, [PageId(0), PageId(1)]);
+    assert_eq!(heir.parent(), None);
+    assert_eq!(heir.tail_pages, 2);
+    assert_eq!(
+        s.take_evictions(),
+        [EvictedCheckpoint {
+            key: keys[0],
+            heir: Some(heir),
+        }]
+    );
+    assert!(s.take_evictions().is_empty());
+    for _ in 0..2 {
+        s.evict(EvictionTarget {
+            pages: 0,
+            snapshots: 1,
+        });
+    }
+    let notices = s.take_evictions();
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0].key, keys[1]);
+    assert_eq!(notices[0].heir.as_ref().unwrap().key, keys[2]);
+    assert_eq!(notices[1].key, keys[2]);
+    assert_eq!(notices[1].heir, None);
+}
+
+#[test]
+fn deferred_heirs_are_not_announced_and_offered_descendants_skip_them() {
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    s.enable_evictions();
+    let h = history(4);
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let b = publish(&mut s, &h, Some(a), 128, &[1], 0);
+    let c = publish(&mut s, &h, Some(b), 192, &[2], 0);
+    let d = publish(&mut s, &h, Some(c), 256, &[3], 0);
+    s.record_publication(a);
+    s.record_publication(d);
+    let offered = s.take_publications();
+    assert_eq!(offered[1].parent(), Some(h.key_at(64).unwrap()));
+    assert_eq!(tail(&offered[1]), &[PageId(1), PageId(2), PageId(3)]);
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert!(s.cache.checkpoint(a).is_err());
+    let heir = s.publication(d).unwrap();
+    assert_eq!(heir.parent(), None);
+    assert_eq!(tail(&heir), &[PageId(0), PageId(1), PageId(2), PageId(3)]);
+    assert_eq!(
+        s.take_evictions(),
+        [EvictedCheckpoint {
+            key: offered[0].key,
+            heir: Some(heir),
+        }]
+    );
+    s.evict(EvictionTarget {
+        pages: 16,
+        snapshots: 4,
+    });
+    assert!(s.offered_publications.is_empty());
+}
+
+#[test]
+fn a_deferred_branch_point_is_offered_as_the_heir() {
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    s.enable_evictions();
+    let h = history(3);
+    let mut other = PrefixHistory::new([9; 32]);
+    other
+        .append(&(0..128).chain(500..564).collect::<Vec<_>>(), &[])
+        .unwrap();
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let b = publish(&mut s, &h, Some(a), 128, &[1], 0);
+    let c = publish(&mut s, &h, Some(b), 192, &[2], 0);
+    let d = publish(&mut s, &other, Some(b), 192, &[3], 0);
+    for id in [a, c, d] {
+        s.record_publication(id);
+    }
+    let offered = s.take_publications();
+    assert!(
+        offered[1..]
+            .iter()
+            .all(|node| node.parent() == Some(offered[0].key))
+    );
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let heir = s.publication(b).unwrap();
+    assert_eq!(heir.parent(), None);
+    assert_eq!(tail(&heir), &[PageId(0), PageId(1)]);
+    let refreshed = s.take_publications();
+    assert_eq!(refreshed[0], heir);
+    assert_eq!(
+        refreshed[1..]
+            .iter()
+            .map(|node| node.id)
+            .collect::<Vec<_>>(),
+        [c, d]
+    );
+    assert_eq!(
+        s.take_evictions(),
+        [EvictedCheckpoint {
+            key: offered[0].key,
+            heir: Some(heir.clone()),
+        }]
+    );
+    for child in &refreshed[1..] {
+        assert_eq!(child.parent(), Some(heir.key));
+        assert_eq!(child.tail_pages, 1);
+    }
+}
+
+#[test]
+fn an_heir_evicted_by_the_same_call_is_not_named() {
+    let mut s = scheduler(2, 16, 4);
+    s.enable_evictions();
+    let h = history(2);
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    publish(&mut s, &h, Some(a), 128, &[1], 0);
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 2,
+    });
+    let notices = s.take_evictions();
+    assert_eq!(
+        notices
+            .iter()
+            .map(|n| n.key.consumed_tokens)
+            .collect::<Vec<_>>(),
+        [64, 128]
+    );
+    assert!(notices.iter().all(|n| n.heir.is_none()));
+}
+
+#[test]
+fn an_unready_heir_is_not_announced_and_untracked_evictions_are_silent() {
+    let h = history(2);
+    let mut s = scheduler(2, 16, 4);
+    s.enable_evictions();
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let b = publish(&mut s, &h, Some(a), 128, &[1], 9);
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let notices = s.take_evictions();
+    assert_eq!(notices[0].key, h.key_at(64).unwrap());
+    assert_eq!(notices[0].heir, None);
+    assert!(s.cache.checkpoint(b).is_ok());
+
+    let mut quiet = scheduler(2, 16, 4);
+    let a = publish(&mut quiet, &h, None, 64, &[0], 0);
+    assert!(quiet.cache.checkpoint(a).is_ok());
+    quiet.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert!(quiet.take_evictions().is_empty());
+}
+
+#[test]
+fn queued_evictions_are_bounded_and_drop_the_oldest() {
+    let mut s = scheduler(2, 16, 2);
+    s.enable_evictions();
+    let mut keys = Vec::new();
+    for n in 0..6 {
+        let mut h = PrefixHistory::new([9; 32]);
+        h.append(&vec![n; 64], &[]).unwrap();
+        let a = publish(&mut s, &h, None, 64, &[0], 0);
+        keys.push(s.cache.checkpoint(a).unwrap().prefix());
+        s.evict(EvictionTarget {
+            pages: 0,
+            snapshots: 1,
+        });
+        let update = s.cache.advance_completed(Fence(0)).unwrap();
+        s.apply_completion(update);
+    }
+    let kept: Vec<_> = s.take_evictions().iter().map(|e| e.key).collect();
+    assert_eq!(kept, keys[2..]);
+    assert!(s.take_evictions_lost());
+    assert!(!s.take_evictions_lost());
+}
+
+#[test]
+fn lookups_by_key_only_return_ready_content() {
+    let mut s = scheduler(2, 16, 4);
+    let h = history(2);
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let pending = publish(&mut s, &h, Some(a), 128, &[1], 9);
+    let key = s.cache.checkpoint(a).unwrap().prefix();
+    let pending_key = s.cache.checkpoint(pending).unwrap().prefix();
+    assert_eq!(s.checkpoint_by_key(&key), Ok(a));
+    assert_eq!(
+        s.checkpoint_by_key(&pending_key),
+        Err(ExportRefusal::NotFound)
+    );
+}
+
+#[test]
+fn the_export_chain_is_trimmed_to_the_physical_start() {
+    let mut s = scheduler(2, 16, 4);
+    let h = history(4);
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let b = publish(&mut s, &h, Some(a), 192, &[1, 2], 0);
+    let c = publish(&mut s, &h, Some(b), 256, &[3], 0);
+    let keys: Vec<_> = [a, b, c]
+        .into_iter()
+        .map(|id| s.cache.checkpoint(id).unwrap().prefix())
+        .collect();
+    let shape = |chain: &ExportChain| {
+        (
+            chain.nodes.iter().map(|n| n.key).collect::<Vec<_>>(),
+            chain.skip_pages,
+        )
+    };
+    let all = s.export_chain(c, 0, true).unwrap();
+    assert_eq!(shape(&all), (keys.clone(), 0));
+    assert_eq!(all.nodes[1].key, keys[1]);
+    assert_eq!(all.nodes[1].pages, [PageId(1), PageId(2)]);
+    let slot = s.snapshot_slot(s.cache.checkpoint(c).unwrap().snapshot());
+    assert_eq!(all.row, Some(slot));
+    // Page 2 starts in the middle of b's record, and the row is optional.
+    let middle = s.export_chain(c, 130, false).unwrap();
+    assert_eq!(shape(&middle), (keys[1..].to_vec(), 1));
+    assert_eq!(middle.row, None);
+    assert_eq!(
+        shape(&s.export_chain(c, 192, true).unwrap()),
+        (keys[2..].to_vec(), 0)
+    );
+    // Starting at the endpoint leaves only its row, which must then be wanted.
+    let row_only = s.export_chain(c, 256, true).unwrap();
+    assert_eq!((row_only.nodes.len(), row_only.skip_pages), (1, 1));
+    assert!(s.export_chain(c, 256, false).is_none());
+    assert!(s.export_chain(c, 320, true).is_none());
+}
+
+#[test]
+fn a_checkpoint_that_holds_no_page_is_left_out_of_the_export_chain() {
+    let mut s = scheduler(2, 16, 4);
+    let h = history(4);
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    // Ends in the page `a` ended in, so it holds none.
+    let mut inside = PrefixHistory::new([9; 32]);
+    inside.append(&(0..70).collect::<Vec<_>>(), &[]).unwrap();
+    let hollow = publish(&mut s, &inside, Some(a), 70, &[], 0);
+    let c = publish(&mut s, &h, Some(hollow), 192, &[1, 2], 0);
+    let chain = s.export_chain(c, 0, true).unwrap();
+    assert_eq!(
+        chain.nodes.iter().map(|n| n.key).collect::<Vec<_>>(),
+        [h.key_at(64).unwrap(), h.key_at(192).unwrap()]
+    );
+    // The endpoint is kept even with no page of its own: its row is the claim.
+    let row_only = s.export_chain(hollow, 64, true).unwrap();
+    assert_eq!(row_only.nodes.len(), 1);
+    assert_eq!(row_only.nodes[0].key, inside.key_at(70).unwrap());
+}
+
+/// Builds the scarce-page tree used by the headroom tests: a chain `a` -> `b`
+/// and a sibling `c` of `b`, on a 6-page server with the rest of the pages free.
+fn branched() -> (RequestScheduler, [CheckpointId; 3]) {
+    let mut s = scheduler(2, 6, 4);
+    let mut long = PrefixHistory::new([9; 32]);
+    long.append(&(0..192).collect::<Vec<_>>(), &[]).unwrap();
+    let mut other = PrefixHistory::new([9; 32]);
+    other
+        .append(&(0..64).chain(500..628).collect::<Vec<_>>(), &[])
+        .unwrap();
+    let a = publish(&mut s, &long, None, 64, &[0], 0);
+    let b = publish(&mut s, &long, Some(a), 128, &[1], 0);
+    let c = publish(&mut s, &other, Some(a), 128, &[2], 0);
+    (s, [a, b, c])
+}
+
+fn next(pages: usize) -> NextAdmission {
+    // A non-growable request reserves ceil((prompt + new) / 64) pages.
+    NextAdmission {
+        prompt_tokens: pages * 64 - 1,
+        max_new_tokens: 1,
+        growable: false,
+    }
+}
+
+/// The oracle: really pin, then ask admission's own `ensure_resources`.
+fn admission_agrees(build: impl Fn() -> (RequestScheduler, CheckpointId), pages: usize) {
+    let (s, id) = build();
+    let predicted = s.export_fits(id, Some(next(pages)));
+    let (mut s, id) = build();
+    s.cache.pin(id).unwrap();
+    let actual = s.ensure_resources(pages, 1).is_ok();
+    assert_eq!(predicted, actual, "{pages} pages");
+}
+
+#[test]
+fn headroom_counts_siblings_that_stay_reclaimable_and_agrees_with_admission() {
+    // Three pages are free; the sibling's page is reclaimable, the chain's are not.
+    let build = || {
+        let (s, [_, b, _]) = branched();
+        (s, b)
+    };
+    let (s, b) = build();
+    assert!(s.export_fits(b, Some(next(4))));
+    assert!(!s.export_fits(b, Some(next(5))));
+    assert!(s.export_fits(b, None));
+    for pages in 1..=6 {
+        admission_agrees(build, pages);
+    }
+}
+
+#[test]
+fn headroom_gives_back_compactable_snapshots_but_not_pinned_ones() {
+    // The fourth snapshot id is taken too, so a restore ticket needs a reclaimed one.
+    let build = |pin_sibling: bool| {
+        move || {
+            let (mut s, [_, b, c]) = branched();
+            s.reserve_snapshot(0).unwrap();
+            if pin_sibling {
+                s.cache.pin(c).unwrap();
+            }
+            (s, b)
+        }
+    };
+    let (s, b) = build(false)();
+    assert_eq!(s.free_snapshot_count(), 0);
+    // The sibling leaf is reclaimed, which lets the root compact.
+    assert!(s.export_fits(b, Some(next(1))));
+    admission_agrees(build(false), 1);
+    // A running request on the sibling protects it and the root: no snapshot is left.
+    let (s, b) = build(true)();
+    assert!(!s.export_fits(b, Some(next(1))));
+    assert!(s.export_fits(b, None));
+    admission_agrees(build(true), 1);
+}
+
+#[test]
+fn headroom_honours_snapshot_aliases_and_agrees_with_admission() {
+    // Snapshot 0 and 1 overlap on pages 10..12, so releasing 0 frees only 8..10.
+    let build = || {
+        let mut s = scheduler(2, 16, 2);
+        s.share_snapshot_pages(&[8..12, 10..14]).unwrap();
+        let h = history(2);
+        let a = publish(&mut s, &h, None, 64, &[0], 0);
+        let b = publish(&mut s, &h, Some(a), 128, &[1], 0);
+        (s, b)
+    };
+    let (s, b) = build();
+    assert_eq!(s.free_page_count(), 8);
+    for pages in 6..=10 {
+        admission_agrees(build, pages);
+    }
+    assert!(s.export_fits(b, Some(next(8))));
+    assert!(!s.export_fits(b, Some(next(9))));
+}
+
+#[test]
+fn headroom_reserves_the_next_decode_step_of_running_requests() {
+    let build = |free: usize| {
+        let mut s = scheduler(2, 8, 4);
+        let mut spec = spec(60, 400);
+        spec.growable_output = true;
+        let handle = s.admit(spec).unwrap();
+        let request = s.request_mut(handle).unwrap();
+        request.phase = RequestPhase::Decode;
+        request.scheduled_consumed = 127;
+        let h = history(1);
+        let a = publish(&mut s, &h, None, 64, &[7], 0);
+        // The request reserved two pages; one more is needed for its next rounds.
+        let spare: Vec<_> = s.free_pages.iter().copied().collect();
+        for page in spare.into_iter().skip(free) {
+            s.free_pages.remove(&page);
+        }
+        (s, a)
+    };
+    let (s, a) = build(1);
+    assert!(s.export_fits(a, None));
+    let (s, a) = build(0);
+    assert!(!s.export_fits(a, None));
+}
+
+#[test]
+fn a_key_republished_under_a_new_checkpoint_id_can_be_pinned() {
+    let mut s = scheduler(2, 16, 4);
+    let h = history(1);
+    let old = publish(&mut s, &h, None, 64, &[0], 0);
+    let key = s.cache.checkpoint(old).unwrap().prefix();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    let current = publish(&mut s, &h, None, 64, &[0], 0);
+    assert_ne!(old, current);
+    assert_eq!(s.checkpoint_by_key(&key), Ok(current));
+    s.pin_checkpoint(current).unwrap();
+    assert!(s.export_chain(current, 0, true).is_some());
+    s.unpin_checkpoint(current).unwrap();
+}
+
+#[test]
+fn export_headroom_protects_anchor_guard_rows_and_their_alias_pages() {
+    let mut s = scheduler(2, 16, 3);
+    s.share_snapshot_pages(&[8..12, 10..14, 0..0]).unwrap();
+    let h = history(1);
+    let checkpoint = publish(&mut s, &h, None, 64, &[0], 0);
+    let mut request = spec(64, 1);
+    request.prompt.fill(999);
+    let handle = s.admit(request).unwrap();
+    assert!(s.export_fits(checkpoint, Some(next(8))));
+    let guard = s.reserve_snapshot(0).unwrap();
+    s.request_mut(handle).unwrap().anchor_guard = Some(guard);
+    assert!(!s.export_fits(checkpoint, Some(next(8))));
+    assert!(s.export_fits(checkpoint, Some(next(7))));
+    assert_eq!(s.request(handle).unwrap().anchor_guard, Some(guard));
+    assert!(!s.free_snapshots.contains(&guard));
+}
+
+#[test]
+fn compaction_into_unready_or_deferred_heir_preserves_lineage_for_later_publications() {
+    // (a) Unready child C absorbs offered B while keeping `heir: None` on the
+    // eviction notice; once C becomes ready, `compacted_ancestors(c)` reports B.
+    let h = history(4);
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    s.enable_evictions();
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let b = publish(&mut s, &h, Some(a), 128, &[1], 0);
+    s.record_publication(a);
+    s.record_publication(b);
+    let _ = s.take_publications();
+    let c = publish(&mut s, &h, Some(b), 192, &[2], 9);
+    s.cache.pin(a).unwrap();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let notices = s.take_evictions();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].key, h.key_at(128).unwrap());
+    assert_eq!(notices[0].heir, None);
+    assert_eq!(s.compacted_ancestors(c), [h.key_at(128).unwrap()]);
+    let update = s.cache.advance_completed(Fence(9)).unwrap();
+    s.apply_completion(update);
+    let pub_c = s.publication(c).unwrap();
+    assert_eq!(pub_c.ancestors, [h.key_at(64).unwrap()]);
+    assert_eq!(s.compacted_ancestors(c), [h.key_at(128).unwrap()]);
+
+    // (b) Deferred ready child C absorbs offered B (no offered descendant yet),
+    // and later offered grandchild D inherits B's compaction lineage through C.
+    let mut s2 = scheduler(2, 16, 4);
+    s2.enable_publications();
+    s2.enable_evictions();
+    let a2 = publish(&mut s2, &h, None, 64, &[0], 0);
+    let b2 = publish(&mut s2, &h, Some(a2), 128, &[1], 0);
+    let c2 = publish(&mut s2, &h, Some(b2), 192, &[2], 0);
+    s2.record_publication(a2);
+    s2.record_publication(b2);
+    let _ = s2.take_publications();
+    s2.cache.pin(a2).unwrap();
+    s2.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let notices2 = s2.take_evictions();
+    assert_eq!(notices2.len(), 1);
+    assert_eq!(notices2[0].key, h.key_at(128).unwrap());
+    assert_eq!(notices2[0].heir, None);
+
+    let d2 = publish(&mut s2, &h, Some(c2), 256, &[3], 0);
+    s2.record_publication(d2);
+    let pub_d2 = s2.publication(d2).unwrap();
+    assert_eq!(pub_d2.ancestors, [h.key_at(64).unwrap()]);
+    assert_eq!(s2.compacted_ancestors(d2), [h.key_at(128).unwrap()]);
+}
+
+/// Publishes a checkpoint with explicit `offloadable` flag.
+fn publish_with_offloadable(
+    s: &mut RequestScheduler,
+    history: &PrefixHistory,
+    parent: Option<CheckpointId>,
+    end: u64,
+    pages: &[u32],
+    ready_after: u64,
+    offloadable: bool,
+) -> CheckpointId {
+    let snapshot = s.reserve_snapshot(0).unwrap();
+    for page in pages {
+        assert!(s.free_pages.remove(&PageId(*page)));
+    }
+    let epoch = s.cache.new_use_epoch().unwrap();
+    s.cache
+        .publish_with_retention_cost_and_offloadable(
+            history,
+            &Publication {
+                parent,
+                consumed_tokens: end,
+                tail_pages: pages.iter().copied().map(PageId).collect(),
+                snapshot: StateSnapshot {
+                    id: snapshot,
+                    consumed_tokens: end,
+                },
+                ready_after: Fence(ready_after),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            true,
+            crate::cache::CheckpointCost::default(),
+            offloadable,
+        )
+        .unwrap()
+        .id()
+}
+
+#[test]
+fn compaction_into_gpu_only_branch_point_does_not_leak_heir_and_promotion_covers_ancestors() {
+    // (a) Offered Default parent T compacts into a GpuOnly (offloadable=false)
+    // branch point W with child_count > 1: W must NOT be offered or emitted in
+    // EvictedCheckpoint.heir.
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    s.enable_evictions();
+    let h1 = history(3);
+    let mut h2 = PrefixHistory::new([9; 32]);
+    h2.append(&(0..128).chain(500..564).collect::<Vec<_>>(), &[])
+        .unwrap();
+
+    let t = publish(&mut s, &h1, None, 64, &[0], 0);
+    s.record_publication(t);
+    let offered_t = s.take_publications();
+    assert_eq!(offered_t.len(), 1);
+
+    let w = publish_with_offloadable(&mut s, &h1, Some(t), 128, &[1], 0, false);
+    let _w1 = publish_with_offloadable(&mut s, &h1, Some(w), 192, &[2], 0, false);
+    let _w2 = publish_with_offloadable(&mut s, &h2, Some(w), 192, &[3], 0, false);
+    assert!(!s.cache.checkpoint(w).unwrap().offloadable());
+    assert!(s.take_publications().is_empty());
+
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert!(s.cache.checkpoint(t).is_err());
+    assert!(s.cache.checkpoint(w).is_ok());
+    assert!(
+        s.take_publications().is_empty(),
+        "GpuOnly branch point must not be offered on compaction"
+    );
+    assert_eq!(
+        s.take_evictions(),
+        [EvictedCheckpoint {
+            key: offered_t[0].key,
+            heir: None,
+        }],
+        "GpuOnly branch point must not leak via EvictedCheckpoint.heir"
+    );
+
+    // (b) Promoting a descendant in a multi-node GpuOnly chain (both via
+    // mark_offloadable and via Default publish) promotes every ancestor so
+    // later compaction into an interior branch point offers the heir and
+    // refreshes its offered Default children.
+    let mut s2 = scheduler(2, 16, 6);
+    s2.enable_publications();
+    s2.enable_evictions();
+    let h3 = history(4);
+    let mut h4 = PrefixHistory::new([9; 32]);
+    h4.append(&(0..128).chain(700..764).collect::<Vec<_>>(), &[])
+        .unwrap();
+
+    let root = publish(&mut s2, &h3, None, 64, &[0], 0);
+    s2.record_publication(root);
+    let offered_root = s2.take_publications();
+    assert_eq!(offered_root.len(), 1);
+
+    let g1 = publish_with_offloadable(&mut s2, &h3, Some(root), 128, &[1], 0, false);
+    let g2 = publish_with_offloadable(&mut s2, &h3, Some(g1), 192, &[2], 0, false);
+    assert!(!s2.cache.checkpoint(g1).unwrap().offloadable());
+    assert!(!s2.cache.checkpoint(g2).unwrap().offloadable());
+
+    // Default child published atop GpuOnly chain promotes g2 and g1 monotonically.
+    let c1 = publish_with_offloadable(&mut s2, &h3, Some(g2), 256, &[3], 0, true);
+    let c2 = publish_with_offloadable(&mut s2, &h4, Some(g1), 192, &[4], 0, true);
+    assert!(s2.cache.checkpoint(g1).unwrap().offloadable());
+    assert!(s2.cache.checkpoint(g2).unwrap().offloadable());
+    s2.record_publication(c1);
+    s2.record_publication(c2);
+    let _ = s2.take_publications();
+
+    // Compacting offered `root` into promoted branch point `g1` offers `g1` as
+    // heir and refreshes its offered children's parent pointers.
+    s2.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let heir = s2.publication(g1).unwrap();
+    let refreshed = s2.take_publications();
+    assert_eq!(refreshed[0], heir);
+    assert_eq!(
+        s2.take_evictions(),
+        [EvictedCheckpoint {
+            key: offered_root[0].key,
+            heir: Some(heir),
+        }]
+    );
+
+    // (c) mark_offloadable on a deep GpuOnly node also promotes its entire ancestor chain.
+    let mut s3 = scheduler(2, 16, 4);
+    let m1 = publish_with_offloadable(&mut s3, &h3, None, 64, &[0], 0, false);
+    let m2 = publish_with_offloadable(&mut s3, &h3, Some(m1), 128, &[1], 0, false);
+    assert!(!s3.cache.checkpoint(m1).unwrap().offloadable());
+    assert!(!s3.cache.checkpoint(m2).unwrap().offloadable());
+    s3.cache.mark_offloadable(m2).unwrap();
+    assert!(s3.cache.checkpoint(m1).unwrap().offloadable());
+    assert!(s3.cache.checkpoint(m2).unwrap().offloadable());
+}

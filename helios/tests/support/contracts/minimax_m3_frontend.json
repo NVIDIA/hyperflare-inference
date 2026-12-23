@@ -1,0 +1,40 @@
+{
+ "tools": {
+  "kind": 5,
+  "wrapping_newlines": 0,
+  "tag_separator": ""
+ },
+ "reasoning": {
+  "kind": 3,
+  "open": "<mm:think>",
+  "close": "</mm:think>",
+  "wrapping_newlines": 0,
+  "terminal_markers": []
+ },
+ "image_preparation": 9,
+ "image_layout": 9,
+ "position_dimensions": 0,
+ "rejected_tokens": [
+  200026
+ ],
+ "assistant_marker": "]~b]ai\n",
+ "message_end_markers": [
+  "[e~["
+ ],
+ "prefix_boundary": {
+  "roles": [
+   "system",
+   "developer"
+  ],
+  "append_role": "user",
+  "continue_final_message": true,
+  "minimum_messages": 0,
+  "required_start": "]~!b[",
+  "required_end": "",
+  "required_marker": "[e~["
+ },
+ "image_tokens": {
+  "feature_token": 200025,
+  "span": null
+ }
+}

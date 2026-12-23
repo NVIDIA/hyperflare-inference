@@ -1,0 +1,69 @@
+.TH FLARE 1 "Flare" "Flare" "User Commands"
+.SH NAME
+flare \- serve prepared model packages on NVIDIA GPUs
+.SH SYNOPSIS
+.B flare
+.RI [ COMMAND ] " [OPTIONS]"
+.SH DESCRIPTION
+Flare runs prepared CUDA graphs and provides an inference API.
+The executable also includes a host agent and Orbit cluster management.
+A compatible NVIDIA driver and a model package matching the GPU architecture
+and tensor-parallel size are required for serving.
+.SH COMMANDS
+.TP
+.B run
+Serve a local core, or download and serve a prepared core from Hugging Face.
+.TP
+.B plan
+Preview the deployment and GPU placement for a local or cached core on this
+host. Estimate concurrency and cache sizes without starting the server.
+Use \fB\-\-json\fR for machine-readable output.
+.TP
+.B download
+Download a prepared core from the hardware's Hugging Face revision.
+.TP
+.B inspect
+Summarize a core's metadata, with optional memory, graph, and frontend details.
+.TP
+.B doctor
+Check Linux host readiness for PCIe and DGX Spark tensor-parallel serving.
+.TP
+.B agent
+Run this host's agent, which pairs with controllers and supervises serving ranks,
+or install and manage the agent service.
+.TP
+.B orbit
+Control an orbit of agents from this machine, pairing hosts and managing
+multi-host serving groups.
+.TP
+.B trust
+Manage remembered publisher trust.
+.TP
+.B models
+List, inspect, and manage locally prepared models.
+.TP
+.B parallax
+Monitor live expert-movement and persistent-worker telemetry from a serving
+instance. Alias:
+.BR worker .
+.TP
+.B code
+Launch the built-in Linux coding agent interactive TUI (or run a single
+non-interactive turn via
+.BR "flare code exec" )
+against a local or mDNS-discovered Flare server supporting
+\fIflare.continuations.v1\fR. Requires Linux with unprivileged user namespaces
+and overlayfs.
+.SH OPTIONS
+.TP
+.B \-\-help
+Display command help. Each subcommand also accepts this option.
+.TP
+.B \-\-version
+Display the executable version. Use dpkg-query for the Debian package version.
+.SH FILES
+.I /usr/share/doc/flare-inference/README.Debian
+describes agent installation and upgrades.
+.SH SEE ALSO
+.BR dpkg-query (1),
+.BR systemctl (1)

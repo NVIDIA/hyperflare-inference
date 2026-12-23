@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Generation-scoped image features injected into causal text prefill."""
+
+from dataclasses import dataclass
+
+import torch
+
+
+@dataclass(frozen=True)
+class PrefillVisionInputs:
+    vision_token_indices: torch.Tensor
+    vision_feature_slot: torch.Tensor
+
+    @classmethod
+    def allocate(cls, tokens, device):
+        return cls(torch.full((tokens,), -1, dtype=torch.int32, device=device),
+                   torch.full((1,), -1, dtype=torch.int32, device=device))
+
+    def buffers(self):
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+class VisionState:
+    def __init__(
+        self,
+        inputs,
+        prefill,
+        requests,
+        *,
+        image_token=None,
+        video_token=None,
+        features,
+        hidden,
+        image_slots=None,
+    ):
+        self.inputs, self.prefill, self.requests = inputs, prefill, requests
+        self.image_token = image_token
+        self.video_token = video_token
+        self.vision_tokens = tuple(
+            dict.fromkeys(token for token in (image_token, video_token) if token is not None)
+        )
+        device = inputs.token_ids.device
+        from .capacity import image_capacity
+
+        self.feature_slot = prefill.vision_feature_slot
+        self.arena = torch.zeros((image_capacity(requests.capacity, image_slots), features, hidden),
+                                 dtype=torch.bfloat16, device=device)
+        self.generation = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
+        self.count = torch.zeros(requests.capacity, dtype=torch.int32, device=device)
+
+    def validate_prefill(self, tokens, lengths):
+        b = self.inputs
+        slot = b.row_slot_ids[:1].long().clamp(0, self.requests.capacity - 1)
+        index = self.prefill.vision_token_indices[:tokens.numel()]
+        live = torch.arange(tokens.numel(), device=tokens.device) < lengths[0]
+        visual = index >= 0
+        valid = (index == -1) | (visual & (index < self.count[slot]) & (index < self.arena.shape[1]))
+        # Use elementwise == / | accumulation rather than torch.isin so AOT graph capture succeeds.
+        if self.vision_tokens:
+            allowed = tokens == self.vision_tokens[0]
+            for token_id in self.vision_tokens[1:]:
+                allowed = allowed | (tokens == token_id)
+            valid &= ~visual | allowed
+        valid &= ~visual | (self.generation[slot] == b.row_generations[0])
+        valid &= ~visual | ((self.feature_slot >= 0) & (self.feature_slot < self.arena.shape[0]))
+        return (~live | valid).all()
+
+    def inject(self, metadata, embedding):
+        index = self.prefill.vision_token_indices[:embedding.shape[0]]
+        slot = self.feature_slot.long().clamp(0, self.arena.shape[0] - 1)
+        indices = index.long().clamp(0, self.arena.shape[1] - 1)
+        visual = (
+            (index >= 0)
+            & (index < self.arena.shape[1])
+            & (self.feature_slot >= 0)
+            & (self.feature_slot < self.arena.shape[0])
+        )
+        embedding.copy_(torch.where(visual[:, None], self.arena[slot, indices], embedding))

@@ -1,0 +1,194 @@
+name: Python CPU tests
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+      - 'pull-request/[0-9]+'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  RUST_TOOLCHAIN: 1.94.1
+  SCCACHE_VERSION: v0.22.0
+  UV_VERSION: "0.12.7"
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+      pr_number: ${{ steps.filter.outputs.pr_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect Python and extension changes
+        id: filter
+        shell: bash
+        run: |
+          pr_number=""
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            pr_number="${{ github.event.pull_request.number }}"
+          elif [[ "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
+            pr_number="${{ github.ref }}"
+            pr_number="${pr_number#refs/heads/pull-request/}"
+          fi
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -n "$pr_number" ]]; then
+            git fetch --no-tags origin main
+            changed="$(git diff --name-only origin/main...HEAD)"
+          else
+            before="${{ github.event.before }}"
+            if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            changed="$(git diff --name-only "$before" "${{ github.sha }}")"
+          fi
+          if printf '%s\n' "$changed" | grep -Eq '^(ignition|heliopause|helios|selene|eos|tests|scripts/(depends_on|setup_preparation)\.py|pyproject\.toml|\.github/workflows/python-cpu\.yml)(/|$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  resolve-depends-on:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve Depends-On PR references
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/depends_on.py resolve \
+            --repo "${{ github.repository }}" \
+            --pr-number "${{ needs.changes.outputs.pr_number || 0 }}" \
+            --output "${RUNNER_TEMP}/depends-on-plan.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depends-on-plan.json
+          retention-days: 1
+
+  pytest:
+    needs: [changes, resolve-depends-on]
+    if: needs.changes.outputs.run == 'true'
+    timeout-minutes: 60
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'linux-amd64-cpu16' }}
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ (!startsWith(github.ref, 'refs/heads/pull-request/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'READ_WRITE' || 'READ_ONLY' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up NVIDIA proxy cache
+        if: github.event_name != 'pull_request'
+        uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
+        continue-on-error: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup default "$RUST_TOOLCHAIN"
+          fi
+          rustc -vV
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server
+        run: sccache --stop-server >/dev/null 2>&1 || true
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get -o Acquire::Languages=none update
+          sudo apt-get install -y build-essential cmake ninja-build nasm pkg-config protobuf-compiler libssl-dev liburing-dev
+      - name: Sync preparation and test environment
+        env:
+          BUILD_NVEP: "0"
+          FLASHINFER_BUILD_NO_PIP: "1"
+        run: uv sync --extra prepare --extra test
+      - uses: actions/download-artifact@v4
+        with:
+          name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depends-on
+      - name: Apply Depends-On overrides (if any)
+        run: |
+          python3 scripts/depends_on.py apply \
+            --plan "${RUNNER_TEMP}/depends-on/depends-on-plan.json" \
+            --python .venv/bin/python \
+            --workdir "${RUNNER_TEMP}/depends-on-src"
+      - name: Run CPU pytest suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: .venv/bin/python -m pytest tests/ -q
+      - name: Test heliopause Rust library
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          LIBDIR="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+          LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            cargo test --locked --release --manifest-path heliopause/Cargo.toml --lib
+
+  depends-on-gate:
+    needs: [changes, resolve-depends-on]
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depends-on
+      - name: Enforce Depends-On merge gate
+        run: python3 scripts/depends_on.py gate --plan "${RUNNER_TEMP}/depends-on/depends-on-plan.json"

@@ -1,0 +1,494 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Preparation workspace and typed invocation-local scratch views."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from math import prod
+from weakref import finalize
+
+import torch
+
+
+def buffer_rows(values, name, rows):
+    """Reuse a named buffer's row prefix while its tensor identity is unchanged."""
+    value = values[name]
+    views = values.setdefault("row_views", {})
+    cached = views.get(name)
+    if cached is None or cached[0] is not value:
+        cached = (value, {})
+        views[name] = cached
+    if rows not in cached[1]:
+        cached[1][rows] = value[:rows]
+    return cached[1][rows]
+
+
+def scratch_views(backing, shapes):
+    """Partition scratch into disjoint tensors with independent storage descriptors.
+
+    Compilers can track each partition independently. Operations using the
+    unpartitioned backing must execute separately from operations using these views.
+    """
+    if backing.ndim != 1 or not backing.is_contiguous() or backing.storage_offset():
+        raise ValueError("scratch partitions require a contiguous one-dimensional backing")
+    offset, views = 0, []
+    for shape in shapes:
+        shape = tuple(shape)
+        if not shape or any(type(n) is not int or n <= 0 for n in shape):
+            raise ValueError("scratch partition dimensions must be positive integers")
+        offset = (offset + 255) // 256 * 256
+        end = offset + prod(shape) * backing.element_size()
+        if end > backing.nbytes:
+            raise ValueError("scratch partitions exceed their backing")
+        storage = backing.untyped_storage()[offset:end]
+        views.append(torch.empty(0, dtype=backing.dtype, device=backing.device).set_(storage, 0, shape))
+        offset = end
+    return tuple(views)
+
+
+def _validate_reserve_sms(value, name="reserve_sms"):
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+
+
+class ScratchArena:
+    """Share tuning workspace and retire declaration storage before compilation.
+
+    With ``overlap`` false, preparation creates no auxiliary stream and accepts
+    no concurrent plans. Serving forwards allocate their own temporary tensors.
+    """
+
+    def __init__(self, device, *, overlap=True, allocation_pool=None, min_reserve_sms=0):
+        if type(overlap) is not bool:
+            raise TypeError("overlap must be a boolean")
+        _validate_reserve_sms(min_reserve_sms, "min_reserve_sms")
+        self.tensor = torch.empty(0, dtype=torch.uint8, device=device)
+        self.allocation_pool = allocation_pool
+        self.overlap = overlap
+        self.frozen = False
+        self._released = False
+        self._finalizers = []
+        self._preparation_releases = []
+        self._parallel_plans = []
+        self._min_reserve_sms = min_reserve_sms
+        self._max_parallel_reserve_sms = 0
+        self._parallel_reserve_sms = {}
+        self._cooperative_plans = {}
+        self._auxiliary_stream = None
+        self._recorded_views = None
+        self._binding_views = None
+
+    @property
+    def device(self):
+        return self.tensor.device
+
+    @property
+    def nbytes(self):
+        return self.tensor.nbytes
+
+    @property
+    def auxiliary_stream(self):
+        self._require_active()
+        if not self.overlap:
+            raise RuntimeError("stream overlap is disabled; compose this branch on the main stream")
+        if self._auxiliary_stream is None:
+            from cuda.bindings import driver as cuda
+
+            # PyTorch's round-robin stream pool can alias a later capture stream.
+            # Highest stream priority lets small collective kernels preempt main-stream GEMMs.
+            with torch.cuda.device(self.device):
+                pstatus, _least, greatest = cuda.cuCtxGetStreamPriorityRange()
+                if pstatus == cuda.CUresult.CUDA_SUCCESS and greatest < 0:
+                    status, handle = cuda.cuStreamCreateWithPriority(
+                        cuda.CUstream_flags.CU_STREAM_NON_BLOCKING, greatest
+                    )
+                else:
+                    status, handle = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
+                if status != cuda.CUresult.CUDA_SUCCESS:
+                    raise RuntimeError(f"cannot create overlap stream: {status}")
+                stream = torch.cuda.ExternalStream(int(handle), device=self.device)
+            finalize(stream, cuda.cuStreamDestroy, handle).atexit = False
+            self._auxiliary_stream = stream
+        return self._auxiliary_stream
+
+    @property
+    def reserve_sms_floor(self) -> int:
+        """Minimum SMs cooperative kernels on this arena must leave unscheduled."""
+        if not self.overlap:
+            return 0
+        return max(self._min_reserve_sms, self._max_parallel_reserve_sms)
+
+    def require_reserve_sms(self, count: int) -> None:
+        """Raise the arena-wide cooperative SM reservation floor."""
+        _validate_reserve_sms(count)
+        if count == 0:
+            return
+        if not self.overlap:
+            raise RuntimeError("stream overlap is disabled; cooperative SM reservation requires overlap")
+        if self.frozen:
+            raise RuntimeError("scratch declarations are frozen")
+        for declared in self._cooperative_plans.values():
+            if declared < count:
+                raise ValueError(
+                    f"cooperative plan registered with reserve_sms={declared}, below required floor {count}"
+                )
+        self._min_reserve_sms = max(self._min_reserve_sms, count)
+
+    def resolve_reserve_sms(self, requested: int = 0) -> int:
+        """Return at least ``requested`` and any active overlap SM floor."""
+        _validate_reserve_sms(requested)
+        if not self.overlap:
+            return requested
+        return max(requested, self.reserve_sms_floor)
+
+    def register_cooperative_plan(self, plan, *, reserve_sms: int) -> None:
+        """Record a cooperative plan's reserved SM count and verify overlap floors."""
+        _validate_reserve_sms(reserve_sms)
+        if plan is None:
+            return
+        if self.frozen:
+            raise RuntimeError("scratch declarations are frozen")
+        key = id(plan)
+        if self.overlap:
+            required = max(self._min_reserve_sms, self._parallel_reserve_sms.get(key, 0))
+            if reserve_sms < required:
+                raise ValueError(
+                    f"cooperative plan requires reserve_sms >= {required} for active overlap, got {reserve_sms}"
+                )
+        prev = self._cooperative_plans.get(key)
+        # Keep the weakest-link headroom guaranteed across all cooperative ops sharing `plan`.
+        self._cooperative_plans[key] = reserve_sms if prev is None else min(prev, reserve_sms)
+
+    def register_parallel(self, *plans, reserve_sms: int = 0):
+        """Declare plans that need disjoint workspace during preparation."""
+        if not self.overlap:
+            raise RuntimeError("stream overlap is disabled; serial plans share scratch")
+        if self.frozen:
+            raise RuntimeError("scratch declarations are frozen")
+        if len(plans) < 2:
+            raise ValueError("parallel scratch requires at least two plans")
+        _validate_reserve_sms(reserve_sms)
+        if reserve_sms > 0:
+            for plan in plans:
+                declared = self._cooperative_plans.get(id(plan))
+                if declared is not None and declared < reserve_sms:
+                    raise ValueError(
+                        f"cooperative plan registered with reserve_sms={declared}, "
+                        f"but parallel overlap requires at least {reserve_sms} reserved SMs"
+                    )
+            for plan in plans:
+                key = id(plan)
+                self._parallel_reserve_sms[key] = max(self._parallel_reserve_sms.get(key, 0), reserve_sms)
+            self._max_parallel_reserve_sms = max(self._max_parallel_reserve_sms, reserve_sms)
+        self._parallel_plans.append(plans)
+
+    def parallel_nbytes(self, requirement):
+        sizes = {}
+        def aligned(plan):
+            key = id(plan)
+            if key not in sizes:
+                sizes[key] = (requirement(plan) + 255) // 256 * 256
+            return sizes[key]
+        return max((sum(aligned(plan) for plan in group)
+                    for group in self._parallel_plans), default=0)
+
+    def reserve(self, nbytes):
+        self._require_active()
+        if type(nbytes) is not int or nbytes < 0:
+            raise ValueError("scratch size must be a nonnegative integer")
+        if nbytes > self.nbytes:
+            if self.frozen:
+                raise RuntimeError(f"frozen scratch arena has {self.nbytes} bytes, requires {nbytes}")
+            with (nullcontext() if self.allocation_pool is None else
+                  torch.cuda.use_mem_pool(self.allocation_pool, device=self.device.index)):
+                self.tensor = torch.empty((nbytes + 255) // 256 * 256,
+                                          dtype=torch.uint8, device=self.device)
+        return self.tensor
+
+    def freeze(self):
+        self.frozen = True
+
+    def release_preparation(self):
+        """Retire finalized workspace before capture when all consumers use local scratch.
+
+        The caller must finish tuning and binding finalizers, synchronize their
+        work, and ensure no execution depends on this arena's storage. Existing
+        tensor views retain their own storage ownership; this method does not
+        inspect consumers or infer whether release is safe.
+        """
+        if self._released:
+            return
+        if not self.frozen or self._finalizers:
+            raise RuntimeError("scratch preparation release requires completed binding finalization")
+        for callback in self._preparation_releases:
+            callback()
+        self._preparation_releases.clear()
+        self.tensor = torch.empty(0, dtype=torch.uint8, device=self.device)
+        self._parallel_plans.clear()
+        self._parallel_reserve_sms.clear()
+        self._cooperative_plans.clear()
+        self._min_reserve_sms = 0
+        self._max_parallel_reserve_sms = 0
+        self._released = True
+
+    def register_preparation_release(self, callback):
+        """Release shared declaration owners after every binding has finalized."""
+        self._require_active()
+        if not callable(callback):
+            raise TypeError("preparation release must be callable")
+        self._preparation_releases.append(callback)
+
+    def _require_active(self):
+        if self._released:
+            raise RuntimeError("scratch preparation storage has been released")
+
+    def trim(self, nbytes, *, reallocate: bool = False):
+        self._require_active()
+        if type(nbytes) is not int or nbytes < 0:
+            raise ValueError("scratch size must be a nonnegative integer")
+        capacity = (nbytes + 255) // 256 * 256
+        if capacity > self.nbytes:
+            raise ValueError("selected scratch exceeds the reserved candidate capacity")
+        should_reallocate = capacity < self.nbytes or (
+            reallocate and capacity > 0 and self.allocation_pool is None
+        )
+        if should_reallocate:
+            if self.frozen:
+                raise RuntimeError("cannot trim a frozen scratch arena")
+            device = self.device
+            with (nullcontext() if self.allocation_pool is None else
+                  torch.cuda.use_mem_pool(self.allocation_pool, device=device.index)):
+                # Tuning has drained and scratch contents are disposable. Release
+                # our candidate owner before allocating the selected capacity;
+                # external views, if any, still retain their own valid storage.
+                self.tensor = torch.empty(0, dtype=torch.uint8, device=device)
+                self.tensor = torch.empty(capacity, dtype=torch.uint8, device=device)
+
+    def views(self, *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype]) -> tuple[torch.Tensor, ...]:
+        """Return disjoint views for simultaneous use within one serialized call.
+
+        Calls reuse the same offsets. Preparation must refresh retained views
+        after growth and freeze the arena before recording CUDA graph pointers.
+        """
+        if self._recorded_views is not None:
+            self._recorded_views.append(shapes_and_dtypes)
+        if self._binding_views is not None:
+            shapes_and_dtypes = next(self._binding_views)
+        sizes = []
+        for shape, dtype in shapes_and_dtypes:
+            if any(type(dim) is not int or dim < 0 for dim in shape):
+                raise ValueError("scratch dimensions must be nonnegative integers")
+            if not isinstance(dtype, torch.dtype):
+                raise TypeError("scratch dtype must be a torch dtype")
+            sizes.append(prod(shape) * dtype.itemsize)
+        storage = self.reserve(sum((size + 255) // 256 * 256 for size in sizes))
+        result, offset = [], 0
+        for (shape, dtype), size in zip(shapes_and_dtypes, sizes, strict=True):
+            result.append(storage.narrow(0, offset, size).view(dtype).reshape(shape))
+            offset += (size + 255) // 256 * 256
+        return tuple(result)
+
+    def register_finalizer(self, callback):
+        if self.frozen:
+            raise RuntimeError("scratch binding declarations are frozen")
+        if not callable(callback):
+            raise TypeError("scratch binding finalizer must be callable")
+        self._finalizers.append(callback)
+
+    def finalize(self, *, group=None):
+        """Bind scratch views and clear registered finalizers."""
+        self._require_active()
+        if group is None:
+            for callback in self._finalizers:
+                callback()
+        else:
+            import torch.distributed as dist
+
+            self._recorded_views = []
+            try:
+                for callback in self._finalizers:
+                    callback()
+                layouts = self._recorded_views
+            finally:
+                self._recorded_views = None
+            ranks = [None] * dist.get_world_size(group)
+            dist.all_gather_object(ranks, (self.nbytes, layouts), group=group)
+            shared = _shared_views([views for _, views in ranks])
+            required = max((sum((prod(shape) * dtype.itemsize + 255) // 256 * 256
+                                for shape, dtype in views) for views in shared), default=0)
+            before = self.tensor
+            self.reserve(max(required, *(size for size, _ in ranks)))
+            if shared != layouts or self.tensor is not before:
+                self._binding_views = iter(shared)
+                try:
+                    for callback in self._finalizers:
+                        callback()
+                finally:
+                    self._binding_views = None
+        self._finalizers.clear()
+
+
+def _shared_views(layouts):
+    """Give equivalent rank forwards identical scratch sizes and offsets."""
+    result = []
+    for calls in zip(*layouts, strict=True):
+        views = []
+        for specs in zip(*calls, strict=True):
+            shape, dtype = specs[0]
+            if any(spec != specs[0] for spec in specs[1:]):
+                if any(len(other) != 1 or kind != torch.uint8 for other, kind in specs):
+                    raise ValueError("tensor-parallel scratch layouts differ beyond byte-buffer capacity")
+                shape = (max(other[0] for other, _ in specs),)
+            views.append((shape, dtype))
+        result.append(tuple(views))
+    return result
+
+
+def scratch_storage(workspace, *, nbytes, device):
+    if type(nbytes) is not int or nbytes < 0:
+        raise ValueError("scratch size must be a nonnegative integer")
+    device = torch.device(device)
+    if isinstance(workspace, ScratchArena):
+        if workspace.device != device:
+            raise ValueError("scratch arena and operator must share a device")
+        return workspace.reserve(nbytes)
+    if workspace is None:
+        return torch.empty(nbytes, dtype=torch.uint8, device=device)
+    if not isinstance(workspace, torch.Tensor) or workspace.dtype != torch.uint8:
+        raise TypeError("planned scratch must be a uint8 tensor or ScratchArena")
+    if workspace.device != device or workspace.ndim != 1 or not workspace.is_contiguous():
+        raise ValueError("planned scratch requires contiguous one-dimensional storage on the operator device")
+    if workspace.nbytes < nbytes:
+        raise ValueError(f"planned scratch has {workspace.nbytes} bytes, requires {nbytes}")
+    return workspace
+
+
+def bind_scratch(layout, *, device, workspace=None):
+    """Bind contiguous operand prefixes from caller-owned, typed capacity buffers."""
+    if isinstance(workspace, GraphBuffers):
+        if workspace.pool.device != torch.device(device):
+            raise ValueError("graph scratch and operands must share a device")
+        return {name: workspace.zeros(shape, dtype) for name, (shape, dtype) in layout.items()}
+    if workspace is None:
+        return {name: torch.empty(shape, dtype=dtype, device=device)
+                for name, (shape, dtype) in layout.items()}
+    result = {}
+    for name, (shape, dtype) in layout.items():
+        tensor = workspace[name]
+        if tensor.dtype != dtype or tensor.device != torch.device(device) or not tensor.is_contiguous():
+            raise ValueError(f"scratch {name} requires contiguous {dtype} storage on {device}")
+        if tensor.numel() < prod(shape):
+            raise ValueError(f"scratch {name} has {tensor.numel()} elements, requires {prod(shape)}")
+        result[name] = tensor.view(-1)[:prod(shape)].view(shape)
+    return result
+
+
+def planned_scratch(specs, workspace=None):
+    specs = tuple(specs)
+    if isinstance(workspace, ScratchArena):
+        if not specs or any(spec.device != workspace.device for spec in specs):
+            raise ValueError("scratch specs must be nonempty and share the arena device")
+        views = workspace.views(*((spec.shape, spec.dtype) for spec in specs))
+        return views[0] if len(views) == 1 else views
+    if len(specs) != 1 or specs[0].dtype != torch.uint8 or len(specs[0].shape) != 1:
+        raise ValueError("operator scratch plan must expose one uint8 byte buffer")
+    spec, = specs
+    return scratch_storage(workspace, nbytes=spec.nbytes, device=spec.device)
+
+
+def prime_owners(workspace, *owners):
+    """Keep preparation storage without retaining disposable declaration views.
+
+    b12x retains priming owners until a plan is released. Functional execution
+    supplies invocation tensors; standalone calls retain their concrete owners.
+    """
+    return (workspace,) if isinstance(workspace, ScratchArena) else owners
+
+
+class GraphBufferPool:
+    """Chunks shared by private execution buffers with disjoint lifetimes.
+
+    A rank replays one captured graph at a time, so a buffer that each launch writes
+    before reading it need not outlive the launch. Every graph allocates through its
+    own `cursor()`: cursors fill available space in the same chunks, so different graphs
+    share memory while one graph's buffers stay disjoint. Graphs constructed largest
+    first leave later cursors within the chunks the first one created. Each dtype has
+    its own chunks because compiled graphs cannot reinterpret aliased inputs across
+    element sizes.
+
+    Sequential layers can take separate cursors from a dedicated pool when every
+    layer consumes and commits its intermediates before the following layer starts.
+    Values retained across layers or until speculative acceptance need separate storage.
+    """
+
+    def __init__(self, device, *, chunk_bytes=64 << 20, allocation_pool=None):
+        if type(chunk_bytes) is not int or chunk_bytes <= 0 or chunk_bytes % 256:
+            raise ValueError("graph buffer chunks must be a positive multiple of 256 bytes")
+        self.device, self.chunk_bytes = torch.device(device), chunk_bytes
+        self.allocation_pool = allocation_pool
+        self.chunks = {}
+
+    @property
+    def nbytes(self):
+        return sum(chunk.nbytes for chunks in self.chunks.values() for chunk in chunks)
+
+    def cursor(self):
+        return GraphBuffers(self)
+
+
+class GraphBuffers:
+    """One graph's disjoint views into a `GraphBufferPool`."""
+
+    def __init__(self, pool):
+        self.pool, self.positions = pool, {}
+
+    def fork(self):
+        """Allocate a sequential stage after the caller's live buffers.
+
+        Sibling cursors reuse storage. Each stage must consume its outputs before
+        another sibling starts; concurrent branches belong to the same cursor.
+        Join all siblings before allocating values that must coexist with them.
+        """
+        cursor = GraphBuffers(self.pool)
+        cursor.positions = {dtype: dict(offsets) for dtype, offsets in self.positions.items()}
+        return cursor
+
+    def join(self, *cursors):
+        """Reserve the union of stage extents without summing sequential lifetimes."""
+        if any(cursor.pool is not self.pool for cursor in cursors):
+            raise ValueError("graph buffer cursors must share a pool")
+        for cursor in cursors:
+            for dtype, offsets in cursor.positions.items():
+                target = self.positions.setdefault(dtype, {})
+                for index, offset in offsets.items():
+                    target[index] = max(target.get(index, 0), offset)
+
+    def zeros(self, shape, dtype):
+        return self._take(shape, dtype).zero_()
+
+    def full(self, shape, value, dtype):
+        return self._take(shape, dtype).fill_(value)
+
+    def _take(self, shape, dtype):
+        shape = (shape,) if isinstance(shape, int) else tuple(shape)
+        if any(type(dim) is not int or dim < 0 for dim in shape):
+            raise ValueError("graph buffer dimensions must be nonnegative integers")
+        count = prod(shape)
+        aligned = (count * dtype.itemsize + 255) // 256 * 256
+        chunks = self.pool.chunks.setdefault(dtype, [])
+        offsets = self.positions.setdefault(dtype, {})
+        for index, chunk in enumerate(chunks):
+            offset = offsets.get(index, 0)
+            if offset + aligned <= chunk.nbytes:
+                break
+        else:
+            index, offset = len(chunks), 0
+            with (nullcontext() if self.pool.allocation_pool is None else
+                  torch.cuda.use_mem_pool(self.pool.allocation_pool, device=self.pool.device.index)):
+                chunks.append(torch.empty(max(aligned, self.pool.chunk_bytes) // dtype.itemsize, dtype=dtype,
+                                          device=self.pool.device))
+        offsets[index] = offset + aligned
+        return chunks[index].narrow(0, offset // dtype.itemsize, count).view(shape)
