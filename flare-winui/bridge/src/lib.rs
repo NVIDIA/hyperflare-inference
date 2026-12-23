@@ -28,6 +28,11 @@ fn text(value: &str) -> FlareString {
         length: value.len(),
     }
 }
+/// Returns the release version, borrowed for the lifetime of the process.
+#[unsafe(no_mangle)]
+pub extern "C" fn flare_app_version() -> FlareString {
+    text(env!("CARGO_PKG_VERSION"))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

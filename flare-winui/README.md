@@ -47,6 +47,9 @@ preserves `--config PATH` and caller working directory. Versions extracted from
 other archives are not removed, and extraction never alters model cores,
 configuration, trust store, or desktop state.
 
+The sidebar footer shows the application version below the GPU details. Release
+builds use the stamped release version; development builds show `0.0.0`.
+
 ### Storage, discovery, updates, and recommendations
 
 Configuration defaults to `~/.config/flare/config.toml` and core storage to
