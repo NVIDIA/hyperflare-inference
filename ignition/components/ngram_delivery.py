@@ -101,7 +101,14 @@ def _ple_lookup_planes(
     scales: torch.Tensor | None,
     scale: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Validate and reinterpret staged PLE lookup planes for `mode`."""
+    """Validate and reinterpret staged PLE lookup planes for `mode`.
+
+    `scale` is the per-tensor global scale tensor for `fp8_e4m3_per_tensor` and
+    `nvfp4_group16`. For `exl3_ngram_4bit`, it is the GPU-resident FP16/BF16
+    `head_bias` tensor forwarded as `b12x.sequence.ple_embedding`'s
+    `weight_scale` argument while the wire `EngramTable.global_scale` remains 0.
+    `bf16` requires `scale` to be `None`.
+    """
     if mode == "bf16":
         if scales is not None or scale is not None:
             raise ValueError("bf16 PLE lookup does not accept scales or global scale")
