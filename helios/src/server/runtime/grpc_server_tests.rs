@@ -3388,7 +3388,9 @@ async fn grpc_ephemeral_abort_evicts_generated_tokens_and_diverged_first_append(
             );
         };
 
+        let mut held_incoming = Vec::new();
         while !worker_stop_bg.load(Ordering::Acquire) {
+            held_incoming.retain(|inc: &super::Incoming| !inc.cancelled.load(Ordering::Acquire));
             while let Ok(cmd) = admin_rx.try_recv() {
                 if let AdminCommand::EvictPrefixBranch {
                     histories,
@@ -3439,7 +3441,9 @@ async fn grpc_ephemeral_abort_evicts_generated_tokens_and_diverged_first_append(
                         &incoming.prompt.tokens,
                         effective_salt,
                     );
-                    if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                    if idx != 2
+                        && let Some(adm) = incoming.admission.lock().unwrap().take()
+                    {
                         let _ = adm.send(Ok(()));
                     }
                     match idx {
@@ -3480,12 +3484,9 @@ async fn grpc_ephemeral_abort_evicts_generated_tokens_and_diverged_first_append(
                         }
                         2 => {
                             // Publish prompt + long_gen_tokens and buffer all tokens in
-                            // incoming.events without sending Finished so the client can cancel
-                            // mid-stream after Started, exercising GenerationAbortGuard::drop's
-                            // try_recv() drain.
-                            if let Some(ft) = incoming.first_token.take() {
-                                let _ = ft.send(Ok(reused));
-                            }
+                            // incoming.events BEFORE releasing admission so the client's
+                            // CancelTurn after Started cannot outrun token buffering, and keep
+                            // incoming alive until cancelled so EOF does not pre-empt CancelTurn.
                             let mut full = incoming.prompt.tokens.clone();
                             full.extend_from_slice(&long_gen_tokens);
                             publish_for_prompt(
@@ -3498,8 +3499,18 @@ async fn grpc_ephemeral_abort_evicts_generated_tokens_and_diverged_first_append(
                             );
                             update_count(&cache);
                             for &tok in &long_gen_tokens {
-                                let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+                                incoming
+                                    .events
+                                    .try_send(GenerationEvent::Token(tok))
+                                    .expect("event buffer capacity must hold long_gen_tokens");
                             }
+                            if let Some(ft) = incoming.first_token.take() {
+                                let _ = ft.send(Ok(reused));
+                            }
+                            if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                                let _ = adm.send(Ok(()));
+                            }
+                            held_incoming.push(incoming);
                         }
                         3 => {
                             if let Some(ft) = incoming.first_token.take() {

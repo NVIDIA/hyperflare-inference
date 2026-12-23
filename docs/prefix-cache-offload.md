@@ -222,9 +222,10 @@ compaction heirs with refreshed descendant offers. Each checkpoint records an
   requests with `ephemeral_prefix_cache = true`) reads existing GPU VRAM and
   host/pool prefixes and publishes/reuses GPU VRAM checkpoints normally, but
   creates checkpoints with `offloadable = false` and suppresses host-offload
-  offers and reuse notifications. If a `Default` request later matches or
-  publishes over that shared prefix, the checkpoint promotes monotonically to
-  `offloadable = true` and becomes eligible for host-tier offload.
+  offers, reoffers, compaction-heir announcements, and reuse notifications. If a
+  `Default` request later matches or publishes over that shared prefix, the
+  checkpoint and its ancestor chain promote monotonically to `offloadable = true`
+  and become eligible for host-tier offload.
 - `PrefixCacheWritePolicy::NoStore` (HTTP `Cache-Control: no-store`,
   [API](api.md)) reads existing GPU VRAM prefixes without initiating host/pool
   inbound restores, publishing new GPU checkpoints, promoting shared checkpoint

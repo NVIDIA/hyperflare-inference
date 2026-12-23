@@ -571,12 +571,14 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
-    /// Promotes a checkpoint from GPU-only (`offloadable = false`) to
-    /// host-offloadable (`offloadable = true`). Promotion is monotone and never
-    /// demotes an already-offloadable shared prefix back to GPU-only.
+    /// Promotes a checkpoint and its ancestor chain from GPU-only
+    /// (`offloadable = false`) to host-offloadable (`offloadable = true`).
+    /// Promotion is monotone and never demotes an already-offloadable shared
+    /// prefix back to GPU-only.
     pub(crate) fn mark_offloadable(&mut self, id: CheckpointId) -> Result<()> {
-        self.checkpoint(id)?;
-        self.nodes.get_mut(&id).unwrap().offloadable = true;
+        for ancestor in self.chain(id)? {
+            self.nodes.get_mut(&ancestor).unwrap().offloadable = true;
+        }
         Ok(())
     }
 
@@ -693,7 +695,6 @@ impl PrefixCheckpointCache {
             let existing = self.nodes.get_mut(&id).unwrap();
             existing.role = existing.role.max(role);
             existing.prefill_ns = existing.prefill_ns.max(cost.prefill_ns);
-            existing.offloadable |= offloadable;
             if let Some(restore_ns) = cost.host_restore_ns {
                 existing.host_restore_ns = Some(
                     existing
@@ -702,6 +703,9 @@ impl PrefixCheckpointCache {
                 );
             }
             let ready = existing.ready;
+            if offloadable {
+                self.mark_offloadable(id)?;
+            }
             if record_existing_hit {
                 self.touch_hit(id, use_epoch)?;
             } else {
@@ -710,6 +714,9 @@ impl PrefixCheckpointCache {
             for ancestor in parent_chain {
                 let node = self.nodes.get_mut(&ancestor).unwrap();
                 node.last_use = node.last_use.max(proposal.ready_after);
+                if offloadable {
+                    node.offloadable = true;
+                }
             }
             return Ok(PublishResult::Existing { id, ready });
         }
@@ -762,6 +769,9 @@ impl PrefixCheckpointCache {
         for ancestor in parent_chain {
             let node = self.nodes.get_mut(&ancestor).unwrap();
             node.last_use = node.last_use.max(proposal.ready_after);
+            if offloadable {
+                node.offloadable = true;
+            }
         }
         self.prefixes.insert(prefix, id);
         self.count(&node);
@@ -1528,22 +1538,35 @@ impl PrefixCheckpointCache {
         if self.nodes.is_empty() || histories.is_empty() {
             return Ok(report);
         }
-        let mut children: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
         let mut in_branch: HashSet<CheckpointId> = HashSet::new();
         for node in self.nodes.values() {
-            if let Some(parent) = node.parent {
-                children.entry(parent).or_default().push(node.id);
-            }
             if node.prefix.consumed_tokens > retain_up_to_tokens
-                && histories
-                    .iter()
-                    .any(|history| history.key_at(node.prefix.consumed_tokens) == Some(node.prefix))
+                && histories.iter().any(|history| {
+                    node.prefix.consumed_tokens <= history.token_count()
+                        && history.bucket_at(node.prefix.consumed_tokens) == Some(node.bucket)
+                        && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
+                })
             {
                 in_branch.insert(node.id);
             }
         }
         if in_branch.is_empty() {
             return Ok(report);
+        }
+        let affected_parents: HashSet<CheckpointId> = in_branch
+            .iter()
+            .filter_map(|id| self.nodes.get(id).and_then(|node| node.parent))
+            .collect();
+        let mut children: HashMap<CheckpointId, Vec<CheckpointId>> =
+            HashMap::with_capacity(affected_parents.len());
+        if !affected_parents.is_empty() {
+            for node in self.nodes.values() {
+                if let Some(parent) = node.parent
+                    && affected_parents.contains(&parent)
+                {
+                    children.entry(parent).or_default().push(node.id);
+                }
+            }
         }
         let mut worklist: Vec<CheckpointId> = in_branch
             .iter()

@@ -553,6 +553,40 @@ fn common_prefix_len<'a>(
         .count()
 }
 
+/// Shared prefix length across both token IDs and ordered multimodal
+/// `ConditioningEvent` digests. Because `PrefixHistory` hashes conditioning
+/// events with `position < N` into boundary `N`, any differing event at
+/// position `p` caps the shared prefix at `p`.
+fn common_conditioned_prefix_len<'a>(
+    tokens_a: impl IntoIterator<Item = &'a u32>,
+    cond_a: &[crate::cache::ConditioningEvent],
+    tokens_b: impl IntoIterator<Item = &'a u32>,
+    cond_b: &[crate::cache::ConditioningEvent],
+) -> u64 {
+    let mut shared = common_prefix_len(tokens_a, tokens_b) as u64;
+    let mut ia = cond_a.iter().take_while(|e| e.position < shared);
+    let mut ib = cond_b.iter().take_while(|e| e.position < shared);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(a), Some(b)) => {
+                shared = shared.min(a.position.min(b.position));
+                break;
+            }
+            (Some(a), None) => {
+                shared = shared.min(a.position);
+                break;
+            }
+            (None, Some(b)) => {
+                shared = shared.min(b.position);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    shared
+}
+
 fn parent_has_assistant_reasoning(parent: &super::continuations::ContinuationRecord) -> bool {
     parent.messages.last().is_some_and(|msg| {
         msg.role == inference::Role::Assistant
@@ -711,8 +745,12 @@ async fn run_prefill_anchor(
         closed_prefix_boundary(next_prefix.as_deref(), rendered_tokens.len());
     if let Some(cleanup) = abort_cleanup.as_mut() {
         if let Some(parent_rec) = parent {
-            let shared =
-                common_prefix_len(rendered_tokens.as_slice(), record_tokens(parent_rec)) as u64;
+            let shared = common_conditioned_prefix_len(
+                rendered_tokens.as_slice(),
+                &conditioning,
+                record_tokens(parent_rec),
+                &parent_rec.conditioning,
+            );
             cleanup.retain_up_to_tokens = cleanup.retain_up_to_tokens.min(shared);
         }
         if let Ok(history) = build_continuation_prefix_history(
@@ -958,12 +996,23 @@ impl ContinuationService for ContinuationsGrpc {
                 self.state
                     .continuations
                     .get(&req.evict_stop_continuation_id)
-                    .map(|stop| common_prefix_len(record_tokens(&removed), record_tokens(&stop)) as u64)
+                    .map(|stop| {
+                        common_conditioned_prefix_len(
+                            record_tokens(&removed),
+                            &removed.conditioning,
+                            record_tokens(&stop),
+                            &stop.conditioning,
+                        )
+                    })
             } else if let Some(parent_id) = removed.parent_continuation_id.as_deref() {
-                self.state
-                    .continuations
-                    .get(parent_id)
-                    .map(|stop| common_prefix_len(record_tokens(&removed), record_tokens(&stop)) as u64)
+                self.state.continuations.get(parent_id).map(|stop| {
+                    common_conditioned_prefix_len(
+                        record_tokens(&removed),
+                        &removed.conditioning,
+                        record_tokens(&stop),
+                        &stop.conditioning,
+                    )
+                })
             } else {
                 Some(0)
             };
@@ -2615,5 +2664,50 @@ mod tests {
             "",
         );
         assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn common_conditioned_prefix_len_caps_at_first_differing_conditioning_event() {
+        use crate::cache::ConditioningEvent;
+
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let img_a = ConditioningEvent {
+            position: 3,
+            identity: [0xAA; 32],
+        };
+        let img_b = ConditioningEvent {
+            position: 3,
+            identity: [0xBB; 32],
+        };
+        let img_late = ConditioningEvent {
+            position: 6,
+            identity: [0xCC; 32],
+        };
+
+        // Identical tokens and events keep full shared length.
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a], &tokens, &[img_a]),
+            8
+        );
+        // Different conditioning digest at identical token position caps at that position.
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a], &tokens, &[img_b]),
+            3
+        );
+        // Missing/extra conditioning event at position p caps at p.
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a, img_late], &tokens, &[img_a]),
+            6
+        );
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a], &tokens, &[img_a, img_late]),
+            6
+        );
+        // Events at or beyond token divergence do not further shrink the prefix.
+        let tokens_short = [1u32, 2, 3, 4, 5, 99];
+        assert_eq!(
+            common_conditioned_prefix_len(&tokens, &[img_a, img_late], &tokens_short, &[img_a]),
+            5
+        );
     }
 }

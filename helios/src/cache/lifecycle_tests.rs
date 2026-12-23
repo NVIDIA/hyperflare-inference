@@ -1051,3 +1051,132 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
     assert!(after_fence.reusable.pages.contains(&PageId(3)));
     assert!(after_fence.reusable.pages.contains(&PageId(4)));
 }
+
+#[test]
+fn evict_branch_prefilters_non_aligned_checkpoints_by_bucket_and_handles_noop() {
+    let identity = [11u8; 32];
+    let mut cache = PrefixCheckpointCache::new(identity, 16, 16, 64).unwrap();
+
+    // Trunk at 64 tokens, plus non-64-aligned checkpoints on both a target branch
+    // (70 -> 140) and an unrelated branch (70 -> 140) with different bucket digests.
+    let trunk_tokens: Vec<u32> = (1..=64).collect();
+    let mut branch_tokens = trunk_tokens.clone();
+    branch_tokens.extend(1000..1076); // 140 tokens total
+    let mut other_tokens: Vec<u32> = (5000..5140).collect(); // 140 tokens, distinct root bucket
+
+    let mut branch_history = PrefixHistory::new(identity);
+    branch_history.append(&branch_tokens, &[]).unwrap();
+    let mut other_history = PrefixHistory::new(identity);
+    other_history.append(&other_tokens, &[]).unwrap();
+    other_tokens.clear();
+
+    let trunk = cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(1),
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    let b_mid = cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: Some(trunk),
+                consumed_tokens: 70,
+                tail_pages: Vec::new(),
+                snapshot: StateSnapshot {
+                    id: SnapshotId(2),
+                    consumed_tokens: 70,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            2,
+        )
+        .unwrap()
+        .id();
+    let b_leaf = cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: Some(b_mid),
+                consumed_tokens: 140,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(3),
+                    consumed_tokens: 140,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+
+    let o_mid = cache
+        .publish_with_retention(
+            &other_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 70,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(4),
+                    consumed_tokens: 70,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+    let o_leaf = cache
+        .publish_with_retention(
+            &other_history,
+            &Publication {
+                parent: Some(o_mid),
+                consumed_tokens: 140,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(5),
+                    consumed_tokens: 140,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            5,
+        )
+        .unwrap()
+        .id();
+
+    // Exact-prefix no-op: retain_up_to_tokens >= deepest token retires nothing.
+    let noop = cache
+        .evict_branch(std::slice::from_ref(&branch_history), 140)
+        .unwrap();
+    assert!(noop.retired.is_empty());
+
+    // Branch eviction retires non-aligned b_leaf (140) and b_mid (70) while
+    // preserving trunk (64) and unrelated non-aligned checkpoints o_mid/o_leaf.
+    let report = cache
+        .evict_branch(std::slice::from_ref(&branch_history), 64)
+        .unwrap();
+    assert_eq!(report.retired.len(), 2);
+    assert!(cache.checkpoint(trunk).is_ok());
+    assert!(cache.checkpoint(b_mid).is_err());
+    assert!(cache.checkpoint(b_leaf).is_err());
+    assert!(cache.checkpoint(o_mid).is_ok());
+    assert!(cache.checkpoint(o_leaf).is_ok());
+}

@@ -88,13 +88,20 @@ impl RequestScheduler {
                     if self.offered_publications.contains(&id) {
                         break;
                     }
-                    if self
+                    let Ok((ready, offloadable, child_count, key)) = self
                         .cache
                         .checkpoint(id)
-                        .is_ok_and(|node| node.ready() && node.child_count() > 1)
-                    {
+                        .map(|node| (node.ready(), node.offloadable(), node.child_count(), node.prefix()))
+                    else {
+                        heir = None;
+                        break;
+                    };
+                    if !offloadable {
+                        heir = None;
+                        break;
+                    }
+                    if ready && child_count > 1 {
                         self.record_publication(id);
-                        let key = self.cache.checkpoint(id).unwrap().prefix();
                         for child in &self.offered_publications {
                             if !self.publications.contains(child)
                                 && self
@@ -109,7 +116,10 @@ impl RequestScheduler {
                     heir = self.cache.single_child(id);
                 }
                 let heir = heir
-                    .filter(|heir| self.cache.checkpoint(*heir).is_ok_and(|node| node.ready()))
+                    .filter(|heir| {
+                        self.offered_publications.contains(heir)
+                            && self.cache.checkpoint(*heir).is_ok_and(|node| node.ready())
+                    })
                     .and_then(|heir| self.publication(heir));
                 // Bound queued notices when the store delays draining them.
                 if self.evictions.len() >= 2 * self.limits.snapshots as usize {

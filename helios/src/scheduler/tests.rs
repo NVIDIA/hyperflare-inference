@@ -6193,6 +6193,203 @@ fn cache_write_policy_promote_request_anchor_skips_no_store_and_preserves_anchor
 }
 
 #[test]
+fn cache_write_policy_gpu_only_suppresses_reoffer_on_default_boundary_and_anchor_promotion() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(4, 32, 8);
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&[77u32; 128], &[]).unwrap();
+
+    // Publish an already-offered Default Endpoint checkpoint at 64 tokens.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    let p1 = s.pop_free_page().unwrap();
+    let s1 = s.free_snapshots.pop_first().unwrap();
+    let default_endpoint_id = s
+        .cache
+        .publish_with_retention_and_cost(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![p1],
+                snapshot: StateSnapshot {
+                    id: s1,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            false,
+            crate::cache::CheckpointCost::default(),
+        )
+        .unwrap()
+        .id();
+    s.record_publication(default_endpoint_id);
+    assert_eq!(s.take_publications().len(), 1);
+
+    // 1. A GpuOnly prefill_only hit on the Default Endpoint checkpoint must NOT
+    //    promote Endpoint -> Anchor, set preserve_boundary, or emit a re-offer.
+    let mut gpu_only_prefill = spec(64, 0);
+    gpu_only_prefill.prompt = vec![77u32; 64];
+    gpu_only_prefill.prefill_only = true;
+    gpu_only_prefill.preserve_message_anchor = true;
+    gpu_only_prefill.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    let h_go_pf = s.admit(gpu_only_prefill).unwrap();
+    assert_eq!(
+        s.cache
+            .checkpoint(default_endpoint_id)
+            .unwrap()
+            .retention_rank()
+            .role,
+        RetentionRole::Endpoint,
+        "GpuOnly must not promote an existing Default Endpoint to Anchor"
+    );
+    assert!(
+        !s.cache
+            .checkpoint(default_endpoint_id)
+            .unwrap()
+            .preserves_boundary(),
+        "GpuOnly must not set preserve_boundary on an existing Default checkpoint"
+    );
+    assert!(
+        s.take_publications().is_empty(),
+        "GpuOnly prefill_only hit must not emit a host-offload re-offer"
+    );
+    s.cancel(h_go_pf).unwrap();
+
+    // 2. A GpuOnly request colliding with an existing Default checkpoint in
+    //    publish_boundary must NOT re-offer it to host storage.
+    let mut gpu_only_boundary = spec(128, 1);
+    gpu_only_boundary.prompt = vec![77u32; 128];
+    gpu_only_boundary.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    let h_go_b = s.admit(gpu_only_boundary).unwrap();
+    // Simulate a boundary capture landing on the already-existing 64-token Default checkpoint.
+    let cap_snap = s.free_snapshots.pop_first().unwrap();
+    let priv_page = s.free_pages.pop_first().unwrap();
+    let pinned_prefix = s.request(h_go_b).unwrap().prefix;
+    if let Some(prefix_id) = pinned_prefix {
+        s.cache.unpin(prefix_id).unwrap();
+    }
+    {
+        let req = s.request_mut(h_go_b).unwrap();
+        req.prefix = None;
+        req.prefix_tokens = 0;
+        req.prefix_snapshot = None;
+        req.shared_pages.clear();
+        req.private_pages.push(priv_page);
+        req.message_snapshot = Some(cap_snap);
+        req.boundary_capture = Some(BoundaryCapture {
+            kind: BoundaryKind::Message,
+            snapshot: cap_snap,
+            consumed_tokens: 64,
+            resume: RequestPhase::Decode,
+            role: RetentionRole::Message,
+        });
+    }
+    s.publish_boundary(h_go_b).unwrap();
+    assert!(
+        s.take_publications().is_empty(),
+        "GpuOnly publish_boundary on Existing Default checkpoint must not re-offer"
+    );
+    assert!(
+        !s.submitted_reoffer(default_endpoint_id, true),
+        "GpuOnly publish_boundary must not insert Existing Default checkpoint into pending_reoffers"
+    );
+    s.cancel(h_go_b).unwrap();
+
+    // 3. A subsequent Default request still observes < Anchor and emits the
+    //    Anchor re-offer for host offload.
+    let mut default_req = spec(128, 1);
+    default_req.prompt = vec![77u32; 128];
+    default_req.message_boundaries = vec![64];
+    default_req.preserve_message_anchor = true;
+    let h_def = s.admit(default_req).unwrap();
+    assert!(s.take_publications().is_empty());
+    s.promote_request_anchor(h_def).unwrap();
+    assert_eq!(
+        s.cache
+            .checkpoint(default_endpoint_id)
+            .unwrap()
+            .retention_rank()
+            .role,
+        RetentionRole::Anchor
+    );
+    assert!(
+        s.cache
+            .checkpoint(default_endpoint_id)
+            .unwrap()
+            .preserves_boundary()
+    );
+    let reoffers = s.take_publications();
+    assert_eq!(
+        reoffers.len(),
+        1,
+        "Default request must still emit Anchor re-offer after prior GpuOnly passes"
+    );
+    assert_eq!(reoffers[0].capture_role, flare_selene::CaptureRole::Anchor);
+    s.cancel(h_def).unwrap();
+
+    // 4. A GpuOnly request CAN still promote its own !offloadable VRAM Endpoint
+    //    checkpoint to Anchor without emitting any host-offload offer.
+    let mut go_history = crate::cache::PrefixHistory::new(s.identity);
+    go_history.append(&[99u32; 128], &[]).unwrap();
+    let epoch2 = s.cache.new_use_epoch().unwrap();
+    let p2 = s.pop_free_page().unwrap();
+    let s2 = s.free_snapshots.pop_first().unwrap();
+    let go_endpoint_id = s
+        .cache
+        .publish_with_retention_cost_and_offloadable(
+            &go_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![p2],
+                snapshot: StateSnapshot {
+                    id: s2,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch2,
+            false,
+            crate::cache::CheckpointCost::default(),
+            false,
+        )
+        .unwrap()
+        .id();
+    assert!(!s.cache.checkpoint(go_endpoint_id).unwrap().offloadable());
+    let mut gpu_only_own = spec(128, 1);
+    gpu_only_own.prompt = vec![99u32; 128];
+    gpu_only_own.message_boundaries = vec![64];
+    gpu_only_own.preserve_message_anchor = true;
+    gpu_only_own.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    let h_go_own = s.admit(gpu_only_own).unwrap();
+    s.promote_request_anchor(h_go_own).unwrap();
+    assert_eq!(
+        s.cache
+            .checkpoint(go_endpoint_id)
+            .unwrap()
+            .retention_rank()
+            .role,
+        RetentionRole::Anchor,
+        "GpuOnly must still promote its own !offloadable VRAM checkpoint to Anchor"
+    );
+    assert!(
+        s.cache
+            .checkpoint(go_endpoint_id)
+            .unwrap()
+            .preserves_boundary()
+    );
+    assert!(
+        s.take_publications().is_empty(),
+        "Promoting a !offloadable checkpoint must not emit any host-offload offer"
+    );
+    s.cancel(h_go_own).unwrap();
+}
+
+#[test]
 fn prefill_only_completes_with_zero_output_zero_age_price_and_publishes_anchor_for_full_reuse() {
     let mut s = scheduler(4, 32, 4);
     s.prefill_graphs(&[128, 256, 512]).unwrap();

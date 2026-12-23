@@ -5201,7 +5201,9 @@ impl RequestScheduler {
             self.stats.snapshot_publications += 1;
             self.bump_prefix_topology();
         } else {
-            if let PublishResult::Existing { id, ready: true } = result {
+            if allow_host_offload
+                && let PublishResult::Existing { id, ready: true } = result
+            {
                 self.reoffer_publication(id);
             }
             self.release_snapshot(capture.snapshot);
