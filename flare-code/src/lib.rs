@@ -329,6 +329,14 @@ pub enum AgentEvent {
         labels: Vec<String>,
         backend: String,
     },
+    /// One worker's model round entered or left its reasoning phase. Emitted once per transition,
+    /// never per reasoning delta, so a consumer of the NDJSON stream sees one record per phase
+    /// change.
+    WorkerThinking {
+        fork_id: String,
+        worker_index: u32,
+        active: bool,
+    },
     WorkerTurnCompleted {
         fork_id: String,
         worker_index: u32,
@@ -4108,6 +4116,11 @@ async fn run_single_worker(
             ctx.steer
                 .as_ref()
                 .map(|s| (s, worker_steer_cursor, ctx.worker_terminate_baseline)),
+            WorkerThinkingTarget {
+                event_tx: &ctx.event_tx,
+                fork_id: &ctx.fork_id,
+                worker_index: ctx.worker_index,
+            },
         )
         .await;
         continue_final_message.clear();
@@ -4931,6 +4944,44 @@ async fn run_single_worker(
     })
 }
 
+/// Where one worker's [`AgentEvent::WorkerThinking`] transitions are sent, and the worker identity
+/// the records carry.
+#[derive(Clone, Copy)]
+struct WorkerThinkingTarget<'a> {
+    event_tx: &'a mpsc::UnboundedSender<AgentEvent>,
+    fork_id: &'a str,
+    worker_index: u32,
+}
+
+/// Tracks whether a worker's model round sits in its reasoning phase and emits one
+/// [`AgentEvent::WorkerThinking`] per transition. The guard clears an active phase when dropped, so
+/// every exit from the round — completion, cancellation, steering, loop break, or error — leaves
+/// the worker's thinking indicator off.
+struct WorkerThinkingGuard<'a> {
+    target: WorkerThinkingTarget<'a>,
+    active: bool,
+}
+
+impl WorkerThinkingGuard<'_> {
+    fn set(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        let _ = self.target.event_tx.send(AgentEvent::WorkerThinking {
+            fork_id: self.target.fork_id.to_owned(),
+            worker_index: self.target.worker_index,
+            active,
+        });
+    }
+}
+
+impl Drop for WorkerThinkingGuard<'_> {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 enum WorkerTurnOutcome {
     Completed(SingleTurnCompleted),
     Cancelled,
@@ -4956,8 +5007,13 @@ async fn stream_worker_turn(
     reasoning_effort: Option<String>,
     cancel_rx: &watch::Receiver<bool>,
     steer: Option<(&SteerChannel, u64, u64)>,
+    thinking_target: WorkerThinkingTarget<'_>,
 ) -> Result<WorkerTurnOutcome, HarnessError> {
     let (tx, rx) = mpsc::channel::<SessionClientEvent>(8);
+    let mut thinking = WorkerThinkingGuard {
+        target: thinking_target,
+        active: false,
+    };
     let start = StartTurn {
         parent_continuation_id: parent_continuation_id.to_owned(),
         delta_messages,
@@ -5059,6 +5115,7 @@ async fn stream_worker_turn(
             }
             session_server_event::Event::ReasoningDelta(r) => {
                 reasoning.push_str(&r.text);
+                thinking.set(true);
                 if let Some(detection) = loop_guard.push_reasoning(&r.text) {
                     let _ = tx
                         .send(SessionClientEvent {
@@ -5073,6 +5130,7 @@ async fn stream_worker_turn(
             }
             session_server_event::Event::TextDelta(t) => {
                 text.push_str(&t.text);
+                thinking.set(false);
                 if let Some(detection) = loop_guard.push_text(&t.text) {
                     let _ = tx
                         .send(SessionClientEvent {
@@ -5087,6 +5145,7 @@ async fn stream_worker_turn(
                 }
             }
             session_server_event::Event::ToolCallDelta(tc) => {
+                thinking.set(false);
                 let entry = pending_calls.entry(tc.call_index).or_default();
                 if !tc.id.is_empty() {
                     entry.id = tc.id.clone();

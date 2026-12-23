@@ -8515,3 +8515,362 @@ async fn worker_threads_mark_ephemeral_and_evict_vram_up_to_parent_on_exit_and_f
 
     server_task.abort();
 }
+
+#[test]
+fn worker_thinking_guard_emits_one_record_per_transition_and_clears_on_drop() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    {
+        let mut thinking = WorkerThinkingGuard {
+            target: WorkerThinkingTarget {
+                event_tx: &event_tx,
+                fork_id: "fork-7",
+                worker_index: 2,
+            },
+            active: false,
+        };
+        // Repeated reasoning deltas inside one thinking phase emit nothing further.
+        thinking.set(true);
+        thinking.set(true);
+        thinking.set(true);
+        thinking.set(false);
+        thinking.set(false);
+        thinking.set(true);
+    }
+
+    let mut events = Vec::new();
+    while let Ok(ev) = event_rx.try_recv() {
+        events.push(ev);
+    }
+    assert_eq!(
+        events,
+        vec![
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 2,
+                active: true,
+            },
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 2,
+                active: false,
+            },
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 2,
+                active: true,
+            },
+            AgentEvent::WorkerThinking {
+                fork_id: "fork-7".into(),
+                worker_index: 2,
+                active: false,
+            },
+        ],
+        "one record per reasoning-phase transition plus the clear a drop emits"
+    );
+}
+
+#[tokio::test]
+async fn worker_thinking_events_track_each_reasoning_phase_transition() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        worker_round: usize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    /// Streams one worker round: a reasoning phase, then the single tool call that ends it.
+    fn send_worker_reasoning_turn(
+        tx: &mpsc::Sender<Result<SessionServerEvent, Status>>,
+        cont_id: &str,
+        reasoning: &[&str],
+        call: (&str, &str, String),
+        prompt_tokens: u64,
+    ) {
+        let _ = tx.try_send(Ok(SessionServerEvent {
+            sequence: 1,
+            event: Some(session_server_event::Event::Started(TurnStarted {
+                turn_id: format!("t-{cont_id}"),
+                prompt_tokens,
+                reused_tokens: prompt_tokens / 2,
+                speculative_grammar_active: true,
+                parent_prefix_tokens: prompt_tokens / 2,
+            })),
+        }));
+        let mut seq = 2u64;
+        for chunk in reasoning {
+            let _ = tx.try_send(Ok(SessionServerEvent {
+                sequence: seq,
+                event: Some(session_server_event::Event::ReasoningDelta(
+                    ReasoningDelta {
+                        text: (*chunk).to_owned(),
+                    },
+                )),
+            }));
+            seq += 1;
+        }
+        let _ = tx.try_send(Ok(SessionServerEvent {
+            sequence: seq,
+            event: Some(session_server_event::Event::ToolCallDelta(ToolCallDelta {
+                call_index: 0,
+                id: call.0.to_owned(),
+                name: call.1.to_owned(),
+                arguments_delta: String::new(),
+                completed: true,
+                arguments_json: call.2,
+            })),
+        }));
+        seq += 1;
+        let _ = tx.try_send(Ok(SessionServerEvent {
+            sequence: seq,
+            event: Some(session_server_event::Event::Completed(TurnCompleted {
+                continuation: Some(cont_info(cont_id, "", prompt_tokens + 20)),
+                finish_reason: "tool_calls".into(),
+                prompt_tokens,
+                reused_tokens: prompt_tokens / 2,
+                output_tokens: 20,
+                ttft_ms: 5,
+                elapsed_ms: 10,
+            })),
+        }));
+    }
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.get(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.delete(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!("the scenario runs no worker shell call")
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let tools = allowed_tools(&start);
+                    let parent = start.parent_continuation_id.clone();
+                    let mut st = state.lock().unwrap();
+                    if !st.store.get(&parent) {
+                        send_session_error(&tx, "not_found", "missing parent".to_owned());
+                        continue;
+                    }
+                    if tools.contains(&"scout") {
+                        let round = st.trunk_round;
+                        st.trunk_round += 1;
+                        let id = st.store.put("t");
+                        drop(st);
+                        if round == 0 {
+                            send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "exp-1",
+                                    "scout",
+                                    json!({"question": "Inspect the parser"}).to_string(),
+                                )],
+                                140,
+                            );
+                        } else {
+                            send_text_turn(&tx, &id, "Scout finished.", 180);
+                        }
+                    } else {
+                        let round = st.worker_round;
+                        st.worker_round += 1;
+                        let id = st.store.put("w");
+                        drop(st);
+                        if round == 0 {
+                            send_worker_reasoning_turn(
+                                &tx,
+                                &id,
+                                &["Checking lib.rs first.\n", "Reading the parser.\n"],
+                                ("r-1", "read", json!({"path": "lib.rs"}).to_string()),
+                                150,
+                            );
+                        } else {
+                            send_worker_reasoning_turn(
+                                &tx,
+                                &id,
+                                &["The parser is clean.\n"],
+                                (
+                                    "fin-0",
+                                    "finish",
+                                    json!({"success": true, "summary": "parser is clean", "pins": []})
+                                        .to_string(),
+                                ),
+                                170,
+                            );
+                        }
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(32),
+        trunk_round: 0,
+        worker_round: 0,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client).await.unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let mut events = Vec::new();
+    let res = session
+        .run_turn(
+            "Inspect the parser",
+            AnswerFormat::None,
+            cancel_rx,
+            |ev| events.push(ev),
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.text, "Scout finished.");
+
+    let scout_fork = events
+        .iter()
+        .find_map(|ev| match ev {
+            AgentEvent::ForkStarted {
+                fork_id,
+                kind: ForkKind::Scout,
+                ..
+            } => Some(fork_id.clone()),
+            _ => None,
+        })
+        .expect("the trunk started a scout fork");
+    let thinking: Vec<(String, u32, bool)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            AgentEvent::WorkerThinking {
+                fork_id,
+                worker_index,
+                active,
+            } => Some((fork_id.clone(), *worker_index, *active)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        thinking
+            .iter()
+            .map(|(fork_id, worker_index, active)| (fork_id == &scout_fork, *worker_index, *active))
+            .collect::<Vec<_>>(),
+        vec![
+            (true, 0, true),
+            (true, 0, false),
+            (true, 0, true),
+            (true, 0, false),
+        ],
+        "each worker round reports one reasoning start and one clear: {thinking:?}"
+    );
+
+    let position = |pred: &dyn Fn(&AgentEvent) -> bool| {
+        events
+            .iter()
+            .position(pred)
+            .expect("event present in the turn stream")
+    };
+    let first_thinking = position(&|ev| {
+        matches!(
+            ev,
+            AgentEvent::WorkerThinking {
+                worker_index: 0,
+                active: true,
+                ..
+            }
+        )
+    });
+    let tool_call_delta_clear = position(&|ev| {
+        matches!(
+            ev,
+            AgentEvent::WorkerThinking {
+                worker_index: 0,
+                active: false,
+                ..
+            }
+        )
+    });
+    let worker_tool_call = position(&|ev| {
+        matches!(
+            ev,
+            AgentEvent::WorkerToolCall { name, .. } if name == "read"
+        )
+    });
+    assert!(
+        first_thinking < tool_call_delta_clear && tool_call_delta_clear < worker_tool_call,
+        "the reasoning phase opens and closes before the worker invokes its tool: {events:#?}"
+    );
+
+    server_task.abort();
+}

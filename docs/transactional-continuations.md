@@ -279,7 +279,11 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   3+ concurrent tasks to stay simultaneously visible, with live `shell` output
   capped at `3` lines inside worker lanes so lane height stays steady across
   shell completions); 2 parallel tasks occupy twice the height of 1 task with
-  no duplicated fork badge or cross-task clipping. When settled, each lane
+  no duplicated fork badge or cross-task clipping. A worker's lane header, its
+  fork badge row, and the parent card of a folded single-worker fork show a
+  `Thinking…` spinner while that worker's model round is in its reasoning
+  phase, taken from the reasoning transitions the worker reports, so a worker
+  running a tool or awaiting a tool result shows none. When settled, each lane
   collapses to its four newest compact tool rows plus any older failed row and
   a single `… N earlier tool call(s)` marker. Recorded worker rows stay intact,
   so the bounds apply to rendering only. The TUI streams nested live worker
