@@ -336,7 +336,9 @@ pub(super) fn decode_with_locations(
                     && table.global_scale.to_bits() == 0 =>
             {
                 let width = table.embedding_width;
-                (width, 0, (2 + width / 2) as usize, None)
+                let row_bytes = usize::try_from(2 + u64::from(width / 2))
+                    .map_err(|_| invalid("EXL3_NGRAM_4BIT embedding row width overflow"))?;
+                (width, 0, row_bytes, None)
             }
             wire::engram_table::Encoding::Fp8E4m3E8m0 => {
                 return Err(invalid("invalid FP8 n-gram width or scale block"));

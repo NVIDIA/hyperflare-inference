@@ -31,6 +31,7 @@ class _FakeWait:
     [
         ("nvfp4_group16", 64, True, torch.float32, torch.uint8, True),
         ("fp8_e4m3_per_tensor", 128, False, torch.bfloat16, torch.float8_e4m3fn, False),
+        ("exl3_ngram_4bit", 82, False, torch.float16, torch.int16, False),
         ("bf16", 256, False, None, torch.bfloat16, False),
     ],
 )
@@ -107,7 +108,7 @@ def test_prepared_ple_lookup_views_and_fx_tracing(
     if mode == "nvfp4_group16":
         assert inv["weight_scale"].dtype == torch.float8_e4m3fn
         assert inv["weight_scale_2"] is table.scale
-    elif mode == "fp8_e4m3_per_tensor":
+    elif mode in ("fp8_e4m3_per_tensor", "exl3_ngram_4bit"):
         assert inv["weight_scale"] is table.scale
         assert inv["weight_scale_2"] is None
     else:
@@ -124,7 +125,7 @@ def test_prepared_ple_lookup_views_and_fx_tracing(
     if expect_scale_2:
         assert w_scale.dtype == torch.float8_e4m3fn
         assert w_scale_2 is table.scale
-    elif mode == "fp8_e4m3_per_tensor":
+    elif mode in ("fp8_e4m3_per_tensor", "exl3_ngram_4bit"):
         assert w_scale is table.scale
         assert w_scale_2 is None
     else:
