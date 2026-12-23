@@ -47,6 +47,9 @@ preserves `--config PATH` and caller working directory. Versions extracted from
 other archives are not removed, and extraction never alters model cores,
 configuration, trust store, or desktop state.
 
+The sidebar footer shows the application version below the GPU details. Release
+builds use the stamped release version; development builds show `0.0.0`.
+
 ### Storage, discovery, updates, and recommendations
 
 Configuration defaults to `~/.config/flare/config.toml` and core storage to
@@ -107,7 +110,7 @@ four desktop-specific rules:
 | Setting (`RuntimeSettings`) | Runtime behavior |
 | --- | --- |
 | Serving GPU (`gpu`) | Visible NVIDIA GPU index (default `0`), single-GPU cores only |
-| Serving memory (`memory_limit`) | Per-GPU occupied size (`30G`), free reserve (`-8G`), or total fraction (`0.8`); blank inherits config/core reserve |
+| Serving memory (`memory_limit`) | Automatic inherits configuration, then classifies RTX Spark (Windows integrated SM121) as `unified_shared` (50% of CUDA-visible total memory, automatic concurrency up to 4, bounded automatic KV growth). Other GPUs use available memory after reserves. Greedy (`greedy`) removes the 50% ceiling, retains reserves, and promotes automatic concurrency/KV policy to `unified_dedicated`. An occupied size (`30G`), free reserve (`-8G`), or total fraction (`0.8`) replaces both ceiling and reserves. |
 | Pool budgets (`pool_vram`, `pool_ram`) | Per-GPU `Capacity::DEVICE_POOL` and per-host pinned `AsyncTransfer` ceilings (`0`, `12G`, `-8G`, `0.25`); blank inherits config/automatic budget |
 | KV capacity (`kv_cache_limit`) | `context` (default), `memory`, `concurrency`, or a positive shared token count |
 | Concurrency (`max_concurrency`) | `1..=64` within prepared capacity; blank inherits config/core default |

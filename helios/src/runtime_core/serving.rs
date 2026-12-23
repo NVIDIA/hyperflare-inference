@@ -288,7 +288,7 @@ impl NativeResources {
             graphs,
             async_transfer_channels: execution.async_transfers.len(),
             queued_upload_module: self.modules.iter()
-                .find(|(name, _)| name == crate::queued_copy::MODULE_NAME)
+                .find(|(name, _)| crate::queued_copy::is_module_name(name))
                 .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
             video_outputs: Vec::new(),

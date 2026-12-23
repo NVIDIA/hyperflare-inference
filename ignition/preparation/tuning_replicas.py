@@ -170,8 +170,15 @@ def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options,
         torch.cuda.set_device(0)
         with CoreStorage(world=plan.world_size) as storage:
             try:
-                prepare(snapshot, plan, compile_forwards=False, retain_graphs=False, progress=None,
-                        core_storage=storage, **options)
+                from .prepared_weights import PreparedCoreSource
+
+                if isinstance(snapshot, PreparedCoreSource):
+                    with snapshot.open() as importer:
+                        prepare(importer, plan, compile_forwards=False, retain_graphs=False, progress=None,
+                                core_storage=storage, **options)
+                else:
+                    prepare(snapshot, plan, compile_forwards=False, retain_graphs=False, progress=None,
+                            core_storage=storage, **options)
             except TuningComplete:
                 torch.cuda.synchronize()
             else:
@@ -185,8 +192,10 @@ def prepare_recipe(prepare, snapshot, plan, **options):
     if options.get("ranks") is not None:
         raise ValueError("local tuning replicas cannot replace multi-host preparation")
     from .core_snapshot import _OPTIONS
+    from .prepared_weights import PreparedWeightImporter
     from .source_identity import current_source_roots
 
+    worker_snapshot = snapshot.source if isinstance(snapshot, PreparedWeightImporter) else snapshot
     extra_source_roots = current_source_roots()
     initial_options = _OPTIONS.get()
     replicas = len(plan.tuning_gpus) // plan.world_size
@@ -203,7 +212,7 @@ def prepare_recipe(prepare, snapshot, plan, **options):
                 gpus = plan.tuning_gpus[replica * plan.world_size:(replica + 1) * plan.world_size]
                 peer = dict(values, gpus=gpus, tuning_replica=replace(role, index=replica))
                 worker = context.Process(target=_replica,
-                    args=(os.getpid(), prepare, plan.recipe.name, snapshot, peer,
+                    args=(os.getpid(), prepare, plan.recipe.name, worker_snapshot, peer,
                           tuple(gpu.uuid for gpu in gpus),
                           {"kernel_cache": options.get("kernel_cache")},
                           extra_source_roots, initial_options), name=f"flare-tuning-{replica}")

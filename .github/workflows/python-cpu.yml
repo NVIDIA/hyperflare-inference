@@ -20,6 +20,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  SCCACHE_VERSION: v0.22.0
   UV_VERSION: "0.12.7"
 
 jobs:
@@ -97,6 +98,11 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     timeout-minutes: 60
     runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'linux-amd64-cpu16' }}
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ (!startsWith(github.ref, 'refs/heads/pull-request/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,6 +139,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server
+        run: sccache --stop-server >/dev/null 2>&1 || true
       - name: Install Linux build dependencies
         run: |
           sudo apt-get -o Acquire::Languages=none update

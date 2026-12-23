@@ -56,15 +56,31 @@ pub fn probe_listener_timeout(target_budget: usize) -> Duration {
 pub struct ResolvedPairTarget {
     pub address: String,
     pub expected_fingerprint: Option<String>,
+    pub resolved_via_mdns: bool,
+    pub discovered_name: Option<String>,
 }
 
 fn valid_fingerprint(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn sanitize_terminal(text: &str) -> String {
+fn is_unsafe_terminal_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+pub(crate) fn sanitize_terminal(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if is_unsafe_terminal_char(c) { ' ' } else { c })
         .collect()
 }
 
@@ -95,6 +111,8 @@ pub fn resolve_pair_target(
         return Ok(ResolvedPairTarget {
             address: with_port(trimmed),
             expected_fingerprint: None,
+            resolved_via_mdns: false,
+            discovered_name: None,
         });
     }
     for agent in &matches {
@@ -117,6 +135,8 @@ pub fn resolve_pair_target(
     Ok(ResolvedPairTarget {
         address: chosen.address.to_string(),
         expected_fingerprint: Some(chosen.fingerprint.clone()),
+        resolved_via_mdns: true,
+        discovered_name: Some(chosen.name.clone()),
     })
 }
 
@@ -1130,17 +1150,27 @@ pub struct EphemeralTokenFile {
 
 impl EphemeralTokenFile {
     pub fn create(parent_dir: &Path, token: &[u8]) -> Result<Self, Failure> {
+        Self::create_named(
+            parent_dir,
+            token,
+            "prepare-token",
+            "preparation checkpoint token",
+        )
+    }
+
+    pub fn create_named(
+        parent_dir: &Path,
+        token: &[u8],
+        prefix: &str,
+        label: &str,
+    ) -> Result<Self, Failure> {
         if token.len() != 32 {
-            return Err(format!(
-                "preparation checkpoint token must be 32 bytes, got {}",
-                token.len()
-            )
-            .into());
+            return Err(format!("{label} must be 32 bytes, got {}", token.len()).into());
         }
         fs::create_dir_all(parent_dir)?;
         fs::set_permissions(parent_dir, fs::Permissions::from_mode(0o700))?;
         let suffix = hex(&random(16)?);
-        let path = parent_dir.join(format!("prepare-token-{suffix}.key"));
+        let path = parent_dir.join(format!("{prefix}-{suffix}.key"));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1777,6 +1807,8 @@ mod tests {
         let hit = resolve_pair_target("SPARK-2", &agents).unwrap();
         assert_eq!(hit.address, "198.51.100.12:29901");
         assert_eq!(hit.expected_fingerprint.as_deref(), Some(fp2.as_str()));
+        assert!(hit.resolved_via_mdns);
+        assert_eq!(hit.discovered_name.as_deref(), Some("spark-2"));
 
         // Missing or malformed fingerprint on a matched mDNS name must be rejected.
         let missing_fp = vec![sample_agent("no-fp", "198.51.100.15:29900", "", false)];
@@ -1793,15 +1825,19 @@ mod tests {
         let explicit_ip = resolve_pair_target("10.0.0.5", &agents).unwrap();
         assert_eq!(explicit_ip.address, "10.0.0.5:29900");
         assert!(explicit_ip.expected_fingerprint.is_none());
+        assert!(!explicit_ip.resolved_via_mdns);
+        assert!(explicit_ip.discovered_name.is_none());
 
         let explicit_port = resolve_pair_target("spark-1:30000", &agents).unwrap();
         assert_eq!(explicit_port.address, "spark-1:30000");
         assert!(explicit_port.expected_fingerprint.is_none());
+        assert!(!explicit_port.resolved_via_mdns);
 
         // Unknown hostname falls back to direct hostname:29900 (multicast-blocked LAN).
         let fallback = resolve_pair_target("spark-3", &agents).unwrap();
         assert_eq!(fallback.address, "spark-3:29900");
         assert!(fallback.expected_fingerprint.is_none());
+        assert!(!fallback.resolved_via_mdns);
 
         // Ambiguous advertised name with distinct fingerprints is rejected.
         let conflict = vec![
@@ -1810,12 +1846,21 @@ mod tests {
         ];
         assert!(resolve_pair_target("dup", &conflict).is_err());
 
-        // Control characters in untrusted mDNS fields are sanitized before terminal display.
-        let mut dirty = sample_agent("spark\x1b[31m", "198.51.100.11:29900", &fp1, false);
-        dirty.gpu = "GPU\x07\n".into();
+        // Control and Unicode BiDi/line-separator characters are sanitized before terminal display.
+        let mut dirty = sample_agent(
+            "spark\x1b[31m\u{202e}\u{2066}\u{200f}\u{061c}\u{2028}",
+            "198.51.100.11:29900",
+            &fp1,
+            false,
+        );
+        dirty.gpu = "GPU\x07\u{2029}\n".into();
         let table = format_discovered_agents(&[dirty]);
-        assert!(!table.contains('\x1b'));
-        assert!(!table.contains('\x07'));
+        for bad in [
+            '\x1b', '\x07', '\u{061C}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}', '\u{202E}',
+            '\u{2066}',
+        ] {
+            assert!(!table.contains(bad), "unsanitized character {bad:?}");
+        }
     }
 
     pub(crate) fn dual_rail_ring() -> ([String; 4], [Vec<u8>; 4]) {

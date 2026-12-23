@@ -22,24 +22,28 @@ use super::abi::{
     ROCE_ABI_VERSION_V14, ROCE_BLOB_BYTES, ROCE_CTRL_BYTES, ROCE_CTRL_BYTES_V14,
     ROCE_CTRL_BYTES_V15, ROCE_FLAG_STRIDE, ROCE_MAX_CHUNKS, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS,
     RingDescriptor, RingMailbox, RoceBlob, RoceLayout, RoceSeqAbi, credit_phases,
-    ring_inbox_offset, ring_slot, roce_layout_for_abi,
+    ring_bytes, ring_inbox_offset, ring_outgoing_offset, ring_slot, roce_layout_for_abi,
 };
 use super::engine::{IdleProbe, RoceProxy, park_slice_for};
 use super::verbs::{
-    CreatedQp, HcaPortInfo, IBV_WC_SUCCESS, QpConnectParams, RdmaWriteOp, RegisteredMr,
-    VerbsBackend, WorkCompletion,
+    CreatedQp, HcaPortInfo, IBV_ACCESS_LOCAL_WRITE, IBV_ACCESS_REMOTE_WRITE, IBV_WC_SUCCESS,
+    QpConnectParams, RdmaWriteOp, RegisteredMr, VerbsBackend, WorkCompletion,
 };
 
 #[derive(Clone)]
 struct MockMrEntry {
     addr: usize,
     len: usize,
+    access: std::ffi::c_int,
     is_region: bool,
 }
 
 struct MockQpState {
     cq_id: usize,
     dest_qp_num: u32,
+    local_psn: u32,
+    remote_psn: u32,
+    dgid: [u8; 16],
 }
 
 struct MockCompletion {
@@ -52,7 +56,7 @@ struct MockCompletion {
 struct MockFabricInner {
     next_id: usize,
     mrs_by_rkey: HashMap<u32, MockMrEntry>,
-    region_addrs: HashSet<usize>,
+    region_ranges: Vec<(usize, usize)>,
     reg_mr_calls: usize,
     fail_reg_mr_on_call: Option<usize>,
     dereg_mr_calls: usize,
@@ -90,7 +94,7 @@ impl MockVerbs {
             inner: Arc::new(Mutex::new(MockFabricInner {
                 next_id: 1,
                 mrs_by_rkey: HashMap::new(),
-                region_addrs: HashSet::new(),
+                region_ranges: Vec::new(),
                 reg_mr_calls: 0,
                 fail_reg_mr_on_call: None,
                 dereg_mr_calls: 0,
@@ -117,8 +121,8 @@ impl MockVerbs {
         }
     }
 
-    fn register_region_addr(&self, addr: usize) {
-        self.inner.lock().unwrap().region_addrs.insert(addr);
+    fn register_region_range(&self, addr: usize, len: usize) {
+        self.inner.lock().unwrap().region_ranges.push((addr, addr + len));
     }
 
     fn set_granted_max_inline(&self, max_inline: u32) {
@@ -202,6 +206,30 @@ impl MockVerbs {
         self.inner.lock().unwrap().total_posted_ops
     }
 
+    fn mr_entry(&self, rkey: u32) -> Option<MockMrEntry> {
+        self.inner.lock().unwrap().mrs_by_rkey.get(&rkey).cloned()
+    }
+
+    fn mr_entries(&self) -> Vec<(u32, MockMrEntry)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .mrs_by_rkey
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect()
+    }
+
+    fn connected_qps(&self) -> Vec<(usize, u32, u32, u32)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .qps
+            .iter()
+            .map(|(&qp_id, q)| (qp_id, q.dest_qp_num, q.local_psn, q.remote_psn))
+            .collect()
+    }
+
     fn zero_byte_signaled_writes(&self) -> usize {
         self.inner.lock().unwrap().zero_byte_signaled_writes
     }
@@ -242,6 +270,7 @@ impl VerbsBackend for MockVerbs {
         _hca: Self::HcaHandle,
         addr: *mut u8,
         len: usize,
+        access: std::ffi::c_int,
     ) -> Result<RegisteredMr<Self::MrHandle>, String> {
         let mut g = self.inner.lock().unwrap();
         g.reg_mr_calls += 1;
@@ -250,12 +279,17 @@ impl VerbsBackend for MockVerbs {
         }
         let key = g.next_id as u32;
         g.next_id += 1;
-        let is_region = g.region_addrs.contains(&(addr as usize));
+        let addr_usize = addr as usize;
+        let is_region = g
+            .region_ranges
+            .iter()
+            .any(|&(lo, hi)| addr_usize >= lo && addr_usize < hi);
         g.mrs_by_rkey.insert(
             key,
             MockMrEntry {
                 addr: addr as usize,
                 len,
+                access,
                 is_region,
             },
         );
@@ -299,6 +333,9 @@ impl VerbsBackend for MockVerbs {
             MockQpState {
                 cq_id: cq,
                 dest_qp_num: 0,
+                local_psn: 0,
+                remote_psn: 0,
+                dgid: [0; 16],
             },
         );
         g.qp_hca.insert(id, hca);
@@ -314,6 +351,9 @@ impl VerbsBackend for MockVerbs {
         let mut g = self.inner.lock().unwrap();
         let entry = g.qps.get_mut(&qp).ok_or_else(|| "unknown mock QP".to_string())?;
         entry.dest_qp_num = params.dest_qp_num;
+        entry.local_psn = params.local_psn;
+        entry.remote_psn = params.remote_psn;
+        entry.dgid = params.dgid;
         Ok(())
     }
 
@@ -340,10 +380,20 @@ impl VerbsBackend for MockVerbs {
 
         for op in ops {
             let mr = g.mrs_by_rkey.get(&op.rkey).ok_or(libc::EFAULT)?.clone();
+            if (mr.access & IBV_ACCESS_REMOTE_WRITE) == 0 {
+                return Err(libc::EACCES);
+            }
             let remote = op.remote_addr as usize;
             let len = op.length as usize;
             if remote < mr.addr || remote + len > mr.addr + mr.len {
                 return Err(libc::EFAULT);
+            }
+            if !op.inline && op.lkey != 0 && len > 0 {
+                let lmr = g.mrs_by_rkey.get(&op.lkey).ok_or(libc::EFAULT)?;
+                let local = op.local_addr as usize;
+                if local < lmr.addr || local + len > lmr.addr + lmr.len {
+                    return Err(libc::EFAULT);
+                }
             }
             if mr.is_region && op.inline && op.lkey == 0 {
                 if len == 4 {
@@ -627,7 +677,7 @@ impl MockCluster {
         let mut proxies = Vec::with_capacity(world);
         for r in 0..world {
             fabric.set_current_rank(r);
-            fabric.register_region_addr(regions[r].as_ptr() as usize);
+            fabric.register_region_range(regions[r].as_ptr() as usize, layout.total_bytes as usize);
             let proxy = unsafe {
                 RoceProxy::create_with_backend_and_abi(
                     fabric.clone(),
@@ -787,7 +837,7 @@ fn layout_and_blob_constants_match_abi_14_and_15() {
     assert_eq!(ROCE_CTRL_BYTES_V14, 4096);
     assert_eq!(ROCE_CTRL_BYTES_V15, 8192);
     assert_eq!(ROCE_CTRL_BYTES, 8192);
-    assert_eq!(ROCE_BLOB_BYTES, 1176);
+    assert_eq!(ROCE_BLOB_BYTES, 2232);
 
     for abi in [9, 10, 11, 14] {
         let resolved = RoceSeqAbi::from_core_abi(abi).unwrap();
@@ -1320,28 +1370,29 @@ fn enable_ring_partial_reg_mr_failure_deregisters_before_free() {
         )
     }
     .unwrap();
-    // Main region registered on both HCAs (2 reg_mr calls).
-    assert_eq!(fabric.active_mr_count(), 2);
+    // Main region registers 3 MRs per HCA (local, recv, credit; no tail when pipe/varlen are 0).
+    assert_eq!(fabric.active_mr_count(), 6);
     assert_eq!(fabric.dereg_mr_calls(), 0);
 
-    // Fail the 4th reg_mr call (HCA 1 during enable_ring) after HCA 0 succeeds (3rd call).
-    fabric.set_fail_reg_mr_on_call(Some(4));
+    // Fail the 10th reg_mr call (HCA 1's ring remote MR during enable_ring) after HCA 0's
+    // two ring MRs (calls 7, 8) and HCA 1's ring local MR (call 9) succeed.
+    fabric.set_fail_reg_mr_on_call(Some(10));
     let err = proxy.enable_ring().unwrap_err();
     assert!(err.contains("register ring mailboxes"), "{err}");
-    // HCA 0's ring MR must have been deregistered immediately before returning Err.
-    assert_eq!(fabric.active_mr_count(), 2);
-    assert_eq!(fabric.dereg_mr_calls(), 1);
+    // All 3 partial ring MRs must have been deregistered immediately before returning Err.
+    assert_eq!(fabric.active_mr_count(), 6);
+    assert_eq!(fabric.dereg_mr_calls(), 3);
 
     // Clear fault injection and verify retry with enable_ring_open succeeds atomically
     // and sets the open-ring endpoint peer count (1 for rank 0 of 4) without leaking MRs.
     fabric.set_fail_reg_mr_on_call(None);
     proxy.enable_ring_open().unwrap();
-    assert_eq!(fabric.active_mr_count(), 4);
+    assert_eq!(fabric.active_mr_count(), 10);
     assert_eq!(proxy.stat(4), 1);
 
     drop(proxy);
     assert_eq!(fabric.active_mr_count(), 0);
-    assert_eq!(fabric.dereg_mr_calls(), 5);
+    assert_eq!(fabric.dereg_mr_calls(), 13);
 }
 
 #[test]
@@ -2466,6 +2517,480 @@ fn idle_park_gating_parks_only_mesh_transports_on_wfxt_cores() {
     assert_eq!(park_slice_for(true, false, false, 1_000_000_000), 0);
     assert_eq!(park_slice_for(false, false, true, 1_000_000_000), 0);
     assert_eq!(park_slice_for(true, true, true, 1_000_000_000), 0);
+}
+
+#[test]
+fn mr_isolation_excludes_send_ctrl_header_and_ring_outgoing_from_remote_write() {
+    let cases = [
+        (RoceSeqAbi::V15U64, 8192u64, 4096u64),
+        (RoceSeqAbi::V15U64, 0u64, 4096u64),
+        (RoceSeqAbi::V15U64, 0u64, 0u64),
+        (RoceSeqAbi::V14U32, 8192u64, 4096u64),
+        (RoceSeqAbi::V14U32, 0u64, 0u64),
+    ];
+    for (seq_abi, pipe_bytes, varlen_bytes) in cases {
+        let layout = roce_layout_for_abi(seq_abi, 4, 4096, pipe_bytes, varlen_bytes).unwrap();
+        let fabric = MockVerbs::new(false);
+        let mut region = AlignedRegion::new_zeroed(layout.total_bytes as usize);
+        let base = region.as_ptr() as usize;
+        let hca_names = ["mlx5_0"];
+        let gids = [3i32];
+
+        let proxy = unsafe {
+            RoceProxy::create_with_backend_and_abi(
+                fabric.clone(),
+                seq_abi,
+                4,
+                0,
+                &hca_names,
+                &gids,
+                0,
+                2,
+                region.as_mut_ptr(),
+                layout.total_bytes,
+                4096,
+                pipe_bytes,
+                varlen_bytes,
+            )
+        }
+        .unwrap();
+        proxy.enable_ring().unwrap();
+
+        let blob = RoceBlob::from_bytes(&proxy.local_blob().unwrap()).unwrap();
+        let recv_mr = fabric.mr_entry(blob.rkey[0]).expect("exported recv rkey");
+        let credit_mr = fabric
+            .mr_entry(blob.credit_rkey[0])
+            .expect("exported credit rkey");
+        let ring_mr = fabric
+            .mr_entry(blob.ring_rkey[0])
+            .expect("exported ring rkey");
+
+        let (credit_off, ctrl_bytes) = match seq_abi {
+            RoceSeqAbi::V14U32 => (CTRL_CREDIT * 4, ROCE_CTRL_BYTES_V14 as usize),
+            RoceSeqAbi::V15U64 => (CTRL15_CREDIT, ROCE_CTRL_BYTES_V15 as usize),
+        };
+        let credit_start = base + layout.ctrl_off as usize + credit_off;
+        let credit_end = base + layout.ctrl_off as usize + ctrl_bytes;
+        let ring_base = blob.ring_addr as usize;
+        let ring_remote_end = ring_base + ring_outgoing_offset(4, 0);
+        let ring_total_end = ring_base + ring_bytes(4);
+
+        // Every exported rkey carries REMOTE_WRITE and covers only its assigned remote-writable range.
+        assert_eq!(recv_mr.access, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        assert_eq!((recv_mr.addr, recv_mr.len), (base, layout.send_off as usize));
+        assert_eq!(credit_mr.access, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        assert_eq!(
+            (credit_mr.addr, credit_mr.len),
+            (credit_start, credit_end - credit_start)
+        );
+        assert_eq!(ring_mr.access, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        assert_eq!(
+            (ring_mr.addr, ring_mr.len),
+            (ring_base, ring_remote_end - ring_base)
+        );
+
+        let mut exported_rkeys = vec![blob.rkey[0], blob.credit_rkey[0], blob.ring_rkey[0]];
+        if layout.pipe_recv_off < layout.total_bytes {
+            let tail_mr = fabric
+                .mr_entry(blob.tail_rkey[0])
+                .expect("exported tail rkey");
+            assert_eq!(tail_mr.access, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+            assert_eq!(
+                (tail_mr.addr, tail_mr.len),
+                (
+                    base + layout.pipe_recv_off as usize,
+                    (layout.total_bytes - layout.pipe_recv_off) as usize,
+                )
+            );
+            exported_rkeys.push(blob.tail_rkey[0]);
+        } else {
+            assert_eq!(blob.tail_rkey[0], 0, "{seq_abi:?} pipe={pipe_bytes} varlen={varlen_bytes}");
+        }
+
+        // Local-only MRs cover the full region and full ring buffer without REMOTE_WRITE.
+        let entries = fabric.mr_entries();
+        let local_region = entries
+            .iter()
+            .find(|(_, m)| m.addr == base && m.len == layout.total_bytes as usize)
+            .expect("full local region MR");
+        assert_eq!(local_region.1.access, IBV_ACCESS_LOCAL_WRITE);
+        let local_ring = entries
+            .iter()
+            .find(|(_, m)| m.addr == ring_base && m.len == ring_total_end - ring_base)
+            .expect("full local ring MR");
+        assert_eq!(local_ring.1.access, IBV_ACCESS_LOCAL_WRITE);
+
+        // No remote-writable MR overlaps send buffers, ctrl header, pipe_send, or ring_outgoing.
+        let mut excluded = vec![
+            (base + layout.send_off as usize, credit_start),
+            (ring_remote_end, ring_total_end),
+        ];
+        if pipe_bytes > 0 {
+            excluded.push((
+                base + layout.pipe_send_off as usize,
+                base + layout.pipe_recv_off as usize,
+            ));
+        }
+        for &(ex_lo, ex_hi) in &excluded {
+            for &rkey in &exported_rkeys {
+                let mr = fabric.mr_entry(rkey).unwrap();
+                assert!(
+                    mr.addr + mr.len <= ex_lo || mr.addr >= ex_hi,
+                    "{seq_abi:?} pipe={pipe_bytes} varlen={varlen_bytes}: rkey {rkey} ([0x{:x}, 0x{:x})) overlaps excluded [0x{ex_lo:x}, 0x{ex_hi:x})",
+                    mr.addr,
+                    mr.addr + mr.len
+                );
+            }
+        }
+        // No local-only rkey is exported.
+        for &rkey in &exported_rkeys {
+            assert_ne!(rkey, local_region.0);
+            assert_ne!(rkey, local_ring.0);
+        }
+
+        drop(proxy);
+        assert_eq!(fabric.active_mr_count(), 0);
+    }
+}
+
+#[test]
+fn ring_service_slot_rejects_send_and_ctrl_header_targets() {
+    let cases = [
+        ("send buffer", 0u64, 16u64, u64::MAX),
+        ("ctrl header data", 1u64, 16u64, u64::MAX),
+        ("pipe send buffer", 2u64, 16u64, u64::MAX),
+        ("ctrl header flag", 3u64, 0u64, 0u64),
+        ("empty without flag", 4u64, 0u64, u64::MAX),
+        ("zero-byte send offset", 5u64, 0u64, 0u64),
+        ("data crossing send_off boundary", 6u64, 32u64, u64::MAX),
+        ("flag value exceeding max_seq", 7u64, 0u64, 0u64),
+        ("flag outside credit end", 8u64, 0u64, 0u64),
+    ];
+    for (label, which, nbytes, raw_flag_off) in cases {
+        let cluster = MockCluster::new_with_abi(
+            RoceSeqAbi::V15U64,
+            4,
+            1,
+            4096,
+            8192,
+            0,
+            Some(false),
+            None,
+            None,
+            false,
+            0,
+        );
+        let (offset, flag_offset, flag_value) = match which {
+            0 => (cluster.layout.send_off, raw_flag_off, 1u64),
+            1 => (cluster.layout.ctrl_off, raw_flag_off, 1u64),
+            2 => (cluster.layout.pipe_send_off, raw_flag_off, 1u64),
+            3 => (0u64, cluster.layout.ctrl_off + CTRL15_SEQ as u64, 1u64),
+            4 => (0u64, raw_flag_off, 1u64),
+            5 => (cluster.layout.send_off, cluster.layout.flag_off, 1u64),
+            6 => (cluster.layout.send_off - 16, raw_flag_off, 1u64),
+            7 => (0u64, cluster.layout.flag_off, (i64::MAX as u64) + 1),
+            _ => (
+                0u64,
+                cluster.layout.ctrl_off + ROCE_CTRL_BYTES_V15 - 4,
+                1u64,
+            ),
+        };
+        cluster.proxies[1].stop();
+        let blob1 = RoceBlob::from_bytes(&cluster.proxies[1].local_blob().unwrap()).unwrap();
+        cluster.proxies[1].start().unwrap();
+        let inbox_ptr = (blob1.ring_addr as *mut u8)
+            .wrapping_add(ring_inbox_offset(ring_slot(0, 0, 0)))
+            as *mut RingMailbox;
+        unsafe {
+            let desc = RingDescriptor {
+                serial: 0,
+                target: 2,
+                offset,
+                flag_offset,
+                flag_value,
+                nbytes,
+                previous: 0,
+                padding: [0; 72],
+            };
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*inbox_ptr).descriptor), desc);
+            let serial_ptr =
+                std::ptr::addr_of!((*inbox_ptr).descriptor.serial) as *const AtomicU64;
+            (*serial_ptr).store(1, Ordering::Release);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cluster.proxies[1].failed() {
+            assert!(Instant::now() < deadline, "ring relay did not reject {label}");
+            std::thread::yield_now();
+        }
+        assert!(
+            cluster.proxies[1].error().contains("invalid ring mailbox"),
+            "{label}: {}",
+            cluster.proxies[1].error()
+        );
+        assert_eq!(cluster.fabric.total_posted_ops(), 0, "{label}");
+    }
+}
+
+#[test]
+fn connect_assigns_distinct_random_24bit_psns_matching_peer_blobs() {
+    let cluster = MockCluster::new_with_abi(
+        RoceSeqAbi::V15U64,
+        2,
+        2,
+        4096,
+        0,
+        0,
+        None,
+        None,
+        None,
+        false,
+        0,
+    );
+    cluster.proxies[0].stop();
+    cluster.proxies[1].stop();
+    let blob0 = RoceBlob::from_bytes(&cluster.proxies[0].local_blob().unwrap()).unwrap();
+    let blob1 = RoceBlob::from_bytes(&cluster.proxies[1].local_blob().unwrap()).unwrap();
+
+    let mut seen_psns = HashSet::new();
+    for h in 0..2 {
+        for l in 0..4 {
+            let psn0 = blob0.sq_psn[h][1][l];
+            let psn1 = blob1.sq_psn[h][0][l];
+            assert!(psn0 != 0 && psn0 <= 0x00ff_ffff, "invalid PSN 0x{psn0:x}");
+            assert!(psn1 != 0 && psn1 <= 0x00ff_ffff, "invalid PSN 0x{psn1:x}");
+            seen_psns.insert(psn0);
+            seen_psns.insert(psn1);
+        }
+    }
+    // 16 independent 24-bit CSPRNG draws across 2 ranks * 2 HCAs * 4 lanes.
+    assert!(seen_psns.len() >= 15, "expected distinct random PSNs, got {:?}", seen_psns);
+
+    let qps = cluster.fabric.connected_qps();
+    assert_eq!(qps.len(), 16);
+    for (_, dest_qpn, local_psn, remote_psn) in qps {
+        assert!(local_psn != 0 && local_psn <= 0x00ff_ffff);
+        assert!(remote_psn != 0 && remote_psn <= 0x00ff_ffff);
+        assert_ne!(dest_qpn, 0);
+        // Verify each connected QP's (local_psn, remote_psn) matches the exact pair from blobs.
+        let mut matched = false;
+        for h in 0..2 {
+            for l in 0..4 {
+                if (blob0.sq_psn[h][1][l] == local_psn && blob1.sq_psn[h][0][l] == remote_psn)
+                    || (blob1.sq_psn[h][0][l] == local_psn && blob0.sq_psn[h][1][l] == remote_psn)
+                {
+                    matched = true;
+                }
+            }
+        }
+        assert!(matched, "connected QP PSNs ({local_psn}, {remote_psn}) not found in peer blobs");
+    }
+}
+
+#[test]
+fn connect_validates_blob_addresses_rkeys_lanes_psns_and_peer_gid() {
+    let layout = roce_layout_for_abi(RoceSeqAbi::V15U64, 2, 4096, 8192, 0).unwrap();
+    let fabric = MockVerbs::new(false);
+    let mut region0 = AlignedRegion::new_zeroed(layout.total_bytes as usize);
+    let mut region1 = AlignedRegion::new_zeroed(layout.total_bytes as usize);
+    let hca_names = ["mlx5_0"];
+    let gids = [3i32];
+
+    let make_proxy = |rank: usize, region: &mut AlignedRegion| unsafe {
+        RoceProxy::create_with_backend_and_abi(
+            fabric.clone(),
+            RoceSeqAbi::V15U64,
+            2,
+            rank,
+            &hca_names,
+            &gids,
+            0,
+            2,
+            region.as_mut_ptr(),
+            layout.total_bytes,
+            4096,
+            8192,
+            0,
+        )
+        .unwrap()
+    };
+    let p0 = make_proxy(0, &mut region0);
+    let p1 = make_proxy(1, &mut region1);
+    let blob0 = RoceBlob::from_bytes(&p0.local_blob().unwrap()).unwrap();
+    let base_blob1 = RoceBlob::from_bytes(&p1.local_blob().unwrap()).unwrap();
+    let routes = [0i32, 0, 0, 0];
+
+    let try_connect = |proxy: &RoceProxy<MockVerbs>, b0: RoceBlob, b1: RoceBlob| {
+        let mut joined = Vec::with_capacity(ROCE_BLOB_BYTES * 2);
+        joined.extend_from_slice(&b0.to_bytes());
+        joined.extend_from_slice(&b1.to_bytes());
+        proxy.connect(&joined, &routes, 1)
+    };
+
+    // Zero region_addr.
+    let mut bad = base_blob1;
+    bad.region_addr = 0;
+    assert!(try_connect(&p0, blob0, bad).unwrap_err().contains("region_addr"));
+
+    // Overflowing region_addr.
+    let mut bad = base_blob1;
+    bad.region_addr = u64::MAX - 16;
+    assert!(try_connect(&p0, blob0, bad).unwrap_err().contains("region_addr"));
+
+    // Zero recv / credit / tail rkeys.
+    for field in 0..3 {
+        let mut bad = base_blob1;
+        match field {
+            0 => bad.rkey[0] = 0,
+            1 => bad.credit_rkey[0] = 0,
+            _ => bad.tail_rkey[0] = 0,
+        }
+        assert!(try_connect(&p0, blob0, bad).unwrap_err().contains("zero rkey"));
+    }
+
+    // Zero qp_num on lane > 0.
+    let mut bad = base_blob1;
+    bad.qp_num[0][0][1] = 0;
+    assert!(try_connect(&p0, blob0, bad).unwrap_err().contains("lane 1"));
+
+    // Zero and >24-bit PSN.
+    let mut bad = base_blob1;
+    bad.sq_psn[0][0][1] = 0;
+    assert!(try_connect(&p0, blob0, bad).unwrap_err().contains("invalid PSN"));
+    let mut bad = base_blob1;
+    bad.sq_psn[0][0][0] = 0x0100_0001;
+    assert!(try_connect(&p0, blob0, bad).unwrap_err().contains("invalid PSN"));
+
+    // All-zero GID.
+    let mut bad = base_blob1;
+    bad.gid[0] = [0; 16];
+    assert!(try_connect(&p0, blob0, bad).unwrap_err().contains("all-zero GID"));
+
+    // Peer GID mismatch against discovered IPv4 endpoint.
+    p0.set_expected_peer_ipv4s(&[
+        vec![Some(std::net::Ipv4Addr::new(10, 200, 0, 10))],
+        vec![Some(std::net::Ipv4Addr::new(10, 200, 0, 11))],
+    ])
+    .unwrap();
+    let err = try_connect(&p0, blob0, base_blob1).unwrap_err();
+    assert!(err.contains("10.200.0.11"), "{err}");
+
+    // Exact IPv4-mapped RoCEv2 GID succeeds.
+    let mut matching = base_blob1;
+    matching.gid[0] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 200, 0, 11];
+    try_connect(&p0, blob0, matching).unwrap();
+
+    // `set_expected_peer_ipv4s` rejects wrong rank counts, > MAX_DECODED_ENDPOINTS devices,
+    // and calls after `start()`.
+    let err = p0.set_expected_peer_ipv4s(&[vec![None]]).unwrap_err();
+    assert!(err.contains("1 ranks for world 2"), "{err}");
+    let err = p0
+        .set_expected_peer_ipv4s(&[
+            vec![None],
+            vec![None; crate::execution::roce_fabric::MAX_DECODED_ENDPOINTS + 1],
+        ])
+        .unwrap_err();
+    assert!(err.contains("max is 16"), "{err}");
+    // Exactly MAX_DECODED_ENDPOINTS entries per rank is accepted before start.
+    p0.set_expected_peer_ipv4s(&[
+        vec![Some(std::net::Ipv4Addr::new(10, 200, 0, 10))],
+        vec![
+            Some(std::net::Ipv4Addr::new(10, 200, 0, 11));
+            crate::execution::roce_fabric::MAX_DECODED_ENDPOINTS
+        ],
+    ])
+    .unwrap();
+    p0.start().unwrap();
+    p0.stop();
+    let err = p0
+        .set_expected_peer_ipv4s(&[vec![None], vec![None]])
+        .unwrap_err();
+    assert!(err.contains("after start"), "{err}");
+}
+
+#[test]
+fn connect_validates_ring_addr_overflow_and_ring_rkey_and_five_endpoint_topology() {
+    use crate::execution::roce_fabric::{Fabric, Links, Shape, decode};
+
+    // Ring-mode `connect()` rejects overflowing `ring_addr` and zero `ring_rkey`.
+    let layout = roce_layout_for_abi(RoceSeqAbi::V15U64, 2, 4096, 0, 0).unwrap();
+    let fabric = MockVerbs::new(false);
+    let mut region0 = AlignedRegion::new_zeroed(layout.total_bytes as usize);
+    let mut region1 = AlignedRegion::new_zeroed(layout.total_bytes as usize);
+    let hca_names = ["mlx5_0"];
+    let gids = [3i32];
+    let make_ring_proxy = |rank: usize, region: &mut AlignedRegion| unsafe {
+        let p = RoceProxy::create_with_backend_and_abi(
+            fabric.clone(),
+            RoceSeqAbi::V15U64,
+            2,
+            rank,
+            &hca_names,
+            &gids,
+            0,
+            1,
+            region.as_mut_ptr(),
+            layout.total_bytes,
+            4096,
+            0,
+            0,
+        )
+        .unwrap();
+        p.enable_ring().unwrap();
+        p
+    };
+    let p0 = make_ring_proxy(0, &mut region0);
+    let p1 = make_ring_proxy(1, &mut region1);
+    let blob0 = RoceBlob::from_bytes(&p0.local_blob().unwrap()).unwrap();
+    let base_blob1 = RoceBlob::from_bytes(&p1.local_blob().unwrap()).unwrap();
+    let routes = [0i32, 0, 0, 0];
+    let try_connect = |b0: RoceBlob, b1: RoceBlob| {
+        let mut joined = Vec::with_capacity(ROCE_BLOB_BYTES * 2);
+        joined.extend_from_slice(&b0.to_bytes());
+        joined.extend_from_slice(&b1.to_bytes());
+        p0.connect(&joined, &routes, 1)
+    };
+
+    let mut bad = base_blob1;
+    bad.ring_addr = 0;
+    assert!(
+        try_connect(blob0, bad)
+            .unwrap_err()
+            .contains("experimental ring")
+    );
+    let mut bad = base_blob1;
+    bad.ring_addr = u64::MAX - 16;
+    assert!(try_connect(blob0, bad).unwrap_err().contains("ring_addr"));
+    let mut bad = base_blob1;
+    bad.ring_rkey[0] = 0;
+    assert!(try_connect(blob0, bad).unwrap_err().contains("zero rkey"));
+
+    // Five-endpoint peer record (4 active NICs + 1 orphan NIC) decodes, builds `Topology`,
+    // binds into `set_expected_peer_ipv4s`, and verifies device 0's GID during `connect()`.
+    let rank0_eps = decode(b"roce0 10.200.0.10/24 -\n").unwrap();
+    let rank1_eps = decode(
+        b"roce0 10.200.0.11/24 -\n\
+          roce1 10.201.0.11/24 -\n\
+          roce2 10.202.0.11/24 -\n\
+          roce3 10.203.0.11/24 -\n\
+          orphan 10.255.0.99/24 -\n",
+    )
+    .unwrap();
+    assert_eq!(rank1_eps.len(), 5);
+    let local_fabric = Fabric {
+        endpoints: rank0_eps.clone(),
+        gid_indices: vec![3],
+        traffic_class: 0,
+    };
+    let topo = local_fabric
+        .topology(&[rank0_eps, rank1_eps], 0, Shape::Mesh, Links::All)
+        .unwrap();
+    assert_eq!(topo.peer_ipv4s[1].len(), 5);
+    p0.set_expected_peer_ipv4s(&topo.peer_ipv4s).unwrap();
+    let err = try_connect(blob0, base_blob1).unwrap_err();
+    assert!(err.contains("10.200.0.11"), "{err}");
+    let mut matching = base_blob1;
+    matching.gid[0] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 200, 0, 11];
+    try_connect(blob0, matching).unwrap();
 }
 
 /// What this host's proxy does early in an idle stretch: park on FEAT_WFxT Linux aarch64 cores

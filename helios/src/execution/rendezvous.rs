@@ -13,15 +13,21 @@
 //! records the ranks exchange, then confirmation that every peer connected its transport, and
 //! finally the coordinated execution protocol.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 use super::RankStream;
 use crate::{Error, ExecutionError, Result};
 
-// Version 4 negotiates capacity, device-tier boundary, and discovered fabric endpoints.
-const MAGIC: &[u8; 8] = b"FLARERV4";
+// Version 5 adds the pre-load automatic concurrency-cap exchange before weight loading.
+const MAGIC: &[u8; 8] = b"FLARERV5";
 const ADMITTED: u8 = 0;
 const REFUSED: u8 = 1;
 const CONNECTED: &[u8] = b"connected";
@@ -41,7 +47,7 @@ fn io(context: &str, error: std::io::Error) -> Error {
     failure(format!("{context}: {error}"))
 }
 
-fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
+fn write_raw_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
     stream
         .write_all(&(bytes.len() as u64).to_le_bytes())
         .and_then(|_| stream.write_all(bytes))
@@ -49,13 +55,13 @@ fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
         .map_err(|e| io("rendezvous write failed", e))
 }
 
-fn read_frame(stream: &mut impl Read) -> Result<Vec<u8>> {
+fn read_raw_frame(stream: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut length = [0u8; 8];
     stream
         .read_exact(&mut length)
         .map_err(|e| io("rendezvous read failed", e))?;
     let length = u64::from_le_bytes(length) as usize;
-    if length > FRAME_LIMIT {
+    if length > limit {
         return Err(failure("rendezvous frame exceeds its limit"));
     }
     let mut bytes = vec![0u8; length];
@@ -63,6 +69,32 @@ fn read_frame(stream: &mut impl Read) -> Result<Vec<u8>> {
         .read_exact(&mut bytes)
         .map_err(|e| io("rendezvous read failed", e))?;
     Ok(bytes)
+}
+
+fn write_frame(stream: &mut RankStream, bytes: &[u8]) -> Result<()> {
+    #[cfg(feature = "runtime-core")]
+    if let Some(cipher) = stream.cipher_mut() {
+        let sealed = cipher
+            .seal(bytes)
+            .map_err(|e| io("rendezvous encrypt failed", e))?;
+        return write_raw_frame(stream, &sealed);
+    }
+    write_raw_frame(stream, bytes)
+}
+
+fn read_frame(stream: &mut RankStream) -> Result<Vec<u8>> {
+    #[cfg(feature = "runtime-core")]
+    if stream.is_encrypted() {
+        let ciphertext = read_raw_frame(
+            stream,
+            FRAME_LIMIT + super::rank_stream::RankCipher::TAG_LEN,
+        )?;
+        let cipher = stream.cipher_mut().unwrap();
+        return cipher
+            .open(&ciphertext)
+            .map_err(|e| io("rendezvous decrypt failed", e));
+    }
+    read_raw_frame(stream, FRAME_LIMIT)
 }
 
 fn hello(rank: usize, world: usize, export_id: &str) -> Vec<u8> {
@@ -83,12 +115,111 @@ fn parse_hello(bytes: &[u8]) -> Option<(usize, usize, &str)> {
     Some((rank, world, std::str::from_utf8(&rest[8..]).ok()?))
 }
 
+fn remaining_or_timeout(
+    deadline: Instant,
+    timeout: Duration,
+    world: usize,
+    peers: &[Option<RankStream>],
+) -> Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        let missing: Vec<_> = (1..world).filter(|r| peers[*r].is_none()).collect();
+        return Err(failure(format!(
+            "ranks {missing:?} did not join within {} s",
+            timeout.as_secs()
+        )));
+    }
+    Ok(remaining)
+}
+
+#[derive(Default)]
+struct InFlightAccepts {
+    closed: bool,
+    sockets: HashMap<u64, TcpStream>,
+}
+
+struct InFlightGuard {
+    state: Arc<Mutex<InFlightAccepts>>,
+    in_flight: Arc<AtomicUsize>,
+    id: u64,
+    active: bool,
+}
+
+impl InFlightGuard {
+    fn detach(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.active = false;
+        let removed = self.state.lock().unwrap().sockets.remove(&self.id).is_some();
+        self.in_flight.fetch_sub(1, Ordering::Release);
+        removed
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.state.lock().unwrap().sockets.remove(&self.id);
+            self.in_flight.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+struct ShutdownInFlightOnDrop(Arc<Mutex<InFlightAccepts>>);
+
+impl Drop for ShutdownInFlightOnDrop {
+    fn drop(&mut self) {
+        let sockets: Vec<TcpStream> = {
+            let mut state = self.0.lock().unwrap();
+            state.closed = true;
+            state.sockets.drain().map(|(_, s)| s).collect()
+        };
+        for sock in sockets {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct AcceptedHello {
+    origin: SocketAddr,
+    auth_rank: Option<usize>,
+    bytes: Vec<u8>,
+    stream: RankStream,
+}
+
 /// Admit ranks 1..world at `address`; returns their streams in rank order.
 pub fn accept(
     address: &str,
     world: usize,
     export_id: &str,
     timeout: Duration,
+    report: impl FnMut(usize),
+) -> Result<Vec<RankStream>> {
+    accept_impl(address, world, export_id, timeout, None, report)
+}
+
+/// Admit ranks 1..world at `address`, optionally requiring mutual `FLAREAU1` authentication
+/// under `token` and encrypting every subsequent frame on the returned streams.
+#[cfg(feature = "runtime-core")]
+pub fn accept_with_token(
+    address: &str,
+    world: usize,
+    export_id: &str,
+    timeout: Duration,
+    token: Option<&[u8; 32]>,
+    report: impl FnMut(usize),
+) -> Result<Vec<RankStream>> {
+    accept_impl(address, world, export_id, timeout, token, report)
+}
+
+fn accept_impl(
+    address: &str,
+    world: usize,
+    export_id: &str,
+    timeout: Duration,
+    token: Option<&[u8; 32]>,
     mut report: impl FnMut(usize),
 ) -> Result<Vec<RankStream>> {
     let listener =
@@ -97,33 +228,26 @@ pub fn accept(
         .set_nonblocking(true)
         .map_err(|e| io("rendezvous listener", e))?;
     let deadline = Instant::now() + timeout;
-    let mut peers: Vec<Option<TcpStream>> = (0..world).map(|_| None).collect();
+    let mut peers: Vec<Option<RankStream>> = (0..world).map(|_| None).collect();
     let mut admitted = 0;
-    while admitted + 1 < world {
-        let (mut stream, origin) = match listener.accept() {
-            Ok(connection) => connection,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    let missing: Vec<_> = (1..world).filter(|r| peers[*r].is_none()).collect();
-                    return Err(failure(format!(
-                        "ranks {missing:?} did not join within {} s",
-                        timeout.as_secs()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-            Err(error) => return Err(io("rendezvous accept failed", error)),
-        };
-        stream
-            .set_nonblocking(false)
-            .and_then(|_| stream.set_read_timeout(Some(HELLO_TIMEOUT)))
-            .and_then(|_| stream.set_write_timeout(Some(HELLO_TIMEOUT)))
-            .and_then(|_| stream.set_nodelay(true))
-            .map_err(|e| io("rendezvous connection", e))?;
-        let Ok(bytes) = read_frame(&mut stream) else {
-            continue;
-        };
+    let max_in_flight = world.saturating_mul(2).max(16);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_state = Arc::new(Mutex::new(InFlightAccepts::default()));
+    let _cleanup = ShutdownInFlightOnDrop(Arc::clone(&in_flight_state));
+    let (tx, rx) = mpsc::channel::<AcceptedHello>();
+    let mut next_id = 0u64;
+    let owned_token = token.copied();
+
+    let mut handle_hello = |msg: AcceptedHello,
+                            peers: &mut Vec<Option<RankStream>>,
+                            admitted: &mut usize|
+     -> Result<()> {
+        let AcceptedHello {
+            origin,
+            auth_rank,
+            bytes,
+            mut stream,
+        } = msg;
         let refusal = match parse_hello(&bytes) {
             None if bytes.starts_with(b"FLARERV") => {
                 Some("incompatible rendezvous protocol; rebuild Flare on every host".to_owned())
@@ -138,36 +262,182 @@ pub fn accept(
             Some((rank, _, _)) if rank == 0 || rank >= world => {
                 Some(format!("rank {rank} is invalid"))
             }
+            Some((rank, _, _)) if auth_rank.is_some_and(|expected| expected != rank) => {
+                Some(format!("rank {rank} does not match authenticated rank"))
+            }
             Some((rank, _, _)) if peers[rank].is_some() => {
                 Some(format!("rank {rank} already joined"))
             }
             Some(_) => None,
         };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let reply_timeout = HELLO_TIMEOUT.min(remaining);
         match refusal {
             Some(reason) => {
                 eprintln!("Refused a rank from {origin}: {reason}");
                 let mut reply = vec![REFUSED];
                 reply.extend(reason.as_bytes());
-                let _ = write_frame(&mut stream, &reply);
+                if stream.set_write_timeout(Some(reply_timeout)).is_ok() {
+                    let _ = write_frame(&mut stream, &reply);
+                }
             }
             None => {
                 let (rank, _, _) = parse_hello(&bytes).unwrap();
-                write_frame(&mut stream, &[ADMITTED])?;
+                if stream.set_write_timeout(Some(reply_timeout)).is_err()
+                    || write_frame(&mut stream, &[ADMITTED]).is_err()
+                {
+                    eprintln!("Refused a rank from {origin}: failed to confirm admission");
+                    return Ok(());
+                }
                 stream
                     .set_read_timeout(Some(EXCHANGE_READ_TIMEOUT))
                     .and_then(|_| stream.set_write_timeout(Some(EXCHANGE_WRITE_TIMEOUT)))
                     .map_err(|e| io("rendezvous connection", e))?;
                 peers[rank] = Some(stream);
-                admitted += 1;
+                *admitted += 1;
                 report(rank);
             }
         }
+        Ok(())
+    };
+
+    while admitted + 1 < world {
+        remaining_or_timeout(deadline, timeout, world, &peers)?;
+        while let Ok(msg) = rx.try_recv() {
+            handle_hello(msg, &mut peers, &mut admitted)?;
+            if admitted + 1 >= world {
+                break;
+            }
+        }
+        if admitted + 1 >= world {
+            break;
+        }
+        let mut accepted_any = false;
+        while in_flight.load(Ordering::Acquire) < max_in_flight {
+            match listener.accept() {
+                Ok((tcp, origin)) => {
+                    accepted_any = true;
+                    let Ok(clone) = tcp.try_clone() else {
+                        eprintln!("Refused a rank from {origin}: could not track socket");
+                        continue;
+                    };
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1);
+                    {
+                        let mut state = in_flight_state.lock().unwrap();
+                        if state.closed {
+                            continue;
+                        }
+                        state.sockets.insert(id, clone);
+                    }
+                    in_flight.fetch_add(1, Ordering::AcqRel);
+                    let mut guard = InFlightGuard {
+                        state: Arc::clone(&in_flight_state),
+                        in_flight: Arc::clone(&in_flight),
+                        id,
+                        active: true,
+                    };
+                    let tx = tx.clone();
+                    let worker_token = owned_token;
+                    std::thread::spawn(move || {
+                        let mut tcp = tcp;
+                        if let Err(e) = tcp
+                            .set_nonblocking(false)
+                            .and_then(|_| tcp.set_nodelay(true))
+                        {
+                            eprintln!("Refused a rank from {origin}: {e}");
+                            return;
+                        }
+                        let remaining_total = deadline.saturating_duration_since(Instant::now());
+                        if remaining_total.is_zero() {
+                            return;
+                        }
+                        let (auth_rank, mut stream) = match worker_token {
+                            Some(tok) => {
+                                #[cfg(feature = "runtime-core")]
+                                {
+                                    let auth_timeout =
+                                        super::DEFAULT_HANDSHAKE_TIMEOUT.min(remaining_total);
+                                    match super::authenticate_root(
+                                        &mut tcp,
+                                        &tok,
+                                        world,
+                                        auth_timeout,
+                                        false,
+                                    ) {
+                                        Ok((r, cipher)) => {
+                                            match RankStream::from_tcp_encrypted(tcp, cipher) {
+                                                Ok(stream) => (Some(r), stream),
+                                                Err(e) => {
+                                                    eprintln!(
+                                                        "Refused a rank from {origin}: {e}"
+                                                    );
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "Refused an unauthenticated connection from {origin}: {e}"
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                                #[cfg(not(feature = "runtime-core"))]
+                                {
+                                    let _ = tok;
+                                    unreachable!("token authentication requires runtime-core")
+                                }
+                            }
+                            None => (None, RankStream::from(tcp)),
+                        };
+                        // Re-arm a fresh hello deadline after authentication succeeds so a slow
+                        // handshake never squeezes the FLARERV4 hello read.
+                        let remaining_after_auth =
+                            deadline.saturating_duration_since(Instant::now());
+                        if remaining_after_auth.is_zero() {
+                            return;
+                        }
+                        let hello_timeout = HELLO_TIMEOUT.min(remaining_after_auth);
+                        if stream
+                            .set_read_timeout(Some(hello_timeout))
+                            .and_then(|_| stream.set_write_timeout(Some(hello_timeout)))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let Ok(bytes) = read_frame(&mut stream) else {
+                            return;
+                        };
+                        if guard.detach() {
+                            let _ = tx.send(AcceptedHello {
+                                origin,
+                                auth_rank,
+                                bytes,
+                                stream,
+                            });
+                        }
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(io("rendezvous accept failed", error)),
+            }
+        }
+        if !accepted_any {
+            let wait = Duration::from_millis(50)
+                .min(remaining_or_timeout(deadline, timeout, world, &peers)?);
+            match rx.recv_timeout(wait) {
+                Ok(msg) => handle_hello(msg, &mut peers, &mut admitted)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => unreachable!("tx is still held"),
+            }
+        }
     }
-    Ok(peers
-        .into_iter()
-        .skip(1)
-        .map(|stream| RankStream::from(stream.unwrap()))
-        .collect())
+    Ok(peers.into_iter().skip(1).map(Option::unwrap).collect())
 }
 
 /// Knock on rank zero's rendezvous until admitted or `timeout` passes.
@@ -178,20 +448,104 @@ pub fn knock(
     export_id: &str,
     timeout: Duration,
 ) -> Result<RankStream> {
+    knock_impl(address, rank, world, export_id, timeout, None)
+}
+
+/// Knock on rank zero's rendezvous, optionally authenticating mutually under `token` and
+/// encrypting every subsequent frame on the returned stream.
+#[cfg(feature = "runtime-core")]
+pub fn knock_with_token(
+    address: &str,
+    rank: usize,
+    world: usize,
+    export_id: &str,
+    timeout: Duration,
+    token: Option<&[u8; 32]>,
+) -> Result<RankStream> {
+    knock_impl(address, rank, world, export_id, timeout, token)
+}
+
+fn knock_impl(
+    address: &str,
+    rank: usize,
+    world: usize,
+    export_id: &str,
+    timeout: Duration,
+    token: Option<&[u8; 32]>,
+) -> Result<RankStream> {
     let deadline = Instant::now() + timeout;
     let targets: Vec<SocketAddr> = address
         .to_socket_addrs()
         .map_err(|e| io(&format!("cannot resolve {address}"), e))?
         .collect();
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(failure(format!(
+                "rank zero did not answer at {address} within {} s",
+                timeout.as_secs()
+            )));
+        }
+        let connect_wait = Duration::from_secs(5).min(remaining);
         let attempt = targets
             .iter()
-            .find_map(|target| TcpStream::connect_timeout(target, Duration::from_secs(5)).ok());
-        if let Some(mut stream) = attempt {
+            .find_map(|target| TcpStream::connect_timeout(target, connect_wait).ok());
+        if let Some(mut tcp) = attempt {
+            if tcp.set_nodelay(true).is_err() {
+                std::thread::sleep(Duration::from_millis(100).min(remaining));
+                continue;
+            }
+            let mut stream = match token {
+                Some(tok) => {
+                    #[cfg(feature = "runtime-core")]
+                    {
+                        let auth_remaining = deadline.saturating_duration_since(Instant::now());
+                        if auth_remaining.is_zero() {
+                            continue;
+                        }
+                        let auth_timeout = super::DEFAULT_HANDSHAKE_TIMEOUT.min(auth_remaining);
+                        match super::authenticate_peer(&mut tcp, tok, rank, world, auth_timeout) {
+                            Ok(cipher) => RankStream::from_tcp_encrypted(tcp, cipher)
+                                .map_err(|e| io("rendezvous connection", e))?,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::TimedOut
+                                        | std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::UnexpectedEof
+                                        | std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::ConnectionAborted
+                                ) =>
+                            {
+                                // Retry transient handshake timeouts/resets until the overall
+                                // rendezvous deadline; fail fast on token/rank mismatches below.
+                                let left = deadline.saturating_duration_since(Instant::now());
+                                if !left.is_zero() {
+                                    std::thread::sleep(Duration::from_millis(100).min(left));
+                                }
+                                continue;
+                            }
+                            Err(e) => return Err(io("rendezvous authentication failed", e)),
+                        }
+                    }
+                    #[cfg(not(feature = "runtime-core"))]
+                    {
+                        let _ = tok;
+                        unreachable!("token authentication requires runtime-core")
+                    }
+                }
+                None => RankStream::from(tcp),
+            };
+            // Re-arm a fresh hello deadline after authentication succeeds.
+            let hello_remaining = deadline.saturating_duration_since(Instant::now());
+            if hello_remaining.is_zero() {
+                return Err(failure("rendezvous handshake deadline expired"));
+            }
+            let hello_timeout = HELLO_TIMEOUT.min(hello_remaining);
             stream
-                .set_nodelay(true)
-                .and_then(|_| stream.set_read_timeout(Some(HELLO_TIMEOUT)))
-                .and_then(|_| stream.set_write_timeout(Some(HELLO_TIMEOUT)))
+                .set_read_timeout(Some(hello_timeout))
+                .and_then(|_| stream.set_write_timeout(Some(hello_timeout)))
                 .map_err(|e| io("rendezvous connection", e))?;
             write_frame(&mut stream, &hello(rank, world, export_id))?;
             let reply = read_frame(&mut stream)?;
@@ -201,7 +555,7 @@ pub fn knock(
                         .set_read_timeout(Some(EXCHANGE_READ_TIMEOUT))
                         .and_then(|_| stream.set_write_timeout(Some(EXCHANGE_WRITE_TIMEOUT)))
                         .map_err(|e| io("rendezvous connection", e))?;
-                    Ok(RankStream::from(stream))
+                    Ok(stream)
                 }
                 Some((&REFUSED, reason)) => Err(failure(format!(
                     "rank zero refused rank {rank}: {}",
@@ -210,13 +564,14 @@ pub fn knock(
                 _ => Err(failure("rank zero's rendezvous reply is malformed")),
             };
         }
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return Err(failure(format!(
                 "rank zero did not answer at {address} within {} s",
                 timeout.as_secs()
             )));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500).min(left));
     }
 }
 
@@ -540,7 +895,7 @@ mod tests {
             parse_hello(&hello(1, 2, "export-a")),
             Some((1, 2, "export-a"))
         );
-        for version in [b"FLARERV1", b"FLARERV2", b"FLARERV3"] {
+        for version in [b"FLARERV1", b"FLARERV2", b"FLARERV3", b"FLARERV4"] {
             let mut old = hello(1, 2, "export-a");
             old[..8].copy_from_slice(version);
             assert!(parse_hello(&old).is_none());
@@ -639,5 +994,81 @@ mod tests {
         let err = propose_device_pages(&mut peer, 640).unwrap_err();
         assert!(err.to_string().contains("more device KV pages"), "{err}");
         sender.join().unwrap();
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn authenticated_rendezvous_drops_bad_probes_and_encrypts_exchanges() {
+        let token = [0x11u8; 32];
+        let wrong_token = [0x22u8; 32];
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let root_addr = address.clone();
+        let zero = std::thread::spawn(move || {
+            let mut peers = accept_with_token(
+                &root_addr,
+                2,
+                "export-auth",
+                Duration::from_secs(10),
+                Some(&token),
+                |_| {},
+            )
+            .unwrap();
+            assert!(peers[0].is_encrypted());
+            let capacity = agree_capacity(&mut peers, (64, 4096)).unwrap();
+            let records = share_records(&mut peers, b"root-rec".to_vec()).unwrap();
+            await_connected(&mut peers).unwrap();
+            (capacity, records)
+        });
+
+        // Wrong-token probe is refused without aborting rank zero's listener.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(&address).is_err() {
+            assert!(Instant::now() < deadline, "listener never opened");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            knock_with_token(
+                &address,
+                1,
+                2,
+                "export-auth",
+                Duration::from_secs(2),
+                Some(&wrong_token),
+            )
+            .is_err()
+        );
+
+        // Hold a silent TCP probe open before the real peer knocks; concurrent handshakes must
+        // admit the legitimate peer promptly instead of blocking for DEFAULT_HANDSHAKE_TIMEOUT.
+        let silent_probe = TcpStream::connect(&address).unwrap();
+
+        let started = Instant::now();
+        let mut peer_stream = knock_with_token(
+            &address,
+            1,
+            2,
+            "export-auth",
+            Duration::from_secs(10),
+            Some(&token),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "silent TCP probe head-of-line blocked legitimate peer: {:?}",
+            started.elapsed()
+        );
+        drop(silent_probe);
+        assert!(peer_stream.is_encrypted());
+        let peer_capacity = propose_capacity(&mut peer_stream, (48, 2048)).unwrap();
+        let peer_records = exchange_record(&mut peer_stream, b"peer-rec", 2).unwrap();
+        report_connected(&mut peer_stream).unwrap();
+
+        let expected = vec![b"root-rec".to_vec(), b"peer-rec".to_vec()];
+        assert_eq!(zero.join().unwrap(), ((48, 2048), expected.clone()));
+        assert_eq!(peer_capacity, (48, 2048));
+        assert_eq!(peer_records, expected);
     }
 }

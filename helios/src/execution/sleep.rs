@@ -22,6 +22,11 @@ pub enum SleepLevel {
 }
 
 impl SleepLevel {
+    /// Integrated ranks release weights from shared DRAM and reload them on wake.
+    pub fn for_memory_topology(any_integrated: bool) -> Self {
+        if any_integrated { Self::Level2 } else { Self::Level1 }
+    }
+
     pub fn from_u8(value: u8) -> Result<Self> {
         match value {
             1 => Ok(Self::Level1),
@@ -75,7 +80,7 @@ pub struct SleepStatus {
     pub host_backup_bytes: u64,
 }
 
-/// Result of resetting unpinned GPU prefix-cache checkpoints.
+/// Result of resetting or selectively evicting unpinned GPU prefix-cache checkpoints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core", feature = "server"),
@@ -87,6 +92,9 @@ pub struct CacheResetReport {
     pub evicted_snapshots: usize,
     pub remaining_checkpoints: usize,
 }
+
+/// Neutral alias for partial or full GPU prefix-cache eviction reports.
+pub type CacheEvictionReport = CacheResetReport;
 
 /// Sleep level policy for automatic idle sleep (`auto` selects level 2 on integrated GPUs and
 /// level 1 on discrete GPUs).
@@ -178,6 +186,12 @@ pub trait SleepController: Send + Sync {
 
     /// Recreate VMM physical backing, restore multi-VA aliases, P2P access, and weights, and restart workers.
     fn wake(&self) -> Result<WakeOutcome>;
+
+    /// Returns true when `wake()` defers `Execution.tuning_graphs` replay to a coordinated
+    /// multi-host `TUNE`/`TUNED` step after every rank finishes VMM remap and channel startup.
+    fn defers_wake_tuning(&self) -> bool {
+        false
+    }
 
     /// Returns true when a failed wake left an unconfirmed CUDA stream running on any managed rank.
     /// Callers must treat teardown as undrained and retain GPU and host resources until process exit.

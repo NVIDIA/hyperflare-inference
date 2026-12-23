@@ -83,6 +83,8 @@ fn help_exits_successfully_before_accessing_files() {
         vec!["run", "--help"],
         vec!["run", "-h"],
         vec!["help", "run"],
+        vec!["plan", "--help"],
+        vec!["help", "plan"],
         vec!["inspect", "--help"],
         vec!["help", "inspect"],
         vec!["download", "--help"],
@@ -115,7 +117,21 @@ fn help_exits_successfully_before_accessing_files() {
         assert!(output.status.success(), "{arguments:?}: {output:?}");
         assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
-        assert!(help.contains("Usage: flare"), "{arguments:?}: {help}");
+        let exe = std::env::consts::EXE_SUFFIX;
+        assert!(
+            help.contains(&format!("Usage: flare{exe}")),
+            "{arguments:?}: {help}"
+        );
+        if arguments.contains(&"plan") {
+            assert!(
+                help.contains(&format!("flare{exe} plan [OPTIONS] <CORE>")),
+                "{help}"
+            );
+            assert!(help.contains("--max-concurrency"), "{help}");
+            assert!(help.contains("--json"), "{help}");
+            assert!(!help.contains("--hosts"), "{help}");
+            assert!(!help.contains("--dangerously-approve-key"), "{help}");
+        }
         if arguments.contains(&"run") {
             assert!(help.contains("--embedding-table-storage"), "{help}");
             assert!(!help.contains("--no-mtp-adaptive-verification"), "{help}");
@@ -571,6 +587,36 @@ fn prestaged_requires_local_files_before_download_or_rendezvous() {
             );
         }
     }
+}
+
+#[test]
+fn plan_with_no_visible_gpu_leaves_stdout_and_trust_store_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, publisher) = signed_core(temp.path());
+    let profile = temp.path().join("publisher.json");
+    let config = temp.path().join("config.toml");
+    let store = temp.path().join("trust.toml");
+    std::fs::write(&profile, serde_json::to_vec(&[publisher]).unwrap()).unwrap();
+    std::fs::write(&config, "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_flare"))
+        .arg("plan")
+        .arg(core)
+        .args(["--offline", "--json", "--config"])
+        .arg(config)
+        .arg("--publisher-keys")
+        .arg(profile)
+        .arg("--core-cache")
+        .arg(temp.path().join("cache"))
+        .arg("--trust-store")
+        .arg(&store)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("flare inspect"), "{error}");
+    assert!(!store.exists());
 }
 
 #[test]

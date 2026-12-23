@@ -850,6 +850,50 @@ class ParameterGroup:
             entries.extend(subgroup.manifest_parameters(context))
         return entries
 
+    def _manifest_field_updates(self, values: Mapping[str, Any]) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        for dc_field, spec in self._param_fields():
+            if spec.scope is ParameterScope.NONE:
+                continue
+            if spec.manifest_key is not None:
+                key = spec.manifest_key
+            elif self.manifest_prefix:
+                key = f"{self.manifest_prefix}.{dc_field.name}"
+            else:
+                key = dc_field.name
+            if key not in values:
+                continue
+            raw = values[key]
+            if raw is None:
+                continue
+            vtype = _value_type(spec, getattr(self, dc_field.name))
+            if vtype is bool:
+                if not isinstance(raw, bool):
+                    raise UsageError(f"preparation manifest parameter {key!r} must be a boolean")
+                updates[dc_field.name] = raw
+            elif vtype is int:
+                if type(raw) is not int:
+                    raise UsageError(f"preparation manifest parameter {key!r} must be an integer")
+                updates[dc_field.name] = raw
+            elif vtype is float:
+                if type(raw) not in (int, float):
+                    raise UsageError(f"preparation manifest parameter {key!r} must be a number")
+                updates[dc_field.name] = float(raw)
+            elif vtype is str:
+                if not isinstance(raw, str):
+                    raise UsageError(f"preparation manifest parameter {key!r} must be a string")
+                updates[dc_field.name] = raw
+            else:
+                updates[dc_field.name] = raw
+        return updates
+
+    def from_manifest(self, values: Mapping[str, Any]) -> ParameterGroup:
+        """Hydrate a copy of this parameter group from `PreparationManifest` `{key: value}` entries."""
+        updates = self._manifest_field_updates(values)
+        for dc_field, subgroup in self._subgroups():
+            updates[dc_field.name] = subgroup.from_manifest(values)
+        return replace(self, **updates) if updates else self
+
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         """Emit canonical CLI flags reproducing this group's resolved values."""
         args: list[str] = []
@@ -1177,8 +1221,23 @@ class SpeculationParameters(ParameterGroup):
         if capacity is not None and (type(capacity) is not int or capacity < drafts + 1):
             raise UsageError("--speculative-token-capacity must cover the maximum verification width")
 
-        packed = self.packed_verification and drafts > 0
-        prefix_selection = self.draft_prefix_selection if drafts else "cpu"
+        default_spec = (
+            context.defaults.speculation
+            if context.defaults is not None and context.defaults.speculation is not None
+            else None
+        )
+        base_packed = (
+            default_spec.packed_verification
+            if self.draft_tokens == 0 and drafts > 0 and default_spec is not None
+            else self.packed_verification
+        )
+        base_prefix_selection = (
+            default_spec.draft_prefix_selection
+            if self.draft_tokens == 0 and drafts > 0 and default_spec is not None
+            else self.draft_prefix_selection
+        )
+        packed = base_packed and drafts > 0
+        prefix_selection = base_prefix_selection if drafts else "cpu"
         if prefix_selection == "gpu" and not adaptive:
             raise UsageError(f"{alias} requires adaptive verification; --no-mtp-adaptive-verification does not apply")
 
@@ -1264,6 +1323,51 @@ class SpeculationParameters(ParameterGroup):
         if self.method is not None:
             entries.append(("speculation.method", ParameterScope.DRAFT_WEIGHT, self.method))
         return entries
+
+    def from_manifest(self, values: Mapping[str, Any]) -> SpeculationParameters:
+        """Hydrate speculative parameters from `PreparationManifest` `{key: value}` entries."""
+        from ignition.components.capacity import (
+            default_packed_graph_budget,
+            speculative_token_capacity,
+        )
+
+        updates = self._manifest_field_updates(values)
+        drafts = updates.get("draft_tokens", self.draft_tokens)
+        adaptive = updates.get("adaptive", self.adaptive)
+        source_mc = values.get("max_concurrency")
+
+        if drafts == 0:
+            updates["mtp_only"] = False
+            updates["packed_verification"] = False
+            updates["graph_budget"] = None
+            updates["draft_prefix_selection"] = "cpu"
+        else:
+            packed = updates.get("packed_verification", self.packed_verification)
+            if not packed:
+                updates["graph_budget"] = None
+            if not adaptive or not packed:
+                updates["draft_prefix_selection"] = "cpu"
+
+        if type(source_mc) is int and source_mc >= 1:
+            default_cap = speculative_token_capacity(source_mc, drafts + 1, self.token_capacity)
+            if "token_capacity" in updates and updates["token_capacity"] == default_cap:
+                updates["token_capacity"] = self.token_capacity
+            effective_packed = updates.get("packed_verification", self.packed_verification)
+            if effective_packed and drafts > 0 and "graph_budget" in updates:
+                effective_cap = speculative_token_capacity(
+                    source_mc, drafts + 1, updates.get("token_capacity", self.token_capacity),
+                )
+                default_budget = (
+                    self.graph_budget
+                    if self.graph_budget is not None
+                    else default_packed_graph_budget(source_mc, drafts + 1, effective_cap)
+                )
+                if updates["graph_budget"] == default_budget:
+                    updates["graph_budget"] = self.graph_budget
+
+        for dc_field, subgroup in self._subgroups():
+            updates[dc_field.name] = subgroup.from_manifest(values)
+        return replace(self, **updates) if updates else self
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         assert context.root is not None
@@ -1380,6 +1484,36 @@ class VisionParameters(ParameterGroup):
                     flag, dest=dest, action=_RecordingStoreAction, default=None, type=vtype,
                     metavar=spec.metavar, help=help_text,
                 )
+
+    def resolve(self, args: Any, configuration: Any, alias: str,
+                context: ParameterContext) -> VisionParameters:
+        resolved = super().resolve(args, configuration, alias, context)
+        if (
+            resolved.language_model_only
+            and resolved.image_concurrency is not None
+            and "--image-concurrency" not in context.explicit_flags
+        ):
+            resolved = replace(resolved, image_concurrency=None)
+        return resolved
+
+    def from_manifest(self, values: Mapping[str, Any]) -> VisionParameters:
+        """Hydrate vision parameters from `PreparationManifest` `{key: value}` entries."""
+        updates = self._manifest_field_updates(values)
+        lm_only = updates.get("language_model_only", self.language_model_only)
+        if lm_only:
+            updates["image_concurrency"] = None
+        elif "image_concurrency" in updates:
+            raw_ic = updates["image_concurrency"]
+            if raw_ic == 0:
+                updates["image_concurrency"] = None
+            else:
+                source_mc = values.get("max_concurrency")
+                if type(source_mc) is int and source_mc >= 1 and raw_ic == min(4, source_mc):
+                    # Leave default-derived image concurrency unpinned across max_concurrency changes.
+                    updates["image_concurrency"] = None
+        for dc_field, subgroup in self._subgroups():
+            updates[dc_field.name] = subgroup.from_manifest(values)
+        return replace(self, **updates) if updates else self
 
     def validate(self, context: ParameterContext) -> None:
         alias = context.alias
@@ -1681,7 +1815,12 @@ class RecipeParameters(ParameterGroup):
         self, args: Any, configuration: Any, alias: str, context: ParameterContext,
     ) -> tuple[RecipeParameters, frozenset[str]]:
         explicit = explicit_flags_from_args(args)
-        ctx = replace(context, root=self, defaults=self, explicit_flags=explicit)
+        ctx = replace(
+            context,
+            root=self,
+            defaults=context.defaults if context.defaults is not None else self,
+            explicit_flags=explicit,
+        )
 
         no_mtp = bool(getattr(args, "no_mtp", False))
         if no_mtp:
@@ -1778,6 +1917,23 @@ class RecipeParameters(ParameterGroup):
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         ctx = replace(context, root=self)
         return super().manifest_parameters(ctx)
+
+    def from_manifest(self, values: Mapping[str, Any]) -> RecipeParameters:
+        """Hydrate baseline parameters from a signed core's `PreparationManifest` `{key: value}` entries."""
+        updates = self._manifest_field_updates(values)
+        has_draft = values.get("speculation.has_draft") is True
+        for dc_field, subgroup in self._subgroups():
+            if dc_field.name == "speculation":
+                if has_draft:
+                    updates["speculation"] = subgroup.from_manifest(values)
+                else:
+                    updates["speculation"] = None
+            else:
+                updates[dc_field.name] = subgroup.from_manifest(values)
+        hydrated = replace(self, **updates) if updates else self
+        if self.speculation is not None and not has_draft:
+            hydrated = hydrated.without_speculation()
+        return hydrated
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         ctx = replace(context, root=self)

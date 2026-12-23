@@ -603,6 +603,7 @@ message ImageSpan {
 message ImageTokenLayout {
   uint32 feature_token = 1;
   ImageSpan span = 2;
+  optional uint32 video_feature_token = 3;
 }
 message FrontendContract {
   ToolParser tools = 1;
@@ -616,6 +617,12 @@ message FrontendContract {
   PrefixBoundary prefix_boundary = 9;
   ImageTokenLayout image_tokens = 10;
   SpeechFrontend speech = 11;
+  EnumValues reasoning_effort = 12;
+}
+// Accepted string values and the served default for an enumerated request option.
+message EnumValues {
+  repeated string values = 1;
+  string default_value = 2;
 }
 message SpeechFrontend {
   repeated string languages = 1;
@@ -668,6 +675,26 @@ message FrontendSettings {
   TemplateEncoding template_encoding = 4;
   PromptEncoder prompt_encoder = 5;
   optional uint32 image_placeholder_token_id = 6;
+  VideoInputSettings video = 7;
+}
+enum VideoFramingKind {
+  VIDEO_FRAMING_UNSPECIFIED = 0;
+  // Contiguous video placeholder tokens with no per-chunk timestamp prefix.
+  CONTIGUOUS_VIDEO_FRAMING = 1;
+  // Per-chunk `<X.X seconds><start><video...><end>` framing.
+  TIMESTAMPED_BRACKETED_VIDEO_FRAMING = 2;
+}
+message VideoInputSettings {
+  // Consecutive sampled frames folded into one patch vector (1 = 2D ViT, 2 = 2-frame tubelet).
+  uint32 temporal_patch_size = 1;
+  // Sampled frames encoded per VISION graph invocation (positive multiple of temporal_patch_size).
+  uint32 chunk_frames = 2;
+  float fps = 3;
+  uint32 min_frames = 4;
+  uint32 max_frames = 5;
+  uint64 min_pixels = 6;
+  uint64 max_pixels = 7;
+  VideoFramingKind framing = 8;
 }
 enum PromptEncoder {
   PROMPT_JINJA = 0;

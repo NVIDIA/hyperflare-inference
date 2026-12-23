@@ -14,12 +14,7 @@ pub fn pool_rank_zero(offer: PoolOffer, peers: &mut [RankStream]) -> Result<Opti
     let addresses = if offer.enabled {
         peers
             .iter()
-            .map(|peer| match peer {
-                RankStream::Tcp(stream) => Ok((stream.peer_addr()?, stream.local_addr()?)),
-                _ => Err(std::io::Error::other(
-                    "a pool requires TCP rank connections",
-                )),
-            })
+            .map(|peer| peer.tcp_peer_and_local_addr())
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(|e| record::io_failure("inspect pool rank connections", e))?
     } else {

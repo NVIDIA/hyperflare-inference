@@ -45,8 +45,15 @@ pub struct Peers {
     workers: Vec<thread::JoinHandle<()>>,
     ended: mpsc::Receiver<Result<(), String>>,
     remaining: usize,
+    rendezvous_token: Option<[u8; 32]>,
 }
 impl Peers {
+    /// Return the ephemeral rendezvous authentication token shared with peer agents, if every
+    /// peer advertised `rendezvous_auth`.
+    pub fn rendezvous_token(&self) -> Option<&[u8; 32]> {
+        self.rendezvous_token.as_ref()
+    }
+
     pub fn start(
         args: &mut Run,
         core: &AuthorizedCore,
@@ -66,6 +73,7 @@ impl Peers {
         let client = Client::open(args.agents_file.as_deref(), args.controller_key.as_deref())?;
         let nodes = client.peers(&args.hosts)?;
         let mut sessions = Vec::new();
+        let mut all_rendezvous_auth = true;
         let mut members = vec![Member {
             rank: 0,
             name: orbit::hostname(),
@@ -80,6 +88,7 @@ impl Peers {
             if !args.stage_only && (args.roce_ring || args.roce_chain) {
                 hello.require_roce_hairpin()?;
             }
+            all_rendezvous_auth &= hello.rendezvous_auth;
             let status: Value =
                 serde_json::from_slice(&session.request(frame::STATUS, &json!({}))?)?;
             let mut gpus = Vec::new();
@@ -117,7 +126,15 @@ impl Peers {
                 let (host, port) = address
                     .rsplit_once(':')
                     .ok_or("rendezvous requires HOST:PORT")?;
-                if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
+                let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+                let is_unspecified = unbracketed.parse::<IpAddr>().is_ok_and(|ip| match ip {
+                    IpAddr::V4(v4) => v4.is_unspecified(),
+                    IpAddr::V6(v6) => {
+                        v6.is_unspecified()
+                            || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+                    }
+                });
+                if is_unspecified {
                     SocketAddr::new(local, port.parse()?).to_string()
                 } else {
                     address.to_owned()
@@ -136,6 +153,15 @@ impl Peers {
         if args.stage_only {
             serving.push("--stage-only".into());
         }
+        let rendezvous_token: Option<[u8; 32]> = if all_rendezvous_auth {
+            let bytes = orbit::random(32)?;
+            Some(bytes.try_into().expect("32 random bytes"))
+        } else {
+            eprintln!(
+                "warning: multi-host serving rendezvous is unauthenticated because one or more agents do not advertise rendezvous_auth; upgrade agents with `flare agent install`"
+            );
+            None
+        };
         let primary = primary_path(path);
         let grant = Grant {
             group: group.clone(),
@@ -175,6 +201,7 @@ impl Peers {
             )
             .is_hairpin(),
             spec_digest: None,
+            rendezvous_token: rendezvous_token.as_ref().map(|t| orbit::hex(t)),
             transfer_fabric: None,
             single_host: false,
             issued,
@@ -190,6 +217,7 @@ impl Peers {
             workers: Vec::new(),
             ended,
             remaining: 0,
+            rendezvous_token,
         };
         for (index, (node, mut session)) in nodes.into_iter().zip(sessions).enumerate() {
             let rank = index + 1;
@@ -399,6 +427,7 @@ mod tests {
                         roce_hairpin: false,
                         sleep: false,
                         sparse_transfer: false,
+                        rendezvous_auth: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;

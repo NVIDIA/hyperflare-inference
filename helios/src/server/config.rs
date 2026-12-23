@@ -111,8 +111,12 @@ fn load_frontend_inner(
         Frontend::load_with_settings_unmarked(assets, defaults, frontend_settings)?
     };
     let declared = crate::model::declared_control_tokens(&frontend, contract_frontend)?;
-    let frontend = frontend.with_controls(declared);
+    let frontend = frontend
+        .with_controls(declared)
+        .with_reasoning_effort(contract_frontend.reasoning_effort.clone());
+    frontend.validate_declared_reasoning_effort()?;
     frontend.prepare_token_bytes()?;
+    let _ = frontend.reasoning_effort_vocabulary();
     Ok(frontend)
 }
 
@@ -421,17 +425,22 @@ impl Bootstrap {
             return Err("image preparation identifier differs from its settings".into());
         }
         let images = if model.contract.vision.enabled() {
+            let image_settings = frontend_settings
+                .image
+                .ok_or("vision requires prepared image settings")?;
             let mut processor = ImageProcessor::load(
-                frontend_settings
-                    .image
-                    .ok_or("vision requires prepared image settings")?,
+                image_settings,
                 image_limits(&model.contract.vision, model.limits.max_sequence_tokens)?,
-            )?;
+            )?
+            .with_video_settings(frontend_settings.video)?;
             validate_loaded_image_processor(&model, &mut processor, Some(&frontend))?;
             Some(processor)
         } else {
             if frontend_settings.image.is_some() {
                 return Err("text-only model must not declare image settings".into());
+            }
+            if frontend_settings.video.is_some() {
+                return Err("text-only model must not declare video settings".into());
             }
             None
         };
@@ -448,6 +457,18 @@ impl Bootstrap {
                 .collect::<Option<Vec<_>>>()
                 .ok_or("served_names must contain strings")?,
             Some(_) => return Err("served_names must be an array".into()),
+        };
+        let allowed_origins = match object.get("allowed_origins") {
+            None => Vec::new(),
+            Some(Value::Array(origins)) => {
+                let raw = origins
+                    .iter()
+                    .map(|origin| origin.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("allowed_origins must contain strings")?;
+                super::normalize_allowed_origins(&raw)?
+            }
+            Some(_) => return Err("allowed_origins must be an array".into()),
         };
         let (mut scheduling_policy, diffusion_scheduling_policy) = match object.get("scheduler_policy") {
             None => (
@@ -626,6 +647,7 @@ impl Bootstrap {
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
+            allowed_origins,
             served_names,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
@@ -762,27 +784,7 @@ fn resolve_server_sleep_wake(
     }
     #[cfg(not(feature = "runtime-core"))]
     {
-        if is_diffusion_only {
-            if raw_sleep_on_idle.is_some() && !sleep_from_config {
-                reject_for_diffusion(true, "sleep_on_idle_seconds")?;
-            }
-            if raw_wake_on_request == Some(true) && !wake_from_config {
-                reject_for_diffusion(true, "wake_on_request")?;
-            }
-            if raw_sleep_on_idle.is_some() {
-                eprintln!(
-                    "warning: ignoring [server] sleep_on_idle from host configuration for diffusion-only runtime"
-                );
-                return Ok((None, false));
-            }
-            if raw_wake_on_request == Some(true) {
-                eprintln!(
-                    "warning: ignoring [server] wake_on_request from host configuration for diffusion-only runtime"
-                );
-                return Ok((None, false));
-            }
-            return Ok((None, false));
-        }
+        let _ = (sleep_from_config, wake_from_config, is_diffusion_only);
         let wake = raw_wake_on_request.unwrap_or(raw_sleep_on_idle.is_some());
         Ok((raw_sleep_on_idle, wake))
     }
@@ -980,6 +982,36 @@ pub(crate) fn validate_loaded_image_processor(
             )
             .into());
         }
+    }
+    if let Some(video_token) = image_tokens.and_then(|layout| layout.video_feature_token) {
+        if processor.video_config().is_none() {
+            return Err(
+                "declared frontend.image_tokens.video_feature_token requires prepared frontend video settings"
+                    .into(),
+            );
+        }
+        if model.contract.frontend.image_layout
+            != Some(crate::model::contract::ImageLayoutKind::Qwen)
+        {
+            return Err(format!(
+                "image layout {:?} does not support prepared frontend video inputs",
+                model.contract.frontend.image_layout
+            )
+            .into());
+        }
+        if let Some(processor_video_token) = processor.video_token_id()
+            && processor_video_token != video_token
+        {
+            return Err(format!(
+                "declared frontend.image_tokens.video_feature_token ({video_token}) differs from image processor video_token_id ({processor_video_token})"
+            )
+            .into());
+        }
+    } else if processor.video_config().is_some() {
+        return Err(
+            "prepared frontend video settings require declared frontend.image_tokens.video_feature_token"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1582,7 +1614,8 @@ mod tests {
                     interior_tokens: vec![],
                     unscoped_tokens: vec![],
                 }),
-            });
+            video_feature_token: None,
+        });
             model
         };
         let load_area_budget = |max_soft_tokens: usize| {
@@ -1856,7 +1889,8 @@ mod tests {
                     interior_tokens: vec![],
                     unscoped_tokens: vec![],
                 }),
-            });
+            video_feature_token: None,
+        });
             model
         };
         let load_area_proc = |patch_size: usize| {
@@ -1996,6 +2030,7 @@ mod tests {
                 interior_tokens: vec![],
                 unscoped_tokens: vec![],
             }),
+            video_feature_token: None,
         });
         let mut mismatched_span = load_pm_proc("<image|>");
         let err = validate_loaded_image_processor(&span_pm_model, &mut mismatched_span, Some(&frontend))
@@ -2037,21 +2072,34 @@ mod tests {
     }
 
     #[test]
-    fn diffusion_sleep_and_wake_skip_config_sources_and_reject_cli_sources() {
+    fn diffusion_sleep_and_wake_resolve_identically_across_sources() {
         let idle = Some(std::time::Duration::from_secs(300));
-        // Config-sourced sleep/wake (including implied wake) warn and skip on diffusion cores.
+        // Diffusion-only cores accept both config and CLI sleep/wake settings with implied wake
+        // unless explicitly disabled, matching non-diffusion cores.
         assert_eq!(
-            resolve_server_sleep_wake(idle, true, Some(true), true, true).unwrap(),
-            (None, false)
+            resolve_server_sleep_wake(idle, true, None, false, true).unwrap(),
+            (idle, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(idle, true, Some(false), true, true).unwrap(),
+            (idle, false)
         );
         assert_eq!(
             resolve_server_sleep_wake(None, false, Some(true), true, true).unwrap(),
-            (None, false)
+            (None, true)
         );
-        // Explicit CLI sleep or wake still fails closed on diffusion cores.
-        assert!(resolve_server_sleep_wake(idle, false, None, false, true).is_err());
-        assert!(resolve_server_sleep_wake(None, false, Some(true), false, true).is_err());
-        assert!(resolve_server_sleep_wake(idle, true, Some(true), false, true).is_err());
+        assert_eq!(
+            resolve_server_sleep_wake(idle, false, None, false, true).unwrap(),
+            (idle, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(None, false, Some(true), false, true).unwrap(),
+            (None, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(idle, true, Some(true), false, true).unwrap(),
+            (idle, true)
+        );
         // Non-diffusion cores keep implied wake unless explicitly disabled.
         assert_eq!(
             resolve_server_sleep_wake(idle, false, None, false, false).unwrap(),
@@ -2148,7 +2196,8 @@ mod tests {
                     interior_tokens: vec![brk_id],
                     unscoped_tokens: vec![],
                 }),
-            });
+            video_feature_token: None,
+        });
             model
         };
 
@@ -2407,5 +2456,161 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("no core parameters"), "{error}");
+    }
+
+    #[test]
+    fn validate_loaded_image_processor_enforces_video_feature_token_and_explicit_settings() {
+        use crate::{
+            frontend::images::{ImageLimits, ImageSettings, QwenImageSettings},
+            model::{
+                CoreCapabilities, Modality, VisionCapabilities,
+                contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout},
+            },
+        };
+
+        let make_model = |video_feature_token: Option<u32>| {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+            model.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+            model.contract.frontend.position_dimensions = 3;
+            model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+                feature_token: 248_056,
+                video_feature_token,
+                span: None,
+            });
+            model.contract.vision = VisionCapabilities {
+                feature_slots: 1,
+                features_per_request: 256,
+                max_images: 4,
+                patches_per_feature: 4,
+                patch_capacities: vec![256, 1024],
+                patch_features: 0,
+            };
+            model
+        };
+        let legacy_qwen = QwenImageSettings {
+            min_pixels: 4096,
+            max_pixels: 65_536,
+            position_side: 48,
+            image_token_id: 248_056,
+            video_token_id: 248_057,
+        };
+        let video_settings = crate::frontend::images::video::VideoInputSettings {
+            fps: 2.0,
+            min_frames: 4,
+            max_frames: 768,
+            min_pixels: 4096,
+            max_pixels: 65_536,
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            framing: crate::frontend::images::video::VideoFramingKind::TimestampedBracketed,
+        };
+        let limits = ImageLimits {
+            max_images: 4,
+            max_patches_per_image: 1024,
+            max_total_patches: 1024,
+            patches_per_feature: 4,
+            ..Default::default()
+        };
+
+        // Legacy Qwen core (no video_feature_token, no video settings) loads cleanly as image-only.
+        let legacy_model = make_model(None);
+        let mut legacy_proc =
+            ImageProcessor::load(ImageSettings::Qwen(legacy_qwen.clone()), limits).unwrap();
+        assert!(legacy_proc.video_config().is_none());
+        validate_loaded_image_processor(&legacy_model, &mut legacy_proc, None).unwrap();
+        let legacy_caps = CoreCapabilities::from_contract(
+            &legacy_model.contract,
+            &crate::model::testing::manifest(&legacy_model),
+        )
+        .unwrap();
+        assert!(legacy_caps.accepts(Modality::Image));
+        assert!(!legacy_caps.accepts(Modality::Video));
+
+        // Declaring video_feature_token without frontend video settings fails load validation.
+        let video_model = make_model(Some(248_057));
+        let err = validate_loaded_image_processor(&video_model, &mut legacy_proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("prepared frontend video settings"), "{err}");
+
+        // Declaring frontend video settings without video_feature_token also fails load validation.
+        let mut video_proc = ImageProcessor::load(ImageSettings::Qwen(legacy_qwen), limits)
+            .unwrap()
+            .with_video_settings(Some(video_settings))
+            .unwrap();
+        let err = validate_loaded_image_processor(&legacy_model, &mut video_proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("video_feature_token"), "{err}");
+
+        // Declaring a mismatched video_feature_token fails parity validation.
+        let mismatched_model = make_model(Some(248_058));
+        let err = validate_loaded_image_processor(&mismatched_model, &mut video_proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("differs from image processor video_token_id"), "{err}");
+
+        // Matching video_feature_token + complete video settings succeeds and derives Modality::Video.
+        validate_loaded_image_processor(&video_model, &mut video_proc, None).unwrap();
+        let video_caps = CoreCapabilities::from_contract(
+            &video_model.contract,
+            &crate::model::testing::manifest(&video_model),
+        )
+        .unwrap();
+        assert!(video_caps.accepts(Modality::Image));
+        assert!(video_caps.accepts(Modality::Video));
+
+        // Unimplemented non-Qwen image layouts fail closed when video is declared.
+        let mut wrong_layout_model = make_model(Some(248_057));
+        wrong_layout_model.contract.frontend.image_layout = Some(ImageLayoutKind::Mimo);
+        let err = validate_loaded_image_processor(&wrong_layout_model, &mut video_proc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not support prepared frontend video inputs"), "{err}");
+
+        // Unimplemented non-Qwen preparation profiles fail closed in `with_video_settings`.
+        let unit_video_settings = crate::frontend::images::video::VideoInputSettings {
+            temporal_patch_size: 1,
+            chunk_frames: 1,
+            ..video_settings
+        };
+        for (settings, v_settings) in [
+            (
+                ImageSettings::Mimo(crate::frontend::images::MimoImageSettings {
+                    min_pixels: 4096,
+                    max_pixels: 65_536,
+                    image_mean: [0.5; 3],
+                    image_std: [0.5; 3],
+                }),
+                video_settings,
+            ),
+            (
+                ImageSettings::PatchMerge(crate::frontend::images::PatchMergeImageSettings {
+                    min_pixels: 4096,
+                    max_pixels: 65_536,
+                    patch_size: 14,
+                    image_mean: [0.5; 3],
+                    image_std: [0.5; 3],
+                    image_token: "<|image|>".into(),
+                    start_token: "<|image_start|>".into(),
+                    end_token: "<|image_end|>".into(),
+                }),
+                video_settings,
+            ),
+            (ImageSettings::PaddedGrid {}, unit_video_settings),
+            (ImageSettings::Moonvit {}, unit_video_settings),
+            (ImageSettings::Radio {}, unit_video_settings),
+            (ImageSettings::Deepseek4 {}, unit_video_settings),
+        ] {
+            let err = ImageProcessor::load(settings, limits)
+                .unwrap()
+                .with_video_settings(Some(v_settings))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("does not support video"), "{err}");
+        }
     }
 }

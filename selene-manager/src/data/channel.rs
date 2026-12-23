@@ -142,7 +142,7 @@ pub trait Rdma: Send + Sync {
 pub trait Pair: Send {
     /// This end's description for the peer.
     fn handshake(&self) -> Vec<u8>;
-    fn connect(&mut self, peer: &[u8]) -> io::Result<()>;
+    fn connect(&mut self, peer: &[u8], peer_ip: std::net::IpAddr) -> io::Result<()>;
     /// Post one signalled write into the peer's staging. Poll it before posting another.
     fn write(
         &mut self,
@@ -441,10 +441,10 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener, mut closing: watc
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+                Ok((stream, peer_addr)) => {
                     let inner = inner.clone();
                     let handle = inner.handle.clone();
-                    handle.spawn(async move { serve(inner, stream).await });
+                    handle.spawn(async move { serve(inner, stream, peer_addr.ip()).await });
                 }
                 Err(error) => {
                     // A transient accept failure (descriptor exhaustion) must not end the listener.
@@ -483,7 +483,7 @@ fn failure(error: impl std::fmt::Display) -> End {
     End::Failed(error.to_string())
 }
 
-async fn serve(inner: Arc<Inner>, stream: TcpStream) {
+async fn serve(inner: Arc<Inner>, stream: TcpStream, peer_ip: std::net::IpAddr) {
     let _ = stream.set_nodelay(true);
     set_buffers(&stream);
     // The handshake and the token share one budget.
@@ -522,7 +522,7 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
     // properly whichever way the handler ends.
     let mut rdma: Option<Box<dyn Pair>> = None;
     let result = tokio::select! {
-        result = run(&inner, transfer, &entry, &mut conn, &mut rdma) => result,
+        result = run(&inner, transfer, &entry, &mut conn, &mut rdma, peer_ip) => result,
         _ = async { let _ = stopped.wait_for(|stop| *stop).await; } => End::Stopped,
     };
     // Fence the queue pair: it moves to the error state, its requests are flushed and it is
@@ -578,6 +578,7 @@ async fn run(
     entry: &Transfer,
     conn: &mut Box<dyn Conn>,
     rdma: &mut Option<Box<dyn Pair>>,
+    peer_ip: std::net::IpAddr,
 ) -> End {
     let hello = match timeout(IO_TIMEOUT, ToManager::read(&mut *conn, inner.max_pages)).await {
         Ok(Ok(frame)) => frame,
@@ -593,11 +594,12 @@ async fn run(
                     .as_ref()
                     .is_none_or(|(layout, _)| layout.world() == 1) =>
         {
-            match open_rdma(inner, conn, &peer).await {
+            match open_rdma(inner, conn, &peer, peer_ip).await {
                 Ok(channel) => *rdma = Some(channel),
                 Err(error) => {
                     // Say why before the connection closes, so the instance falls back.
                     let _ = ToInstance::Abort(error.to_string()).write(conn).await;
+                    let _ = conn.flush().await;
                     return failure(error);
                 }
             }
@@ -605,6 +607,7 @@ async fn run(
         ToManager::Hello(Carrier::Rdma(_)) => {
             let message = "RDMA carries only unsliced claim windows";
             let _ = ToInstance::Abort(message.into()).write(conn).await;
+            let _ = conn.flush().await;
             return End::Failed(message.into());
         }
         _ => return End::Failed("the instance did not open with a hello".into()),
@@ -619,24 +622,26 @@ async fn run(
     }
 }
 
-/// Make a queue pair for the instance's, answer with ours and bring it up.
+/// Make a queue pair for the instance's, connect it against the peer's handshake
+/// and peer IP, and only then advertise our handshake via `Accept`.
 async fn open_rdma(
     inner: &Inner,
     conn: &mut Box<dyn Conn>,
     peer: &[u8],
+    peer_ip: std::net::IpAddr,
 ) -> io::Result<Box<dyn Pair>> {
     let rdma = inner
         .rdma
         .as_ref()
         .ok_or_else(|| invalid("this manager does not offer RDMA"))?;
     let mut pair = rdma.pair()?;
+    pair.connect(peer, peer_ip)?;
     let handshake = pair.handshake();
     within(IO_TIMEOUT, "the instance stopped reading", async {
         ToInstance::Accept(handshake).write(conn).await?;
         conn.flush().await
     })
     .await?;
-    pair.connect(peer)?;
     Ok(pair)
 }
 
@@ -692,7 +697,10 @@ async fn send_windows(
                 else {
                     return Err(invalid("a claim's instance sends only credits"));
                 };
-                if shape.length > length || !offset.is_multiple_of(4096) {
+                if shape.length > length
+                    || !offset.is_multiple_of(4096)
+                    || offset.checked_add(length).is_none()
+                {
                     return Err(invalid("a window does not fit the slot the instance lent"));
                 }
                 // Coalesce contiguous runs of `parts` and RDMA-write each run into the lent slot
@@ -705,18 +713,25 @@ async fn send_windows(
                         continue;
                     }
                     match run {
-                        Some((start, rlen)) if start + rlen == at => {
-                            run = Some((start, rlen + len));
+                        Some((start, rlen)) if start.checked_add(rlen) == Some(at) => {
+                            let next_rlen = rlen
+                                .checked_add(len)
+                                .ok_or_else(|| invalid("packed RDMA run length overflow"))?;
+                            run = Some((start, next_rlen));
                         }
                         Some((start, rlen)) => {
-                            channel.write(
-                                window.region,
-                                window.offset + start,
-                                rlen,
-                                offset + dst_cursor,
-                            )?;
+                            let local_offset = window
+                                .offset
+                                .checked_add(start)
+                                .ok_or_else(|| invalid("packed RDMA local offset overflow"))?;
+                            let remote_offset = offset
+                                .checked_add(dst_cursor)
+                                .ok_or_else(|| invalid("packed RDMA slot offset overflow"))?;
+                            channel.write(window.region, local_offset, rlen, remote_offset)?;
                             rdma_done(channel).await?;
-                            dst_cursor += rlen;
+                            dst_cursor = dst_cursor
+                                .checked_add(rlen)
+                                .ok_or_else(|| invalid("packed RDMA cursor overflow"))?;
                             run = Some((at, len));
                         }
                         None => {
@@ -725,12 +740,14 @@ async fn send_windows(
                     }
                 }
                 if let Some((start, rlen)) = run {
-                    channel.write(
-                        window.region,
-                        window.offset + start,
-                        rlen,
-                        offset + dst_cursor,
-                    )?;
+                    let local_offset = window
+                        .offset
+                        .checked_add(start)
+                        .ok_or_else(|| invalid("packed RDMA local offset overflow"))?;
+                    let remote_offset = offset
+                        .checked_add(dst_cursor)
+                        .ok_or_else(|| invalid("packed RDMA slot offset overflow"))?;
+                    channel.write(window.region, local_offset, rlen, remote_offset)?;
                     rdma_done(channel).await?;
                 }
                 within(IO_TIMEOUT, "the instance stopped reading", async {
@@ -776,7 +793,10 @@ async fn send_windows(
             else {
                 return Err(invalid("a claim's instance sends only credits"));
             };
-            if window.shape.length > length || !offset.is_multiple_of(4096) {
+            if window.shape.length > length
+                || !offset.is_multiple_of(4096)
+                || offset.checked_add(length).is_none()
+            {
                 return Err(invalid("a window does not fit the slot the instance lent"));
             }
             channel.write(window.region, window.offset, window.shape.length, offset)?;
@@ -1847,6 +1867,7 @@ mod tests {
             pub remote: Arc<Mutex<Vec<u8>>>,
             pub regions: Arc<LocalRegions>,
             pub fail_close: bool,
+            pub fail_connect: bool,
         }
 
         struct Queue {
@@ -1854,6 +1875,7 @@ mod tests {
             regions: Arc<LocalRegions>,
             done: bool,
             fail_close: bool,
+            fail_connect: bool,
         }
 
         impl Rdma for Device {
@@ -1863,6 +1885,7 @@ mod tests {
                     regions: self.regions.clone(),
                     done: false,
                     fail_close: self.fail_close,
+                    fail_connect: self.fail_connect,
                 }))
             }
         }
@@ -1871,7 +1894,10 @@ mod tests {
             fn handshake(&self) -> Vec<u8> {
                 vec![7]
             }
-            fn connect(&mut self, _: &[u8]) -> io::Result<()> {
+            fn connect(&mut self, _: &[u8], _: std::net::IpAddr) -> io::Result<()> {
+                if self.fail_connect {
+                    return Err(invalid("rejected RDMA peer"));
+                }
                 Ok(())
             }
             fn write(
@@ -1933,6 +1959,7 @@ mod tests {
         let remote = Arc::new(Mutex::new(vec![0u8; 1 << 20]));
         let device = fake_rdma::Device {
             fail_close,
+            fail_connect: false,
             remote: remote.clone(),
             regions: regions.clone(),
         };
@@ -2354,5 +2381,97 @@ mod tests {
                 );
             })
         }
+    }
+
+    #[test]
+    fn packed_rdma_credit_offset_overflow_is_rejected_without_wrap() {
+        bounded(async {
+            let (hub, mut events, address, regions, _, _) = start_fake_rdma();
+            let (transfer, token) = hub.open(Kind::Get).unwrap();
+            let mut conn = dial_rdma(&address, &token).await;
+            ToManager::Credit {
+                offset: u64::MAX & !4095,
+                length: PAGE as u64,
+            }
+            .write(&mut conn)
+            .await
+            .unwrap();
+            let payload = vec![5u8; 64];
+            fill(&regions, Region::Arena, 0, &payload);
+            let packed = flare_selene::shared::wire::PackedWindow {
+                units: vec![flare_selene::shared::wire::PackedUnit {
+                    kind: 0,
+                    logical_index: 0,
+                    original_length: PAGE as u64,
+                    stored_length: payload.len() as u64,
+                    representation: 1,
+                    stored_crc: flare_selene::shared::packed::crc32(&payload),
+                    original_crc: 7,
+                    profile: vec![1; 32],
+                    ..Default::default()
+                }],
+            };
+            hub.push_window(
+                transfer,
+                WindowOut {
+                    packed: Some(packed),
+                    shape: Shape {
+                        index: 0,
+                        record: 0,
+                        first_page: 0,
+                        page_count: 1,
+                        row: false,
+                        length: payload.len() as u64,
+                    },
+                    page_xxh3: Vec::new(),
+                    row_xxh3: 0,
+                    region: Region::Arena,
+                    offset: 0,
+                },
+            );
+            assert!(matches!(next(&mut events).await, Event::Failed { .. }));
+            assert!(matches!(next(&mut events).await, Event::Closed { .. }));
+        });
+    }
+
+    #[test]
+    fn failed_rdma_connect_sends_abort_without_accept() {
+        bounded(async {
+            let staging = Arena::new(1 << 20).unwrap();
+            let regions = Arc::new(LocalRegions::new(
+                Arena::new(1 << 20).unwrap(),
+                staging,
+            ));
+            let device = fake_rdma::Device {
+                fail_close: false,
+                fail_connect: true,
+                remote: Arc::new(Mutex::new(vec![0u8; 4096])),
+                regions: regions.clone(),
+            };
+            let listener = StdListener::bind("127.0.0.1:0").unwrap();
+            let (hub, mut events) = Hub::start(
+                &Handle::current(),
+                listener,
+                regions,
+                None,
+                64,
+                Some(Arc::new(device)),
+            )
+            .unwrap();
+            let (_transfer, token) = hub.open(Kind::Get).unwrap();
+            let mut stream = TcpStream::connect(hub.address()).await.unwrap();
+            stream.write_all(&token).await.unwrap();
+            ToManager::Hello(Carrier::Rdma(vec![1]))
+                .write(&mut stream)
+                .await
+                .unwrap();
+            let reply = frame(&mut stream).await;
+            assert!(
+                matches!(reply, ToInstance::Abort(ref msg) if msg.contains("rejected RDMA peer")),
+                "expected Abort without Accept, got {reply:?}"
+            );
+            assert!(matches!(next(&mut events).await, Event::Failed { .. }));
+            assert!(matches!(next(&mut events).await, Event::Closed { .. }));
+        });
     }
 }

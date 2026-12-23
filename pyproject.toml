@@ -57,7 +57,7 @@ flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.g
 include = ["ignition*"]
 
 [tool.setuptools.package-data]
-"ignition.preparation" = ["ladders/*.json", "kv_codec_gpu.cu", "queued_upload_sm89.ptx"]
+"ignition.preparation" = ["ladders/*.json", "kv_codec_gpu.cu", "queued_upload.ptx"]
 "ignition.components.async_transfer" = ["csrc/*.h"]
 
 [tool.pytest.ini_options]

@@ -15,6 +15,19 @@ import json
 from pathlib import Path
 import weakref
 
+QUEUED_UPLOAD_CAPABILITIES = ((8, 0), (8, 6), (8, 9))
+_QUEUED_UPLOAD_SOURCE = Path(__file__).with_name("queued_upload.ptx")
+_QUEUED_UPLOAD_SM89_MODULE_NAME = "queued_upload_sm89"
+
+
+def queued_upload_module_name(capability: tuple[int, int]) -> str:
+    """Return the exported queued-upload module name for ``capability``.
+
+    SM89 keeps ``queued_upload_sm89`` so newly exported Ada cores remain
+    loadable by older Helios builds; Ampere targets emit ``queued_upload``.
+    """
+    return _QUEUED_UPLOAD_SM89_MODULE_NAME if capability == (8, 9) else _QUEUED_UPLOAD_SOURCE.stem
+
 
 @dataclass(frozen=True)
 class Reference:
@@ -542,12 +555,15 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     # Absent cache configuration stays absent; the native exporter decides.
     cache = _OPTIONS.get()
     extra_modules = {}
-    if getattr(prepared, "async_transfers", ()) and torch.cuda.get_device_capability(storage.device) == (8, 9):
-        from .cubin import compile_cubin
+    if getattr(prepared, "async_transfers", ()):
+        capability = tuple(int(x) for x in torch.cuda.get_device_capability(storage.device))
+        if capability in QUEUED_UPLOAD_CAPABILITIES:
+            from .cubin import compile_cubin
 
-        source = Path(__file__).with_name("queued_upload_sm89.ptx")
-        kernel_cache = None if cache is None else cache.kernel_cache
-        extra_modules[source.stem] = str(compile_cubin(source, (8, 9), kernel_cache, "queued_upload"))
+            kernel_cache = None if cache is None else cache.kernel_cache
+            extra_modules[queued_upload_module_name(capability)] = str(
+                compile_cubin(_QUEUED_UPLOAD_SOURCE, capability, kernel_cache, "queued_upload")
+            )
     server = None if bundle_only else {**prepared.server_config, **options}
     if server is not None and "sampling_defaults" in server and server["sampling_defaults"] is None:
         server = {key: value for key, value in server.items() if key != "sampling_defaults"}

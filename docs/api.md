@@ -25,6 +25,7 @@ Clients execute tools and return results in subsequent turns.
 | `DELETE /v1/videos/{id}` | Active or completed video ID | Cancels in-flight job and removes stored record/MP4 (`video.deleted`) |
 | `POST /v1/audio/speech` | Text `input`, registered `voice` (ID or name) or inline `ref_audio`, optional `language`, `instructions`, `ref_text`, `response_format` (`wav`, `pcm`, `flac`), `stream`, `stream_format` (`audio`, `sse`), sampling parameters, `core_parameters` | Buffered or streamed WAV/PCM/FLAC audio or SSE `speech.audio.delta` / `speech.audio.done` events |
 | `GET /v1/audio/voices` / `POST /v1/audio/voices` / `DELETE /v1/audio/voices/{id}` | Registered reference voice listing, multipart reference WAV upload (`name`, `audio` or `audio_sample`, optional `ref_text`), or voice deletion by ID or name | Speech capability metadata plus stored `audio.voice` records (`audio.voice.deleted` on delete) |
+| `flare.continuations.v1.ContinuationService` (HTTP/2 gRPC on the same port) | Turn-boundary continuation CRUD, streaming zero-decode `Append`, bidirectional single-branch `Session` (`StartTurn`, `CancelTurn`) | Capability negotiation, in-memory turn continuations, and streamed turn events (see [transactional-continuations.md](transactional-continuations.md)) |
 
 ## Tokenization
 
@@ -83,8 +84,10 @@ admission rules, counts every request that reaches it toward
   loaded model and echo its advertised `id`.
 - **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with bearer key
   (auth errors use OpenAI JSON; discovery errors use `{"error": "message"}`).
-  `/api/show` accepts uncompressed JSON `{"model": "NAME", "verbose": bool?}`
-  (400 malformed, 404 unknown), reporting contract-derived capabilities
+  `/api/show` accepts uncompressed `application/json` `{"model": "NAME",
+  "verbose": bool?}` bounded to `64 KiB` and a `15 s` body-read timeout
+  (`400` malformed, `404` unknown, `408` timeout, `413` oversized, `415`
+  unsupported media type), reporting contract-derived capabilities
   (`completion`, `vision`, `tools`, `thinking`, `image_generation`, `video_generation`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
@@ -166,19 +169,46 @@ api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
 Bearer and/or `x-api-key: KEY` (if both are present, both must match).
 `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
 
+Browser origin validation (`helios/src/server.rs`,
+`helios/src/server/websocket.rs`) rejects cross-origin browser requests with
+HTTP `403` `permission_error` unless the request is same-origin (matching
+`Origin` against `Host`, or HTTP/2 `:authority` when `Host` is absent) or
+matches an exact `http://host[:port]` / `https://host[:port]` entry configured
+via `--allow-origin` / `[server] allowed_origins` (wildcards and `"null"` are
+rejected). Duplicate, coalesced, or non-UTF-8 `Origin` or `Sec-Fetch-Site`
+headers fail closed, and non-`same-origin`/`none` `Sec-Fetch-Site` values
+require an explicitly allowlisted `Origin`. On HTTP routes, this check runs on
+non-safe methods (methods other than `GET`, `HEAD`, and `OPTIONS`) when no
+serving API key is configured; on `GET /v1/responses` WebSocket upgrades, origin
+validation runs unconditionally regardless of API key configuration.
+
+The single-port listener multiplexes HTTP/1.1 (with WebSocket upgrades) and
+HTTP/2 prior knowledge (including gRPC `ContinuationService`) with a `15 s`
+initial protocol-detection and HTTP/1.1 header-read / idle keep-alive timeout,
+and HTTP/2 server keep-alive PINGs every `30 s` with a `15 s` acknowledgment
+timeout (`helios/src/server/listener.rs`).
+
 Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`
 bounded to `max_body_bytes` (default `32 MiB`) encoded and decoded, with a 60 s
-body-read timeout (`helios/src/server/http.rs`). OpenAI/Responses errors use
+body-read timeout (`helios/src/server/http.rs`). Audio routes
+(`POST /v1/audio/speech` and `POST /v1/audio/voices` multipart uploads) enforce
+the same 60 s body-read deadline (`helios/src/server/audio.rs`). Control routes
+(`/v1/sleep`, `/v1/wake_up`, `/v1/cache/reset`, and `/api/show`) bound request
+bodies to `64 KiB` and a `15 s` read timeout. OpenAI/Responses errors use
 `{"error": {"type", "message", "param": null, "code"}}`; Messages uses
 `{"type": "error", "error": {"type", "message"}}`. Submitted requests return
 `x-request-id`. Status codes: `400` `invalid_request_error` (typed
 `error.code`: `context_length_exceeded`—including when `max_tokens` or
 `max_completion_tokens` is omitted or `null` and zero context remains, while
 explicit `max_tokens: 0` keeps the output-limit range error—`unsupported_feature`,
-`invalid_grammar`, `invalid_image`), `401` `authentication_error`, `408`
-`REQUEST_TIMEOUT` (60 s body-read timeout), `413` `request_too_large`, `415`
-unsupported `Content-Encoding` (or compressed System One multipart), `429`
-`rate_limit_error` (HTTP admission slots full), `500` `server_error` /
+`invalid_grammar`, `invalid_image`), `401` `authentication_error`, `403`
+`permission_error` (cross-origin browser or `Sec-Fetch-Site` rejection), `408`
+`REQUEST_TIMEOUT` (60 s body-read timeout on generation/image/video/audio
+routes, 15 s on control routes), `413` `request_too_large` (or
+`invalid_request_error` on control and audio routes), `415` unsupported
+`Content-Encoding` or media type (including non-JSON `/api/show` or compressed
+System One multipart), `429` `rate_limit_error` (HTTP admission slots or
+concurrent WebSocket connection limit reached), `500` `server_error` /
 `api_error` (execution or tool/grammar validation failure), `503` (queue full,
 admission paused, or runtime unavailable).
 
@@ -191,8 +221,13 @@ and keepalive comments appear on waits >15 s. Batched completions reserve one
 admission slot per choice and validate all children before submission. Client
 disconnect cancels all unfinished children and drains native work before
 reclamation. Slow readers pause without dropping output up to allowed output
-length; finished unread responses hold admission slots but no model slots or
-live KV pages.
+length while making socket write progress; finished unread responses hold
+admission slots (but no model slots or live KV pages) until drained. If a
+stalled socket write makes no progress for 60 s, or if Unix TCP keepalive or
+Linux `TCP_USER_TIMEOUT` detects an unresponsive peer
+(`helios/src/server/listener.rs`), Helios closes the connection, cancels any
+unfinished generation, and releases its HTTP admission, model capacity, and
+connection slots.
 
 ## Health and metrics
 
@@ -369,8 +404,10 @@ offload, and async-transfer series. Key invariants:
 ## Administration: VMM sleep, wake, and cache reset
 
 Administration routes require `Authorization: Bearer KEY` when a serving key is
-configured and bypass generation admission limits so operators can manage a
-paused or sleeping server (`helios/src/server.rs`,
+configured, enforce browser origin validation on unauthenticated `POST`
+requests, bound request bodies to `64 KiB` and a `15 s` read timeout (`408` on
+timeout, `413` on oversize), and bypass generation admission limits so operators
+can manage a paused or sleeping server (`helios/src/server.rs`,
 `helios/src/runtime_core/sleep.rs`):
 
 - `GET /v1/sleep`: returns `{"is_sleeping", "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes"}` (HTTP 503 if the runtime is unavailable).
@@ -397,10 +434,9 @@ paused or sleeping server (`helios/src/server.rs`,
   host backups and reloads from local core files on wake. Transitioning from
   level `1` to level `2` while sleeping drops the host backup without waking;
   level `2` to level `1` returns HTTP 400. Cores using non-VMM device
-  allocations (`cuMemAlloc_v2`), cores declaring `Execution.async_transfers`
-  without resolvable referenced `Execution.tuning_graphs`, and multi-host
-  distributed clusters serving `Execution.async_transfers` cores reject sleep
-  with HTTP 400 (`unsupported_feature`). While sleeping, generation routes
+  allocations (`cuMemAlloc_v2`) and cores declaring `Execution.async_transfers`
+  without resolvable referenced `Execution.tuning_graphs` reject sleep with
+  HTTP 400 (`unsupported_feature`). While sleeping, generation routes
   (including `GET /v1/responses` WebSocket `response.create` frames) return
   HTTP 503 (`server is sleeping`) unless `--wake-on-request` (`[server]
   wake_on_request`) is enabled; when enabled, concurrent arriving requests
@@ -417,15 +453,18 @@ paused or sleeping server (`helios/src/server.rs`,
   replays any early-completed startup tuning graphs (reloading exclusive
   stateless cubins on demand and tearing them down immediately) **before**
   remapping shared KV/state pools so the startup cache budget fits without VRAM
-  growth, then remaps and zeroes shared KV/state/`DEVICE_POOL` allocations,
-  restores any remaining non-replayed tuning outputs, zeroes async-transfer
-  `device_completions`, resets paused `Execution.async_transfers` command
-  rings, cancellation epochs, `active_inflight` gauges, and host completion
-  tables while preserving startup geometry and cumulative lifetime telemetry
-  counters, restarts async-transfer channels and replays retained
-  `Execution.tuning_graphs` (verifying terminal status `0` under an aggregate
-  540 s per-rank deadline) before restarting persistent workers, and resumes
-  HTTP admission if sleep paused it (preserving any explicit
+  growth, then remaps and zeroes shared KV/state/`DEVICE_POOL` allocations and
+  restores any remaining non-replayed tuning outputs. On both levels, Helios
+  then zeroes async-transfer `device_completions`, resets paused
+  `Execution.async_transfers` command rings, cancellation epochs,
+  `active_inflight` gauges, and host completion tables while preserving startup
+  geometry and cumulative lifetime telemetry counters, restarts async-transfer
+  channels and replays retained referenced `Execution.tuning_graphs` (verifying
+  terminal status `0` under an aggregate 540 s per-rank deadline; on multi-host
+  clusters, rank zero coordinates per-graph `TUNE`/`TUNED` replay across all
+  hosts with collective and async-transfer health polling after every host
+  finishes VMM remap and channel startup) before restarting persistent workers,
+  and resumes HTTP admission if sleep paused it (preserving any explicit
   `Server::pause_admission()`). If CUDA memory allocation fails with OOM during
   wake, newly mapped ranges roll back cleanly and backups stay intact so
   `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when already
@@ -444,7 +483,7 @@ default, desktop client only when `[server] advertise = true`; peer ranks and
 
 | Bind address | Advertised addresses |
 | --- | --- |
-| Loopback (`127.0.0.1`, `::1`) | None |
+| Loopback (`127.0.0.1`, `::1`) | That loopback address strictly on the loopback interface (same-machine discovery only; never announced on LAN interfaces) |
 | `0.0.0.0` | IPv4 addresses of up, non-loopback, non-point-to-point interfaces |
 | `::` | Non-link-local (`fe80::/10` excluded) IPv6, plus IPv4 when dual-stack (Linux unless `bindv6only=1`; never Windows) |
 | Specific address | That address on its owning interface |
@@ -493,8 +532,14 @@ keys:
 
 The agent refreshes the live TXT record after `PAIR` and `CONTROLLERS` updates
 and sends an mDNS goodbye when it exits cleanly. `flare orbit discover` browses
-`_flare-agent._tcp.local.` (default 3 seconds) and `flare orbit pair` resolves
-bare advertised names against discovered fingerprints.
+`_flare-agent._tcp.local.` (default 3 seconds) and filters discovered addresses
+to attached local interface subnets (rejecting off-subnet, loopback,
+unspecified, multicast, broadcast, unscoped `fe80::/10`, and IPv4
+network/directed-broadcast addresses while preserving `/31` and `/32`,
+preferring IPv4 deterministically). `flare orbit pair` and `flare agent pair`
+resolve bare advertised names against discovered fingerprints and require
+interactive terminal confirmation or `--accept-mdns` when pairing an uncoded
+bare name over mDNS, failing closed in non-interactive mode.
 
 ## Conversation and tool semantics
 
@@ -666,26 +711,52 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   injects the unique legal control token (without logprobs) or parks for a
   single width-1 masked step (`one_shot_mask`), terminating cleanly via
   `Termination::ProtocolStop` on empty-frame spin or intervention-cap overflow.
-- **Multi-window vision & Anthropic specifics.** Accepts base64 PNG, JPEG,
-  static WebP, and non-animated GIF (no remote fetch/animation). Images encode
-  sequentially into bounded feature windows reused across chunked prefill via
-  private snapshot/restore (not counted as cached tokens). Admission costs all
-  images before rejecting (never downscales for history); framing tokens count
-  in `prompt_tokens` not `multimodal_tokens.image`. Full-span prefix hits skip
-  vision graphs; partial hits recompute; host cache skips decode/preprocess
-  without persistent GPU embeddings. On Messages: `context_management` accepts
-  `clear_thinking_20251015` with `keep: "all"` only; `cache_control` on the
-  first four user-message `text`/`image`/`tool_result` blocks marks advisory
-  checkpoint candidates without overriding anchor priority
+- **Multi-window vision, video inputs, & Anthropic specifics.** Accepts base64
+  PNG, JPEG, static WebP, and non-animated GIF (no remote fetch/animation). On
+  vision cores declaring `image_tokens.video_feature_token` and video
+  preprocessing settings whose host passes hardware NVDEC H.264 probing at
+  startup, `video_url` content parts also accept base64 MP4
+  (`data:video/mp4;base64,...`, H.264, no remote fetch) and advertise `"video"`
+  in `input_modalities`; when NVDEC is unavailable, servers fail closed by
+  omitting `"video"` from `input_modalities` and rejecting `video_url` requests
+  with HTTP 400 `unsupported_feature` (or HTTP 503 `server_unavailable` if an
+  unconfirmed NVDEC stream drain disables the decoder). Admission demuxes MP4
+  container metadata without invoking GPU decode and splits each clip into
+  per-chunk conditioned vision inputs packed through existing `VISION` graphs
+  alongside images; frames are decoded lazily on demand through a bounded
+  sliding window during vision preparation, so full-span prefix hits and
+  over-budget rejections perform zero NVDEC decode. Images and video chunks
+  encode sequentially into bounded feature windows reused across chunked
+  prefill via private snapshot/restore (not counted as cached tokens).
+  Admission costs all images and video clips before rejecting (never
+  downscaling for history); framing tokens count in `prompt_tokens` not
+  `multimodal_tokens.image`. Full-span prefix hits skip vision graphs; partial
+  hits recompute; host cache skips decode/preprocess without persistent GPU
+  embeddings. On Messages: `context_management` accepts `clear_thinking_20251015`
+  with `keep: "all"` only; `cache_control` on the first four user-message
+  `text`/`image`/`tool_result` blocks marks advisory checkpoint candidates
+  without overriding anchor priority
   ([exact endpoint capture](gpu-prefix-cache.md#exact-endpoint-capture));
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
-  thinking from other providers replays normally).
+  thinking from other providers replays normally); deferred tool loading honors
+  `defer_loading: true` on client tool declarations (requiring at least one
+  non-deferred tool), omits deferred schemas from the initial prompt until
+  referenced by `{"type": "tool_reference", "tool_name": "..."}` inside a
+  `tool_result` or `{"type": "tool_addition", "tool": {"type": "tool_reference",
+  "name": "..."}}` inside a `messages[]` `system` message (or explicitly
+  selected by a named `tool_choice`), renders activated schemas at the point of reference in the
+  active prompt encoder's format (native mid-conversation system tool blocks on
+  DeepSeek V4.1 and TMLv0, inline system or `<system>`/`<system-reminder>`
+  blocks on Jinja and DeepSeek V4), and activates their output parsing and
+  strict-schema grammars only once loaded. Non-custom hosted tool declarations
+  remain rejected with HTTP 400 (`unsupported_feature`).
 
 ## Responses storage, chaining, and WebSocket mode
 
 `store` defaults to `false` (explicit `null` normalizes to `false`);
 `conversation`, background requests, and automatic truncation are rejected.
-Setting `store: true` on HTTP `POST /v1/responses` (buffered JSON, streaming
+Responses receive 128-bit cryptographically random identifiers in the format
+`resp-<32 lowercase hex digits>`. Setting `store: true` on HTTP `POST /v1/responses` (buffered JSON, streaming
 SSE, or `generate: false` warmup) or WebSocket `response.create` retains the
 completed or incomplete response in a bounded, process-local in-memory LRU and
 idle-TTL store (`1,024` entries, `256 MiB` estimated total bytes, `3,600 s`
@@ -714,8 +785,13 @@ transient `timings` extension) or HTTP 404 `not_found_error`.
 `not_found_error`). Both routes require the configured serving API key and
 bypass generation admission slots.
 
-`GET /v1/responses` accepts authenticated WebSocket upgrades (bounded by
-`max_body_bytes` per frame/message). Clients send `{"type": "response.create",
+`GET /v1/responses` accepts WebSocket upgrades (enforcing browser origin
+validation unconditionally and API key authentication when configured, bounded
+by `max_body_bytes` per frame/message). Concurrent WebSocket connections are
+capped at `(max_connections / 2).clamp(16, 256)` (`429` `rate_limit_error` when
+full), and idle sockets receive a WebSocket `Ping` after `60 s` and close if no
+`Pong` or client frame arrives within `30 s` (`helios/src/server/websocket.rs`).
+Clients send `{"type": "response.create",
 ...}` JSON text frames sequentially and receive the standard `Protocol::Responses`
 JSON event stream (`response.created` through `response.completed`,
 `response.incomplete`, `response.failed`, or `response.cancelled`). Setting
@@ -725,11 +801,13 @@ running (idle sockets hold no generation slots). Sending a second
 `response.create` while a response is already running emits a `status: 400`
 WebSocket error event while leaving the active turn and socket open. For
 `store: false` turns, each WebSocket connection retains at most one
-connection-local response entry (capped at `64 MiB`, dropped on disconnect, and
+connection-local response entry (capped at `64 MiB` per socket and `256 MiB`
+combined across all active WebSocket connections, dropped on disconnect, and
 never visible to other sockets or HTTP). The connection-local entry updates only
 after the terminal `response.completed` or `response.incomplete` event is sent.
-If a `store: false` entry exceeds `64 MiB`, the connection-local entry is
-cleared so a subsequent chained turn returns `previous_response_not_found`.
+If a `store: false` entry exceeds `64 MiB` or the `256 MiB` global WebSocket
+cache budget, the connection-local entry is cleared so a subsequent chained turn
+returns `previous_response_not_found`.
 Completing a `store: true` turn also clears the connection-local entry; those
 entries live exclusively in the server-wide store so deletion, expiration, and
 eviction invalidate chaining on the originating socket as well. Setting
@@ -877,7 +955,18 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `drop_thinking`, continuation, `add_generation_prompt=false`). Chat assistant
   messages accept prior reasoning via `reasoning_content`, `thinking`, or
   `reasoning` (in precedence order) and nested `reasoning.effort` when top-level
-  `reasoning_effort` is absent/null.
+  `reasoning_effort` is absent/null. A core that declares a reasoning-effort
+  vocabulary replaces the encoder-level defaults above: its `values` are the
+  accepted names, its `default_value` is what a request that names no effort is
+  served, an explicit `reasoning_effort` outside `values` fails admission, and
+  abstract levels (`minimal` through `max`, and Messages `thinking.budget_tokens`)
+  select the first name of their preference ladder that appears in `values`, so
+  `max` takes the highest declared level. The continuation service's
+  `GetCapabilities` RPC reports the vocabulary as `reasoning_efforts` and
+  `default_reasoning_effort`; a core that declares none reports the levels its
+  prompt encoder or prepared chat template implements, and both fields are empty
+  when it implements no level. A turn names its own level through
+  `StartTurn.reasoning_effort`. No OpenAI route carries the vocabulary.
 - **Multiple chat choices (`n`).** `POST /v1/chat/completions` accepts positive
   integer `n` (`best_of`, when present, must equal `n`), returning `choices[0..n]`
   with advancing seed (`seed + choice_index`, wrapping on `u64` overflow),
@@ -973,15 +1062,18 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   internally inside `DIFFUSION_ENCODE` while exposing guidance strength through
   declared `core_parameters` such as `guidance_scale`.
 - **Sleep and cache reset.** Both multimodal omni cores (`ServingRuntime::Text`)
-  and pure-diffusion cores (`ServingRuntime::Diffusion`) support `POST /v1/sleep`
-  and `POST /v1/wake_up`, draining in-flight diffusion steps and image
-  preprocessing before releasing VMM physical backing. When no VMM sleep
-  controller is attached, `POST /v1/sleep` returns HTTP 400 on both runtimes,
-  `POST /v1/wake_up` returns HTTP 400 on `ServingRuntime::Diffusion` and is an
-  idempotent HTTP 200 no-op (`restored_bytes: 0`) on `ServingRuntime::Text`,
-  and `GET /v1/sleep` remains a status query. `POST /v1/cache/reset` is
-  supported on multimodal omni cores and returns HTTP 400 on pure-diffusion
-  cores because they do not allocate a prefix KV cache.
+  and pure-diffusion cores (`ServingRuntime::Diffusion`) support `POST /v1/sleep`,
+  `POST /v1/wake_up`, `--sleep-on-idle`, `--sleep-on-idle-level`, and
+  `--wake-on-request`, draining in-flight diffusion steps, image preprocessing,
+  streaming image responses, and background video jobs before releasing VMM
+  physical backing and waking transparently on arriving `/v1/images/generations`,
+  `/v1/images/edits`, `/v1/videos`, and `/v1/audio/speech` requests. When no VMM
+  sleep controller is attached, `POST /v1/sleep` returns HTTP 400 on both
+  runtimes, `POST /v1/wake_up` returns HTTP 400 on `ServingRuntime::Diffusion`
+  and is an idempotent HTTP 200 no-op (`restored_bytes: 0`) on
+  `ServingRuntime::Text`, and `GET /v1/sleep` remains a status query.
+  `POST /v1/cache/reset` is supported on multimodal omni cores and returns HTTP
+  400 on pure-diffusion cores because they do not allocate a prefix KV cache.
 - **Scheduler policy.** Configuring `--scheduler-policy throughput` selects
   both `PolicyConfig::throughput()` for autoregressive text and
   `DiffusionPolicyConfig::throughput()` for iterative diffusion.
@@ -996,8 +1088,9 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
 `frames`, `fps`, `seconds`, `has_audio`, `default`), `flare.default_video_size`,
 `flare.default_video_seconds`, and `flare.video_i2v` on `/v1/models`.
 
-- **`POST /v1/videos`.** Creates an asynchronous video generation job and
-  returns the initial `video` job object (`id`, `object: "video"`, `model`,
+- **`POST /v1/videos`.** Creates an asynchronous video generation job with a
+  128-bit cryptographically random identifier (`vid_<32 lowercase hex digits>`)
+  and returns the initial `video` job object (`id`, `object: "video"`, `model`,
   `status: "queued"`, `progress: 0`, realized `size`, realized `seconds`,
   `created_at`). Accepts `application/json` or `multipart/form-data` with a
   nonempty `prompt`, optional `model`, `size` (`WxH` or `"auto"`), `seconds`
@@ -1127,3 +1220,14 @@ generated read tokens (`input_tokens_details.cached_tokens`,
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional
 non-special token.
+
+## Transactional continuations (HTTP/2 gRPC)
+
+Helios multiplexes `flare.continuations.v1.ContinuationService`
+([helios/proto/continuations.proto](../helios/proto/continuations.proto)) onto
+the serving listener port alongside HTTP/1.1 routes, using the same Bearer
+authentication middleware (returning gRPC `UNAUTHENTICATED` on invalid or
+missing credentials) and advertising `"continuations-grpc"` in mDNS discovery.
+See [transactional-continuations.md](transactional-continuations.md) for the
+service contract, zero-decode `Append` anchoring, and `flare-code` client
+behavior.

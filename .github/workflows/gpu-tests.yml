@@ -22,6 +22,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  SCCACHE_VERSION: v0.22.0
   UV_VERSION: "0.12.7"
 
 jobs:
@@ -60,6 +61,10 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     timeout-minutes: 45
     runs-on: linux-amd64-gpu-rtxpro6000-latest-1
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
     steps:
       - name: Report GPU runner environment
         run: |
@@ -99,6 +104,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server
+        run: sccache --stop-server >/dev/null 2>&1 || true
       - name: Install Linux and CUDA 13.2 build dependencies
         run: |
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
@@ -106,7 +117,7 @@ jobs:
           sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y \
             build-essential cmake ninja-build nasm pkg-config protobuf-compiler libssl-dev liburing-dev \
-            cuda-minimal-build-13-2 cuda-nvrtc-dev-13-2 cuda-driver-dev-13-2 libcublas-dev-13-2 libcurand-dev-13-2
+            cuda-minimal-build-13-2 cuda-cuobjdump-13-2 cuda-nvdisasm-13-2 cuda-nvrtc-dev-13-2 cuda-driver-dev-13-2 libcublas-dev-13-2 libcurand-dev-13-2
           echo "CUDA_HOME=/usr/local/cuda-13.2" >> "$GITHUB_ENV"
           echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
           /usr/local/cuda-13.2/bin/nvcc --version
@@ -130,6 +141,7 @@ jobs:
             runtime_core::payload::tests \
             runtime_core::sleep::tests \
             execution::transport::confidence_tests::video_nv12_graph_encodes_on_gpu_and_muxes_with_coemitted_audio \
+            frontend::images::video::tests::nvdec_probes_and_decodes_h264_mp4_on_gpu \
             offload::transfer::gpu_codec::imp::tests::live_cuda_gpu_codec_sleep_release_and_wake_reallocate_round_trips_bit_exact
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --ignored --exact --test-threads=1 \
@@ -140,6 +152,12 @@ jobs:
             runtime_core::cache_memory::tests::cuda_sentinel_row_with_exact_granule_stride_maps_without_tail \
             runtime_core::memory::tests::cuda_memory_limits_account_for_context_and_allocations \
             runtime_core::stack_limit::tests::real_nvcc_and_nvlink_cubins_verify_bounded_and_reject_recursive_kernels
+          LIBDIR="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+          PYO3_PYTHON="${GITHUB_WORKSPACE}/.venv/bin/python" \
+          LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            cargo test --locked --release --manifest-path heliopause/Cargo.toml --lib -- \
+              --ignored --exact --test-threads=1 --nocapture \
+              export::cubin::tests::real_blackwell_mercury_cubins_prune_and_validate
       - name: Run Python 1-GPU CUDA tests
         env:
           CUDA_VISIBLE_DEVICES: "0"
@@ -180,6 +198,10 @@ jobs:
       )
     timeout-minutes: 45
     runs-on: linux-amd64-gpu-rtxpro6000-latest-2
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
     steps:
       - name: Report GPU runner environment
         run: |
@@ -219,6 +241,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server
+        run: sccache --stop-server >/dev/null 2>&1 || true
       - name: Install Linux and CUDA 13.2 build dependencies
         run: |
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
@@ -248,6 +276,9 @@ jobs:
             --ignored --exact --test-threads=1 \
             offload::transfer::tests::split_pools_cost_each_device_its_part_and_round_trip_units \
             execution::threaded::cuda_tests::two_gpu_reclaimed_kv_masking_cuda_tests::two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place
+          FLARE_RUN_TP_CUDA_TESTS=1 cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
+            --exact --test-threads=1 \
+            runtime_core::sleep::tests::live_cuda_vmm_sleep_wake_multihost_async_transfers_roundtrip
       - name: Run Python 2-GPU TP CUDA tests
         env:
           CUDA_VISIBLE_DEVICES: "0,1"

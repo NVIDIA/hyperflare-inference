@@ -244,6 +244,7 @@ pub fn metadata() -> PreparedContract {
             prefix_boundary: None,
             image_tokens: None,
             speech: None,
+            reasoning_effort: None,
         },
         core_parameters: vec![],
         audio_input: Default::default(),

@@ -716,6 +716,140 @@ pub(crate) fn occupied_runs_for_layout(
     }
 }
 
+/// True when any half-open interval `(offset + lo, offset + hi)` in a sorted,
+/// non-overlapping slice overlaps `[start, end)`.
+pub(crate) fn sorted_ranges_overlap(
+    sorted_ranges: &[(u64, u64)],
+    offset: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    if start >= end || sorted_ranges.is_empty() {
+        return false;
+    }
+    let idx = sorted_ranges.partition_point(|&(_, rel_end)| offset.saturating_add(rel_end) <= start);
+    sorted_ranges
+        .get(idx)
+        .is_some_and(|&(rel_start, _)| offset.saturating_add(rel_start) < end)
+}
+
+/// Returns the half-open index range `(first, end)` of periodic spans
+/// `[base + i * stride, base + i * stride + width)` for `i in 0..count` that
+/// overlap `[span_start, span_end)`.
+pub(crate) fn periodic_range_bounds(
+    base: u64,
+    count: u64,
+    stride: u64,
+    width: u64,
+    span_start: u64,
+    span_end: u64,
+) -> Result<Option<(u64, u64)>> {
+    if count == 0 || width == 0 || span_start >= span_end {
+        return Ok(None);
+    }
+    let first_end = base
+        .checked_add(width)
+        .ok_or_else(|| invalid("strided initializer extent overflow"))?;
+    if count == 1 {
+        return Ok((base < span_end && span_start < first_end).then_some((0, 1)));
+    }
+    if stride < width {
+        return Err(invalid(
+            "strided initializer stride is smaller than field width",
+        ));
+    }
+    let last_start = (count - 1)
+        .checked_mul(stride)
+        .and_then(|s| base.checked_add(s))
+        .ok_or_else(|| invalid("strided initializer extent overflow"))?;
+    let last_end = last_start
+        .checked_add(width)
+        .ok_or_else(|| invalid("strided initializer extent overflow"))?;
+    if span_end <= base || span_start >= last_end {
+        return Ok(None);
+    }
+    let first_idx = if span_start <= base {
+        0
+    } else {
+        let rel = span_start - base;
+        let q = rel / stride;
+        let rem = rel % stride;
+        if rem < width { q } else { q + 1 }
+    };
+    if first_idx >= count {
+        return Ok(None);
+    }
+    let last_idx = ((span_end - 1 - base) / stride).min(count - 1);
+    if first_idx > last_idx {
+        return Ok(None);
+    }
+    Ok(Some((first_idx, last_idx + 1)))
+}
+
+/// True when any byte written by a `StridedField` across `record_count` outer
+/// records overlaps `[run_start, run_end)`.
+pub(crate) fn strided_field_overlaps_range(
+    field: &helios_core::core::schema::wire::StridedField,
+    record_count: u64,
+    run_start: u64,
+    run_end: u64,
+) -> Result<bool> {
+    if record_count == 0 || field.nbytes == 0 || run_start >= run_end {
+        return Ok(false);
+    }
+    let (inner_count, _, inner_dst_stride) = helios_core::core::schema::normalize_strided_inner(
+        field.nbytes,
+        field.inner_count,
+        field.inner_source_stride,
+        field.inner_destination_stride,
+    )
+    .ok_or_else(|| invalid("strided initializer has invalid inner geometry"))?;
+    let inner_span = if inner_count == 1 {
+        field.nbytes
+    } else {
+        (inner_count - 1)
+            .checked_mul(inner_dst_stride)
+            .and_then(|s| s.checked_add(field.nbytes))
+            .ok_or_else(|| invalid("strided initializer inner extent overflow"))?
+    };
+    let Some((rec_begin, rec_end)) = periodic_range_bounds(
+        field.destination_offset,
+        record_count,
+        field.destination_stride,
+        inner_span,
+        run_start,
+        run_end,
+    )?
+    else {
+        return Ok(false);
+    };
+    if inner_count == 1 {
+        return Ok(true);
+    }
+    for rec in rec_begin..rec_end {
+        let rec_base = field
+            .destination_offset
+            .checked_add(
+                rec.checked_mul(field.destination_stride)
+                    .ok_or_else(|| invalid("strided initializer record offset overflow"))?,
+            )
+            .ok_or_else(|| invalid("strided initializer record offset overflow"))?;
+        if periodic_range_bounds(
+            rec_base,
+            inner_count,
+            inner_dst_stride,
+            field.nbytes,
+            run_start,
+            run_end,
+        )?
+        .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 struct AllocationIndex<'a> {
     allocations: &'a [WeightAllocationInput],
 }

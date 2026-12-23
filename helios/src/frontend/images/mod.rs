@@ -20,7 +20,9 @@ mod orientation;
 mod conditioned;
 mod padded_grid;
 mod record;
-pub use conditioned::{ImageDescription, ImageEncoding, ImageInput, ImageSource, PreparedImageInput};
+pub use conditioned::{
+    ImageDescription, ImageEncoding, ImageInput, ImageSource, PreparedImageInput, VideoClipSource,
+};
 pub(crate) mod packing;
 mod patches;
 mod patch_merge;
@@ -29,8 +31,8 @@ mod qwen;
 mod radio;
 mod resize;
 mod step;
+pub mod video;
 
-use std::fmt::Write as _;
 use std::io::Cursor;
 
 use super::Frontend;
@@ -144,9 +146,9 @@ impl ImageLimits {
         self.check_budget(images, patches, None)
     }
 
-    /// Checks the image count and the whole request's patch total. `patches` must be the
-    /// complete total, so the message reports what the request needs rather than a running
-    /// sum; `overrun` names the image that crossed the budget when the caller tracked it.
+    /// Checks the image count and patch total. When `overrun` is `Some`, `patches` is the
+    /// observed sum through `overrun.ordinal` (when admission short-circuits on overrun);
+    /// otherwise `patches` is the complete request total.
     pub(crate) fn check_budget(
         &self,
         images: usize,
@@ -158,20 +160,25 @@ impl ImageLimits {
         } else if images > self.max_images {
             format!("request has {images} images; max_images_per_prompt is {}", self.max_images)
         } else if patches > self.max_total_patches {
-            let mut message = format!(
-                "request needs {} image tokens ({patches} patches); max_image_tokens_per_prompt is {} ({} patches)",
-                self.tokens(patches),
-                self.max_image_tokens_per_prompt(),
-                self.max_total_patches
-            );
-            if let Some(overrun) = overrun {
-                let _ = write!(
-                    message,
-                    "; image {} of {images} ({}x{} px, {} tokens) crosses the budget",
-                    overrun.ordinal, overrun.width, overrun.height, overrun.tokens
-                );
+            match overrun {
+                Some(overrun) => format!(
+                    "first {} of {images} images need {} image tokens ({patches} patches); max_image_tokens_per_prompt is {} ({} patches); image {} of {images} ({}x{} px, {} tokens) crosses the budget",
+                    overrun.ordinal,
+                    self.tokens(patches),
+                    self.max_image_tokens_per_prompt(),
+                    self.max_total_patches,
+                    overrun.ordinal,
+                    overrun.width,
+                    overrun.height,
+                    overrun.tokens,
+                ),
+                None => format!(
+                    "request needs {} image tokens ({patches} patches); max_image_tokens_per_prompt is {} ({} patches)",
+                    self.tokens(patches),
+                    self.max_image_tokens_per_prompt(),
+                    self.max_total_patches
+                ),
             }
-            message
         } else {
             return Ok(());
         };
@@ -272,12 +279,24 @@ impl ProcessedImages {
     }
 }
 
+/// Emitted span metadata for one expanded image or video placeholder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpandedMediaSpan {
+    /// Original index of the replaced placeholder token in the unexpanded prompt.
+    pub original_index: usize,
+    /// Net tokens added at `original_index` (for shifting message boundaries).
+    pub additional_tokens: usize,
+    /// Start token offsets in `ImagePrompt.token_ids` for each vision chunk (length 1 for images).
+    pub chunk_starts: Vec<usize>,
+}
+
 pub struct ImagePrompt {
     pub token_ids: Vec<u32>,
     pub mm_token_type_ids: Vec<i32>,
     /// Text, temporal, height, and width position rows, each of length token_ids.len().
     pub position_ids: [Vec<i64>; 4],
     pub rope_delta: i64,
+    pub item_expansions: Vec<ExpandedMediaSpan>,
 }
 
 #[derive(Default)]
@@ -301,6 +320,8 @@ pub struct ImageProcessor {
     identity_domain: [u8; 32],
     counts: std::sync::Arc<PreparationCounters>,
     decoded_budget: std::sync::Arc<conditioned::DecodedBudget>,
+    video: Option<video::VideoConfig>,
+    video_decoder: Option<std::sync::Arc<dyn video::VideoDecoder>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -358,7 +379,7 @@ pub struct DeepseekRowMajorImageSettings {
     pub max_width_height_ratio: Option<usize>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QwenImageSettings {
     pub min_pixels: usize,
@@ -468,7 +489,243 @@ impl ImageProcessor {
                 Profile::Qwen(qwen::QwenProcessor::load(&settings, limits)?)
             }
         };
-        Ok(Self { limits, profile, identity_domain, counts: Default::default(), decoded_budget })
+        Ok(Self {
+            limits,
+            profile,
+            identity_domain,
+            counts: Default::default(),
+            decoded_budget,
+            video: None,
+            video_decoder: None,
+        })
+    }
+
+    /// Attach generic `FrontendSettings.video` configuration, validating profile compatibility
+    /// and folding video parameters into the processor's semantic identity domain.
+    pub fn with_video_settings(
+        mut self,
+        settings: Option<video::VideoInputSettings>,
+    ) -> Result<Self> {
+        let Some(settings) = settings else {
+            self.video = None;
+            return Ok(self);
+        };
+        let cfg = video::VideoConfig::from_settings(&settings)?;
+        // Fail closed for preparation profiles whose video preprocessing and layout expansion
+        // are not yet implemented; keep the generic wire contract independent of this gate.
+        let supported = matches!(
+            (&self.profile, cfg.temporal_patch_size, cfg.chunk_frames),
+            (Profile::Qwen(_), 2, 2)
+        );
+        if !supported {
+            return Err(format!(
+                "image preparation profile {:?} does not support video temporal_patch_size={} chunk_frames={}",
+                self.preparation_kind(),
+                cfg.temporal_patch_size,
+                cfg.chunk_frames,
+            )
+            .into());
+        }
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.identity_domain);
+        hash.update(b"flare-video-settings-v1\0");
+        hash.update(serde_json::to_vec(&settings).map_err(|e| e.to_string())?);
+        self.identity_domain = hash.finalize().into();
+        self.video = Some(cfg);
+        Ok(self)
+    }
+
+    pub(crate) fn with_video_decoder(
+        mut self,
+        decoder: std::sync::Arc<dyn video::VideoDecoder>,
+    ) -> Self {
+        self.video_decoder = Some(decoder);
+        self
+    }
+
+    /// Whether a video decoder is attached to this processor.
+    pub fn has_video_decoder(&self) -> bool {
+        self.video_decoder.is_some()
+    }
+
+    /// Whether the attached hardware video decoder latched an unconfirmed CUDA stream drain.
+    pub fn is_video_decoder_undrained(&self) -> bool {
+        self.video_decoder
+            .as_ref()
+            .is_some_and(|decoder| decoder.is_undrained())
+    }
+
+    /// Video preprocessing configuration when `FrontendSettings.video` is declared.
+    pub fn video_config(&self) -> Option<video::VideoConfig> {
+        self.video
+    }
+
+    /// Declared video placeholder token ID for profiles that carry one.
+    pub fn video_token_id(&self) -> Option<u32> {
+        match &self.profile {
+            Profile::Qwen(qwen) => Some(qwen.video_token_id),
+            _ => None,
+        }
+    }
+
+    /// Content-addressed semantic identity for one sampled video chunk derived from the
+    /// immutable MP4 bytes and chunk ordinal without decoding pixels during admission.
+    pub(crate) fn video_chunk_semantic_identity(
+        &self,
+        mp4_sha256: &[u8; 32],
+        chunk_index: usize,
+    ) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"flare-conditioned-video-chunk-v1\0");
+        hash.update(self.identity_domain);
+        hash.update(mp4_sha256);
+        hash.update((chunk_index as u64).to_le_bytes());
+        hash.finalize().into()
+    }
+
+    /// Semantic identity for a complete sampled video clip (all chunks and timestamps).
+    pub(crate) fn video_clip_semantic_identity(
+        &self,
+        chunk_identities: &[[u8; 32]],
+        chunk_timestamps_ms: &[u64],
+    ) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"flare-conditioned-video-clip-v1\0");
+        hash.update(self.identity_domain);
+        hash.update((chunk_identities.len() as u64).to_le_bytes());
+        for id in chunk_identities {
+            hash.update(id);
+        }
+        for &ms in chunk_timestamps_ms {
+            hash.update(ms.to_le_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    /// Geometry of one video chunk (one `VISION` graph execution unit).
+    pub fn video_chunk_geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {
+        let cfg = self.video.ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new(
+                "prepared model does not declare video settings",
+            )))
+        })?;
+        match &self.profile {
+            Profile::Qwen(qwen) => {
+                qwen.patches
+                    .geometry_with_bounds(width, height, cfg.min_pixels, cfg.max_pixels)
+            }
+            _ => Err(Error::frontend(FrontendError::Input(Failure::new(
+                "prepared image profile does not support video inputs",
+            )))),
+        }
+    }
+
+    /// Geometry of a sampled video clip with `chunk_count` temporal chunks.
+    pub fn video_clip_geometry(
+        &self,
+        width: usize,
+        height: usize,
+        chunk_count: usize,
+    ) -> Result<ImageGeometry> {
+        if chunk_count == 0 {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "video must contain at least one temporal chunk",
+            ))));
+        }
+        let chunk = self.video_chunk_geometry(width, height)?;
+        let patches = chunk.patches.checked_mul(chunk_count).ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new("patch count overflow")))
+        })?;
+        let tokens = chunk.tokens.checked_mul(chunk_count).ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new("token count overflow")))
+        })?;
+        Ok(ImageGeometry {
+            height: chunk.height,
+            width: chunk.width,
+            grid_thw: [chunk_count as i64, chunk.grid_thw[1], chunk.grid_thw[2]],
+            patches,
+            tokens,
+        })
+    }
+
+    /// Lazily decode a bounded sub-window of sampled video frames on demand.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_video_mp4_window(
+        &self,
+        bytes: &[u8],
+        seek_plan: &video::VideoSeekPlan,
+        expected_src_width: usize,
+        expected_src_height: usize,
+        target_width: usize,
+        target_height: usize,
+        start_frame: usize,
+        min_needed: usize,
+        max_keep: usize,
+    ) -> Result<Vec<std::sync::Arc<RgbImage>>> {
+        let cfg = self.video.ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new(
+                "prepared model does not support video inputs",
+            )))
+        })?;
+        let decoder = self.video_decoder.as_ref().ok_or_else(|| {
+            Error::frontend(FrontendError::ImageDecode(Failure::new(
+                "hardware NVDEC H.264 video decoding is unavailable on this host",
+            )))
+        })?;
+        let frames = decoder.decode_mp4_window(
+            bytes,
+            &cfg,
+            self.limits,
+            seek_plan,
+            expected_src_width,
+            expected_src_height,
+            target_width,
+            target_height,
+            start_frame,
+            min_needed,
+            max_keep,
+        )?;
+        self.counts
+            .decoded
+            .fetch_add(frames.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(frames)
+    }
+
+    /// Pack one video chunk into the vision graph input format for the active profile.
+    pub fn process_video_chunk(
+        &self,
+        frames: &[&RgbImage],
+        geometry: ImageGeometry,
+    ) -> Result<ProcessedImages> {
+        let cfg = self.video.ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new(
+                "prepared model does not support video inputs",
+            )))
+        })?;
+        if frames.is_empty() {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "video chunk contains zero frames",
+            ))));
+        }
+        let processed = match (&self.profile, cfg.temporal_patch_size, cfg.chunk_frames) {
+            (Profile::Qwen(qwen), 2, 2) => {
+                let first = frames[0];
+                let second = frames.get(1).copied().unwrap_or(first);
+                qwen.process_frame_pair(first, second, geometry)?
+            }
+            _ => {
+                return Err(Error::frontend(FrontendError::Input(Failure::new(
+                    "unsupported video chunk geometry for prepared image profile",
+                ))));
+            }
+        };
+        self.counts
+            .prepared
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(processed)
     }
 
     /// Identity of the decoded representation consumed by this preparation profile.
@@ -799,6 +1056,8 @@ impl ImageProcessor {
                 }
             }
         }
+        // Free the expanded raw buffer before orientation allocates a rotated copy.
+        drop(decoded);
         let mut image = RgbImage::new(output.width as usize, output.height as usize, rgb)?;
         image.alpha = (retain_alpha && !alpha.is_empty()).then_some(alpha);
         if matches!(self.profile, Profile::Moonvit) {
@@ -868,7 +1127,7 @@ impl ImageProcessor {
             .then(|| decoded.pixels.iter().map(|value| 255 - value).collect());
         let rgb = if cmyk {
             // JPEG CMYK samples are inverted; this matches Pillow's CMYK-to-RGB conversion.
-            decoded
+            let rgb = decoded
                 .pixels
                 .chunks_exact(4)
                 .flat_map(|pixel| {
@@ -876,7 +1135,10 @@ impl ImageProcessor {
                         ((u32::from(*channel) * u32::from(pixel[3]) + 127) / 255) as u8
                     })
                 })
-                .collect()
+                .collect();
+            // Free the raw 4-channel buffer before orientation allocates a rotated copy.
+            drop(decoded);
+            rgb
         } else {
             decoded.pixels
         };
@@ -935,6 +1197,8 @@ impl ImageProcessor {
                     | Profile::MaxSidePatchMerge(_)
             )
             .then(|| decoded.chunks_exact(4).map(|pixel| pixel[3]).collect());
+            // Free the 4-channel RGBA buffer before orientation allocates a rotated copy.
+            drop(decoded);
             (rgb, alpha)
         } else {
             (decoded, None)
@@ -1125,8 +1389,23 @@ impl ImageProcessor {
         prompt_token_ids: &[u32],
         images: &ProcessedImages,
     ) -> Result<ImagePrompt> {
+        self.expand_prompt_with_timestamps(frontend, prompt_token_ids, images, &[])
+    }
+
+    pub(crate) fn expand_prompt_with_timestamps(
+        &self,
+        frontend: &Frontend,
+        prompt_token_ids: &[u32],
+        images: &ProcessedImages,
+        pair_timestamps_ms: &[Option<&[u64]>],
+    ) -> Result<ImagePrompt> {
         match &self.profile {
-            Profile::Qwen(profile) => profile.expand_prompt(frontend, prompt_token_ids, images),
+            Profile::Qwen(profile) => profile.expand_prompt_with_timestamps(
+                frontend,
+                prompt_token_ids,
+                images,
+                pair_timestamps_ms,
+            ),
             Profile::PatchMerge(profile) => {
                 profile.envelope.expand(frontend, prompt_token_ids, images)
             }
@@ -1211,8 +1490,7 @@ mod tests {
                 max_pixels: 16_777_216,
                 position_side: 48,
                 image_token_id: 248056,
-                video_token_id: 248057,
-            }),
+                video_token_id: 248057, ..Default::default() }),
             limits,
         )
         .unwrap()
@@ -1286,7 +1564,7 @@ mod tests {
     fn image_profiles_accept_five_images_within_the_total_patch_budget() {
         let settings = [
             ImageSettings::Qwen(QwenImageSettings { min_pixels: 65536, max_pixels: 16777216,
-                position_side: 48, image_token_id: 248056, video_token_id: 248057 }),
+                position_side: 48, image_token_id: 248056, video_token_id: 248057, ..Default::default() }),
             ImageSettings::Mimo(MimoImageSettings { min_pixels: 65536, max_pixels: 16777216,
                 image_mean: [0.5; 3], image_std: [0.5; 3] }),
             ImageSettings::Deepseek4 {},

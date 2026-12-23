@@ -474,11 +474,17 @@ def _export_unified(
         return merged
 
     if multi_host:
+        token_file = (
+            str(args.checkpoint_token_file)
+            if getattr(args, "checkpoint_token_file", None) is not None
+            else configuration.get("preparation.checkpoint_token_file").value
+        )
         session = factory(
             args.rendezvous,
             args.ranks,
             identity=source_identity(),
             topology=local_topology(host.gpus[local_gpu_index]),
+            checkpoint_token_file=token_file,
         )
 
     terminated_signal = [None]
@@ -1208,6 +1214,19 @@ def _serving_progress(verbose):
     return Progress()
 
 
+def _debug_serve_options(configuration, model, plan) -> dict:
+    """Build Helios server options for `ignition debug-serve` without leaking host settings into exports."""
+    options = _server_options(configuration, model, plan)
+    options["thinking_token_budget"] = configuration.get("server.thinking_token_budget").value
+    options["scheduler_checkpoint_extra_work_fraction"] = configuration.get(
+        "server.scheduler_checkpoint_extra_work_fraction"
+    ).value
+    allowed_origins = list(configuration.get("server.allowed_origins").value)
+    if allowed_origins:
+        options["allowed_origins"] = allowed_origins
+    return options
+
+
 def debug_serve(args) -> int:
     """Prepare in this process for diagnostic HTTP requests, optionally across ranks.
 
@@ -1282,9 +1301,7 @@ def debug_serve(args) -> int:
         plan = tuning_devices(plan, host, args.tuning_gpus)
         local = plan.gpus
     environment.apply(configuration, local, plan.recipe.b12x_environment)
-    options = _server_options(configuration, model, plan)
-    options["thinking_token_budget"] = configuration.get("server.thinking_token_budget").value
-    options["scheduler_checkpoint_extra_work_fraction"] = configuration.get("server.scheduler_checkpoint_extra_work_fraction").value
+    options = _debug_serve_options(configuration, model, plan)
     print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
     preparation_options = {}
     storage = None
@@ -1404,14 +1421,22 @@ def join(args) -> int:
         raise UsageError(f"--gpu {args.gpu} names a GPU this host does not have")
     gpu = host.gpus[args.gpu]
     identity = source_identity()
+    token_file = (
+        str(args.checkpoint_token_file)
+        if getattr(args, "checkpoint_token_file", None) is not None
+        else configuration.get("preparation.checkpoint_token_file").value
+    )
     control, executor, b12x_environment = knock(
         args.rendezvous, args.rank, args.ranks, identity=identity,
-        topology=local_topology(gpu), report=progress)
+        topology=local_topology(gpu),
+        checkpoint_token_file=token_file,
+        report=progress)
     if executor is None:
         return serve_peer_session(
             control,
             rank=args.rank,
             gpu=args.gpu,
+            world=args.ranks,
             config=args.config,
             checkpoint_token_file=getattr(args, "checkpoint_token_file", None),
             progress=progress,
@@ -1426,5 +1451,5 @@ def join(args) -> int:
                export_staging=configuration.directory("export_staging"), identity=identity,
                core_cache=configuration.directory("core_cache"),
                kernel_cache=configuration.directory("kernel_cache"),
-               checkpoint_token_file=(str(args.checkpoint_token_file) if getattr(args, "checkpoint_token_file", None) is not None else configuration.get("preparation.checkpoint_token_file").value))
+               checkpoint_token_file=token_file)
     return 0

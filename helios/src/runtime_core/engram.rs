@@ -186,6 +186,20 @@ pub(super) fn decode<F: super::payload::Files>(
     rank: usize,
     world: usize,
 ) -> Result<Index> {
+    decode_with_locations(value, cores, rank, world, |span| {
+        Ok((archive.source_index(span)?, archive.source(span)?.1))
+    })
+}
+
+/// A serving plan needs only the identities and offsets of embedding planes.
+/// Opening table readers and allocating staging memory are loader operations.
+pub(super) fn decode_with_locations(
+    value: wire::Engram,
+    cores: &[Core],
+    rank: usize,
+    world: usize,
+    location: impl Fn(&wire::Span) -> Result<(usize, u64)>,
+) -> Result<Index> {
     if value.compressed_vocabulary == 0
         || value
             .token_map
@@ -321,9 +335,10 @@ pub(super) fn decode<F: super::payload::Files>(
                 if stored_rows.checked_mul(row_bytes as u64) != Some(span.nbytes) {
                     return Err(invalid("Engram payload geometry mismatch"));
                 }
+                let (file, offset) = location(span)?;
                 built.push(PlaneSegment {
-                    file: archive.source_index(span)?,
-                    offset: archive.source(span)?.1,
+                    file,
+                    offset,
                     nbytes: usize::try_from(span.nbytes)
                         .map_err(|_| invalid("Engram plane exceeds host range"))?,
                 });

@@ -215,9 +215,15 @@ reasoning block) have priority `0`; all other candidates have priority
 `clock_base_l + (reuse_multiplier * miss_cost_ns) / freed_pages`. Publishing,
 reuse hits, and completion refreshes latch `clock_base_l` to `inflation_l`.
 Retiring a ready leaf or a non-zero-cost (role-destroying) ancestor compaction
-advances `inflation_l` to at least the retired candidate's priority so abandoned
-entries age out smoothly under cache pressure without a sticky demotion cliff;
-cost-zero role-preserving interior compactions do not advance `inflation_l`.
+under cache pressure advances `inflation_l` to at least the retired candidate's
+priority so abandoned entries age out smoothly without a sticky demotion cliff;
+cost-zero role-preserving interior compactions and explicit branch evictions
+(`PrefixCheckpointCache::evict_branch`) do not advance `inflation_l`. Explicit
+branch eviction retires ready, unpinned `child_count == 0` checkpoints
+bottom-up along caller-supplied `PrefixHistory` chains strictly deeper than a
+retention token boundary while preserving GPU read retirement fences,
+`only_child` single-child compaction tracking, pinned chains, and live sibling
+branches.
 Successful completion refreshes at most two checkpoints (the published terminal
 and its direct parent from the cache record, local or host-restored) with one
 completion-time epoch without setting `reused`; grandparents retain their

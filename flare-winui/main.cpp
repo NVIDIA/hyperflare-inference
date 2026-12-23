@@ -277,6 +277,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
         window_ = Window();
         window_.Title(L"Flare — Local inference");
         root_ = Markup::XamlReader::Load(shell_xaml).as<FrameworkElement>();
+        text(L"AppVersion", L"Flare v" + wide(flare_app_version()));
         root_.RequestedTheme(ElementTheme::Dark);
         window_.Content(root_);
         window_.ExtendsContentIntoTitleBar(true);

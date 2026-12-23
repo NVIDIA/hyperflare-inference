@@ -518,7 +518,7 @@ pub fn validate_continuation_prompt_data(
                 .enumerate()
                 .any(|(position, (token, index))| {
                     if position < initial_prompt_tokens {
-                        (*token == layout.feature_token) != (*index >= 0)
+                        layout.is_feature_token(*token) != (*index >= 0)
                     } else {
                         *index != -1
                     }
@@ -536,7 +536,7 @@ pub fn validate_continuation_prompt_data(
             }
             let mut span_cursor = 0usize;
             for (position, token) in tokens[..initial_prompt_tokens].iter().enumerate() {
-                let scoped = *token == layout.feature_token
+                let scoped = layout.is_feature_token(*token)
                     || *token == span.start_token
                     || *token == span.end_token
                     || span.interior_tokens.contains(token);

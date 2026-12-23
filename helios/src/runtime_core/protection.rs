@@ -284,19 +284,7 @@ impl AuthorizedCore {
     pub fn deployment_capabilities(&self) -> Result<Option<super::DeploymentCapabilities>> {
         match &self.kind {
             AuthorizedKind::Legacy { .. } => Ok(None),
-            AuthorizedKind::Payload(core) => {
-                let verified = core.source.authorized.verified();
-                let Some(deployment) = verified.deployment() else {
-                    return Ok(None);
-                };
-                super::DeploymentCapabilities::from_bodies(
-                    0,
-                    &verified.core().hardware_identity,
-                    deployment,
-                    verified.ranks(),
-                )
-                .map(Some)
-            }
+            AuthorizedKind::Payload(core) => selected_capabilities(core.source.authorized.verified()),
         }
     }
 
@@ -501,25 +489,6 @@ impl PayloadSource {
             }
         }
         unique
-    }
-
-    fn token_span(&self, use_: &crate::core::schema::wire::PayloadUse) -> Result<wire::Span> {
-        let slice = use_
-            .slice
-            .as_ref()
-            .ok_or_else(|| invalid("payload use has no slice"))?;
-        let placement = self
-            .placements
-            .get(&slice.payload_id)
-            .ok_or_else(|| invalid("payload has no physical placement"))?;
-        Ok(wire::Span {
-            filename: placement.token.clone(),
-            offset: placement
-                .offset
-                .checked_add(slice.offset)
-                .ok_or_else(|| invalid("payload span overflow"))?,
-            nbytes: slice.nbytes,
-        })
     }
 }
 
@@ -842,6 +811,49 @@ impl LegacyVerified {
     }
 }
 
+fn selected_capabilities(
+    verified: &payload_auth::VerifiedCore,
+) -> Result<Option<super::DeploymentCapabilities>> {
+    let Some(deployment) = verified.deployment() else {
+        return Ok(None);
+    };
+    super::DeploymentCapabilities::from_bodies(
+        0,
+        &verified.core().hardware_identity,
+        deployment,
+        verified.ranks(),
+    )
+    .map(Some)
+}
+
+fn payload_rank_needs(
+    verified: &payload_auth::VerifiedCore,
+    cores: &[super::format::Core],
+) -> Vec<super::RankNeeds> {
+    let architecture = verified
+        .deployment()
+        .map(|deployment| {
+            [
+                deployment.architecture.first().copied().unwrap_or(0),
+                deployment.architecture.get(1).copied().unwrap_or(0),
+            ]
+        })
+        .unwrap_or_default();
+    cores
+        .iter()
+        .map(|core| crate::runtime_core::RankNeeds {
+            architecture,
+            device_bytes: core
+                .allocations
+                .iter()
+                .filter(|allocation| matches!(allocation.memory, super::format::Memory::Device))
+                .map(|allocation| allocation.nbytes as u64)
+                .sum::<u64>()
+                .saturating_add(super::memory::min_device_pool_bytes(core).unwrap_or(0)),
+        })
+        .collect()
+}
+
 /// An authenticated prepared core, whichever on-disk format it uses.
 pub enum VerifiedCore {
     Legacy(LegacyVerified),
@@ -849,6 +861,37 @@ pub enum VerifiedCore {
 }
 
 impl VerifiedCore {
+    /// Placement and sizing inputs from the selected signed metadata, before execution consent.
+    pub fn serving_profile(&self) -> Result<super::plan::ServingProfile<'_>> {
+        let (contract, ranks, deployment, cores, embedding_groups) = match self {
+            Self::Legacy(core) => (
+                core.index.contract.as_ref(),
+                super::model::legacy_rank_needs(&core.index),
+                None,
+                &[][..],
+                Vec::new(),
+            ),
+            Self::Payload(core) => (
+                core.verified.deployment().and_then(|d| d.contract.as_ref()),
+                payload_rank_needs(&core.verified, &core.cores),
+                selected_capabilities(&core.verified)?,
+                core.cores.as_slice(),
+                core.embedding_groups()?,
+            ),
+        };
+        Ok(super::plan::ServingProfile {
+            candidates: match self {
+                Self::Legacy(_) => &[],
+                Self::Payload(core) => &core.decisions,
+            },
+            contract: contract.ok_or_else(|| invalid("core has no serving contract"))?,
+            ranks,
+            deployment,
+            cores,
+            embedding_groups,
+        })
+    }
+
     /// Read-only identity of this core's selected deployment.
     ///
     /// Extracted from verified typed metadata after signature verification, before
@@ -1069,13 +1112,13 @@ impl VerifiedCore {
                         tensor_parallel.unwrap()
                     )));
                 }
-                let chosen = super::deployment_select::select_deployment(
+                let (chosen, decisions) = super::deployment_select::select_deployment_with_decisions(
                     &candidates,
                     tensor_parallel,
                     rank_u32,
                     selection,
                 )?;
-                let opened = Self::open_selected(
+                let mut opened = PayloadVerifiedCore::open(
                     path,
                     &profiles,
                     payload_auth::Selection::Deployment {
@@ -1083,7 +1126,8 @@ impl VerifiedCore {
                         rank: rank_u32,
                     },
                 )?;
-                Ok((opened, Some(chosen)))
+                opened.decisions = decisions;
+                Ok((Self::Payload(opened), Some(chosen)))
             }
         }
     }
@@ -2230,6 +2274,51 @@ impl PayloadSource {
     }
 }
 
+fn token_span(
+    placements: &BTreeMap<Vec<u8>, super::format::Placement>,
+    use_: &crate::core::schema::wire::PayloadUse,
+) -> Result<wire::Span> {
+    let slice = use_
+        .slice
+        .as_ref()
+        .ok_or_else(|| invalid("payload use has no slice"))?;
+    let placement = placements
+        .get(&slice.payload_id)
+        .ok_or_else(|| invalid("payload has no physical placement"))?;
+    Ok(wire::Span {
+        filename: placement.token.clone(),
+        offset: placement
+            .offset
+            .checked_add(slice.offset)
+            .ok_or_else(|| invalid("payload span overflow"))?,
+        nbytes: slice.nbytes,
+    })
+}
+
+fn payload_location<'a>(
+    files: &'a BTreeMap<String, super::archive::PayloadFile>,
+    span: &wire::Span,
+) -> Result<(&'a super::archive::PayloadFile, u64)> {
+    let file = files
+        .get(&span.filename)
+        .ok_or_else(|| invalid("payload container is not open"))?;
+    let offset = file
+        .start
+        .checked_add(span.offset)
+        .ok_or_else(|| invalid("payload offset overflow"))?;
+    Ok((file, offset))
+}
+
+fn payload_source_index(
+    files: &BTreeMap<String, super::archive::PayloadFile>,
+    span: &wire::Span,
+) -> Result<usize> {
+    files
+        .keys()
+        .position(|token| token == &span.filename)
+        .ok_or_else(|| invalid("payload container is not open"))
+}
+
 impl super::payload::Files for PayloadSource {
     fn span<'a>(&self, core: &'a super::format::Core, key: &str) -> Result<&'a wire::Span> {
         core
@@ -2238,15 +2327,7 @@ impl super::payload::Files for PayloadSource {
             .ok_or_else(|| invalid(format!("missing core resource {key}")))
     }
     fn source(&self, span: &wire::Span) -> Result<(&super::archive::PayloadFile, u64)> {
-        let file = self
-            .files
-            .get(&span.filename)
-            .ok_or_else(|| invalid("payload container is not open"))?;
-        let offset = file
-            .start
-            .checked_add(span.offset)
-            .ok_or_else(|| invalid("payload offset overflow"))?;
-        Ok((file, offset))
+        payload_location(&self.files, span)
     }
     fn read(&self, core: &super::format::Core, key: &str) -> Result<Vec<u8>> {
         if let Some(resource) = self.executables.get(key) {
@@ -2289,10 +2370,7 @@ impl super::payload::Files for PayloadSource {
         &self.path
     }
     fn source_index(&self, span: &wire::Span) -> Result<usize> {
-        self.files
-            .keys()
-            .position(|token| token == &span.filename)
-            .ok_or_else(|| invalid("payload container is not open"))
+        payload_source_index(&self.files, span)
     }
     fn asset_path(&self, span: &wire::Span) -> Result<PathBuf> {
         let (file, _) = self.source(span)?;
@@ -2424,6 +2502,7 @@ impl super::payload::Files for PayloadSource {
 
 /// An authenticated payload-format core with one prepared deployment adapted for the loader.
 pub struct PayloadVerifiedCore {
+    decisions: Vec<super::plan::DeploymentDecision>,
     metadata: payload_reader::Metadata,
     verified: payload_auth::VerifiedCore,
     cores: Vec<super::format::Core>,
@@ -2641,29 +2720,30 @@ impl PayloadVerifiedCore {
         ))
     }
 
-    #[cfg(test)]
-    fn token_span(&self, use_: &crate::core::schema::wire::PayloadUse) -> Result<wire::Span> {
-        let slice = use_
-            .slice
-            .as_ref()
-            .ok_or_else(|| invalid("payload use has no slice"))?;
-        let placement = self
-            .placements
-            .get(&slice.payload_id)
-            .ok_or_else(|| invalid("payload has no physical placement"))?;
-        Ok(wire::Span {
-            filename: placement.token.clone(),
-            offset: placement
-                .offset
-                .checked_add(slice.offset)
-                .ok_or_else(|| invalid("payload span overflow"))?,
-            nbytes: slice.nbytes,
-        })
+    fn loaded_descriptor(&self) -> Result<LoadedModelDescriptor> {
+        build_loaded_descriptor(&self.verified, |use_| token_span(&self.placements, use_))
     }
 
-    #[cfg(test)]
-    fn loaded_descriptor(&self) -> Result<LoadedModelDescriptor> {
-        build_loaded_descriptor(&self.verified, |use_| self.token_span(use_))
+    fn embedding_groups(&self) -> Result<Vec<super::model::EmbeddingGroup>> {
+        if self.verified.deployment().is_none_or(|d| d.cluster.is_some() || d.engram.is_none()) {
+            return Ok(Vec::new());
+        }
+        let descriptor = self.loaded_descriptor()?;
+        let Some(catalog) = descriptor.engram else {
+            return Ok(Vec::new());
+        };
+        super::model::embedding_groups(&self.cores, |local, core| {
+            super::engram::decode_with_locations(
+                catalog.clone(),
+                std::slice::from_ref(core),
+                local,
+                self.cores.len(),
+                |span| Ok((
+                    payload_source_index(&self.files, span)?,
+                    payload_location(&self.files, span)?.1,
+                )),
+            )
+        })
     }
 
     pub fn open(
@@ -2740,6 +2820,7 @@ impl PayloadVerifiedCore {
                 link: publisher.license_link.clone(),
             });
         Ok(Self {
+            decisions: Vec::new(),
             metadata,
             verified,
             cores,
@@ -3170,6 +3251,7 @@ impl PayloadVerifiedCore {
         progress: Option<&crate::startup::StartupProgress>,
     ) -> Result<PayloadAuthorizedCore> {
         let Self {
+            decisions: _,
             metadata,
             verified,
             cores,
@@ -3305,31 +3387,7 @@ impl PayloadAuthorizedCore {
             .unwrap_or(0)
     }
     pub(super) fn rank_needs(&self) -> Vec<crate::runtime_core::RankNeeds> {
-        let architecture = self
-            .source
-            .authorized
-            .verified()
-            .deployment()
-            .map(|deployment| {
-                [
-                    deployment.architecture.first().copied().unwrap_or(0),
-                    deployment.architecture.get(1).copied().unwrap_or(0),
-                ]
-            })
-            .unwrap_or_default();
-        self.cores
-            .iter()
-            .map(|core| crate::runtime_core::RankNeeds {
-                architecture,
-                device_bytes: core
-                    .allocations
-                    .iter()
-                    .filter(|allocation| matches!(allocation.memory, super::format::Memory::Device))
-                    .map(|allocation| allocation.nbytes as u64)
-                    .sum::<u64>()
-                    .saturating_add(super::memory::min_device_pool_bytes(core).unwrap_or(0)),
-            })
-            .collect()
+        payload_rank_needs(self.source.authorized.verified(), &self.cores)
     }
     pub(super) fn requires_closed_ring_proxy(&self) -> bool {
         self.cores
@@ -3402,7 +3460,7 @@ impl PayloadAuthorizedCore {
     }
     pub(super) fn loaded_descriptor(&self) -> Result<LoadedModelDescriptor> {
         build_loaded_descriptor(self.source.authorized.verified(), |use_| {
-            self.source.token_span(use_)
+            token_span(&self.source.placements, use_)
         })
     }
     #[cfg_attr(not(any(test, feature = "test-tools")), allow(dead_code))]

@@ -52,6 +52,10 @@ const MIGRATION_REPLY_OK: u8 = 0;
 const MIGRATION_REPLY_ERR_DRAINED: u8 = 1;
 const MIGRATION_REPLY_ERR_UNDRAINED: u8 = 2;
 const MAX_PACKET: usize = 64 * 1024 * 1024;
+#[cfg(feature = "runtime-core")]
+const ENCRYPTED_FRAME: u8 = 0xff;
+#[cfg(feature = "runtime-core")]
+const ENCRYPTED_FRAME_OVERHEAD: usize = 1 + crate::execution::RankCipher::TAG_LEN;
 const INITIAL_RX_CAPACITY: usize = 64 * 1024;
 const MAX_RETAINED_RX_CAPACITY: usize = 256 * 1024;
 const READ_CHUNK_SIZE: usize = 64 * 1024;
@@ -123,6 +127,14 @@ impl Channel {
         Ok(())
     }
 
+    fn max_wire_packet(&self) -> usize {
+        #[cfg(feature = "runtime-core")]
+        if self.stream.is_encrypted() {
+            return MAX_PACKET + ENCRYPTED_FRAME_OVERHEAD;
+        }
+        MAX_PACKET
+    }
+
     /// True only when at least one complete framed packet (or an oversized header error)
     /// is already buffered in memory, so callers can process it without touching the socket
     /// and will never hot-spin on an incomplete fragment.
@@ -134,7 +146,7 @@ impl Channel {
         let size =
             u32::from_le_bytes(self.rx_buf[self.rx_head + 1..self.rx_head + 5].try_into().unwrap())
                 as usize;
-        size > MAX_PACKET || avail >= 5 + size
+        size > self.max_wire_packet() || avail >= 5 + size
     }
 
     /// Wait up to `timeout` for this channel to become readable, returning immediately if a
@@ -158,10 +170,27 @@ impl Channel {
                 "tensor-parallel control packet exceeds its size limit",
             ));
         }
+        #[cfg(feature = "runtime-core")]
+        let sealed_storage = if let Some(cipher) = self.stream.cipher_mut() {
+            let mut plaintext = Vec::with_capacity(1 + data.len());
+            plaintext.push(tag);
+            plaintext.extend_from_slice(data);
+            Some(cipher.seal(&plaintext).map_err(io)?)
+        } else {
+            None
+        };
+        #[cfg(feature = "runtime-core")]
+        let (wire_tag, wire_data, is_encrypted) = match &sealed_storage {
+            Some(ciphertext) => (ENCRYPTED_FRAME, ciphertext.as_slice(), true),
+            None => (tag, data, false),
+        };
+        #[cfg(not(feature = "runtime-core"))]
+        let (wire_tag, wire_data, is_encrypted) = (tag, data, false);
+
         let mut header = [0u8; 5];
-        header[0] = tag;
-        header[1..].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        let total = 5 + data.len();
+        header[0] = wire_tag;
+        header[1..].copy_from_slice(&(wire_data.len() as u32).to_le_bytes());
+        let total = 5 + wire_data.len();
         let deadline = Instant::now() + TIMEOUT;
         let mut written = 0usize;
         let mut retrying = false;
@@ -184,10 +213,10 @@ impl Channel {
                     }
                 }
                 let step = if written < 5 {
-                    let slices = [IoSlice::new(&header[written..]), IoSlice::new(data)];
+                    let slices = [IoSlice::new(&header[written..]), IoSlice::new(wire_data)];
                     self.stream.write_vectored(&slices)
                 } else {
-                    self.stream.write(&data[written - 5..])
+                    self.stream.write(&wire_data[written - 5..])
                 };
                 match step {
                     Ok(0) => {
@@ -254,7 +283,7 @@ impl Channel {
             }
             Ok(())
         })();
-        if result.is_err() && written > 0 && written < total {
+        if result.is_err() && (is_encrypted || (written > 0 && written < total)) {
             self.write_corrupted = true;
         }
         if adjusted_write_timeout {
@@ -272,7 +301,7 @@ impl Channel {
         let size =
             u32::from_le_bytes(self.rx_buf[self.rx_head + 1..self.rx_head + 5].try_into().unwrap())
                 as usize;
-        if size > MAX_PACKET {
+        if size > self.max_wire_packet() {
             return Err(invalid("oversized tensor-parallel control packet"));
         }
         let frame_len = 5 + size;
@@ -281,6 +310,24 @@ impl Channel {
         }
         let payload_start = self.rx_head + 5;
         let payload_end = self.rx_head + frame_len;
+        #[cfg(feature = "runtime-core")]
+        if let Some(cipher) = self.stream.cipher_mut() {
+            if tag != ENCRYPTED_FRAME {
+                return Err(invalid(
+                    "unencrypted tensor-parallel control frame on authenticated stream",
+                ));
+            }
+            let plaintext = cipher.open(&self.rx_buf[payload_start..payload_end]).map_err(io)?;
+            self.consume_rx(frame_len);
+            let Some((&inner_tag, inner_payload)) = plaintext.split_first() else {
+                return Err(invalid("empty authenticated tensor-parallel control frame"));
+            };
+            if inner_tag == FAILED {
+                let message = String::from_utf8_lossy(inner_payload).into_owned();
+                return Err(invalid(format!("tensor-parallel peer failed: {message}")));
+            }
+            return Ok(Some((inner_tag, inner_payload.to_vec())));
+        }
         if tag == FAILED {
             let message = String::from_utf8_lossy(&self.rx_buf[payload_start..payload_end])
                 .into_owned();
@@ -562,7 +609,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        13,
+        14,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -629,6 +676,8 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         string(&mut bytes, &worker.graph);
         number(&mut bytes, worker.metrics_count);
     }
+    number(&mut bytes, usize::from(manifest.async_transfers.is_some()));
+    number(&mut bytes, manifest.async_transfer_channels);
     number(&mut bytes, usize::from(manifest.cache.is_some()));
     if let Some(cache) = &manifest.cache {
         for value in [cache.page_tokens, cache.page_capacity, cache.row_capacity] {

@@ -27,9 +27,9 @@ def test_native_rust_roce_proxy_abi_and_layout_match_ignition_roce():
     from ignition.components.roce._proxy import ABI_VERSION, Layout, load
 
     assert int(flare_heliopause.roce_abi_version()) == ABI_VERSION == 15
-    assert int(flare_heliopause.roce_blob_bytes()) == 1176
+    assert int(flare_heliopause.roce_blob_bytes()) == 2232
     assert load().roce_abi_version() == 15
-    assert load().roce_blob_bytes() == 1176
+    assert load().roce_blob_bytes() == 2232
 
     for world, slot_bytes, pipe_bytes, varlen_bytes in (
         (2, 4096, 0, 0),
@@ -244,7 +244,7 @@ def test_proxy_reports_runtime_error_when_heliopause_lacks_roce_proxy(monkeypatc
 
     fake_heliopause = SimpleNamespace(
         roce_abi_version=lambda: _proxy.ABI_VERSION,
-        roce_blob_bytes=lambda: 1176,
+        roce_blob_bytes=lambda: 2232,
     )
     monkeypatch.setattr(_proxy, "flare_heliopause", fake_heliopause)
     with pytest.raises(RuntimeError, match="RoceProxy"):

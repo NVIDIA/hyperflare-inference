@@ -813,6 +813,9 @@ impl<'a> IntervalPrefillPricer<'a> {
 
 impl LiveRequest {
     pub(super) fn checkpoint_anchor(&self) -> usize {
+        if self.prefill_only {
+            return self.prompt_tokens;
+        }
         self.message_boundaries
             .iter()
             .rev()
@@ -1792,6 +1795,7 @@ impl RequestScheduler {
         if !request.cache_write_policy.allows_gpu_checkpoints() {
             return Ok(());
         }
+        let allow_host_offload = request.cache_write_policy.allows_host_offload();
         let Some(anchor) = self.request_anchor_endpoint(request) else {
             return Ok(());
         };
@@ -1814,12 +1818,16 @@ impl RequestScheduler {
             self.request_mut(handle)?.checkpoints.budgeted_anchor = Some(target);
         }
         if let Some(id) = key.and_then(|key| self.cache.ready_by_prefix(&key)) {
-            let promoted = self.cache.checkpoint(id)?.retention_rank().role < RetentionRole::Anchor;
+            let node = self.cache.checkpoint(id)?;
+            if !allow_host_offload && node.offloadable() {
+                return Ok(());
+            }
+            let promoted = node.retention_rank().role < RetentionRole::Anchor;
             self.cache.promote(id, RetentionRole::Anchor, epoch)?;
             if preserve_boundary {
                 self.cache.preserve_boundary(id)?;
             }
-            if promoted {
+            if promoted && allow_host_offload {
                 self.reoffer_publication(id);
             }
         }

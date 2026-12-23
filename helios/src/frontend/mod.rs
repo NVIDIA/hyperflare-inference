@@ -137,6 +137,9 @@ pub struct FrontendSettings {
     pub template_encoding: TemplateEncoding,
     #[cfg(feature = "images")]
     pub image: Option<images::ImageSettings>,
+    #[cfg(feature = "images")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<images::video::VideoInputSettings>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -152,6 +155,20 @@ pub enum PromptEncoder {
     RawText = 4,
 }
 
+/// How a prompt encoder represents mid-conversation tool schema additions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolAdditionFormat {
+    /// Attach activated tool definitions on `message["tools"]` for native
+    /// mid-conversation system tool blocks.
+    SystemTools,
+    /// Append formatted schemas as text and wrap mid-conversation updates in a
+    /// `<system-reminder>` user turn.
+    SystemReminder,
+    /// Append formatted schemas as text on the system message, letting
+    /// inline-system normalization wrap when the template requires it.
+    InlineSystemText,
+}
+
 impl PromptEncoder {
     /// Whether the encoder renders `tool_choice` and JSON response formats in its
     /// own syntax. Other encoders receive the shared instruction messages instead.
@@ -163,6 +180,21 @@ impl PromptEncoder {
     /// encoders receive them prefixed with a text part saying the tool failed.
     pub fn renders_tool_errors(self) -> bool {
         matches!(self, Self::TmlV0)
+    }
+
+    /// Whether the encoder accepts `defer_loading: true` on upfront tool
+    /// declarations and suppresses deferred schemas internally.
+    pub fn renders_deferred_tool_flag(self) -> bool {
+        matches!(self, Self::DeepseekV4 | Self::DeepseekV41)
+    }
+
+    /// How the encoder renders mid-conversation tool schema additions.
+    pub fn tool_addition_format(self) -> ToolAdditionFormat {
+        match self {
+            Self::DeepseekV41 | Self::TmlV0 => ToolAdditionFormat::SystemTools,
+            Self::DeepseekV4 => ToolAdditionFormat::SystemReminder,
+            Self::Jinja | Self::RawText => ToolAdditionFormat::InlineSystemText,
+        }
     }
 }
 
@@ -1111,7 +1143,9 @@ pub struct Frontend {
     template: Option<jinja::CompiledTemplate>,
     template_source: String,
     bos_token_id: Option<u32>,
-    effort_levels: std::sync::OnceLock<Vec<String>>,
+    /// Accepted `reasoning_effort` values declared by the core, when it declares them.
+    reasoning_effort: Option<crate::model::contract::EnumValues>,
+    template_efforts: std::sync::OnceLock<TemplateEfforts>,
     vocabulary_bytes: std::sync::OnceLock<Result<vocabulary::VocabularyBytes>>,
     inline_system_messages: std::sync::OnceLock<bool>,
     json_template_support: std::sync::OnceLock<JsonTemplateSupport>,
@@ -1121,6 +1155,29 @@ pub struct Frontend {
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
 }
+
+/// Levels a prepared chat template accepts for `reasoning_effort`, and the level a request
+/// that names none reproduces.
+struct TemplateEfforts {
+    /// Levels the template renders when asked for one, in probe order, plus `none` first when
+    /// disabling thinking changes its rendering. `resolve_effort` admits any of these.
+    accepted: Vec<String>,
+    /// Levels reported to clients: `none` when disabling thinking changes the rendering, and
+    /// the rendered levels the template distinguishes from an unrecognized value.
+    advertised: Vec<String>,
+    /// Reported level whose rendering equals the render with no `reasoning_effort` and thinking
+    /// enabled, empty when no reported level or more than one reproduces it.
+    default_level: String,
+}
+
+/// `reasoning_effort` names the probe renders, in increasing order. `none` is probed apart
+/// because a request for it disables thinking instead of naming a level; `minimal` is omitted
+/// so undeclared echoing Jinja templates keep lowering `minimal` to `low`.
+const PROBED_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// A `reasoning_effort` name no template implements, to learn how a template renders a value
+/// it does not recognize.
+const UNKNOWN_EFFORT: &str = "__flare_unknown_effort__";
 
 pub(super) struct EncodedSpans {
     unique: Vec<(Vec<u32>, Vec<(usize, usize)>)>,
@@ -1171,70 +1228,239 @@ impl Frontend {
         self.bos_token_id
     }
 
-    /// Resolves advisory effort against the vocabulary accepted by the prepared template.
+    /// Records the `reasoning_effort` vocabulary declared by the core contract.
+    pub fn with_reasoning_effort(
+        mut self,
+        declared: Option<crate::model::contract::EnumValues>,
+    ) -> Self {
+        self.reasoning_effort = declared;
+        self
+    }
+    /// Accepted `reasoning_effort` values declared by the core, when it declares them.
+    pub fn declared_reasoning_effort(&self) -> Option<&crate::model::contract::EnumValues> {
+        self.reasoning_effort.as_ref()
+    }
+    /// Rejects declared `reasoning_effort` values that the loaded native encoder cannot encode.
+    pub fn validate_declared_reasoning_effort(&self) -> Result<()> {
+        let Some(declared) = &self.reasoning_effort else {
+            return Ok(());
+        };
+        let unsupported = match self.prompt_encoder {
+            PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => declared.values.iter().find(
+                |value| value.as_str() != "none" && !deepseek::effort_levels().contains(&value.as_str()),
+            ),
+            PromptEncoder::TmlV0 => declared
+                .values
+                .iter()
+                .find(|value| value.as_str() != "none" && !tml::effort_level(value)),
+            PromptEncoder::Jinja | PromptEncoder::RawText => None,
+        };
+        if let Some(value) = unsupported {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(format!(
+                "declared reasoning_effort value {value:?} is not supported by {:?}",
+                self.prompt_encoder
+            )))));
+        }
+        Ok(())
+    }
+    /// Rejects a requested `reasoning_effort` outside the declared vocabulary.
+    ///
+    /// Non-string values encode an encoder-specific numeric form, which a declared vocabulary
+    /// does not cover.
+    pub fn check_reasoning_effort(&self, options: &Map<String, Json>) -> Result<()> {
+        let Some(declared) = &self.reasoning_effort else {
+            return Ok(());
+        };
+        let Some(level) = options.get("reasoning_effort").and_then(Json::as_str) else {
+            return Ok(());
+        };
+        if declared.values.iter().any(|value| value == level) {
+            return Ok(());
+        }
+        Err(Error::frontend(FrontendError::Input(Failure::new(format!(
+            "reasoning_effort must be one of {}",
+            declared.values.join(", ")
+        )))))
+    }
+
+    /// The `reasoning_effort` levels a client may name and the level a request that names none
+    /// is served: the core's declared vocabulary, or, without a declaration, the vocabulary
+    /// its encoder or prepared chat template implements.
+    pub fn reasoning_effort_vocabulary(&self) -> crate::model::contract::EnumValues {
+        if let Some(declared) = &self.reasoning_effort {
+            return declared.clone();
+        }
+        match self.prompt_encoder {
+            PromptEncoder::RawText => crate::model::contract::EnumValues::default(),
+            PromptEncoder::TmlV0 => crate::model::contract::EnumValues {
+                values: tml::effort_names().map(str::to_owned).collect(),
+                default_value: tml::default_effort_name(self).to_owned(),
+            },
+            PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
+                crate::model::contract::EnumValues {
+                    values: deepseek::effort_levels()
+                        .iter()
+                        .copied()
+                        .map(str::to_owned)
+                        .collect(),
+                    default_value: deepseek::default_effort_level(self),
+                }
+            }
+            PromptEncoder::Jinja => {
+                let efforts = self.template_efforts();
+                if efforts.advertised.is_empty() {
+                    crate::model::contract::EnumValues::default()
+                } else {
+                    crate::model::contract::EnumValues {
+                        values: efforts.advertised.clone(),
+                        default_value: efforts.default_level.clone(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolves advisory effort against the core's declared vocabulary or, without a
+    /// declaration, the vocabulary its encoder or prepared template accepts.
     pub fn resolve_effort<'a>(&self, candidates: &'a [&str]) -> Result<&'a str> {
-        if self.prompt_encoder == PromptEncoder::TmlV0 {
+        if let Some(declared) = &self.reasoning_effort {
             return candidates
+                .iter()
+                .copied()
+                .find(|level| declared.values.iter().any(|value| value == level))
+                .ok_or_else(|| {
+                    Error::admission(
+                        crate::AdmissionError::Feature,
+                        "no declared reasoning_effort value matches the requested level",
+                    )
+                });
+        }
+        match self.prompt_encoder {
+            PromptEncoder::TmlV0 => candidates
                 .iter()
                 .copied()
                 .find(|level| tml::effort_level(level))
-                .ok_or_else(|| deepseek::invalid("unsupported reasoning effort"));
-        }
-        if self.prompt_encoder != PromptEncoder::Jinja {
-            return candidates
+                .ok_or_else(|| deepseek::invalid("unsupported reasoning effort")),
+            PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => candidates
                 .iter()
                 .copied()
-                .find(|level| matches!(*level, "low" | "high" | "xhigh" | "max"))
-                .ok_or_else(|| deepseek::invalid("unsupported reasoning effort"));
+                .find(|level| deepseek::effort_levels().contains(level))
+                .ok_or_else(|| deepseek::invalid("unsupported reasoning effort")),
+            PromptEncoder::RawText => Err(Error::admission(
+                crate::AdmissionError::Feature,
+                "raw-text frontend does not accept reasoning effort",
+            )),
+            PromptEncoder::Jinja => {
+                let accepted = &self.template_efforts().accepted;
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|candidate| accepted.iter().any(|level| level == candidate))
+                    .ok_or_else(|| {
+                        Error::admission(
+                            crate::AdmissionError::Feature,
+                            "prepared chat template does not accept the requested reasoning effort",
+                        )
+                    })
+            }
         }
-        let accepted = self.effort_levels.get_or_init(|| {
+    }
+
+    /// Renders the prepared chat template with and without a `reasoning_effort` value, and once
+    /// with thinking disabled, to learn which levels it accepts and which level a request that
+    /// names none reproduces.
+    fn template_efforts(&self) -> &TemplateEfforts {
+        self.template_efforts.get_or_init(|| {
             let mut context = self.defaults.clone();
             context.insert(
                 "messages".into(),
                 serde_json::json!([{"role":"user","content":"Hello"}]),
             );
-            context.insert("enable_thinking".into(), true.into());
             context.insert("thinking_mode".into(), "thinking".into());
             context.insert("add_generation_prompt".into(), true.into());
             context.insert("continue_final_message".into(), false.into());
-            let render = |effort: &str| {
+            let template = self
+                .template
+                .as_ref()
+                .expect("a Jinja frontend carries its prepared chat template");
+            let render = |effort: Option<&str>, thinking: bool| {
                 let mut probe = context.clone();
-                probe.insert("reasoning_effort".into(), effort.into());
-                self.template
-                    .as_ref()
-                    .unwrap()
-                    .render(&probe, &[])
-                    .ok()
-                    .map(|rendered| rendered.text)
+                probe.insert("enable_thinking".into(), thinking.into());
+                if let Some(effort) = effort {
+                    probe.insert("reasoning_effort".into(), effort.into());
+                }
+                template.render(&probe, &[]).ok().map(|rendered| rendered.text)
             };
-            let fallback = render("__flare_unknown_effort__");
-            let rendered: Vec<(&str, String)> = ["low", "medium", "high", "xhigh", "max"]
+            let unknown = render(Some(UNKNOWN_EFFORT), true);
+            let baseline = render(None, true);
+            let rendered: Vec<(&str, String)> = PROBED_EFFORTS
                 .into_iter()
-                .filter_map(|effort| render(effort).map(|out| (effort, out)))
+                .filter_map(|effort| render(Some(effort), true).map(|out| (effort, out)))
                 .collect();
-            let has_distinct = fallback
+            let has_distinct = unknown
                 .as_deref()
-                .is_some_and(|fb| rendered.iter().any(|(_, out)| out != fb));
-            rendered
-                .into_iter()
-                .filter(|(effort, out)| {
-                    !has_distinct
-                        || *effort != "medium"
-                        || fallback.as_deref() != Some(out.as_str())
+                .is_some_and(|fallback| rendered.iter().any(|(_, out)| out != fallback));
+            // A request for `none` disables thinking instead of naming a level, so the template
+            // accepts it when disabling thinking changes what it renders.
+            let accepts_none = matches!(
+                (baseline.as_deref(), render(None, false).as_deref()),
+                (Some(enabled), Some(disabled)) if enabled != disabled
+            );
+            let mut accepted = Vec::with_capacity(PROBED_EFFORTS.len() + 1);
+            if accepts_none {
+                accepted.push("none".to_owned());
+            }
+            // `medium` leads a ladder that climbs toward `high`, so a template that renders
+            // `medium` exactly as it renders an unrecognized value sends the request upward.
+            accepted.extend(
+                rendered
+                    .iter()
+                    .filter(|(effort, out)| {
+                        !has_distinct
+                            || *effort != "medium"
+                            || unknown.as_deref() != Some(out.as_str())
+                    })
+                    .map(|(effort, _)| (*effort).to_owned()),
+            );
+            // A template that renders a value it does not recognize is evidence only for the
+            // levels it renders differently from that value; one that rejects such a value is
+            // evidence for every level it renders.
+            let advertised: Vec<String> = accepted
+                .iter()
+                .filter(|level| {
+                    level.as_str() == "none"
+                        || unknown.as_deref().is_none_or(|fallback| {
+                            rendered.iter().any(|(effort, out)| {
+                                *effort == level.as_str() && out.as_str() != fallback
+                            })
+                        })
                 })
-                .map(|(effort, _)| effort.to_owned())
-                .collect()
-        });
-        candidates
-            .iter()
-            .copied()
-            .find(|candidate| accepted.iter().any(|level| level == candidate))
-            .ok_or_else(|| {
-                Error::admission(
-                    crate::AdmissionError::Feature,
-                    "prepared chat template does not accept the requested reasoning effort",
-                )
-            })
+                .cloned()
+                .collect();
+            let default_level = match &baseline {
+                Some(baseline) => {
+                    let mut matching = rendered
+                        .iter()
+                        .filter(|(effort, out)| {
+                            out == baseline
+                                && advertised
+                                    .iter()
+                                    .any(|level| level.as_str() == *effort)
+                        })
+                        .map(|(effort, _)| *effort);
+                    match (matching.next(), matching.next()) {
+                        (Some(level), None) => level.to_owned(),
+                        _ => String::new(),
+                    }
+                }
+                None => String::new(),
+            };
+            TemplateEfforts {
+                accepted,
+                advertised,
+                default_level,
+            }
+        })
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -1684,7 +1910,8 @@ impl Frontend {
             image_placeholder_token_id,
             bos_token_id,
             vocabulary_bytes: Default::default(),
-            effort_levels: Default::default(),
+            reasoning_effort: None,
+            template_efforts: Default::default(),
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
             generation_prompt_prefix_invariant: Default::default(),
@@ -1885,6 +2112,16 @@ impl Frontend {
                         let image_index = image_sources.len();
                         image_sources.push(url.to_owned());
                         *part = serde_json::json!({"type":"image", "image_index":image_index});
+                    } else if kind == "video_url" {
+                        let url = part["video_url"]["url"]
+                            .as_str()
+                            .ok_or_else(|| deepseek::invalid("video_url.url must be a string"))?;
+                        if checkpoint_hints.contains(&(index, part_index + 1)) {
+                            image_checkpoint_hints.push(image_sources.len());
+                        }
+                        let image_index = image_sources.len();
+                        image_sources.push(url.to_owned());
+                        *part = serde_json::json!({"type":"video", "image_index":image_index});
                     }
                 }
             }
@@ -2933,10 +3170,64 @@ impl IncrementalDecoder<'_> {
         })
     }
 
+    fn unemitted_suffix(
+        &self,
+        decoded: &str,
+        changed_prefix_message: &'static str,
+    ) -> Result<String> {
+        if let Some(suffix) = decoded.strip_prefix(&self.prefix) {
+            return Ok(suffix.to_owned());
+        }
+        // `tokenizers::decoders::byte_fallback::ByteFallback` fuses adjacent `<0xXX>`
+        // byte tokens into one `String::from_utf8` call. When an incomplete UTF-8
+        // sequence immediately follows an already-emitted `ByteFallback` character in
+        // `self.ids[..self.prefix_index]`, decoding `self.ids` replaces the whole byte
+        // run with U+FFFD so `decoded` temporarily drops `self.prefix` until the next
+        // character completes. When the committed prefix slice still decodes to
+        // `self.prefix` and the non-empty tail itself ends in U+FFFD, decode only the
+        // unemitted tail to isolate the provisional replacement characters.
+        if self.prefix_index < self.ids.len() && decoded.ends_with('\u{FFFD}') {
+            let prefix_check = self
+                .tokenizer
+                .decode(&self.ids[..self.prefix_index], self.skip_special_tokens)
+                .map_err(|error| {
+                    Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                        error.to_string(),
+                        error,
+                    )))
+                })?;
+            if prefix_check == self.prefix {
+                let tail = self
+                    .tokenizer
+                    .decode(&self.ids[self.prefix_index..], self.skip_special_tokens)
+                    .map_err(|error| {
+                        Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                            error.to_string(),
+                            error,
+                        )))
+                    })?;
+                if tail.ends_with('\u{FFFD}') {
+                    return Ok(tail);
+                }
+            }
+        }
+        Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+            changed_prefix_message,
+        ))))
+    }
+
     #[cfg(feature = "server")]
     pub(crate) fn pending_text(&self) -> Result<String> {
-        let text = self.tokenizer.decode(&self.ids, self.skip_special_tokens).map_err(|e| e.to_string())?;
-        Ok(text.strip_prefix(&self.prefix).ok_or("decoder changed its emitted prefix")?.to_owned())
+        let text = self
+            .tokenizer
+            .decode(&self.ids, self.skip_special_tokens)
+            .map_err(|error| {
+                Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                    error.to_string(),
+                    error,
+                )))
+            })?;
+        self.unemitted_suffix(&text, "decoder changed its emitted prefix")
     }
 
     pub fn finish(&mut self) -> Result<String> {
@@ -2952,14 +3243,10 @@ impl IncrementalDecoder<'_> {
                     error,
                 )))
             })?;
-        let suffix = remainder
-            .strip_prefix(&self.prefix)
-            .ok_or_else(|| {
-                Error::frontend(FrontendError::Tokenizer(Failure::new(
-                    "incremental decoder final text changed its emitted prefix",
-                )))
-            })?
-            .to_owned();
+        let suffix = self.unemitted_suffix(
+            &remainder,
+            "incremental decoder final text changed its emitted prefix",
+        )?;
         self.finished = true;
         Ok(suffix)
     }
@@ -2993,7 +3280,8 @@ mod tests {
             template_source: source,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
-            effort_levels: Default::default(),
+            reasoning_effort: None,
+            template_efforts: Default::default(),
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
             generation_prompt_prefix_invariant: Default::default(),
@@ -3103,7 +3391,8 @@ mod tests {
                 template_source: source.to_owned(),
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
-                effort_levels: Default::default(),
+                reasoning_effort: None,
+                template_efforts: Default::default(),
                 inline_system_messages: Default::default(),
                 json_template_support: Default::default(),
                 generation_prompt_prefix_invariant: Default::default(),
@@ -3264,7 +3553,8 @@ mod tests {
                 template_source: source,
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
-                effort_levels: Default::default(),
+                reasoning_effort: None,
+                template_efforts: Default::default(),
                 inline_system_messages: Default::default(),
                 json_template_support: Default::default(),
                 generation_prompt_prefix_invariant: Default::default(),
@@ -3281,6 +3571,172 @@ mod tests {
             }
             assert!(frontend.resolve_effort(&["unsupported"]).is_err());
         }
+    }
+
+    #[test]
+    fn declared_reasoning_effort_vocabulary_replaces_inferred_levels() {
+        let mut frontend = role_frontend("- ");
+        frontend.reasoning_effort = Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "max".into()],
+            default_value: "max".into(),
+        });
+        assert_eq!(
+            frontend.resolve_effort(&["max", "xhigh", "high"]).unwrap(),
+            "max"
+        );
+        assert_eq!(
+            frontend.resolve_effort(&["high", "low"]).unwrap(),
+            "low"
+        );
+        assert!(frontend.resolve_effort(&["xhigh"]).is_err());
+
+        let option = |value: Json| {
+            let mut options = Map::new();
+            options.insert("reasoning_effort".into(), value);
+            options
+        };
+        frontend.check_reasoning_effort(&option("max".into())).unwrap();
+        let error = frontend
+            .check_reasoning_effort(&option("high".into()))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reasoning_effort must be one of low, max"),
+            "{error}"
+        );
+        // A numeric effort encodes an encoder-specific score the declaration does not cover.
+        frontend.check_reasoning_effort(&option(75.into())).unwrap();
+        frontend.check_reasoning_effort(&Map::new()).unwrap();
+    }
+
+    #[test]
+    fn undeclared_encoders_report_their_own_reasoning_effort_vocabulary() {
+        for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+            let mut frontend = role_frontend("- ");
+            frontend.prompt_encoder = encoder;
+            let vocabulary = frontend.reasoning_effort_vocabulary();
+            assert_eq!(vocabulary.values, ["low", "high", "xhigh", "max"]);
+            assert_eq!(vocabulary.default_value, "high");
+            frontend
+                .defaults
+                .insert("reasoning_effort".into(), Json::String("max".into()));
+            assert_eq!(frontend.reasoning_effort_vocabulary().default_value, "max");
+        }
+
+        let mut tml = role_frontend("- ");
+        tml.prompt_encoder = PromptEncoder::TmlV0;
+        let vocabulary = tml.reasoning_effort_vocabulary();
+        assert_eq!(
+            vocabulary.values,
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(vocabulary.default_value, "high");
+        tml.defaults
+            .insert("reasoning_effort".into(), Json::String("low".into()));
+        assert_eq!(tml.reasoning_effort_vocabulary().default_value, "low");
+        tml.defaults
+            .insert("reasoning_effort".into(), Json::String("max".into()));
+        assert_eq!(tml.reasoning_effort_vocabulary().default_value, "max");
+        tml.defaults
+            .insert("enable_thinking".into(), Json::Bool(false));
+        assert_eq!(tml.reasoning_effort_vocabulary().default_value, "none");
+
+        let mut raw = role_frontend("- ");
+        raw.prompt_encoder = PromptEncoder::RawText;
+        let vocabulary = raw.reasoning_effort_vocabulary();
+        assert!(vocabulary.values.is_empty());
+        assert!(vocabulary.default_value.is_empty());
+        assert!(raw.resolve_effort(&["low", "high"]).is_err());
+
+        // Native encoders reject declared string values they cannot encode, while accepting `none`.
+        for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+            let mut frontend = role_frontend("- ");
+            frontend.prompt_encoder = encoder;
+            let valid = frontend.with_reasoning_effort(Some(crate::model::contract::EnumValues {
+                values: vec!["none".into(), "low".into(), "high".into(), "xhigh".into(), "max".into()],
+                default_value: "high".into(),
+            }));
+            valid.validate_declared_reasoning_effort().unwrap();
+
+            let mut bad = role_frontend("- ");
+            bad.prompt_encoder = encoder;
+            let bad = bad.with_reasoning_effort(Some(crate::model::contract::EnumValues {
+                values: vec!["capped".into(), "high".into()],
+                default_value: "high".into(),
+            }));
+            assert!(bad.validate_declared_reasoning_effort().is_err());
+        }
+        let mut bad_tml = role_frontend("- ");
+        bad_tml.prompt_encoder = PromptEncoder::TmlV0;
+        let bad_tml = bad_tml.with_reasoning_effort(Some(crate::model::contract::EnumValues {
+            values: vec!["turbo".into(), "high".into()],
+            default_value: "high".into(),
+        }));
+        assert!(bad_tml.validate_declared_reasoning_effort().is_err());
+    }
+
+    #[test]
+    fn undeclared_jinja_vocabulary_and_default_come_from_the_template() {
+        let level_names = ["low", "medium", "high", "xhigh", "max"];
+        let rendered = role_frontend(
+            "{% if reasoning_effort is defined and reasoning_effort %}{{ reasoning_effort }}{% else %}high{% endif %}",
+        );
+        let vocabulary = rendered.reasoning_effort_vocabulary();
+        assert_eq!(vocabulary.values, level_names);
+        assert_eq!(vocabulary.default_value, "high");
+
+        // A request for `none` disables thinking, so a template that renders that switch
+        // reports `none` and a template that ignores it does not.
+        let thinking = role_frontend(
+            "{% if enable_thinking is defined and enable_thinking is false %}off{% else %}{{ reasoning_effort if reasoning_effort is defined and reasoning_effort else 'high' }}{% endif %}",
+        );
+        let vocabulary = thinking.reasoning_effort_vocabulary();
+        assert_eq!(
+            vocabulary.values,
+            ["none", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(vocabulary.default_value, "high");
+
+        // A template that implements only the thinking switch reports just `none`, with no
+        // default because every rendered level reproduces the render without an effort.
+        let switch_only = role_frontend(
+            "{% if enable_thinking is defined and enable_thinking is false %}off{% else %}on{% endif %}",
+        );
+        let vocabulary = switch_only.reasoning_effort_vocabulary();
+        assert_eq!(vocabulary.values, ["none"]);
+        assert!(vocabulary.default_value.is_empty());
+
+        // A template that ignores the option declares nothing, and its advisory resolution
+        // still accepts every candidate.
+        let ignoring = role_frontend("");
+        let vocabulary = ignoring.reasoning_effort_vocabulary();
+        assert!(vocabulary.values.is_empty());
+        assert!(vocabulary.default_value.is_empty());
+        assert_eq!(ignoring.resolve_effort(&["low"]).unwrap(), "low");
+
+        // A template that rations the option to two values and rejects the rest declares
+        // both, and every accepted level renders the same text, so no default is evident.
+        let rationed = role_frontend(
+            "{% if reasoning_effort not in ['low','max'] %}{{ raise_exception('unsupported effort') }}{% endif %}",
+        );
+        let vocabulary = rationed.reasoning_effort_vocabulary();
+        assert_eq!(vocabulary.values, ["low", "max"]);
+        assert!(vocabulary.default_value.is_empty());
+        assert_eq!(rationed.resolve_effort(&["max", "high"]).unwrap(), "max");
+
+        // Only `low` renders differently from a value the template does not recognize, so it
+        // is the sole reported level, and no level reproduces the render without an effort
+        // uniquely enough to name a default. Advisory resolution still admits the levels the
+        // template falls back with.
+        let shared = role_frontend(
+            "{% if reasoning_effort == 'low' %}low{% else %}high{% endif %}",
+        );
+        let vocabulary = shared.reasoning_effort_vocabulary();
+        assert_eq!(vocabulary.values, ["low"]);
+        assert!(vocabulary.default_value.is_empty());
+        assert_eq!(shared.resolve_effort(&["high", "medium"]).unwrap(), "high");
+        assert_eq!(shared.resolve_effort(&["minimal", "low"]).unwrap(), "low");
     }
 
     #[test]
@@ -3321,7 +3777,8 @@ mod tests {
             image_placeholder_token_id: None,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
-            effort_levels: Default::default(),
+            reasoning_effort: None,
+            template_efforts: Default::default(),
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
             generation_prompt_prefix_invariant: Default::default(),
@@ -4036,6 +4493,8 @@ mod tests {
             template_encoding: encoding,
             #[cfg(feature = "images")]
             image: None,
+            #[cfg(feature = "images")]
+            video: None,
         };
         Frontend::load_with_settings(
             FrontendAssets {
@@ -4569,5 +5028,108 @@ mod tests {
         assert_eq!(seg_p1.message_boundaries, seg_s1.message_boundaries);
         assert_eq!(seg_p2.token_ids, seg_s2.token_ids);
         assert_eq!(seg_p2.message_boundaries, seg_s2.message_boundaries);
+    }
+
+    #[test]
+    fn incremental_decoder_handles_consecutive_byte_fallback_multibyte_chars() {
+        use tokenizers::decoders::byte_fallback::ByteFallback;
+        use tokenizers::decoders::fuse::Fuse;
+        use tokenizers::normalizers::replace::Replace;
+        use tokenizers::decoders::sequence::Sequence;
+        use tokenizers::decoders::strip::Strip;
+        use tokenizers::models::bpe::BPE;
+
+        let vocab: tokenizers::models::bpe::Vocab = [
+            ("<0xE2>".to_string(), 0u32),
+            ("<0x96>".to_string(), 1u32),
+            ("<0xB6>".to_string(), 2u32),
+            ("<0xC4>".to_string(), 3u32),
+            ("<0x8D>".to_string(), 4u32),
+            ("▁a".to_string(), 5u32),
+        ]
+        .into_iter()
+        .collect();
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = Tokenizer::new(bpe);
+        tok.with_decoder(Some(Sequence::new(vec![
+            tokenizers::DecoderWrapper::Replace(Replace::new("▁", " ").unwrap()),
+            tokenizers::DecoderWrapper::ByteFallback(ByteFallback::new()),
+            tokenizers::DecoderWrapper::Fuse(Fuse::new()),
+            tokenizers::DecoderWrapper::Strip(Strip::new(' ', 1, 0)),
+        ])));
+
+        let new_decoder = || IncrementalDecoder {
+            tokenizer: &tok,
+            skip_special_tokens: false,
+            ids: Vec::new(),
+            prefix: String::new(),
+            prefix_index: 0,
+            finished: false,
+        };
+
+        // Two consecutive 3-byte UTF-8 chars '▶▶' (E2 96 B6 E2 96 B6) followed by a
+        // 2-byte char 'č' (C4 8D) emitted byte-by-byte after an ordinary SentencePiece token.
+        let mut dec = new_decoder();
+        assert_eq!(dec.push(&[5]).unwrap().as_deref(), Some("a"));
+        assert_eq!(dec.push(&[0]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}");
+        assert_eq!(dec.push(&[1]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}\u{FFFD}");
+        assert_eq!(dec.push(&[2]).unwrap().as_deref(), Some("▶"));
+        // Byte 1 of the second '▶' makes ByteFallback decode all 4 adjacent byte tokens as
+        // U+FFFD; pending_text() isolates the unemitted tail rather than failing.
+        assert_eq!(dec.push(&[0]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}");
+        assert_eq!(dec.push(&[1]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}\u{FFFD}");
+        assert_eq!(dec.push(&[2]).unwrap().as_deref(), Some("▶"));
+        assert_eq!(dec.push(&[3]).unwrap(), None);
+        #[cfg(feature = "server")]
+        assert_eq!(dec.pending_text().unwrap(), "\u{FFFD}");
+        assert_eq!(dec.push(&[4]).unwrap().as_deref(), Some("č"));
+        assert_eq!(dec.finish().unwrap(), "");
+
+        // Truncation mid-second-char finishes cleanly with the replacement characters for the
+        // incomplete tail instead of failing with a changed-prefix error.
+        let mut dec2 = new_decoder();
+        assert_eq!(dec2.push(&[0]).unwrap(), None);
+        assert_eq!(dec2.push(&[1]).unwrap(), None);
+        assert_eq!(dec2.push(&[2]).unwrap().as_deref(), Some("▶"));
+        assert_eq!(dec2.push(&[0]).unwrap(), None);
+        assert_eq!(dec2.push(&[1]).unwrap(), None);
+        assert_eq!(dec2.finish().unwrap(), "\u{FFFD}\u{FFFD}");
+
+        // A genuine prefix mismatch (not caused by ByteFallback fusing a non-empty tail) must
+        // still fail even when the decoded text ends in U+FFFD.
+        let mut mismatched = new_decoder();
+        assert_eq!(mismatched.push(&[0]).unwrap(), None);
+        assert_eq!(mismatched.push(&[1]).unwrap(), None);
+        assert_eq!(mismatched.push(&[2]).unwrap().as_deref(), Some("▶"));
+        assert_eq!(mismatched.push(&[0]).unwrap(), None);
+        mismatched.prefix = "different".to_owned();
+        #[cfg(feature = "server")]
+        assert!(mismatched.pending_text().is_err());
+        assert!(mismatched.finish().is_err());
+
+        // An empty tail (prefix_index == ids.len()) with a mismatched prefix also fails even
+        // when the decoded text ends in U+FFFD.
+        let mut empty_tail = IncrementalDecoder {
+            tokenizer: &tok,
+            skip_special_tokens: false,
+            ids: vec![0],
+            prefix: "different".to_owned(),
+            prefix_index: 1,
+            finished: false,
+        };
+        #[cfg(feature = "server")]
+        assert!(empty_tail.pending_text().is_err());
+        assert!(empty_tail.finish().is_err());
     }
 }

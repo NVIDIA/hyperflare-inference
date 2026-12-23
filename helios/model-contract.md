@@ -413,6 +413,48 @@ only when emitted as that token (the first close token ends reasoning, later
 close tokens drop as protocol markup, plain-text spellings stay text, and
 structured answers stay opaque).
 
+`FrontendContract.reasoning_effort` (`EnumValues`) declares the strings the core
+accepts for the request `reasoning_effort` option and, through `default_value`,
+the level a request that names none is served. `values` must be nonempty and
+unique, and a nonempty `default_value` must appear in `values`. A declared
+vocabulary is the accepted set: requests outside it fail admission, abstract
+levels select from it, and the continuation service's `GetCapabilities` RPC
+reports it as `reasoning_efforts` and `default_reasoning_effort`. A request that
+disables thinking, whether it names `none` or sets `enable_thinking` false, is
+served no default level, and a declared `default_value` of `none` disables
+thinking rather than naming the option.
+
+A core that declares no vocabulary takes the levels its frontend implements, and
+`GetCapabilities` derives the same list from that frontend rather than reading a
+declaration. DeepSeek encoders accept `low`, `high`, `xhigh`, `max` (V4.1 also
+accepts the integer form no string list covers), TMLv0 accepts the levels in
+`src/frontend/tml.rs`, and a raw-text core accepts none. A Jinja core is probed
+by rendering its prepared template with `enable_thinking: true` and each of
+`low`, `medium`, `high`, `xhigh`, `max`, and once more with
+`enable_thinking: false` and no `reasoning_effort`. `none` is reported when
+disabling thinking changes the render, because a request for `none` disables
+thinking rather than naming a level; a template that renders both alike
+implements no `none`. A rendered level is reported when the template renders it
+differently from a `reasoning_effort` value it does not recognize, or when the
+template rejects such a value, which makes every level it renders evidence; a
+template that renders an unrecognized value and no level differently reports no
+level. A reported level whose rendering equals the render with no
+`reasoning_effort` and thinking enabled is the reported default, and is left
+empty when no reported level or more than one reproduces it. A template that
+renders `medium` exactly as it renders an unrecognized value is taken not to
+implement `medium`, so a request for `medium` selects the next level of its
+ladder (`high`); `minimal` is omitted from the undeclared Jinja probe so
+already-exported templates keep lowering `minimal` to `low` unless a core
+declares `minimal`. For every encoder, a `reasoning_effort` in the frontend's
+template defaults replaces the encoder's own default.
+
+A derived vocabulary is advisory: it is reported to clients, and a request whose
+level the encoder accepts is not rejected for falling outside it. A client that
+pre-validates against the reported list, as `flare code` does with
+`--reasoning-effort`, therefore rejects a level the probe leaves unreported even
+where the template renders it. Deployments of one core must declare equal
+frontend contracts because every rank renders prompts with the same syntax.
+
 Initial reasoning derives from an open assistant envelope excluding completed
 messages (after an embedded tool response, only text past the last message end
 marker opens reasoning). Jinja prompts skip spellings inside
@@ -440,16 +482,48 @@ terminated by row-break and end tokens; load-time validation requires a
 max_rows`) against `prefill_chunk_size` and declared `span.max_tokens`, and
 binds/verifies the feature, row-break, and end token IDs against
 `frontend.image_tokens`.
+For video-capable vision cores, `ImageTokenLayout.video_feature_token` (field
+`3`) declares the optional video feature placeholder token ID (validated within
+`input_vocabulary`, and permitted to equal `feature_token` for models that
+share one visual placeholder token across images and video);
+`CoreCapabilities::from_contract` derives input `Modality::Video` declaratively
+when `has_image_input`, `has_text_output`, and
+`image_tokens.video_feature_token` are present. Video preprocessing parameters
+live on `FrontendSettings.video` (field `7`, message `VideoInputSettings`:
+`fps`, `min_frames`, `max_frames`, `min_pixels`, `max_pixels`,
+`temporal_patch_size`, `chunk_frames`, and `framing`) rather than on a
+model-specific image profile. Load-time `validate_loaded_image_processor`
+enforces that `image_tokens.video_feature_token` and `FrontendSettings.video`
+are declared together (with `video_token_id` parity on profiles that carry one),
+and fails closed for image preparation profiles and layouts whose video
+preprocessing or multi-chunk layout expansion is not implemented (currently
+accepting `ImagePreparationKind::Qwen` paired with `ImageLayoutKind::Qwen` at
+`temporal_patch_size == 2` and `chunk_frames == 2`). Cores declaring
+`image_tokens.video_feature_token` reserve 256 MiB of
+transient device VRAM headroom for per-clip NVDEC sessions (matching the
+4096×2160 NVDEC decode cap) in both `memory::headroom` and
+`DeploymentCapabilities::serving_headroom_bytes`. Admission demuxes MP4
+container metadata without GPU decode, computes content-addressed per-chunk
+identities, and splits each clip into per-chunk conditioned vision inputs whose
+frames are decoded lazily on demand through a bounded sliding window during
+`ImagePreparation` (so prefix-cache hits and over-budget rejections invoke zero
+NVDEC work). `Server::start` fails closed by dropping `Modality::Video` when
+hardware NVDEC probing on the live rank-0 CUDA context fails or no CUDA context
+is available.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool
 recipients hold one ATEM `<atem:function_calls>` invocation per frame with
 parallel calls in consecutive frames; `tool` accepts any registered name, named
-tools require exact match; `<|eom|>` closes an internal message while generation
-stops only on core EOS IDs). Header controls delimit only as tokenizer tokens;
-open `<|start|>assistant` accepts the recipient suffix, continuation begins
-inside the prepared body, and structured-output grammars preserve frames while
-constraining user answers and allowing registered tool recipients.
+tools require matching canonical registered names—both `to=` headers and
+`<atem:invoke name="...">` normalize independently by accepting exact matches
+or collapsing an unregistered doubled `name.name` spelling to registered bare
+tool `name` before parameter-schema lookup and recipient binding; `<|eom|>`
+closes an internal message while generation stops only on core EOS IDs). Header
+controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
+the recipient suffix, continuation begins inside the prepared body, and
+structured-output grammars preserve frames while constraining user answers and
+allowing registered tool recipients.
 
 `OutputPipeline` drives JSON/SSE emission (preserving streamed tool IDs and
 argument fragments) and llguidance constraints with distinct termination

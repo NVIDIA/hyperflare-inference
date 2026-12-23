@@ -1,5 +1,6 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,22 +10,21 @@ use crate::{
     cache::ConditioningEvent,
     frontend::{
         Frontend, RenderedPrompt,
-        images::{ImageProcessor, ImageDescription},
+        images::{ImageDescription, ImageProcessor},
     },
     model::PreparedInput,
 };
+
 pub(crate) fn prepare_input(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
     rendered: &RenderedPrompt,
     images: &[ImageDescription],
 ) -> Result<PreparedInput> {
-    let placeholders = [
-        frontend.encode("<|image_pad|>", false)?,
-        frontend.encode("<|video_pad|>", false)?,
-    ]
-    .concat();
-    let (tokens, positions, vision_token_indices, conditioning, images) = if images.is_empty() {
+    let image_ids = frontend.encode("<|image_pad|>", false)?;
+    let video_ids = frontend.encode("<|video_pad|>", false)?;
+    let placeholders = [image_ids.clone(), video_ids.clone()].concat();
+    let (tokens, positions, vision_token_indices, conditioning, token_expansions) = if images.is_empty() {
         if rendered
             .token_ids
             .iter()
@@ -41,12 +41,30 @@ pub(crate) fn prepare_input(
             positions,
             indices,
             Vec::new(),
-            None,
+            Vec::new(),
         )
     } else {
         let processor = processor.ok_or("image processing is unavailable")?;
         let processed = processor.describe_inputs(images)?;
-        let expanded = processor.expand_prompt(frontend, &rendered.token_ids, &processed)?;
+        let use_timestamps = processor.video_config().is_some_and(|cfg| {
+            cfg.framing == crate::frontend::images::video::VideoFramingKind::TimestampedBracketed
+        });
+        let timestamps: Vec<Option<&[u64]>> = images
+            .iter()
+            .map(|desc| {
+                (use_timestamps && !desc.video_chunk_timestamps_ms.is_empty())
+                    .then_some(desc.video_chunk_timestamps_ms.as_slice())
+            })
+            .collect();
+        let expanded = processor.expand_prompt_with_timestamps(
+            frontend,
+            &rendered.token_ids,
+            &processed,
+            &timestamps,
+        )?;
+        if expanded.item_expansions.len() != images.len() {
+            return Err("expanded image/video spans do not match input count".into());
+        }
         let positions = (0..expanded.token_ids.len())
             .map(|position| {
                 [
@@ -56,27 +74,39 @@ pub(crate) fn prepare_input(
                 ]
             })
             .collect();
-        let mut conditioning = Vec::with_capacity(images.len());
-        let mut image = 0;
-        for (position, kind) in expanded.mm_token_type_ids.iter().enumerate() {
-            if *kind == 1 && (position == 0 || expanded.mm_token_type_ids[position - 1] != 1) {
-                let source = &images[image];
+        let mut conditioning = Vec::new();
+        let mut token_expansions = Vec::with_capacity(images.len());
+        for (desc, span) in images.iter().zip(&expanded.item_expansions) {
+            token_expansions.push((span.original_index, span.additional_tokens));
+            if desc.is_video() {
+                for (chunk, &pos) in span.chunk_starts.iter().enumerate() {
+                    let identity = desc
+                        .video_chunk_identities
+                        .get(chunk)
+                        .copied()
+                        .unwrap_or(desc.identity);
+                    conditioning.push(ConditioningEvent {
+                        position: pos as u64,
+                        identity,
+                    });
+                }
+            } else {
+                let &pos = span
+                    .chunk_starts
+                    .first()
+                    .ok_or("expanded image span is missing its start position")?;
                 conditioning.push(ConditioningEvent {
-                    position: position as u64,
-                    identity: source.identity,
+                    position: pos as u64,
+                    identity: desc.identity,
                 });
-                image += 1;
             }
         }
-        if image != images.len() {
-            return Err("expanded image spans do not match input image count".into());
-        }
-        let mut index = 0;
+        let mut index = 0i32;
         let indices = expanded
             .mm_token_type_ids
             .iter()
             .map(|kind| {
-                if *kind == 1 {
+                if *kind == 1 || *kind == 2 {
                     let value = index;
                     index += 1;
                     value
@@ -90,14 +120,9 @@ pub(crate) fn prepare_input(
             positions,
             indices,
             conditioning,
-            Some(processed),
+            token_expansions,
         )
     };
-    let token_expansions = rendered.token_ids.iter().enumerate()
-        .filter(|(_, token)| placeholders.contains(token))
-        .zip(images.iter().flat_map(|images| &images.geometry))
-        .map(|((index, _), geometry)| (index, geometry.tokens - 1))
-        .collect();
     Ok(PreparedInput {
         tokens,
         token_expansions,

@@ -2727,6 +2727,7 @@ mod tests {
             parameters: serde_json::json!({"type":"object"}),
             raw_parameters: None,
             declared_parameters: true,
+            defer_loading: false,
             strict: false,
             custom: false,
             grammar: None,

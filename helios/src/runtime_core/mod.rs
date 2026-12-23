@@ -16,6 +16,7 @@ pub use describe::InspectionOptions;
 pub mod address_space;
 mod va_guard;
 mod deployment_select;
+pub use deployment_select::plan;
 #[cfg(windows)]
 mod wddm;
 pub use deployment_select::{
@@ -24,7 +25,9 @@ pub use deployment_select::{
     SelectedDeployment, select_cluster_deployment,
 };
 mod device_memory;
-pub use device_memory::{DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order};
+pub use device_memory::{
+    DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order, probe_device_memory_class,
+};
 pub mod driver;
 mod engram;
 #[cfg(test)]
@@ -56,13 +59,15 @@ mod peer_access;
 mod persistent_worker;
 pub use persistent_worker::WorkerState;
 pub mod policy;
+pub use policy::DeviceMemoryClass;
 pub mod preparation;
 mod protection;
 mod protobuf;
 pub use protobuf::wire;
 pub use preparation::{
     PREPARATION_MANIFEST_VERSION, compatible_for_combine, compatible_for_weight_reuse,
-    from_legacy_rebuild_manifest, resolve_preparation, validate_preparation_manifest,
+    from_legacy_rebuild_manifest, preparation_json, resolve_preparation,
+    validate_preparation_manifest,
 };
 pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> crate::Result<()> {
     protobuf::sampling_defaults(value.clone()).map(|_| ())
@@ -87,6 +92,10 @@ use std::path::Path;
 mod selection;
 mod sleep;
 mod stack_limit;
+pub use stack_limit::{
+    SHT_CUDA_GLOBAL, SHT_CUDA_LOCAL, SHT_CUDA_RESERVED_SHARED, SHT_CUDA_SHARED, SHT_NOBITS,
+    is_cubin_nobits_kind,
+};
 mod serving;
 #[cfg(test)]
 mod shared_memory_tests;
@@ -94,7 +103,7 @@ pub use archive::{
     CoreFile, LegacyHeader, LegacyLayout, MAX_LEGACY_HEADER, MAX_LEGACY_INDEX, MAX_LEGACY_PAYLOAD,
     core_companions, is_snapshot_blob_name, read_legacy_header, validate_companion_filename,
 };
-pub use limits::{KvCacheExtend, KvCacheLimit, MemoryLimit, PoolMemoryLimit};
+pub use limits::{KvCacheExtend, KvCacheLimit, MemoryLimit, NumericMemoryLimit, PoolMemoryLimit};
 pub use model::{
     CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster,
     core_requires_closed_ring_proxy, rank_needs, rank_ranges, reserve_bytes,
@@ -241,6 +250,71 @@ unsafe fn apply_driver_context_limits(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedAllocation {
+    address: u64,
+    nbytes: usize,
+    memory: Memory,
+}
+
+fn copy_endpoint(
+    storage: ResolvedAllocation,
+    offset: usize,
+    nbytes: usize,
+    host_vmm: bool,
+) -> Result<CopyEndpoint> {
+    let address = storage
+        .address
+        .checked_add(offset as u64)
+        .ok_or_else(|| invalid("copy node reference offset overflow"))?;
+    let mut endpoint = CopyEndpoint {
+        pitch: nbytes,
+        height: 1,
+        ..CopyEndpoint::default()
+    };
+    if matches!(storage.memory, Memory::MappedHost) && !host_vmm {
+        endpoint.memory_type = driver::CU_MEMORYTYPE_HOST as i32;
+        endpoint.host = address as Handle;
+    } else {
+        endpoint.memory_type = driver::CU_MEMORYTYPE_DEVICE as i32;
+        endpoint.device = address;
+    }
+    Ok(endpoint)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_copy_node_status_with(
+    graph_name: &str,
+    node_index: usize,
+    source: &Reference,
+    src: ResolvedAllocation,
+    destination: &Reference,
+    dst: ResolvedAllocation,
+    nbytes: usize,
+    host_vmm: bool,
+    status: i32,
+    check: impl FnOnce(&str, i32) -> Result<()>,
+) -> Result<()> {
+    if status == 0 {
+        return Ok(());
+    }
+    let operation = format!(
+        "cuGraphAddMemcpyNode for graph {graph_name} node {node_index} (src={}+{:#x}[{:?} base={:#x} len={:#x}] dst={}+{:#x}[{:?} base={:#x} len={:#x}] nbytes={:#x} host_vmm={host_vmm})",
+        source.allocation,
+        source.offset,
+        src.memory,
+        src.address,
+        src.nbytes,
+        destination.allocation,
+        destination.offset,
+        dst.memory,
+        dst.address,
+        dst.nbytes,
+        nbytes,
+    );
+    check(&operation, status)
+}
+
 struct Storage {
     base: u64,
     address: u64,
@@ -306,8 +380,8 @@ pub struct NativeResources {
     cold_wake_tuning_graphs: Vec<sleep::ColdWakeTuningGraph>,
     reservations: Vec<(u64, usize)>,
     execution: Option<protobuf::wire::Execution>,
-    // An integrated GPU (GB10) registers host memory without pinning it.
-    integrated: bool,
+    // Probed memory topology (`is_unified()` identifies unified-DRAM GPUs such as GB10).
+    memory_class: policy::DeviceMemoryClass,
     // Windows WDDM and devices lacking identity-addressed host registration back MappedHost via CUDA VMM.
     host_vmm: bool,
     events: HashMap<String, Handle>,
@@ -934,7 +1008,7 @@ fn collect_tuning_exclusive_stateless_modules(
             early_modules.contains(module.name.as_str())
                 && !retained_modules.contains(module.name.as_str())
                 && module.globals.is_empty()
-                && module.name != crate::queued_copy::MODULE_NAME
+                && !crate::queued_copy::is_module_name(&module.name)
                 && codec_gpu_module != Some(module.name.as_str())
         })
         .map(|module| module.name.clone())
@@ -1578,7 +1652,10 @@ impl NativeResources {
                 cold_wake_tuning_graphs: Vec::new(),
                 reservations: vec![],
                 execution: core.execution.clone(),
-                integrated: integrated != 0,
+                memory_class: device_memory::probe_device_memory_class(
+                    integrated != 0,
+                    core.architecture,
+                ),
                 host_vmm,
                 events: HashMap::new(),
                 cache: None,
@@ -1866,8 +1943,6 @@ impl NativeResources {
         Ok(())
     }
 
-    /// Map and pre-fault fixed `MappedHost` VMAs (without CUDA context locks) while concurrently
-    /// streaming `Device` payload bytes into GPU memory. Returns the `512 MiB` registration chunks
     /// Reserve fixed `Memory::MappedHost` virtual address spans ahead of background
     /// `mmap(NULL, ...)` callers (such as the overlapped Engram table loader) without
     /// pre-faulting physical pages yet. On `host_vmm` ranks, performs the VMM mapped-host
@@ -1921,7 +1996,7 @@ impl NativeResources {
         {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let (device_result, host_result) = std::thread::scope(|scope| {
-                let integrated = self.integrated;
+                let integrated = self.is_unified();
                 let existing = &self.allocations;
                 let cancel_ref = &cancel;
                 let host_worker = std::thread::Builder::new()
@@ -1973,9 +2048,9 @@ impl NativeResources {
         }
     }
 
-    /// Pin and GPU-map previously `mmap`-prepared `MappedHost` chunks in `512 MiB` windows,
-    /// signaling `gate` after each chunk so concurrent `O_DIRECT` readers can stream into
-    /// registered pages immediately.
+    /// Pin and GPU-map previously `mmap`-prepared `MappedHost` chunks (`512 MiB`-aligned except
+    /// where extended to the page-aligned end of a straddling allocation), signaling `gate` after
+    /// each chunk so concurrent `O_DIRECT` readers can stream into registered pages immediately.
     unsafe fn register_pending_mapped_host(
         &mut self,
         core: &Core,
@@ -2067,7 +2142,7 @@ impl NativeResources {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let (mapped, pending) = unsafe {
                 prepare_mapped_host_vmas(
-                    self.integrated,
+                    self.is_unified(),
                     &self.peer_readers,
                     &self.allocations,
                     core,
@@ -2079,6 +2154,10 @@ impl NativeResources {
             unsafe { self.register_pending_mapped_host(core, pending, None, &cancel)? };
         }
         Ok(())
+    }
+
+    pub(super) const fn is_unified(&self) -> bool {
+        self.memory_class.is_unified()
     }
 
     fn peer_intervals(&self) -> Vec<(u64, u64)> {
@@ -2104,14 +2183,23 @@ impl NativeResources {
         &self.eligible_early_tuning_graphs
     }
 
-    fn fixed_reference_addresses(&self) -> HashMap<String, u64> {
+    fn fixed_reference_allocations(&self) -> HashMap<String, ResolvedAllocation> {
         self.allocations
             .iter()
             .filter(|(_, storage)| {
                 storage.nbytes > 0
                     && matches!(storage.memory, Memory::Device | Memory::MappedHost)
             })
-            .map(|(name, storage)| (name.clone(), storage.address))
+            .map(|(name, storage)| {
+                (
+                    name.clone(),
+                    ResolvedAllocation {
+                        address: storage.address,
+                        nbytes: storage.nbytes,
+                        memory: storage.memory,
+                    },
+                )
+            })
             .collect()
     }
 
@@ -2496,7 +2584,7 @@ impl NativeResources {
                 if self.unloaded_early_modules.contains(&module.name) {
                     let still_needed = active_surviving_modules.contains(module.name.as_str())
                         || !module.globals.is_empty()
-                        || module.name == crate::queued_copy::MODULE_NAME;
+                        || crate::queued_copy::is_module_name(&module.name);
                     if !still_needed {
                         phase.advance(1);
                         continue;
@@ -2783,6 +2871,7 @@ impl NativeResources {
                     functions: &self.functions,
                     function_symbols: &function_symbols,
                     events: Some(&self.events),
+                    host_vmm: self.host_vmm,
                 };
                 let mut records = files.records(core, &graph.resource)?;
                 for node_index in 0..graph.node_count {
@@ -2819,7 +2908,19 @@ impl NativeResources {
                         &mut dynamic_shared,
                         &mut confirmed_max_cluster,
                         &mut required_cluster_cache,
-                        &|reference| Ok(self.address(reference)),
+                        &|name| {
+                            let storage = self.allocations.get(name).ok_or_else(|| {
+                                invalid(format!(
+                                    "graph {:?} references unknown allocation {:?}",
+                                    graph.name, name
+                                ))
+                            })?;
+                            Ok(ResolvedAllocation {
+                                address: storage.address,
+                                nbytes: storage.nbytes,
+                                memory: storage.memory,
+                            })
+                        },
                     )?;
                     nodes.push(result);
                     phase.advance(1);
@@ -3276,7 +3377,7 @@ impl NativeResources {
         let exec_ctx = self.execution_context();
         let device_sms = self.device_sm_count()?;
         let partition_cluster = self.compute_partition_cluster();
-        let reference_addresses = self.fixed_reference_addresses();
+        let reference_allocations = self.fixed_reference_allocations();
         let loaded_modules: HashMap<String, Handle> = self.modules.iter().cloned().collect();
         const EARLY_TUNING_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         unsafe {
@@ -3290,7 +3391,8 @@ impl NativeResources {
                     rank: self.rank,
                     device_sms,
                     partition_cluster,
-                    reference_addresses: &reference_addresses,
+                    reference_allocations: &reference_allocations,
+                    host_vmm: self.host_vmm,
                     surviving_modules: &loaded_modules,
                     deadline: std::time::Instant::now() + crate::execution::STARTUP_TUNING_TIMEOUT,
                     phase_label: "startup",
@@ -4245,6 +4347,7 @@ struct GraphNodeBuildContext<'a> {
     functions: &'a HashMap<usize, Handle>,
     function_symbols: &'a HashMap<usize, &'a str>,
     events: Option<&'a HashMap<String, Handle>>,
+    host_vmm: bool,
 }
 
 /// Raise `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` on demand whenever a recorded node
@@ -4273,9 +4376,15 @@ unsafe fn add_graph_node(
     dynamic_shared: &mut HashMap<usize, u32>,
     confirmed_max_cluster: &mut u32,
     required_cluster_cache: &mut HashMap<usize, Option<([u32; 3], u32)>>,
-    resolve_address: &impl Fn(&Reference) -> Result<u64>,
+    resolve_allocation: &impl Fn(&str) -> Result<ResolvedAllocation>,
 ) -> Result<Handle> {
     let driver = ctx.driver;
+    let resolve_address = |reference: &Reference| -> Result<u64> {
+        let info = resolve_allocation(&reference.allocation)?;
+        info.address
+            .checked_add(reference.offset as u64)
+            .ok_or_else(|| invalid("graph reference offset overflow"))
+    };
     let mut result = null_mut();
     unsafe {
         match node {
@@ -4729,25 +4838,28 @@ unsafe fn add_graph_node(
                 destination,
                 nbytes,
             } => {
-                let endpoint = |reference| -> Result<CopyEndpoint> {
-                    Ok(CopyEndpoint {
-                        memory_type: 2,
-                        device: resolve_address(reference)?,
-                        pitch: *nbytes,
-                        height: 1,
-                        ..CopyEndpoint::default()
-                    })
-                };
+                let src = resolve_allocation(&source.allocation)?;
+                let dst = resolve_allocation(&destination.allocation)?;
                 let params = CopyParams {
-                    source: endpoint(source)?,
-                    destination: endpoint(destination)?,
+                    source: copy_endpoint(src, source.offset, *nbytes, ctx.host_vmm)?,
+                    destination: copy_endpoint(dst, destination.offset, *nbytes, ctx.host_vmm)?,
                     width: *nbytes,
                     height: 1,
                     depth: 1,
                 };
-                driver.check(
-                    "cuGraphAddMemcpyNode",
-                    (driver.graph_copy)(&mut result, handle, null(), 0, &params, ctx.graph_context),
+                let status =
+                    (driver.graph_copy)(&mut result, handle, null(), 0, &params, ctx.graph_context);
+                check_copy_node_status_with(
+                    ctx.graph_name,
+                    node_index,
+                    source,
+                    src,
+                    destination,
+                    dst,
+                    *nbytes,
+                    ctx.host_vmm,
+                    status,
+                    |op, code| driver.check(op, code),
                 )?;
             }
         }
@@ -4940,7 +5052,8 @@ struct TuningReplayContext<'a> {
     rank: usize,
     device_sms: u32,
     partition_cluster: Option<PartitionClusterContext>,
-    reference_addresses: &'a HashMap<String, u64>,
+    reference_allocations: &'a HashMap<String, ResolvedAllocation>,
+    host_vmm: bool,
     surviving_modules: &'a HashMap<String, Handle>,
     deadline: std::time::Instant,
     phase_label: &'a str,
@@ -5005,8 +5118,8 @@ unsafe fn execute_cold_wake_tuning_graph(
     records.finish().map_err(drained_err)?;
 
     let resolve_address = |reference: &Reference| -> Result<u64> {
-        let &base = ctx
-            .reference_addresses
+        let info = ctx
+            .reference_allocations
             .get(&reference.allocation)
             .ok_or_else(|| {
                 invalid(format!(
@@ -5014,7 +5127,8 @@ unsafe fn execute_cold_wake_tuning_graph(
                     cold_graph.name, reference.allocation
                 ))
             })?;
-        base.checked_add(reference.offset as u64)
+        info.address
+            .checked_add(reference.offset as u64)
             .ok_or_else(|| invalid("tuning graph reference offset overflow"))
     };
 
@@ -5579,19 +5693,15 @@ unsafe fn build_cold_wake_tuning_executable(
                 functions: &functions,
                 function_symbols: &function_symbols,
                 events: None,
+                host_vmm: ctx.host_vmm,
             };
-            let resolve_address = |reference: &Reference| -> Result<u64> {
-                let &base = ctx
-                    .reference_addresses
-                    .get(&reference.allocation)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "cold-wake tuning graph {:?} references unknown allocation {:?}",
-                            cold_graph.name, reference.allocation
-                        ))
-                    })?;
-                base.checked_add(reference.offset as u64)
-                    .ok_or_else(|| invalid("cold-wake tuning graph reference offset overflow"))
+            let resolve_allocation = |name: &str| -> Result<ResolvedAllocation> {
+                ctx.reference_allocations.get(name).copied().ok_or_else(|| {
+                    invalid(format!(
+                        "cold-wake tuning graph {:?} references unknown allocation {:?}",
+                        cold_graph.name, name
+                    ))
+                })
             };
             let mut nodes = Vec::with_capacity(decoded_nodes.len());
             let mut confirmed_max_cluster = 0u32;
@@ -5605,7 +5715,7 @@ unsafe fn build_cold_wake_tuning_executable(
                     &mut dynamic_shared,
                     &mut confirmed_max_cluster,
                     &mut required_cluster_cache,
-                    &resolve_address,
+                    &resolve_allocation,
                 )?;
                 nodes.push(result);
             }
@@ -11073,8 +11183,9 @@ unsafe fn reserve_mapped_host_vmas(
     }
 }
 
-/// Pre-fault, optionally `mlock`, zero unstored allocations, and slice `512 MiB` registration
-/// chunks on VMAs previously reserved by [`reserve_mapped_host_vmas`].
+/// Pre-fault, optionally `mlock`, zero unstored allocations, and slice registration chunks
+/// (`512 MiB`-aligned, extending cuts to the page-aligned end of any straddling `MappedHost`
+/// allocation) on VMAs previously reserved by [`reserve_mapped_host_vmas`].
 #[cfg(unix)]
 unsafe fn finalize_mapped_host_vmas(
     reserved: ReservedMappedHostVmas,
@@ -11166,6 +11277,24 @@ where
                 ));
             }
         }
+        let mapped_allocations: Vec<(u64, u64)> = core
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.sizing.is_none()
+                    && matches!(a.memory, Memory::MappedHost)
+                    && a.nbytes > 0
+                    && !existing_allocations
+                        .get(&a.name)
+                        .is_some_and(|s| s.nbytes > 0)
+            })
+            .filter_map(|a| {
+                let start = a.address?;
+                let end = start.checked_add(a.nbytes as u64)?;
+                Some((start, end))
+            })
+            .collect();
+        let page_size = crate::os::page_size() as u64;
         for &(span_addr, span_bytes, flags) in mapped_spans {
             // Registration does not pin host memory for an integrated GPU, and a
             // swapped-out page turns each GPU access during replay into a fault.
@@ -11175,7 +11304,12 @@ where
                     "cannot lock {span_bytes} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK"
                 )));
             }
-            for (chunk_addr, chunk_bytes) in registration_chunks(span_addr, span_bytes) {
+            for (chunk_addr, chunk_bytes) in registration_chunks_preserving_allocations(
+                span_addr,
+                span_bytes,
+                &mapped_allocations,
+                page_size,
+            ) {
                 pending.chunks.push((chunk_addr, chunk_bytes, flags));
             }
         }
@@ -11217,7 +11351,8 @@ where
 }
 
 /// Map, hint THP, and parallel-pre-fault coalesced fixed `MappedHost` VMAs without touching any
-/// CUDA context or driver locks, returning `512 MiB` registration chunks for subsequent GPU pinning.
+/// CUDA context or driver locks, returning registration chunks (`512 MiB`-aligned, extending cuts
+/// to the page-aligned end of any straddling `MappedHost` allocation) for subsequent GPU pinning.
 #[cfg(unix)]
 unsafe fn prepare_mapped_host_vmas(
     integrated: bool,
@@ -11387,7 +11522,12 @@ fn prefault_slices(allocations: impl Iterator<Item = (usize, usize)>) -> Vec<(us
 }
 
 #[cfg(any(unix, test))]
-fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
+fn registration_chunks_preserving_allocations(
+    span_addr: u64,
+    span_bytes: usize,
+    allocations: &[(u64, u64)],
+    page_size: u64,
+) -> Vec<(u64, usize)> {
     let mut chunks = Vec::new();
     let Some(span_end) = span_addr.checked_add(span_bytes as u64) else {
         return chunks;
@@ -11396,15 +11536,39 @@ fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
     let mut cur = span_addr;
     while cur < span_end {
         let next_aligned = (cur.saturating_add(align)) & !(align - 1);
-        let next = if next_aligned > cur {
+        let mut next = if next_aligned > cur {
             next_aligned.min(span_end)
         } else {
             span_end
         };
+        // Keep each MappedHost allocation inside one cuMemHostRegister_v2 call:
+        // CUDA graph memcpy nodes reject copies spanning adjacent host registrations.
+        while next < span_end {
+            let mut extended = next;
+            for &(start, end) in allocations {
+                if start < extended && extended < end {
+                    extended = extended.max(end);
+                }
+            }
+            if extended <= next {
+                break;
+            }
+            if page_size.is_power_of_two() {
+                extended = extended
+                    .checked_add(page_size - 1)
+                    .map_or(span_end, |rounded| rounded & !(page_size - 1));
+            }
+            next = extended.min(span_end);
+        }
         chunks.push((cur, (next - cur) as usize));
         cur = next;
     }
     chunks
+}
+
+#[cfg(test)]
+fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
+    registration_chunks_preserving_allocations(span_addr, span_bytes, &[], 4096)
 }
 
 #[cfg(test)]
@@ -11435,6 +11599,121 @@ mod startup_overlap_tests {
         assert_eq!(
             registration_chunks(0x1000_0000, 64 << 20),
             vec![(0x1000_0000, 64 << 20)]
+        );
+    }
+
+    #[test]
+    fn registration_chunks_do_not_split_straddling_mapped_host_allocations() {
+        let align = REGISTER_CHUNK_BYTES as u64;
+        let start = 2 * align;
+        let len = 2 * REGISTER_CHUNK_BYTES;
+        let page = 65536u64;
+
+        // Basic straddler across 3 * align extends the first chunk and resynchronizes afterward.
+        let straddler_start = 3 * align - (16 << 20);
+        let straddler_end = 3 * align + (32 << 20);
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(straddler_start, straddler_end)],
+                page,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES + (32 << 20)),
+                (straddler_end, REGISTER_CHUNK_BYTES - (32 << 20)),
+            ]
+        );
+
+        // Sub-page-aligned straddler rounds up to the next host page boundary.
+        let subpage_start = 3 * align - 4096;
+        let subpage_end = 3 * align + 4096;
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(subpage_start, subpage_end)],
+                page,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES + page as usize),
+                (3 * align + page, REGISTER_CHUNK_BYTES - page as usize),
+            ]
+        );
+
+        // Chained straddler: rounding subpage_end up to 3 * align + 64 KiB lands inside a second
+        // allocation that did not straddle 3 * align itself, requiring a second fixpoint iteration.
+        let chained_start = 3 * align + 8192;
+        let chained_end = 3 * align + 2 * page;
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(chained_start, chained_end), (subpage_start, subpage_end)],
+                page,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES + (2 * page) as usize),
+                (chained_end, REGISTER_CHUNK_BYTES - (2 * page) as usize),
+            ]
+        );
+
+        // Allocations ending or starting exactly on the 512 MiB boundary are not absorbed across it.
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(2 * align, 3 * align), (3 * align, 3 * align + (16 << 20))],
+                page,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES),
+                (3 * align, REGISTER_CHUNK_BYTES),
+            ]
+        );
+
+        // Page-rounded end exceeding span_end clamps cleanly to span_end.
+        let short_len = REGISTER_CHUNK_BYTES + 32768;
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                short_len,
+                &[(subpage_start, subpage_end)],
+                page,
+            ),
+            vec![(start, short_len)]
+        );
+
+        // An allocation extending beyond span_end clamps to span_end and terminates cleanly.
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                short_len,
+                &[(subpage_start, 3 * align + 2 * page)],
+                page,
+            ),
+            vec![(start, short_len)]
+        );
+
+        // Non-power-of-two page_size (including 0) skips bitmask rounding without underflow.
+        assert_eq!(
+            registration_chunks_preserving_allocations(
+                start,
+                len,
+                &[(subpage_start, subpage_end)],
+                0,
+            ),
+            vec![
+                (start, REGISTER_CHUNK_BYTES + 4096),
+                (subpage_end, REGISTER_CHUNK_BYTES - 4096),
+            ]
+        );
+
+        // Top 512 MiB address band saturates next_aligned to cur; must advance to span_end.
+        let top_band = u64::MAX & !(align - 1);
+        assert_eq!(
+            registration_chunks_preserving_allocations(top_band, 4096, &[], page),
+            vec![(top_band, 4096)]
         );
     }
 
@@ -11780,6 +12059,473 @@ mod persisting_l2_limit_tests {
                 libc::munmap(addr as Handle, bytes);
             }
         }
+    }
+
+    #[test]
+    fn copy_endpoint_uses_host_memory_type_for_registered_mapped_host() {
+        let mapped_host = super::ResolvedAllocation {
+            address: 0x1000_0000,
+            nbytes: 4096,
+            memory: super::Memory::MappedHost,
+        };
+        let host_ep = super::copy_endpoint(mapped_host, 256, 1024, false).unwrap();
+        assert_eq!(
+            host_ep.memory_type,
+            super::driver::CU_MEMORYTYPE_HOST as i32
+        );
+        assert_eq!(host_ep.host as u64, 0x1000_0100);
+        assert_eq!(host_ep.device, 0);
+        assert_eq!(host_ep.pitch, 1024);
+        assert_eq!(host_ep.height, 1);
+
+        let vmm_ep = super::copy_endpoint(mapped_host, 256, 1024, true).unwrap();
+        assert_eq!(
+            vmm_ep.memory_type,
+            super::driver::CU_MEMORYTYPE_DEVICE as i32
+        );
+        assert!(vmm_ep.host.is_null());
+        assert_eq!(vmm_ep.device, 0x1000_0100);
+        assert_eq!(vmm_ep.pitch, 1024);
+        assert_eq!(vmm_ep.height, 1);
+
+        let device = super::ResolvedAllocation {
+            address: 0x2000_0000,
+            nbytes: 4096,
+            memory: super::Memory::Device,
+        };
+        let dev_ep = super::copy_endpoint(device, 64, 512, false).unwrap();
+        assert_eq!(
+            dev_ep.memory_type,
+            super::driver::CU_MEMORYTYPE_DEVICE as i32
+        );
+        assert!(dev_ep.host.is_null());
+        assert_eq!(dev_ep.device, 0x2000_0040);
+        assert_eq!(dev_ep.pitch, 512);
+        assert_eq!(dev_ep.height, 1);
+
+        let peer = super::ResolvedAllocation {
+            address: 0x3000_0000,
+            nbytes: 4096,
+            memory: super::Memory::Peer,
+        };
+        let peer_ep = super::copy_endpoint(peer, 128, 256, false).unwrap();
+        assert_eq!(
+            peer_ep.memory_type,
+            super::driver::CU_MEMORYTYPE_DEVICE as i32
+        );
+        assert!(peer_ep.host.is_null());
+        assert_eq!(peer_ep.device, 0x3000_0080);
+        assert_eq!(peer_ep.pitch, 256);
+        assert_eq!(peer_ep.height, 1);
+
+        let overflowing = super::ResolvedAllocation {
+            address: u64::MAX - 8,
+            nbytes: 16,
+            memory: super::Memory::MappedHost,
+        };
+        assert!(super::copy_endpoint(overflowing, 16, 8, false).is_err());
+    }
+
+    #[test]
+    fn check_copy_node_status_preserves_driver_oom_and_context() {
+        let src_ref = super::Reference {
+            allocation: "vision_weights".into(),
+            offset: 0x400,
+        };
+        let dst_ref = super::Reference {
+            allocation: "scratch".into(),
+            offset: 0x100,
+        };
+        let src = super::ResolvedAllocation {
+            address: 0xc00b_f000_0000,
+            nbytes: 48 << 20,
+            memory: super::Memory::MappedHost,
+        };
+        let dst = super::ResolvedAllocation {
+            address: 0x7000_0000_0000,
+            nbytes: 64 << 20,
+            memory: super::Memory::Device,
+        };
+
+        let mut called = false;
+        super::check_copy_node_status_with(
+            "vision_enc",
+            7,
+            &src_ref,
+            src,
+            &dst_ref,
+            dst,
+            0x2000,
+            false,
+            0,
+            |_, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!called);
+
+        let oom = super::check_copy_node_status_with(
+            "vision_enc",
+            7,
+            &src_ref,
+            src,
+            &dst_ref,
+            dst,
+            0x2000,
+            false,
+            super::driver::CUDA_ERROR_OUT_OF_MEMORY,
+            |operation, code| {
+                Err(super::ExecutionError::Driver(crate::CudaError {
+                    operation: operation.to_owned(),
+                    code,
+                    name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
+                    description: "out of memory".into(),
+                })
+                .into())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            oom,
+            super::Error::Execution(super::ExecutionError::Driver(ref e))
+                if e.code == super::driver::CUDA_ERROR_OUT_OF_MEMORY
+                    && e.name == "CUDA_ERROR_OUT_OF_MEMORY"
+        ));
+        let text = oom.to_string();
+        for fragment in [
+            "cuGraphAddMemcpyNode",
+            "graph vision_enc",
+            "node 7",
+            "src=vision_weights+0x400[MappedHost base=0xc00bf0000000 len=0x3000000]",
+            "dst=scratch+0x100[Device base=0x700000000000 len=0x4000000]",
+            "nbytes=0x2000",
+            "host_vmm=false",
+        ] {
+            assert!(
+                text.contains(fragment),
+                "expected fragment {fragment:?} in error {text:?}"
+            );
+        }
+
+        let invalid_val = super::check_copy_node_status_with(
+            "vision_enc",
+            7,
+            &src_ref,
+            src,
+            &dst_ref,
+            dst,
+            0x2000,
+            true,
+            1,
+            |operation, code| {
+                Err(super::ExecutionError::Driver(crate::CudaError {
+                    operation: operation.to_owned(),
+                    code,
+                    name: "CUDA_ERROR_INVALID_VALUE".into(),
+                    description: "invalid argument".into(),
+                })
+                .into())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            invalid_val,
+            super::Error::Execution(super::ExecutionError::Driver(ref e)) if e.code == 1
+        ));
+        assert!(invalid_val.to_string().contains("host_vmm=true"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_host_straddling_allocation_graph_copy_cuda() {
+        use std::collections::HashMap;
+        use std::ptr::null_mut;
+
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let driver = super::Driver::load().expect("load CUDA driver");
+        let mut device = 0i32;
+        let mut context: super::Handle = null_mut();
+        let mut host_reg_supported = 0i32;
+        let mut can_use_host_ptr = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(HOST_REGISTER_SUPPORTED)",
+                    (driver.device_attribute)(
+                        &mut host_reg_supported,
+                        super::driver::CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED,
+                        device,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM)",
+                    (driver.device_attribute)(
+                        &mut can_use_host_ptr,
+                        super::driver::CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
+                        device,
+                    ),
+                )
+                .unwrap();
+            if host_reg_supported == 0 || can_use_host_ptr == 0 {
+                // Skip on devices that back MappedHost with VMM instead of cuMemHostRegister_v2.
+                return;
+            }
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+        }
+
+        struct Cleanup {
+            driver: super::Driver,
+            context: super::Handle,
+            stream: super::Handle,
+            graph: super::Handle,
+            exec: super::Handle,
+            device_buf: u64,
+            registered_chunks: Vec<u64>,
+            host_map: (*mut std::ffi::c_void, usize),
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = (self.driver.context_set)(self.context);
+                    if !self.stream.is_null() {
+                        let _ = (self.driver.stream_sync)(self.stream);
+                        let _ = (self.driver.stream_destroy)(self.stream);
+                    }
+                    if !self.exec.is_null() {
+                        let _ = (self.driver.executable_destroy)(self.exec);
+                    }
+                    if !self.graph.is_null() {
+                        let _ = (self.driver.graph_destroy)(self.graph);
+                    }
+                    if self.device_buf != 0 {
+                        let _ = (self.driver.free)(self.device_buf);
+                    }
+                    for &chunk_addr in &self.registered_chunks {
+                        let _ = (self.driver.host_unregister)(chunk_addr as super::Handle);
+                    }
+                    if !self.host_map.0.is_null() && self.host_map.1 > 0 {
+                        libc::munmap(self.host_map.0, self.host_map.1);
+                    }
+                    let _ = (self.driver.context_destroy)(self.context);
+                }
+            }
+        }
+
+        let mut cleanup = Cleanup {
+            driver,
+            context,
+            stream: null_mut(),
+            graph: null_mut(),
+            exec: null_mut(),
+            device_buf: 0,
+            registered_chunks: Vec::new(),
+            host_map: (null_mut(), 0),
+        };
+
+        // Reserve a 2 * 512 MiB PROT_NONE probe to locate a free 512 MiB virtual boundary without
+        // committing physical RAM, then map a 4 MiB span centered on that boundary.
+        let align = super::REGISTER_CHUNK_BYTES as u64;
+        let span_bytes = 4usize << 20;
+        let half_span = (span_bytes / 2) as u64;
+        let probe_len = 2 * super::REGISTER_CHUNK_BYTES;
+        let probe = unsafe {
+            libc::mmap(
+                null_mut(),
+                probe_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(probe, libc::MAP_FAILED);
+        let probe_start = probe as u64;
+        let boundary = ((probe_start + half_span + align - 1) & !(align - 1)).max(align);
+        assert!(boundary >= probe_start + half_span);
+        assert!(boundary + half_span <= probe_start + probe_len as u64);
+        unsafe {
+            libc::munmap(probe, probe_len);
+        }
+
+        let span_addr = boundary - half_span;
+        let mapped = unsafe {
+            libc::mmap(
+                span_addr as super::Handle,
+                span_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(mapped as u64, span_addr, "fixed mmap at 512 MiB boundary failed");
+        cleanup.host_map = (mapped, span_bytes);
+
+        // Place a 2 MiB MappedHost allocation straddling the 512 MiB boundary [boundary - 1 MiB,
+        // boundary + 1 MiB) and slice registration chunks with allocation preservation.
+        let alloc_bytes = 2usize << 20;
+        let alloc_addr = boundary - (1u64 << 20);
+        let page_size = crate::os::page_size() as u64;
+        let chunks = super::registration_chunks_preserving_allocations(
+            span_addr,
+            span_bytes,
+            &[(alloc_addr, alloc_addr + alloc_bytes as u64)],
+            page_size,
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                (span_addr, 3usize << 20),
+                (alloc_addr + alloc_bytes as u64, 1usize << 20),
+            ]
+        );
+
+        let expected: Vec<u8> = (0..alloc_bytes).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                expected.as_ptr(),
+                alloc_addr as *mut u8,
+                alloc_bytes,
+            );
+            for &(chunk_addr, chunk_bytes) in &chunks {
+                cleanup
+                    .driver
+                    .check(
+                        "cuMemHostRegister_v2",
+                        (cleanup.driver.host_register)(
+                            chunk_addr as super::Handle,
+                            chunk_bytes,
+                            super::driver::CU_MEMHOSTREGISTER_DEVICEMAP,
+                        ),
+                    )
+                    .unwrap();
+                cleanup.registered_chunks.push(chunk_addr);
+            }
+            cleanup
+                .driver
+                .check("cuMemAlloc_v2", (cleanup.driver.allocate)(&mut cleanup.device_buf, alloc_bytes))
+                .unwrap();
+            cleanup
+                .driver
+                .check("cuGraphCreate", (cleanup.driver.graph_create)(&mut cleanup.graph, 0))
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuStreamCreate",
+                    (cleanup.driver.stream_create)(&mut cleanup.stream, 1),
+                )
+                .unwrap();
+        }
+
+        let functions: HashMap<usize, super::Handle> = HashMap::new();
+        let function_symbols: HashMap<usize, &str> = HashMap::new();
+        let node_ctx = super::GraphNodeBuildContext {
+            driver: &cleanup.driver,
+            rank: 0,
+            graph_index: 0,
+            graph_name: "straddling_mapped_host_copy",
+            graph_context: cleanup.context,
+            upload_stream: null_mut(),
+            avail_sms: 1,
+            partition_sms: None,
+            partition_cluster: None,
+            scope: "device",
+            effective_hint: "",
+            functions: &functions,
+            function_symbols: &function_symbols,
+            events: None,
+            host_vmm: false,
+        };
+        let copy_node = super::Node::Copy {
+            source: super::Reference {
+                allocation: "host_straddler".into(),
+                offset: 0,
+            },
+            destination: super::Reference {
+                allocation: "dev_scratch".into(),
+                offset: 0,
+            },
+            nbytes: alloc_bytes,
+        };
+        let mut dynamic_shared = HashMap::new();
+        let mut confirmed_max_cluster = 0u32;
+        let mut required_cluster_cache = HashMap::new();
+        let allocs = HashMap::from([
+            (
+                "host_straddler",
+                super::ResolvedAllocation {
+                    address: alloc_addr,
+                    nbytes: alloc_bytes,
+                    memory: super::Memory::MappedHost,
+                },
+            ),
+            (
+                "dev_scratch",
+                super::ResolvedAllocation {
+                    address: cleanup.device_buf,
+                    nbytes: alloc_bytes,
+                    memory: super::Memory::Device,
+                },
+            ),
+        ]);
+        let mut actual = vec![0u8; alloc_bytes];
+        unsafe {
+            super::add_graph_node(
+                &node_ctx,
+                cleanup.graph,
+                0,
+                &copy_node,
+                &mut dynamic_shared,
+                &mut confirmed_max_cluster,
+                &mut required_cluster_cache,
+                &|name| Ok(allocs[name]),
+            )
+            .expect("add_graph_node must accept straddling MappedHost -> Device Node::Copy");
+            cleanup
+                .driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (cleanup.driver.graph_instantiate)(&mut cleanup.exec, cleanup.graph, 0),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuGraphLaunch",
+                    (cleanup.driver.graph_launch)(cleanup.exec, cleanup.stream),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuStreamSynchronize",
+                    (cleanup.driver.stream_sync)(cleanup.stream),
+                )
+                .unwrap();
+            cleanup
+                .driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (cleanup.driver.download)(
+                        actual.as_mut_ptr().cast(),
+                        cleanup.device_buf,
+                        alloc_bytes,
+                    ),
+                )
+                .unwrap();
+        }
+        assert_eq!(actual, expected);
     }
 }
 

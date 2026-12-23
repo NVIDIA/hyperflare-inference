@@ -56,6 +56,9 @@ pub struct Prompt {
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
+    /// Prefill the prompt and publish a prompt-end `Anchor` checkpoint without
+    /// generating output tokens (`max_new_tokens == 0`, zero age price).
+    pub prefill_only: bool,
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
@@ -102,6 +105,20 @@ fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     hasher.finish()
 }
 
+/// Escapes a caller-supplied prefix-cache salt when it collides with a reserved
+/// internal namespace prefix, matching `Prompt::derive_cache_salt` for text prompts.
+pub(crate) fn escape_raw_cache_salt(salt: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
+    let salt = salt.filter(|s| !s.is_empty())?;
+    if salt.starts_with(SPEECH_CACHE_SALT_PREFIX) || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
+    {
+        Some(std::borrow::Cow::Owned(format!(
+            "{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"
+        )))
+    } else {
+        Some(std::borrow::Cow::Borrowed(salt))
+    }
+}
+
 impl Prompt {
     pub(crate) fn cache_salt(&self) -> Option<&str> {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
@@ -114,13 +131,10 @@ impl Prompt {
     /// without allocating.
     pub(crate) fn derive_cache_salt(&self) -> Option<String> {
         if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
-            return self
-                .cache_salt()
-                .filter(|salt| {
-                    salt.starts_with(SPEECH_CACHE_SALT_PREFIX)
-                        || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
-                })
-                .map(|salt| format!("{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"));
+            return match escape_raw_cache_salt(self.cache_salt()) {
+                Some(std::borrow::Cow::Owned(escaped)) => Some(escaped),
+                _ => None,
+            };
         }
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -909,6 +923,7 @@ impl Incoming {
             max_new_tokens: self.prompt.max_new_tokens,
             grammar_constrained: self.one_shot_mask.is_some() || self.prompt.grammar.is_some(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
+            prefill_only: self.prompt.prefill_only,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
             cache_write_policy: self.prompt.cache_write_policy,
@@ -1339,6 +1354,11 @@ pub struct WakeReport {
 
 enum AdminCommand {
     CacheReset(mpsc::SyncSender<Result<crate::execution::CacheResetReport>>),
+    EvictPrefixBranch {
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+        reply: Option<mpsc::SyncSender<Result<crate::execution::CacheEvictionReport>>>,
+    },
     Sleep {
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
@@ -1390,9 +1410,6 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
     fn has_copy_gate(&self) -> bool;
-    fn is_multi_host(&self) -> bool {
-        false
-    }
     fn set_offload_background_urgent(&self, urgent: bool);
     fn supports_kv_page_migration(&self) -> bool {
         false
@@ -1440,6 +1457,12 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         Ok(None)
     }
+    fn coordinates_wake_tuning(&self) -> bool {
+        false
+    }
+    fn replay_wake_tuning(&mut self, _timeout: std::time::Duration) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -1478,9 +1501,6 @@ impl RuntimeExecutor for RankExecutor {
     }
     fn has_copy_gate(&self) -> bool {
         RankExecutor::has_copy_gate(self)
-    }
-    fn is_multi_host(&self) -> bool {
-        RankExecutor::is_multi_host(self)
     }
     fn set_offload_background_urgent(&self, urgent: bool) {
         RankExecutor::set_offload_background_urgent(self, urgent)
@@ -1527,6 +1547,12 @@ impl RuntimeExecutor for RankExecutor {
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         RankExecutor::wake_peers(self, current_level, timeout)
     }
+    fn coordinates_wake_tuning(&self) -> bool {
+        RankExecutor::coordinates_wake_tuning(self)
+    }
+    fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        RankExecutor::replay_wake_tuning(self, timeout)
+    }
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
     }
@@ -1546,6 +1572,7 @@ pub struct ModelRuntime {
     finished: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<super::metrics::Metrics>,
     input_store: Option<flare_selene::input::InputStore>,
+    has_grammar_delivery: bool,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
     sleep_transitioning: Arc<AtomicBool>,
@@ -1597,6 +1624,18 @@ fn collect_async_transfer_health(
         }
     }
     checks
+}
+
+pub(super) fn apply_image_preparation_shutdown(
+    shutdown: &mut Shutdown,
+    image_shutdown: Shutdown,
+) {
+    if !image_shutdown.drained {
+        shutdown.drained = false;
+    }
+    if shutdown.error.is_none() {
+        shutdown.error = image_shutdown.error;
+    }
 }
 
 pub(super) fn apply_sleep_undrained_shutdown(
@@ -1926,6 +1965,16 @@ impl ModelRuntime {
         } else {
             None
         };
+        // Report in-graph grammar delivery only when the manifest satisfies full standard async
+        // grammar coverage and—for speculative cores—covers at least one multi-token speculative
+        // or mixed graph so enabling strict grammars does not disable speculative decoding.
+        let has_grammar_delivery = async_grammar_coverage(&manifest).0
+            && (config.speculative_widths.is_empty()
+                || manifest.graphs.iter().any(|g| {
+                    matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed)
+                        && g.token_capacity > 1
+                        && g.grammar_delivery
+                }));
         let worker_diffusion_catalog = diffusion_catalog.clone();
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
@@ -1933,7 +1982,7 @@ impl ModelRuntime {
         let worker_input_store = input_store.clone();
         let config = Arc::new(config);
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
-        let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+        let (admin_tx, admin_rx) = mpsc::sync_channel(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
@@ -2197,7 +2246,15 @@ impl ModelRuntime {
                     Error::execution(ExecutionError::Closed, "model runtime stopped")
                 });
                 worker.fail_all(&final_error);
+                let mut image_shutdown = Shutdown {
+                    drained: true,
+                    error: None,
+                };
+                if let Some(mut image_preparation) = worker.image_preparation.take() {
+                    image_preparation.close(&mut image_shutdown);
+                }
                 let mut shutdown = executor.close();
+                apply_image_preparation_shutdown(&mut shutdown, image_shutdown);
                 apply_sleep_undrained_shutdown(
                     &mut shutdown,
                     worker
@@ -2244,6 +2301,7 @@ impl ModelRuntime {
                 diffusion_catalog,
                 event_capacity,
                 input_store,
+                has_grammar_delivery,
                 capacity,
                 thread: Mutex::new(Some(thread)),
                 shutdown: Mutex::new(None),
@@ -2348,6 +2406,10 @@ impl ModelRuntime {
 
     pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         self.input_store.as_ref()
+    }
+
+    pub fn has_grammar_delivery(&self) -> bool {
+        self.has_grammar_delivery
     }
 
     pub(super) fn sleep_or_transitioning(&self) -> bool {
@@ -2475,6 +2537,34 @@ impl ModelRuntime {
     pub fn reset_cache(&self) -> Result<crate::execution::CacheResetReport> {
         self.admin_request(AdminCommand::CacheReset)
     }
+    /// Eagerly evict unpinned GPU prefix-cache checkpoints along the branch(es) matching
+    /// `histories` strictly beyond `retain_up_to_tokens` and notify any attached host store.
+    pub fn evict_prefix_branch(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) -> Result<crate::execution::CacheEvictionReport> {
+        self.admin_request(|reply| AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: Some(reply),
+        })
+    }
+    /// Fire-and-forget variant of [`Self::evict_prefix_branch`] used by abort/cancel cleanup paths.
+    pub fn evict_prefix_branch_detached(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) {
+        if !self.healthy() || histories.is_empty() {
+            return;
+        }
+        let _ = self.admin_tx.send(AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: None,
+        });
+    }
     /// Drain native execution and Selene transfers, evict GPU KV, and release VMM physical backing.
     pub fn sleep(
         &self,
@@ -2501,6 +2591,23 @@ impl ModelRuntime {
     }
     pub fn generate(&self, prompt: Prompt) -> Result<Generation> {
         self.enqueue(prompt, None)
+    }
+
+    /// Prefill `prompt` without decoding tokens (`max_new_tokens = 0`, `prefill_only = true`,
+    /// `preserve_message_anchor = true`) so Helios publishes a prompt-end `Anchor` checkpoint.
+    pub fn prefill_anchor(&self, mut prompt: Prompt) -> Result<Generation> {
+        prompt.max_new_tokens = 0;
+        prompt.prefill_only = true;
+        prompt.preserve_message_anchor = true;
+        prompt.reasoning_cut = None;
+        prompt.grammar = None;
+        prompt.tml_guard = None;
+        prompt.stop_sequences.clear();
+        prompt.stop_strings.clear();
+        prompt.logprobs = false;
+        prompt.logprob_token_ids.clear();
+        prompt.prompt_logprobs = false;
+        self.generate(prompt)
     }
 
     #[cfg(test)]
@@ -2698,6 +2805,19 @@ impl Drop for ModelRuntime {
     }
 }
 
+pub(super) fn classify_image_preparation_error(error: Error) -> Error {
+    match error {
+        Error::Admission(_) => error,
+        Error::Execution(ExecutionError::Drain(_)) => {
+            error.admission_context(AdmissionError::Unavailable)
+        }
+        Error::Frontend(crate::FrontendError::ImageDecode(_)) => {
+            error.admission_context(AdmissionError::Image)
+        }
+        other => other,
+    }
+}
+
 pub(super) type ImagePreparationJob = (
     RequestHandle,
     crate::frontend::images::PreparedImageInput,
@@ -2712,6 +2832,7 @@ pub(super) struct ImagePreparation {
     sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
     receiver: Option<mpsc::Receiver<ImagePreparationResult>>,
     stop: Arc<AtomicBool>,
+    undrained: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -2720,7 +2841,9 @@ impl ImagePreparation {
         let (sender, jobs) = mpsc::sync_channel::<ImagePreparationJob>(1);
         let (results, receiver) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let undrained = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let worker_undrained = undrained.clone();
         let thread = thread::spawn(move || {
             while let Ok((handle, image, cancelled)) = jobs.recv() {
                 if worker_stop.load(Ordering::Acquire) {
@@ -2739,6 +2862,9 @@ impl ImagePreparation {
                         )),
                     }
                 };
+                if matches!(prepared, Err(Error::Execution(ExecutionError::Drain(_)))) {
+                    worker_undrained.store(true, Ordering::Release);
+                }
                 if results.send((handle, prepared)).is_err() {
                     break;
                 }
@@ -2748,6 +2874,7 @@ impl ImagePreparation {
             sender: Some(sender),
             receiver: Some(receiver),
             stop,
+            undrained,
             thread: Some(thread),
         }
     }
@@ -2764,6 +2891,43 @@ impl ImagePreparation {
     ) -> std::result::Result<ImagePreparationResult, mpsc::TryRecvError> {
         self.receiver.as_ref().unwrap().try_recv()
     }
+
+    pub(super) fn has_undrained_work(&self) -> bool {
+        self.undrained.load(Ordering::Acquire)
+    }
+
+    pub(super) fn note_drain_error(&self, error: &Error) {
+        if matches!(error, Error::Execution(ExecutionError::Drain(_))) {
+            self.undrained.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn close(&mut self, shutdown: &mut Shutdown) {
+        self.stop.store(true, Ordering::Release);
+        self.sender.take();
+        self.receiver.take();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            self.undrained.store(true, Ordering::Release);
+            shutdown.drained = false;
+            if shutdown.error.is_none() {
+                shutdown.error = Some(Error::execution(
+                    ExecutionError::Worker,
+                    "image preparation thread panicked during shutdown",
+                ));
+            }
+        }
+        if self.undrained.load(Ordering::Acquire) {
+            shutdown.drained = false;
+            if shutdown.error.is_none() {
+                shutdown.error = Some(Error::execution(
+                    ExecutionError::Drain,
+                    "image preparation left a CUDA stream undrained",
+                ));
+            }
+        }
+    }
 }
 
 impl Drop for ImagePreparation {
@@ -2771,8 +2935,10 @@ impl Drop for ImagePreparation {
         self.stop.store(true, Ordering::Release);
         self.sender.take();
         self.receiver.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            self.undrained.store(true, Ordering::Release);
         }
     }
 }
@@ -3335,6 +3501,36 @@ impl<'a> Worker<'a> {
                 let _ = reply.send(result);
                 Ok(())
             }
+            AdminCommand::EvictPrefixBranch {
+                histories,
+                retain_up_to_tokens,
+                reply,
+            } => {
+                if self.sleeping_level().is_some() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                    return Ok(());
+                }
+                // Reap any recently dropped cancellation flags so cancelled branch
+                // requests unpin their checkpoints before branch eviction runs.
+                if self.drain_and_reap()?.is_break() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                    return Ok(());
+                }
+                let _ = self.poll_kv_migration(executor)?;
+                let result = self
+                    .scheduler
+                    .evict_prefix_branch(&histories, retain_up_to_tokens);
+                self.flush_store_evictions();
+                self.update_metrics();
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
+                Ok(())
+            }
             AdminCommand::Sleep {
                 level,
                 timeout,
@@ -3376,6 +3572,12 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn has_undrained_image_preparation(&self) -> bool {
+        self.image_preparation
+            .as_ref()
+            .is_some_and(ImagePreparation::has_undrained_work)
+    }
+
     fn handle_sleep<E: RuntimeExecutor>(
         &mut self,
         executor: &mut E,
@@ -3406,12 +3608,6 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep is not configured for this runtime",
                 )
             })?;
-        if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
-            ));
-        }
         if let Some(current) = self.sleeping_level() {
             if current == level {
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3433,6 +3629,18 @@ impl<'a> Worker<'a> {
                 ));
             }
             // Level 1 -> Level 2 downgrade while already sleeping.
+            if self.has_undrained_image_preparation() {
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+                ));
+            }
+            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ));
+            }
             controller.validate(level)?;
             executor.validate_peers_sleep(level)?;
             let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
@@ -3477,6 +3685,12 @@ impl<'a> Worker<'a> {
                 evicted_pages: 0,
             });
         }
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
+        }
         controller.validate(level)?;
         let started = std::time::Instant::now();
         // Drain any remaining requests or in-flight GPU frames before touching VMM mappings.
@@ -3488,6 +3702,7 @@ impl<'a> Worker<'a> {
             })
             || self.scheduler.diffusion_active_count() > 0
             || self.scheduler.diffusion_retiring_count() > 0
+            || self.preparing_image.is_some()
             || executor.outstanding() > 0
             || self.kv_migration.is_some()
         {
@@ -3547,12 +3762,50 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        if self.has_undrained_image_preparation() {
+            return Err(Error::execution(
+                ExecutionError::Drain,
+                "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+            ));
+        }
         // Validate peer ranks once idle BEFORE draining Selene / evicting GPU KV cache or
         // unmapping any memory.
         executor.validate_peers_sleep(level)?;
         // Drain any in-flight Selene host prefix-cache copy-outs, restores, and exports while
         // refusing new export pins so GPU KV cache can be evicted completely without UAF.
         if self.store.is_some() {
+            // Flush pending scheduler publications, deferred stores/copyouts, and in-flight
+            // outbound transfers before entering sleep drain so recently published durable
+            // continuations persist to Selene disk prior to VMM physical unmapping.
+            let flush_deadline = started + timeout.mul_f64(0.75);
+            loop {
+                let progress = self.service_store()?;
+                let stats = self.store.as_ref().unwrap().stats();
+                let has_pending = self.scheduler.has_pending_publications()
+                    || !self.deferred_stores.is_empty()
+                    || !self.deferred_copyouts.is_empty()
+                    || stats.outbound_in_flight > 0;
+                if !has_pending {
+                    break;
+                }
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime is stopping",
+                    ));
+                }
+                if std::time::Instant::now() >= flush_deadline {
+                    break;
+                }
+                if !progress
+                    && stats.outbound_in_flight == 0
+                    && !self.scheduler.has_pending_publications()
+                    && !stats.disk_write_backoff
+                {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
             self.draining_for_sleep = true;
             // Discard pending/deferred outbound publications before draining so in-flight
             // completions never trigger new outbound store submissions during sleep drain.
@@ -3609,18 +3862,29 @@ impl<'a> Worker<'a> {
             Ok(local) => local,
             Err(err) => {
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
-                // wake peers back up so the cluster returns cleanly to awake.
-                if peer.is_some()
-                    && matches!(err, Error::Admission(_))
-                    && let Err(wake_err) =
+                // wake peers back up so the cluster returns cleanly to awake. On multi-host
+                // `Execution.async_transfers` cores, peers already unmapped their reloadable
+                // `DEVICE_POOL` slabs while rank 0 stayed awake, so fail closed rather than waking
+                // peers without a full-cluster tuning replay.
+                if peer.is_some() && matches!(err, Error::Admission(_)) {
+                    if executor.manifest().async_transfers.is_some() {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep failed on rank 0 after peers slept on an Execution.async_transfers core: {err}"
+                            ),
+                        ));
+                    }
+                    if let Err(wake_err) =
                         executor.wake_peers(level, std::time::Duration::from_secs(600))
-                {
-                    return Err(Error::execution(
-                        ExecutionError::Worker,
-                        format!(
-                            "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                        ),
-                    ));
+                    {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
+                            ),
+                        ));
+                    }
                 }
                 return Err(err);
             }
@@ -3667,7 +3931,14 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep controller missing during wake",
                 )
             })?;
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
+        }
         let wake_timeout = std::time::Duration::from_secs(600);
+        let wake_started = std::time::Instant::now();
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.wake_peers(current_level, wake_timeout)?;
         let local = match controller.wake() {
@@ -3689,6 +3960,12 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
+        // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
+        // replay across multi-host `Execution.async_transfers` ranks within the remaining wake
+        // budget before marking the server awake.
+        let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
+        executor.replay_wake_tuning(remaining_wake)?;
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
@@ -4049,6 +4326,9 @@ impl<'a> Worker<'a> {
                 }
             };
             let (handle, prepared) = result;
+            if let Err(ref error) = prepared {
+                worker.note_drain_error(error);
+            }
             let slot = handle.slot as usize;
             if let Some(active) = self
                 .active
@@ -4068,7 +4348,9 @@ impl<'a> Worker<'a> {
                         self.preparing_image = None;
                         self.scheduler.cancel(handle)?;
                         let active = self.clear_active_slot(slot).unwrap();
-                        active.incoming.fail(error);
+                        active
+                            .incoming
+                            .fail(classify_image_preparation_error(error));
                     }
                 }
             } else if let Some(active_diff) = self
@@ -4091,13 +4373,16 @@ impl<'a> Worker<'a> {
                         self.preparing_image = None;
                         let _ = self.scheduler.cancel_diffusion(handle);
                         let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
-                        removed.incoming.fail(error);
+                        removed
+                            .incoming
+                            .fail(classify_image_preparation_error(error));
                         self.metrics.failed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             } else {
                 if self.preparing_image == Some(handle) {
                     self.preparing_image = None;
+                    progress = true;
                 }
                 continue;
             }
@@ -6019,7 +6304,12 @@ impl<'a> Worker<'a> {
                             && request
                                 .last_token
                                 .is_some_and(|token| self.config.eos_token_ids.contains(&token));
-                        let reason = if user_stop || eos { "stop" } else { "length" };
+                        let prefill_only = request.incoming.prompt.prefill_only;
+                        let reason = if prefill_only || user_stop || eos {
+                            "stop"
+                        } else {
+                            "length"
+                        };
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -7887,6 +8177,7 @@ mod tests {
                 grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
+                prefill_only: false,
             })
         });
         let lane = |slot: usize| ScheduledLane {
@@ -8048,6 +8339,7 @@ mod tests {
             max_new_tokens: 20,
             grammar_constrained,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
@@ -8135,6 +8427,7 @@ mod tests {
                 logprobs: false,
                 logprob_token_ids: vec![],
                 prompt_logprobs: false,
+                prefill_only: false,
                 ignore_eos: false,
                 cache_salt: None,
                 grammar: None,
@@ -8337,6 +8630,7 @@ mod tests {
             max_new_tokens: 10,
             grammar_constrained,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
@@ -8481,6 +8775,7 @@ mod tests {
                 grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
+                prefill_only: false,
             });
         }
         let mut stopped = Vec::new();
@@ -9102,6 +9397,7 @@ mod tests {
             max_new_tokens: 10,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),

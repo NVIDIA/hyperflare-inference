@@ -86,7 +86,9 @@ fn estimate_part_bytes(part: &inference::Part) -> usize {
     match part {
         inference::Part::Text(s)
         | inference::Part::Image(s)
-        | inference::Part::Reasoning(s) => base + s.len(),
+        | inference::Part::Video(s)
+        | inference::Part::Reasoning(s)
+        | inference::Part::ToolReference(s) => base + s.len(),
         inference::Part::ToolCall {
             id,
             name,
@@ -285,7 +287,7 @@ impl ResponseStore {
     }
 
     #[cfg(test)]
-    fn stats(&self) -> (usize, usize) {
+    pub(in crate::server) fn stats(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (inner.entries.len(), inner.total_bytes)
     }

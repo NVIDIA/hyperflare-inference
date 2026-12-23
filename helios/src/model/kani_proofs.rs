@@ -80,6 +80,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
                 prefix_boundary: None,
                 image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
             },
             core_parameters: Vec::new(),
             iteration_bounds: None,

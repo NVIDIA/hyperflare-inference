@@ -160,6 +160,27 @@ fn qwen(
         .geometry
         .get(image)
         .ok_or("missing scheduled image")?;
+    if config.contract.frontend.image_layout == Some(ImageLayoutKind::Qwen) {
+        let [t, h, w] = geometry.grid_thw;
+        let expected = (t == 1)
+            .then(|| {
+                usize::try_from(h)
+                    .ok()
+                    .filter(|&h| h > 0 && h % super::MERGE == 0)
+            })
+            .flatten()
+            .and_then(|h| {
+                usize::try_from(w)
+                    .ok()
+                    .filter(|&w| w > 0 && w % super::MERGE == 0)
+                    .and_then(|w| h.checked_mul(w))
+            });
+        if expected != Some(geometry.patches)
+            || geometry.tokens.checked_mul(super::MERGE * super::MERGE) != Some(geometry.patches)
+        {
+            return Err("invalid Qwen vision grid extent".into());
+        }
+    }
     let start: usize = images.geometry[..image]
         .iter()
         .map(|geometry| geometry.patches)
@@ -819,8 +840,7 @@ mod tests {
                     max_pixels: 1_000_000,
                     position_side: 48,
                     image_token_id: 1,
-                    video_token_id: 2,
-                }),
+                    video_token_id: 2, ..Default::default() }),
                 ImageLimits::default(),
                 ImageLayoutKind::Qwen,
                 4,
@@ -1051,5 +1071,74 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(pos_err.contains("vision position extent"), "{pos_err}");
+    }
+
+    #[test]
+    fn qwen_packing_validates_per_pair_grid_extents_and_rejects_invalid_shapes() {
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        config.contract.vision = VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 1024,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256, 1024],
+            patch_features: 0,
+        };
+        let handle = RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        let make_images = |grid_thw: [i64; 3], patches: usize, tokens: usize| ProcessedImages {
+            pixel_values: vec![0.25; patches * 1536],
+            geometry: vec![ImageGeometry {
+                height: 64,
+                width: 64,
+                grid_thw,
+                patches,
+                tokens,
+            }],
+            position_ids: (0..patches).map(|i| [(i / 4) as i64, (i % 4) as i64]).collect(),
+            interpolation_indices: vec![[0, 1, 2, 3]; patches],
+            interpolation_weights: vec![[0.25; 4]; patches],
+            cu_seqlens: vec![0, patches as i32],
+        };
+
+        // Per-pair Qwen video or still image: T=1, H=4, W=4 -> 16 patches, 4 features, cu_seqlens [0, 16].
+        let pair = make_images([1, 4, 4], 16, 4);
+        let batch = prepare(&config, handle, &pair, 0, 5).unwrap();
+        let uploads = batch.uploads();
+        let bytes = |name: &str| -> &[u8] {
+            &uploads
+                .iter()
+                .find(|entry| entry.buffer == name)
+                .unwrap_or_else(|| panic!("missing upload {name}"))
+                .bytes
+        };
+        assert_eq!(bytes("vision_pixel_values").len(), 16 * 1536 * 4);
+        let cu: Vec<i32> = bytes("vision_cu_seqlens")
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(cu, vec![0, 16]);
+        let num_patches = i32::from_le_bytes(bytes("vision_num_patches")[..4].try_into().unwrap());
+        let offset = i32::from_le_bytes(bytes("vision_feature_offset")[..4].try_into().unwrap());
+        assert_eq!((num_patches, offset), (16, 5));
+
+        // Reject t != 1, odd spatial dimensions, and h * w != patches.
+        for bad in [
+            make_images([0, 4, 4], 16, 4),
+            make_images([2, 4, 4], 32, 8),
+            make_images([1, 3, 4], 12, 3),
+            make_images([1, 4, 3], 12, 3),
+            make_images([1, 4, 4], 32, 8),
+        ] {
+            assert!(
+                prepare(&config, handle, &bad, 0, 0).is_err(),
+                "expected invalid Qwen vision extent to fail for {:?}",
+                bad.geometry[0].grid_thw
+            );
+        }
     }
 }

@@ -13,6 +13,19 @@ use serde_json::Value;
 use super::format::{Core, invalid};
 use crate::{Result, execution::REQUEST_LANES};
 
+/// Verification policy selected from the captured MTP graph catalog.
+#[derive(Debug, serde::Serialize)]
+pub struct SpeculationPlan {
+    pub enabled: bool,
+    pub maximum_draft_tokens: usize,
+    pub draft_tokens: usize,
+    pub fixed_width: Option<usize>,
+    pub widths: Vec<usize>,
+    pub eligible_widths: BTreeSet<usize>,
+    pub token_capacity: u64,
+    pub selected_token_capacity: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     pub kv_cache_limit: super::KvCacheLimit,
@@ -115,7 +128,21 @@ impl LoadOptions {
         })
     }
 
-    pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
+    /// Configuration is advisory. An explicit shared directory must work on every rank.
+    pub(super) fn embedding_share_requirement(&self, integrated: bool) -> Option<&'static str> {
+        self.embedding_table_share_directory.as_ref()?;
+        if !cfg!(target_os = "linux") {
+            Some("shared resident embedding tables require Linux")
+        } else if self.embedding_table_storage != Some(crate::engram::Storage::Ram) {
+            Some("shared embedding tables require RAM table storage")
+        } else if integrated {
+            Some("shared resident embedding tables require discrete GPUs")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn validate_limits(&self, prefill_chunk_size: Option<u64>) -> Result<()> {
         self.prefix_cache
             .validate_compression()
             .and_then(|()| self.prefix_cache.validate_topology(self.cluster_rank.is_some()))
@@ -128,7 +155,7 @@ impl LoadOptions {
             ));
         }
         if let super::KvCacheLimit::Tokens(tokens) = self.kv_cache_limit
-            && let Some(chunk) = config["prefill_chunk_size"].as_u64()
+            && let Some(chunk) = prefill_chunk_size
             && tokens.get() < chunk
         {
             return Err(invalid(format!(
@@ -166,39 +193,25 @@ impl LoadOptions {
                 "resident embedding scales require disk table storage; RAM storage already retains all planes",
             ));
         }
-        let execution = cores
-            .first()
-            .and_then(|p| p.execution.as_ref())
-            .ok_or_else(|| invalid("model core has no serving contract"))?;
-        let has_diffusion = execution.graphs.iter().any(|g| is_diffusion_kind(&g.kind));
-        let has_text = execution.graphs.iter().any(|g| {
-            crate::execution::GraphKind::try_from(g.kind.as_str())
-                .is_ok_and(crate::execution::GraphKind::is_text_forward)
-        });
-        let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
-        let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
-        if zero_kv
-            && (self.prefix_cache.enabled()
-                || self.prefix_cache.compression != crate::offload::KvCompression::Off)
-        {
-            return Err(invalid(
-                "prefix cache offload is not supported for models without a KV cache",
-            ));
-        }
-        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Auto {
-            return Err(invalid(
-                "KV cache limits are not supported for models without a KV cache",
-            ));
-        }
-        let completion_token_capacity = crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
-        let prepared = usize::try_from(execution.max_active)
-            .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
+        Ok(())
+    }
+
+    pub(super) fn active_slots(&self, prepared: usize) -> Result<usize> {
         let active = self.max_concurrency.unwrap_or(prepared);
         if !(1..=64).contains(&prepared) || active == 0 || active > prepared {
             return Err(invalid(format!(
                 "runtime concurrency must be 1 through the captured maximum {prepared}"
             )));
         }
+        Ok(active)
+    }
+
+    pub(super) fn speculation(
+        &self,
+        execution: &super::protobuf::wire::Execution,
+        active: usize,
+        config: &Value,
+    ) -> Result<SpeculationPlan> {
         let raw_widths = config
             .get("speculative_widths")
             .map(|value| {
@@ -298,6 +311,52 @@ impl LoadOptions {
         }
         let selected_token_capacity = verification_token_limit.map_or(token_capacity, |budget| token_capacity.min(budget as u64));
         let widths: Vec<_> = widths.into_iter().filter(|_| enabled).collect();
+        Ok(SpeculationPlan {
+            enabled,
+            maximum_draft_tokens: maximum,
+            draft_tokens: drafts,
+            fixed_width: fixed,
+            widths,
+            eligible_widths,
+            token_capacity,
+            selected_token_capacity,
+        })
+    }
+
+    pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
+        self.validate_limits(config["prefill_chunk_size"].as_u64())?;
+        let execution = cores
+            .first()
+            .and_then(|p| p.execution.as_ref())
+            .ok_or_else(|| invalid("model core has no serving contract"))?;
+        let has_diffusion = execution.graphs.iter().any(|g| is_diffusion_kind(&g.kind));
+        let has_text = execution.graphs.iter().any(|g| {
+            crate::execution::GraphKind::try_from(g.kind.as_str())
+                .is_ok_and(crate::execution::GraphKind::is_text_forward)
+        });
+        let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
+        let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
+        if zero_kv
+            && (self.prefix_cache.enabled()
+                || self.prefix_cache.compression != crate::offload::KvCompression::Off)
+        {
+            return Err(invalid(
+                "prefix cache offload is not supported for models without a KV cache",
+            ));
+        }
+        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Auto {
+            return Err(invalid(
+                "KV cache limits are not supported for models without a KV cache",
+            ));
+        }
+        let completion_token_capacity = crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
+        let prepared = usize::try_from(execution.max_active)
+            .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
+        let active = self.active_slots(prepared)?;
+        let SpeculationPlan {
+            enabled, draft_tokens: drafts, fixed_width: fixed, widths, token_capacity,
+            selected_token_capacity, ..
+        } = self.speculation(execution, active, config)?;
         let multi_rank = cores.len() > 1 || self.cluster_rank.is_some();
         let mut rank_catalog = None;
         let mut rank_tuning_catalog = None;
@@ -605,7 +664,7 @@ impl LoadOptions {
         object.insert("max_active".into(), active.into());
         object.insert("speculative_widths".into(), serde_json::json!(widths));
         object.insert("speculative_fixed_width".into(), serde_json::json!(fixed));
-        if verification_token_limit.is_some() {
+        if self.mtp_verification_token_budget.is_some() || self.mtp_max_verification_token_budget.is_some() {
             object.insert(
                 "speculative_token_capacity".into(),
                 selected_token_capacity.into(),
@@ -858,7 +917,7 @@ fn prune_kernels(core: &mut Core, keep_module: Option<&str>) -> Result<()> {
     core.modules.retain(|module| {
         modules.contains(module.name.as_str())
             || !module.globals.is_empty()
-            || module.name == crate::queued_copy::MODULE_NAME
+            || crate::queued_copy::is_module_name(&module.name)
             || keep_module == Some(module.name.as_str())
     });
     Ok(())
@@ -1849,16 +1908,21 @@ mod tests {
 
     #[test]
     fn queued_upload_module_survives_batch_selection() {
-        let mut core = core();
-        core.modules.push(Module {
-            name: crate::queued_copy::MODULE_NAME.into(),
-            file: "uploads.cubin".into(),
-            globals: vec![],
-        });
-        let mut cores = [core];
-        LoadOptions { max_concurrency: Some(1), ..Default::default() }
-            .select(&mut cores, &mut config()).unwrap();
-        assert!(cores[0].modules.iter().any(|m| m.name == crate::queued_copy::MODULE_NAME));
+        for module_name in [
+            crate::queued_copy::MODULE_NAME,
+            crate::queued_copy::LEGACY_SM89_MODULE_NAME,
+        ] {
+            let mut core = core();
+            core.modules.push(Module {
+                name: module_name.into(),
+                file: "uploads.cubin".into(),
+                globals: vec![],
+            });
+            let mut cores = [core];
+            LoadOptions { max_concurrency: Some(1), ..Default::default() }
+                .select(&mut cores, &mut config()).unwrap();
+            assert!(cores[0].modules.iter().any(|m| m.name == module_name));
+        }
     }
 
     #[test]

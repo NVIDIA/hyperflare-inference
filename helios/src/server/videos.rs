@@ -985,11 +985,12 @@ pub(super) async fn create(
     Extension(model_catalog): Extension<Arc<models::ModelCatalog>>,
     request: Request,
 ) -> Response {
-    let req_id = format!(
-        "vid_{:x}_{:016}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let req_id = match super::random_id_hex() {
+        Ok(hex) => format!("vid_{hex}"),
+        Err(message) => {
+            return http::error(Protocol::Chat, StatusCode::INTERNAL_SERVER_ERROR, message);
+        }
+    };
     state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_VIDEOS]
         .fetch_add(1, Ordering::Relaxed);
     let ingress = request
@@ -1385,9 +1386,32 @@ pub(super) async fn create(
         error: None,
     };
 
-    match register_and_spawn_video_job(store, record.clone(), generation, ingress).await {
+    match register_and_spawn_video_job(
+        store,
+        record.clone(),
+        generation,
+        ingress,
+        Some(state.clone()),
+    )
+    .await
+    {
         Ok(()) => images::with_request_id(Json(record).into_response(), &req_id),
         Err(err) => images::rejection(&state, &req_id, "storage", err),
+    }
+}
+
+struct VideoJobIngressGuard {
+    state: Option<Arc<HttpState>>,
+    _ingress: Arc<OwnedSemaphorePermit>,
+}
+
+impl Drop for VideoJobIngressGuard {
+    fn drop(&mut self) {
+        // Update activity strictly before the permit field drops so idle sleep
+        // measures from background video job completion or cancellation.
+        if let Some(state) = &self.state {
+            state.touch_activity();
+        }
     }
 }
 
@@ -1396,7 +1420,12 @@ async fn register_and_spawn_video_job(
     record: VideoJobRecord,
     generation: DiffusionGeneration,
     ingress: Arc<OwnedSemaphorePermit>,
+    activity_state: Option<Arc<HttpState>>,
 ) -> Result<()> {
+    let ingress_guard = VideoJobIngressGuard {
+        state: activity_state,
+        _ingress: ingress,
+    };
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_notify = Arc::new(tokio::sync::Notify::new());
     let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<Result<()>>();
@@ -1405,6 +1434,7 @@ async fn register_and_spawn_video_job(
     // `register_active` is awaiting disk sync still cancels `generation` and unlinks
     // the job rather than leaving an orphaned entry in `store.active`.
     tokio::spawn(async move {
+        let _ingress_guard = ingress_guard;
         let reg_store = store.clone();
         let reg_cancel_flag = cancel_flag.clone();
         let reg_cancel_notify = cancel_notify.clone();
@@ -1448,7 +1478,7 @@ async fn register_and_spawn_video_job(
             cancel_flag,
             cancel_notify,
             deleted,
-            ingress,
+            _ingress_guard,
         )
         .await;
     });
@@ -1482,7 +1512,7 @@ async fn drive_video_job(
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
     deleted: Arc<AtomicBool>,
-    _ingress: Arc<OwnedSemaphorePermit>,
+    _ingress: VideoJobIngressGuard,
 ) {
     let video = loop {
         if cancel_flag.load(Ordering::Acquire) {
@@ -2109,6 +2139,7 @@ mod tests {
             eos_token_ids: Vec::new(),
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: None,
+            video: None,
         };
         let frontend = crate::frontend::Frontend::load_with_settings(
             crate::frontend::FrontendAssets {
@@ -2343,15 +2374,19 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            websockets: Arc::default(),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: AtomicU64::new(1),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: Some(store),
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: served_names.clone(),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -2958,6 +2993,7 @@ mod tests {
                 record,
                 generation,
                 permit,
+                None,
             ));
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
@@ -2994,5 +3030,240 @@ mod tests {
         hold_gate.store(true, Ordering::Release);
         let _ = runtime.close();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn video_http_idle_sleep_holds_during_job_and_wakes_on_request() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use std::sync::atomic::AtomicUsize;
+
+        struct VideoMockSleep {
+            sleep_calls: AtomicUsize,
+            wake_calls: AtomicUsize,
+            state: Mutex<SleepStatus>,
+        }
+        impl SleepController for VideoMockSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> SleepStatus {
+                *self.state.lock().unwrap()
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+                let mut s = self.state.lock().unwrap();
+                s.is_sleeping = true;
+                s.level = Some(level.as_u8());
+                s.reclaimed_bytes = 20u64 << 30;
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 20u64 << 30,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 20u64 << 30,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                self.wake_calls.fetch_add(1, Ordering::AcqRel);
+                let mut s = self.state.lock().unwrap();
+                *s = SleepStatus::default();
+                Ok(WakeOutcome {
+                    restored_bytes: 20u64 << 30,
+                })
+            }
+        }
+
+        let (manifest, config) = video_manifest_and_config();
+        let denoise_gate = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let gate_exec = denoise_gate.clone();
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            super::super::diffusion_runtime::DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                64,
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec =
+                        super::super::diffusion_runtime::tests::MockDiffusionExecutor::new(
+                            exec_manifest,
+                            Arc::new(|_, _, _| Vec::new()),
+                        );
+                    exec.recorded = recorded_exec;
+                    exec.hold_gates
+                        .insert(crate::execution::GraphKind::DiffusionDenoise, gate_exec);
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        let mock_sleep = Arc::new(VideoMockSleep {
+            sleep_calls: AtomicUsize::new(0),
+            wake_calls: AtomicUsize::new(0),
+            state: Mutex::new(SleepStatus::default()),
+        });
+        runtime.attach_sleep_controller(mock_sleep.clone());
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-video-idle-sleep-{}-{}",
+            std::process::id(),
+            images::os_random_seed()
+        ));
+        let store = Arc::new(VideoStore::open(dir.clone()).unwrap());
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let served_names = vec!["video-alias".to_owned()];
+        let response_model =
+            super::models::response_name(runtime.config(), &served_names).to_owned();
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: super::super::ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend: Arc::new(raw_text_frontend()),
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            websockets: Arc::default(),
+            max_body_bytes: 4 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: Vec::new(),
+            videos: Some(store),
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: served_names.clone(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: std::time::Instant::now(),
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: Some(Duration::from_millis(80)),
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: true,
+            last_activity_ms: AtomicU64::new(0),
+            shutdown_tx: shutdown_tx.clone(),
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        });
+
+        let idle_state = state.clone();
+        let idle_task = tokio::spawn(async move {
+            super::super::idle_sleep_loop(idle_state, Duration::from_millis(80)).await;
+        });
+
+        let app = super::super::router(state.clone(), &served_names, 4 * 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Wait for automatic idle sleep on pure-diffusion video server.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !runtime.sleep_status().is_sleeping && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(runtime.sleep_status().is_sleeping);
+        assert_eq!(mock_sleep.sleep_calls.load(Ordering::Acquire), 1);
+
+        // 2. POST /v1/videos wakes the sleeping server transparently and enqueues the video job.
+        let create_body = serde_json::to_vec(&json!({
+            "model": "video-alias",
+            "prompt": "glacier calving",
+            "size": "640x360",
+            "seconds": 1
+        }))
+        .unwrap();
+        let (status, _, body) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[("Content-Type", "application/json")],
+            &create_body,
+        )
+        .await;
+        assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&body));
+        let created: VideoJobRecord = serde_json::from_slice(&body).unwrap();
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert_eq!(mock_sleep.wake_calls.load(Ordering::Acquire), 1);
+
+        // 3. Even after HTTP POST /v1/videos returned 200, the background drive_video_job holds
+        //    its VideoJobIngressGuard so idle_sleep_loop does not sleep mid-generation.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == crate::execution::GraphKind::DiffusionDenoise)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            !runtime.sleep_status().is_sleeping,
+            "idle sleep must not trigger while background video job is running"
+        );
+        assert_eq!(mock_sleep.sleep_calls.load(Ordering::Acquire), 1);
+
+        // 4. Release generation -> job completes -> server automatically returns to sleep.
+        denoise_gate.store(true, Ordering::Release);
+        let mut completed = false;
+        for _ in 0..100 {
+            let (st, _, b) =
+                http_call(addr, "GET", &format!("/v1/videos/{}", created.id), &[], &[]).await;
+            assert_eq!(st, 200);
+            let rec: VideoJobRecord = serde_json::from_slice(&b).unwrap();
+            if rec.status == VideoJobStatus::Completed {
+                completed = true;
+                break;
+            }
+            assert_ne!(rec.status, VideoJobStatus::Failed, "{rec:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(completed, "video job must complete after releasing denoise gate");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !runtime.sleep_status().is_sleeping && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            runtime.sleep_status().is_sleeping,
+            "server must return to idle sleep after background video job finishes"
+        );
+        assert_eq!(mock_sleep.sleep_calls.load(Ordering::Acquire), 2);
+
+        let _ = shutdown_tx.send(true);
+        let _ = idle_task.await;
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generated_video_ids_are_valid_128_bit_random_identifiers() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let id = format!("vid_{}", super::super::random_id_hex().unwrap());
+            assert_eq!(id.len(), 36);
+            assert!(id.starts_with("vid_"));
+            assert!(is_valid_video_id(&id));
+            assert!(seen.insert(id));
+        }
     }
 }

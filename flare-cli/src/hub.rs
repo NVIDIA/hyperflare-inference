@@ -27,15 +27,11 @@ pub fn run_download(args: crate::cli::Download) -> Result<()> {
     Ok(())
 }
 
-pub fn download(
+fn resolve_hardware(
     source: &str,
     options: &HubOptions,
     gpu_count: usize,
-    publisher_keys: &[PathBuf],
-    trust_store: Option<&Path>,
-    profiles: &[flare_helios::runtime_core::Publisher],
-    startup: &flare_helios::startup::StartupProgress,
-) -> Result<flare_helios::core::cache::Entry> {
+) -> Result<flare::options::HubOptions> {
     let mut resolved = flare::options::HubOptions::from(options);
     let given_revision = repository(source)?.1;
     if resolved.revision.is_none() && given_revision.is_none() {
@@ -58,6 +54,34 @@ pub fn download(
             resolved.auto_gpu_count = Some(plan.compatible_gpu_count);
         }
     }
+    Ok(resolved)
+}
+
+/// Resolve a bound cache entry without a network transfer, key import or default update.
+pub fn cached(source: &str, args: &crate::cli::Run) -> Result<flare_helios::core::cache::Entry> {
+    let mut options = resolve_hardware(source, &args.hub, args.gpus.len())?;
+    options.offline = true;
+    flare::hub::acquire_watched(
+        source,
+        &options,
+        args.gpus.len(),
+        &args.publisher_keys,
+        args.trust_store.as_deref(),
+        &[],
+        flare_helios::core::progress::AcquisitionProgress::new(),
+    )
+}
+
+pub fn download(
+    source: &str,
+    options: &HubOptions,
+    gpu_count: usize,
+    publisher_keys: &[PathBuf],
+    trust_store: Option<&Path>,
+    profiles: &[flare_helios::runtime_core::Publisher],
+    startup: &flare_helios::startup::StartupProgress,
+) -> Result<flare_helios::core::cache::Entry> {
+    let resolved = resolve_hardware(source, options, gpu_count)?;
     let cache = flare::cache_support::model_root(options.core_cache.as_deref())
         .map_err(|error| error.to_string())?;
     let progress = flare_helios::core::progress::AcquisitionProgress::new();
@@ -139,7 +163,10 @@ pub fn refresh_model(
     entry: flare_helios::core::cache::Entry,
     pinned: bool,
     args: &crate::cli::Run,
+    source: crate::CoreSource,
 ) -> Result<(flare_helios::core::cache::Entry, Option<String>)> {
+    let mut options = flare::options::HubOptions::from(&args.hub);
+    options.offline |= source == crate::CoreSource::Installed;
     let model = entry.model().to_owned();
     let version = entry.id().to_owned();
     let refresh = |entry| {
@@ -147,7 +174,7 @@ pub fn refresh_model(
             store,
             entry,
             pinned,
-            &(&args.hub).into(),
+            &options,
             args.gpus.len(),
             &args.publisher_keys,
             args.trust_store.as_deref(),
@@ -155,6 +182,7 @@ pub fn refresh_model(
     };
     match refresh(entry) {
         Ok(result) => Ok(result),
+        Err(error) if source == crate::CoreSource::Installed => Err(error),
         Err(error) => {
             let Some(required) = error.downcast_ref::<flare::hub::PublisherKeyRequired>() else {
                 return Err(error);

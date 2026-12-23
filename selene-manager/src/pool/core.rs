@@ -558,9 +558,16 @@ pub struct Core {
     pub(super) shutting_down: Option<oneshot::Sender<()>>,
     pub(super) euid: u32,
     pub(super) egid: u32,
+    pub(super) max_total_index_entries: usize,
     #[cfg(test)]
     pub(super) quarantine_logs: Vec<String>,
 }
+
+/// Maximum total instance-announced `ScopeIndex` entries across all scopes
+/// (excluding `SourceId::Manager` catalog entries, which are bounded by store memory/NVMe).
+const MAX_TOTAL_INDEX_ENTRIES: usize = 8_000_000;
+/// Maximum idle, unwatched `Proc` entries retained in `Core::procs`.
+const MAX_IDLE_PROCS: usize = 4096;
 
 pub fn random_incarnation() -> u64 {
     use std::io::Read;
@@ -632,6 +639,7 @@ impl Core {
             shutting_down: None,
             euid,
             egid,
+            max_total_index_entries: MAX_TOTAL_INDEX_ENTRIES,
             #[cfg(test)]
             quarantine_logs: Vec::new(),
         };
@@ -1005,6 +1013,9 @@ impl Core {
 
         self.next_session += 1;
         let sid = self.next_session;
+        if !self.procs.contains_key(&proc_key) && self.procs.len() >= MAX_IDLE_PROCS + 256 {
+            self.prune_procs();
+        }
         let entry = self.procs.entry(proc_key).or_insert_with(|| Proc {
             pid: None,
             pidfd: None,
@@ -1345,6 +1356,38 @@ impl Core {
             self.drop_link(key);
             self.procs.remove(&key);
         }
+        if self.procs.len() > MAX_IDLE_PROCS {
+            let mut idle_unwatched: Vec<(ProcKey, Instant)> = self
+                .procs
+                .iter()
+                .filter(|(key, proc)| {
+                    !referenced.contains(*key) && !proc.is_watched() && proc.idle_since.is_some()
+                })
+                .map(|(key, proc)| (*key, proc.idle_since.unwrap()))
+                .collect();
+            if !idle_unwatched.is_empty() {
+                idle_unwatched.sort_by_key(|(_, since)| *since);
+                let to_evict = (self.procs.len() - MAX_IDLE_PROCS).min(idle_unwatched.len());
+                for (key, _) in idle_unwatched.into_iter().take(to_evict) {
+                    self.drop_link(key);
+                    self.procs.remove(&key);
+                }
+            }
+        }
+        let active_instances: HashSet<InstanceId> = self
+            .procs
+            .keys()
+            .map(|(proc_inst, _)| *proc_inst)
+            .chain(self.claims.keys().map(|key| key.0))
+            .chain(self.puts.keys().map(|key| key.0))
+            .chain(self.agents.values().map(|agent| agent.instance))
+            .collect();
+        self.instances
+            .retain(|id, inst| inst.current.is_some() || active_instances.contains(id));
+    }
+
+    pub(super) fn total_instance_index_entries(&self) -> usize {
+        self.scopes.values().map(|s| s.index.instance_len()).sum()
     }
 
     fn poll_exits(&mut self, now: Instant) {

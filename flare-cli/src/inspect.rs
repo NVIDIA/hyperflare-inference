@@ -2220,6 +2220,7 @@ mod tests {
             page_tokens: 128,
             logical_page_tokens: 128,
             reserve_bytes: 0,
+            transient_video_headroom_bytes: 0,
             engram: Default::default(),
             input_window_bytes: 0,
             source_window_bytes: 0,

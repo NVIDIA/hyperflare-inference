@@ -274,7 +274,7 @@ def test_pool_memory_limits_accept_valid_values(tmp_path, key, value):
 
 
 @pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
-@pytest.mark.parametrize("value", ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "--2G", "2P", "18446744073709551616T", "lots"])
+@pytest.mark.parametrize("value", ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "--2G", "2P", "18446744073709551616T", "lots", "greedy"])
 def test_pool_memory_limits_reject_invalid_values(tmp_path, key, value):
     with pytest.raises(UsageError, match=f"memory {key}"):
         load(tmp_path, f'[memory]\n{key} = "{value}"\n')
@@ -357,6 +357,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "port"): "9001",
         ("server", "api_key"): '"secret"',
         ("server", "api_key_file"): '"/tmp/flare-api.key"',
+        ("server", "allowed_origins"): '["http://localhost:3000", "http://open_webui:3000", "https://ui.example"]',
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_policy"): '"throughput"',
@@ -426,12 +427,20 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert overlay.get("server.api_key_file") == Setting("/tmp/flare-api.key", "[server]")
     assert overlay.get("memory.limit") == Setting("48G", "[memory]")
 
+    greedy = load(tmp_path, '[memory]\nlimit = "greedy"\n')
+    assert greedy.get("memory.limit") == Setting("greedy", "[memory]")
+    with pytest.raises(UsageError, match="limit and reserve"):
+        load(tmp_path, '[memory]\nlimit = "greedy"\nreserve = "8G"\n')
+
     empty_limit = load(tmp_path, '[memory]\nlimit = ""\nreserve = "0"\n')
     assert empty_limit.get("memory.limit") == Setting("", "[memory]")
     assert empty_limit.reserve_bytes == 0
 
     with pytest.raises(UsageError, match="api_key and api_key_file"):
         load(tmp_path, '[server]\napi_key = "a"\napi_key_file = "/tmp/b"\n')
+    for bad_origin in ('["*"]', '["null"]', '["http://localhost:3000/path"]', '["http://[fe80::1%eth0]:8000"]', '[123]'):
+        with pytest.raises(UsageError, match="allowed_origins"):
+            load(tmp_path, f'[server]\nallowed_origins = {bad_origin}\n')
     with pytest.raises(UsageError, match="limit and reserve"):
         load(tmp_path, '[memory]\nlimit = "48G"\nreserve = "8G"\n')
     with pytest.raises(UsageError, match="pool_ca in \\[prefix_cache\\] requires"):
@@ -451,3 +460,34 @@ def test_roce_selection_defaults_to_every_device_and_best_effort_traffic(tmp_pat
     configuration = load(tmp_path, '[roce]\ndevices = ["rocep1s0f1", "roceP2p1s0f1"]\ntraffic_class = 106\n')
     assert configuration.get("roce.devices") == Setting(["rocep1s0f1", "roceP2p1s0f1"], "[roce]")
     assert configuration.get("roce.traffic_class") == Setting(106, "[roce]")
+
+
+def test_debug_serve_forwards_allowed_origins_without_leaking_into_export_options(tmp_path):
+    from types import SimpleNamespace
+
+    from ignition.cli.serve import _debug_serve_options, _server_options
+
+    model = SimpleNamespace(model_id="demo-model")
+    recipe = SimpleNamespace(served_name=lambda _cp: "demo-served", image_bytes=1024)
+    checkpoint = SimpleNamespace(decode_weight_bytes=0)
+    plan = SimpleNamespace(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        reserve_bytes=0,
+        concurrency=2,
+        max_images=0,
+        declared_context=4096,
+    )
+
+    empty_cfg = load(tmp_path, "")
+    assert "allowed_origins" not in _server_options(empty_cfg, model, plan)
+    assert "allowed_origins" not in _debug_serve_options(empty_cfg, model, plan)
+
+    with_origins = load(
+        tmp_path,
+        '[server]\nallowed_origins = ["http://localhost:3000", "http://open_webui:3000"]\n',
+    )
+    export_opts = _server_options(with_origins, model, plan)
+    assert "allowed_origins" not in export_opts
+    debug_opts = _debug_serve_options(with_origins, model, plan)
+    assert debug_opts["allowed_origins"] == ["http://localhost:3000", "http://open_webui:3000"]

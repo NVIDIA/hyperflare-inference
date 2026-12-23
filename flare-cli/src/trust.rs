@@ -56,7 +56,7 @@ fn requested_tensor_parallel(args: &crate::cli::Run, deployment_id: Option<&str>
     })
 }
 
-fn build_capability_selection(
+pub(crate) fn build_capability_selection(
     args: &crate::cli::Run,
 ) -> (
     flare_helios::runtime_core::CapabilitySelection,
@@ -266,6 +266,31 @@ pub fn preload_deployment(
     Ok((authorized, pending))
 }
 
+pub(crate) fn review_selection(
+    root: &Path,
+    args: &crate::cli::Run,
+    deployment_id: Option<&str>,
+    capability_selection: Option<flare_helios::runtime_core::CapabilitySelection>,
+) -> Result<flare::trust::Review> {
+    if args.hub.tensor_parallel.len() > 1 {
+        return Err("select one tensor-parallel size for a run".into());
+    }
+    let tensor_parallel = requested_tensor_parallel(args, deployment_id);
+    flare::trust::review(
+        root,
+        &ReviewOptions {
+            publisher_keys: args.publisher_keys.clone(),
+            profiles: Vec::new(),
+            hub: (&args.hub).into(),
+            trust_store: args.trust_store.clone(),
+            rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
+            tensor_parallel,
+            deployment_id: deployment_id.map(str::to_owned),
+            capability_selection,
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn review_with(
     root: &Path,
@@ -282,10 +307,6 @@ fn review_with(
     flare_helios::runtime_core::RankCapability,
     Option<flare_helios::runtime_core::policy::GpuTopology>,
 )> {
-    if args.hub.tensor_parallel.len() > 1 {
-        return Err("select one tensor-parallel size for a run".into());
-    }
-    let tensor_parallel = requested_tensor_parallel(args, deployment_id);
     let phase = progress.phase("Verify core", None);
     let (capability_selection, rank0_capability, probed_topology) = if probe_capabilities {
         phase.detail("probing GPUs");
@@ -295,19 +316,7 @@ fn review_with(
         (None, flare_helios::runtime_core::RankCapability::default(), None)
     };
     phase.detail("checking signatures");
-    let review = flare::trust::review(
-        root,
-        &ReviewOptions {
-            publisher_keys: args.publisher_keys.clone(),
-            profiles: Vec::new(),
-            hub: (&args.hub).into(),
-            trust_store: args.trust_store.clone(),
-            rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
-            tensor_parallel,
-            deployment_id: deployment_id.map(str::to_owned),
-            capability_selection,
-        },
-    )?;
+    let review = review_selection(root, args, deployment_id, capability_selection)?;
     let signatures = review.core().signature_count();
     let mut summary = format!(
         "{signatures} {}",
@@ -935,7 +944,7 @@ mod tests {
 
         let single_spark = flare_helios::runtime_core::DeviceCapability {
             architecture: [12, 1],
-            integrated: true,
+            memory_class: flare_helios::runtime_core::DeviceMemoryClass::UnifiedDedicated,
             memory: flare_helios::runtime_core::MemorySnapshot {
                 free: 112 << 30,
                 total: 128 << 30,

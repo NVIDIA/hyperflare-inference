@@ -21,14 +21,15 @@ fn signed_payload_fixture_with(
     flare_helios::runtime_core::Publisher,
     String,
 ) {
-    signed_payload_fixture_identity(parent, deployment_id, hardware_identity, "owner/offline")
+    publish_fixture(parent, deployment_id, hardware_identity, "owner/offline", |_| {})
 }
 
-fn signed_payload_fixture_identity(
+pub(crate) fn publish_fixture(
     parent: &Path,
     deployment_id: &str,
     hardware_identity: &str,
     model: &str,
+    configure: impl FnOnce(&mut flare_helios::core::export::PublishRequest),
 ) -> (
     PathBuf,
     PathBuf,
@@ -104,7 +105,7 @@ fn signed_payload_fixture_identity(
         }],
         ..Default::default()
     };
-    let request = export::PublishRequest {
+    let mut request = export::PublishRequest {
         core: wire::CoreBody {
             model_identity: model.into(),
             hardware_identity: hardware_identity.into(),
@@ -157,6 +158,7 @@ fn signed_payload_fixture_identity(
         accepted: "local-development".into(),
         no_weights: false,
     };
+    configure(&mut request);
     export::publish(&request, &key, export::Destination::Directory(&core)).unwrap();
     let profile = parent.join("publisher.json");
     std::fs::write(

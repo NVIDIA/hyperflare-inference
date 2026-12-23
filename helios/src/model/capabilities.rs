@@ -339,12 +339,24 @@ impl CoreCapabilities {
             prompt_logprobs = manifest.prompt_logprob_capacity()? > 0;
         }
 
+        let has_video_input = has_image_input
+            && has_text_output
+            && contract
+                .frontend
+                .image_tokens
+                .as_ref()
+                .and_then(|tokens| tokens.video_feature_token)
+                .is_some();
+
         let mut input_modalities = Vec::new();
         if has_text_input {
             input_modalities.push(Modality::Text);
         }
         if has_image_input {
             input_modalities.push(Modality::Image);
+        }
+        if has_video_input {
+            input_modalities.push(Modality::Video);
         }
         if has_audio_input {
             input_modalities.push(Modality::Audio);
@@ -655,6 +667,7 @@ mod tests {
                 prefix_boundary: None,
                 image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {

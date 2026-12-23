@@ -32,6 +32,7 @@ mod launch;
 #[cfg(unix)]
 mod orbit;
 mod parallax;
+mod plan;
 mod trust;
 #[cfg(windows)]
 use flare::windows;
@@ -85,6 +86,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&plan)?);
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    if let cli::Command::Code { args } = &mut parsed.command
+        && let Some(override_path) = extract_code_config_override(args)?
+    {
+        if parsed.config.is_some() {
+            return Err("`--config` was passed both before and after `code`".into());
+        }
+        parsed.config = Some(override_path);
+    }
     let home = environment::home_directory()?;
     let config_path = parsed
         .config
@@ -98,6 +107,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     let mut args = match parsed.command {
         cli::Command::Run(args) => *args,
+        cli::Command::Plan(plan) => {
+            let json = plan.json;
+            plan::run(plan.into_run(), &configuration, json, matches.subcommand_matches("plan").unwrap())?;
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
         cli::Command::Download(args) => {
             hub::run_download(args)?;
             return Ok(std::process::ExitCode::SUCCESS);
@@ -132,6 +146,28 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         cli::Command::DeviceCapabilities { .. } => {
             return Err("device-capabilities must be dispatched before config load".into());
+        }
+        cli::Command::Code { args } => {
+            #[cfg(target_os = "linux")]
+            {
+                let (server_url, api_key) = resolve_code_server_defaults(&configuration, &home)?;
+                return Ok(flare_code::cli::run_for_flare_cli(
+                    flare_code::cli::CliServerDefaults {
+                        server_url,
+                        api_key,
+                        home_dir: Some(home),
+                    },
+                    &args,
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = args;
+                return Err(
+                    "`flare code` requires Linux with unprivileged user namespaces (overlayfs)"
+                        .into(),
+                );
+            }
         }
         #[cfg(unix)]
         cli::Command::CheckpointTransport { socket } => {
@@ -179,10 +215,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 Some(cli::AgentCommand::Pair {
                     hosts,
                     code,
+                    accept_mdns,
                     agents_file,
                     controller_key,
                 }) => agent_client::Client::open(agents_file.as_deref(), controller_key.as_deref())
-                    .and_then(|mut client| client.pair(&hosts, code.as_deref())),
+                    .and_then(|mut client| {
+                        client.pair_with_options(&hosts, code.as_deref(), accept_mdns)
+                    }),
                 Some(cli::AgentCommand::Reset) => orbit::agent::reset(),
             }
             .map_err(|e| e.to_string())?;
@@ -208,6 +247,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if args.rank.is_some()
         || args.rendezvous.is_some()
+        || args.rendezvous_token_file.is_some()
         || !args.hosts.is_empty()
         || args.roce_ring
         || args.roce_chain
@@ -246,6 +286,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         if !args.hosts.is_empty() {
             return Err("--hosts applies only to rank zero".into());
         }
+        if args.rendezvous_token_file.is_none() {
+            eprintln!(
+                "warning: multi-host serving rendezvous is unauthenticated; pass --rendezvous-token-file or launch via Orbit"
+            );
+        }
         let received = distribution::peer(&mut args, &mut progress).map_err(|e| e.to_string())?;
         configuration
             .apply_model(&mut args.serving, None, &received.authorized.model_names()?)
@@ -255,11 +300,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     } else {
         let (root, authorized, publisher, lease, rank0_capability, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        if let Some(expected_hex) = args.expected_envelope.as_deref() {
+            let expected = cli::parse_expected_envelope(expected_hex)?;
+            if authorized.envelope_digest() != expected {
+                return Err("loaded core signed envelope differs from --expected-envelope".into());
+            }
+        }
         validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
         configuration
             .apply_model(
                 &mut args.serving,
-                Some(&mut args.served_model_name),
+                Some(&mut args.server.served_model_name),
                 &authorized.model_names()?,
             )
             .map_err(|error| error.to_string())?;
@@ -306,6 +357,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             }
         }
         if !args.hosts.is_empty() {
+            validate_hosts_and_token_file(&args)?;
             launched = Some(
                 launch::Peers::start(&mut args, &authorized, &publisher, &root)
                     .map_err(|e| e.to_string())?,
@@ -317,6 +369,22 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         ) {
             (Some(_), Some(_)) => {
                 args.rank = Some(0);
+                let token = if let Some(peers) = launched.as_ref() {
+                    peers.rendezvous_token().copied()
+                } else {
+                    match args.rendezvous_token_file.as_deref() {
+                        Some(path) => Some(
+                            distribution::load_rendezvous_token(path)
+                                .map_err(|e| e.to_string())?,
+                        ),
+                        None => {
+                            eprintln!(
+                                "warning: multi-host serving rendezvous is unauthenticated; pass --rendezvous-token-file or launch via Orbit"
+                            );
+                            None
+                        }
+                    }
+                };
                 let (authorized, membership, effective_shape) = distribution::root(
                     authorized,
                     &publisher,
@@ -324,6 +392,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     &args,
                     &progress,
                     rank0_capability,
+                    token.as_ref(),
                 )
                 .map_err(|e| e.to_string())?;
                 apply_resolved_roce_shape(&mut args, effective_shape);
@@ -341,6 +410,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                         "--roce-ring and --roce-chain require a multi-host core".into(),
                     );
                 }
+                validate_single_host_flags(&args)?;
                 (authorized, None)
             }
         };
@@ -353,11 +423,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     ) = {
         let (_, authorized, _, lease, _, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        if let Some(expected_hex) = args.expected_envelope.as_deref() {
+            let expected = cli::parse_expected_envelope(expected_hex)?;
+            if authorized.envelope_digest() != expected {
+                return Err("loaded core signed envelope differs from --expected-envelope".into());
+            }
+        }
         validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
         configuration
             .apply_model(
                 &mut args.serving,
-                Some(&mut args.served_model_name),
+                Some(&mut args.server.served_model_name),
                 &authorized.model_names()?,
             )
             .map_err(|error| error.to_string())?;
@@ -429,37 +505,40 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let phase = progress.phase("Read model configuration", None);
     let mut config = owner.server_config().clone();
     config["bind"] = bind.to_string().into();
-    config["scheduler_policy"] = args.scheduler_policy.into();
+    config["scheduler_policy"] = args.server.scheduler_policy.into();
     if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
-    if let Some(idle) = args.sleep_on_idle.filter(|d| !d.is_zero()) {
+    if let Some(idle) = args.server.sleep_on_idle.filter(|d| !d.is_zero()) {
         config["sleep_on_idle_seconds"] = idle.as_secs().into();
-        if args.sleep_on_idle_from_config {
+        if args.server.sleep_on_idle_from_config {
             config["sleep_on_idle_from_config"] = true.into();
         }
     }
-    if let Some(level) = args.sleep_on_idle_level {
+    if let Some(level) = args.server.sleep_on_idle_level {
         config["sleep_on_idle_level"] = level.to_string().into();
     }
-    if args.wake_on_request {
+    if args.server.wake_on_request {
         config["wake_on_request"] = true.into();
-        if args.wake_on_request_from_config {
+        if args.server.wake_on_request_from_config {
             config["wake_on_request_from_config"] = true.into();
         }
-    } else if args.no_wake_on_request {
+    } else if args.server.no_wake_on_request {
         config["wake_on_request"] = false.into();
-        if args.wake_on_request_from_config {
+        if args.server.wake_on_request_from_config {
             config["wake_on_request_from_config"] = true.into();
         }
     }
-    if let Some(name) = args.served_model_name {
+    if let Some(name) = args.server.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
     if !core_parameter_defaults.is_empty() {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);
     }
     config["api_key"] = key.into();
+    if !args.allow_origin.is_empty() {
+        config["allowed_origins"] = serde_json::json!(args.allow_origin);
+    }
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     if let Some(dir) = &args.video_dir {
         config["video_dir"] = dir.to_string_lossy().into_owned().into();
@@ -540,19 +619,34 @@ fn auto_orbit_cluster_for_world(
     }
 }
 
+#[derive(Debug)]
+struct GpuPlacement {
+    gpus: Vec<i32>,
+    used_nvlink_clique: Option<bool>,
+}
+
+impl From<flare_helios::runtime_core::policy::GpuDeploymentSelection> for GpuPlacement {
+    fn from(selected: flare_helios::runtime_core::policy::GpuDeploymentSelection) -> Self {
+        Self {
+            used_nvlink_clique: (selected.gpus.len() > 1).then_some(selected.used_nvlink_clique),
+            gpus: selected.gpus,
+        }
+    }
+}
+
 fn resolve_core_gpus(
     topology: Option<&flare_helios::runtime_core::policy::GpuTopology>,
     candidate: Option<flare_helios::runtime_core::policy::DeploymentCandidate>,
     memory_limit: Option<flare_helios::runtime_core::MemoryLimit>,
     local_ranks: usize,
-) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+) -> Result<GpuPlacement, Box<dyn std::error::Error>> {
     use flare_helios::runtime_core::policy::{PlacementError, select_deployment_and_gpus};
 
-    let Some(topology) = topology.filter(|t| !t.gpus.is_empty()) else {
-        return Ok((0..local_ranks as i32).collect());
-    };
-    let Some(candidate) = candidate else {
-        return Ok((0..local_ranks as i32).collect());
+    let Some((topology, candidate)) = topology.filter(|t| !t.gpus.is_empty()).zip(candidate) else {
+        return Ok(GpuPlacement {
+            gpus: (0..local_ranks as i32).collect(),
+            used_nvlink_clique: None,
+        });
     };
     match select_deployment_and_gpus(
         topology,
@@ -562,7 +656,7 @@ fn resolve_core_gpus(
         None,
         memory_limit,
     ) {
-        Ok(selection) => Ok(selection.gpus),
+        Ok(selection) => Ok(selection.into()),
         Err(
             err @ (PlacementError::NoCompatibleGpu { .. }
             | PlacementError::InsufficientCompatibleGpus { .. }
@@ -615,7 +709,7 @@ fn resolve_core_gpus(
                 None,
                 memory_limit,
             ) {
-                Ok(selection) => Ok(selection.gpus),
+                Ok(selection) => Ok(selection.into()),
                 Err(busy @ PlacementError::BusyCompatibleGpu { .. }) => Err(busy.to_string().into()),
                 Err(_) => Err(err.to_string().into()),
             }
@@ -626,7 +720,7 @@ fn resolve_core_gpus(
 fn placement_min_per_gpu_bytes(
     caps: &flare_helios::runtime_core::DeploymentCapabilities,
     load_options: &flare_helios::runtime_core::LoadOptions,
-    integrated: bool,
+    memory_class: flare_helios::runtime_core::DeviceMemoryClass,
     host_snap: flare_helios::runtime_core::MemorySnapshot,
     fallback_fixed_bytes: u64,
 ) -> Result<u64, Box<dyn std::error::Error>> {
@@ -652,7 +746,7 @@ fn placement_min_per_gpu_bytes(
             caps.min_rank_device_bytes(
                 rank,
                 &placement_options,
-                integrated,
+                memory_class,
                 caps.ranks.len(),
                 total_fixed_mapped_host,
                 host_snap,
@@ -660,6 +754,62 @@ fn placement_min_per_gpu_bytes(
             .map(|bytes| acc.max(bytes))
         })
         .map_err(|err| err.to_string().into())
+}
+
+fn select_core_gpus(
+    args: &cli::Run,
+    needs: &[flare_helios::runtime_core::RankNeeds],
+    is_cluster: bool,
+    caps: Option<&flare_helios::runtime_core::DeploymentCapabilities>,
+    probed_topology: Option<&flare_helios::runtime_core::policy::GpuTopology>,
+) -> Result<GpuPlacement, Box<dyn std::error::Error>> {
+    let local_ranks = if is_cluster { 1 } else { needs.len() };
+    let candidate = if !is_cluster && !needs.is_empty() {
+        let load_options = args.load_options();
+        let fallback_fixed_bytes = needs.iter().map(|n| n.device_bytes).max().unwrap_or(0);
+        let (resident, min_per_gpu_bytes) = match caps {
+            Some(caps) => {
+                let memory_class = probed_topology.map_or(
+                    flare_helios::runtime_core::DeviceMemoryClass::Discrete,
+                    |topo| {
+                        flare_helios::runtime_core::policy::most_conservative_memory_class(
+                            topo.gpus
+                                .iter()
+                                .filter(|g| g.architecture == caps.architecture)
+                                .map(|g| g.memory_class),
+                        )
+                    },
+                );
+                let host_snap =
+                    flare_helios::runtime_core::host_ram_bytes().unwrap_or_default();
+                let min_bytes = placement_min_per_gpu_bytes(
+                    caps,
+                    &load_options,
+                    memory_class,
+                    host_snap,
+                    fallback_fixed_bytes,
+                )?;
+                let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
+                (is_resident, min_bytes)
+            }
+            None => (true, fallback_fixed_bytes),
+        };
+        Some(flare_helios::runtime_core::policy::DeploymentCandidate {
+            id: caps.map_or("default", |c| c.deployment_id.as_str()).to_owned(),
+            tensor_parallel: needs.len() as u32,
+            architecture: needs[0].architecture,
+            resident,
+            min_per_gpu_bytes,
+        })
+    } else {
+        None
+    };
+    resolve_core_gpus(
+        (!is_cluster).then_some(probed_topology).flatten(),
+        candidate,
+        args.load_options().memory_limit,
+        local_ranks,
+    )
 }
 
 fn configure_core_devices(
@@ -671,48 +821,13 @@ fn configure_core_devices(
     if args.gpus.is_empty() {
         let is_cluster = flare_helios::runtime_core::core_cluster(core).is_some();
         let needs = flare_helios::runtime_core::rank_needs(core);
-        let local_ranks = if is_cluster { 1 } else { needs.len() };
-        let candidate = if !is_cluster && !needs.is_empty() {
-            let load_options = args.load_options();
-            let fallback_fixed_bytes = needs.iter().map(|n| n.device_bytes).max().unwrap_or(0);
-            let (resident, min_per_gpu_bytes) = match core.deployment_capabilities()? {
-                Some(caps) => {
-                    let integrated = probed_topology.is_some_and(|topo| {
-                        topo.gpus
-                            .iter()
-                            .filter(|g| g.architecture == caps.architecture)
-                            .any(|g| g.integrated)
-                    });
-                    let host_snap =
-                        flare_helios::runtime_core::host_ram_bytes().unwrap_or_default();
-                    let min_bytes = placement_min_per_gpu_bytes(
-                        &caps,
-                        &load_options,
-                        integrated,
-                        host_snap,
-                        fallback_fixed_bytes,
-                    )?;
-                    let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
-                    (is_resident, min_bytes)
-                }
-                None => (true, fallback_fixed_bytes),
-            };
-            Some(flare_helios::runtime_core::policy::DeploymentCandidate {
-                id: core.deployment_id().unwrap_or("default").to_owned(),
-                tensor_parallel: needs.len() as u32,
-                architecture: needs[0].architecture,
-                resident,
-                min_per_gpu_bytes,
-            })
-        } else {
+        let caps = if is_cluster {
             None
+        } else {
+            core.deployment_capabilities()?
         };
-        args.serving.gpus = resolve_core_gpus(
-            (!is_cluster).then_some(probed_topology).flatten(),
-            candidate,
-            args.load_options().memory_limit,
-            local_ranks,
-        )?;
+        args.serving.gpus =
+            select_core_gpus(args, &needs, is_cluster, caps.as_ref(), probed_topology)?.gpus;
         progress.with_animation_paused(|| environment::configure(&args.gpus))?;
     }
     Ok(())
@@ -740,8 +855,15 @@ fn local_core_lease(
         .map_err(|error| error.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoreSource {
+    Installed,
+    Refresh,
+}
+
 fn resolve_core_path(
     args: &cli::Run,
+    source: CoreSource,
     progress: &mut StartupProgress,
 ) -> Result<
     (
@@ -763,7 +885,7 @@ fn resolve_core_path(
             let store = flare_helios::core::cache::Root::open(cache_root)?;
             crate::cache_support::local_model(&store, core)
                 .map_err(|error| error.to_string())?
-                .map(|(entry, pinned)| hub::refresh_model(&store, entry, pinned, args))
+                .map(|(entry, pinned)| hub::refresh_model(&store, entry, pinned, args, source))
                 .transpose()?
         };
     let path = if let Some((entry, repository)) = local {
@@ -774,20 +896,22 @@ fn resolve_core_path(
     } else if hub::is_repository(core) {
         let text = core.to_str().ok_or("repository must be UTF-8")?;
         origin = Some(hub::repository(text)?.0.to_owned());
-        let hub_options = args.hub.clone();
-        let entry = hub::download(
-            text,
-            &hub_options,
-            if !args.hosts.is_empty() {
-                args.hosts.len() + 1
-            } else {
-                args.gpus.len()
-            },
-            &args.publisher_keys,
-            args.trust_store.as_deref(),
-            &[],
-            progress,
-        )?;
+        let entry = match source {
+            CoreSource::Installed => hub::cached(text, args)?,
+            CoreSource::Refresh => hub::download(
+                text,
+                &args.hub,
+                if !args.hosts.is_empty() {
+                    args.hosts.len() + 1
+                } else {
+                    args.gpus.len()
+                },
+                &args.publisher_keys,
+                args.trust_store.as_deref(),
+                &[],
+                progress,
+            )?,
+        };
         let directory = entry.directory().to_path_buf();
         lease = Some(entry);
         directory
@@ -812,6 +936,35 @@ fn resolve_core_path(
     Ok((root, origin, lease))
 }
 
+fn apply_catalog_config(
+    root: &std::path::Path,
+    args: &mut cli::Run,
+    configuration: &config::Configuration,
+    progress: &mut StartupProgress,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let review_options = flare::trust::ReviewOptions {
+        publisher_keys: args.publisher_keys.clone(),
+        profiles: Vec::new(),
+        hub: (&args.hub).into(),
+        trust_store: args.trust_store.clone(),
+        rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
+        tensor_parallel: None,
+        deployment_id: args.deployment.clone(),
+        capability_selection: None,
+    };
+    if let Ok(names) = flare::trust::catalog_model_names(root, &review_options) {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let had_gpus = !args.gpus.is_empty();
+        configuration
+            .apply_model(&mut args.serving, Some(&mut args.server.served_model_name), &refs)
+            .map_err(|error| error.to_string())?;
+        if !had_gpus && !args.gpus.is_empty() {
+            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+        }
+    }
+    Ok(())
+}
+
 fn load_core_with_config(
     args: &mut cli::Run,
     configuration: &config::Configuration,
@@ -827,27 +980,8 @@ fn load_core_with_config(
     ),
     Box<dyn std::error::Error>,
 > {
-    let (root, origin, lease) = resolve_core_path(args, progress)?;
-    let review_options = flare::trust::ReviewOptions {
-        publisher_keys: args.publisher_keys.clone(),
-        profiles: Vec::new(),
-        hub: (&args.hub).into(),
-        trust_store: args.trust_store.clone(),
-        rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
-        tensor_parallel: None,
-        deployment_id: args.deployment.clone(),
-        capability_selection: None,
-    };
-    if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let had_gpus = !args.gpus.is_empty();
-        configuration
-            .apply_model(&mut args.serving, Some(&mut args.served_model_name), &refs)
-            .map_err(|error| error.to_string())?;
-        if !had_gpus && !args.gpus.is_empty() {
-            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
-        }
-    }
+    let (root, origin, lease) = resolve_core_path(args, CoreSource::Refresh, progress)?;
+    apply_catalog_config(&root, args, configuration, progress)?;
     let (authorized, publisher, rank0_capability, probed_topology) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
     Ok((
@@ -873,7 +1007,7 @@ fn load_core(
     ),
     Box<dyn std::error::Error>,
 > {
-    let (root, origin, lease) = resolve_core_path(args, progress)?;
+    let (root, origin, lease) = resolve_core_path(args, CoreSource::Refresh, progress)?;
     let (authorized, publisher, _, _) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
     Ok((root, authorized, publisher, lease))
@@ -885,7 +1019,11 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
     let mut controller =
         orbit::controller::Controller::open(args.orbit_file.as_deref(), args.key_file.as_deref())?;
     match args.command {
-        cli::OrbitCommand::Pair { hosts, code } => controller.pair(&hosts, code.as_deref()),
+        cli::OrbitCommand::Pair {
+            hosts,
+            code,
+            accept_mdns,
+        } => controller.pair_with_options(&hosts, code.as_deref(), accept_mdns),
         cli::OrbitCommand::Controllers {
             command: cli::ControllersCommand::Add { name, key },
         } => controller.controllers_add(&name, &key),
@@ -1250,6 +1388,68 @@ unsafe extern "system" fn stop_console(event: u32) -> i32 {
     }
 }
 
+fn extract_code_config_override(
+    args: &mut Vec<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let mut found: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--config" {
+            if i + 1 >= args.len() {
+                return Err("`--config` requires a path argument".into());
+            }
+            let path = std::path::PathBuf::from(args.remove(i + 1));
+            args.remove(i);
+            if found.is_some() {
+                return Err("`--config` may only be specified once".into());
+            }
+            found = Some(path);
+            continue;
+        }
+        if let Some(value) = args[i]
+            .to_str()
+            .and_then(|raw| raw.strip_prefix("--config="))
+            .map(std::path::PathBuf::from)
+        {
+            if value.as_os_str().is_empty() {
+                return Err("`--config` requires a non-empty path argument".into());
+            }
+            args.remove(i);
+            if found.is_some() {
+                return Err("`--config` may only be specified once".into());
+            }
+            found = Some(value);
+            continue;
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_code_server_defaults(
+    configuration: &config::Configuration,
+    home: &std::path::Path,
+) -> Result<(Option<String>, Option<String>), Box<dyn std::error::Error>> {
+    let server_url = configuration.server.port.map(|port| {
+        let host = match configuration.server.host {
+            Some(std::net::IpAddr::V4(v4)) if !v4.is_unspecified() => v4.to_string(),
+            Some(std::net::IpAddr::V6(v6)) if !v6.is_unspecified() => format!("[{v6}]"),
+            _ => "127.0.0.1".to_owned(),
+        };
+        format!("http://{host}:{port}")
+    });
+    let raw_key = configuration
+        .api_key_with_home(None, Some(home))
+        .map_err(|error| error.to_string())?;
+    let api_key = (!raw_key.trim().is_empty()).then_some(raw_key);
+    Ok((server_url, api_key))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1292,7 +1492,7 @@ mod tests {
         }
     }
 
-    fn install_fixture(
+    pub(super) fn install_fixture(
         core: &Path,
         publisher: &flare_helios::runtime_core::Publisher,
         model_root: &Path,
@@ -1444,7 +1644,10 @@ mod tests {
 
     #[test]
     fn resolve_core_gpus_propagates_placement_errors_instead_of_falling_back_to_zero_range() {
-        use flare_helios::runtime_core::policy::{DeploymentCandidate, GpuTopology, VisibleGpu};
+        use flare_helios::runtime_core::{
+            DeviceMemoryClass,
+            policy::{DeploymentCandidate, GpuTopology, VisibleGpu},
+        };
 
         let gib = 1u64 << 30;
         let display_only = GpuTopology {
@@ -1452,7 +1655,7 @@ mod tests {
                 ordinal: 0,
                 architecture: [8, 6],
                 platform: None,
-                integrated: false,
+                memory_class: DeviceMemoryClass::Discrete,
                 total_bytes: 12 * gib,
                 free_bytes: 11 * gib,
             }],
@@ -1464,7 +1667,7 @@ mod tests {
                     ordinal: 0,
                     architecture: [8, 6],
                     platform: None,
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 12 * gib,
                     free_bytes: 11 * gib,
                 },
@@ -1472,7 +1675,7 @@ mod tests {
                     ordinal: 1,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 32 * gib,
                     free_bytes: 30 * gib,
                 },
@@ -1528,14 +1731,14 @@ mod tests {
         assert!(infeasible.contains("exceeding device capacity/limit"), "{infeasible}");
 
         // Without probed topology, fall back to 0..local_ranks.
-        assert_eq!(super::resolve_core_gpus(None, None, None, 2).unwrap(), vec![0, 1]);
+        assert_eq!(super::resolve_core_gpus(None, None, None, 2).unwrap().gpus, vec![0, 1]);
     }
 
     #[test]
     fn placement_allows_automatic_concurrency_step_down_on_tight_gpu_and_enforces_explicit() {
         use flare_helios::runtime_core::{
-            DeploymentCapabilities, EngramMemoryProfile, EngramRankBytes, KvPlaneBounds,
-            LoadOptions, MemorySnapshot, RankMemoryProfile,
+            DeploymentCapabilities, DeviceMemoryClass, EngramMemoryProfile, EngramRankBytes,
+            KvPlaneBounds, LoadOptions, MemoryLimit, MemorySnapshot, RankMemoryProfile,
             policy::{DeploymentCandidate, GpuTopology, VisibleGpu},
         };
 
@@ -1567,6 +1770,7 @@ mod tests {
             page_tokens: 64,
             logical_page_tokens: 64,
             reserve_bytes: 0,
+            transient_video_headroom_bytes: 0,
             engram: EngramMemoryProfile::default(),
             input_window_bytes: 0,
             source_window_bytes: 0,
@@ -1605,7 +1809,7 @@ mod tests {
                 ordinal: 0,
                 architecture: [12, 1],
                 platform: Some("gb10"),
-                integrated: true,
+                memory_class: DeviceMemoryClass::UnifiedDedicated,
                 total_bytes: 64 * gib,
                 free_bytes: 60 * gib,
             }],
@@ -1614,8 +1818,14 @@ mod tests {
 
         // Omitting `--max-concurrency` evaluates single-request minimum so loader step-down runs.
         let auto_opts = LoadOptions::default();
-        let auto_min =
-            super::placement_min_per_gpu_bytes(&caps, &auto_opts, true, host, 54 * gib).unwrap();
+        let auto_min = super::placement_min_per_gpu_bytes(
+            &caps,
+            &auto_opts,
+            DeviceMemoryClass::UnifiedDedicated,
+            host,
+            54 * gib,
+        )
+        .unwrap();
         assert!(auto_min < 60 * gib, "auto_min={auto_min}");
         let auto_cand = DeploymentCandidate {
             id: caps.deployment_id.clone(),
@@ -1625,18 +1835,31 @@ mod tests {
             min_per_gpu_bytes: auto_min,
         };
         assert_eq!(
-            super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1).unwrap(),
+            super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1).unwrap().gpus,
             vec![0]
         );
+        // The same single-request floor exceeds the shared unified 50% ceiling.
+        let mut shared = topo.clone();
+        shared.gpus[0].memory_class = DeviceMemoryClass::UnifiedShared;
+        let select =
+            |limit| super::resolve_core_gpus(Some(&shared), Some(auto_cand.clone()), limit, 1);
+        let err = select(None).unwrap_err().to_string();
+        assert!(err.contains("--memory-limit greedy"), "{err}");
+        assert_eq!(select(Some(MemoryLimit::Greedy)).unwrap().gpus, vec![0]);
 
         // Explicit `--max-concurrency 16` requires the full 16-slot floor and fails closed.
         let explicit_opts = LoadOptions {
             max_concurrency: Some(16),
             ..LoadOptions::default()
         };
-        let explicit_min =
-            super::placement_min_per_gpu_bytes(&caps, &explicit_opts, true, host, 54 * gib)
-                .unwrap();
+        let explicit_min = super::placement_min_per_gpu_bytes(
+            &caps,
+            &explicit_opts,
+            DeviceMemoryClass::UnifiedDedicated,
+            host,
+            54 * gib,
+        )
+        .unwrap();
         assert!(explicit_min > 60 * gib, "explicit_min={explicit_min}");
         let explicit_cand = DeploymentCandidate {
             min_per_gpu_bytes: explicit_min,
@@ -1671,10 +1894,15 @@ mod tests {
             ),
             ..LoadOptions::default()
         };
-        let kv_err =
-            super::placement_min_per_gpu_bytes(&mtp_caps, &bad_tokens_opts, true, host, 54 * gib)
-                .unwrap_err()
-                .to_string();
+        let kv_err = super::placement_min_per_gpu_bytes(
+            &mtp_caps,
+            &bad_tokens_opts,
+            DeviceMemoryClass::UnifiedDedicated,
+            host,
+            54 * gib,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(kv_err.contains("KV cache limit"), "{kv_err}");
 
         let mut short_ctx_caps = caps;
@@ -1684,16 +1912,24 @@ mod tests {
             max_concurrency: Some(8),
             ..LoadOptions::default()
         };
-        let ctx_err =
-            super::placement_min_per_gpu_bytes(&short_ctx_caps, &bad_ctx_opts, true, host, 54 * gib)
-                .unwrap_err()
-                .to_string();
+        let ctx_err = super::placement_min_per_gpu_bytes(
+            &short_ctx_caps,
+            &bad_ctx_opts,
+            DeviceMemoryClass::UnifiedDedicated,
+            host,
+            54 * gib,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(ctx_err.contains("KV cache limit"), "{ctx_err}");
     }
 
     #[test]
     fn resolve_core_gpus_unknown_memory_fallback_filters_small_gpus_and_keeps_nvlink() {
-        use flare_helios::runtime_core::policy::{DeploymentCandidate, GpuTopology, VisibleGpu};
+        use flare_helios::runtime_core::{
+            DeviceMemoryClass,
+            policy::{DeploymentCandidate, GpuTopology, VisibleGpu},
+        };
 
         let gib = 1u64 << 30;
         let cand = DeploymentCandidate {
@@ -1711,7 +1947,7 @@ mod tests {
                     ordinal: 0,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 8 * gib,
                     free_bytes: 8 * gib,
                 },
@@ -1719,7 +1955,7 @@ mod tests {
                     ordinal: 1,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 0,
                     free_bytes: 0,
                 },
@@ -1727,7 +1963,7 @@ mod tests {
                     ordinal: 2,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 48 * gib,
                     free_bytes: 46 * gib,
                 },
@@ -1735,17 +1971,16 @@ mod tests {
                     ordinal: 3,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 0,
                     free_bytes: 0,
                 },
             ],
             nvlink_pairs: vec![(2, 3)],
         };
-        assert_eq!(
-            super::resolve_core_gpus(Some(&topo), Some(cand.clone()), None, 2).unwrap(),
-            vec![2, 3]
-        );
+        let placement = super::resolve_core_gpus(Some(&topo), Some(cand.clone()), None, 2).unwrap();
+        assert_eq!(placement.gpus, vec![2, 3]);
+        assert_eq!(placement.used_nvlink_clique, Some(true));
 
         // If only one GPU is eligible after excluding known-undersized GPUs, stay Infeasible.
         let too_few = GpuTopology {
@@ -1754,4 +1989,106 @@ mod tests {
         };
         assert!(super::resolve_core_gpus(Some(&too_few), Some(cand), None, 2).is_err());
     }
+
+    #[test]
+    fn code_config_defaults_use_shared_configuration_loader_and_fail_fast() {
+        let home = tempfile::tempdir().unwrap();
+        let key_path = home.path().join("api.key");
+        std::fs::write(&key_path, "secret-from-file\n").unwrap();
+
+        let cfg = crate::config::Configuration::parse(&format!(
+            "[server]\nhost = \"0.0.0.0\"\nport = 8123\napi_key_file = {}\n",
+            toml::Value::String(key_path.display().to_string())
+        ))
+        .unwrap();
+        let (url, key) = super::resolve_code_server_defaults(&cfg, home.path()).unwrap();
+        assert_eq!(url.as_deref(), Some("http://127.0.0.1:8123"));
+        assert_eq!(key.as_deref(), Some("secret-from-file"));
+
+        // Unreadable api_key_file must fail fast instead of silently returning None.
+        let bad_cfg = crate::config::Configuration::parse(
+            "[server]\nport = 8123\napi_key_file = \"/nonexistent/flare-code-missing.key\"\n",
+        )
+        .unwrap();
+        assert!(super::resolve_code_server_defaults(&bad_cfg, home.path()).is_err());
+
+        // Trailing `--config` after `code` is extracted cleanly without touching args after `--`.
+        let mut args = vec![
+            std::ffi::OsString::from("exec"),
+            std::ffi::OsString::from("--config"),
+            std::ffi::OsString::from("/tmp/custom.toml"),
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from("--config"),
+            std::ffi::OsString::from("literal"),
+        ];
+        assert_eq!(
+            super::extract_code_config_override(&mut args).unwrap(),
+            Some(std::path::PathBuf::from("/tmp/custom.toml"))
+        );
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("exec"),
+                std::ffi::OsString::from("--"),
+                std::ffi::OsString::from("--config"),
+                std::ffi::OsString::from("literal"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosts_cannot_be_combined_with_rendezvous_token_file() {
+        use clap::Parser;
+
+        let make = |argv: &[&str]| match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let both = make(&[
+            "flare",
+            "run",
+            "m.safetensors",
+            "--hosts",
+            "peer1",
+            "--rendezvous-token-file",
+            "/tmp/rv.key",
+        ]);
+        let err = super::validate_hosts_and_token_file(&both).unwrap_err();
+        assert!(err.contains("--rendezvous-token-file"), "{err}");
+        assert!(
+            super::validate_hosts_and_token_file(&make(&["flare", "run", "m.safetensors", "--hosts", "peer1"]))
+                .is_ok()
+        );
+        let token_only = make(&[
+            "flare",
+            "run",
+            "m.safetensors",
+            "--rendezvous-token-file",
+            "/tmp/rv.key",
+        ]);
+        assert!(super::validate_hosts_and_token_file(&token_only).is_ok());
+        let single_err = super::validate_single_host_flags(&token_only).unwrap_err();
+        assert!(single_err.contains("multi-host core"), "{single_err}");
+        assert!(super::validate_single_host_flags(&make(&["flare", "run", "m.safetensors"])).is_ok());
+    }
+}
+
+#[cfg(unix)]
+fn validate_hosts_and_token_file(args: &cli::Run) -> Result<(), String> {
+    if !args.hosts.is_empty() && args.rendezvous_token_file.is_some() {
+        return Err(
+            "--rendezvous-token-file cannot be combined with --hosts; Orbit provisions an ephemeral token automatically"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_single_host_flags(args: &cli::Run) -> Result<(), String> {
+    if args.rendezvous_token_file.is_some() {
+        return Err("--rendezvous-token-file requires a multi-host core".into());
+    }
+    Ok(())
 }

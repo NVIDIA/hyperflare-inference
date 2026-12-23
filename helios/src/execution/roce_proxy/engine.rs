@@ -14,11 +14,15 @@
 //! hardware-hairpin pacing.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ring::rand::{SecureRandom, SystemRandom};
+
+use super::super::roce_fabric::MAX_DECODED_ENDPOINTS;
 use super::abi::{
     CREDIT_AG, CREDIT_RS, HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_ONESHOT,
     KIND_RING2_STEP1, KIND_RING2_STEP2, KIND_VARLEN, PIPE_PHASE_AG, PIPE_PHASE_RS,
@@ -31,11 +35,76 @@ use super::abi::{
     ring_slot, roce_layout_for_abi, shard_start,
 };
 use super::verbs::{
-    IBV_WC_SUCCESS, LiveVerbs, QpConnectParams, RdmaWriteOp, VerbsBackend, WorkCompletion,
+    IBV_ACCESS_LOCAL_WRITE, IBV_ACCESS_REMOTE_WRITE, IBV_WC_SUCCESS, LiveVerbs, QpConnectParams,
+    RdmaWriteOp, VerbsBackend, WorkCompletion,
 };
 
 /// Bounded deadline for draining in-flight RDMA completions and relay mailboxes during rollover pause.
 const PAUSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+const PSN_MASK: u32 = 0x00ff_ffff;
+
+fn random_psn() -> Result<u32, String> {
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 4];
+    loop {
+        rng.fill(&mut bytes)
+            .map_err(|_| "CSPRNG failure generating RoCE queue-pair PSN".to_string())?;
+        let psn = u32::from_le_bytes(bytes) & PSN_MASK;
+        if psn != 0 {
+            return Ok(psn);
+        }
+    }
+}
+
+fn ipv4_mapped_gid(ip: Ipv4Addr) -> [u8; 16] {
+    let [a, b, c, d] = ip.octets();
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteRange {
+    Recv,
+    Credit,
+    Tail,
+}
+
+/// Memory regions registered per HCA for the main collective region.
+///
+/// `local` covers the full region with `IBV_ACCESS_LOCAL_WRITE` only; its `rkey` is discarded at
+/// registration time and never exported. The remaining handles carry `IBV_ACCESS_REMOTE_WRITE`
+/// over strictly disjoint remote-writable sub-ranges (excluding send buffers and the control-page
+/// header).
+struct RegionMrs<M: Copy> {
+    local: (M, u32),
+    recv: (M, u32),
+    credit: (M, u32),
+    tail: Option<(M, u32)>,
+}
+
+/// Memory regions registered per HCA for the CPU ring relay buffer.
+///
+/// `local` covers the full buffer with `IBV_ACCESS_LOCAL_WRITE` only so local sends can read both
+/// inbox payloads and outgoing descriptors; its `rkey` is discarded at registration time.
+/// `remote` covers only the inbox and ack prefix (`0..ring_outgoing_offset(world, 0)`).
+struct RingMrs<M: Copy> {
+    local: (M, u32),
+    remote: (M, u32),
+}
+
+fn dereg_region_mrs<B: VerbsBackend>(backend: &B, hca: B::HcaHandle, mrs: RegionMrs<B::MrHandle>) {
+    if let Some((mr, _)) = mrs.tail {
+        backend.dereg_mr(hca, mr);
+    }
+    backend.dereg_mr(hca, mrs.credit.0);
+    backend.dereg_mr(hca, mrs.recv.0);
+    backend.dereg_mr(hca, mrs.local.0);
+}
+
+fn dereg_ring_mrs<B: VerbsBackend>(backend: &B, hca: B::HcaHandle, mrs: RingMrs<B::MrHandle>) {
+    backend.dereg_mr(hca, mrs.remote.0);
+    backend.dereg_mr(hca, mrs.local.0);
+}
 
 struct AlignedBuffer {
     ptr: *mut u8,
@@ -114,12 +183,11 @@ impl SharedStatus {
 
 struct HcaState<B: VerbsBackend> {
     handle: B::HcaHandle,
-    mr: B::MrHandle,
-    mr_lkey: u32,
-    mr_rkey: u32,
-    ring_mr: Option<(B::MrHandle, u32, u32)>,
+    region_mrs: RegionMrs<B::MrHandle>,
+    ring_mrs: Option<RingMrs<B::MrHandle>>,
     cq: B::CqHandle,
     qp: [[Option<(B::QpHandle, u32)>; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
+    sq_psn: [[u32; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
     outstanding: [[u32; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
     ring2_unsignaled: [u8; ROCE_MAX_PEERS],
     ring2_needs_flush: [bool; ROCE_MAX_PEERS],
@@ -163,6 +231,9 @@ struct ProxyCore<B: VerbsBackend> {
     peer_addr: [u64; ROCE_MAX_PEERS],
     rail_hca: [[usize; ROCE_MAX_RAILS]; ROCE_MAX_PEERS],
     peer_rkey: [[u32; ROCE_MAX_PEERS]; ROCE_MAX_RAILS],
+    peer_credit_rkey: [[u32; ROCE_MAX_PEERS]; ROCE_MAX_RAILS],
+    peer_tail_rkey: [[u32; ROCE_MAX_PEERS]; ROCE_MAX_RAILS],
+    expected_peer_ipv4: [[Option<Ipv4Addr>; ROCE_MAX_HCAS]; ROCE_MAX_PEERS],
     last_seq: u64,
     last_kind: u32,
     ring: Option<AlignedBuffer>,
@@ -199,10 +270,10 @@ impl<B: VerbsBackend> Drop for ProxyCore<B> {
                 }
             }
             self.backend.destroy_cq(hca.handle, hca.cq);
-            if let Some((ring_mr, _, _)) = hca.ring_mr {
-                self.backend.dereg_mr(hca.handle, ring_mr);
+            if let Some(ring_mrs) = hca.ring_mrs {
+                dereg_ring_mrs(&self.backend, hca.handle, ring_mrs);
             }
-            self.backend.dereg_mr(hca.handle, hca.mr);
+            dereg_region_mrs(&self.backend, hca.handle, hca.region_mrs);
             self.backend.close_hca(hca.handle);
         }
         // `self.ring` drops after every ring MR has been deregistered.
@@ -286,6 +357,72 @@ impl<B: VerbsBackend> ProxyCore<B> {
     fn credit_byte_offset(&self, rank: usize) -> u64 {
         let base = self.seq_abi.ctrl_offsets().credit as u64;
         self.ctrl_off + base + (rank as u64) * (self.seq_abi.flag_bytes() as u64)
+    }
+
+    #[inline]
+    fn credit_range(&self) -> (u64, u64) {
+        let start = self.ctrl_off + self.seq_abi.ctrl_offsets().credit as u64;
+        let end = self.ctrl_off + self.ctrl_bytes;
+        (start, end)
+    }
+
+    #[inline]
+    fn tail_enabled(&self) -> bool {
+        self.pipe_recv_off < self.layout_total_bytes
+    }
+
+    #[inline]
+    fn range_kind(&self, offset: u64, len: u64) -> Option<RemoteRange> {
+        let end = offset.checked_add(len)?;
+        let within = |lo: u64, hi: u64| {
+            if len == 0 {
+                offset >= lo && offset < hi
+            } else {
+                offset >= lo && end <= hi
+            }
+        };
+        if within(0, self.send_off) {
+            return Some(RemoteRange::Recv);
+        }
+        let (credit_start, credit_end) = self.credit_range();
+        if within(credit_start, credit_end) {
+            return Some(RemoteRange::Credit);
+        }
+        if self.tail_enabled() && within(self.pipe_recv_off, self.layout_total_bytes) {
+            return Some(RemoteRange::Tail);
+        }
+        None
+    }
+
+    #[inline]
+    fn remote_rkey_for(&self, peer: usize, rail: usize, kind: RemoteRange) -> u32 {
+        match kind {
+            RemoteRange::Recv => self.peer_rkey[rail][peer],
+            RemoteRange::Credit => self.peer_credit_rkey[rail][peer],
+            RemoteRange::Tail => self.peer_tail_rkey[rail][peer],
+        }
+    }
+
+    /// Compute a remote address inside `peer`'s collective region.
+    /// `connect()` rejects any `region_addr` where `region_addr + region_bytes` would overflow,
+    /// and callers pass layout- or `range_kind`-validated offsets within `region_bytes`.
+    #[inline]
+    fn remote_addr(&self, peer: usize, offset: u64) -> u64 {
+        debug_assert!(offset <= self.region_bytes as u64);
+        self.peer_addr[peer]
+            .checked_add(offset)
+            .expect("connect validated peer region_addr + region_bytes")
+    }
+
+    /// Compute a remote address inside `peer`'s CPU ring relay buffer.
+    /// `connect()` rejects any `ring_addr` where `ring_addr + ring_bytes(world)` would overflow,
+    /// and callers pass ring-layout offsets within `ring_bytes(world)`.
+    #[inline]
+    fn ring_remote_addr(&self, peer: usize, offset: u64) -> u64 {
+        debug_assert!(offset <= ring_bytes(self.world) as u64);
+        self.ring_addr[peer]
+            .checked_add(offset)
+            .expect("connect validated peer ring_addr + ring_bytes")
     }
 
     #[inline]
@@ -517,8 +654,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
         let previous = self.ring_previous[origin][rail][slot] as usize;
         let h = self.rail_hca[previous][rail];
         let serial = self.ring_inflight[origin][rail][slot];
-        let ack_addr = self.ring_addr[previous]
-            + ring_ack_offset(self.world, ring_slot(origin, rail, slot)) as u64;
+        let ack_off = ring_ack_offset(self.world, ring_slot(origin, rail, slot)) as u64;
+        let ack_addr = self.ring_remote_addr(previous, ack_off);
         let op = RdmaWriteOp {
             wr_id: previous as u64,
             local_addr: (&serial as *const u64) as u64,
@@ -558,8 +695,14 @@ impl<B: VerbsBackend> ProxyCore<B> {
         out_desc.previous = self.rank as u64;
         unsafe { *d_ptr = out_desc };
         let serial = out_desc.serial;
-        let mailbox = self.ring_addr[next] + ring_inbox_offset(ring_slot(origin, rail, slot)) as u64;
-        let ring_lkey = self.hcas[h].ring_mr.expect("ring MR registered").1;
+        let mailbox_off = ring_inbox_offset(ring_slot(origin, rail, slot)) as u64;
+        let mailbox = self.ring_remote_addr(next, mailbox_off);
+        let mailbox_hdr = self.ring_remote_addr(next, mailbox_off + 8);
+        let mailbox_data = self.ring_remote_addr(
+            next,
+            mailbox_off + std::mem::offset_of!(RingMailbox, data) as u64,
+        );
+        let ring_lkey = self.hcas[h].ring_mrs.as_ref().expect("ring MR registered").local.1;
         let rkey = self.ring_rkey[rail][next];
         let max_inline = self.hcas[h].max_inline;
 
@@ -569,7 +712,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             local_addr: (d_ptr as u64) + 8,
             length: header_len,
             lkey: ring_lkey,
-            remote_addr: mailbox + 8,
+            remote_addr: mailbox_hdr,
             rkey,
             inline: header_len <= max_inline,
             signaled: false,
@@ -593,7 +736,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 local_addr: payload as u64,
                 length: nbytes,
                 lkey,
-                remote_addr: mailbox + std::mem::offset_of!(RingMailbox, data) as u64,
+                remote_addr: mailbox_data,
                 rkey,
                 inline: nbytes <= max_inline,
                 signaled: false,
@@ -635,13 +778,28 @@ impl<B: VerbsBackend> ProxyCore<B> {
         if pending != 0 {
             return Ok(false);
         }
+        // Confirm the descriptor serial with a second Acquire load after reading the body so
+        // any concurrent mailbox overwrite fails closed instead of forwarding a torn descriptor.
         let d = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*box_ptr).descriptor)) };
+        let serial_confirm = unsafe {
+            let serial_ptr = std::ptr::addr_of!((*box_ptr).descriptor.serial) as *const AtomicU64;
+            (*serial_ptr).load(Ordering::Acquire)
+        };
         let target = d.target as usize;
         let previous = d.previous as usize;
-        let region_bytes = self.region_bytes as u64;
         let flag_bytes = self.seq_abi.flag_bytes() as u64;
         let max_seq = self.seq_abi.max_seq();
-        if serial < seen
+        let data_range = self.range_kind(d.offset, d.nbytes);
+        let flag_range = if d.flag_offset != u64::MAX {
+            self.range_kind(d.flag_offset, flag_bytes)
+        } else {
+            None
+        };
+        let flag_invalid = d.flag_offset != u64::MAX
+            && (flag_range.is_none() || d.flag_value > max_seq);
+        if serial_confirm != serial
+            || d.serial != serial
+            || serial < seen
             || ((serial - 1) % (RING_WINDOW as u64)) != (slot as u64)
             || d.target >= self.world as u64
             || d.previous >= self.world as u64
@@ -650,11 +808,9 @@ impl<B: VerbsBackend> ProxyCore<B> {
             || target == self.rank
             || self.ring_distance(previous, target) != self.ring_distance(self.rank, target) + 1
             || d.nbytes > RING_CHUNK_BYTES as u64
-            || d.offset > region_bytes
-            || d.nbytes > region_bytes - d.offset
-            || (d.flag_offset != u64::MAX
-                && (d.flag_offset > region_bytes.saturating_sub(flag_bytes)
-                    || d.flag_value > max_seq))
+            || (d.nbytes == 0 && d.flag_offset == u64::MAX)
+            || data_range.is_none()
+            || flag_invalid
         {
             self.status.set_error(format!(
                 "invalid ring mailbox from origin {origin} rail {rail} slot {slot}"
@@ -671,7 +827,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             return Ok(true);
         }
         let data_ptr = unsafe { std::ptr::addr_of!((*box_ptr).data) as *const u8 };
-        let ring_lkey = self.hcas[h].ring_mr.expect("ring MR registered").1;
+        let ring_lkey = self.hcas[h].ring_mrs.as_ref().expect("ring MR registered").local.1;
         if next != target {
             self.ring_submit(origin, rail, slot, next, data_ptr, ring_lkey, &d)?;
             self.ring_pending[origin][rail][slot] = 2;
@@ -679,7 +835,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
         }
 
         let id = RING_COMPLETION | ((origin as u64) << 16) | ((slot as u64) << 8) | (rail as u64);
-        let rkey = self.peer_rkey[rail][target];
+        let data_rkey = self.remote_rkey_for(target, rail, data_range.expect("validated"));
         let qp = self.hcas[h].qp[target][0].expect("connected neighbor QP").0;
         let flag_val_u32 = d.flag_value as u32;
         let flag_val_u64 = d.flag_value;
@@ -687,25 +843,28 @@ impl<B: VerbsBackend> ProxyCore<B> {
             RoceSeqAbi::V14U32 => ((&flag_val_u32 as *const u32) as u64, 4u32),
             RoceSeqAbi::V15U64 => ((&flag_val_u64 as *const u64) as u64, 8u32),
         };
-        let res = if d.flag_offset != u64::MAX {
+        let res = if let Some(fr) = flag_range {
+            let flag_rkey = self.remote_rkey_for(target, rail, fr);
+            let flag_remote_addr = self.remote_addr(target, d.flag_offset);
             let mark = RdmaWriteOp {
                 wr_id: id,
                 local_addr: flag_local_addr,
                 length: flag_len,
                 lkey: 0,
-                remote_addr: self.peer_addr[target] + d.flag_offset,
-                rkey,
+                remote_addr: flag_remote_addr,
+                rkey: flag_rkey,
                 inline: true,
                 signaled: true,
             };
             if d.nbytes != 0 {
+                let data_remote_addr = self.remote_addr(target, d.offset);
                 let write = RdmaWriteOp {
                     wr_id: id,
                     local_addr: data_ptr as u64,
                     length: d.nbytes as u32,
                     lkey: ring_lkey,
-                    remote_addr: self.peer_addr[target] + d.offset,
-                    rkey,
+                    remote_addr: data_remote_addr,
+                    rkey: data_rkey,
                     inline: false,
                     signaled: false,
                 };
@@ -713,21 +872,20 @@ impl<B: VerbsBackend> ProxyCore<B> {
             } else {
                 self.backend.post_rdma_write_chain(qp, &[mark])
             }
-        } else if d.nbytes != 0 {
+        } else {
+            debug_assert!(d.nbytes != 0);
+            let data_remote_addr = self.remote_addr(target, d.offset);
             let write = RdmaWriteOp {
                 wr_id: id,
                 local_addr: data_ptr as u64,
                 length: d.nbytes as u32,
                 lkey: ring_lkey,
-                remote_addr: self.peer_addr[target] + d.offset,
-                rkey,
+                remote_addr: data_remote_addr,
+                rkey: data_rkey,
                 inline: false,
                 signaled: true,
             };
             self.backend.post_rdma_write_chain(qp, &[write])
-        } else {
-            self.status.set_error("empty ring write without a flag".into());
-            return Err(());
         };
         if let Err(rc) = res {
             self.set_errno_err("ring forward", rc);
@@ -853,7 +1011,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 previous: 0,
                 padding: [0; 72],
             };
-            let mr_lkey = self.hcas[h].mr_lkey;
+            let mr_lkey = self.hcas[h].region_mrs.local.1;
             let src_ptr = unsafe { send.add((stripe_offset + posted as u64) as usize) };
             self.ring_submit(self.rank, rail, slot, next, src_ptr, mr_lkey, &desc)?;
             posted += length;
@@ -908,22 +1066,24 @@ impl<B: VerbsBackend> ProxyCore<B> {
         seq: u64,
         with_flag: bool,
         flag_signaled: bool,
+        range: RemoteRange,
         op_name: &str,
     ) -> Result<(), ()> {
         let wr_id = (p as u64) | ((lane as u64) << 8);
-        let rkey = self.peer_rkey[k][p];
+        let rkey = self.remote_rkey_for(p, k, range);
         let seq_u32 = seq as u32;
         let seq_u64 = seq;
         let (flag_local_addr, flag_len) = match self.seq_abi {
             RoceSeqAbi::V14U32 => ((&seq_u32 as *const u32) as u64, 4u32),
             RoceSeqAbi::V15U64 => ((&seq_u64 as *const u64) as u64, 8u32),
         };
+        let flag_remote_addr = self.remote_addr(p, flag_off + (k as u64) * ROCE_FLAG_STRIDE);
         let flag_op = RdmaWriteOp {
             wr_id,
             local_addr: flag_local_addr,
             length: flag_len,
             lkey: 0,
-            remote_addr: self.peer_addr[p] + flag_off + (k as u64) * ROCE_FLAG_STRIDE,
+            remote_addr: flag_remote_addr,
             rkey,
             inline: true,
             signaled: flag_signaled,
@@ -935,7 +1095,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 wr_id,
                 local_addr: local_buf as u64,
                 length: bytes,
-                lkey: hca.mr_lkey,
+                lkey: hca.region_mrs.local.1,
                 remote_addr,
                 rkey,
                 inline: bytes <= hca.max_inline,
@@ -970,12 +1130,12 @@ impl<B: VerbsBackend> ProxyCore<B> {
         flag_off: u64,
         seq: u64,
         lane: usize,
+        range: RemoteRange,
     ) -> Result<(), ()> {
         if self.ring_relayed(p) {
             return self.ring_post(p, send, remote_off, packs, flag_off, seq);
         }
         let mut pack_offset = 0u32;
-        let remote = self.peer_addr[p];
         for k in 0..self.n_rail {
             let h = self.rail_hca[p][k];
             self.reserve(h, p, lane)?;
@@ -983,18 +1143,20 @@ impl<B: VerbsBackend> ProxyCore<B> {
             let stripe_bytes = stripe_packs * 16;
             let byte_offset = (pack_offset as u64) * 16;
             let local_buf = unsafe { send.add(byte_offset as usize) };
+            let remote_addr = self.remote_addr(p, remote_off + byte_offset);
             self.post_rail_wr(
                 h,
                 p,
                 k,
                 lane,
                 local_buf,
-                remote + remote_off + byte_offset,
+                remote_addr,
                 stripe_bytes,
                 flag_off,
                 seq,
                 true,
                 true,
+                range,
                 "ibv_post_send",
             )?;
             pack_offset += stripe_packs;
@@ -1050,8 +1212,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
         flag_off: u64,
         seq: u64,
         lane: usize,
+        range: RemoteRange,
     ) -> Result<(), ()> {
-        let remote = self.peer_addr[p];
         let mut stripe_bytes = [0u32; ROCE_MAX_RAILS];
         let mut byte_offset = [0u64; ROCE_MAX_RAILS];
         let mut posted = [0u32; ROCE_MAX_RAILS];
@@ -1081,18 +1243,20 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 let last = posted[k] + seg == stripe_bytes[k];
                 let seg_off = byte_offset[k] + posted[k] as u64;
                 let local_buf = unsafe { send.add(seg_off as usize) };
+                let remote_addr = self.remote_addr(p, remote_off + seg_off);
                 self.post_rail_wr(
                     h,
                     p,
                     k,
                     lane,
                     local_buf,
-                    remote + remote_off + seg_off,
+                    remote_addr,
                     seg,
                     flag_off,
                     seq,
                     last,
                     true,
+                    range,
                     "ibv_post_send(paced)",
                 )?;
                 posted[k] += seg;
@@ -1157,9 +1321,27 @@ impl<B: VerbsBackend> ProxyCore<B> {
                     continue;
                 }
                 if want_paced {
-                    self.post_striped_paced(p, send, remote_off, nbytes / 16, flag_off, seq, 0)?;
+                    self.post_striped_paced(
+                        p,
+                        send,
+                        remote_off,
+                        nbytes / 16,
+                        flag_off,
+                        seq,
+                        0,
+                        RemoteRange::Recv,
+                    )?;
                 } else {
-                    self.post_striped(p, send, remote_off, nbytes / 16, flag_off, seq, 0)?;
+                    self.post_striped(
+                        p,
+                        send,
+                        remote_off,
+                        nbytes / 16,
+                        flag_off,
+                        seq,
+                        0,
+                        RemoteRange::Recv,
+                    )?;
                 }
             }
         }
@@ -1178,7 +1360,6 @@ impl<B: VerbsBackend> ProxyCore<B> {
         seq: u64,
     ) -> Result<(), ()> {
         let mut pack_offset = 0u32;
-        let remote = self.peer_addr[p];
         for k in 0..self.n_rail {
             let h = self.rail_hca[p][k];
             self.reserve_limit(h, p, 0, RING2_MAX_OUTSTANDING)?;
@@ -1187,18 +1368,20 @@ impl<B: VerbsBackend> ProxyCore<B> {
             let byte_offset = (pack_offset as u64) * 16;
             let signaled = self.hcas[h].ring2_unsignaled[p] == 0;
             let local_buf = unsafe { send.add(byte_offset as usize) };
+            let remote_addr = self.remote_addr(p, remote_off + byte_offset);
             self.post_rail_wr(
                 h,
                 p,
                 k,
                 0,
                 local_buf,
-                remote + remote_off + byte_offset,
+                remote_addr,
                 stripe_bytes,
                 flag_off,
                 seq,
                 true,
                 signaled,
+                RemoteRange::Recv,
                 "ibv_post_send(ring2)",
             )?;
             self.hcas[h].ring2_needs_flush[p] = !signaled;
@@ -1292,9 +1475,27 @@ impl<B: VerbsBackend> ProxyCore<B> {
                         * ROCE_FLAG_STRIDE;
                 let src = unsafe { send.add((lo * 16) as usize) };
                 if want_paced {
-                    self.post_striped_paced(p, src, remote_off, (hi - lo) as u32, flag_off, seq, lane)?;
+                    self.post_striped_paced(
+                        p,
+                        src,
+                        remote_off,
+                        (hi - lo) as u32,
+                        flag_off,
+                        seq,
+                        lane,
+                        RemoteRange::Tail,
+                    )?;
                 } else {
-                    self.post_striped(p, src, remote_off, (hi - lo) as u32, flag_off, seq, lane)?;
+                    self.post_striped(
+                        p,
+                        src,
+                        remote_off,
+                        (hi - lo) as u32,
+                        flag_off,
+                        seq,
+                        lane,
+                        RemoteRange::Tail,
+                    )?;
                 }
             }
         }
@@ -1339,6 +1540,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             flag_off,
             seq,
             (chunk as usize) % self.n_lane,
+            RemoteRange::Tail,
         )?;
         self.status.relay_forwarded.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1360,13 +1562,14 @@ impl<B: VerbsBackend> ProxyCore<B> {
             }
             let h = self.rail_hca[p][0];
             self.reserve(h, p, 0)?;
+            let remote_addr = self.remote_addr(p, credit_off);
             let op = RdmaWriteOp {
                 wr_id: p as u64,
                 local_addr: credit_local_addr,
                 length: credit_len,
                 lkey: 0,
-                remote_addr: self.peer_addr[p] + credit_off,
-                rkey: self.peer_rkey[0][p],
+                remote_addr,
+                rkey: self.remote_rkey_for(p, 0, RemoteRange::Credit),
                 inline: true,
                 signaled: true,
             };
@@ -1566,6 +1769,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             flag_off,
             seq,
             (flag_idx as usize) % self.n_lane,
+            RemoteRange::Tail,
         )
     }
 
@@ -1825,9 +2029,19 @@ impl<B: VerbsBackend> ProxyCore<B> {
                                 flag_off,
                                 seq,
                                 lane,
+                                RemoteRange::Tail,
                             )?;
                         } else {
-                            self.post_striped(p, src, off, (hi - lo) as u32, flag_off, seq, lane)?;
+                            self.post_striped(
+                                p,
+                                src,
+                                off,
+                                (hi - lo) as u32,
+                                flag_off,
+                                seq,
+                                lane,
+                                RemoteRange::Tail,
+                            )?;
                         }
                     }
                 }
@@ -2351,6 +2565,9 @@ impl<B: VerbsBackend> RoceProxy<B> {
             peer_addr: [0; ROCE_MAX_PEERS],
             rail_hca: [[0; ROCE_MAX_RAILS]; ROCE_MAX_PEERS],
             peer_rkey: [[0; ROCE_MAX_PEERS]; ROCE_MAX_RAILS],
+            peer_credit_rkey: [[0; ROCE_MAX_PEERS]; ROCE_MAX_RAILS],
+            peer_tail_rkey: [[0; ROCE_MAX_PEERS]; ROCE_MAX_RAILS],
+            expected_peer_ipv4: [[None; ROCE_MAX_HCAS]; ROCE_MAX_PEERS],
             last_seq: 0,
             last_kind: KIND_ONESHOT,
             ring: None,
@@ -2373,33 +2590,100 @@ impl<B: VerbsBackend> RoceProxy<B> {
             idle_probe: None,
         });
 
+        let (credit_start, credit_end) = core.credit_range();
+        let credit_len = (credit_end - credit_start) as usize;
+        let tail_len = if core.tail_enabled() {
+            (core.layout_total_bytes - core.pipe_recv_off) as usize
+        } else {
+            0
+        };
+        let remote_rw = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+
         for h in 0..n_hca {
             let gid_u8 = gid_indices[h] as u8;
             let (handle, port) = core.backend.open_hca(hca_names[h], gid_u8)?;
-            let reg = match unsafe { core.backend.reg_mr(handle, region, region_bytes as usize) } {
-                Ok(reg) => reg,
+            // Register the full region for local DMA reads only; its rkey is discarded.
+            let local = match unsafe {
+                core.backend
+                    .reg_mr(handle, region, region_bytes as usize, IBV_ACCESS_LOCAL_WRITE)
+            } {
+                Ok(reg) => (reg.handle, reg.lkey),
                 Err(e) => {
                     core.backend.close_hca(handle);
-                    return Err(format!("ibv_reg_mr(pinned region): {e}"));
+                    return Err(format!("ibv_reg_mr(local region): {e}"));
                 }
+            };
+            // Register only remote-writable sub-ranges with IBV_ACCESS_REMOTE_WRITE.
+            let recv = match unsafe {
+                core.backend
+                    .reg_mr(handle, region, core.send_off as usize, remote_rw)
+            } {
+                Ok(reg) => (reg.handle, reg.rkey),
+                Err(e) => {
+                    core.backend.dereg_mr(handle, local.0);
+                    core.backend.close_hca(handle);
+                    return Err(format!("ibv_reg_mr(recv region): {e}"));
+                }
+            };
+            let credit = match unsafe {
+                core.backend.reg_mr(
+                    handle,
+                    region.add(credit_start as usize),
+                    credit_len,
+                    remote_rw,
+                )
+            } {
+                Ok(reg) => (reg.handle, reg.rkey),
+                Err(e) => {
+                    core.backend.dereg_mr(handle, recv.0);
+                    core.backend.dereg_mr(handle, local.0);
+                    core.backend.close_hca(handle);
+                    return Err(format!("ibv_reg_mr(credit region): {e}"));
+                }
+            };
+            let tail = if tail_len > 0 {
+                match unsafe {
+                    core.backend.reg_mr(
+                        handle,
+                        region.add(core.pipe_recv_off as usize),
+                        tail_len,
+                        remote_rw,
+                    )
+                } {
+                    Ok(reg) => Some((reg.handle, reg.rkey)),
+                    Err(e) => {
+                        core.backend.dereg_mr(handle, credit.0);
+                        core.backend.dereg_mr(handle, recv.0);
+                        core.backend.dereg_mr(handle, local.0);
+                        core.backend.close_hca(handle);
+                        return Err(format!("ibv_reg_mr(tail region): {e}"));
+                    }
+                }
+            } else {
+                None
+            };
+            let region_mrs = RegionMrs {
+                local,
+                recv,
+                credit,
+                tail,
             };
             let cqe = (ROCE_SEND_DEPTH as i32) * (ROCE_MAX_PEERS as i32) * (n_lane as i32);
             let cq = match core.backend.create_cq(handle, cqe) {
                 Ok(cq) => cq,
                 Err(e) => {
-                    core.backend.dereg_mr(handle, reg.handle);
+                    dereg_region_mrs(&core.backend, handle, region_mrs);
                     core.backend.close_hca(handle);
                     return Err(e);
                 }
             };
             let mut hca_state = HcaState {
                 handle,
-                mr: reg.handle,
-                mr_lkey: reg.lkey,
-                mr_rkey: reg.rkey,
-                ring_mr: None,
+                region_mrs,
+                ring_mrs: None,
                 cq,
                 qp: [[None; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
+                sq_psn: [[0; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
                 outstanding: [[0; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
                 ring2_unsignaled: [0; ROCE_MAX_PEERS],
                 ring2_needs_flush: [false; ROCE_MAX_PEERS],
@@ -2415,6 +2699,13 @@ impl<B: VerbsBackend> RoceProxy<B> {
                     continue;
                 }
                 for l in 0..n_lane {
+                    let psn = match random_psn() {
+                        Ok(psn) => psn,
+                        Err(e) => {
+                            qp_err = Some(e);
+                            break 'peers;
+                        }
+                    };
                     match core
                         .backend
                         .create_rc_qp_init(handle, cq, ROCE_SEND_DEPTH)
@@ -2431,6 +2722,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
                             }
                             hca_state.max_inline = hca_state.max_inline.min(created.max_inline);
                             hca_state.qp[p][l] = Some((created.handle, created.qp_num));
+                            hca_state.sq_psn[p][l] = psn;
                         }
                         Err(e) => {
                             qp_err = Some(e);
@@ -2486,24 +2778,45 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 );
             }
             let size = ring_bytes(c.world);
+            let remote_size = ring_outgoing_offset(c.world, 0);
             let buf = AlignedBuffer::alloc_zeroed_page_aligned(size)?;
             let ptr = buf.as_ptr();
+            let remote_rw = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
             for h in 0..c.n_hca {
                 let handle = c.hcas[h].handle;
-                let reg = match unsafe { c.backend.reg_mr(handle, ptr, size) } {
-                    Ok(reg) => reg,
+                let local = match unsafe {
+                    c.backend
+                        .reg_mr(handle, ptr, size, IBV_ACCESS_LOCAL_WRITE)
+                } {
+                    Ok(reg) => (reg.handle, reg.lkey),
                     Err(e) => {
-                        // Deregister already-registered HCAs while `buf` is still live.
                         for prev in 0..h {
-                            if let Some((mr, _, _)) = c.hcas[prev].ring_mr.take() {
-                                c.backend.dereg_mr(c.hcas[prev].handle, mr);
+                            if let Some(mrs) = c.hcas[prev].ring_mrs.take() {
+                                dereg_ring_mrs(&c.backend, c.hcas[prev].handle, mrs);
                             }
                         }
                         drop(buf);
                         return Err(format!("register ring mailboxes: {e}"));
                     }
                 };
-                c.hcas[h].ring_mr = Some((reg.handle, reg.lkey, reg.rkey));
+                // Expose only inbox + ack prefix to remote RDMA writes; exclude outgoing descriptors.
+                let remote = match unsafe {
+                    c.backend.reg_mr(handle, ptr, remote_size, remote_rw)
+                } {
+                    Ok(reg) => (reg.handle, reg.rkey),
+                    Err(e) => {
+                        c.backend.dereg_mr(handle, local.0);
+                        // Deregister already-registered HCAs while `buf` is still live.
+                        for prev in 0..h {
+                            if let Some(mrs) = c.hcas[prev].ring_mrs.take() {
+                                dereg_ring_mrs(&c.backend, c.hcas[prev].handle, mrs);
+                            }
+                        }
+                        drop(buf);
+                        return Err(format!("register ring mailboxes: {e}"));
+                    }
+                };
+                c.hcas[h].ring_mrs = Some(RingMrs { local, remote });
             }
             c.ring_open = open;
             c.ring = Some(buf);
@@ -2544,8 +2857,10 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 ..Default::default()
             };
             for h in 0..c.n_hca {
-                blob.rkey[h] = c.hcas[h].mr_rkey;
-                blob.ring_rkey[h] = c.hcas[h].ring_mr.map_or(0, |m| m.2);
+                blob.rkey[h] = c.hcas[h].region_mrs.recv.1;
+                blob.credit_rkey[h] = c.hcas[h].region_mrs.credit.1;
+                blob.tail_rkey[h] = c.hcas[h].region_mrs.tail.map_or(0, |m| m.1);
+                blob.ring_rkey[h] = c.hcas[h].ring_mrs.as_ref().map_or(0, |m| m.remote.1);
                 blob.lid[h] = c.hcas[h].lid;
                 blob.mtu[h] = c.hcas[h].mtu;
                 blob.gid[h] = c.hcas[h].gid;
@@ -2556,10 +2871,49 @@ impl<B: VerbsBackend> RoceProxy<B> {
                         } else {
                             c.hcas[h].qp[p][l].map_or(0, |q| q.1)
                         };
+                        blob.sq_psn[h][p][l] = if p == c.rank {
+                            0
+                        } else {
+                            c.hcas[h].sq_psn[p][l]
+                        };
                     }
                 }
             }
             Ok(blob.to_bytes())
+        })
+    }
+
+    /// Record each peer's expected per-device IPv4 addresses from fabric discovery so `connect`
+    /// verifies that every remote RoCEv2 GID is the matching IPv4-mapped address (`::ffff:a.b.c.d`).
+    pub fn set_expected_peer_ipv4s(
+        &self,
+        peer_ipv4s: &[Vec<Option<Ipv4Addr>>],
+    ) -> Result<(), String> {
+        self.with_idle_mut(|c| {
+            if c.started {
+                return Err("cannot set expected peer IPv4 addresses after start".into());
+            }
+            if peer_ipv4s.len() != c.world {
+                return Err(format!(
+                    "expected peer IPv4 table has {} ranks for world {}",
+                    peer_ipv4s.len(),
+                    c.world
+                ));
+            }
+            let mut table = [[None; ROCE_MAX_HCAS]; ROCE_MAX_PEERS];
+            for (p, devs) in peer_ipv4s.iter().enumerate() {
+                if devs.len() > MAX_DECODED_ENDPOINTS {
+                    return Err(format!(
+                        "rank {p} lists {} devices in expected IPv4 table; max is {MAX_DECODED_ENDPOINTS}",
+                        devs.len()
+                    ));
+                }
+                for (r, &ip) in devs.iter().take(ROCE_MAX_HCAS).enumerate() {
+                    table[p][r] = ip;
+                }
+            }
+            c.expected_peer_ipv4 = table;
+            Ok(())
         })
     }
 
@@ -2584,13 +2938,30 @@ impl<B: VerbsBackend> RoceProxy<B> {
             } else {
                 0
             };
+            let need_tail = c.tail_enabled();
             let mut all = Vec::with_capacity(c.world);
             for p in 0..c.world {
                 let start = p * ROCE_BLOB_BYTES;
                 let blob = RoceBlob::from_bytes(&blobs[start..start + ROCE_BLOB_BYTES])
                     .ok_or_else(|| "peer blob buffer too small".to_string())?;
+                if blob.region_addr == 0
+                    || blob.region_addr.checked_add(c.region_bytes as u64).is_none()
+                {
+                    return Err(format!(
+                        "rank {p} advertised invalid region_addr 0x{:x} for {} bytes",
+                        blob.region_addr, c.region_bytes
+                    ));
+                }
                 if (blob.ring_addr != 0) != c.ring.is_some() {
                     return Err("ranks disagree on experimental ring transport".into());
+                }
+                if c.ring.is_some()
+                    && blob.ring_addr.checked_add(expected_ring_bytes).is_none()
+                {
+                    return Err(format!(
+                        "rank {p} advertised invalid ring_addr 0x{:x} for {expected_ring_bytes} bytes",
+                        blob.ring_addr
+                    ));
                 }
                 if blob.lanes != c.n_lane as u32 {
                     return Err(format!(
@@ -2616,14 +2987,47 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 for k in 0..n_rail {
                     let h = routes[(p * n_rail + k) * 2];
                     let r = routes[(p * n_rail + k) * 2 + 1];
-                    if h < 0
-                        || (h as usize) >= c.n_hca
-                        || r < 0
-                        || (r as usize) >= ROCE_MAX_HCAS
-                        || all[p].mtu[r as usize] == 0
-                        || all[p].qp_num[r as usize][c.rank][0] == 0
-                    {
+                    if h < 0 || (h as usize) >= c.n_hca || r < 0 || (r as usize) >= ROCE_MAX_HCAS {
                         return Err(format!("invalid route to rank {p} rail {k}: {h} -> {r}"));
+                    }
+                    let ru = r as usize;
+                    if all[p].mtu[ru] == 0 {
+                        return Err(format!("invalid route to rank {p} rail {k}: {h} -> {r}"));
+                    }
+                    if all[p].rkey[ru] == 0
+                        || all[p].credit_rkey[ru] == 0
+                        || (need_tail && all[p].tail_rkey[ru] == 0)
+                        || (c.ring.is_some() && all[p].ring_rkey[ru] == 0)
+                    {
+                        return Err(format!(
+                            "rank {p} remote device {ru} advertised a zero rkey"
+                        ));
+                    }
+                    if all[p].gid[ru].iter().all(|&b| b == 0) {
+                        return Err(format!(
+                            "rank {p} remote device {ru} advertised an all-zero GID"
+                        ));
+                    }
+                    if let Some(expected_ip) = c.expected_peer_ipv4[p][ru] {
+                        let expected_gid = ipv4_mapped_gid(expected_ip);
+                        if all[p].gid[ru] != expected_gid {
+                            return Err(format!(
+                                "rank {p} remote device {ru} GID does not match discovered IPv4 {expected_ip}"
+                            ));
+                        }
+                    }
+                    for l in 0..c.n_lane {
+                        if all[p].qp_num[ru][c.rank][l] == 0 {
+                            return Err(format!(
+                                "invalid route to rank {p} rail {k} lane {l}: zero qp_num"
+                            ));
+                        }
+                        let peer_psn = all[p].sq_psn[ru][c.rank][l];
+                        if peer_psn == 0 || peer_psn > PSN_MASK {
+                            return Err(format!(
+                                "rank {p} rail {k} lane {l} advertised invalid PSN 0x{peer_psn:x}"
+                            ));
+                        }
                     }
                     for j in 0..k {
                         if c.rail_hca[p][j] == h as usize {
@@ -2667,6 +3071,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
                     let h = c.rail_hca[p][k];
                     let r = routes[(p * n_rail + k) * 2 + 1] as usize;
                     c.peer_rkey[k][p] = all[p].rkey[r];
+                    c.peer_credit_rkey[k][p] = all[p].credit_rkey[r];
+                    c.peer_tail_rkey[k][p] = all[p].tail_rkey[r];
                     c.ring_rkey[k][p] = all[p].ring_rkey[r];
                     for l in 0..c.n_lane {
                         let qp = c.hcas[h].qp[p][l].expect("initialized peer QP").0;
@@ -2677,6 +3083,8 @@ impl<B: VerbsBackend> RoceProxy<B> {
                             dgid: all[p].gid[r],
                             sgid_index: c.hcas[h].gid_index,
                             traffic_class: c.traffic_class,
+                            local_psn: c.hcas[h].sq_psn[p][l],
+                            remote_psn: all[p].sq_psn[r][c.rank][l],
                         };
                         c.backend.connect_rc_qp(qp, &params)?;
                     }
@@ -2864,12 +3272,13 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 if core.hcas[h].ring2_unsignaled[p] == 0 && !core.hcas[h].ring2_needs_flush[p] {
                     continue;
                 }
+                let remote_addr = core.remote_addr(p, core.recv_off);
                 let op = RdmaWriteOp {
                     wr_id: p as u64,
                     local_addr: 0,
                     length: 0,
                     lkey: 0,
-                    remote_addr: core.peer_addr[p] + core.ctrl_off,
+                    remote_addr,
                     rkey: core.peer_rkey[k][p],
                     inline: false,
                     signaled: true,

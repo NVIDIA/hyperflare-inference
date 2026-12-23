@@ -93,6 +93,15 @@ pub(crate) fn check_hello(
     {
         return Err("the manager returned an invalid pool name".into());
     }
+    if connected_with.is_some() && reply.shared_memory.is_some() {
+        return Err("the pool manager offered shared memory over a network connection".into());
+    }
+    if connected_with.is_none()
+        && let Some(shm) = &reply.shared_memory
+    {
+        let _ = super::shm::validate_shm_path_syntax(&shm.arena_path)?;
+        let _ = super::shm::validate_shm_path_syntax(&shm.staging_path)?;
+    }
     super::limits::validate(reply.limits)?;
     Ok(())
 }
@@ -1063,6 +1072,35 @@ mod tests {
             hello.encryption = mode;
             assert!(check_hello(&hello, None).is_err());
         }
+    }
+
+    #[test]
+    fn tcp_clients_reject_shared_memory_while_unix_accepts_validated_paths() {
+        let mut hello = reply(
+            wire::HelloStatus::HelloOk,
+            PROTOCOL,
+            wire::Encryption::Plaintext,
+        );
+        hello.shared_memory = Some(wire::SharedMemory {
+            arena_path: "/dev/shm/selene/pool-a/arena".into(),
+            arena_bytes: 4096,
+            staging_path: "/dev/shm/selene/pool-a/staging".into(),
+            staging_bytes: 4096,
+            regions_generation: 1,
+        });
+        assert!(check_hello(&hello, Some(wire::Encryption::Plaintext)).is_err());
+        hello.encryption = wire::Encryption::Tls as i32;
+        assert!(check_hello(&hello, Some(wire::Encryption::Tls)).is_err());
+        assert!(check_hello(&hello, None).is_ok());
+
+        hello.shared_memory = Some(wire::SharedMemory {
+            arena_path: "/etc/passwd".into(),
+            arena_bytes: 4096,
+            staging_path: "/dev/shm/selene/pool-a/staging".into(),
+            staging_bytes: 4096,
+            regions_generation: 1,
+        });
+        assert!(check_hello(&hello, None).is_err());
     }
 
     #[test]

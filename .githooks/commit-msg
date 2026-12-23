@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Require a design acknowledgment matching the staged review checklist."""
+"""Enforce personal agent design-review attestation trailers and commit structure."""
 
 import hashlib
 from pathlib import Path
@@ -12,17 +12,230 @@ import sys
 
 
 REVIEW_DOCUMENT = "docs/design-review.md"
-TRAILER = "Design-Signed-Off-By"
+SIGN_OFF_TRAILER = "Design-Signed-Off-By"
+ATTESTATION_TRAILER = "Audit-Attestation"
+ATTESTATION_SUFFIX = (
+    ", the agent performing this commit, attest that all project design "
+    "guidelines have been personally reviewed by me, and this commit audited "
+    "for compliance at the most recent version just prior to committing."
+)
+
+FOUR_PART_SPECS = (
+    ("Why", re.compile(r"^Why:(.*)$")),
+    ("What changed", re.compile(r"^What changed:(.*)$")),
+    (
+        "Claimed benefit/result",
+        re.compile(r"^Claimed (?:benefit|result|benefit and result):(.*)$"),
+    ),
+    (
+        "Evidence and limitations",
+        re.compile(r"^Evidence(?: and limitations)?:(.*)$"),
+    ),
+)
+
+KNOWN_HARNESSES = {
+    "antigravity",
+    "claude code",
+    "codex",
+    "openai codex",
+    "cursor",
+    "windsurf",
+    "aider",
+    "cline",
+    "copilot",
+    "github copilot",
+    "roo",
+    "roo code",
+    "kiro",
+    "devin",
+    "goose",
+    "gemini cli",
+    "opencode",
+}
+
+BARE_MODEL_FAMILIES = {
+    "gemini",
+    "claude",
+    "gpt",
+    "openai",
+    "anthropic",
+    "google",
+    "meta",
+    "llama",
+    "mistral",
+    "deepseek",
+    "qwen",
+    "llm",
+    "ai",
+    "agent",
+    "model",
+    "unknown",
+    "assistant",
+    "bot",
+}
+
+DELEGATION_PHRASE_RE = re.compile(
+    r"\b(?:for|on behalf of|approved by|authorized by|via|human|reviewed with)\b",
+    re.IGNORECASE,
+)
+
+GENERIC_EMAIL_LOCALS = {
+    "root",
+    "admin",
+    "user",
+    "dev",
+    "test",
+    "noreply",
+    "info",
+    "mail",
+    "git",
+}
 
 
 def reject(reason):
     print(f"Design review: {reason}", file=sys.stderr)
     print(
-        f"Read {REVIEW_DOCUMENT}, follow its commit self-review instructions, "
-        "and review the staged diff before retrying.",
+        f"Read {REVIEW_DOCUMENT}, personally audit the full staged diff against "
+        "all project design guidelines, and retry. Applying Audit-Attestation or "
+        "Design-Signed-Off-By without performing the audit is fraud.",
         file=sys.stderr,
     )
     return 1
+
+
+def git_output(*args, input_bytes=None):
+    return subprocess.check_output(
+        ["git", *args],
+        input=input_bytes,
+        stderr=subprocess.PIPE,
+    )
+
+
+def git_config_get(key):
+    result = subprocess.run(
+        ["git", "config", "--get", key],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def strip_commit_comments(raw_bytes):
+    text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    comment_char = git_config_get("core.commentChar")
+    if not comment_char or comment_char == "auto":
+        comment_char = "#"
+    scissor = f"{comment_char} ------------------------ >8 ------------------------"
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line == scissor:
+            text = "\n".join(lines[:idx]) + "\n"
+            break
+    cleaned = git_output(
+        "stripspace", "--strip-comments", input_bytes=text.encode("utf-8")
+    )
+    return cleaned.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def split_body_and_trailer_block(cleaned_text):
+    lines = cleaned_text.rstrip("\n").splitlines()
+    if not lines:
+        return [], []
+    last_blank = -1
+    for idx in range(len(lines) - 1, -1, -1):
+        if not lines[idx].strip():
+            last_blank = idx
+            break
+    if last_blank == -1:
+        return lines, []
+    return lines[:last_blank], lines[last_blank + 1 :]
+
+
+def validate_four_part_body(body_lines):
+    matches = []
+    search_start = 0
+    for label, pattern in FOUR_PART_SPECS:
+        found = None
+        for idx in range(search_start, len(body_lines)):
+            m = pattern.match(body_lines[idx].strip())
+            if m:
+                found = (idx, label, m.group(1).strip())
+                search_start = idx + 1
+                break
+        if found is None:
+            return (
+                f"commit body must include ordered four-part sections "
+                f"(missing or out-of-order '{label}:')."
+            )
+        matches.append(found)
+
+    for pos, (line_idx, label, inline_text) in enumerate(matches):
+        next_idx = matches[pos + 1][0] if pos + 1 < len(matches) else len(body_lines)
+        section_content = [inline_text] if inline_text else []
+        for body_idx in range(line_idx + 1, next_idx):
+            stripped = body_lines[body_idx].strip()
+            if stripped:
+                section_content.append(stripped)
+        if not section_content:
+            return f"commit body section '{label}:' must not be empty."
+
+    return None
+
+
+def validate_agent_identity(harness, model):
+    harness_clean = harness.strip()
+    model_clean = model.strip()
+    if not harness_clean or not model_clean:
+        return "Design-Signed-Off-By must specify 'agent: <Harness> (<Specific Model>)'."
+
+    combined = f"{harness_clean} ({model_clean})"
+    if any(ch in combined for ch in "<>@"):
+        return (
+            "Design-Signed-Off-By must be an agent identity only and must not "
+            "contain human emails or angle-bracket handles."
+        )
+    if DELEGATION_PHRASE_RE.search(harness_clean) or DELEGATION_PHRASE_RE.search(
+        model_clean
+    ):
+        return (
+            "Design-Signed-Off-By cannot reference a human or delegated approval; "
+            "sign strictly as 'agent: <Harness> (<Specific Model>)'."
+        )
+
+    model_lower = model_clean.lower()
+    if model_lower in KNOWN_HARNESSES:
+        return (
+            "Design-Signed-Off-By must put the harness outside parentheses and the "
+            "specific model inside parentheses (not a harness name inside parentheses)."
+        )
+    if model_lower in BARE_MODEL_FAMILIES:
+        return (
+            "Design-Signed-Off-By must specify the concrete model version/variant "
+            "(for example 'Gemini 4 Neon' or 'Claude Opus 4.6'), not a bare family name."
+        )
+
+    git_user_name = git_config_get("user.name").strip().lower()
+    if len(git_user_name) >= 3 and (
+        git_user_name in harness_clean.lower() or git_user_name in model_lower
+    ):
+        return (
+            "Design-Signed-Off-By must identify the committing agent, never the "
+            "human Git author (human approval is never transferable to an agent)."
+        )
+
+    git_user_email = git_config_get("user.email").strip().lower()
+    email_local = git_user_email.partition("@")[0]
+    if len(email_local) >= 4 and email_local not in GENERIC_EMAIL_LOCALS:
+        if email_local in harness_clean.lower() or email_local in model_lower:
+            return (
+                "Design-Signed-Off-By must identify the committing agent, never the "
+                "human Git email or handle."
+            )
+
+    return None
 
 
 def main():
@@ -30,37 +243,96 @@ def main():
         return reject("commit-msg requires a commit message file.")
 
     try:
-        document = subprocess.check_output(
-            ["git", "show", f":{REVIEW_DOCUMENT}"], stderr=subprocess.PIPE
-        )
+        document = git_output("show", f":{REVIEW_DOCUMENT}")
     except subprocess.CalledProcessError:
-        return reject(f"cannot read the staged {REVIEW_DOCUMENT}; stage it before committing.")
+        return reject(
+            f"cannot read the staged {REVIEW_DOCUMENT}; stage it before committing."
+        )
     except OSError:
         return reject("cannot run Git to read the staged checklist.")
 
     try:
-        trailers = subprocess.check_output(
-            ["git", "interpret-trailers", "--parse"],
-            input=Path(sys.argv[1]).read_bytes(),
-            stderr=subprocess.PIPE,
+        tree_oid = git_output("write-tree").decode("utf-8", errors="replace").strip()
+    except (OSError, subprocess.CalledProcessError):
+        return reject("cannot compute staged tree OID with git write-tree.")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", tree_oid):
+        return reject("unexpected staged tree OID from git write-tree.")
+
+    try:
+        raw_message = Path(sys.argv[1]).read_bytes()
+        cleaned_message = strip_commit_comments(raw_message)
+        trailers = git_output(
+            "interpret-trailers", "--parse", input_bytes=cleaned_message.encode("utf-8")
         ).decode("utf-8", errors="replace")
     except (OSError, subprocess.CalledProcessError):
         return reject("cannot read or parse the commit message.")
 
-    acknowledgments = []
-    for line in trailers.splitlines():
+    sign_offs = []
+    attestations = []
+    trailer_positions = []
+    for idx, line in enumerate(trailers.splitlines()):
         key, separator, value = line.partition(":")
-        if separator and key == TRAILER:
-            acknowledgments.append(value.strip())
+        if not separator:
+            continue
+        if key == SIGN_OFF_TRAILER:
+            sign_offs.append(value.strip())
+            trailer_positions.append((SIGN_OFF_TRAILER, idx))
+        elif key == ATTESTATION_TRAILER:
+            attestations.append(value.strip())
+            trailer_positions.append((ATTESTATION_TRAILER, idx))
 
-    if len(acknowledgments) != 1:
-        return reject("missing or duplicate design acknowledgment in the final trailer block.")
+    if len(attestations) != 1:
+        return reject(
+            "missing or duplicate Audit-Attestation trailer in the final trailer block."
+        )
+    if len(sign_offs) != 1:
+        return reject(
+            "missing or duplicate Design-Signed-Off-By trailer in the final trailer block."
+        )
 
-    match = re.fullmatch(r"([^;\r\n]+); design-review=([0-9a-f]{4})", acknowledgments[0])
-    if match is None or not match[1].strip():
-        return reject("malformed design acknowledgment.")
-    if match[2] != hashlib.sha256(document).hexdigest()[:4]:
-        return reject("design acknowledgment does not match the staged checklist.")
+    att_pos = next(pos for k, pos in trailer_positions if k == ATTESTATION_TRAILER)
+    sign_pos = next(pos for k, pos in trailer_positions if k == SIGN_OFF_TRAILER)
+    if att_pos > sign_pos:
+        return reject(
+            "Audit-Attestation trailer must precede Design-Signed-Off-By in the final trailer block."
+        )
+
+    match = re.fullmatch(
+        r"agent: ([^;<>\r\n@()]+) \(([^;<>\r\n@()]+)\); design-review=([0-9a-f]{4}); tree=([0-9a-f]{4})",
+        sign_offs[0],
+    )
+    if match is None:
+        return reject(
+            "malformed Design-Signed-Off-By trailer; expected "
+            "'agent: <Harness> (<Specific Model>); design-review=<4-hex>; tree=<4-hex>'."
+        )
+
+    harness, model, checklist_digest, tree_digest = match.groups()
+    identity_error = validate_agent_identity(harness, model)
+    if identity_error is not None:
+        return reject(identity_error)
+
+    expected_attestation = f"I, {harness} ({model}){ATTESTATION_SUFFIX}"
+    if attestations[0] != expected_attestation:
+        return reject(
+            "Audit-Attestation trailer must match the exact phrasing in "
+            "docs/design-review.md and name the exact same '<Harness> (<Specific Model>)' "
+            "as Design-Signed-Off-By."
+        )
+
+    expected_checklist_digest = hashlib.sha256(document).hexdigest()[:4]
+    if checklist_digest != expected_checklist_digest:
+        return reject("design-review digest does not match the staged checklist.")
+
+    expected_tree_digest = tree_oid[:4]
+    if tree_digest != expected_tree_digest:
+        return reject("staged tree digest does not match the currently staged files.")
+
+    body_lines, _ = split_body_and_trailer_block(cleaned_message)
+    body_error = validate_four_part_body(body_lines)
+    if body_error is not None:
+        return reject(body_error)
+
     return 0
 
 

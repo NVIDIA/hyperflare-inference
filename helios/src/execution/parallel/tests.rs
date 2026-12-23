@@ -121,6 +121,8 @@ fn assert_blocking(channel: &Channel) {
     let fd = match &channel.stream {
         RankStream::Unix(stream) => stream.as_raw_fd(),
         RankStream::Tcp(stream) => stream.as_raw_fd(),
+        #[cfg(feature = "runtime-core")]
+        RankStream::TcpEncrypted(stream, _) => stream.as_raw_fd(),
     };
     // SAFETY: F_GETFL reads flags from the live socket without retaining its descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -229,6 +231,8 @@ fn channel_clears_read_timeout_and_blocking_wait_fails_closed_on_native_timeout(
             #[cfg(unix)]
             RankStream::Unix(s) => s.read_timeout().unwrap(),
             RankStream::Tcp(s) => s.read_timeout().unwrap(),
+            #[cfg(feature = "runtime-core")]
+            RankStream::TcpEncrypted(s, _) => s.read_timeout().unwrap(),
         };
         assert_eq!(current_timeout, None);
 
@@ -263,6 +267,8 @@ fn rank_receive_expired_deadline_only_consumes_complete_buffered_frames() {
                 #[cfg(unix)]
                 RankStream::Unix(s) => s.read_timeout().unwrap(),
                 RankStream::Tcp(s) => s.read_timeout().unwrap(),
+                #[cfg(feature = "runtime-core")]
+                RankStream::TcpEncrypted(s, _) => s.read_timeout().unwrap(),
             };
             // One write: two complete frames followed by a payload missing its last byte.
             peer.write_all(&[READY, 0, 0, 0, 0, COMMIT, 1, 0, 0, 0, 42, COMPLETE, 1, 0, 0, 0]).unwrap();
@@ -351,7 +357,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 13);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 14);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -1189,6 +1195,196 @@ fn speculative_agreement_applies_to_speculative_and_speculative_mixed_graphs() {
     assert!(uses_speculative_agreement(&manifest.graphs[0]));
 }
 
+#[cfg(feature = "runtime-core")]
+fn encrypted_test_pair(token: [u8; 32]) -> (RankStream, RankStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client_tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut server_tcp, _) = listener.accept().unwrap();
+    let root_thread = std::thread::spawn(move || {
+        let (_, cipher) = crate::execution::authenticate_root(
+            &mut server_tcp,
+            &token,
+            2,
+            Duration::from_secs(5),
+            false,
+        )
+        .unwrap();
+        RankStream::from_tcp_encrypted(server_tcp, cipher).unwrap()
+    });
+    let peer_cipher = crate::execution::authenticate_peer(
+        &mut client_tcp,
+        &token,
+        1,
+        2,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let root_stream = root_thread.join().unwrap();
+    let peer_stream = RankStream::from_tcp_encrypted(client_tcp, peer_cipher).unwrap();
+    (root_stream, peer_stream)
+}
+
+#[cfg(feature = "runtime-core")]
+#[test]
+fn encrypted_channel_exchanges_frames_handles_failed_and_rejects_plaintext() {
+    let token = [0x5au8; 32];
+    let (root_stream, peer_stream) = encrypted_test_pair(token);
+
+    let mut sender = Channel::new(root_stream).unwrap();
+    let mut receiver = Channel::new(peer_stream).unwrap();
+
+    for (tag, body) in [
+        (READY, b"hello".as_slice()),
+        (COMMIT, b"commit-payload".as_slice()),
+        (PREPARE, b"".as_slice()),
+    ] {
+        sender.send(tag, body).unwrap();
+        assert_eq!(receiver.wait(false).unwrap(), (tag, body.to_vec()));
+    }
+
+    // Encrypted FAILED frames surface as peer failure errors.
+    sender.send(FAILED, b"boom").unwrap();
+    let err = receiver.wait(false).unwrap_err().to_string();
+    assert!(err.contains("boom"), "{err}");
+
+    // Plaintext frames on an authenticated channel are rejected immediately.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client_tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut server_tcp, _) = listener.accept().unwrap();
+    let mut raw_writer = server_tcp.try_clone().unwrap();
+    let root_thread = std::thread::spawn(move || {
+        let (_, cipher) = crate::execution::authenticate_root(
+            &mut server_tcp,
+            &token,
+            2,
+            Duration::from_secs(5),
+            false,
+        )
+        .unwrap();
+        RankStream::from_tcp_encrypted(server_tcp, cipher).unwrap()
+    });
+    let peer_cipher = crate::execution::authenticate_peer(
+        &mut client_tcp,
+        &token,
+        1,
+        2,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let _root_stream = root_thread.join().unwrap();
+    let mut receiver =
+        Channel::new(RankStream::from_tcp_encrypted(client_tcp, peer_cipher).unwrap()).unwrap();
+    raw_writer.write_all(&[READY, 1, 0, 0, 0, 7]).unwrap();
+    let err = receiver.wait(false).unwrap_err().to_string();
+    assert!(err.contains("unencrypted"), "{err}");
+}
+
+#[cfg(feature = "runtime-core")]
+#[test]
+fn encrypted_channel_nonblocking_fragmented_poll_max_packet_and_write_corrupted_latch() {
+    let token = [0x6bu8; 32];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client_tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut server_tcp, _) = listener.accept().unwrap();
+    let mut raw_writer = server_tcp.try_clone().unwrap();
+    let root_thread = std::thread::spawn(move || {
+        let (_, cipher) = crate::execution::authenticate_root(
+            &mut server_tcp,
+            &token,
+            2,
+            Duration::from_secs(5),
+            false,
+        )
+        .unwrap();
+        (server_tcp, cipher)
+    });
+    let peer_cipher = crate::execution::authenticate_peer(
+        &mut client_tcp,
+        &token,
+        1,
+        2,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let (_server_tcp, mut root_cipher) = root_thread.join().unwrap();
+    let mut receiver =
+        Channel::new(RankStream::from_tcp_encrypted(client_tcp, peer_cipher).unwrap()).unwrap();
+    receiver.nonblocking(true).unwrap();
+
+    // Fragmented delivery across multiple writes: poll returns Ok(None) and
+    // has_complete_buffered_packet remains false until the full ciphertext arrives.
+    let mut plain = vec![COMMIT];
+    plain.extend_from_slice(b"fragmented-encrypted-body");
+    let sealed = root_cipher.seal(&plain).unwrap();
+    let mut wire = Vec::with_capacity(5 + sealed.len());
+    wire.push(0xff);
+    wire.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&sealed);
+
+    assert_eq!(receiver.poll().unwrap(), None);
+    assert!(!receiver.has_complete_buffered_packet());
+
+    raw_writer.write_all(&wire[..3]).unwrap();
+    raw_writer.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(receiver.poll().unwrap(), None);
+    assert!(!receiver.has_complete_buffered_packet());
+
+    raw_writer.write_all(&wire[3..12]).unwrap();
+    raw_writer.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(receiver.poll().unwrap(), None);
+    assert!(!receiver.has_complete_buffered_packet());
+
+    raw_writer.write_all(&wire[12..]).unwrap();
+    raw_writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let packet = loop {
+        if let Some(pkt) = receiver.poll().unwrap() {
+            break pkt;
+        }
+        assert!(Instant::now() < deadline, "timed out reading fragmented packet");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(packet, (COMMIT, b"fragmented-encrypted-body".to_vec()));
+
+    // Oversized encrypted wire length (exceeding MAX_PACKET + 1 + TAG_LEN) is flagged as
+    // complete immediately and rejected by poll without waiting for payload bytes.
+    let mut bad_header = [0u8; 5];
+    bad_header[0] = 0xff;
+    let over_limit = (64 * 1024 * 1024 + 1 + crate::execution::RankCipher::TAG_LEN + 1) as u32;
+    bad_header[1..].copy_from_slice(&over_limit.to_le_bytes());
+    raw_writer.write_all(&bad_header).unwrap();
+    raw_writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let err = loop {
+        match receiver.poll() {
+            Ok(None) => {
+                assert!(Instant::now() < deadline, "timed out waiting for oversized header");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => break err.to_string(),
+            Ok(Some(_)) => panic!("oversized header must fail"),
+        }
+    };
+    assert!(err.contains("oversized"), "{err}");
+
+    // Any post-seal encrypted send failure latches write_corrupted so subsequent sends fail closed.
+    let (root_stream, peer_stream) = encrypted_test_pair(token);
+    let mut sender = Channel::new(root_stream).unwrap();
+    drop(peer_stream);
+    let mut failed = false;
+    for _ in 0..32 {
+        if sender.send(READY, &[0x55u8; 1024]).is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "sending to a closed peer must eventually fail");
+    let latched = sender.send(FAILED, b"after-error").unwrap_err().to_string();
+    assert!(latched.contains("unusable after partial write"), "{latched}");
+}
+
 mod coordinator_tests {
     use super::*;
     use crate::execution::watchdog::WedgeReason;
@@ -1257,6 +1453,8 @@ mod coordinator_tests {
         needs_rollover: Arc<AtomicBool>,
         on_pause: Option<RolloverHook>,
         on_reset: Option<RolloverHook>,
+        fail_wake_tuning: Option<(usize, bool)>,
+        tuning_undrained: bool,
         closed: bool,
     }
 
@@ -1280,6 +1478,8 @@ mod coordinator_tests {
                     needs_rollover: Arc::new(AtomicBool::new(false)),
                     on_pause: None,
                     on_reset: None,
+                    fail_wake_tuning: None,
+                    tuning_undrained: false,
                     closed: false,
                 },
                 trace,
@@ -1447,6 +1647,20 @@ mod coordinator_tests {
             }
             Ok(Some(ok_completion(&self.manifest, fence, graph)))
         }
+        fn replay_wake_tuning_graph(&mut self, index: usize, _deadline: Instant) -> Result<()> {
+            if let Some((fail_idx, undrained)) = self.fail_wake_tuning
+                && fail_idx == index
+            {
+                if undrained {
+                    self.tuning_undrained = true;
+                }
+                return Err(invalid(format!("fake wake tuning failure on graph {index}")));
+            }
+            Ok(())
+        }
+        fn has_undrained_tuning(&self) -> bool {
+            self.tuning_undrained
+        }
         fn close(&mut self) -> Shutdown {
             self.closed = true;
             self.trace.closed.store(true, Ordering::Release);
@@ -1596,10 +1810,20 @@ mod coordinator_tests {
     }
 
     fn spawn_peer<E: ParallelRankEngine + Send + 'static>(
+        engine: E,
+        socket: RankStream,
+        watchdog_state: Arc<WatchdogState>,
+        timeout: Duration,
+    ) -> std::thread::JoinHandle<Shutdown> {
+        spawn_peer_with_sleep(engine, socket, watchdog_state, timeout, None)
+    }
+
+    fn spawn_peer_with_sleep<E: ParallelRankEngine + Send + 'static>(
         mut engine: E,
         socket: RankStream,
         watchdog_state: Arc<WatchdogState>,
         timeout: Duration,
+        sleep_controller: Option<Arc<dyn crate::execution::SleepController>>,
     ) -> std::thread::JoinHandle<Shutdown> {
         std::thread::spawn(move || {
             let mut channel = Channel::new(socket).unwrap();
@@ -1610,7 +1834,7 @@ mod coordinator_tests {
                 &mut leases,
                 &watchdog_state,
                 timeout,
-                None,
+                sleep_controller.as_ref(),
             );
             if let Err(error) = &result {
                 watchdog_state.begin_close();
@@ -1642,6 +1866,64 @@ mod coordinator_tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn parallel_coordinator_runs_steps_over_encrypted_rank_streams_with_commit_barrier() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let commit_barrier = Arc::new(Barrier::new(2));
+
+        let (mut local, local_trace) =
+            FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let b0 = Arc::clone(&commit_barrier);
+        local.on_submit = Some(Box::new(move |_fence, _graph| {
+            b0.wait();
+            Ok(())
+        }));
+
+        let (mut peer1, peer1_trace) =
+            FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let b1 = Arc::clone(&commit_barrier);
+        peer1.on_submit = Some(Box::new(move |_fence, _graph| {
+            b1.wait();
+            Ok(())
+        }));
+
+        let (root_stream, peer_stream) = encrypted_test_pair([0x33u8; 32]);
+        assert!(root_stream.is_encrypted());
+        assert!(peer_stream.is_encrypted());
+        let peer_handle = spawn_peer(
+            peer1,
+            peer_stream,
+            Arc::new(WatchdogState::new()),
+            Duration::from_secs(5),
+        );
+        let mut coord = test_coordinator(local, [root_stream]);
+        let upload_bytes = [0x11u8; 16];
+        let uploads = [Upload {
+            buffer: manifest.buffers[0].name.as_str(),
+            offset: 0,
+            bytes: &upload_bytes,
+        }];
+        let fence = coord
+            .submit(0, &uploads, false)
+            .unwrap()
+            .expect("first encrypted step must submit");
+        release.store(fence.0, Ordering::Release);
+        let completion = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(completion.fence, fence);
+        assert_eq!(*local_trace.submitted.lock().unwrap(), vec![fence]);
+        assert_eq!(*peer1_trace.submitted.lock().unwrap(), vec![fence]);
+
+        let shutdown = coord.close();
+        assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+        let peer_shutdown = peer_handle.join().unwrap();
+        assert!(
+            peer_shutdown.drained && peer_shutdown.error.is_none(),
+            "{peer_shutdown:?}"
+        );
     }
 
     #[test]
@@ -2859,6 +3141,11 @@ mod coordinator_tests {
             peer_mig_state: [usize; 2],      // 0=None, 1=InFlight, 2=RepliedOk, 3=RepliedDrainedErr, 4=RepliedUndrainedErr
             peer_mig_reply: [usize; 2],      // 0=None, 1=Ok, 2=DrainedErr, 3=UndrainedErr
             peer_latched_undrained: [bool; 2],
+            sleep_cycle: usize,              // 0..=1
+            sleep_state: usize,              // 0=Awake, 1=Sleeping, 2=WakeTuning
+            tune_next: usize,                // 0..=2
+            peer_wake_tune_state: [usize; 2], // 0=Closed, 1=Ready, 2=Active
+            peer_undrained_tuning: [bool; 2],
         }
 
         impl ModelSnapshot {
@@ -2883,10 +3170,15 @@ mod coordinator_tests {
                     peer_mig_state: [0; 2],
                     peer_mig_reply: [0; 2],
                     peer_latched_undrained: [false; 2],
+                    sleep_cycle: 0,
+                    sleep_state: 0,
+                    tune_next: 0,
+                    peer_wake_tune_state: [0; 2],
+                    peer_undrained_tuning: [false; 2],
                 }
             }
 
-            fn proj(&self) -> [usize; 25] {
+            fn proj(&self) -> [usize; 31] {
                 let b = |v: bool| usize::from(v);
                 let pb = |f: [bool; 2]| b(f[0]) + 2 * b(f[1]);
                 [
@@ -2915,6 +3207,12 @@ mod coordinator_tests {
                     self.peer_mig_reply[0],
                     self.peer_mig_reply[1],
                     pb(self.peer_latched_undrained),
+                    self.sleep_cycle,
+                    self.sleep_state,
+                    self.tune_next,
+                    self.peer_wake_tune_state[0],
+                    self.peer_wake_tune_state[1],
+                    pb(self.peer_undrained_tuning),
                 ]
             }
         }
@@ -3319,6 +3617,302 @@ mod coordinator_tests {
                 });
                 emit(&mut st, [20, p, 0], &|s| s.peer_phase[p] = 3);
                 emit(&mut st, [21, p, 0], &|s| s.peer_mig_reply[p] = 0);
+                emit(&mut st, [22, p, 0], &|s| s.drain_acked[p] = true);
+            }
+            emit(&mut st, [23, 0, 0], &|s| s.coord_phase = 3);
+        }
+
+        // Helper sleep controller + 2-tuning-graph async_transfers manifest for Traces 5-7.
+        struct ModelPeerSleep {
+            fail_sleep: AtomicBool,
+            status: Mutex<crate::execution::SleepStatus>,
+        }
+        impl crate::execution::SleepController for ModelPeerSleep {
+            fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep(&self, level: crate::execution::SleepLevel) -> Result<crate::execution::SleepOutcome> {
+                if self.fail_sleep.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        crate::AdmissionError::Capacity,
+                        "simulated peer sleep OOM",
+                    ));
+                }
+                let mut s = self.status.lock().unwrap();
+                s.is_sleeping = true;
+                s.level = Some(level.as_u8());
+                Ok(crate::execution::SleepOutcome {
+                    level: level.as_u8(),
+                    ..Default::default()
+                })
+            }
+            fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+                *self.status.lock().unwrap() = crate::execution::SleepStatus::default();
+                Ok(crate::execution::WakeOutcome { restored_bytes: 0 })
+            }
+            fn status(&self) -> crate::execution::SleepStatus {
+                *self.status.lock().unwrap()
+            }
+            fn defers_wake_tuning(&self) -> bool {
+                true
+            }
+        }
+
+        let make_async_tuning_manifest = || {
+            let mut m = crate::execution::tests::tuning_manifest();
+            m.graphs[0].kind = crate::execution::GraphKind::Decode;
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "choice2".into(),
+                dtype: Dtype::Int32,
+                shape: vec![1],
+                strides: vec![1],
+                nbytes: 4,
+                address: 0x3_2000,
+            });
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "tuning_status2".into(),
+                dtype: Dtype::Int32,
+                shape: vec![1],
+                strides: vec![1],
+                nbytes: 4,
+                address: 0x3_3000,
+            });
+            m.tuning_graphs.push(crate::execution::TuningGraphDescriptor {
+                name: "select_2".into(),
+                handle: 0x9_1000,
+                outputs: vec!["choice2".into()],
+                status_buffer: "tuning_status2".into(),
+                completed: false,
+            });
+            m.graphs[0].tuned_bindings.push(crate::execution::TunedBinding {
+                buffer: "choice2".into(),
+                tuning_graph: "select_2".into(),
+            });
+            m.async_transfers = Some(crate::execution::AsyncTransferHealth::new(Arc::new(|| Ok(()))));
+            m.validate().unwrap();
+            m
+        };
+
+        // Trace 5: 3-rank SLEEP -> WAKE -> TUNE(1) -> TUNE(2) -> PREPARE/COMMIT/COMPLETE/RETIRE -> DRAIN/CLOSE.
+        {
+            let manifest = make_async_tuning_manifest();
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer1, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer2, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+            let sleep1: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerSleep {
+                fail_sleep: AtomicBool::new(false),
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+            let sleep2: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerSleep {
+                fail_sleep: AtomicBool::new(false),
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+            let (r1, s1) = crate::execution::rank_stream::test_pair().unwrap();
+            let (r2, s2) = crate::execution::rank_stream::test_pair().unwrap();
+            let h1 = spawn_peer_with_sleep(peer1, s1, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sleep1));
+            let h2 = spawn_peer_with_sleep(peer2, s2, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sleep2));
+            let mut coord = test_coordinator(local, [r1, r2]);
+            let mut st = ModelSnapshot::initial();
+
+            coord.sleep_peers(crate::execution::SleepLevel::Level1, Duration::from_secs(5)).unwrap();
+            emit(&mut st, [24, 0, 0], &|s| {
+                s.sleep_cycle = 1;
+                s.sleep_state = 1;
+                s.tune_next = 0;
+                s.peer_wake_tune_state = [0; 2];
+            });
+
+            coord.wake_peers(crate::execution::SleepLevel::Level1, Duration::from_secs(5)).unwrap();
+            emit(&mut st, [26, 0, 0], &|s| {
+                s.sleep_state = 2;
+                s.tune_next = 1;
+                s.peer_wake_tune_state = [1; 2];
+            });
+
+            coord.replay_wake_tuning(Duration::from_secs(5)).unwrap();
+            emit(&mut st, [27, 1, 0], &|s| {
+                s.peer_wake_tune_state = [2; 2];
+                s.tune_next = 2;
+            });
+            emit(&mut st, [27, 2, 0], &|s| {
+                s.sleep_state = 0;
+                s.tune_next = 0;
+                s.peer_wake_tune_state = [0; 2];
+            });
+
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            emit(&mut st, [1, 0, 0], &|s| {
+                s.pending |= 1;
+                s.coord_epoch = 2;
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while coord.local.outstanding() == 0 {
+                assert!(coord.poll().unwrap().is_none());
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for p in 0..2 {
+                emit(&mut st, [2, p, 1], &|s| {
+                    s.peer_prepared[p] = 1;
+                    s.peer_ready_sent[p] = true;
+                    s.peer_wake_tune_state[p] = 0;
+                });
+            }
+            emit(&mut st, [5, 1, 0], &|s| {
+                s.committed |= 1;
+                s.local_in_flight |= 1;
+            });
+            for p in 0..2 {
+                emit(&mut st, [6, p, 0], &|s| {
+                    s.peer_in_flight[p] |= 1;
+                    s.peer_launched[p] |= 1;
+                    s.peer_prepared[p] = 0;
+                    s.peer_ready_sent[p] = false;
+                });
+            }
+            release.store(1, Ordering::Release);
+            assert_eq!(poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence, Fence(1));
+            emit(&mut st, [8, 1, 0], &|s| s.local_in_flight &= !1);
+            for p in 0..2 {
+                emit(&mut st, [7, p, 1], &|s| s.peer_in_flight[p] &= !1);
+            }
+            emit(&mut st, [9, 1, 0], &|s| s.pending &= !1);
+
+            assert!(coord.close().drained);
+            assert!(h1.join().unwrap().drained);
+            assert!(h2.join().unwrap().drained);
+            emit(&mut st, [16, 0, 0], &|s| {
+                s.coord_phase = 1;
+                s.drain_sent = [true; 2];
+            });
+            for p in 0..2 {
+                emit(&mut st, [17, p, 0], &|s| s.peer_phase[p] = 3);
+                emit(&mut st, [22, p, 0], &|s| s.drain_acked[p] = true);
+            }
+            emit(&mut st, [23, 0, 0], &|s| s.coord_phase = 2);
+        }
+
+        // Trace 6: 3-rank wake tuning failure on graph 2 (drained vs undrained peer 0 exit).
+        for undrained in [false, true] {
+            let manifest = make_async_tuning_manifest();
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (mut peer1, peer1_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            peer1.fail_wake_tuning = Some((1, undrained));
+            let (peer2, peer2_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+            let sleep1: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerSleep {
+                fail_sleep: AtomicBool::new(false),
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+            let sleep2: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerSleep {
+                fail_sleep: AtomicBool::new(false),
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+            let (r1, s1) = crate::execution::rank_stream::test_pair().unwrap();
+            let (r2, s2) = crate::execution::rank_stream::test_pair().unwrap();
+            let h1 = spawn_peer_with_sleep(peer1, s1, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sleep1));
+            let h2 = spawn_peer_with_sleep(peer2, s2, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sleep2));
+            let mut coord = test_coordinator(local, [r1, r2]);
+            let mut st = ModelSnapshot::initial();
+
+            coord.sleep_peers(crate::execution::SleepLevel::Level1, Duration::from_secs(5)).unwrap();
+            emit(&mut st, [24, 0, 0], &|s| {
+                s.sleep_cycle = 1;
+                s.sleep_state = 1;
+                s.tune_next = 0;
+                s.peer_wake_tune_state = [0; 2];
+            });
+            coord.wake_peers(crate::execution::SleepLevel::Level1, Duration::from_secs(5)).unwrap();
+            emit(&mut st, [26, 0, 0], &|s| {
+                s.sleep_state = 2;
+                s.tune_next = 1;
+                s.peer_wake_tune_state = [1; 2];
+            });
+
+            assert!(coord.replay_wake_tuning(Duration::from_secs(5)).is_err());
+            emit(&mut st, [27, 1, 0], &|s| {
+                s.peer_wake_tune_state = [2; 2];
+                s.tune_next = 2;
+            });
+            if undrained {
+                emit(&mut st, [29, 2, 0], &|s| {
+                    s.poisoned = true;
+                    s.peer_wake_tune_state = [0; 2];
+                    s.peer_undrained_tuning[0] = true;
+                    s.peer_phase[0] = 4;
+                });
+            } else {
+                emit(&mut st, [28, 2, 0], &|s| {
+                    s.poisoned = true;
+                    s.peer_wake_tune_state = [0; 2];
+                });
+            }
+
+            assert!(!coord.close().drained);
+            let s1 = h1.join().unwrap();
+            let s2 = h2.join().unwrap();
+            assert!(!s1.drained && !s2.drained);
+            assert_eq!(peer1_trace.closed.load(Ordering::Acquire), !undrained);
+            assert!(peer2_trace.closed.load(Ordering::Acquire));
+
+            emit(&mut st, [16, 0, 0], &|s| {
+                s.coord_phase = 1;
+                s.drain_sent = [true; 2];
+            });
+            if !undrained {
+                emit(&mut st, [17, 0, 0], &|s| {
+                    s.peer_phase[0] = 3;
+                    s.peer_wake_tune_state[0] = 0;
+                });
+            }
+            emit(&mut st, [17, 1, 0], &|s| {
+                s.peer_phase[1] = 3;
+                s.peer_wake_tune_state[1] = 0;
+            });
+            for p in 0..2 {
+                emit(&mut st, [22, p, 0], &|s| s.drain_acked[p] = true);
+            }
+            emit(&mut st, [23, 0, 0], &|s| s.coord_phase = 3);
+        }
+
+        // Trace 7: Partial peer sleep on async_transfers core poisons without waking subset.
+        {
+            let manifest = make_async_tuning_manifest();
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer1, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer2, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+            let sleep1: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerSleep {
+                fail_sleep: AtomicBool::new(false),
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+            let sleep2: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerSleep {
+                fail_sleep: AtomicBool::new(true),
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+            let (r1, s1) = crate::execution::rank_stream::test_pair().unwrap();
+            let (r2, s2) = crate::execution::rank_stream::test_pair().unwrap();
+            let h1 = spawn_peer_with_sleep(peer1, s1, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sleep1));
+            let h2 = spawn_peer_with_sleep(peer2, s2, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sleep2));
+            let mut coord = test_coordinator(local, [r1, r2]);
+            let mut st = ModelSnapshot::initial();
+
+            assert!(coord.sleep_peers(crate::execution::SleepLevel::Level1, Duration::from_secs(5)).is_err());
+            emit(&mut st, [25, 0, 0], &|s| {
+                s.sleep_cycle = 1;
+                s.poisoned = true;
+            });
+
+            assert!(!coord.close().drained);
+            let _ = h1.join().unwrap();
+            let _ = h2.join().unwrap();
+            emit(&mut st, [16, 0, 0], &|s| {
+                s.coord_phase = 1;
+                s.drain_sent = [true; 2];
+            });
+            for p in 0..2 {
+                emit(&mut st, [17, p, 0], &|s| s.peer_phase[p] = 3);
                 emit(&mut st, [22, p, 0], &|s| s.drain_acked[p] = true);
             }
             emit(&mut st, [23, 0, 0], &|s| s.coord_phase = 3);

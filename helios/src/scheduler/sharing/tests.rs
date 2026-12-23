@@ -603,3 +603,143 @@ fn compaction_into_unready_or_deferred_heir_preserves_lineage_for_later_publicat
     assert_eq!(pub_d2.ancestors, [h.key_at(64).unwrap()]);
     assert_eq!(s2.compacted_ancestors(d2), [h.key_at(128).unwrap()]);
 }
+
+/// Publishes a checkpoint with explicit `offloadable` flag.
+fn publish_with_offloadable(
+    s: &mut RequestScheduler,
+    history: &PrefixHistory,
+    parent: Option<CheckpointId>,
+    end: u64,
+    pages: &[u32],
+    ready_after: u64,
+    offloadable: bool,
+) -> CheckpointId {
+    let snapshot = s.reserve_snapshot(0).unwrap();
+    for page in pages {
+        assert!(s.free_pages.remove(&PageId(*page)));
+    }
+    let epoch = s.cache.new_use_epoch().unwrap();
+    s.cache
+        .publish_with_retention_cost_and_offloadable(
+            history,
+            &Publication {
+                parent,
+                consumed_tokens: end,
+                tail_pages: pages.iter().copied().map(PageId).collect(),
+                snapshot: StateSnapshot {
+                    id: snapshot,
+                    consumed_tokens: end,
+                },
+                ready_after: Fence(ready_after),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            true,
+            crate::cache::CheckpointCost::default(),
+            offloadable,
+        )
+        .unwrap()
+        .id()
+}
+
+#[test]
+fn compaction_into_gpu_only_branch_point_does_not_leak_heir_and_promotion_covers_ancestors() {
+    // (a) Offered Default parent T compacts into a GpuOnly (offloadable=false)
+    // branch point W with child_count > 1: W must NOT be offered or emitted in
+    // EvictedCheckpoint.heir.
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    s.enable_evictions();
+    let h1 = history(3);
+    let mut h2 = PrefixHistory::new([9; 32]);
+    h2.append(&(0..128).chain(500..564).collect::<Vec<_>>(), &[])
+        .unwrap();
+
+    let t = publish(&mut s, &h1, None, 64, &[0], 0);
+    s.record_publication(t);
+    let offered_t = s.take_publications();
+    assert_eq!(offered_t.len(), 1);
+
+    let w = publish_with_offloadable(&mut s, &h1, Some(t), 128, &[1], 0, false);
+    let _w1 = publish_with_offloadable(&mut s, &h1, Some(w), 192, &[2], 0, false);
+    let _w2 = publish_with_offloadable(&mut s, &h2, Some(w), 192, &[3], 0, false);
+    assert!(!s.cache.checkpoint(w).unwrap().offloadable());
+    assert!(s.take_publications().is_empty());
+
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert!(s.cache.checkpoint(t).is_err());
+    assert!(s.cache.checkpoint(w).is_ok());
+    assert!(
+        s.take_publications().is_empty(),
+        "GpuOnly branch point must not be offered on compaction"
+    );
+    assert_eq!(
+        s.take_evictions(),
+        [EvictedCheckpoint {
+            key: offered_t[0].key,
+            heir: None,
+        }],
+        "GpuOnly branch point must not leak via EvictedCheckpoint.heir"
+    );
+
+    // (b) Promoting a descendant in a multi-node GpuOnly chain (both via
+    // mark_offloadable and via Default publish) promotes every ancestor so
+    // later compaction into an interior branch point offers the heir and
+    // refreshes its offered Default children.
+    let mut s2 = scheduler(2, 16, 6);
+    s2.enable_publications();
+    s2.enable_evictions();
+    let h3 = history(4);
+    let mut h4 = PrefixHistory::new([9; 32]);
+    h4.append(&(0..128).chain(700..764).collect::<Vec<_>>(), &[])
+        .unwrap();
+
+    let root = publish(&mut s2, &h3, None, 64, &[0], 0);
+    s2.record_publication(root);
+    let offered_root = s2.take_publications();
+    assert_eq!(offered_root.len(), 1);
+
+    let g1 = publish_with_offloadable(&mut s2, &h3, Some(root), 128, &[1], 0, false);
+    let g2 = publish_with_offloadable(&mut s2, &h3, Some(g1), 192, &[2], 0, false);
+    assert!(!s2.cache.checkpoint(g1).unwrap().offloadable());
+    assert!(!s2.cache.checkpoint(g2).unwrap().offloadable());
+
+    // Default child published atop GpuOnly chain promotes g2 and g1 monotonically.
+    let c1 = publish_with_offloadable(&mut s2, &h3, Some(g2), 256, &[3], 0, true);
+    let c2 = publish_with_offloadable(&mut s2, &h4, Some(g1), 192, &[4], 0, true);
+    assert!(s2.cache.checkpoint(g1).unwrap().offloadable());
+    assert!(s2.cache.checkpoint(g2).unwrap().offloadable());
+    s2.record_publication(c1);
+    s2.record_publication(c2);
+    let _ = s2.take_publications();
+
+    // Compacting offered `root` into promoted branch point `g1` offers `g1` as
+    // heir and refreshes its offered children's parent pointers.
+    s2.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let heir = s2.publication(g1).unwrap();
+    let refreshed = s2.take_publications();
+    assert_eq!(refreshed[0], heir);
+    assert_eq!(
+        s2.take_evictions(),
+        [EvictedCheckpoint {
+            key: offered_root[0].key,
+            heir: Some(heir),
+        }]
+    );
+
+    // (c) mark_offloadable on a deep GpuOnly node also promotes its entire ancestor chain.
+    let mut s3 = scheduler(2, 16, 4);
+    let m1 = publish_with_offloadable(&mut s3, &h3, None, 64, &[0], 0, false);
+    let m2 = publish_with_offloadable(&mut s3, &h3, Some(m1), 128, &[1], 0, false);
+    assert!(!s3.cache.checkpoint(m1).unwrap().offloadable());
+    assert!(!s3.cache.checkpoint(m2).unwrap().offloadable());
+    s3.cache.mark_offloadable(m2).unwrap();
+    assert!(s3.cache.checkpoint(m1).unwrap().offloadable());
+    assert!(s3.cache.checkpoint(m2).unwrap().offloadable());
+}

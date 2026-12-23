@@ -8,6 +8,7 @@ A flag overrides the configuration file, which overrides the recipe. Every
 resolved setting carries the source that supplied it.
 """
 
+import ipaddress
 import math
 import re
 import tomllib
@@ -21,7 +22,7 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
-    "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "advertise": bool,
+    "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "allowed_origins": list, "advertise": bool,
                "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
                "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
@@ -43,6 +44,7 @@ _MODEL_KEYS = {"max_concurrency": int, "served_model_name": str, "embedding_tabl
 # Empty prefix-cache values leave the decision to Flare, which derives them from the host.
 _BUILT_IN = {
     "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "", "server.api_key_file": "",
+    "server.allowed_origins": (),
     "server.advertise": True,
     "server.scheduler_policy": "balanced",
     "server.thinking_token_budget": None,
@@ -119,10 +121,10 @@ def _validate_pool_memory_limit(text: str, what: str) -> None:
 def _validate_memory_limit(text: str, what: str) -> None:
     """Validate `[memory] limit` matching `MemoryLimit`."""
     value = text.strip()
-    if not value:
+    if not value or value == "greedy":
         return
     message = (
-        f"{what} {text!r} must be a positive size (30G), a reserve (-30G), "
+        f"{what} {text!r} must be greedy, a positive size (30G), a reserve (-30G), "
         "or a fraction greater than zero and at most one (0.8)"
     )
     reserve = value.startswith("-")
@@ -157,6 +159,67 @@ def _validate_kv_cache_limit(text: str, what: str) -> None:
     raise UsageError(
         f"{what} {text!r} must be auto, memory, context, concurrency, or a positive token count"
     )
+
+
+def _validate_browser_origin(text: str, what: str) -> None:
+    """Validate an exact browser origin matching Helios's `normalize_browser_origin`."""
+    if not text:
+        raise UsageError(f"{what}: origin must not be empty")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        raise UsageError(f"{what}: origin {text!r} must not contain whitespace or control characters")
+    if text.lower() == "null":
+        raise UsageError(f'{what}: origin "null" is not allowed')
+    if "*" in text:
+        raise UsageError(f"{what}: wildcard origins are not allowed")
+    if "://" not in text:
+        raise UsageError(f"{what}: origin {text!r} must use http:// or https://")
+    raw_scheme, authority = text.split("://", 1)
+    if raw_scheme.lower() not in ("http", "https"):
+        raise UsageError(f"{what}: origin scheme {raw_scheme!r} must be http or https")
+    if not authority or any(ch in "/?#@\\" for ch in authority):
+        raise UsageError(f"{what}: invalid authority {authority!r} in origin")
+
+    def _check_port(port_str: str) -> None:
+        if (
+            not port_str
+            or len(port_str) > 5
+            or port_str.startswith("0")
+            or not (port_str.isascii() and port_str.isdigit())
+            or not (1 <= int(port_str) <= 65535)
+        ):
+            raise UsageError(f"{what}: invalid port {port_str!r} in origin")
+
+    if authority.startswith("["):
+        if "]" not in authority:
+            raise UsageError(f"{what}: unclosed IPv6 literal in origin {authority!r}")
+        addr_str, after = authority[1:].split("]", 1)
+        if "%" in addr_str:
+            raise UsageError(f"{what}: invalid IPv6 address {addr_str!r} in origin")
+        try:
+            ipaddress.IPv6Address(addr_str)
+        except ValueError as error:
+            raise UsageError(f"{what}: invalid IPv6 address {addr_str!r} in origin") from error
+        if after:
+            if not after.startswith(":"):
+                raise UsageError(f"{what}: invalid suffix {after!r} after IPv6 literal in origin")
+            _check_port(after[1:])
+        return
+
+    if ":" in authority:
+        host, port_str = authority.split(":", 1)
+        if ":" in port_str:
+            raise UsageError(f"{what}: IPv6 literal must be bracketed in origin {authority!r}")
+        _check_port(port_str)
+    else:
+        host = authority
+    if (
+        not host
+        or host.startswith(".")
+        or host.endswith(".")
+        or ".." in host
+        or not all(ch.isascii() and (ch.isalnum() or ch in ".-_") for ch in host)
+    ):
+        raise UsageError(f"{what}: invalid host {host!r} in origin")
 
 
 def _validate_kv_cache_extend(text: str, what: str) -> None:
@@ -326,6 +389,11 @@ class Configuration:
                 raise UsageError(f"{path}: {key} in [{section}] must be at least 1")
             if key == "traffic_class" and not 0 <= value <= 255:
                 raise UsageError(f"{path}: traffic_class in [{section}] must be 0 through 255")
+            if key == "allowed_origins":
+                for origin in value:
+                    if type(origin) is not str:
+                        raise UsageError(f"{path}: allowed_origins in [{section}] must contain strings")
+                    _validate_browser_origin(origin, f"{path}: allowed_origins in [{section}]")
             if key == "devices":
                 if len(value) > _MAX_ROCE_DEVICES:
                     raise UsageError(f"{path}: devices in [{section}] names {len(value)} devices; "

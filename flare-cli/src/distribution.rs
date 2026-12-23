@@ -23,31 +23,35 @@ use flare_helios::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
 
-// Version 4 adds the prefix pool offer and approval to the rendezvous.
-const VERSION: u32 = 4;
+// Version 5 carries `DeviceMemoryClass` in `Join` and adds the pre-load concurrency-cap exchange.
+const VERSION: u32 = 5;
 const TIMEOUT: Duration = Duration::from_secs(1800);
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
+const HANDSHAKE_TIMEOUT: Duration = flare_helios::execution::DEFAULT_HANDSHAKE_TIMEOUT;
 const MAX_FRAME: usize = 16 << 20;
+const MAX_TOKEN_FILE_BYTES: u64 = 64 << 10;
 
 #[derive(Serialize, Deserialize)]
 struct Join {
     version: u32,
     rank: usize,
     endpoint: Endpoint,
-    /// Pre-context GPU and host-RAM capabilities probed on this rank's host; absent on older
-    /// version-4 peers.
+    /// Pre-context GPU and host-RAM capabilities probed on this rank's host; optional when
+    /// omitted by a peer.
     #[serde(flatten)]
     capability: runtime_core::RankCapability,
 }
@@ -91,7 +95,64 @@ struct Request {
     ranges: Vec<(u64, u64)>,
 }
 
-fn write<T: Serialize>(socket: &mut TcpStream, value: &T) -> Result<(), Failure> {
+struct ControlSocket(flare_helios::execution::RankStream);
+
+impl ControlSocket {
+    fn set_timeouts(&self, timeout: Duration) -> Result<(), Failure> {
+        self.0.set_read_timeout(Some(timeout))?;
+        self.0.set_write_timeout(Some(timeout))?;
+        Ok(())
+    }
+
+    fn into_rank_stream(self) -> Result<flare_helios::execution::RankStream, Failure> {
+        self.0.set_read_timeout(None)?;
+        self.0.set_write_timeout(None)?;
+        Ok(self.0)
+    }
+
+    fn try_clone_tcp(&self) -> Result<TcpStream, Failure> {
+        Ok(self.0.try_clone_tcp()?)
+    }
+}
+
+fn write<T: Serialize>(socket: &mut ControlSocket, value: &T) -> Result<(), Failure> {
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > MAX_FRAME {
+        return Err("serving bootstrap frame exceeds 16 MiB".into());
+    }
+    let payload = if let Some(cipher) = socket.0.cipher_mut() {
+        cipher.seal(&bytes)?
+    } else {
+        bytes
+    };
+    socket.0.write_all(&(payload.len() as u32).to_le_bytes())?;
+    socket.0.write_all(&payload)?;
+    Ok(())
+}
+
+fn read<T: DeserializeOwned>(socket: &mut ControlSocket) -> Result<T, Failure> {
+    let mut length = [0; 4];
+    socket.0.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    let limit = if socket.0.is_encrypted() {
+        MAX_FRAME + flare_helios::execution::RankCipher::TAG_LEN
+    } else {
+        MAX_FRAME
+    };
+    if length > limit {
+        return Err("serving bootstrap frame exceeds 16 MiB".into());
+    }
+    let mut payload = vec![0; length];
+    socket.0.read_exact(&mut payload)?;
+    let bytes = if let Some(cipher) = socket.0.cipher_mut() {
+        cipher.open(&payload)?
+    } else {
+        payload
+    };
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn write_plain<T: Serialize>(socket: &mut TcpStream, value: &T) -> Result<(), Failure> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > MAX_FRAME {
         return Err("serving bootstrap frame exceeds 16 MiB".into());
@@ -100,7 +161,8 @@ fn write<T: Serialize>(socket: &mut TcpStream, value: &T) -> Result<(), Failure>
     socket.write_all(&bytes)?;
     Ok(())
 }
-fn read<T: DeserializeOwned>(socket: &mut TcpStream) -> Result<T, Failure> {
+
+fn read_plain<T: DeserializeOwned>(socket: &mut TcpStream) -> Result<T, Failure> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     let length = u32::from_le_bytes(length) as usize;
@@ -111,16 +173,101 @@ fn read<T: DeserializeOwned>(socket: &mut TcpStream) -> Result<T, Failure> {
     socket.read_exact(&mut bytes)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
+
 fn configure(socket: &TcpStream, timeout: Duration) -> Result<(), Failure> {
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
     Ok(())
 }
-fn membership(socket: TcpStream) -> Result<flare_helios::execution::RankStream, Failure> {
-    socket.set_read_timeout(None)?;
-    socket.set_write_timeout(None)?;
-    Ok(socket.into())
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned mutable reference to a single `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+struct ZeroizeVec(Vec<u8>);
+
+impl Drop for ZeroizeVec {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+struct ZeroizeArray<const N: usize>([u8; N]);
+
+impl<const N: usize> Drop for ZeroizeArray<N> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Load a 32-byte rendezvous authentication token from an owner-only regular file.
+///
+/// Accepts 64 ASCII hexadecimal characters (decoded directly) or at least 32 arbitrary bytes
+/// (hashed with SHA-256). Symlinks and group/other-accessible files are rejected on Unix.
+pub fn load_rendezvous_token(path: &Path) -> Result<[u8; 32], Failure> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| format!("cannot open rendezvous token file {}: {e}", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)
+        .map_err(|e| format!("cannot open rendezvous token file {}: {e}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(format!("rendezvous token path {} is not a regular file", path.display()).into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "rendezvous token file {} must not be accessible to group or others (expected mode 0600)",
+                path.display()
+            )
+            .into());
+        }
+    }
+    if metadata.len() > MAX_TOKEN_FILE_BYTES {
+        return Err(format!(
+            "rendezvous token file {} exceeds {} bytes",
+            path.display(),
+            MAX_TOKEN_FILE_BYTES
+        )
+        .into());
+    }
+    let mut raw = ZeroizeVec(Vec::new());
+    file.take(MAX_TOKEN_FILE_BYTES + 1).read_to_end(&mut raw.0)?;
+    if raw.0.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return Err(format!(
+            "rendezvous token file {} exceeds {} bytes",
+            path.display(),
+            MAX_TOKEN_FILE_BYTES
+        )
+        .into());
+    }
+    let trimmed = raw.0.trim_ascii();
+    if trimmed.len() == 64 && trimmed.iter().all(|b| b.is_ascii_hexdigit()) {
+        let text = std::str::from_utf8(trimmed).expect("checked ASCII hex");
+        return crate::orbit::unhex32(text).map_err(|e| e.to_string().into());
+    }
+    if trimmed.len() >= 32 {
+        return Ok(crate::orbit::sha256(trimmed));
+    }
+    Err(format!(
+        "rendezvous token file {} must contain 64 hex characters or at least 32 bytes",
+        path.display()
+    )
+    .into())
 }
 fn endpoint(roce: &Selection) -> Result<(TcpListener, Endpoint), Failure> {
     let listener = TcpListener::bind("0.0.0.0:0")?;
@@ -254,7 +401,8 @@ fn validate_serving_roce(args: &Run, core: &AuthorizedCore, world: usize) -> Res
     Ok(())
 }
 
-/// Join serving ranks using a complete source or independently staged local cores.
+/// Join serving ranks using a complete source or independently staged local cores,
+/// optionally requiring mutual `FLAREAU1` authentication under `token`.
 /// Returns the negotiated core, cluster membership, and effective RoCE shape (explicit or inferred
 /// from rendezvous RDMA endpoints).
 pub fn root(
@@ -264,6 +412,7 @@ pub fn root(
     args: &Run,
     progress: &StartupProgress,
     local_capability: runtime_core::RankCapability,
+    token: Option<&[u8; 32]>,
 ) -> Result<(AuthorizedCore, Membership, crate::cluster::Shape), Failure> {
     let (world, _) =
         runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
@@ -285,6 +434,7 @@ pub fn root(
         listener,
         endpoint(&args.serving.roce)?,
         local_capability,
+        token,
     )
 }
 
@@ -309,6 +459,7 @@ fn root_on(
         listener,
         network,
         local_capability,
+        None,
     )?;
     Ok((core, membership))
 }
@@ -343,6 +494,66 @@ fn resolve_distribution_shape(
     }
 }
 
+#[derive(Default)]
+struct InFlightAccepts {
+    closed: bool,
+    sockets: HashMap<u64, TcpStream>,
+}
+
+struct InFlightGuard {
+    state: Arc<Mutex<InFlightAccepts>>,
+    in_flight: Arc<AtomicUsize>,
+    id: u64,
+    active: bool,
+}
+
+impl InFlightGuard {
+    fn detach(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.active = false;
+        let removed = self.state.lock().unwrap().sockets.remove(&self.id).is_some();
+        self.in_flight.fetch_sub(1, Ordering::Release);
+        removed
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.state.lock().unwrap().sockets.remove(&self.id);
+            self.in_flight.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+struct ShutdownInFlightOnDrop(Arc<Mutex<InFlightAccepts>>);
+
+impl Drop for ShutdownInFlightOnDrop {
+    fn drop(&mut self) {
+        let sockets: Vec<TcpStream> = {
+            let mut state = self.0.lock().unwrap();
+            state.closed = true;
+            state.sockets.drain().map(|(_, s)| s).collect()
+        };
+        for sock in sockets {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+enum HandshakeOutcome {
+    Joined {
+        peer_addr: SocketAddr,
+        auth_rank: Option<usize>,
+        join: Join,
+        control: ControlSocket,
+    },
+    Fatal(Failure),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn root_on_with_shape(
     core: AuthorizedCore,
@@ -353,6 +564,7 @@ fn root_on_with_shape(
     listener: TcpListener,
     network: (TcpListener, Endpoint),
     local_capability: runtime_core::RankCapability,
+    token: Option<&[u8; 32]>,
 ) -> Result<(AuthorizedCore, Membership, crate::cluster::Shape), Failure> {
     let (world, _) =
         runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
@@ -369,12 +581,74 @@ fn root_on_with_shape(
         .to_owned();
     let streams = args.transfer_streams.unwrap_or(8) as usize;
     let phase = progress.phase("Wait for tensor-parallel hosts", None);
-    let mut peers: Vec<Option<TcpStream>> = (0..world).map(|_| None).collect();
+    let mut peers: Vec<Option<ControlSocket>> = (0..world).map(|_| None).collect();
     let mut endpoints = vec![local; world];
     let mut rank_capabilities = vec![runtime_core::RankCapability::default(); world];
     rank_capabilities[0] = local_capability;
     let deadline = Instant::now() + TIMEOUT;
     let mut joined = 1;
+
+    let max_in_flight = world.saturating_mul(2).max(16);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_state = Arc::new(Mutex::new(InFlightAccepts::default()));
+    let _cleanup = ShutdownInFlightOnDrop(Arc::clone(&in_flight_state));
+    let (tx, rx) = mpsc::channel::<HandshakeOutcome>();
+    let mut next_id = 0u64;
+
+    let apply_outcome = |outcome: HandshakeOutcome,
+                             peers: &mut Vec<Option<ControlSocket>>,
+                             endpoints: &mut Vec<Endpoint>,
+                             rank_capabilities: &mut Vec<runtime_core::RankCapability>,
+                             joined: &mut usize|
+     -> Result<(), Failure> {
+        match outcome {
+            HandshakeOutcome::Fatal(err) => Err(err),
+            HandshakeOutcome::Joined {
+                peer_addr,
+                auth_rank,
+                join,
+                control,
+            } => {
+                if join.version != VERSION {
+                    return Err(format!(
+                        "incompatible serving bootstrap version {} from {peer_addr}; expected {VERSION}",
+                        join.version
+                    )
+                    .into());
+                }
+                if join.rank == 0 || join.rank >= world {
+                    return Err(format!(
+                        "invalid serving rank {} from {peer_addr} for world size {world}",
+                        join.rank
+                    )
+                    .into());
+                }
+                if let Some(expected) = auth_rank
+                    && expected != join.rank
+                {
+                    return Err(format!(
+                        "serving join rank {} from {peer_addr} differs from authenticated rank {expected}",
+                        join.rank
+                    )
+                    .into());
+                }
+                if peers[join.rank].is_some() {
+                    return Err(format!(
+                        "duplicate serving rank {} from {peer_addr}",
+                        join.rank
+                    )
+                    .into());
+                }
+                control.set_timeouts(TIMEOUT)?;
+                endpoints[join.rank] = join.endpoint;
+                rank_capabilities[join.rank] = join.capability;
+                peers[join.rank] = Some(control);
+                *joined += 1;
+                Ok(())
+            }
+        }
+    };
+
     while joined < world {
         if crate::STOP.load(Ordering::Acquire) {
             return Err("serving launch cancelled".into());
@@ -382,39 +656,159 @@ fn root_on_with_shape(
         if Instant::now() >= deadline {
             return Err("timed out waiting for serving ranks".into());
         }
-        match listener.accept() {
-            Ok((mut socket, peer_addr)) => {
-                if let Err(error) = configure(&socket, IO_TIMEOUT) {
-                    eprintln!("ignoring rendezvous probe from {peer_addr}: {error}");
-                    continue;
-                }
-                let join: Join = match read(&mut socket) {
-                    Ok(join) => join,
-                    Err(error) => {
-                        eprintln!("ignoring stray rendezvous connection from {peer_addr}: {error}");
+        while let Ok(outcome) = rx.try_recv() {
+            apply_outcome(
+                outcome,
+                &mut peers,
+                &mut endpoints,
+                &mut rank_capabilities,
+                &mut joined,
+            )?;
+            if joined >= world {
+                break;
+            }
+        }
+        if joined >= world {
+            break;
+        }
+        let mut accepted_any = false;
+        while in_flight.load(Ordering::Acquire) < max_in_flight {
+            match listener.accept() {
+                Ok((socket, peer_addr)) => {
+                    accepted_any = true;
+                    let Ok(clone) = socket.try_clone() else {
+                        eprintln!("ignoring rendezvous connection from {peer_addr}: failed to track socket");
                         continue;
+                    };
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1);
+                    {
+                        let mut state = in_flight_state.lock().unwrap();
+                        if state.closed {
+                            continue;
+                        }
+                        state.sockets.insert(id, clone);
                     }
-                };
-                if join.version != VERSION
-                    || join.rank == 0
-                    || join.rank >= world
-                    || peers[join.rank].is_some()
-                {
-                    return Err(
-                        "serving rank has an incompatible protocol, duplicate rank, or invalid rank"
-                            .into(),
-                    );
+                    in_flight.fetch_add(1, Ordering::AcqRel);
+                    let mut guard = InFlightGuard {
+                        state: Arc::clone(&in_flight_state),
+                        in_flight: Arc::clone(&in_flight),
+                        id,
+                        active: true,
+                    };
+                    let tx = tx.clone();
+                    let worker_token = token.map(|tok| ZeroizeArray(*tok));
+                    thread::spawn(move || {
+                        let mut socket = socket;
+                        if let Err(error) = socket
+                            .set_nonblocking(false)
+                            .and_then(|_| socket.set_nodelay(true))
+                        {
+                            eprintln!("ignoring rendezvous probe from {peer_addr}: {error}");
+                            return;
+                        }
+                        let remaining_overall = deadline.saturating_duration_since(Instant::now());
+                        if remaining_overall.is_zero() {
+                            return;
+                        }
+                        let (auth_rank, mut control) = if let Some(tok) = worker_token.as_ref() {
+                            let auth_timeout = HANDSHAKE_TIMEOUT.min(remaining_overall);
+                            match flare_helios::execution::authenticate_root(
+                                &mut socket,
+                                &tok.0,
+                                world,
+                                auth_timeout,
+                                true,
+                            ) {
+                                Ok((rank, cipher)) => {
+                                    match flare_helios::execution::RankStream::from_tcp_encrypted(
+                                        socket, cipher,
+                                    ) {
+                                        Ok(stream) => (Some(rank), ControlSocket(stream)),
+                                        Err(error) => {
+                                            eprintln!(
+                                                "ignoring rendezvous connection from {peer_addr}: {error}"
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                                    if guard.detach() {
+                                        let _ = tx.send(HandshakeOutcome::Fatal(
+                                            format!(
+                                                "invalid serving rank or world from {peer_addr}: {error}"
+                                            )
+                                            .into(),
+                                        ));
+                                    }
+                                    return;
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "ignoring unauthenticated rendezvous probe from {peer_addr}: {error}"
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            (
+                                None,
+                                ControlSocket(flare_helios::execution::RankStream::Tcp(socket)),
+                            )
+                        };
+                        // Re-arm a fresh bounded Join read timeout after authentication succeeds
+                        // (restoring IO_TIMEOUT on unauthenticated launches and avoiding a race
+                        // when authentication completes near HANDSHAKE_TIMEOUT).
+                        let remaining_after_auth =
+                            deadline.saturating_duration_since(Instant::now());
+                        if remaining_after_auth.is_zero() {
+                            return;
+                        }
+                        let join_timeout = IO_TIMEOUT.min(remaining_after_auth);
+                        if control.set_timeouts(join_timeout).is_err() {
+                            eprintln!("ignoring timed-out rendezvous connection from {peer_addr}");
+                            return;
+                        }
+                        let join: Join = match read(&mut control) {
+                            Ok(join) => join,
+                            Err(error) => {
+                                eprintln!(
+                                    "ignoring stray rendezvous connection from {peer_addr}: {error}"
+                                );
+                                return;
+                            }
+                        };
+                        if guard.detach() {
+                            let _ = tx.send(HandshakeOutcome::Joined {
+                                peer_addr,
+                                auth_rank,
+                                join,
+                                control,
+                            });
+                        }
+                    });
                 }
-                endpoints[join.rank] = join.endpoint;
-                rank_capabilities[join.rank] = join.capability;
-                configure(&socket, TIMEOUT)?;
-                peers[join.rank] = Some(socket);
-                joined += 1;
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20))
+        }
+        if !accepted_any {
+            let wait = Duration::from_millis(20)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if !wait.is_zero() {
+                match rx.recv_timeout(wait) {
+                    Ok(outcome) => apply_outcome(
+                        outcome,
+                        &mut peers,
+                        &mut endpoints,
+                        &mut rank_capabilities,
+                        &mut joined,
+                    )?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => unreachable!("tx is still held"),
+                }
             }
-            Err(e) => return Err(e.into()),
         }
     }
     let (core, negotiated) = negotiate_cluster_deployment(
@@ -538,7 +932,7 @@ fn root_on_with_shape(
     );
     let cancellation = Channels::default();
     for socket in peers.iter().skip(1).flatten() {
-        cancellation.add(socket)?;
+        cancellation.add(&socket.try_clone_tcp()?)?;
     }
     thread::scope(|scope| -> Result<(), Failure> {
         let workers = peers
@@ -580,13 +974,13 @@ fn root_on_with_shape(
                 .into_iter()
                 .skip(1)
                 .flatten()
-                .map(membership)
+                .map(ControlSocket::into_rank_stream)
                 .collect::<Result<_, _>>()?,
         ),
         resolved_shape,
     ))
 }
-fn expect(socket: &mut TcpStream, expected: &str) -> Result<(), Failure> {
+fn expect(socket: &mut ControlSocket, expected: &str) -> Result<(), Failure> {
     let message: String = read(socket)?;
     if message != expected {
         return Err(format!("serving bootstrap expected {expected}, received {message}").into());
@@ -663,6 +1057,18 @@ fn peer_on(
     if rank == 0 {
         return Err("rank zero requires a core".into());
     }
+    let expected_envelope = args
+        .expected_envelope
+        .as_deref()
+        .map(crate::cli::parse_expected_envelope)
+        .transpose()
+        .map_err(Failure::from)?;
+    let token = args
+        .rendezvous_token_file
+        .as_deref()
+        .map(load_rendezvous_token)
+        .transpose()?
+        .map(ZeroizeArray);
     let address = args
         .rendezvous
         .as_deref()
@@ -693,8 +1099,15 @@ fn peer_on(
     } else {
         None
     };
+    let local_world = local
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .and_then(|(authorized, _, _)| runtime_core::core_cluster(authorized))
+        .map(|(world, _)| world)
+        .unwrap_or(0);
     let mut control = loop {
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             let action = if local.is_some() {
                 "verifying local files and joining"
             } else {
@@ -706,15 +1119,67 @@ fn peer_on(
             }
             return Err(timeout.into());
         }
-        let socket = addresses
+        let connect_wait = Duration::from_secs(2).min(remaining);
+        let Some(mut socket) = addresses
             .iter()
-            .find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(2)).ok());
-        if let Some(socket) = socket {
-            break socket;
+            .find_map(|a| TcpStream::connect_timeout(a, connect_wait).ok())
+        else {
+            thread::sleep(Duration::from_millis(100).min(remaining));
+            continue;
+        };
+        if configure(&socket, IO_TIMEOUT).is_err() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                thread::sleep(Duration::from_millis(100).min(left));
+            }
+            continue;
         }
-        thread::sleep(Duration::from_millis(100));
+        if let Some(tok) = token.as_ref() {
+            let auth_remaining = deadline.saturating_duration_since(Instant::now());
+            if auth_remaining.is_zero() {
+                continue;
+            }
+            let auth_timeout = HANDSHAKE_TIMEOUT.min(auth_remaining);
+            match flare_helios::execution::authenticate_peer(
+                &mut socket,
+                &tok.0,
+                rank,
+                local_world,
+                auth_timeout,
+            ) {
+                Ok(cipher) => {
+                    break ControlSocket(flare_helios::execution::RankStream::from_tcp_encrypted(
+                        socket, cipher,
+                    )?);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    // Retry transient handshake timeouts or connection resets until the overall
+                    // rendezvous deadline while still failing fast on token/rank mismatches.
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        thread::sleep(Duration::from_millis(100).min(left));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!("rendezvous authentication failed: {e}").into());
+                }
+            }
+        } else {
+            break ControlSocket(flare_helios::execution::RankStream::Tcp(socket));
+        }
     };
-    configure(&control, TIMEOUT)?;
+    control.set_timeouts(TIMEOUT)?;
     write(
         &mut control,
         &Join {
@@ -734,6 +1199,13 @@ fn peer_on(
         || (!plan.prestaged && (plan.files.is_empty() || plan.primary != plan.files[0].name))
     {
         return Err("invalid serving distribution plan".into());
+    }
+    if let Some(expected) = expected_envelope
+        && plan.expected_envelope != expected
+    {
+        return Err(
+            "serving distribution plan signed envelope differs from --expected-envelope".into(),
+        );
     }
     if plan.prestaged != args.prestaged {
         return Err("rank zero and peers must agree on --prestaged".into());
@@ -799,6 +1271,11 @@ fn peer_on(
             }
         };
         verify_local_core(&authorized, &plan)?;
+        if let Some(expected) = expected_envelope
+            && authorized.envelope_digest() != expected
+        {
+            return Err("local core signed envelope differs from --expected-envelope".into());
+        }
         if let Some(pending) = pending {
             pending.persist().map_err(|e| e.to_string())?;
         }
@@ -809,7 +1286,7 @@ fn peer_on(
         }
         return Ok(Received {
             authorized,
-            membership: Membership::Peer(membership(control)?),
+            membership: Membership::Peer(control.into_rank_stream()?),
             lease,
         });
     }
@@ -830,6 +1307,11 @@ fn peer_on(
     if runtime_core::core_cluster(&authorized) != Some((plan.topology.links.len(), plan.export)) {
         return Err("received core differs from rank zero's export".into());
     }
+    if let Some(expected) = expected_envelope
+        && authorized.envelope_digest() != expected
+    {
+        return Err("received core signed envelope differs from --expected-envelope".into());
+    }
     if let Some(expected) = &args.core {
         if expected.file_name() != path.file_name() {
             return Err("received core differs from the requested filename".into());
@@ -840,7 +1322,7 @@ fn peer_on(
     relay.finish()?;
     Ok(Received {
         authorized,
-        membership: Membership::Peer(membership(control)?),
+        membership: Membership::Peer(control.into_rank_stream()?),
         lease: Some(entry),
     })
 }
@@ -1803,7 +2285,7 @@ fn fetch_file_into_staging(
             |stream, ranges| {
                 let result = (|| -> Result<Payload<'_>, Failure> {
                     let mut socket = sockets[stream].lock().unwrap();
-                    write(
+                    write_plain(
                         &mut socket,
                         &Request {
                             file: file_index,
@@ -2196,7 +2678,7 @@ fn serve_source(
         if socket.peek(&mut [0])? == 0 {
             return Ok(());
         }
-        let request: Request = read(&mut socket)?;
+        let request: Request = read_plain(&mut socket)?;
         let spec = specs[rank]
             .get(request.file)
             .ok_or("core file index is out of bounds")?;
@@ -2632,7 +3114,7 @@ mod tests {
                 // idle_timeout after the channel handshake.
                 thread::sleep(io_timeout + Duration::from_millis(250));
             }
-            write(
+            write_plain(
                 &mut socket,
                 &Request {
                     file: 0,
@@ -2784,7 +3266,7 @@ mod tests {
         let mut socket = TcpStream::connect(("127.0.0.1", source.port)).unwrap();
         configure(&socket, Duration::from_secs(2)).unwrap();
         socket.write_all(&[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-        write(
+        write_plain(
             &mut socket,
             &Request {
                 file: 0,
@@ -3195,6 +3677,7 @@ mod tests {
                 &args,
                 &progress,
                 runtime_core::RankCapability::default(),
+                None,
             )
             .err()
             .expect("6-rank manual rendezvous hairpin must fail before waiting")
@@ -4603,6 +5086,603 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fallback, crate::cluster::Shape::Mesh);
+    }
+
+    #[test]
+    fn load_rendezvous_token_enforces_permissions_and_formats() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hex_path = dir.path().join("hex.key");
+        let expected = [0xab_u8; 32];
+        fs::write(&hex_path, format!("{}\n", crate::orbit::hex(&expected))).unwrap();
+        fs::set_permissions(&hex_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_rendezvous_token(&hex_path).unwrap(), expected);
+
+        let raw_path = dir.path().join("raw.key");
+        let secret = b"a-very-long-random-passphrase-for-rendezvous-auth";
+        fs::write(&raw_path, secret).unwrap();
+        fs::set_permissions(&raw_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            load_rendezvous_token(&raw_path).unwrap(),
+            crate::orbit::sha256(secret)
+        );
+
+        let world_readable = dir.path().join("open.key");
+        fs::write(&world_readable, crate::orbit::hex(&expected)).unwrap();
+        fs::set_permissions(&world_readable, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_rendezvous_token(&world_readable).is_err());
+
+        let too_short = dir.path().join("short.key");
+        fs::write(&too_short, b"short").unwrap();
+        fs::set_permissions(&too_short, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_rendezvous_token(&too_short).is_err());
+
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&hex_path, &link).unwrap();
+        assert!(load_rendezvous_token(&link).is_err());
+    }
+
+    #[test]
+    fn authenticated_root_drops_invalid_probes_and_hands_off_live_cipher() {
+        use clap::Parser;
+        use flare_helios::runtime_core::CacheAgreement;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, authorized, publisher) =
+            cache_tests::fixture_authorized(temp.path(), "rv-auth", 2);
+        let primary = core_dir.join("model.safetensors");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let net_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let net_endpoint = Endpoint {
+            record: b"a 127.0.0.1/8 -\n".to_vec(),
+            port: net_listener.local_addr().unwrap().port(),
+        };
+        let args = match crate::cli::Cli::try_parse_from([
+            "flare",
+            "run",
+            primary.to_str().unwrap(),
+            "--prestaged",
+            "--rank",
+            "0",
+            "--rendezvous",
+            &address,
+        ])
+        .unwrap()
+        .command
+        {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let progress = StartupProgress::silent();
+        let token = [0x77u8; 32];
+        let wrong_token = [0x88u8; 32];
+
+        let root_thread = thread::spawn(move || {
+            root_on_with_shape(
+                authorized,
+                &publisher,
+                &primary,
+                &args,
+                &progress,
+                listener,
+                (net_listener, net_endpoint),
+                runtime_core::RankCapability::default(),
+                Some(&token),
+            )
+            .map(|(_, membership, _)| membership)
+        });
+
+        let wait_ready = || {
+            let tcp = TcpStream::connect(&address).unwrap();
+            configure(&tcp, Duration::from_secs(2)).unwrap();
+            tcp
+        };
+
+        // 1. Unauthenticated garbage probe is ignored.
+        let mut garbage = wait_ready();
+        let _ = garbage.write_all(b"not-a-handshake");
+        drop(garbage);
+
+        // 2. Wrong-token handshake is ignored (and fails fast with PermissionDenied on peer).
+        let mut bad_tok = wait_ready();
+        let bad_tok_err = flare_helios::execution::authenticate_peer(
+            &mut bad_tok,
+            &wrong_token,
+            1,
+            2,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(bad_tok_err.kind(), io::ErrorKind::PermissionDenied);
+        drop(bad_tok);
+
+        // 3. A silent held-open TCP probe right before the legitimate peer must not head-of-line
+        //    block or crash the peer.
+        let silent_probe = wait_ready();
+
+        // 4. Legitimate authenticated peer completes bootstrap promptly and transfers a live cipher.
+        let started = Instant::now();
+        let mut real_tcp = wait_ready();
+        let cipher = flare_helios::execution::authenticate_peer(
+            &mut real_tcp,
+            &token,
+            1,
+            0,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "silent TCP probe head-of-line blocked legitimate peer: {:?}",
+            started.elapsed()
+        );
+        drop(silent_probe);
+        let mut real = ControlSocket(
+            flare_helios::execution::RankStream::from_tcp_encrypted(real_tcp, cipher).unwrap(),
+        );
+        assert!(real.0.is_encrypted());
+        write(
+            &mut real,
+            &Join {
+                version: VERSION,
+                rank: 1,
+                endpoint: Endpoint {
+                    record: b"a 127.0.0.1/8 -\n".to_vec(),
+                    port: 12345,
+                },
+                capability: runtime_core::RankCapability::default(),
+            },
+        )
+        .unwrap();
+        let _plan: Plan = read(&mut real).unwrap();
+        write(&mut real, &"ready").unwrap();
+        expect(&mut real, "transfer").unwrap();
+        write(&mut real, &"verified").unwrap();
+        expect(&mut real, "serve").unwrap();
+
+        let mut peer_membership = Membership::Peer(real.into_rank_stream().unwrap());
+        let mut root_membership = root_thread.join().unwrap().unwrap();
+        match &root_membership {
+            Membership::Zero(streams) => assert!(streams[0].is_encrypted()),
+            _ => panic!("expected root membership"),
+        }
+        let agreed_thread = thread::spawn(move || root_membership.caches((100, 200)).unwrap());
+        let peer_agreed = peer_membership.caches((80, 300)).unwrap();
+        assert_eq!(peer_agreed, (80, 200));
+        assert_eq!(agreed_thread.join().unwrap(), (80, 200));
+    }
+
+    #[test]
+    fn root_fails_fast_on_mismatched_or_duplicate_joins_with_and_without_token() {
+        use clap::Parser;
+
+        let fixture_authorized_world = |dir: &Path, export: &str, world: u32| {
+            let tps: &[u32] = if world == 2 { &[2] } else { &[2, world] };
+            let (files, _, plan) = cache_tests::fixture_tps(dir, export, tps);
+            let core_dir = files
+                .iter()
+                .find(|path| path.ends_with("model.safetensors"))
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let authorized = runtime_core::VerifiedCore::open_tensor_parallel(
+                &core_dir,
+                std::slice::from_ref(&plan.publisher),
+                world,
+                Some(0),
+            )
+            .unwrap()
+            .authorize(&plan.publisher.namespace, true)
+            .unwrap();
+            (core_dir, authorized, plan.publisher)
+        };
+        let token = [0x99u8; 32];
+        for use_token in [false, true] {
+            for (label, bad_join, expected_substring) in [
+                (
+                    "bad-version",
+                    Join {
+                        version: VERSION + 99,
+                        rank: 1,
+                        endpoint: Endpoint {
+                            record: b"a 127.0.0.1/8 -\n".to_vec(),
+                            port: 1,
+                        },
+                        capability: runtime_core::RankCapability::default(),
+                    },
+                    "incompatible serving bootstrap version",
+                ),
+                (
+                    "rank-zero",
+                    Join {
+                        version: VERSION,
+                        rank: 0,
+                        endpoint: Endpoint {
+                            record: b"a 127.0.0.1/8 -\n".to_vec(),
+                            port: 1,
+                        },
+                        capability: runtime_core::RankCapability::default(),
+                    },
+                    "invalid serving rank",
+                ),
+                (
+                    "rank-mismatch",
+                    Join {
+                        version: VERSION,
+                        rank: 2,
+                        endpoint: Endpoint {
+                            record: b"a 127.0.0.1/8 -\n".to_vec(),
+                            port: 1,
+                        },
+                        capability: runtime_core::RankCapability::default(),
+                    },
+                    if use_token {
+                        "differs from authenticated rank"
+                    } else {
+                        "invalid serving rank"
+                    },
+                ),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let (core_dir, authorized, publisher) = fixture_authorized_world(
+                    temp.path(),
+                    &format!("rv-failfast-{use_token}-{label}"),
+                    if label == "rank-mismatch" && use_token { 3 } else { 2 },
+                );
+                let primary = core_dir.join("model.safetensors");
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = listener.local_addr().unwrap().to_string();
+                let net_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let net_endpoint = Endpoint {
+                    record: b"a 127.0.0.1/8 -\n".to_vec(),
+                    port: net_listener.local_addr().unwrap().port(),
+                };
+                let args = match crate::cli::Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    primary.to_str().unwrap(),
+                    "--prestaged",
+                    "--rank",
+                    "0",
+                    "--rendezvous",
+                    &address,
+                ])
+                .unwrap()
+                .command
+                {
+                    crate::cli::Command::Run(run) => *run,
+                    other => panic!("expected Run, got {other:?}"),
+                };
+                let progress = StartupProgress::silent();
+                let root_thread = thread::spawn(move || {
+                    root_on_with_shape(
+                        authorized,
+                        &publisher,
+                        &primary,
+                        &args,
+                        &progress,
+                        listener,
+                        (net_listener, net_endpoint),
+                        runtime_core::RankCapability::default(),
+                        use_token.then_some(&token),
+                    )
+                    .map(|_| ())
+                });
+
+                let mut tcp = TcpStream::connect(&address).unwrap();
+                configure(&tcp, Duration::from_secs(2)).unwrap();
+                let mut ctrl = if use_token {
+                    let world = if label == "rank-mismatch" { 3 } else { 2 };
+                    let cipher = flare_helios::execution::authenticate_peer(
+                        &mut tcp,
+                        &token,
+                        1,
+                        world,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap();
+                    ControlSocket(
+                        flare_helios::execution::RankStream::from_tcp_encrypted(tcp, cipher)
+                            .unwrap(),
+                    )
+                } else {
+                    ControlSocket(flare_helios::execution::RankStream::Tcp(tcp))
+                };
+                write(&mut ctrl, &bad_join).unwrap();
+                let err = root_thread
+                    .join()
+                    .unwrap()
+                    .err()
+                    .expect("bad Join must fail fast")
+                    .to_string();
+                assert!(
+                    err.contains(expected_substring),
+                    "use_token={use_token} label={label}: {err}"
+                );
+            }
+
+            // Duplicate rank fails fast on 3-rank cluster.
+            let temp = tempfile::tempdir().unwrap();
+            let (core_dir, authorized, publisher) = fixture_authorized_world(
+                temp.path(),
+                &format!("rv-dup-{use_token}"),
+                3,
+            );
+            let primary = core_dir.join("model.safetensors");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let net_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let net_endpoint = Endpoint {
+                record: b"a 127.0.0.1/8 -\n".to_vec(),
+                port: net_listener.local_addr().unwrap().port(),
+            };
+            let args = match crate::cli::Cli::try_parse_from([
+                "flare",
+                "run",
+                primary.to_str().unwrap(),
+                "--prestaged",
+                "--rank",
+                "0",
+                "--rendezvous",
+                &address,
+            ])
+            .unwrap()
+            .command
+            {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            };
+            let progress = StartupProgress::silent();
+            let root_thread = thread::spawn(move || {
+                root_on_with_shape(
+                    authorized,
+                    &publisher,
+                    &primary,
+                    &args,
+                    &progress,
+                    listener,
+                    (net_listener, net_endpoint),
+                    runtime_core::RankCapability::default(),
+                    use_token.then_some(&token),
+                )
+                .map(|_| ())
+            });
+            let mut keep_alive = Vec::new();
+            for _ in 0..2 {
+                let mut tcp = TcpStream::connect(&address).unwrap();
+                configure(&tcp, Duration::from_secs(2)).unwrap();
+                let mut ctrl = if use_token {
+                    let cipher = flare_helios::execution::authenticate_peer(
+                        &mut tcp,
+                        &token,
+                        1,
+                        3,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap();
+                    ControlSocket(
+                        flare_helios::execution::RankStream::from_tcp_encrypted(tcp, cipher)
+                            .unwrap(),
+                    )
+                } else {
+                    ControlSocket(flare_helios::execution::RankStream::Tcp(tcp))
+                };
+                write(
+                    &mut ctrl,
+                    &Join {
+                        version: VERSION,
+                        rank: 1,
+                        endpoint: Endpoint {
+                            record: b"a 127.0.0.1/8 -\n".to_vec(),
+                            port: 1,
+                        },
+                        capability: runtime_core::RankCapability::default(),
+                    },
+                )
+                .unwrap();
+                keep_alive.push(ctrl);
+            }
+            let err = root_thread
+                .join()
+                .unwrap()
+                .err()
+                .expect("duplicate rank must fail fast")
+                .to_string();
+            assert!(err.contains("duplicate serving rank"), "{err}");
+            drop(keep_alive);
+        }
+    }
+
+    #[test]
+    fn peer_retries_transient_handshake_disconnect_and_fails_fast_on_wrong_token() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (_, _, mut plan) = cache_tests::fixture_tps(temp.path(), "peer-retry", &[2]);
+        plan.rank = 1;
+        plan.expected_envelope = [0x11u8; 32];
+        let token = [0x66u8; 32];
+        let wrong_token = [0x67u8; 32];
+        let tok_path = temp.path().join("rv.key");
+        fs::write(&tok_path, crate::orbit::hex(&token)).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 1. First connection drops mid-handshake (UnexpectedEof), second completes auth and
+        //    reaches plan verification (failing on mismatched expected_envelope to exit cleanly).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let net_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let net_endpoint = Endpoint {
+            record: b"a 127.0.0.1/8 -\n".to_vec(),
+            port: net_listener.local_addr().unwrap().port(),
+        };
+        let expected_hex = crate::orbit::hex(&[0x22u8; 32]);
+        let mut args = match crate::cli::Cli::try_parse_from([
+            "flare",
+            "run",
+            "--rank",
+            "1",
+            "--rendezvous",
+            &address,
+            "--rendezvous-token-file",
+            tok_path.to_str().unwrap(),
+            "--expected-envelope",
+            &expected_hex,
+        ])
+        .unwrap()
+        .command
+        {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let plan_for_server = plan.clone();
+        let server = thread::spawn(move || {
+            let (drop_first, _) = listener.accept().unwrap();
+            drop(drop_first);
+            let (mut tcp, _) = listener.accept().unwrap();
+            let (rank, cipher) = flare_helios::execution::authenticate_root(
+                &mut tcp,
+                &token,
+                2,
+                Duration::from_secs(5),
+                true,
+            )
+            .unwrap();
+            assert_eq!(rank, 1);
+            let mut ctrl = ControlSocket(
+                flare_helios::execution::RankStream::from_tcp_encrypted(tcp, cipher).unwrap(),
+            );
+            let _join: Join = read(&mut ctrl).unwrap();
+            write(&mut ctrl, &plan_for_server).unwrap();
+        });
+        let mut progress = StartupProgress::silent();
+        let err = peer_on(
+            &mut args,
+            &mut progress,
+            (net_listener, net_endpoint),
+            runtime_core::RankCapability::default(),
+        )
+        .err()
+        .expect("should reach plan envelope check after handshake retry")
+        .to_string();
+        assert!(err.contains("--expected-envelope"), "{err}");
+        server.join().unwrap();
+
+        // 2. Wrong token fails fast with PermissionDenied rather than retrying until TIMEOUT.
+        let wrong_path = temp.path().join("wrong.key");
+        fs::write(&wrong_path, crate::orbit::hex(&wrong_token)).unwrap();
+        fs::set_permissions(&wrong_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let net_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let net_endpoint = Endpoint {
+            record: b"a 127.0.0.1/8 -\n".to_vec(),
+            port: net_listener.local_addr().unwrap().port(),
+        };
+        let mut args = match crate::cli::Cli::try_parse_from([
+            "flare",
+            "run",
+            "--rank",
+            "1",
+            "--rendezvous",
+            &address,
+            "--rendezvous-token-file",
+            wrong_path.to_str().unwrap(),
+        ])
+        .unwrap()
+        .command
+        {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let server = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let err = flare_helios::execution::authenticate_root(
+                &mut tcp,
+                &token,
+                2,
+                Duration::from_secs(5),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        });
+        let started = Instant::now();
+        let mut progress = StartupProgress::silent();
+        let err = peer_on(
+            &mut args,
+            &mut progress,
+            (net_listener, net_endpoint),
+            runtime_core::RankCapability::default(),
+        )
+        .err()
+        .expect("wrong token must fail fast")
+        .to_string();
+        assert!(err.contains("rendezvous authentication failed"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "wrong token should fail fast, elapsed={:?}",
+            started.elapsed()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn peer_rejects_plan_with_mismatched_expected_envelope_before_relay() {
+        use clap::Parser;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (_, _, mut plan) = cache_tests::fixture_tps(temp.path(), "env-pin", &[2]);
+        plan.rank = 1;
+        plan.expected_envelope = [0x11u8; 32];
+        let expected_hex = crate::orbit::hex(&[0x22u8; 32]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let net_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let net_endpoint = Endpoint {
+            record: b"a 127.0.0.1/8 -\n".to_vec(),
+            port: net_listener.local_addr().unwrap().port(),
+        };
+        let mut args = match crate::cli::Cli::try_parse_from([
+            "flare",
+            "run",
+            "--rank",
+            "1",
+            "--rendezvous",
+            &address,
+            "--expected-envelope",
+            &expected_hex,
+        ])
+        .unwrap()
+        .command
+        {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ctrl = ControlSocket(flare_helios::execution::RankStream::Tcp(tcp));
+            let _join: Join = read(&mut ctrl).unwrap();
+            write(&mut ctrl, &plan).unwrap();
+            // Peer must abort before sending "ready" or opening any relay.
+            assert!(read::<String>(&mut ctrl).is_err());
+        });
+        let mut progress = StartupProgress::silent();
+        let err = peer_on(
+            &mut args,
+            &mut progress,
+            (net_listener, net_endpoint),
+            runtime_core::RankCapability::default(),
+        )
+        .err()
+        .expect("mismatched envelope must fail")
+        .to_string();
+        assert!(err.contains("--expected-envelope"), "{err}");
+        server.join().unwrap();
     }
 
 }

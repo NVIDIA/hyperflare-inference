@@ -83,6 +83,7 @@ impl Fixture {
                                 snapshot_backing_pages: node.snapshot_backing_pages,
                                 host_restore_ns: node.host_restore_ns,
                                 clock_base_l: node.clock_base_l,
+                                offloadable: node.offloadable,
                             },
                         )
                     })
@@ -396,13 +397,18 @@ impl Fixture {
                 .map(|descendant| descendant.direct_pins)
                 .sum();
             assert_eq!(checkpoint.pins, direct_sum);
+            let direct_children: Vec<CheckpointId> = self
+                .cache
+                .nodes
+                .values()
+                .filter(|child| child.parent == Some(checkpoint.id))
+                .map(|child| child.id)
+                .collect();
+            assert_eq!(checkpoint.child_count, direct_children.len());
             assert_eq!(
-                checkpoint.child_count,
-                self.cache
-                    .nodes
-                    .values()
-                    .filter(|child| child.parent == Some(checkpoint.id))
-                    .count()
+                checkpoint.only_child,
+                (direct_children.len() == 1).then(|| direct_children[0]),
+                "only_child drifted from direct children"
             );
         }
         for retired in &self.cache.retirement {
@@ -603,11 +609,115 @@ fn bounded_cache_ownership_matches_tla() {
     let mut pending_children = 0;
     let mut delayed_retirements = 0;
     let mut duplicate_publications = 0;
+    let mut branch_evictions = 0;
+    let mut multi_node_branch_evictions = 0;
     while let Some(path) = queue.pop_front() {
         let fixture = replay(&path);
         fixture.assert_ownership();
         fixture.assert_rejections_transactional();
         edges.insert((fixture.projection(), [9, 0, 1], fixture.projection()));
+        for branch_idx in 0..fixture.created {
+            let history = fixture.histories[branch_idx].clone();
+            for retain_up_to in [0u64, 64, 128] {
+                let mut branch = fixture.fork();
+                let before_proj = branch.projection();
+                let before_inflation = branch.cache.inflation_l;
+                for i in 0..NODES {
+                    if let Some(id) = branch.ids[i]
+                        && let Ok(checkpoint) = branch.cache.checkpoint(id)
+                    {
+                        branch.last_use[i] = checkpoint.last_use.0;
+                    }
+                }
+                let report = branch
+                    .cache
+                    .evict_branch(std::slice::from_ref(&history), retain_up_to)
+                    .unwrap();
+                assert_eq!(
+                    branch.cache.inflation_l, before_inflation,
+                    "evict_branch must not advance inflation_l"
+                );
+                for retired in &report.retired {
+                    let idx = branch.semantic(retired.checkpoint) - 1;
+                    let before_node = fixture.cache.checkpoint(retired.checkpoint).unwrap();
+                    assert!(before_node.ready, "evict_branch retired unready checkpoint");
+                    assert_eq!(
+                        before_node.pins, 0,
+                        "evict_branch retired pinned checkpoint"
+                    );
+                    assert!(
+                        before_node.prefix.consumed_tokens > retain_up_to,
+                        "evict_branch retired checkpoint at or below retain_up_to_tokens"
+                    );
+                    assert_eq!(
+                        history.key_at(before_node.prefix.consumed_tokens),
+                        Some(before_node.prefix),
+                        "evict_branch retired checkpoint outside branch history"
+                    );
+                    assert_eq!(
+                        branch
+                            .cache
+                            .nodes
+                            .values()
+                            .filter(|child| child.parent == Some(retired.checkpoint))
+                            .count(),
+                        0,
+                        "evict_branch retired checkpoint with live children"
+                    );
+                    branch.retired[idx] = Some(retired.clone());
+                }
+                branch.assert_ownership();
+                for surviving in branch.cache.nodes.values() {
+                    assert!(
+                        !(surviving.ready
+                            && surviving.pins == 0
+                            && surviving.child_count == 0
+                            && surviving.prefix.consumed_tokens > retain_up_to
+                            && history.key_at(surviving.prefix.consumed_tokens)
+                                == Some(surviving.prefix)),
+                        "evict_branch left an eligible ready unpinned leaf in branch"
+                    );
+                }
+                if report.retired.len() == 1 {
+                    let idx = branch.semantic(report.retired[0].checkpoint) as u64;
+                    edges.insert((before_proj, [6, idx, 0], branch.projection()));
+                    branch_evictions += 1;
+                } else if report.retired.len() > 1 {
+                    multi_node_branch_evictions += 1;
+                    let mut stepped = fixture.fork();
+                    for retired in &report.retired {
+                        let step_before = stepped.projection();
+                        let step_retain = retired.key.consumed_tokens.saturating_sub(1);
+                        for i in 0..NODES {
+                            if let Some(id) = stepped.ids[i]
+                                && let Ok(checkpoint) = stepped.cache.checkpoint(id)
+                            {
+                                stepped.last_use[i] = checkpoint.last_use.0;
+                            }
+                        }
+                        let step_report = stepped
+                            .cache
+                            .evict_branch(std::slice::from_ref(&history), step_retain)
+                            .unwrap();
+                        assert_eq!(step_report.retired.len(), 1);
+                        assert_eq!(step_report.retired[0].checkpoint, retired.checkpoint);
+                        let idx = stepped.semantic(retired.checkpoint) - 1;
+                        stepped.retired[idx] = Some(step_report.retired[0].clone());
+                        stepped.assert_ownership();
+                        edges.insert((
+                            step_before,
+                            [6, idx as u64 + 1, 0],
+                            stepped.projection(),
+                        ));
+                    }
+                    assert_eq!(
+                        stepped.projection(),
+                        branch.projection(),
+                        "multi-node evict_branch diverged from step-by-step leaf eviction"
+                    );
+                }
+            }
+        }
         if path.len() == MAX_DEPTH {
             continue;
         }
@@ -643,12 +753,14 @@ fn bounded_cache_ownership_matches_tla() {
             && pending_children > 0
             && delayed_retirements > 0
             && duplicate_publications > 0
+            && branch_evictions > 0
+            && multi_node_branch_evictions > 0
     );
     for (before, action, after) in &edges {
         println!("CACHE_OWNERSHIP_EDGE [{before:?},{action:?},{after:?}]");
     }
     println!(
-        "CACHE_OWNERSHIP_COVERAGE states={} edges={} depth={MAX_DEPTH} compactions={compactions} pending_children={pending_children} delayed_retirements={delayed_retirements} duplicate_publications={duplicate_publications}",
+        "CACHE_OWNERSHIP_COVERAGE states={} edges={} depth={MAX_DEPTH} compactions={compactions} pending_children={pending_children} delayed_retirements={delayed_retirements} duplicate_publications={duplicate_publications} branch_evictions={branch_evictions} multi_node_branch_evictions={multi_node_branch_evictions}",
         visited.len(),
         edges.len()
     );
@@ -717,4 +829,354 @@ fn reclaimable_projection_matches_eviction_with_pins() {
     }
     assert!(cases >= 30);
     println!("CACHE_RECLAIMABLE_CASES {cases}");
+}
+
+#[test]
+fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins_and_inflation() {
+    let make_history = |tokens: &[u32]| {
+        let mut history = PrefixHistory::new([7; 32]);
+        history.append(tokens, &[]).unwrap();
+        history
+    };
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 64).unwrap();
+    let cost = CheckpointCost {
+        prefill_ns: 10_000,
+        snapshot_backing_pages: 1,
+        host_restore_ns: None,
+    };
+    let trunk_tokens: Vec<u32> = (0..64).collect();
+    let trunk_history = make_history(&trunk_tokens);
+    let trunk_id = cache
+        .publish_with_retention_and_cost(
+            &trunk_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(1),
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            1,
+            true,
+            cost,
+        )
+        .unwrap()
+        .id();
+
+    // Sibling branch off trunk (e.g., advancing trunk or another active worker).
+    let mut sibling_tokens = trunk_tokens.clone();
+    sibling_tokens.extend(1000..1064);
+    let sibling_history = make_history(&sibling_tokens);
+    let sibling_id = cache
+        .publish_with_retention_and_cost(
+            &sibling_history,
+            &Publication {
+                parent: Some(trunk_id),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(2),
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            2,
+            true,
+            cost,
+        )
+        .unwrap()
+        .id();
+
+    // Ephemeral branch off trunk: root -> mid -> leaf, plus an Append-style side leaf off mid.
+    let mut branch_tokens = trunk_tokens.clone();
+    branch_tokens.extend(2000..2192);
+    let branch_history = make_history(&branch_tokens);
+    let b_root = cache
+        .publish_with_retention_and_cost(
+            &branch_history,
+            &Publication {
+                parent: Some(trunk_id),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(3),
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            3,
+            true,
+            cost,
+        )
+        .unwrap()
+        .id();
+    let b_mid = cache
+        .publish_with_retention_and_cost(
+            &branch_history,
+            &Publication {
+                parent: Some(b_root),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(4),
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Message,
+            4,
+            true,
+            cost,
+        )
+        .unwrap()
+        .id();
+    let b_leaf = cache
+        .publish_with_retention_and_cost(
+            &branch_history,
+            &Publication {
+                parent: Some(b_mid),
+                consumed_tokens: 256,
+                tail_pages: vec![PageId(4)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(5),
+                    consumed_tokens: 256,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            5,
+            true,
+            cost,
+        )
+        .unwrap()
+        .id();
+    let mut side_tokens = branch_tokens[..192].to_vec();
+    side_tokens.extend(3000..3064);
+    let side_history = make_history(&side_tokens);
+    let b_side = cache
+        .publish_with_retention_and_cost(
+            &side_history,
+            &Publication {
+                parent: Some(b_mid),
+                consumed_tokens: 256,
+                tail_pages: vec![PageId(5)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(6),
+                    consumed_tokens: 256,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            6,
+            true,
+            cost,
+        )
+        .unwrap()
+        .id();
+
+    // Trunk now has 2 children (sibling + b_root), blocking single-child compaction.
+    assert_eq!(cache.checkpoint(trunk_id).unwrap().child_count(), 2);
+    assert_eq!(cache.checkpoint(trunk_id).unwrap().only_child(), None);
+
+    // Pinning b_leaf protects b_leaf -> b_mid -> b_root, and passing only branch_history
+    // must NOT touch the live sibling branch b_side sharing b_mid.
+    cache.pin(b_leaf).unwrap();
+    let inflation_before = cache.inflation_l;
+    let partial = cache.evict_branch(&[branch_history.clone()], 64).unwrap();
+    assert_eq!(partial.retired.len(), 0);
+    assert_eq!(
+        cache.inflation_l, inflation_before,
+        "evict_branch must not advance GDSF inflation_l"
+    );
+    assert!(cache.checkpoint(b_leaf).is_ok());
+    assert!(cache.checkpoint(b_mid).is_ok());
+    assert!(cache.checkpoint(b_root).is_ok());
+    assert!(cache.checkpoint(b_side).is_ok());
+
+    // Record an in-flight GPU use on b_leaf (fence 2) before unpinning so retirement stays fenced.
+    // Evicting branch_history retires only b_leaf while preserving shared b_mid/b_root for b_side.
+    cache.mark_used(b_leaf, Fence(2)).unwrap();
+    cache.unpin(b_leaf).unwrap();
+    let branch_only = cache.evict_branch(&[branch_history.clone()], 64).unwrap();
+    assert_eq!(branch_only.retired.len(), 1);
+    assert_eq!(branch_only.retired[0].checkpoint, b_leaf);
+    assert_eq!(branch_only.pages_scheduled, 1);
+    assert_eq!(
+        cache.inflation_l, inflation_before,
+        "evict_branch must not advance GDSF inflation_l"
+    );
+    assert!(cache.checkpoint(b_leaf).is_err());
+    assert!(cache.checkpoint(b_side).is_ok());
+    assert!(cache.checkpoint(b_mid).is_ok());
+    assert!(cache.checkpoint(b_root).is_ok());
+
+    // Once b_side also finishes, evicting side_history reclaims b_side -> b_mid -> b_root
+    // and restores trunk.only_child back to sibling_id.
+    let rest = cache.evict_branch(&[side_history], 64).unwrap();
+    assert_eq!(rest.retired.len(), 3);
+    assert_eq!(rest.pages_scheduled, 3);
+    assert_eq!(
+        cache.inflation_l, inflation_before,
+        "evict_branch must not advance GDSF inflation_l"
+    );
+
+    // Branch nodes are gone, trunk and sibling survive, and trunk.only_child is restored.
+    assert!(cache.checkpoint(b_root).is_err());
+    assert!(cache.checkpoint(b_mid).is_err());
+    assert!(cache.checkpoint(b_leaf).is_err());
+    assert!(cache.checkpoint(b_side).is_err());
+    assert!(cache.checkpoint(trunk_id).is_ok());
+    assert!(cache.checkpoint(sibling_id).is_ok());
+    assert_eq!(cache.checkpoint(trunk_id).unwrap().child_count(), 1);
+    assert_eq!(
+        cache.checkpoint(trunk_id).unwrap().only_child(),
+        Some(sibling_id)
+    );
+
+    // Fenced pages on b_leaf's ancestor chain (PageId(2..=4)) do not reclaim until fence 2
+    // completes, while b_side (PageId(5), outside b_leaf's chain) reclaims at fence 1.
+    let before_fence = cache.advance_completed(Fence(1)).unwrap();
+    assert!(!before_fence.reusable.pages.contains(&PageId(2)));
+    assert!(!before_fence.reusable.pages.contains(&PageId(3)));
+    assert!(!before_fence.reusable.pages.contains(&PageId(4)));
+    assert!(before_fence.reusable.pages.contains(&PageId(5)));
+    let after_fence = cache.advance_completed(Fence(2)).unwrap();
+    assert!(after_fence.reusable.pages.contains(&PageId(2)));
+    assert!(after_fence.reusable.pages.contains(&PageId(3)));
+    assert!(after_fence.reusable.pages.contains(&PageId(4)));
+}
+
+#[test]
+fn evict_branch_prefilters_non_aligned_checkpoints_by_bucket_and_handles_noop() {
+    let identity = [11u8; 32];
+    let mut cache = PrefixCheckpointCache::new(identity, 16, 16, 64).unwrap();
+
+    // Trunk at 64 tokens, plus non-64-aligned checkpoints on both a target branch
+    // (70 -> 140) and an unrelated branch (70 -> 140) with different bucket digests.
+    let trunk_tokens: Vec<u32> = (1..=64).collect();
+    let mut branch_tokens = trunk_tokens.clone();
+    branch_tokens.extend(1000..1076); // 140 tokens total
+    let mut other_tokens: Vec<u32> = (5000..5140).collect(); // 140 tokens, distinct root bucket
+
+    let mut branch_history = PrefixHistory::new(identity);
+    branch_history.append(&branch_tokens, &[]).unwrap();
+    let mut other_history = PrefixHistory::new(identity);
+    other_history.append(&other_tokens, &[]).unwrap();
+    other_tokens.clear();
+
+    let trunk = cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(1),
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    let b_mid = cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: Some(trunk),
+                consumed_tokens: 70,
+                tail_pages: Vec::new(),
+                snapshot: StateSnapshot {
+                    id: SnapshotId(2),
+                    consumed_tokens: 70,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            2,
+        )
+        .unwrap()
+        .id();
+    let b_leaf = cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: Some(b_mid),
+                consumed_tokens: 140,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(3),
+                    consumed_tokens: 140,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+
+    let o_mid = cache
+        .publish_with_retention(
+            &other_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 70,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(4),
+                    consumed_tokens: 70,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+    let o_leaf = cache
+        .publish_with_retention(
+            &other_history,
+            &Publication {
+                parent: Some(o_mid),
+                consumed_tokens: 140,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(5),
+                    consumed_tokens: 140,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            5,
+        )
+        .unwrap()
+        .id();
+
+    // Exact-prefix no-op: retain_up_to_tokens >= deepest token retires nothing.
+    let noop = cache
+        .evict_branch(std::slice::from_ref(&branch_history), 140)
+        .unwrap();
+    assert!(noop.retired.is_empty());
+
+    // Branch eviction retires non-aligned b_leaf (140) and b_mid (70) while
+    // preserving trunk (64) and unrelated non-aligned checkpoints o_mid/o_leaf.
+    let report = cache
+        .evict_branch(std::slice::from_ref(&branch_history), 64)
+        .unwrap();
+    assert_eq!(report.retired.len(), 2);
+    assert!(cache.checkpoint(trunk).is_ok());
+    assert!(cache.checkpoint(b_mid).is_err());
+    assert!(cache.checkpoint(b_leaf).is_err());
+    assert!(cache.checkpoint(o_mid).is_ok());
+    assert!(cache.checkpoint(o_leaf).is_ok());
 }

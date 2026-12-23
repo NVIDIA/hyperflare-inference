@@ -111,6 +111,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     super::recorder::register(module)?;
     super::core::register(module)?;
     super::conversion::register(module)?;
+    super::prepared_import::register(module)?;
     super::weight_reuse::register(module)?;
     #[cfg(unix)]
     super::transfer::register(module)?;
@@ -131,6 +132,22 @@ pub(crate) fn message<T: prost::Message + Default>(
         .ok_or_else(|| super::invalid(format!("unknown core message {name}")))?;
     let dynamic = prost_reflect::DynamicMessage::deserialize(descriptor, value.clone())?;
     Ok(dynamic.transcode_to()?)
+}
+
+pub(crate) fn message_to_json<T: prost::Message>(
+    name: &str,
+    value: &T,
+) -> super::Result<serde_json::Value> {
+    let pool =
+        prost_reflect::DescriptorPool::decode(helios_core::runtime_core::WIRE_DESCRIPTOR)?;
+    let descriptor = pool
+        .get_message_by_name(&format!("flare.runtime.{name}"))
+        .ok_or_else(|| super::invalid(format!("unknown core message {name}")))?;
+    let dynamic = prost_reflect::DynamicMessage::decode(descriptor, value.encode_to_vec().as_slice())?;
+    let options = prost_reflect::SerializeOptions::new()
+        .use_proto_field_name(true)
+        .stringify_64_bit_integers(false);
+    Ok(dynamic.serialize_with_options(serde_json::value::Serializer, &options)?)
 }
 
 pub(crate) fn execution(

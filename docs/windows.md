@@ -1,8 +1,9 @@
 # Native Windows serving
 
 Flare builds on Windows 11 x64 and ARM64 (`x86_64-pc-windows-msvc`,
-`aarch64-pc-windows-msvc`) to serve prepared `.safetensors` cores matching an
-SM120 or SM121 GPU. The loader accepts payload format version 2 cores and
+`aarch64-pc-windows-msvc`) to serve prepared `.safetensors` cores matching a
+supported GPU (`SM120` or `SM121` by default, or recipe-declared `SM80`, `SM86`,
+or `SM89`). The loader accepts payload format version 2 cores and
 signed format-4/format-6 logical-resource containers
 ([runtime core design](runtime-core-design.md)); loading logical-resource
 containers on Windows is not qualified.
@@ -13,9 +14,10 @@ host-architecture Microsoft Visual C++ Redistributable; release `flare.exe`
 binaries link the static C runtime (`+crt-static`), and the desktop client
 bundles its runtime files.
 
-On WDDM SM89 devices with one copy engine, expert offload uses two queued-frame
-kernels from the signed model core. Export the SM89 offload deployment with
-Ignition on a CUDA preparation host. The same core can serve on Linux and Windows.
+On WDDM discrete Ampere and Ada devices (`SM80`, `SM86`, and `SM89`) with one
+copy engine, expert offload uses two queued-frame kernels from the signed model
+core. Export the offload deployment with Ignition on a CUDA preparation host.
+The same core can serve on Linux and Windows.
 
 ## Build from Linux
 
@@ -140,22 +142,38 @@ the pool size to the core. A zero-byte host pool serves from disk.
 An explicit `--pool-ram` uses the configured limit and surfaces a registration
 failure at the attempted size.
 
-### Queued uploads on discrete Ada GPUs
+### Queued uploads on discrete Ampere and Ada GPUs
 
-When an SM89 WDDM adapter reports one asynchronous copy engine and the rank has
-expert offload enabled, a queued frame uploads request inputs and embedding rows
-from mapped host staging with CUDA kernels. One GPU thread waits for the host
-reader to publish the exact staging generation before the row copy runs. This
-keeps the copy engine available for the preceding frame's expert transfers
-while both model graphs are queued. On these ranks Flare reads completion
-records in mapped host memory after the frame's return event completes.
+When an `SM80`, `SM86`, or `SM89` WDDM adapter reports one asynchronous copy
+engine and the rank has expert offload enabled, a queued frame uploads request
+inputs and embedding rows from mapped host staging with CUDA kernels from the
+`queued_upload` module on Ampere (`SM80`/`SM86`) or the `queued_upload_sm89`
+module on Ada (`SM89`, preserving two-way compatibility with existing Helios
+builds). One GPU thread waits for the host reader to publish the
+exact staging generation before the row copy runs. This keeps the copy engine
+available for the preceding frame's expert transfers while both model graphs
+are queued. On these ranks Flare reads completion records in mapped host memory
+after the frame's return event completes.
 
 ### Unified memory, WDDM commit limit, and virtual addresses
 
 On RTX Spark, CUDA totals include dedicated GPU carveout plus shared system
 RAM, Windows physical-memory APIs report CPU-visible RAM only, and NVML reports
-the carveout only. GPU planning uses CUDA's combined budget; compiler and
-tuning workers are bounded by CPU-visible RAM.
+the carveout only. Flare queries CUDA for the integrated attribute and combined
+capacity before deployment selection. CPU-visible RAM bounds compiler and
+tuning workers.
+
+On RTX Spark (Windows integrated SM121, classified as `unified_shared`), the CLI
+and desktop default to at most half the combined capacity for serving—including
+the model, graphs, caches, and host allocations that share the same DRAM—cap
+automatic concurrency at 4, and cap `--kv-cache-limit auto` at one full context
+plus up to 32,768 tokens per additional slot. Use
+`flare run CORE --memory-limit greedy` or select **Greedy (keep reserves)** in
+the desktop app to remove the 50% ceiling while retaining the usual reserves
+and promoting automatic concurrency and KV sizing to `unified_dedicated` (up to
+8 concurrent requests and `memory` KV growth). A numeric limit replaces the
+reserves as well as the ceiling. Other GPUs default to available memory after
+reserves. See [runtime memory limits](cli-design.md#runtime-memory-limits).
 
 WDDM charges every CUDA allocation (including dedicated carveout) against the
 system commit limit (CPU-visible RAM plus page files; system-managed page files

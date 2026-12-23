@@ -16,10 +16,10 @@
 //! Request bodies are JSON except PUT, whose body is a little-endian `u32` header length, the
 //! JSON header, and the transferred bytes in range order.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::net::{Ipv6Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -39,7 +39,7 @@ use super::cache::{self, Pinned, Pins};
 use super::gpu::{self, Gpu};
 use super::grant::{GRANT_EXPIRED, Grant, Signed};
 use super::identity::{Key, PublicKey};
-use super::session::{FRAME_LIMIT, Role, Session};
+use super::session::{FRAME_LIMIT, PREAUTH_FRAME_LIMIT, Role, Session};
 use super::store::AgentDir;
 use super::{Failure, PROTOCOL_VERSION, frame, hex, hmac_sha256, now};
 
@@ -86,6 +86,10 @@ pub struct Hello {
     /// triggering the legacy whole-file content-addressed blob check.
     #[serde(default)]
     pub sparse_transfer: bool,
+    /// The sender supports `Grant.rendezvous_token`, writes a private ephemeral token file for
+    /// `flare run --rendezvous-token-file`, and pins rank zero to `Grant.rendezvous`.
+    #[serde(default)]
+    pub rendezvous_auth: bool,
 }
 
 impl Hello {
@@ -245,7 +249,7 @@ fn watch_download<T: Send>(
 /// authenticated the session and speak the same protocol.
 pub fn exchange_hello(session: &mut Session, mine: &Hello) -> Result<Hello, Failure> {
     let read = |session: &mut Session| -> Result<Hello, Failure> {
-        let body = session.expect(frame::HELLO)?;
+        let body = session.expect_with_limit(frame::HELLO, PREAUTH_FRAME_LIMIT)?;
         let hello: Hello = serde_json::from_slice(&body)?;
         if hello.version != PROTOCOL_VERSION {
             return Err(format!(
@@ -347,11 +351,14 @@ pub fn free_bytes(path: &Path) -> u64 {
     stat.f_bavail as u64 * stat.f_frsize as u64
 }
 
+/// The JSON body of a frame, read within `limit`.
+fn json_body_with_limit(session: &mut Session, length: u64, limit: u64) -> Result<Value, Failure> {
+    Ok(serde_json::from_slice(&session.read_body(length, limit)?)?)
+}
+
 /// The JSON body of a frame, read within [`FRAME_LIMIT`].
 fn json_body(session: &mut Session, length: u64) -> Result<Value, Failure> {
-    Ok(serde_json::from_slice(
-        &session.read_body(length, FRAME_LIMIT)?,
-    )?)
+    json_body_with_limit(session, length, FRAME_LIMIT)
 }
 
 fn field<'a>(request: &'a Value, name: &str) -> Result<&'a str, Failure> {
@@ -378,6 +385,8 @@ struct Log {
     core_lease: Option<CacheEntry>,
     /// Shared staging-directory lock held when a rank runs directly from `staging/orbit`.
     staging_lease: Option<cache::Lease>,
+    /// Ephemeral `0600` rendezvous token file unlinked when the rank exits or is dropped.
+    rendezvous_token: Option<super::phase2::EphemeralTokenFile>,
 }
 
 const RETAINED_BYTES: usize = 64 << 10;
@@ -385,11 +394,98 @@ const RETAINED_BYTES: usize = 64 << 10;
 /// Sized above a 16-rank burst of 64-stream fabric transfers (15 peers x 64 streams = 960) while
 /// still bounding pre-auth OS threads against connection floods.
 const MAX_PREAUTH_SESSIONS: usize = 1024;
+/// Maximum concurrent unauthenticated sessions from a single source IP.
+/// Sized to accommodate worst-case un-paced protocol-7 16-rank single-rail `--roce-chain` fan-in
+/// (15 downstream ranks x 64 streams = 960) during rolling upgrades while remaining strictly below
+/// [`MAX_PREAUTH_SESSIONS`] so 64 pre-auth slots remain reserved for controllers and other peers.
+const MAX_PREAUTH_PER_IP: usize = 960;
+/// Maximum concurrent in-flight outbound `FETCH_FABRIC` handshakes per `(local, remote)` IP pair.
+/// Bounds pre-auth bursts presented to an upstream neighbor during multi-hop `--roce-ring` and
+/// `--roce-chain` fan-in; each permit is released as soon as the upstream `OK` header arrives so
+/// all established streams transfer payload bytes at full concurrency.
+const MAX_FABRIC_HANDSHAKES_PER_PEER: usize = 32;
 /// Maximum total concurrent agent session threads (fabric burst plus control/attach sessions).
 const MAX_SESSIONS: usize = 1152;
 /// Maximum time the rank reaper waits for stdout/stderr forwarders to reach EOF after the child
 /// exits before releasing GPUs, pins, leases, and notifying attached subscribers.
 const FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct OutboundHandshakeLimiter {
+    in_flight: Mutex<HashMap<(Ipv4Addr, Ipv4Addr), usize>>,
+    available: Condvar,
+}
+
+struct OutboundHandshakeGuard<'a> {
+    limiter: &'a OutboundHandshakeLimiter,
+    key: (Ipv4Addr, Ipv4Addr),
+}
+
+impl OutboundHandshakeLimiter {
+    fn acquire(&self, key: (Ipv4Addr, Ipv4Addr), limit: usize) -> OutboundHandshakeGuard<'_> {
+        let mut in_flight = self.in_flight.lock().unwrap();
+        while in_flight.get(&key).copied().unwrap_or(0) >= limit {
+            in_flight = self.available.wait(in_flight).unwrap();
+        }
+        *in_flight.entry(key).or_insert(0) += 1;
+        OutboundHandshakeGuard { limiter: self, key }
+    }
+}
+
+impl Drop for OutboundHandshakeGuard<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self.limiter.in_flight.lock().unwrap();
+        if let Some(count) = in_flight.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                in_flight.remove(&self.key);
+            }
+        }
+        self.limiter.available.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct PreauthIpCounts {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct PreauthIpGuard {
+    tracker: Arc<PreauthIpCounts>,
+    ip: IpAddr,
+}
+
+impl PreauthIpCounts {
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr, limit: usize) -> Option<PreauthIpGuard> {
+        let mut counts = self.counts.lock().unwrap();
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(PreauthIpGuard {
+            tracker: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for PreauthIpGuard {
+    fn drop(&mut self) {
+        let mut counts = self.tracker.counts.lock().unwrap();
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+struct PreauthGuard {
+    _global: SlotGuard,
+    _per_ip: PreauthIpGuard,
+}
 
 /// Bounded slot counter released on drop.
 struct SlotGuard(Arc<AtomicUsize>);
@@ -489,6 +585,7 @@ impl Group {
         log.pins = None;
         log.core_lease = None;
         log.staging_lease = None;
+        log.rendezvous_token = None;
         *self.sleep_state.lock().unwrap() = GroupSleepState::Awake;
     }
 
@@ -966,6 +1063,14 @@ pub struct Agent {
     /// Canonical `models/<model>/<version>` entries whose reuse verification failed, keyed to the
     /// entry's on-disk identity at failure time so replaced/repaired entries recover automatically.
     unusable_canonical: Mutex<std::collections::HashMap<(String, String), EntryDiskIdentity>>,
+    /// Serializes pairing and controller-set updates on `controllers.toml`.
+    controllers_lock: Mutex<()>,
+    /// Bounds concurrent in-flight outbound `FETCH_FABRIC` handshakes per `(local, remote)` IP pair.
+    fabric_handshakes: OutboundHandshakeLimiter,
+    #[cfg(test)]
+    auth_timeout: Duration,
+    #[cfg(test)]
+    max_preauth_per_ip: usize,
     #[cfg(test)]
     fabric_endpoints: Option<Vec<u8>>,
     #[cfg(test)]
@@ -1315,6 +1420,12 @@ impl Agent {
             gpus,
             sampled_gpus: Mutex::new(None),
             unusable_canonical: Mutex::new(std::collections::HashMap::new()),
+            controllers_lock: Mutex::new(()),
+            fabric_handshakes: OutboundHandshakeLimiter::default(),
+            #[cfg(test)]
+            auth_timeout: super::session::HANDSHAKE_TIMEOUT,
+            #[cfg(test)]
+            max_preauth_per_ip: MAX_PREAUTH_PER_IP,
             #[cfg(test)]
             fabric_endpoints: None,
             #[cfg(test)]
@@ -1444,6 +1555,7 @@ impl Agent {
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
         });
         self.groups.lock().unwrap().push(group.clone());
@@ -2241,6 +2353,7 @@ impl Agent {
             roce_hairpin: true,
             sleep: true,
             sparse_transfer: true,
+            rendezvous_auth: true,
         })
     }
 
@@ -2456,6 +2569,11 @@ pub fn serve_on(listener: TcpListener, agent: Arc<Agent>) -> Result<(), Failure>
     }
     let active_sessions = Arc::new(AtomicUsize::new(0));
     let preauth_sessions = Arc::new(AtomicUsize::new(0));
+    let preauth_per_ip = Arc::new(PreauthIpCounts::default());
+    #[cfg(test)]
+    let max_preauth_per_ip = agent.max_preauth_per_ip;
+    #[cfg(not(test))]
+    let max_preauth_per_ip = MAX_PREAUTH_PER_IP;
     for connection in listener.incoming() {
         let Ok(stream) = connection else { continue };
         let Some(session_guard) = SlotGuard::try_acquire(&active_sessions, MAX_SESSIONS) else {
@@ -2469,7 +2587,7 @@ pub fn serve_on(listener: TcpListener, agent: Arc<Agent>) -> Result<(), Failure>
             drop(stream);
             continue;
         };
-        let Some(preauth_guard) = SlotGuard::try_acquire(&preauth_sessions, MAX_PREAUTH_SESSIONS)
+        let Some(global_preauth) = SlotGuard::try_acquire(&preauth_sessions, MAX_PREAUTH_SESSIONS)
         else {
             let peer = stream
                 .peer_addr()
@@ -2481,15 +2599,27 @@ pub fn serve_on(listener: TcpListener, agent: Arc<Agent>) -> Result<(), Failure>
             drop(stream);
             continue;
         };
+        let Ok(peer_addr) = stream.peer_addr() else {
+            drop(stream);
+            continue;
+        };
+        let peer_ip = peer_addr.ip().to_canonical();
+        let Some(per_ip_preauth) = preauth_per_ip.try_acquire(peer_ip, max_preauth_per_ip) else {
+            eprintln!(
+                "shedding connection from {peer_addr}: per-IP pre-auth limit ({max_preauth_per_ip}) reached"
+            );
+            drop(stream);
+            continue;
+        };
+        let preauth_guard = PreauthGuard {
+            _global: global_preauth,
+            _per_ip: per_ip_preauth,
+        };
         let agent = agent.clone();
         thread::spawn(move || {
             let _session_guard = session_guard;
-            let peer = stream
-                .peer_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_default();
             if let Err(error) = session(&agent, stream, Some(preauth_guard)) {
-                eprintln!("{peer}: {error}");
+                eprintln!("{peer_addr}: {error}");
             }
         });
     }
@@ -2499,8 +2629,11 @@ pub fn serve_on(listener: TcpListener, agent: Arc<Agent>) -> Result<(), Failure>
 fn session(
     agent: &Arc<Agent>,
     stream: TcpStream,
-    mut preauth_guard: Option<SlotGuard>,
+    mut preauth_guard: Option<PreauthGuard>,
 ) -> Result<(), Failure> {
+    #[cfg(test)]
+    let mut session = Session::accept_with_timeout(stream, &agent.key, agent.auth_timeout)?;
+    #[cfg(not(test))]
     let mut session = Session::accept(stream, &agent.key)?;
     let hello = exchange_hello(&mut session, &agent.hello()?)?;
     let mut pinned = Pinned::new(&agent.pins);
@@ -2528,7 +2661,7 @@ fn session(
         }
         let result = match tag {
             frame::PAIR => {
-                let request = json_body(&mut session, length)?;
+                let request = json_body_with_limit(&mut session, length, PREAUTH_FRAME_LIMIT)?;
                 let reply = pair(agent, &mut session, &hello, &request);
                 if reply.is_ok() {
                     agent.refresh_mdns();
@@ -2568,6 +2701,7 @@ fn session(
             .into()),
             frame::CONTROLLERS => {
                 let record: Signed = serde_json::from_value(json_body(&mut session, length)?)?;
+                let _controllers_guard = agent.controllers_lock.lock().unwrap();
                 agent
                     .dir
                     .apply_controllers(&record)
@@ -2739,6 +2873,7 @@ fn pair(
     hello: &Hello,
     request: &Value,
 ) -> Result<Vec<u8>, Failure> {
+    let _controllers_guard = agent.controllers_lock.lock().unwrap();
     if agent.dir.controllers()?.is_some() {
         return Err("this node is paired; add controllers with `flare orbit controllers add` or run `flare agent reset` on it".into());
     }
@@ -2761,7 +2896,7 @@ fn pair(
             }
             let set = agent.dir.apply_controllers(&record)?;
             agent.dir.consume_join_code()?;
-            agent.dir.clear_accept_first();
+            agent.dir.clear_accept_first()?;
             reply["proof"] = hex(&hmac_sha256(
                 &code.key,
                 &[b"node".as_slice(), &hash].concat(),
@@ -2769,13 +2904,13 @@ fn pair(
             .into();
             reply["revision"] = set.revision.into();
         }
-        _ if agent.dir.accept_first() => {
+        (Some(_), None) => return Err("this node requires its join code".into()),
+        (None, _) if agent.dir.accept_first() => {
             let set = agent.dir.apply_controllers(&record)?;
-            agent.dir.clear_accept_first();
+            agent.dir.clear_accept_first()?;
             agent.dir.consume_join_code()?;
             reply["revision"] = set.revision.into();
         }
-        (Some(_), None) => return Err("this node requires its join code".into()),
         (None, _) => {
             return Err(
                 "this node accepts no pairing: install it with a join code or --accept-first"
@@ -4454,6 +4589,9 @@ fn fabric_upstream(
         .get(index.checked_sub(1).ok_or("source has no upstream hop")?)
         .ok_or("missing upstream hop")?;
     let (local, remote) = super::fabric::topology(grant)?.hop(rank, previous, rail)?;
+    let handshake_guard = agent
+        .fabric_handshakes
+        .acquire((local, *remote.ip()), MAX_FABRIC_HANDSHAKES_PER_PEER);
     let mut upstream = Session::connect_from(local, remote, &agent.key)?;
     authenticate_source(
         agent,
@@ -4462,6 +4600,7 @@ fn fabric_upstream(
     )?;
     upstream.write_frame(frame::FETCH_FABRIC, &serde_json::to_vec(request)?)?;
     expect_bytes(&mut upstream, length)?;
+    drop(handshake_guard);
     Ok(upstream)
 }
 
@@ -4469,7 +4608,7 @@ fn fetch_fabric(
     agent: &Agent,
     session: &mut Session,
     pinned: &mut Pinned,
-    preauth_guard: &mut Option<SlotGuard>,
+    preauth_guard: &mut Option<PreauthGuard>,
     request: &Value,
 ) -> Result<(), Failure> {
     let grant = agent.grant(&request["grant"])?;
@@ -4508,7 +4647,7 @@ fn fetch(
     agent: &Agent,
     session: &mut Session,
     pinned: &mut Pinned,
-    preauth_guard: &mut Option<SlotGuard>,
+    preauth_guard: &mut Option<PreauthGuard>,
     request: &Value,
 ) -> Result<(), Failure> {
     let grant = agent.grant(&request["grant"])?;
@@ -4645,6 +4784,50 @@ fn core_file_size(path: &Path) -> Result<u64, Failure> {
     Ok(info.len())
 }
 
+/// Reject wildcard, flag-like, malformed, or zero-port rendezvous addresses before invoking `flare run`.
+fn validate_grant_rendezvous(address: &str) -> Result<(), Failure> {
+    let Some((host, port_str)) = address.rsplit_once(':') else {
+        return Err("grant rendezvous lacks a port".into());
+    };
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(format!("grant rendezvous host {host:?} is invalid").into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("grant rendezvous port {port_str:?} is invalid"))?;
+    if port == 0 {
+        return Err("grant rendezvous port must be non-zero".into());
+    }
+    let unbracketed = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.is_empty() {
+            return Err(format!("grant rendezvous host {host:?} is invalid").into());
+        }
+        inner
+    } else if host.contains(':') || host.contains('[') || host.contains(']') {
+        return Err(format!("grant rendezvous host {host:?} is invalid").into());
+    } else {
+        host
+    };
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        let is_wildcard = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+            }
+        };
+        if is_wildcard {
+            return Err(format!(
+                "grant rendezvous address {address:?} must specify a concrete IP, not a wildcard"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     let (grant, owner) = agent.grant_with_signer(&request["grant"])?;
     let rank = request["rank"].as_u64().ok_or("request lacks rank")? as usize;
@@ -4752,21 +4935,29 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         command.arg(core_path);
     }
     command.arg("--core-cache").arg(&agent.core_cache);
+    let mut rendezvous_token_file: Option<super::phase2::EphemeralTokenFile> = None;
     if !grant.single_host {
-        let port = grant
-            .rendezvous
-            .rsplit_once(':')
-            .map(|(_, port)| port)
-            .ok_or("grant rendezvous lacks a port")?;
+        validate_grant_rendezvous(&grant.rendezvous)?;
         command
             .arg("--rank")
             .arg(rank.to_string())
             .arg("--rendezvous")
-            .arg(if rank == 0 {
-                format!("0.0.0.0:{port}")
-            } else {
-                grant.rendezvous.clone()
-            });
+            .arg(&grant.rendezvous);
+        if let Some(token_hex) = grant.rendezvous_token.as_deref() {
+            let token_bytes = super::unhex32(token_hex)?;
+            let token_dir = agent.dir.root.join("rendezvous");
+            let ephemeral = super::phase2::EphemeralTokenFile::create_named(
+                &token_dir,
+                &token_bytes,
+                "rendezvous-token",
+                "rendezvous token",
+            )?;
+            command.arg("--rendezvous-token-file").arg(ephemeral.path());
+            rendezvous_token_file = Some(ephemeral);
+        }
+        if let Some(digest) = expected_envelope {
+            command.arg("--expected-envelope").arg(hex(&digest));
+        }
     }
     if grant.roce_ring && grant.roce_chain {
         return Err("grant selects both ring and chain".into());
@@ -4961,6 +5152,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             pins: Some(pins),
             core_lease,
             staging_lease,
+            rendezvous_token: rendezvous_token_file,
         }),
     });
     groups.push(group.clone());
@@ -6127,6 +6319,33 @@ fn systemd_unit(listen: &str, core_cache: Option<&Path>, no_mdns: bool) -> Strin
     )
 }
 
+/// Configure pairing mode for `dir`, clearing any stale state from the alternate mode.
+fn prepare_pairing(
+    dir: &AgentDir,
+    join_code: Option<&str>,
+    accept_first: bool,
+) -> Result<Option<String>, Failure> {
+    if accept_first && join_code.is_some() {
+        return Err("--accept-first and --join-code cannot be used together".into());
+    }
+    if accept_first {
+        dir.consume_join_code()?;
+        dir.set_accept_first()?;
+        Ok(None)
+    } else {
+        let code = match join_code {
+            Some(code) => super::normalize_code(code),
+            None => super::store::new_join_code()?,
+        };
+        if code.len() < 16 {
+            return Err("a join code needs at least 16 characters".into());
+        }
+        dir.clear_accept_first()?;
+        dir.set_join_code(&code, 24 * 3600)?;
+        Ok(Some(code))
+    }
+}
+
 /// Install this executable as the host's agent service and prepare pairing.
 pub fn install(
     listen: &str,
@@ -6151,20 +6370,7 @@ pub fn install(
         unit_dir.join("flare-agent.service"),
         systemd_unit(listen, core_cache, no_mdns),
     )?;
-    let code = if accept_first {
-        dir.set_accept_first()?;
-        None
-    } else {
-        let code = match join_code {
-            Some(code) => super::normalize_code(code),
-            None => super::store::new_join_code()?,
-        };
-        if code.len() < 16 {
-            return Err("a join code needs at least 16 characters".into());
-        }
-        dir.set_join_code(&code, 24 * 3600)?;
-        Some(code)
-    };
+    let code = prepare_pairing(&dir, join_code, accept_first)?;
     let mut service = Vec::new();
     for arguments in [
         ["systemctl", "--user", "daemon-reload"].as_slice(),
@@ -6424,6 +6630,10 @@ pub mod tests {
     }
 
     pub fn harness(seed: u8) -> Harness {
+        harness_with_preauth_per_ip(seed, MAX_PREAUTH_PER_IP)
+    }
+
+    fn harness_with_preauth_per_ip(seed: u8, max_preauth_per_ip: usize) -> Harness {
         let temp = tempfile::tempdir().unwrap();
         let dir = AgentDir::new(temp.path().join("agent"));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6446,6 +6656,7 @@ pub mod tests {
             Box::new(|| Ok(fake_gpus())),
         )
         .unwrap();
+        agent.max_preauth_per_ip = max_preauth_per_ip;
         agent.executable = temp.path().join("installed-flare");
         agent.fabric_endpoints = Some(b"loopback 127.0.0.1/8 -\n".to_vec());
         fs::write(&agent.executable, "#!/bin/sh\necho \"$0\"\necho \"$@\"\n").unwrap();
@@ -6536,6 +6747,7 @@ pub mod tests {
             roce_hairpin: true,
             sleep: true,
             sparse_transfer: true,
+            rendezvous_auth: true,
         }
     }
 
@@ -6622,6 +6834,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -7102,7 +7315,7 @@ pub mod tests {
         let command = lines.iter().find(|l| l.starts_with("run ")).unwrap();
         assert!(
             command.contains(
-                "--rank 0 --rendezvous 0.0.0.0:29800 \
+                "--rank 0 --rendezvous 127.0.0.1:29800 \
                  --max-concurrency 2 --port 8001 --publisher-keys"
             ),
             "{command}"
@@ -7144,7 +7357,7 @@ pub mod tests {
     fn running_groups_are_stopped_and_outlive_their_controller_session() {
         let harness = harness(5);
         let mut session = pair_accept_first(&harness);
-        let script = "#!/bin/sh\necho started\ntrap 'echo stopped; exit 7' TERM\nwhile true; do sleep 0.1; done\n";
+        let script = "#!/bin/sh\ntrap 'echo stopped; exit 7' TERM\necho started\nwhile true; do sleep 0.1; done\n";
         let name = cache::binary_name(script.as_bytes());
         put(&mut session, "binary", &name, script.as_bytes(), None);
         put(
@@ -7235,6 +7448,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -7246,7 +7460,7 @@ pub mod tests {
     fn groups_run_together_on_disjoint_gpus_and_status_lists_them() {
         let harness = harness(8);
         let mut session = pair_accept_first(&harness);
-        let script = "#!/bin/sh\necho \"gpus=$CUDA_VISIBLE_DEVICES args=$*\"\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n";
+        let script = "#!/bin/sh\ntrap 'exit 0' TERM\necho \"gpus=$CUDA_VISIBLE_DEVICES args=$*\"\nwhile true; do sleep 0.1; done\n";
         let name = cache::binary_name(script.as_bytes());
         put(&mut session, "binary", &name, script.as_bytes(), None);
         put(
@@ -7317,6 +7531,18 @@ pub mod tests {
                 &run_request(&grant_on_gpus(&harness, "second", &[b]), 0, &name),
             )
             .unwrap();
+        let second_line = loop {
+            let (tag, body) = running_second.read_frame().unwrap();
+            assert_eq!(tag, frame::LOG);
+            if !body.is_empty() {
+                break String::from_utf8(body).unwrap();
+            }
+        };
+        assert!(
+            second_line.starts_with(&format!("gpus={b} args=run "))
+                && second_line.ends_with("--gpus 0"),
+            "{second_line}"
+        );
         let mut session = connect(&harness, &harness.controller);
         let status: Value =
             serde_json::from_slice(&session.request(frame::STATUS, &json!({})).unwrap()).unwrap();
@@ -7396,6 +7622,7 @@ pub mod tests {
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
             metrics: Mutex::new(None),
             sleep_state: Mutex::new(GroupSleepState::Awake),
@@ -7755,6 +7982,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -7862,6 +8090,7 @@ pub mod tests {
                 transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap()),
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             };
@@ -8068,6 +8297,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -8285,6 +8515,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now().saturating_sub(120),
                 expires: now().saturating_sub(1),
             },
@@ -8397,6 +8628,7 @@ pub mod tests {
                 transfer_fabric: None,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -8485,6 +8717,7 @@ exit 0
                     roce_chain,
                     roce_hairpin: true,
                     spec_digest: None,
+                    rendezvous_token: None,
                     transfer_fabric: None,
                     single_host: false,
                     issued: now(),
@@ -9005,6 +9238,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -9177,6 +9411,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -9291,6 +9526,7 @@ exit 0
                 issued: now(),
                 expires: now() + 60,
                 spec_digest: None,
+                rendezvous_token: None,
             },
         )
         .unwrap();
@@ -9449,6 +9685,7 @@ exit 0
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
             metrics: Mutex::new(None),
             sleep_state: Mutex::new(GroupSleepState::Awake),
@@ -9536,6 +9773,7 @@ exit 0
                     pins: None,
                     core_lease: None,
                     staging_lease: None,
+                    rendezvous_token: None,
                 }),
                 metrics: Mutex::new(None),
                 sleep_state: Mutex::new(state),
@@ -9676,6 +9914,7 @@ exit 0
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
             metrics: Mutex::new(None),
             sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
@@ -9761,6 +10000,7 @@ exit 0
                     pins: None,
                     core_lease: None,
                     staging_lease: None,
+                    rendezvous_token: None,
                 }),
                 metrics: Mutex::new(None),
                 sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
@@ -10014,6 +10254,7 @@ exit 0
                     pins: None,
                     core_lease: None,
                     staging_lease: None,
+                    rendezvous_token: None,
                 }),
                 metrics: Mutex::new(None),
                 sleep_state: Mutex::new(state),
@@ -10180,6 +10421,7 @@ exit 0
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
             metrics: Mutex::new(None),
             sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
@@ -10233,6 +10475,7 @@ exit 0
                     pins: None,
                     core_lease: None,
                     staging_lease: None,
+                    rendezvous_token: None,
                 }),
                 metrics: Mutex::new(None),
                 sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
@@ -10383,6 +10626,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -10463,6 +10707,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -10676,6 +10921,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -10754,6 +11000,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -11032,6 +11279,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -11279,6 +11527,7 @@ exit 0
             roce_chain: false,
             roce_hairpin: false,
             spec_digest: None,
+            rendezvous_token: None,
             issued: now(),
             expires: now() + 60,
         };
@@ -11389,6 +11638,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -11647,6 +11897,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -11868,6 +12119,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -12238,6 +12490,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -12554,6 +12807,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -12708,6 +12962,775 @@ exit 0
             assert_eq!(warm2["verified"], false);
         } else {
             fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+    }
+
+    #[test]
+    fn reinstall_clears_stale_accept_first_and_pair_enforces_join_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+
+        assert!(prepare_pairing(&dir, Some("ABCD-EFGH-IJKL-MNOP"), true).is_err());
+
+        // Switching between --accept-first and join-code modes clears the alternate marker.
+        assert!(prepare_pairing(&dir, None, true).unwrap().is_none());
+        assert!(dir.accept_first());
+        assert!(dir.join_code().unwrap().is_none());
+
+        let code = prepare_pairing(&dir, Some("ABCD-EFGH-IJKL-MNOP"), false)
+            .unwrap()
+            .expect("join code");
+        assert_eq!(code, "ABCDEFGHIJKLMNOP");
+        assert!(!dir.accept_first());
+        assert!(dir.join_code().unwrap().is_some());
+
+        assert!(prepare_pairing(&dir, None, true).unwrap().is_none());
+        assert!(dir.accept_first());
+        assert!(dir.join_code().unwrap().is_none());
+
+        // Even if both `join-code` and `accept-first` exist on disk, `PAIR` without `proof`
+        // must be rejected and leave both markers intact.
+        let harness = harness(101);
+        harness.agent.dir.set_accept_first().unwrap();
+        harness
+            .agent
+            .dir
+            .set_join_code("ABCD-EFGH-IJKL-MNOP", 60)
+            .unwrap();
+        let mut session = connect(&harness, &harness.controller);
+        let err = session
+            .request(
+                frame::PAIR,
+                &json!({"controllers": record(&harness.controller)}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requires its join code"), "{err}");
+        assert!(harness.agent.dir.controllers().unwrap().is_none());
+        assert!(harness.agent.dir.accept_first());
+        assert!(harness.agent.dir.join_code().unwrap().is_some());
+
+        // A valid join-code proof pairs the node and clears both markers.
+        let mut session = connect(&harness, &harness.controller);
+        let key = crate::orbit::store::join_key("ABCD-EFGH-IJKL-MNOP");
+        let proof = hmac_sha256(
+            &key,
+            &[b"controller".as_slice(), session.handshake_hash()].concat(),
+        );
+        session
+            .request(
+                frame::PAIR,
+                &json!({"proof": hex(&proof), "controllers": record(&harness.controller)}),
+            )
+            .unwrap();
+        assert!(!harness.agent.dir.accept_first());
+        assert!(harness.agent.dir.join_code().unwrap().is_none());
+        assert!(harness.agent.dir.controllers().unwrap().is_some());
+    }
+
+    #[test]
+    fn expired_join_code_clears_stale_accept_first_and_rejects_pair() {
+        let harness = harness(107);
+        harness.agent.dir.set_accept_first().unwrap();
+        let expired_key = crate::orbit::store::join_key("ABCD-EFGH-IJKL-MNOP");
+        fs::write(
+            harness.agent.dir.root.join("join-code"),
+            format!("{} {}\n", hex(&expired_key), now().saturating_sub(1)),
+        )
+        .unwrap();
+
+        let mut session = connect(&harness, &harness.controller);
+        let err = session
+            .request(
+                frame::PAIR,
+                &json!({"controllers": record(&harness.controller)}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("accepts no pairing"), "{err}");
+        assert!(!harness.agent.dir.accept_first());
+        assert!(harness.agent.dir.join_code().unwrap().is_none());
+        assert!(harness.agent.dir.controllers().unwrap().is_none());
+    }
+
+    #[test]
+    fn preauth_frame_limit_rejects_oversized_hello_and_pair() {
+        let harness = harness(102);
+        harness.agent.dir.set_accept_first().unwrap();
+
+        // Oversized HELLO (> PREAUTH_FRAME_LIMIT) causes the agent to drop the connection.
+        let mut hello_sess = Session::connect(&harness.address, &harness.controller).unwrap();
+        let mut big_hello = serde_json::to_value(controller_hello(&harness.controller)).unwrap();
+        big_hello["name"] = json!("h".repeat((PREAUTH_FRAME_LIMIT as usize) + 1024));
+        let _ = hello_sess.write_frame(frame::HELLO, &serde_json::to_vec(&big_hello).unwrap());
+        assert!(hello_sess.read_frame().is_err());
+
+        // Oversized PAIR payload (> PREAUTH_FRAME_LIMIT) is rejected pre-auth.
+        let mut session = connect(&harness, &harness.controller);
+        let oversized = "a".repeat((PREAUTH_FRAME_LIMIT as usize) + 1024);
+        let err = session
+            .request(
+                frame::PAIR,
+                &json!({
+                    "controllers": record(&harness.controller),
+                    "padding": oversized,
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exceeds")
+                || err.contains("Connection reset")
+                || err.contains("unexpected eof")
+                || err.contains("failed to fill whole buffer"),
+            "{err}"
+        );
+        assert!(harness.agent.dir.controllers().unwrap().is_none());
+    }
+
+    #[test]
+    fn per_ip_preauth_tracker_and_serve_on_shedding() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let tracker = Arc::new(PreauthIpCounts::default());
+        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)).to_canonical();
+        let ip_a_mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()).to_canonical();
+        assert_eq!(ip_a, ip_a_mapped);
+        let ip_b = IpAddr::V6(Ipv6Addr::LOCALHOST).to_canonical();
+        assert!(MAX_PREAUTH_PER_IP < MAX_PREAUTH_SESSIONS);
+        assert!(MAX_PREAUTH_PER_IP >= 15 * 64);
+
+        let mut guards = Vec::new();
+        for _ in 0..MAX_PREAUTH_PER_IP {
+            guards.push(tracker.try_acquire(ip_a, MAX_PREAUTH_PER_IP).unwrap());
+        }
+        assert!(tracker.try_acquire(ip_a, MAX_PREAUTH_PER_IP).is_none());
+        assert!(
+            tracker
+                .try_acquire(ip_a_mapped, MAX_PREAUTH_PER_IP)
+                .is_none()
+        );
+        let other = tracker.try_acquire(ip_b, MAX_PREAUTH_PER_IP).unwrap();
+        drop(other);
+        guards.pop();
+        assert!(tracker.try_acquire(ip_a, MAX_PREAUTH_PER_IP).is_some());
+        drop(guards);
+
+        // Live `serve_on` test with `max_preauth_per_ip = 2` and short handshake timeout.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let mut agent = Agent::with_fakes(
+            dir,
+            temp.path().join("cache"),
+            Box::new(|_, _, _, _, _, _| Ok(None)),
+            Box::new(|| Ok(fake_gpus())),
+        )
+        .unwrap();
+        agent.max_preauth_per_ip = 2;
+        agent.auth_timeout = Duration::from_millis(400);
+        let agent = Arc::new(agent);
+        {
+            let agent = agent.clone();
+            thread::spawn(move || serve_on(listener, agent));
+        }
+
+        // Hold two unauthenticated TCP sockets open to saturate the per-IP cap, polling briefly
+        // until `serve_on` has accepted both and sheds a third attempt.
+        let held1 = TcpStream::connect(&address).unwrap();
+        let held2 = TcpStream::connect(&address).unwrap();
+        let probe_key = Key::from_seed(&[103; 32]).unwrap();
+        let mut shed = false;
+        for _ in 0..50 {
+            if Session::connect(&address, &probe_key).is_err() {
+                shed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(shed, "third concurrent pre-auth connection from same IP must be shed");
+
+        // Dropping the held connections releases their per-IP slots; poll until accepted again.
+        drop(held1);
+        drop(held2);
+        let controller = Key::from_seed(&[104; 32]).unwrap();
+        agent.dir.set_accept_first().unwrap();
+        let mut session = None;
+        for _ in 0..50 {
+            if let Ok(conn) = Session::connect(&address, &controller) {
+                session = Some(conn);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut session = session.expect("pre-auth slot should recover after held sockets close");
+        exchange_hello(&mut session, &controller_hello(&controller)).unwrap();
+        session
+            .request(frame::PAIR, &json!({"controllers": record(&controller)}))
+            .unwrap();
+    }
+
+    #[test]
+    fn concurrent_pair_attempts_are_serialized() {
+        let harness = harness(105);
+        harness.agent.dir.set_accept_first().unwrap();
+        let key_a = &harness.controller;
+        let key_b = Key::from_seed(&[106; 32]).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let (res_a, res_b) = thread::scope(|scope| {
+            let b1 = barrier.clone();
+            let h = &harness;
+            let t1 = scope.spawn(move || {
+                let mut sess = connect(h, key_a);
+                b1.wait();
+                sess.request(frame::PAIR, &json!({"controllers": record(key_a)}))
+            });
+            let b2 = barrier.clone();
+            let k_b = &key_b;
+            let t2 = scope.spawn(move || {
+                let mut sess = connect(h, k_b);
+                b2.wait();
+                sess.request(frame::PAIR, &json!({"controllers": record(k_b)}))
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+
+        let successes = [&res_a, &res_b].iter().filter(|r| r.is_ok()).count();
+        let failures = [&res_a, &res_b].iter().filter(|r| r.is_err()).count();
+        assert_eq!(
+            (successes, failures),
+            (1, 1),
+            "expected exactly one winner: a={res_a:?}, b={res_b:?}"
+        );
+        let (_, set) = harness.agent.dir.controllers().unwrap().unwrap();
+        assert_eq!(set.keys.len(), 1);
+        let winner = if res_a.is_ok() { key_a } else { &key_b };
+        assert_eq!(set.keys[0].public_key, winner.public().to_hex());
+    }
+
+    #[test]
+    fn concurrent_controllers_updates_are_serialized() {
+        let harness = harness(108);
+        pair_accept_first(&harness);
+        let next_a = Key::from_seed(&[109; 32]).unwrap();
+        let next_b = Key::from_seed(&[110; 32]).unwrap();
+        let rev2_a = Signed::sign(
+            &harness.controller,
+            &ControllerSet {
+                revision: 2,
+                keys: vec![ControllerKey {
+                    name: "next-a".into(),
+                    public_key: next_a.public().to_hex(),
+                }],
+            },
+        )
+        .unwrap();
+        let rev2_b = Signed::sign(
+            &harness.controller,
+            &ControllerSet {
+                revision: 2,
+                keys: vec![ControllerKey {
+                    name: "next-b".into(),
+                    public_key: next_b.public().to_hex(),
+                }],
+            },
+        )
+        .unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let (res_a, res_b) = thread::scope(|scope| {
+            let b1 = barrier.clone();
+            let h = &harness;
+            let r_a = &rev2_a;
+            let t1 = scope.spawn(move || {
+                let mut sess = connect(h, &h.controller);
+                b1.wait();
+                sess.write_frame(frame::CONTROLLERS, &serde_json::to_vec(r_a).unwrap())
+                    .unwrap();
+                sess.expect(frame::OK)
+            });
+            let b2 = barrier.clone();
+            let r_b = &rev2_b;
+            let t2 = scope.spawn(move || {
+                let mut sess = connect(h, &h.controller);
+                b2.wait();
+                sess.write_frame(frame::CONTROLLERS, &serde_json::to_vec(r_b).unwrap())
+                    .unwrap();
+                sess.expect(frame::OK)
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+
+        let successes = [&res_a, &res_b].iter().filter(|r| r.is_ok()).count();
+        let failures = [&res_a, &res_b].iter().filter(|r| r.is_err()).count();
+        assert_eq!(
+            (successes, failures),
+            (1, 1),
+            "expected exactly one revision-2 update: a={res_a:?}, b={res_b:?}"
+        );
+        let (_, set) = harness.agent.dir.controllers().unwrap().unwrap();
+        assert_eq!(set.revision, 2);
+        let expected = if res_a.is_ok() { &next_a } else { &next_b };
+        assert_eq!(set.keys[0].public_key, expected.public().to_hex());
+    }
+
+    #[test]
+    fn multihop_chain_fan_in_exceeding_128_streams_succeeds_with_pacing() {
+        use crate::orbit::{fabric, store::Node};
+
+        // 4-rank single-rail chain (rank0 <- rank1 <- rank2 <- rank3) with 64 streams per
+        // downstream rank produces 192 concurrent FETCH_FABRIC streams relayed through rank1's
+        // single neighbor IP into rank0. Cap rank0's per-IP pre-auth limit at
+        // MAX_FABRIC_HANDSHAKES_PER_PEER (32, well below 128 and 192) to prove outbound pacing
+        // keeps concurrent pre-auth handshakes within the bound while every stream completes.
+        let controller = Key::from_seed(&[111; 32]).unwrap();
+        let hosts = (0u8..4)
+            .map(|idx| {
+                let per_ip = if idx == 0 {
+                    MAX_FABRIC_HANDSHAKES_PER_PEER
+                } else {
+                    MAX_PREAUTH_PER_IP
+                };
+                Harness {
+                    controller: Key::from_seed(&[111; 32]).unwrap(),
+                    ..harness_with_preauth_per_ip(111 + idx, per_ip)
+                }
+            })
+            .collect::<Vec<_>>();
+        for host in &hosts {
+            pair_accept_first(host);
+        }
+        let nodes = hosts
+            .iter()
+            .enumerate()
+            .map(|(rank, h)| Node {
+                name: format!("chain-rank{rank}"),
+                address: h.address.clone(),
+                public_key: h.agent.key.public().to_hex(),
+                fingerprint: h.agent.key.public().fingerprint(),
+            })
+            .collect::<Vec<_>>();
+        let records = hosts
+            .iter()
+            .map(|h| {
+                connect(h, &controller)
+                    .request(frame::FABRIC, &json!({}))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        let bytes = (0..(256 * 1024))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect::<Vec<_>>();
+        let core = hosts[0].temp.path().join("model.safetensors");
+        fs::write(&core, &bytes).unwrap();
+        let grant = Grant {
+            group: "chain-fanin".into(),
+            name: "chain-fanin".into(),
+            core: Core {
+                export: "chain-fanin".into(),
+                length: bytes.len() as u64,
+                files: vec!["model.safetensors".into()],
+                source: Some(Source {
+                    public_key: nodes[0].public_key.clone(),
+                    path: core.display().to_string(),
+                }),
+                envelope_digest: [0u8; 32],
+                tensor_parallel: None,
+                deployment_id: None,
+            },
+            members: nodes
+                .iter()
+                .enumerate()
+                .map(|(rank, node)| Member {
+                    rank,
+                    name: node.name.clone(),
+                    public_key: node.public_key.clone(),
+                    address: node.address.clone(),
+                    gpus: vec![],
+                    rank_bytes: None,
+                })
+                .collect(),
+            rendezvous: String::new(),
+            serving: vec![],
+            rank_zero: vec![],
+            roce_ring: false,
+            roce_chain: true,
+            roce_hairpin: false,
+            transfer_fabric: Some(
+                fabric::plan(&nodes, &records, false, true, false, false).unwrap(),
+            ),
+            single_host: false,
+            spec_digest: None,
+            rendezvous_token: None,
+            issued: now(),
+            expires: now() + 60,
+        };
+        let expected_len = bytes.len() as u64;
+        let ranges = [(0u64, expected_len)];
+        let signed_grant = Signed::sign(&controller, &grant).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        thread::scope(|scope| {
+            for rank in 1..hosts.len() {
+                let host = &hosts[rank];
+                let ctrl = &controller;
+                let b = barrier.clone();
+                let req = json!({
+                    "grant": signed_grant,
+                    "publisher": publisher(),
+                    "source": {"public_key": nodes[0].public_key, "address": "127.0.0.1:1"},
+                    "directory": format!("chain-fanin-rank{rank}"),
+                    "streams": 64,
+                    "files": [{"name": "model.safetensors", "size": expected_len, "ranges": ranges}],
+                });
+                scope.spawn(move || {
+                    let mut sess = connect(host, ctrl);
+                    b.wait();
+                    let reply: Value =
+                        serde_json::from_slice(&sess.request(frame::TRANSFER, &req).unwrap())
+                            .unwrap();
+                    assert_eq!(reply["received"], expected_len);
+                    assert_eq!(reply["verified"], true);
+                });
+            }
+        });
+        for rank in 1..hosts.len() {
+            let entry = hosts[rank]
+                .agent
+                .resolve_orbit_entry(&format!("chain-fanin-rank{rank}"))
+                .unwrap()
+                .expect("published chain transfer entry");
+            let copy = fs::read(entry.directory().join("model.safetensors")).unwrap();
+            assert_eq!(copy, bytes);
+        }
+    }
+
+    #[test]
+    fn peer_fetch_and_fetch_fabric_accept_payloads_above_preauth_frame_limit() {
+        use crate::orbit::{fabric, store::Node};
+
+        let controller = Key::from_seed(&[115; 32]).unwrap();
+        let hosts = (0u8..2)
+            .map(|idx| Harness {
+                controller: Key::from_seed(&[115; 32]).unwrap(),
+                ..harness(115 + idx)
+            })
+            .collect::<Vec<_>>();
+        for host in &hosts {
+            pair_accept_first(host);
+        }
+        let nodes = hosts
+            .iter()
+            .enumerate()
+            .map(|(rank, h)| Node {
+                name: format!("large-fetch-rank{rank}"),
+                address: h.address.clone(),
+                public_key: h.agent.key.public().to_hex(),
+                fingerprint: h.agent.key.public().fingerprint(),
+            })
+            .collect::<Vec<_>>();
+        let records = hosts
+            .iter()
+            .map(|h| {
+                connect(h, &controller)
+                    .request(frame::FABRIC, &json!({}))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        // 16,000 non-contiguous 1-byte ranges serialize to ~160 KiB (> PREAUTH_FRAME_LIMIT,
+        // < FRAME_LIMIT) while transferring only 16,000 payload bytes.
+        let bytes = (0..32_000usize).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let expected_slice: Vec<u8> = (0..16_000usize).map(|i| bytes[i * 2]).collect();
+        let ranges: Vec<(u64, u64)> = (0..16_000u64).map(|i| (i * 2, 1)).collect();
+        let core = hosts[0].temp.path().join("model.safetensors");
+        fs::write(&core, &bytes).unwrap();
+        let grant = Grant {
+            group: "large-fetch".into(),
+            name: "large-fetch".into(),
+            core: Core {
+                export: "large-fetch".into(),
+                length: bytes.len() as u64,
+                files: vec!["model.safetensors".into()],
+                source: Some(Source {
+                    public_key: nodes[0].public_key.clone(),
+                    path: core.display().to_string(),
+                }),
+                envelope_digest: [0u8; 32],
+                tensor_parallel: None,
+                deployment_id: None,
+            },
+            members: nodes
+                .iter()
+                .enumerate()
+                .map(|(rank, node)| Member {
+                    rank,
+                    name: node.name.clone(),
+                    public_key: node.public_key.clone(),
+                    address: node.address.clone(),
+                    gpus: vec![],
+                    rank_bytes: None,
+                })
+                .collect(),
+            rendezvous: String::new(),
+            serving: vec![],
+            rank_zero: vec![],
+            roce_ring: false,
+            roce_chain: false,
+            roce_hairpin: false,
+            transfer_fabric: Some(
+                fabric::plan(&nodes, &records, false, false, false, false).unwrap(),
+            ),
+            single_host: false,
+            spec_digest: None,
+            rendezvous_token: None,
+            issued: now(),
+            expires: now() + 60,
+        };
+        let signed_grant = Signed::sign(&controller, &grant).unwrap();
+
+        // Peer agent (not in controllers.toml) sending FETCH > PREAUTH_FRAME_LIMIT succeeds.
+        let fetch_req = json!({
+            "grant": signed_grant,
+            "name": "model.safetensors",
+            "ranges": ranges,
+        });
+        let fetch_bytes = serde_json::to_vec(&fetch_req).unwrap();
+        assert!(fetch_bytes.len() as u64 > PREAUTH_FRAME_LIMIT);
+        assert!((fetch_bytes.len() as u64) < FRAME_LIMIT);
+        let mut peer_fetch = connect(&hosts[0], &hosts[1].agent.key);
+        peer_fetch.write_frame(frame::FETCH, &fetch_bytes).unwrap();
+        expect_bytes(&mut peer_fetch, expected_slice.len() as u64).unwrap();
+        let mut got_fetch = Vec::new();
+        peer_fetch.body().read_to_end(&mut got_fetch).unwrap();
+        assert_eq!(got_fetch, expected_slice);
+
+        // Peer agent sending FETCH_FABRIC > PREAUTH_FRAME_LIMIT also succeeds.
+        let fabric_req = json!({
+            "grant": signed_grant,
+            "source_rank": 0,
+            "destination_rank": 1,
+            "rail": 0,
+            "name": "model.safetensors",
+            "size": bytes.len(),
+            "ranges": ranges,
+        });
+        let fabric_bytes = serde_json::to_vec(&fabric_req).unwrap();
+        assert!(fabric_bytes.len() as u64 > PREAUTH_FRAME_LIMIT);
+        assert!((fabric_bytes.len() as u64) < FRAME_LIMIT);
+        let (local, remote) = fabric::topology(&grant).unwrap().hop(1, 0, 0).unwrap();
+        let mut peer_fabric = Session::connect_from(local, remote, &hosts[1].agent.key).unwrap();
+        exchange_hello(&mut peer_fabric, &hosts[1].agent.hello().unwrap()).unwrap();
+        peer_fabric
+            .write_frame(frame::FETCH_FABRIC, &fabric_bytes)
+            .unwrap();
+        expect_bytes(&mut peer_fabric, expected_slice.len() as u64).unwrap();
+        let mut got_fabric = Vec::new();
+        peer_fabric.body().read_to_end(&mut got_fabric).unwrap();
+        assert_eq!(got_fabric, expected_slice);
+    }
+
+    #[test]
+    fn agent_run_provisions_ephemeral_token_pins_rendezvous_and_passes_expected_envelope() {
+        let harness = harness(70);
+        let mut session = pair_accept_first(&harness);
+        let script = r#"#!/bin/sh
+echo "ARGV:$@"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--rendezvous-token-file" ]; then
+    echo "TOKEN_PATH:$arg"
+    echo "TOKEN_MODE:$(stat -c '%a' "$arg")"
+    echo "TOKEN_VALUE:$(cat "$arg")"
+  fi
+  prev="$arg"
+done
+exit 0
+"#;
+        let name = cache::binary_name(script.as_bytes());
+        put(&mut session, "binary", &name, script.as_bytes(), None);
+        let token = [0x9du8; 32];
+        let token_hex = hex(&token);
+        let envelope = [0x3cu8; 32];
+        let envelope_hex = hex(&envelope);
+        let peer_key = Key::from_seed(&[71; 32]).unwrap();
+        let grant = Signed::sign(
+            &harness.controller,
+            &Grant {
+                group: "auth-group".into(),
+                name: "auth-group".into(),
+                core: Core {
+                    export: "export".into(),
+                    length: 13,
+                    files: vec!["model.safetensors".into()],
+                    source: None,
+                    envelope_digest: envelope,
+                    tensor_parallel: None,
+                    deployment_id: None,
+                },
+                members: vec![
+                    Member {
+                        rank: 0,
+                        name: "root".into(),
+                        public_key: peer_key.public().to_hex(),
+                        address: "10.0.0.10:29900".into(),
+                        gpus: vec![],
+                        rank_bytes: None,
+                    },
+                    Member {
+                        rank: 1,
+                        name: harness.agent.name.clone(),
+                        public_key: harness.agent.key.public().to_hex(),
+                        address: harness.address.clone(),
+                        gpus: vec![],
+                        rank_bytes: None,
+                    },
+                ],
+                rendezvous: "10.0.0.10:29812".into(),
+                serving: vec![],
+                rank_zero: vec![],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                roce_hairpin: false,
+                spec_digest: None,
+                rendezvous_token: Some(token_hex.clone()),
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        session
+            .request(frame::RUN, &run_request(&grant, 1, &name))
+            .unwrap();
+        let (lines, code) = collect(&mut session);
+        assert_eq!(code, 0, "{lines:?}");
+        let argv = lines.iter().find(|l| l.starts_with("ARGV:")).unwrap();
+        assert!(argv.contains("--rendezvous 10.0.0.10:29812"), "{argv}");
+        assert!(!argv.contains("0.0.0.0:"), "{argv}");
+        assert!(
+            argv.contains(&format!("--expected-envelope {envelope_hex}")),
+            "{argv}"
+        );
+        let token_mode = lines.iter().find(|l| l.starts_with("TOKEN_MODE:")).unwrap();
+        assert_eq!(token_mode, "TOKEN_MODE:600");
+        let token_val = lines.iter().find(|l| l.starts_with("TOKEN_VALUE:")).unwrap();
+        assert_eq!(token_val, &format!("TOKEN_VALUE:{token_hex}"));
+        let token_path = lines
+            .iter()
+            .find_map(|l| l.strip_prefix("TOKEN_PATH:"))
+            .unwrap();
+        assert!(
+            Path::new(token_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rendezvous-token-")),
+            "unexpected token filename: {token_path}"
+        );
+        // Ephemeral token file must be unlinked once the group exits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Path::new(token_path).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !Path::new(token_path).exists(),
+            "token file {token_path} was not removed after group exit"
+        );
+
+        // Rank zero also receives `--expected-envelope`, concrete `--rendezvous`, and the token file.
+        let mut rank0_session = connect(&harness, &harness.controller);
+        let core_file = harness.temp.path().join("rank0.safetensors");
+        fs::write(&core_file, b"stub-core-data").unwrap();
+        let rank0_grant = Signed::sign(
+            &harness.controller,
+            &Grant {
+                group: "auth-group-r0".into(),
+                name: "auth-group-r0".into(),
+                core: Core {
+                    export: "export".into(),
+                    length: 14,
+                    files: vec!["rank0.safetensors".into()],
+                    source: Some(Source {
+                        public_key: harness.agent.key.public().to_hex(),
+                        path: core_file.to_string_lossy().into_owned(),
+                    }),
+                    envelope_digest: envelope,
+                    tensor_parallel: None,
+                    deployment_id: None,
+                },
+                members: vec![
+                    Member {
+                        rank: 0,
+                        name: harness.agent.name.clone(),
+                        public_key: harness.agent.key.public().to_hex(),
+                        address: harness.address.clone(),
+                        gpus: vec![],
+                        rank_bytes: None,
+                    },
+                    Member {
+                        rank: 1,
+                        name: "peer".into(),
+                        public_key: peer_key.public().to_hex(),
+                        address: "10.0.0.11:29900".into(),
+                        gpus: vec![],
+                        rank_bytes: None,
+                    },
+                ],
+                rendezvous: "10.0.0.10:29812".into(),
+                serving: vec![],
+                rank_zero: vec![],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                roce_hairpin: false,
+                spec_digest: None,
+                rendezvous_token: Some(token_hex.clone()),
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        rank0_session
+            .request(frame::RUN, &run_request(&rank0_grant, 0, &name))
+            .unwrap();
+        let (r0_lines, r0_code) = collect(&mut rank0_session);
+        assert_eq!(r0_code, 0, "{r0_lines:?}");
+        let r0_argv = r0_lines.iter().find(|l| l.starts_with("ARGV:")).unwrap();
+        assert!(
+            r0_argv.contains(&format!("--expected-envelope {envelope_hex}")),
+            "{r0_argv}"
+        );
+        assert!(r0_argv.contains("--rendezvous 10.0.0.10:29812"), "{r0_argv}");
+    }
+
+    #[test]
+    fn validate_grant_rendezvous_rejects_wildcards_zero_ports_and_flags() {
+        for bad in [
+            "0.0.0.0:29800",
+            "[::]:29800",
+            "[::ffff:0.0.0.0]:29800",
+            "10.0.0.1:0",
+            "host:0",
+            "-flag:29800",
+            ":29800",
+            "10.0.0.1",
+            "fe80::1:29800",
+            "10.0.0.1 :29800",
+        ] {
+            assert!(
+                validate_grant_rendezvous(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        for good in ["10.0.0.1:29800", "[fd00::1]:29800", "spark-0:29800"] {
+            assert!(
+                validate_grant_rendezvous(good).is_ok(),
+                "expected acceptance for {good:?}"
+            );
         }
     }
 }

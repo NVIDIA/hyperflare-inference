@@ -528,8 +528,11 @@ def test_peer_export_keeps_the_remote_owner_for_cleanup(tmp_path, monkeypatch, f
                   "store": ("127.0.0.1", 1234), "exporting": False}
     source = tmp_path / "weights.bin"
     source.write_bytes(b"synthetic weights")
-    commands = iter((("checkpoint-source", None), assignment,
-                     ("export", {}, ExportOptions(tmp_path)), "close"))
+    commands = iter((
+        {"cmd": "checkpoint-source", "repository": "org/model", "revision": "rev"},
+        {"cmd": "export", "options": {}, "settings": host_ranks._encode_export_options(ExportOptions(tmp_path))},
+        {"cmd": "close"},
+    ))
     def export(*args, **kwargs):
         from ignition.preparation.core_file import write_sources
         from ignition.preparation.runtime_core_pb2 import ModelIndex, BundleIndex, Span
@@ -542,8 +545,9 @@ def test_peer_export_keeps_the_remote_owner_for_cleanup(tmp_path, monkeypatch, f
     monkeypatch.setattr(transport, "token", lambda path: b"test" * 8)
     monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *args, **kwargs: None)
     monkeypatch.setattr(host_ranks, "_use_interface", lambda *args: None)
-    monkeypatch.setattr(host_ranks, "receive_object", lambda *args: next(commands))
-    monkeypatch.setattr(host_ranks, "send_object", lambda *args: None)
+    monkeypatch.setattr(host_ranks, "receive_json", lambda *args: next(commands))
+    monkeypatch.setattr(host_ranks, "receive_assignment", lambda *args: assignment)
+    monkeypatch.setattr(host_ranks, "send_json", lambda *args: None)
     monkeypatch.setattr(runtime_core, "export_model", export)
     monkeypatch.setattr(dist, "TCPStore", lambda *args, **kwargs: None)
     monkeypatch.setattr(dist, "init_process_group", lambda *args, **kwargs: None)

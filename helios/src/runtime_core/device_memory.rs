@@ -7,7 +7,10 @@
 
 use std::ffi::{CStr, CString, c_char, c_int};
 
-use super::{NativeResources, driver::Driver, format::invalid, memory::MemorySnapshot};
+use super::{
+    NativeResources, driver::Driver, format::invalid, memory::MemorySnapshot,
+    policy::DeviceMemoryClass,
+};
 use crate::Result;
 use crate::nvml::{Device as NvmlDevice, Nvml};
 
@@ -16,16 +19,51 @@ const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
+/// SM121 unified-memory architecture shared between Linux DGX Spark and Windows SM121 workstations.
+const SPARK_ARCHITECTURE: [i32; 2] = [12, 1];
+
+fn device_memory_class_for_host(
+    windows: bool,
+    integrated: bool,
+    architecture: [i32; 2],
+) -> DeviceMemoryClass {
+    if !integrated {
+        DeviceMemoryClass::Discrete
+    } else if windows && architecture == SPARK_ARCHITECTURE {
+        DeviceMemoryClass::UnifiedShared
+    } else {
+        DeviceMemoryClass::UnifiedDedicated
+    }
+}
+
+/// Classify a CUDA device into a [`DeviceMemoryClass`] on the running host OS.
+///
+/// Discrete accelerators report [`DeviceMemoryClass::Discrete`]. Integrated unified-memory GPUs on
+/// Windows SM121 workstations share DRAM with an interactive desktop and report
+/// [`DeviceMemoryClass::UnifiedShared`]; dedicated unified-memory inference hosts (such as Linux
+/// DGX Spark or Jetson) report [`DeviceMemoryClass::UnifiedDedicated`].
+pub fn probe_device_memory_class(integrated: bool, architecture: [i32; 2]) -> DeviceMemoryClass {
+    device_memory_class_for_host(cfg!(windows), integrated, architecture)
+}
+
 /// Hardware attributes and memory snapshot observed for one CUDA device before context creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceCapability {
     pub architecture: [i32; 2],
-    pub integrated: bool,
+    #[serde(default)]
+    pub memory_class: DeviceMemoryClass,
     pub memory: MemorySnapshot,
     /// Multiprocessor count when queried through the CUDA driver; `None` on the pre-context NVML
     /// fast path where NVML does not expose SM count without initializing CUDA.
     #[serde(default)]
     pub multi_processor_count: Option<u32>,
+}
+
+impl DeviceCapability {
+    /// True on unified-memory SoCs where CPU and GPU share one physical DRAM pool.
+    pub const fn is_unified(&self) -> bool {
+        self.memory_class.is_unified()
+    }
 }
 
 fn nvml_error(operation: &str, status: c_int) -> crate::Error {
@@ -71,7 +109,8 @@ impl NativeResources {
     /// `cuInit(0)` (which adds ~0.6-1.3 s and prematurely latches `CUDA_VISIBLE_DEVICES` before
     /// core-driven device selection completes). Falls back to CUDA driver queries for integrated
     /// GPUs, MIG slices, heterogeneous multi-GPU hosts under default `FASTEST_FIRST` ordering,
-    /// or environments without NVML.
+    /// or environments without NVML. RTX Spark needs CUDA on Windows because NVML reports
+    /// only the dedicated carveout.
     pub fn visible_device_capabilities(ordinals: &[i32]) -> Result<Vec<DeviceCapability>> {
         if let Some(devices) = visible_device_capabilities_nvml(ordinals) {
             return Ok(devices);
@@ -182,9 +221,10 @@ impl NativeResources {
                         .min(super::memory::commit_available()?)
                 }
             };
+            let is_integrated = integrated != 0;
             Ok(DeviceCapability {
                 architecture: [major, minor],
-                integrated: integrated != 0,
+                memory_class: probe_device_memory_class(is_integrated, [major, minor]),
                 memory: MemorySnapshot {
                     free,
                     total: total as u64,
@@ -355,7 +395,7 @@ fn nvml_device_capability(
     // (such as Tegra/Grace) return NOT_SUPPORTED and fall back to the CUDA + meminfo path.
     let pci = nvml.device_pci_info(handle).ok()?;
     let (major, minor) = nvml.device_cuda_compute_capability(handle)?.ok()?;
-    if major <= 0 || minor < 0 {
+    if major <= 0 || minor < 0 || (cfg!(windows) && [major, minor] == SPARK_ARCHITECTURE) {
         return None;
     }
     let memory = nvml.device_memory_info(handle).ok()?;
@@ -371,7 +411,7 @@ fn nvml_device_capability(
     };
     let capability = DeviceCapability {
         architecture: [major, minor],
-        integrated: false,
+        memory_class: DeviceMemoryClass::Discrete,
         memory: MemorySnapshot {
             free: memory.free.min(memory.total),
             total: memory.total,
@@ -430,6 +470,40 @@ fn visible_device_capabilities_nvml(ordinals: &[i32]) -> Option<Vec<DeviceCapabi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_device_memory_class_distinguishes_discrete_dedicated_unified_and_shared_unified() {
+        for windows in [false, true] {
+            for integrated in [false, true] {
+                for arch in [[8, 7], [10, 3], [11, 0], [12, 0], [12, 1]] {
+                    let expected = if !integrated {
+                        DeviceMemoryClass::Discrete
+                    } else if windows && arch == [12, 1] {
+                        DeviceMemoryClass::UnifiedShared
+                    } else {
+                        DeviceMemoryClass::UnifiedDedicated
+                    };
+                    assert_eq!(device_memory_class_for_host(windows, integrated, arch), expected);
+                }
+            }
+        }
+        assert_eq!(
+            probe_device_memory_class(true, [12, 1]),
+            if cfg!(windows) {
+                DeviceMemoryClass::UnifiedShared
+            } else {
+                DeviceMemoryClass::UnifiedDedicated
+            }
+        );
+        assert_eq!(
+            probe_device_memory_class(false, [12, 1]),
+            DeviceMemoryClass::Discrete
+        );
+        assert_eq!(
+            probe_device_memory_class(true, [12, 0]),
+            DeviceMemoryClass::UnifiedDedicated
+        );
+    }
 
     #[test]
     fn select_visible_entries_respects_env_and_ordinals() {

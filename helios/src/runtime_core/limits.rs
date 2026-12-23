@@ -10,8 +10,9 @@ use std::{fmt, num::NonZeroU64, str::FromStr};
 /// The history capacity to retain in the shared physical page pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvCacheLimit {
-    /// Automatic policy: `memory` on discrete GPUs, `concurrency` ceiling with the
-    /// `8,192`-token/request floor on unified-memory GPUs, and a no-op on `zero_kv` cores.
+    /// Automatic policy: `memory` on discrete and dedicated unified-memory GPUs, `shared`
+    /// (`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 32,768)` tokens) on shared
+    /// unified-memory workstations without `--memory-limit`, and a no-op on `zero_kv` cores.
     #[default]
     Auto,
     Memory,
@@ -127,19 +128,16 @@ impl fmt::Display for KvCacheExtend {
     }
 }
 
-/// A per-device serving budget, or the memory to leave available at startup.
+/// A numeric memory limit (bytes, free reserve, or fraction of total memory), excluding
+/// [`MemoryLimit::Greedy`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MemoryLimit {
+pub enum NumericMemoryLimit {
     Bytes(u64),
     Reserve(u64),
     Fraction(f64),
 }
 
-impl MemoryLimit {
-    pub(super) fn validate(self) -> crate::Result<()> {
-        self.validate_with(false)
-    }
-
+impl NumericMemoryLimit {
     fn validate_with(self, allow_zero: bool) -> crate::Result<()> {
         match self {
             Self::Bytes(0) if !allow_zero => Err("occupied memory limit must be positive".into()),
@@ -176,7 +174,7 @@ impl MemoryLimit {
             if allow_zero {
                 "pool memory limit must be a nonnegative size (0, 12G), a reserve (-8G), or a fraction in [0, 1] (0.25)"
             } else {
-                "memory limit must be a positive size (30G), a reserve (-30G), or a fraction greater than zero and at most one (0.8)"
+                "memory limit must be greedy, a positive size (30G), a reserve (-30G), or a fraction greater than zero and at most one (0.8)"
             }
             .to_owned()
         };
@@ -217,15 +215,7 @@ impl MemoryLimit {
     }
 }
 
-impl FromStr for MemoryLimit {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::parse_with(value, false)
-    }
-}
-
-impl fmt::Display for MemoryLimit {
+impl fmt::Display for NumericMemoryLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bytes(bytes) | Self::Reserve(bytes) => {
@@ -246,24 +236,128 @@ impl fmt::Display for MemoryLimit {
     }
 }
 
+/// A per-device serving budget, or the memory to leave available at startup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MemoryLimit {
+    /// Use all available capacity after the core, driver and host reserves.
+    Greedy,
+    Bytes(u64),
+    Reserve(u64),
+    Fraction(f64),
+}
+
+impl From<NumericMemoryLimit> for MemoryLimit {
+    fn from(limit: NumericMemoryLimit) -> Self {
+        match limit {
+            NumericMemoryLimit::Bytes(bytes) => Self::Bytes(bytes),
+            NumericMemoryLimit::Reserve(reserve) => Self::Reserve(reserve),
+            NumericMemoryLimit::Fraction(fraction) => Self::Fraction(fraction),
+        }
+    }
+}
+
+impl MemoryLimit {
+    pub const fn numeric(self) -> Option<NumericMemoryLimit> {
+        match self {
+            Self::Greedy => None,
+            Self::Bytes(bytes) => Some(NumericMemoryLimit::Bytes(bytes)),
+            Self::Reserve(reserve) => Some(NumericMemoryLimit::Reserve(reserve)),
+            Self::Fraction(fraction) => Some(NumericMemoryLimit::Fraction(fraction)),
+        }
+    }
+
+    pub(super) fn validate(self) -> crate::Result<()> {
+        match self.numeric() {
+            None => Ok(()),
+            Some(limit) => limit.validate_with(false),
+        }
+    }
+
+    pub fn occupied_bytes(self, total: u64) -> Option<u64> {
+        self.numeric()
+            .and_then(|limit| limit.occupied_bytes(total))
+    }
+}
+
+impl FromStr for MemoryLimit {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.trim() == "greedy" {
+            return Ok(Self::Greedy);
+        }
+        NumericMemoryLimit::parse_with(value, false).map(Self::from)
+    }
+}
+
+impl fmt::Display for MemoryLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.numeric() {
+            None => f.write_str("greedy"),
+            Some(limit) => write!(f, "{limit}"),
+        }
+    }
+}
+
 /// A byte pool budget for `Capacity::DEVICE_POOL` or `AsyncTransfer` host RAM pools.
 ///
-/// Wraps [`MemoryLimit`] while allowing an explicit zero (`0` or `0G`) to disable the
-/// corresponding runtime byte pool.
+/// Wraps a validated [`NumericMemoryLimit`] while allowing an explicit zero (`0` or `0G`) to
+/// disable the corresponding runtime byte pool and excluding [`MemoryLimit::Greedy`] and invalid
+/// fractions by construction.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PoolMemoryLimit(pub MemoryLimit);
+pub struct PoolMemoryLimit(NumericMemoryLimit);
 
 impl PoolMemoryLimit {
+    /// Construct an explicit byte ceiling (`0` disables the pool).
+    pub const fn bytes(bytes: u64) -> Self {
+        Self(NumericMemoryLimit::Bytes(bytes))
+    }
+
+    /// Construct a free-memory reserve subtracted from available tier memory.
+    pub const fn reserve(bytes: u64) -> Self {
+        Self(NumericMemoryLimit::Reserve(bytes))
+    }
+
+    /// Construct a validated fraction of total tier memory in `[0.0, 1.0]`.
+    pub fn fraction(fraction: f64) -> crate::Result<Self> {
+        Self::try_from(NumericMemoryLimit::Fraction(fraction))
+    }
+
+    /// Return the underlying validated numeric limit.
+    pub const fn limit(self) -> NumericMemoryLimit {
+        self.0
+    }
+
     pub(super) fn validate(self) -> crate::Result<()> {
         self.0.validate_with(true)
     }
 
     /// Compute the upper byte cap given `available` and `total` memory for the tier.
-    pub(super) fn cap_bytes(self, available: u64, total: u64) -> u64 {
+    pub fn cap_bytes(self, available: u64, total: u64) -> u64 {
         match self.0 {
-            MemoryLimit::Bytes(bytes) => bytes,
-            MemoryLimit::Reserve(reserve) => available.saturating_sub(reserve),
-            MemoryLimit::Fraction(fraction) => ((total as f64) * fraction).floor().max(0.0) as u64,
+            NumericMemoryLimit::Bytes(bytes) => bytes,
+            NumericMemoryLimit::Reserve(reserve) => available.saturating_sub(reserve),
+            NumericMemoryLimit::Fraction(fraction) => ((total as f64) * fraction).floor().max(0.0) as u64,
+        }
+    }
+}
+
+impl TryFrom<NumericMemoryLimit> for PoolMemoryLimit {
+    type Error = crate::Error;
+
+    fn try_from(limit: NumericMemoryLimit) -> crate::Result<Self> {
+        limit.validate_with(true)?;
+        Ok(Self(limit))
+    }
+}
+
+impl TryFrom<MemoryLimit> for PoolMemoryLimit {
+    type Error = crate::Error;
+
+    fn try_from(limit: MemoryLimit) -> crate::Result<Self> {
+        match limit.numeric() {
+            None => Err("greedy applies only to the serving memory limit".into()),
+            Some(numeric) => Self::try_from(numeric),
         }
     }
 }
@@ -272,15 +366,15 @@ impl FromStr for PoolMemoryLimit {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        MemoryLimit::parse_with(value, true).map(Self)
+        NumericMemoryLimit::parse_with(value, true).map(Self)
     }
 }
 
 impl fmt::Display for PoolMemoryLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
-            MemoryLimit::Bytes(0) => f.write_str("0"),
-            MemoryLimit::Fraction(fraction) if fraction == 0.0 => f.write_str("0.0"),
+            NumericMemoryLimit::Bytes(0) => f.write_str("0"),
+            NumericMemoryLimit::Fraction(fraction) if fraction == 0.0 => f.write_str("0.0"),
             other => write!(f, "{other}"),
         }
     }
@@ -293,6 +387,7 @@ mod tests {
     #[test]
     fn memory_limits_parse_and_round_trip() {
         for (text, expected) in [
+            ("greedy", MemoryLimit::Greedy),
             ("30g", MemoryLimit::Bytes(30 << 30)),
             ("-30g", MemoryLimit::Reserve(30 << 30)),
             ("-0KiB", MemoryLimit::Reserve(0)),
@@ -326,23 +421,33 @@ mod tests {
     #[test]
     fn pool_memory_limits_allow_zero_and_compute_caps() {
         for (text, expected) in [
-            ("0", PoolMemoryLimit(MemoryLimit::Bytes(0))),
-            ("0G", PoolMemoryLimit(MemoryLimit::Bytes(0))),
-            ("0.0", PoolMemoryLimit(MemoryLimit::Fraction(0.0))),
-            ("12G", PoolMemoryLimit(MemoryLimit::Bytes(12 << 30))),
-            ("-8G", PoolMemoryLimit(MemoryLimit::Reserve(8 << 30))),
+            ("0", PoolMemoryLimit::bytes(0)),
+            ("0G", PoolMemoryLimit::bytes(0)),
+            ("0.0", PoolMemoryLimit::fraction(0.0).unwrap()),
+            ("12G", PoolMemoryLimit::bytes(12 << 30)),
+            ("-8G", PoolMemoryLimit::reserve(8 << 30)),
         ] {
             let parsed: PoolMemoryLimit = text.parse().unwrap();
             assert_eq!(parsed, expected);
             assert_eq!(parsed.to_string().parse::<PoolMemoryLimit>().unwrap(), parsed);
             assert!(parsed.validate().is_ok());
         }
-        assert_eq!(PoolMemoryLimit(MemoryLimit::Bytes(0)).cap_bytes(100, 200), 0);
-        assert_eq!(PoolMemoryLimit(MemoryLimit::Bytes(50)).cap_bytes(100, 200), 50);
-        assert_eq!(PoolMemoryLimit(MemoryLimit::Reserve(40)).cap_bytes(100, 200), 60);
-        assert_eq!(PoolMemoryLimit(MemoryLimit::Reserve(150)).cap_bytes(100, 200), 0);
-        assert_eq!(PoolMemoryLimit(MemoryLimit::Fraction(0.25)).cap_bytes(100, 200), 50);
+        assert_eq!(PoolMemoryLimit::bytes(0).cap_bytes(100, 200), 0);
+        assert_eq!(PoolMemoryLimit::bytes(50).cap_bytes(100, 200), 50);
+        assert_eq!(PoolMemoryLimit::reserve(40).cap_bytes(100, 200), 60);
+        assert_eq!(PoolMemoryLimit::reserve(150).cap_bytes(100, 200), 0);
+        assert_eq!(PoolMemoryLimit::fraction(0.25).unwrap().cap_bytes(100, 200), 50);
+        assert_eq!(
+            PoolMemoryLimit::try_from(MemoryLimit::Bytes(0)).unwrap(),
+            PoolMemoryLimit::bytes(0)
+        );
+        assert!(PoolMemoryLimit::try_from(MemoryLimit::Greedy).is_err());
+        for bad in [-0.5, 1.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(PoolMemoryLimit::fraction(bad).is_err(), "{bad}");
+            assert!(PoolMemoryLimit::try_from(MemoryLimit::Fraction(bad)).is_err(), "{bad}");
+        }
         assert!("-0.5".parse::<PoolMemoryLimit>().is_err());
+        assert!("greedy".parse::<PoolMemoryLimit>().is_err());
         assert!("1.1".parse::<PoolMemoryLimit>().is_err());
     }
 

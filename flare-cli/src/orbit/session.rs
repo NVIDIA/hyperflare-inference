@@ -28,7 +28,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::agreement::{self, EphemeralPrivateKey, X25519};
@@ -46,7 +46,11 @@ pub const RECORD_PLAINTEXT: usize = RECORD_LIMIT - TAG_LEN;
 const HEADER_LEN: usize = 9;
 /// Bodies read whole with [`Session::read_frame`] may not exceed this.
 pub const FRAME_LIMIT: u64 = 1 << 20;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pre-auth JSON bodies (`HELLO` and `PAIR`) are bounded below [`FRAME_LIMIT`].
+pub const PREAUTH_FRAME_LIMIT: u64 = 128 * 1024;
+/// Initial capacity of [`Session::read_body`]; larger bodies grow as authenticated records arrive.
+const READ_BODY_INITIAL_CAP: u64 = 16 * 1024;
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Len(usize);
 impl hkdf::KeyType for Len {
@@ -121,38 +125,109 @@ pub struct Session {
     remaining: u64,
     /// A failed streaming write must close the connection, never append another frame.
     incomplete_write: bool,
+    /// Cumulative wall-clock deadline covering the handshake and pre-authorization reads/writes.
+    auth_deadline: Option<Instant>,
 }
 
 fn io_error(context: &str, error: io::Error) -> Failure {
     format!("{context}: {error}").into()
 }
 
-fn write_record(stream: &mut TcpStream, ciphertext: &[u8]) -> Result<(), Failure> {
+fn remaining_until(deadline: Instant, context: &str) -> Result<Duration, Failure> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(format!("{context}: deadline exceeded").into());
+    }
+    Ok(remaining)
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Option<Instant>,
+    context: &str,
+) -> Result<(), Failure> {
+    let Some(deadline) = deadline else {
+        return stream.read_exact(buf).map_err(|e| io_error(context, e));
+    };
+    let mut read = 0;
+    while read < buf.len() {
+        let remaining = remaining_until(deadline, context)?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|e| io_error(context, e))?;
+        match stream.read(&mut buf[read..]) {
+            Ok(0) => {
+                return Err(io_error(
+                    context,
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"),
+                ));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(format!("{context}: deadline exceeded").into());
+            }
+            Err(e) => return Err(io_error(context, e)),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_deadline(
+    stream: &mut TcpStream,
+    buf: &[u8],
+    deadline: Option<Instant>,
+    context: &str,
+) -> Result<(), Failure> {
+    let Some(deadline) = deadline else {
+        return stream.write_all(buf).map_err(|e| io_error(context, e));
+    };
+    let mut written = 0;
+    while written < buf.len() {
+        let remaining = remaining_until(deadline, context)?;
+        stream
+            .set_write_timeout(Some(remaining))
+            .map_err(|e| io_error(context, e))?;
+        match stream.write(&buf[written..]) {
+            Ok(0) => {
+                return Err(io_error(
+                    context,
+                    io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"),
+                ));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(format!("{context}: deadline exceeded").into());
+            }
+            Err(e) => return Err(io_error(context, e)),
+        }
+    }
+    Ok(())
+}
+
+fn write_record(
+    stream: &mut TcpStream,
+    ciphertext: &[u8],
+    deadline: Option<Instant>,
+) -> Result<(), Failure> {
     debug_assert!(ciphertext.len() <= RECORD_LIMIT);
-    stream
-        .write_all(&(ciphertext.len() as u16).to_be_bytes())
-        .and_then(|_| stream.write_all(ciphertext))
-        .map_err(|e| io_error("session write failed", e))
+    write_all_deadline(
+        stream,
+        &(ciphertext.len() as u16).to_be_bytes(),
+        deadline,
+        "session write failed",
+    )?;
+    write_all_deadline(stream, ciphertext, deadline, "session write failed")
 }
 
-fn read_record(stream: &mut TcpStream) -> Result<Vec<u8>, Failure> {
+fn read_record(stream: &mut TcpStream, deadline: Option<Instant>) -> Result<Vec<u8>, Failure> {
     let mut length = [0u8; 2];
-    stream
-        .read_exact(&mut length)
-        .map_err(|e| io_error("session read failed", e))?;
+    read_exact_deadline(stream, &mut length, deadline, "session read failed")?;
     let mut ciphertext = vec![0u8; u16::from_be_bytes(length) as usize];
-    stream
-        .read_exact(&mut ciphertext)
-        .map_err(|e| io_error("session read failed", e))?;
+    read_exact_deadline(stream, &mut ciphertext, deadline, "session read failed")?;
     Ok(ciphertext)
-}
-
-fn read_exact(stream: &mut TcpStream, count: usize) -> Result<Vec<u8>, Failure> {
-    let mut bytes = vec![0u8; count];
-    stream
-        .read_exact(&mut bytes)
-        .map_err(|e| io_error("handshake read failed", e))?;
-    Ok(bytes)
 }
 
 /// Both directions' keys from the shared secret and the transcript of the ephemeral messages.
@@ -223,6 +298,7 @@ impl Session {
     }
 
     pub fn transfer_timeout(&mut self) -> Result<(), Failure> {
+        self.auth_deadline = None;
         self.stream
             .set_read_timeout(Some(Duration::from_secs(120)))?;
         self.stream
@@ -250,8 +326,7 @@ impl Session {
 
     pub fn initiate(mut stream: TcpStream, key: &Key) -> Result<Self, Failure> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        let deadline = Some(Instant::now() + HANDSHAKE_TIMEOUT);
         let rng = ring::rand::SystemRandom::new();
         let ephemeral = EphemeralPrivateKey::generate(&X25519, &rng).map_err(|_| "no entropy")?;
         let mine = ephemeral
@@ -263,10 +338,9 @@ impl Session {
             mine.as_ref(),
         ]
         .concat();
-        stream
-            .write_all(&message1)
-            .map_err(|e| io_error("handshake write failed", e))?;
-        let theirs = read_exact(&mut stream, 32)?;
+        write_all_deadline(&mut stream, &message1, deadline, "handshake write failed")?;
+        let mut theirs = [0u8; 32];
+        read_exact_deadline(&mut stream, &mut theirs, deadline, "handshake read failed")?;
         let shared = agreement::agree_ephemeral(
             ephemeral,
             &agreement::UnparsedPublicKey::new(&X25519, &theirs),
@@ -277,11 +351,11 @@ impl Session {
         let (i2r, r2i) = derive(&shared, &ephemerals)?;
         let mut send = Direction::new(&i2r)?;
         let mut receive = Direction::new(&r2i)?;
-        let record2 = read_record(&mut stream)?;
+        let record2 = read_record(&mut stream, deadline)?;
         let remote = verify_proof(&receive.open(record2.clone())?, &ephemerals, b"responder")?;
         let transcript = transcript_hash(&[&message1, &theirs, &record2]);
         let record3 = send.seal(&proof(key, &transcript, b"initiator"))?;
-        write_record(&mut stream, &record3)?;
+        write_record(&mut stream, &record3, deadline)?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
         Ok(Self {
@@ -294,28 +368,38 @@ impl Session {
             pending: Vec::new(),
             remaining: 0,
             incomplete_write: false,
+            auth_deadline: None,
         })
     }
 
     /// Complete the handshake on an accepted connection as the responder.
     ///
-    /// Leaves the handshake read/write timeouts armed until the caller authorizes the peer and
-    /// calls [`Session::clear_timeouts`], so unauthenticated clients cannot hold agent threads
-    /// open indefinitely before `HELLO` or authorization.
-    pub fn accept(mut stream: TcpStream, key: &Key) -> Result<Self, Failure> {
+    /// Leaves a cumulative wall-clock deadline armed across both the handshake and subsequent
+    /// pre-authorization reads and writes until the caller authorizes the peer and calls
+    /// [`Session::clear_timeouts`] or [`Session::transfer_timeout`].
+    pub fn accept(stream: TcpStream, key: &Key) -> Result<Self, Failure> {
+        Self::accept_with_timeout(stream, key, HANDSHAKE_TIMEOUT)
+    }
+
+    pub(crate) fn accept_with_timeout(
+        mut stream: TcpStream,
+        key: &Key,
+        timeout: Duration,
+    ) -> Result<Self, Failure> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        let deadline = Some(Instant::now() + timeout);
         // Read the 8-byte magic first so short non-Orbit LAN probes fail immediately instead of
         // waiting for the full 44-byte ClientHello.
-        let magic = read_exact(&mut stream, MAGIC.len())?;
-        if magic.as_slice() != MAGIC {
+        let mut magic = [0u8; MAGIC.len()];
+        read_exact_deadline(&mut stream, &mut magic, deadline, "handshake read failed")?;
+        if &magic != MAGIC {
             return Err("not a flare orbit connection".into());
         }
-        let rest = read_exact(&mut stream, 4 + 32)?;
-        let mut message1 = Vec::with_capacity(MAGIC.len() + rest.len());
-        message1.extend_from_slice(&magic);
-        message1.extend_from_slice(&rest);
+        let mut rest = [0u8; 4 + 32];
+        read_exact_deadline(&mut stream, &mut rest, deadline, "handshake read failed")?;
+        let mut message1 = [0u8; MAGIC.len() + 4 + 32];
+        message1[..MAGIC.len()].copy_from_slice(&magic);
+        message1[MAGIC.len()..].copy_from_slice(&rest);
         let version = u32::from_le_bytes(message1[8..12].try_into().unwrap());
         if version != PROTOCOL_VERSION {
             return Err(format!(
@@ -339,12 +423,15 @@ impl Session {
         let mut send = Direction::new(&r2i)?;
         let mut receive = Direction::new(&i2r)?;
         let record2 = send.seal(&proof(key, &ephemerals, b"responder"))?;
-        stream
-            .write_all(mine.as_ref())
-            .map_err(|e| io_error("handshake write failed", e))?;
-        write_record(&mut stream, &record2)?;
+        write_all_deadline(
+            &mut stream,
+            mine.as_ref(),
+            deadline,
+            "handshake write failed",
+        )?;
+        write_record(&mut stream, &record2, deadline)?;
         let transcript = transcript_hash(&[&message1, mine.as_ref(), &record2]);
-        let record3 = read_record(&mut stream)?;
+        let record3 = read_record(&mut stream, deadline)?;
         let remote = verify_proof(&receive.open(record3.clone())?, &transcript, b"initiator")?;
         Ok(Self {
             stream,
@@ -356,11 +443,13 @@ impl Session {
             pending: Vec::new(),
             remaining: 0,
             incomplete_write: false,
+            auth_deadline: deadline,
         })
     }
 
-    /// Clear handshake read/write timeouts after the peer has been authorized.
-    pub fn clear_timeouts(&self) -> Result<(), Failure> {
+    /// Clear handshake and pre-authorization deadlines after the peer has been authorized.
+    pub fn clear_timeouts(&mut self) -> Result<(), Failure> {
+        self.auth_deadline = None;
         self.stream.set_read_timeout(None)?;
         self.stream.set_write_timeout(None)?;
         Ok(())
@@ -385,11 +474,19 @@ impl Session {
         self.stream.try_clone()
     }
 
+    /// Set the underlying TCP socket read timeout. While `auth_deadline` is armed, pre-auth reads
+    /// overwrite the socket read timeout on each syscall with the remaining deadline, and
+    /// [`Session::clear_timeouts`] or [`Session::transfer_timeout`] resets it to `None` or the
+    /// transfer timeout rather than restoring an earlier caller timeout.
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), Failure> {
         self.stream.set_read_timeout(timeout)?;
         Ok(())
     }
 
+    /// Set the underlying TCP socket write timeout. While `auth_deadline` is armed, pre-auth
+    /// writes overwrite the socket write timeout on each syscall with the remaining deadline, and
+    /// [`Session::clear_timeouts`] or [`Session::transfer_timeout`] resets it to `None` or the
+    /// transfer timeout rather than restoring an earlier caller timeout.
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> Result<(), Failure> {
         self.stream.set_write_timeout(timeout)?;
         Ok(())
@@ -402,7 +499,7 @@ impl Session {
 
     fn write_plain(&mut self, plaintext: &[u8]) -> Result<(), Failure> {
         let record = self.send.seal(plaintext)?;
-        write_record(&mut self.stream, &record)
+        write_record(&mut self.stream, &record, self.auth_deadline)
     }
 
     /// Write a complete frame.
@@ -456,7 +553,8 @@ impl Session {
     /// [`Self::read_body`]; a body left unread is skipped by the next header read.
     pub fn read_header(&mut self) -> Result<(u8, u64), Failure> {
         self.skip_body()?;
-        let record = self.receive.open(read_record(&mut self.stream)?)?;
+        let raw = read_record(&mut self.stream, self.auth_deadline)?;
+        let record = self.receive.open(raw)?;
         if record.len() < HEADER_LEN {
             return Err("truncated frame header".into());
         }
@@ -473,7 +571,8 @@ impl Session {
     fn skip_body(&mut self) -> Result<(), Failure> {
         self.pending.clear();
         while self.remaining > 0 {
-            let record = self.receive.open(read_record(&mut self.stream)?)?;
+            let raw = read_record(&mut self.stream, self.auth_deadline)?;
+            let record = self.receive.open(raw)?;
             self.remaining = self
                 .remaining
                 .checked_sub(record.len() as u64)
@@ -497,24 +596,34 @@ impl Session {
         if length > limit {
             return Err(format!("frame body of {length} bytes exceeds {limit}").into());
         }
-        let mut body = Vec::with_capacity(length as usize);
+        let mut body = Vec::with_capacity(length.min(READ_BODY_INITIAL_CAP) as usize);
         self.body().read_to_end(&mut body)?;
         Ok(body)
     }
 
-    /// Read a complete frame whose body fits [`FRAME_LIMIT`].
-    pub fn read_frame(&mut self) -> Result<(u8, Vec<u8>), Failure> {
+    /// Read a complete frame whose body fits `limit`.
+    pub fn read_frame_with_limit(&mut self, limit: u64) -> Result<(u8, Vec<u8>), Failure> {
         let (tag, length) = self.read_header()?;
-        Ok((tag, self.read_body(length, FRAME_LIMIT)?))
+        Ok((tag, self.read_body(length, limit)?))
     }
 
-    /// Read a frame that must carry `tag`; an ERROR frame becomes the error it carries.
-    pub fn expect(&mut self, tag: u8) -> Result<Vec<u8>, Failure> {
-        match self.read_frame()? {
+    /// Read a complete frame whose body fits [`FRAME_LIMIT`].
+    pub fn read_frame(&mut self) -> Result<(u8, Vec<u8>), Failure> {
+        self.read_frame_with_limit(FRAME_LIMIT)
+    }
+
+    /// Read a frame that must carry `tag` and fit `limit`; an ERROR frame becomes its error.
+    pub fn expect_with_limit(&mut self, tag: u8, limit: u64) -> Result<Vec<u8>, Failure> {
+        match self.read_frame_with_limit(limit)? {
             (found, body) if found == tag => Ok(body),
             (frame::ERROR, body) => Err(String::from_utf8_lossy(&body).into_owned().into()),
             (found, _) => Err(format!("unexpected frame {found}, expected {tag}").into()),
         }
+    }
+
+    /// Read a frame that must carry `tag`; an ERROR frame becomes the error it carries.
+    pub fn expect(&mut self, tag: u8) -> Result<Vec<u8>, Failure> {
+        self.expect_with_limit(tag, FRAME_LIMIT)
     }
 
     /// Send `request` as `tag` with a JSON body and return the OK body.
@@ -580,7 +689,7 @@ impl Read for Body<'_> {
             if session.remaining == 0 {
                 return Ok(0);
             }
-            let record = read_record(&mut session.stream)
+            let record = read_record(&mut session.stream, session.auth_deadline)
                 .and_then(|record| session.receive.open(record))
                 .map_err(|e| io::Error::other(e.to_string()))?;
             if record.len() as u64 > session.remaining {
@@ -731,7 +840,7 @@ mod tests {
         let record = client.send.seal(b"x").unwrap();
         let mut corrupted = record.clone();
         corrupted[0] ^= 1;
-        write_record(&mut raw, &corrupted).unwrap();
+        write_record(&mut raw, &corrupted, None).unwrap();
         assert!(server.read_frame().is_err());
     }
 
@@ -758,5 +867,114 @@ mod tests {
             started.elapsed()
         );
         drop(probe);
+    }
+
+    #[test]
+    fn handshake_and_preauth_enforce_cumulative_wall_clock_deadline() {
+        // 1. Slow-trickle during handshake: 1 byte every 35 ms must fail once the 150 ms
+        // cumulative deadline elapses rather than resetting per read.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let started = Instant::now();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            Session::accept_with_timeout(
+                stream,
+                &Key::from_seed(&[11; 32]).unwrap(),
+                Duration::from_millis(150),
+            )
+            .err()
+            .unwrap()
+            .to_string()
+        });
+        let mut trickle = TcpStream::connect(address).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(MAGIC);
+        payload.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        payload.extend_from_slice(&[7u8; 32]);
+        for byte in payload {
+            if trickle.write_all(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+        let error = server.join().unwrap();
+        assert!(error.contains("deadline exceeded"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "handshake trickle stalled for {:?}",
+            started.elapsed()
+        );
+
+        // 2. Slow-trickle after handshake before `clear_timeouts` shares the same deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let started = Instant::now();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut session = Session::accept_with_timeout(
+                stream,
+                &Key::from_seed(&[12; 32]).unwrap(),
+                Duration::from_millis(180),
+            )
+            .unwrap();
+            session.read_header().err().unwrap().to_string()
+        });
+        let client = Session::connect(&address.to_string(), &Key::from_seed(&[13; 32]).unwrap()).unwrap();
+        let mut raw = client.try_clone_stream().unwrap();
+        let record = [0x01u8; 32];
+        let mut framed = Vec::with_capacity(2 + record.len());
+        framed.extend_from_slice(&(record.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&record);
+        for byte in framed {
+            if raw.write_all(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+        let error = server.join().unwrap();
+        assert!(error.contains("deadline exceeded"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "post-handshake trickle stalled for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn read_body_enforces_limit_and_grows_incrementally_above_initial_cap() {
+        let (mut client, mut server) = pair();
+        let size = (READ_BODY_INITIAL_CAP as usize) + 4096;
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let sent = payload.clone();
+        let writer = thread::spawn(move || {
+            client.write_frame(frame::PAIR, &sent).unwrap();
+            client
+        });
+        let (tag, length) = server.read_header().unwrap();
+        assert_eq!((tag, length), (frame::PAIR, size as u64));
+        assert_eq!(
+            server.read_body(length, PREAUTH_FRAME_LIMIT).unwrap(),
+            payload
+        );
+        let mut client = writer.join().unwrap();
+
+        // Declaring more than `limit` is rejected immediately without waiting for body bytes.
+        let oversized_err = server
+            .read_body(PREAUTH_FRAME_LIMIT + 1, PREAUTH_FRAME_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(oversized_err.contains("exceeds"), "{oversized_err}");
+
+        let body_too_large = vec![0u8; (PREAUTH_FRAME_LIMIT as usize) + 1];
+        let writer = thread::spawn(move || {
+            let _ = client.write_frame(frame::HELLO, &body_too_large);
+        });
+        let err = server
+            .expect_with_limit(frame::HELLO, PREAUTH_FRAME_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        writer.join().unwrap();
     }
 }

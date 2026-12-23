@@ -2426,4 +2426,340 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scope_churn_without_writes_does_not_leak_store_namespaces_and_bounds_procs_and_index() {
+        let (config, shm_dir, shm_lock) = store_test_config("scope-churn-bounds");
+        let _cleanup = ShmCleanup(shm_dir, shm_lock);
+        let mut live = StoreBackedCore::start(config);
+
+        let store_namespace_count = |core: &Core| -> usize {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            core.store_send(crate::store::StoreCommand::NamespaceCount { reply: tx });
+            tokio::task::block_in_place(|| rx.blocking_recv().expect("store namespace count reply"))
+        };
+
+        // Opening and closing 128 distinct remote scopes without writes must create zero
+        // Store::namespaces (because Store::catalog defers namespace/DiskThread creation).
+        for i in 0..128u8 {
+            let mut sc = scope(2);
+            sc.model_identity = [i; 32].to_vec();
+            let (tx, _rx) = mpsc::channel(8);
+            let sid = live
+                .core
+                .open(
+                    OpenPeer {
+                        unix: false,
+                        pid: 0,
+                        uid: 0,
+                        gid: 0,
+                        pidfd: None,
+                    },
+                    v2::OpenSession {
+                        manager_incarnation: live.core.incarnation,
+                        instance_id: [i; 16].to_vec(),
+                        scope: Some(sc),
+                        process_nonce: [i.wrapping_add(1); 16].to_vec(),
+                        export_slots: 2,
+                        claim_slots: 2,
+                        rank_secret: SECRET.to_vec(),
+                        ..Default::default()
+                    },
+                    tx,
+                )
+                .expect("remote scope opens");
+            live.core.session_lost(sid);
+        }
+        assert_eq!(store_namespace_count(&live.core), 0);
+        assert!(live.core.scopes.len() <= 64);
+
+        // Opening and closing 128 distinct shm scopes without writes bounds Store::namespaces <= 64
+        // as UnwatchCatalog cleans up empty evicted namespaces.
+        for i in 0..128u8 {
+            let mut sc = scope(2);
+            sc.model_identity = [i.wrapping_add(128); 32].to_vec();
+            let (tx, _rx) = mpsc::channel(8);
+            let sid = live
+                .core
+                .open(
+                    peer_with_pid(&live.core, std::process::id()),
+                    v2::OpenSession {
+                        manager_incarnation: live.core.incarnation,
+                        instance_id: [i; 16].to_vec(),
+                        scope: Some(sc),
+                        process_nonce: [i.wrapping_add(2); 16].to_vec(),
+                        export_slots: 2,
+                        claim_slots: 2,
+                        rank_secret: SECRET.to_vec(),
+                        ..Default::default()
+                    },
+                    tx,
+                )
+                .expect("shm scope opens");
+            live.core.session_lost(sid);
+        }
+        assert!(store_namespace_count(&live.core) <= 64);
+
+        // Idle unwatched remote Proc entries are bounded at MAX_IDLE_PROCS (4096).
+        let sc = scope(2);
+        for i in 0..4200u32 {
+            let inst = {
+                let mut id = [0u8; 16];
+                id[..4].copy_from_slice(&i.to_le_bytes());
+                id
+            };
+            let nonce = {
+                let mut n = [0u8; 16];
+                n[..4].copy_from_slice(&(i + 1).to_le_bytes());
+                n
+            };
+            let (tx, _rx) = mpsc::channel(8);
+            let sid = live
+                .core
+                .open(
+                    OpenPeer {
+                        unix: false,
+                        pid: 0,
+                        uid: 0,
+                        gid: 0,
+                        pidfd: None,
+                    },
+                    v2::OpenSession {
+                        manager_incarnation: live.core.incarnation,
+                        instance_id: inst.to_vec(),
+                        scope: Some(sc.clone()),
+                        process_nonce: nonce.to_vec(),
+                        export_slots: 2,
+                        claim_slots: 2,
+                        rank_secret: SECRET.to_vec(),
+                        ..Default::default()
+                    },
+                    tx,
+                )
+                .expect("remote proc opens");
+            live.core.session_lost(sid);
+        }
+        live.core.tick();
+        assert!(
+            live.core.procs.len() <= 4096,
+            "idle unwatched procs must be bounded: {}",
+            live.core.procs.len()
+        );
+
+        // Global instance-hint cap sheds excess upserts at insertion time without
+        // counting SourceId::Manager entries or trapping sessions in ResyncRequired.
+        live.core.max_total_index_entries = 2;
+        let (tx, mut rx) = mpsc::channel(8);
+        let sid = live
+            .core
+            .open(
+                OpenPeer {
+                    unix: false,
+                    pid: 0,
+                    uid: 0,
+                    gid: 0,
+                    pidfd: None,
+                },
+                v2::OpenSession {
+                    manager_incarnation: live.core.incarnation,
+                    instance_id: [0xaa; 16].to_vec(),
+                    scope: Some(sc.clone()),
+                    process_nonce: [0xbb; 16].to_vec(),
+                    export_slots: 2,
+                    claim_slots: 2,
+                    rank_secret: SECRET.to_vec(),
+                    ..Default::default()
+                },
+                tx,
+            )
+            .unwrap();
+        let _ = rx.try_recv().unwrap(); // SessionOpened
+        let scope_id = live.core.sessions[&sid].scope;
+
+        // Manager catalog entries do not consume the global instance-hint budget.
+        live.core
+            .scopes
+            .get_mut(&scope_id)
+            .unwrap()
+            .index
+            .upsert(
+                crate::pool::index::SourceId::Manager,
+                crate::pool::index::Entry {
+                    packed: false,
+                    required_profiles: Vec::new(),
+                    key: crate::Key {
+                        consumed_tokens: 64,
+                        digest: [0xff; 16],
+                    },
+                    parent: None,
+                    bucket: [0xff; 16],
+                    tail_pages: 1,
+                    row: true,
+                    tier: flare_selene::shared::Tier::Dram,
+                    bytes: 4096,
+                },
+            );
+
+        let inc = live.core.incarnation;
+        live.core.handle(crate::pool::core::Event::Message {
+            sid,
+            message: Box::new(v2::ClientMessage {
+                header: Some(v2::Header {
+                    manager_incarnation: inc,
+                    session_incarnation: sid,
+                }),
+                m: Some(v2::client_message::M::ResyncBegin(v2::ResyncBegin {})),
+            }),
+        });
+        let make_entry = |k: u64, tier: v2::Tier| v2::IndexEntry {
+            key: Some(v2::PrefixKey {
+                consumed_tokens: 64 * k,
+                digest: [k as u8; 16].to_vec(),
+            }),
+            bucket: [k as u8; 16].to_vec(),
+            tail_pages: 1,
+            row: true,
+            tier: tier as i32,
+            bytes: 4096,
+            ..Default::default()
+        };
+        let entries: Vec<v2::IndexEntry> = (1..=3)
+            .map(|k| make_entry(k, v2::Tier::Dram))
+            .collect();
+        live.core.handle(crate::pool::core::Event::Message {
+            sid,
+            message: Box::new(v2::ClientMessage {
+                header: Some(v2::Header {
+                    manager_incarnation: inc,
+                    session_incarnation: sid,
+                }),
+                m: Some(v2::client_message::M::ResyncChunk(v2::ResyncChunk {
+                    entries,
+                })),
+            }),
+        });
+        live.core.handle(crate::pool::core::Event::Message {
+            sid,
+            message: Box::new(v2::ClientMessage {
+                header: Some(v2::Header {
+                    manager_incarnation: inc,
+                    session_incarnation: sid,
+                }),
+                m: Some(v2::client_message::M::ResyncEnd(v2::ResyncEnd {})),
+            }),
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap().m,
+            Some(v2::server_message::M::ResyncAck(_))
+        ));
+        assert!(!live.core.sessions[&sid].need_resync);
+        assert_eq!(live.core.total_instance_index_entries(), 2);
+        assert_eq!(live.core.scopes[&scope_id].index.len(), 3);
+
+        // An unrelated session connecting while the global cap is full finishes ResyncAck
+        // cleanly without entering a ResyncRequired loop.
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let sid2 = live
+            .core
+            .open(
+                OpenPeer {
+                    unix: false,
+                    pid: 0,
+                    uid: 0,
+                    gid: 0,
+                    pidfd: None,
+                },
+                v2::OpenSession {
+                    manager_incarnation: inc,
+                    instance_id: [0xcc; 16].to_vec(),
+                    scope: Some(sc),
+                    process_nonce: [0xdd; 16].to_vec(),
+                    export_slots: 2,
+                    claim_slots: 2,
+                    rank_secret: SECRET.to_vec(),
+                    ..Default::default()
+                },
+                tx2,
+            )
+            .unwrap();
+        let _ = rx2.try_recv().unwrap(); // SessionOpened
+        for m in [
+            v2::client_message::M::ResyncBegin(v2::ResyncBegin {}),
+            v2::client_message::M::ResyncChunk(v2::ResyncChunk {
+                entries: vec![make_entry(10, v2::Tier::Dram)],
+            }),
+            v2::client_message::M::ResyncEnd(v2::ResyncEnd {}),
+        ] {
+            live.core.handle(crate::pool::core::Event::Message {
+                sid: sid2,
+                message: Box::new(v2::ClientMessage {
+                    header: Some(v2::Header {
+                        manager_incarnation: inc,
+                        session_incarnation: sid2,
+                    }),
+                    m: Some(m),
+                }),
+            });
+        }
+        assert!(matches!(
+            rx2.try_recv().unwrap().m,
+            Some(v2::server_message::M::ResyncAck(_))
+        ));
+        assert!(!live.core.sessions[&sid2].need_resync);
+        assert_eq!(live.core.total_instance_index_entries(), 2);
+
+        // Spilling an already-indexed entry removes the old tier first and succeeds at the cap.
+        live.core.handle(crate::pool::core::Event::Message {
+            sid,
+            message: Box::new(v2::ClientMessage {
+                header: Some(v2::Header {
+                    manager_incarnation: inc,
+                    session_incarnation: sid,
+                }),
+                m: Some(v2::client_message::M::Notices(v2::NoticeBatch {
+                    notices: vec![v2::Notice {
+                        kind: Some(v2::notice::Kind::Spilled(v2::Spilled {
+                            to: Some(make_entry(1, v2::Tier::Nvme)),
+                            from_tier: v2::Tier::Dram as i32,
+                        })),
+                    }],
+                })),
+            }),
+        });
+        assert_eq!(live.core.total_instance_index_entries(), 2);
+        assert!(
+            live.core.scopes[&scope_id]
+                .index
+                .get(
+                    crate::pool::index::SourceId::Instance([0xaa; 16]),
+                    crate::Key {
+                        consumed_tokens: 64,
+                        digest: [1u8; 16],
+                    },
+                    flare_selene::shared::Tier::Nvme
+                )
+                .is_some()
+        );
+
+        // Once the first session disconnects, budget opens up for the second session.
+        live.core.session_lost(sid);
+        assert_eq!(live.core.total_instance_index_entries(), 0);
+        live.core.handle(crate::pool::core::Event::Message {
+            sid: sid2,
+            message: Box::new(v2::ClientMessage {
+                header: Some(v2::Header {
+                    manager_incarnation: inc,
+                    session_incarnation: sid2,
+                }),
+                m: Some(v2::client_message::M::Notices(v2::NoticeBatch {
+                    notices: vec![v2::Notice {
+                        kind: Some(v2::notice::Kind::Saved(v2::Saved {
+                            entry: Some(make_entry(10, v2::Tier::Dram)),
+                        })),
+                    }],
+                })),
+            }),
+        });
+        assert_eq!(live.core.total_instance_index_entries(), 1);
+    }
 }

@@ -173,8 +173,12 @@
     (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`). See
     core-format-design.md and orbit.md.
 
-[ ] Implement the recipe importer that validates a prepared-weight catalog and
+[x] Implement the recipe importer that validates a prepared-weight catalog and
     the core rebuild command designed in runtime-core-design.md.
+
+[ ] Implement multi-host core rebuild (`--ranks > 1`) and `Recipe.rebuild`
+    callbacks in external recipe packages (`hyperflare-recipes`) consuming
+    `PreparedWeightImporter`. See runtime-core-design.md.
 
 [ ] Run the host offload isolation measurements for the memory tier and the
     composite store with qualify/host_cache_isolation.py in
@@ -200,6 +204,23 @@
     the desktop `flare` controller (`flare/src/settings.rs`,
     `flare/src/controller.rs`); `flare run` already applies all three keys and
     desktop `Configuration` already parses and validates them.
+
+[ ] Decide whether flare-code bounds a trunk or forked worker loop that makes
+    progress without repeating itself: neither the trunk turn loop nor worker
+    fork loops have a round or time cap, so a turn ends only when the model
+    completes (or calls `finish`), the user cancels, LoopGuard exhausts
+    repetition recovery, context compaction runs, or a stream error closes it.
+    Close when an action-bounded progress guard (no round that changed the
+    workspace, produced a new pin, or advanced the conversation) is specified,
+    or the unbounded loops are accepted.
+
+[ ] Decide whether flare-code delivers `AGENTS.md` files located below the
+    repository root. Message 0 carries the repository root's file plus up to
+    eight ancestor directories (`flare-code/src/agents_md.rs`), so a
+    subdirectory file is unseen unless the model reads it, because the trunk
+    does not know which subdirectories a turn will touch. Close when nested
+    guidance reaches the workers that touch those subdirectories, or nested
+    loading is rejected in docs/transactional-continuations.md.
 
 [ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
     `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
@@ -319,14 +340,14 @@
     under level-2 sleep (including an `Execution.async_transfers` core). Close
     when verified on physical GB10 or Jetson hardware.
 
-[ ] Support GPU sleep and wake for `Execution.async_transfers` cores on
-    multi-host distributed clusters (`RankExecutor::Parallel`) by splitting
-    multi-host wake into a cross-host VMM remap/channel-start barrier followed
-    by concurrent per-graph `TUNE`/`TUNED` replay with collective health
-    polling, then removing the multi-host `async_transfers` sleep admission
-    rejection in `helios/src/runtime_core/sleep.rs` and
-    `helios/src/server/runtime.rs`. Close when verified end-to-end on a
-    multi-host RoCE cluster.
+[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
+    `flare orbit wake`) for `Execution.async_transfers` cores on a multi-host
+    RoCE cluster. Cross-host VMM remap/channel-start barrier, concurrent
+    per-graph `TUNE`/`TUNED` replay with collective and async-transfer health
+    polling, and runtime/controller admission support are in place across
+    `helios/src/runtime_core/sleep.rs`, `helios/src/execution/{transport,parallel,ranks}.rs`,
+    and `helios/src/server/{runtime,diffusion_runtime}.rs`. Close when verified
+    end-to-end on physical multi-host RoCE hardware.
 
 [ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
     standalone `AUDIO_PCM_F32` (without a co-emitted `VIDEO_NV12_U8` track).
@@ -334,12 +355,14 @@
     lifecycle tests, and the corresponding `designed, not implemented` marker
     in helios/model-contract.md is removed.
 
-[ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
-    for pure-diffusion runtimes (`ServingRuntime::Diffusion`) against a full
-    exported pure-diffusion core on Blackwell GPU hardware. `DiffusionRuntime`
-    drain, `SleepController` coordination, CPU/HTTP lifecycle coverage,
-    `live_cuda_vmm_pure_diffusion_runtime_sleep_wake_roundtrip`, and
-    `docs/api.md` updates are in place.
+[ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`,
+    `--sleep-on-idle`, and `--wake-on-request`) for pure-diffusion runtimes
+    (`ServingRuntime::Diffusion`) against a full exported pure-diffusion core on
+    Blackwell GPU hardware. `DiffusionRuntime` drain, `SleepController`
+    coordination, idle sleep and coalesced wake-on-request wiring, CPU/HTTP
+    lifecycle coverage, `live_cuda_vmm_pure_diffusion_runtime_sleep_wake_roundtrip`,
+    `live_cuda_vmm_pure_diffusion_http_idle_sleep_and_wake_on_request_roundtrip`,
+    and `docs/api.md` / `docs/cli-design.md` updates are in place.
 
 [x] Support cross-rank bulk output gathering and agreement for `OutputReadback`
     bindings with `rank_zero_only = false` on multi-rank deployments
@@ -376,3 +399,19 @@
     programmatic edge annotations, compare token ids against the same model
     exported without the option, and record the nsys same-stream overlap. Close
     when the overlap is above the run-to-run noise and the token ids match.
+
+[ ] Diagnose why batched `AsyncTransfer` H2D copies (`cuMemcpyBatchAsync_v2` in
+    `helios/src/async_transfer/worker.rs`) hang on Windows, fix the underlying
+    WDDM or registration hazard, and re-enable Windows batching once qualified
+    on live Windows serving workloads without hangs. Close when Windows
+    `AsyncTransfer` H2D batching is re-enabled and verified on Windows hardware.
+
+[ ] Qualify hardware NVDEC MP4 decoding and live `flare run` video serving on
+    an exported Qwen VL core declaring `image_tokens.video_feature_token` and
+    `FrontendSettings.video` (`VideoInputSettings`), including
+    `FLARE_RUN_CUDA_TESTS=1` test
+    `frontend::images::video::tests::nvdec_probes_and_decodes_h264_mp4_on_gpu`
+    plus end-to-end `/v1/chat/completions` `video_url` serving, and measure
+    CPU NV12-to-RGB8 conversion plus bicubic resize latency on target hardware.
+    Close when live GPU NVDEC decode, live Qwen VL `video_url` serving, and
+    conversion latency measurements are recorded.

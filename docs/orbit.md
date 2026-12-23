@@ -44,16 +44,21 @@ Pairing authorizes a controller on an unpaired node and records the node in `orb
 
 - **Join code (default):** `agent install` generates 20 random bytes (eight 4-char base32
   groups) and keeps its SHA-256 digest for 24 hours or one pairing (`--join-code CODE` shares
-  one code across hosts). `flare orbit pair HOST... --code CODE` sends
+  one code across hosts). `flare orbit pair HOST... [--code CODE] [--accept-mdns]` sends
   `HMAC-SHA256(key, "controller" || handshake_hash)` in `PAIR`; the node replies with
   `HMAC-SHA256(key, "node" || handshake_hash)` in `OK`, binding proofs to session static keys
   so on-path relays cannot impersonate either side.
 - **Accept first:** `agent install --accept-first` authorizes the first connecting controller
   without a code on trusted networks; it is never default and never clears existing pairings.
+  `--join-code` and `--accept-first` are mutually exclusive, and re-running `agent install`
+  removes any marker from the alternate pairing mode.
 - **Delegation:** An authorized controller adds another via `flare orbit controllers add NAME PUBLIC_KEY`.
 
-`flare agent pair HOST... [--code CODE]` shares the node registry and controller key with
-Orbit for `flare run --hosts` (`--agents-file` and `--controller-key` override defaults).
+`flare agent pair HOST... [--code CODE] [--accept-mdns]` shares the node registry and controller
+key with Orbit for `flare run --hosts` (`--agents-file` and `--controller-key` override defaults).
+Uncoded bare-name pairings resolved over mDNS prompt on stderr for confirmation before connecting
+or writing `orbit.toml`, unless `--accept-mdns` is passed, and fail closed when stdin or stderr is
+not a terminal. Explicit `IP:PORT`, DNS, and `--code` pairings proceed without an mDNS prompt.
 Compare printed fingerprints with host output before trusting a node. APT upgrades replace
 `/usr/bin/flare` only; to upgrade a resident agent and its default serving binary, stop
 running groups and re-run `flare agent install` (re-passing custom `--listen` or
@@ -258,7 +263,15 @@ frames up to hundreds of GiB, and one encryption thread per connection. Unknown 
 `PAIR`. Frame tags live in [`flare-cli/src/orbit/mod.rs`](../flare-cli/src/orbit/mod.rs).
 
 Controllers and agents must match exact protocol version `7`; `HELLO` negotiates optional
-`executable`, `download_progress`, `roce_hairpin`, and `sparse_transfer` flags within version 7.
+`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, and `rendezvous_auth`
+flags within version 7.
+`rendezvous_auth` advertises that an agent reads `Grant.rendezvous_token`, writes an ephemeral
+mode-`0600` token file unlinked on group exit, and passes `--rendezvous-token-file` to
+`flare run`; when all participating agents advertise `rendezvous_auth`, `flare orbit run` and
+`flare run --hosts` mint a per-launch 256-bit token so serving bootstrap, rendezvous, and
+tensor-parallel control traffic are mutually authenticated (`FLAREAU1`) and ChaCha20-Poly1305
+encrypted (falling back to unauthenticated plaintext with a stderr warning when any agent
+omits `rendezvous_auth`).
 `sparse_transfer` advertises support for sparse byte ranges on digest-named primaries and shared
 companions (older protocol-7 agents omitting it fall back to whole-file transfer during multi-host
 staging and return an upgrade error on explicit `--rank` pushes that require sparse digest files). `roce_hairpin`
@@ -295,7 +308,13 @@ regardless of CLI or saved `transfer_streams` (see [TODO.txt](TODO.txt)).
 Grants ([`flare-cli/src/orbit/grant.rs`](../flare-cli/src/orbit/grant.rs)) serialize their
 core descriptor under `"package"` for wire compatibility (`export`, `length`, `files`,
 `source`, `envelope_digest`, `tensor_parallel`, `deployment_id`) alongside `single_host`,
-`roce_chain`, and `roce_hairpin`, signed over exact JSON bytes. Grants expire 10 minutes after issue (bounding launch/transfer start, not running
+`roce_chain`, `roce_hairpin`, and optional `rendezvous_token`, signed over exact JSON bytes.
+`rendezvous_token` is populated only on `RUN` grants sent to serving group members—never on
+`TRANSFER`, `FETCH`, or `stage_only` grants—so external non-member source nodes never receive
+the serving secret. On multi-host `RUN`, agents validate that `Grant.rendezvous` names a
+concrete host/IP and nonzero port (rejecting wildcard binds such as `0.0.0.0`, `[::]`, or
+`[::ffff:0.0.0.0]`), pin rank zero to `Grant.rendezvous`, and pass `--expected-envelope` to
+every rank when the grant carries an envelope digest. Grants expire 10 minutes after issue (bounding launch/transfer start, not running
 groups). Controllers re-sign before each transfer phase and before `RUN`; on peer `TRANSFER`
 `GRANT_EXPIRED`, the controller reconnects, re-pins binaries and staged files, and resumes
 with a fresh grant only while held-file count strictly increases. `FETCH` and `FETCH_FABRIC`
@@ -316,8 +335,12 @@ fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
   binds a non-loopback address (including its default `0.0.0.0:29900`), it multicasts
   `_flare-agent._tcp.local.` on the local link with live TXT fields (`v`, `fp`, `paired`,
   `gpu`, `rails`) unless `--no-mdns` is passed. `flare orbit discover [--timeout N]` browses
-  LAN agents, and `flare orbit pair` verifies advertised fingerprints when resolving mDNS
-  targets.
+  LAN agents and filters discovered addresses to attached local interface subnets (rejecting
+  off-subnet, loopback, unspecified, multicast, broadcast, unscoped `fe80::/10`, and IPv4
+  network/directed-broadcast addresses while preserving `/31` and `/32`). `flare orbit pair`
+  and `flare agent pair` verify advertised fingerprints when resolving mDNS targets and require
+  interactive confirmation or `--accept-mdns` for uncoded bare-name mDNS pairings, failing
+  closed in non-interactive mode.
 - **Fabric check (`flare orbit check`, `FABRIC_CHECK` frame 26):** Plans RoCE routes via
   the same shape and rail count as serving. Ring and chain default to hardware hairpinning
   (2 to 4 ranks); `--roce-proxy` selects CPU relaying (2 to 16 ranks). The check validates the
