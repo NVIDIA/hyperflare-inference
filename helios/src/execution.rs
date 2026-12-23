@@ -23,8 +23,8 @@ pub mod roce_proxy;
 pub mod roce_fabric;
 mod sleep;
 pub use sleep::{
-    CacheResetReport, IdleSleepLevel, SleepController, SleepLevel, SleepOutcome, SleepStatus,
-    WakeOutcome, parse_sleep_on_idle,
+    CacheEvictionReport, CacheResetReport, IdleSleepLevel, SleepController, SleepLevel,
+    SleepOutcome, SleepStatus, WakeOutcome, parse_sleep_on_idle,
 };
 mod threaded;
 mod watchdog;

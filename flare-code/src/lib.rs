@@ -5175,7 +5175,10 @@ async fn advance_worker_continuation(
     }
     if let Some(old) = active_worker_cont.take()
         && old != parent_id
-        && client.delete_continuation(old).await.is_ok()
+        && client
+            .delete_continuation_evicting(old, new_id.to_owned())
+            .await
+            .is_ok()
     {
         *deleted_count += 1;
     }

@@ -8480,19 +8480,20 @@ async fn worker_threads_mark_ephemeral_and_evict_vram_up_to_parent_on_exit_and_f
         st.append_ephemeral
     );
 
-    // Intermediate worker advances delete without VRAM eviction.
+    // Intermediate worker advances delete with evict_prefix_cache=true stopping at the successor
+    // continuation so exact prefixes stay cached while diverged tail side-leaves evict immediately.
     assert!(
-        st.deletes
-            .iter()
-            .any(|(id, evict, _)| id.starts_with("w-ok-1") && !*evict),
-        "intermediate worker advance must keep VRAM live: {:?}",
+        st.deletes.iter().any(|(id, evict, stop)| {
+            id.starts_with("w-ok-1") && *evict && stop.starts_with("w-app-")
+        }),
+        "intermediate worker round->Append advance must evict stopping at Append successor: {:?}",
         st.deletes
     );
     assert!(
-        st.deletes
-            .iter()
-            .any(|(id, evict, _)| id.starts_with("w-app-") && !*evict),
-        "Append->next-round advance must keep VRAM live: {:?}",
+        st.deletes.iter().any(|(id, evict, stop)| {
+            id.starts_with("w-app-") && *evict && stop.starts_with("w-ok-final-")
+        }),
+        "Append->next-round advance must evict stopping at next-round successor: {:?}",
         st.deletes
     );
     // Final worker exits (both normal finish and error) evict VRAM up to the trunk parent.

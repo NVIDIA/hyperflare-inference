@@ -1598,17 +1598,7 @@ impl RequestScheduler {
     /// fence has already completed, and queue eviction notices for any attached host store.
     pub fn reset_prefix_cache(&mut self) -> Result<crate::execution::CacheResetReport> {
         let report = self.cache.evict_all_unpinned();
-        self.record_evictions(&report);
-        self.stats.snapshot_evictions += report.retired.len() as u64;
-        let update = self.cache.advance_completed(self.completed)?;
-        self.apply_completion(update);
-        let stats = self.cache.stats();
-        Ok(crate::execution::CacheResetReport {
-            evicted_checkpoints: report.retired.len(),
-            evicted_pages: report.pages_scheduled,
-            evicted_snapshots: report.snapshots_scheduled,
-            remaining_checkpoints: stats.published_checkpoints + stats.pending_checkpoints,
-        })
+        self.finish_eviction(report)
     }
 
     /// Eagerly evict unpinned GPU prefix-cache checkpoints along the branch(es)
@@ -1619,14 +1609,21 @@ impl RequestScheduler {
         &mut self,
         histories: &[PrefixHistory],
         retain_up_to_tokens: u64,
-    ) -> Result<crate::execution::CacheResetReport> {
+    ) -> Result<crate::execution::CacheEvictionReport> {
         let report = self.cache.evict_branch(histories, retain_up_to_tokens)?;
+        self.finish_eviction(report)
+    }
+
+    fn finish_eviction(
+        &mut self,
+        report: EvictionReport,
+    ) -> Result<crate::execution::CacheEvictionReport> {
         self.record_evictions(&report);
         self.stats.snapshot_evictions += report.retired.len() as u64;
         let update = self.cache.advance_completed(self.completed)?;
         self.apply_completion(update);
         let stats = self.cache.stats();
-        Ok(crate::execution::CacheResetReport {
+        Ok(crate::execution::CacheEvictionReport {
             evicted_checkpoints: report.retired.len(),
             evicted_pages: report.pages_scheduled,
             evicted_snapshots: report.snapshots_scheduled,
@@ -5172,24 +5169,22 @@ impl RequestScheduler {
             .as_ref()
             .expect("validated live request")
             .history;
-        let result = self.cache.publish_with_retention_and_cost(
+        let allow_host_offload = self.request(handle)?.cache_write_policy.allows_host_offload();
+        let result = self.cache.publish_with_retention_cost_and_offloadable(
             history,
             &proposal,
             capture.role,
             demand_epoch,
             true,
             cost,
+            allow_host_offload,
         )?;
         if preserve_boundary {
             self.cache.preserve_boundary(result.id())?;
         }
-        let allow_host_offload = self.request(handle)?.cache_write_policy.allows_host_offload();
         if let PublishResult::Created { id, ready } = result {
             if !ready {
                 return Err("completed boundary copy was not GPU-ready".into());
-            }
-            if !allow_host_offload {
-                self.cache.set_offloadable(id, false)?;
             }
             self.record_publication(id);
             self.cache.pin(id)?;
@@ -5207,9 +5202,6 @@ impl RequestScheduler {
             self.bump_prefix_topology();
         } else {
             if let PublishResult::Existing { id, ready: true } = result {
-                if allow_host_offload {
-                    self.cache.mark_offloadable(id)?;
-                }
                 self.reoffer_publication(id);
             }
             self.release_snapshot(capture.snapshot);
@@ -5495,13 +5487,14 @@ impl RequestScheduler {
                     .as_ref()
                     .expect("validated live request")
                     .history;
-                Some(self.cache.publish_with_retention_and_cost(
+                Some(self.cache.publish_with_retention_cost_and_offloadable(
                     history,
                     proposal,
                     RetentionRole::Endpoint,
                     demand_epoch,
                     true,
                     cost,
+                    allow_host_offload,
                 )?)
             }
             None => None,
@@ -5533,10 +5526,7 @@ impl RequestScheduler {
         }
         if let Some(guard) = request.anchor_guard.take() { self.release_snapshot(guard); }
         let mut snapshot = request.terminal_snapshot;
-        if let Some(PublishResult::Created { id, ready }) = result {
-            if !allow_host_offload {
-                self.cache.set_offloadable(id, false)?;
-            }
+        if let Some(PublishResult::Created { ready, .. }) = result {
             if ready {
                 self.stats.snapshot_publications += 1;
             }
@@ -5544,10 +5534,6 @@ impl RequestScheduler {
                 .private_pages
                 .drain(..publication.as_ref().unwrap().tail_pages.len());
             snapshot = None;
-        } else if allow_host_offload
-            && let Some(PublishResult::Existing { id, .. }) = result
-        {
-            self.cache.mark_offloadable(id)?;
         }
         if let Some(prefix) = request.prefix {
             if allow_host_offload && (!publish || request.error_code.is_some()) {

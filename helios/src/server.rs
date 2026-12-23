@@ -50,8 +50,8 @@ pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
-    CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot, SleepController, SleepLevel,
-    SleepOutcome, SleepStatus, WakeOutcome, WorkerState,
+    CacheEvictionReport, CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot,
+    SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome, WorkerState,
 };
 
 /// Read-only JSON payload served by `GET /v1/worker`.

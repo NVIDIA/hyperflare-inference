@@ -360,7 +360,7 @@ impl PrefixCheckpointCache {
 
     /// Remove a checkpoint leaving `nodes` from the counts `stats` reports.
     fn uncount(&mut self, node: &Checkpoint) {
-        debug_assert_eq!(node.direct_pins, 0);
+        debug_assert_eq!(node.direct_pins, 0, "retired pinned checkpoint");
         if node.ready {
             self.ready_checkpoints -= 1;
             self.ready_tail_pages -= node.tail_pages.len();
@@ -571,16 +571,9 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
-    /// Configures whether a checkpoint may be offered to attached host stores.
-    /// Existing checkpoints promote from `false` to `true`, never demoting an
-    /// already-offloadable shared prefix back to GPU-only.
-    pub(crate) fn set_offloadable(&mut self, id: CheckpointId, offloadable: bool) -> Result<()> {
-        self.checkpoint(id)?;
-        let node = self.nodes.get_mut(&id).unwrap();
-        node.offloadable = offloadable;
-        Ok(())
-    }
-
+    /// Promotes a checkpoint from GPU-only (`offloadable = false`) to
+    /// host-offloadable (`offloadable = true`). Promotion is monotone and never
+    /// demotes an already-offloadable shared prefix back to GPU-only.
     pub(crate) fn mark_offloadable(&mut self, id: CheckpointId) -> Result<()> {
         self.checkpoint(id)?;
         self.nodes.get_mut(&id).unwrap().offloadable = true;
@@ -612,6 +605,28 @@ impl PrefixCheckpointCache {
         use_epoch: u64,
         record_existing_hit: bool,
         cost: CheckpointCost,
+    ) -> Result<PublishResult> {
+        self.publish_with_retention_cost_and_offloadable(
+            history,
+            proposal,
+            role,
+            use_epoch,
+            record_existing_hit,
+            cost,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_with_retention_cost_and_offloadable(
+        &mut self,
+        history: &PrefixHistory,
+        proposal: &Publication,
+        role: RetentionRole,
+        use_epoch: u64,
+        record_existing_hit: bool,
+        cost: CheckpointCost,
+        offloadable: bool,
     ) -> Result<PublishResult> {
         self.history_matches(history)?;
         let prefix = history.key_at(proposal.consumed_tokens).ok_or(
@@ -678,6 +693,7 @@ impl PrefixCheckpointCache {
             let existing = self.nodes.get_mut(&id).unwrap();
             existing.role = existing.role.max(role);
             existing.prefill_ns = existing.prefill_ns.max(cost.prefill_ns);
+            existing.offloadable |= offloadable;
             if let Some(restore_ns) = cost.host_restore_ns {
                 existing.host_restore_ns = Some(
                     existing
@@ -729,7 +745,7 @@ impl PrefixCheckpointCache {
             snapshot_backing_pages: cost.snapshot_backing_pages,
             host_restore_ns: cost.host_restore_ns,
             clock_base_l: self.inflation_l,
-            offloadable: true,
+            offloadable,
         };
         self.next_id = next_id;
         self.owned_pages.extend(candidate_pages);

@@ -1116,7 +1116,30 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
+                ("evict_branch ignores retain_up_to_tokens boundary",
+                 "if node.prefix.consumed_tokens > retain_up_to_tokens",
+                 "if node.prefix.consumed_tokens >= retain_up_to_tokens",
+                 "evict_branch retired checkpoint at or below retain_up_to_tokens"),
+                ("evict_branch retires pinned ancestor",
+                 "if !ready || pins != 0 || child_count != 0 || !in_branch.contains(&id) {",
+                 "if !ready || child_count != 0 || !in_branch.contains(&id) {",
+                 "retired pinned checkpoint"),
+                ("evict_branch retires non-leaf ancestor",
+                 "if !ready || pins != 0 || child_count != 0 || !in_branch.contains(&id) {",
+                 "if !ready || pins != 0 || !in_branch.contains(&id) {",
+                 "evict_branch retired checkpoint with live children"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "cache::lifecycle_tests::evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins_and_inflation",
+                [
+                    ("evict_branch advances GDSF inflation_l",
+                     "let retired = self.retire_leaf_inner(id, only_child, None, false);",
+                     "let retired = self.retire_leaf_inner(id, only_child, None, true);",
+                     "evict_branch must not advance GDSF inflation_l"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[10][1], [
                 ("remap_tail_pages ignores last_use quiescence",
                  "        if !node.ready || node.pins != 0 || node.last_use > self.completed {",

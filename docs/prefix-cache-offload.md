@@ -212,11 +212,25 @@ the worker return without waiting; `poll` drains completions and failures.
 **Copy-at-publish and retry gating.** The worker calls `store` on each offered
 GPU checkpoint without waiting for GPU pressure: message and prompt checkpoints
 at publication, terminal checkpoints on exact resume (including preemption), and
-compaction heirs with refreshed descendant offers. Requests carrying HTTP
-`Cache-Control: no-store` ([API](api.md)) read existing GPU VRAM prefixes
-without initiating host/pool inbound restores, publishing new GPU checkpoints,
-promoting shared checkpoint roles, or emitting host-offload offers or reuse
-notifications. A `PublishedCheckpoint`
+compaction heirs with refreshed descendant offers. Each checkpoint records an
+`offloadable` flag controlled by the request's `PrefixCacheWritePolicy`:
+
+- `PrefixCacheWritePolicy::Default` publishes GPU checkpoints with
+  `offloadable = true`, offers them to attached host stores, and emits host
+  reuse notifications.
+- `PrefixCacheWritePolicy::GpuOnly` (set by gRPC `StartTurn` and `AppendHeader`
+  requests with `ephemeral_prefix_cache = true`) reads existing GPU VRAM and
+  host/pool prefixes and publishes/reuses GPU VRAM checkpoints normally, but
+  creates checkpoints with `offloadable = false` and suppresses host-offload
+  offers and reuse notifications. If a `Default` request later matches or
+  publishes over that shared prefix, the checkpoint promotes monotonically to
+  `offloadable = true` and becomes eligible for host-tier offload.
+- `PrefixCacheWritePolicy::NoStore` (HTTP `Cache-Control: no-store`,
+  [API](api.md)) reads existing GPU VRAM prefixes without initiating host/pool
+  inbound restores, publishing new GPU checkpoints, promoting shared checkpoint
+  roles, or emitting host-offload offers or reuse notifications.
+
+A `PublishedCheckpoint`
 carries up to 256 offered ancestors (nearest first, strictly decreasing tokens),
 complete page chain, tail count, bucket digest, and row slot.
 

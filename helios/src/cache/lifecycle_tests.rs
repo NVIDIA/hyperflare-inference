@@ -397,13 +397,18 @@ impl Fixture {
                 .map(|descendant| descendant.direct_pins)
                 .sum();
             assert_eq!(checkpoint.pins, direct_sum);
+            let direct_children: Vec<CheckpointId> = self
+                .cache
+                .nodes
+                .values()
+                .filter(|child| child.parent == Some(checkpoint.id))
+                .map(|child| child.id)
+                .collect();
+            assert_eq!(checkpoint.child_count, direct_children.len());
             assert_eq!(
-                checkpoint.child_count,
-                self.cache
-                    .nodes
-                    .values()
-                    .filter(|child| child.parent == Some(checkpoint.id))
-                    .count()
+                checkpoint.only_child,
+                (direct_children.len() == 1).then(|| direct_children[0]),
+                "only_child drifted from direct children"
             );
         }
         for retired in &self.cache.retirement {
@@ -604,11 +609,115 @@ fn bounded_cache_ownership_matches_tla() {
     let mut pending_children = 0;
     let mut delayed_retirements = 0;
     let mut duplicate_publications = 0;
+    let mut branch_evictions = 0;
+    let mut multi_node_branch_evictions = 0;
     while let Some(path) = queue.pop_front() {
         let fixture = replay(&path);
         fixture.assert_ownership();
         fixture.assert_rejections_transactional();
         edges.insert((fixture.projection(), [9, 0, 1], fixture.projection()));
+        for branch_idx in 0..fixture.created {
+            let history = fixture.histories[branch_idx].clone();
+            for retain_up_to in [0u64, 64, 128] {
+                let mut branch = fixture.fork();
+                let before_proj = branch.projection();
+                let before_inflation = branch.cache.inflation_l;
+                for i in 0..NODES {
+                    if let Some(id) = branch.ids[i]
+                        && let Ok(checkpoint) = branch.cache.checkpoint(id)
+                    {
+                        branch.last_use[i] = checkpoint.last_use.0;
+                    }
+                }
+                let report = branch
+                    .cache
+                    .evict_branch(std::slice::from_ref(&history), retain_up_to)
+                    .unwrap();
+                assert_eq!(
+                    branch.cache.inflation_l, before_inflation,
+                    "evict_branch must not advance inflation_l"
+                );
+                for retired in &report.retired {
+                    let idx = branch.semantic(retired.checkpoint) - 1;
+                    let before_node = fixture.cache.checkpoint(retired.checkpoint).unwrap();
+                    assert!(before_node.ready, "evict_branch retired unready checkpoint");
+                    assert_eq!(
+                        before_node.pins, 0,
+                        "evict_branch retired pinned checkpoint"
+                    );
+                    assert!(
+                        before_node.prefix.consumed_tokens > retain_up_to,
+                        "evict_branch retired checkpoint at or below retain_up_to_tokens"
+                    );
+                    assert_eq!(
+                        history.key_at(before_node.prefix.consumed_tokens),
+                        Some(before_node.prefix),
+                        "evict_branch retired checkpoint outside branch history"
+                    );
+                    assert_eq!(
+                        branch
+                            .cache
+                            .nodes
+                            .values()
+                            .filter(|child| child.parent == Some(retired.checkpoint))
+                            .count(),
+                        0,
+                        "evict_branch retired checkpoint with live children"
+                    );
+                    branch.retired[idx] = Some(retired.clone());
+                }
+                branch.assert_ownership();
+                for surviving in branch.cache.nodes.values() {
+                    assert!(
+                        !(surviving.ready
+                            && surviving.pins == 0
+                            && surviving.child_count == 0
+                            && surviving.prefix.consumed_tokens > retain_up_to
+                            && history.key_at(surviving.prefix.consumed_tokens)
+                                == Some(surviving.prefix)),
+                        "evict_branch left an eligible ready unpinned leaf in branch"
+                    );
+                }
+                if report.retired.len() == 1 {
+                    let idx = branch.semantic(report.retired[0].checkpoint) as u64;
+                    edges.insert((before_proj, [6, idx, 0], branch.projection()));
+                    branch_evictions += 1;
+                } else if report.retired.len() > 1 {
+                    multi_node_branch_evictions += 1;
+                    let mut stepped = fixture.fork();
+                    for retired in &report.retired {
+                        let step_before = stepped.projection();
+                        let step_retain = retired.key.consumed_tokens.saturating_sub(1);
+                        for i in 0..NODES {
+                            if let Some(id) = stepped.ids[i]
+                                && let Ok(checkpoint) = stepped.cache.checkpoint(id)
+                            {
+                                stepped.last_use[i] = checkpoint.last_use.0;
+                            }
+                        }
+                        let step_report = stepped
+                            .cache
+                            .evict_branch(std::slice::from_ref(&history), step_retain)
+                            .unwrap();
+                        assert_eq!(step_report.retired.len(), 1);
+                        assert_eq!(step_report.retired[0].checkpoint, retired.checkpoint);
+                        let idx = stepped.semantic(retired.checkpoint) - 1;
+                        stepped.retired[idx] = Some(step_report.retired[0].clone());
+                        stepped.assert_ownership();
+                        edges.insert((
+                            step_before,
+                            [6, idx as u64 + 1, 0],
+                            stepped.projection(),
+                        ));
+                    }
+                    assert_eq!(
+                        stepped.projection(),
+                        branch.projection(),
+                        "multi-node evict_branch diverged from step-by-step leaf eviction"
+                    );
+                }
+            }
+        }
         if path.len() == MAX_DEPTH {
             continue;
         }
@@ -644,12 +753,14 @@ fn bounded_cache_ownership_matches_tla() {
             && pending_children > 0
             && delayed_retirements > 0
             && duplicate_publications > 0
+            && branch_evictions > 0
+            && multi_node_branch_evictions > 0
     );
     for (before, action, after) in &edges {
         println!("CACHE_OWNERSHIP_EDGE [{before:?},{action:?},{after:?}]");
     }
     println!(
-        "CACHE_OWNERSHIP_COVERAGE states={} edges={} depth={MAX_DEPTH} compactions={compactions} pending_children={pending_children} delayed_retirements={delayed_retirements} duplicate_publications={duplicate_publications}",
+        "CACHE_OWNERSHIP_COVERAGE states={} edges={} depth={MAX_DEPTH} compactions={compactions} pending_children={pending_children} delayed_retirements={delayed_retirements} duplicate_publications={duplicate_publications} branch_evictions={branch_evictions} multi_node_branch_evictions={multi_node_branch_evictions}",
         visited.len(),
         edges.len()
     );
@@ -728,10 +839,15 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
         history
     };
     let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 64).unwrap();
+    let cost = CheckpointCost {
+        prefill_ns: 10_000,
+        snapshot_backing_pages: 1,
+        host_restore_ns: None,
+    };
     let trunk_tokens: Vec<u32> = (0..64).collect();
     let trunk_history = make_history(&trunk_tokens);
     let trunk_id = cache
-        .publish_with_retention(
+        .publish_with_retention_and_cost(
             &trunk_history,
             &Publication {
                 parent: None,
@@ -745,6 +861,8 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
             },
             RetentionRole::Anchor,
             1,
+            true,
+            cost,
         )
         .unwrap()
         .id();
@@ -754,7 +872,7 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
     sibling_tokens.extend(1000..1064);
     let sibling_history = make_history(&sibling_tokens);
     let sibling_id = cache
-        .publish_with_retention(
+        .publish_with_retention_and_cost(
             &sibling_history,
             &Publication {
                 parent: Some(trunk_id),
@@ -768,6 +886,8 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
             },
             RetentionRole::Anchor,
             2,
+            true,
+            cost,
         )
         .unwrap()
         .id();
@@ -777,7 +897,7 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
     branch_tokens.extend(2000..2192);
     let branch_history = make_history(&branch_tokens);
     let b_root = cache
-        .publish_with_retention(
+        .publish_with_retention_and_cost(
             &branch_history,
             &Publication {
                 parent: Some(trunk_id),
@@ -791,11 +911,13 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
             },
             RetentionRole::Anchor,
             3,
+            true,
+            cost,
         )
         .unwrap()
         .id();
     let b_mid = cache
-        .publish_with_retention(
+        .publish_with_retention_and_cost(
             &branch_history,
             &Publication {
                 parent: Some(b_root),
@@ -809,11 +931,13 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
             },
             RetentionRole::Message,
             4,
+            true,
+            cost,
         )
         .unwrap()
         .id();
     let b_leaf = cache
-        .publish_with_retention(
+        .publish_with_retention_and_cost(
             &branch_history,
             &Publication {
                 parent: Some(b_mid),
@@ -827,6 +951,8 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
             },
             RetentionRole::Endpoint,
             5,
+            true,
+            cost,
         )
         .unwrap()
         .id();
@@ -834,7 +960,7 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
     side_tokens.extend(3000..3064);
     let side_history = make_history(&side_tokens);
     let b_side = cache
-        .publish_with_retention(
+        .publish_with_retention_and_cost(
             &side_history,
             &Publication {
                 parent: Some(b_mid),
@@ -848,6 +974,8 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
             },
             RetentionRole::Anchor,
             6,
+            true,
+            cost,
         )
         .unwrap()
         .id();
@@ -862,7 +990,10 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
     let inflation_before = cache.inflation_l;
     let partial = cache.evict_branch(&[branch_history.clone()], 64).unwrap();
     assert_eq!(partial.retired.len(), 0);
-    assert_eq!(cache.inflation_l, inflation_before);
+    assert_eq!(
+        cache.inflation_l, inflation_before,
+        "evict_branch must not advance GDSF inflation_l"
+    );
     assert!(cache.checkpoint(b_leaf).is_ok());
     assert!(cache.checkpoint(b_mid).is_ok());
     assert!(cache.checkpoint(b_root).is_ok());
@@ -876,7 +1007,10 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
     assert_eq!(branch_only.retired.len(), 1);
     assert_eq!(branch_only.retired[0].checkpoint, b_leaf);
     assert_eq!(branch_only.pages_scheduled, 1);
-    assert_eq!(cache.inflation_l, inflation_before);
+    assert_eq!(
+        cache.inflation_l, inflation_before,
+        "evict_branch must not advance GDSF inflation_l"
+    );
     assert!(cache.checkpoint(b_leaf).is_err());
     assert!(cache.checkpoint(b_side).is_ok());
     assert!(cache.checkpoint(b_mid).is_ok());
@@ -887,7 +1021,10 @@ fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins
     let rest = cache.evict_branch(&[side_history], 64).unwrap();
     assert_eq!(rest.retired.len(), 3);
     assert_eq!(rest.pages_scheduled, 3);
-    assert_eq!(cache.inflation_l, inflation_before);
+    assert_eq!(
+        cache.inflation_l, inflation_before,
+        "evict_branch must not advance GDSF inflation_l"
+    );
 
     // Branch nodes are gone, trunk and sibling survive, and trunk.only_child is restored.
     assert!(cache.checkpoint(b_root).is_err());

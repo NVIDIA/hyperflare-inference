@@ -201,19 +201,22 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   and abort/error cleanup immediately ejects checkpoints beyond the parent
   prefix even when round 1 fails or cancels before producing a continuation
   handle. Workers eagerly delete their previous intermediate continuation via
-  `DeleteContinuation(evict_prefix_cache = false)` on every round and `Append`
-  transition (retaining at most one live record per active worker while keeping
-  VRAM reuse across the worker's own rounds) and delete their final
-  continuation on join, cancellation, user termination, or error via
+  `DeleteContinuation(evict_prefix_cache = true, evict_stop_continuation_id =
+  next_continuation_id)` on every round and `Append` transition (retaining at
+  most one live record per active worker, keeping full VRAM reuse whenever the
+  previous continuation is an exact prefix of the next one, and immediately
+  evicting any diverged tail side-leaf so orphaned round leaves cannot block
+  final branch teardown) and delete their final continuation on join,
+  cancellation, user termination, or error via
   `DeleteContinuation(evict_prefix_cache = true, evict_stop_continuation_id =
   parent_continuation_id)`, immediately ejecting every unpinned checkpoint
   along the worker's prefix chain strictly beyond the trunk parent (while
   leaving live sibling branches intact, including siblings sharing an
   intermediate prefix, until those siblings also exit) and restoring
   single-child ancestor compaction on the trunk. Superseded intermediate
-  `Append(flush_prefill: true)` side-leaves are evicted as soon as the final
-  `Append` prefill commits, and unused `Append` continuations are likewise
-  deleted with `evict_prefix_cache = true` up to the active worker
+  `Append(flush_prefill: true)` side-leaves are evicted as soon as a later
+  flush or final prefill replaces them, and unused `Append` continuations are
+  likewise deleted with `evict_prefix_cache = true` up to the active worker
   continuation. The trunk likewise deletes
   superseded intermediate turn continuations after each round's forks join and
   on cancellation or error, and automatically rebuilds
