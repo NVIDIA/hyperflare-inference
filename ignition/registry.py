@@ -107,20 +107,29 @@ def _unindexed_stored_bytes(
     *,
     require_complete: bool = True,
 ) -> int | None:
-    """Validate recipe-declared unindexed shards and return summed bytes, or `None` when inapplicable."""
+    """Validate recipe-declared unindexed shards and return summed bytes, or `None` when inapplicable.
+
+    During pre-download verification (`require_complete=False`), a hook
+    `FileNotFoundError` for not-yet-downloaded metadata is treated as
+    not applicable; other hook metadata errors are wrapped as `UsageError`.
+    """
     if shard_names_hook is None:
         return None
-    from ignition.preparation.checkpoint import CheckpointError, validate_unindexed_shard_names
+    from ignition.preparation.checkpoint import validate_unindexed_shard_names
 
     try:
         raw_shards = shard_names_hook(snapshot)
-    except (OSError, ValueError) as error:
+    except FileNotFoundError as error:
+        if not require_complete:
+            return None
+        raise UsageError(f"{snapshot} has unreadable checkpoint shard metadata: {error}") from error
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise UsageError(f"{snapshot} has unreadable checkpoint shard metadata: {error}") from error
     if raw_shards is None:
         return None
     try:
         shards = validate_unindexed_shard_names(raw_shards, source=str(snapshot))
-    except (CheckpointError, ValueError, TypeError) as error:
+    except (ValueError, TypeError) as error:
         raise UsageError(str(error)) from error
     stored = 0
     for shard in shards:
@@ -147,7 +156,9 @@ def _snapshot_cached(
     manifest-declared file sizes, and carrier safetensors index and non-empty
     shard files in one pass via `check_overlay`. For plain indexed checkpoints,
     confirms every shard named by `weight_map` is a present canonical relative
-    `.safetensors` file.
+    `.safetensors` file. For unindexed checkpoints with a recipe `shard_names`
+    hook, an absent snapshot directory returns False without invoking the hook;
+    otherwise the hook must declare shards that are all present and non-empty.
     """
     try:
         if overlay is not None:
@@ -174,6 +185,8 @@ def _snapshot_cached(
             single_path = safetensors_single_path(snapshot)
             if single_path is not None:
                 return single_path.stat().st_size > 0
+            if not snapshot.exists():
+                return False
             if _unindexed_stored_bytes(snapshot, shard_names, require_complete=True) is not None:
                 return True
             return any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf"))
@@ -247,11 +260,18 @@ class ResolvedModel:
         `model_index.json` plus any locally present component indexes and non-empty
         shards, while `complete=True` requires every declared component and weight
         shard to be present and non-empty.
+
+        For recipes declaring `Recipe.shard_names`, when no container, Diffusers
+        snapshot, indexed safetensors manifest, or single-file safetensors payload
+        matches, `complete=False` skips the hook when a declared Hub snapshot
+        directory is absent, treats a hook `FileNotFoundError` as not applicable,
+        rejects present empty shards, and permits absent shards; `complete=True`
+        requires every declared shard to be present and non-empty.
         """
         snapshot = self.snapshot(hub_cache)
+        require_complete = self.directory is not None if complete is None else complete
         overlay = self.checkpoint.overlay
         if overlay is not None:
-            require_complete = self.directory is not None if complete is None else complete
             if not require_complete and not snapshot.exists():
                 return
             from ignition.preparation.checkpoint import check_overlay
@@ -269,7 +289,6 @@ class ResolvedModel:
             _csf_stored_bytes(container, snapshot)
             return
         if _is_diffusers_snapshot(snapshot):
-            require_complete = self.directory is not None if complete is None else complete
             _verify_diffusers_snapshot(snapshot, str(snapshot), require_complete=require_complete)
             return
         from ignition.preparation.checkpoint import (
@@ -293,7 +312,8 @@ class ResolvedModel:
         except (OSError, ValueError) as error:
             raise UsageError(f"{snapshot} has an unreadable safetensors index: {error}") from error
         if index_path is None:
-            require_complete = self.directory is not None if complete is None else complete
+            if not require_complete and not snapshot.exists():
+                return
             _unindexed_stored_bytes(snapshot, self.recipe.shard_names, require_complete=require_complete)
             return
         try:

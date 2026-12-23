@@ -738,9 +738,11 @@ or a single-file safetensors payload matches, resolution consults
 `Recipe.shard_names(snapshot)` if declared (falling back to the declared
 `stored_bytes` when absent or returning `None`). Returned shard lists must be
 non-empty sequences of at most `4096` unique canonical relative `.safetensors`
-filenames; pre-download verification (`complete=False`) rejects present empty
-shards while permitting absent shards, and local or post-download checks
-(`complete=True`) require every declared shard to be present and non-empty.
+filenames; pre-download verification (`complete=False`) skips the hook when a
+declared Hub snapshot directory is absent, treats a hook `FileNotFoundError` as
+not applicable, rejects present empty shards while permitting absent shards,
+and local or post-download checks (`complete=True`) require every declared
+shard to be present and non-empty.
 Unregistered Hub `org/name[@rev]` lookups still require
 `model.safetensors.index.json` (matching single-file and consolidated
 safetensors handling).

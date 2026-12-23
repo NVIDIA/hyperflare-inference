@@ -191,8 +191,51 @@ def test_registry_resolve_cache_and_verify_with_shard_names(tmp_path: Path) -> N
         revision="c" * 40,
         shard_names=lambda _snap: (_ for _ in ()).throw(ValueError("bad shard metadata")),
     )
+    snapshot_directory(hub_cache, bad_ckpt).mkdir(parents=True)
     with pytest.raises(UsageError, match="unreadable checkpoint shard metadata: bad shard metadata"):
         ResolvedModel(bad_recipe, bad_ckpt).verify(hub_cache, complete=False)
+
+
+def test_declared_hub_cold_verify_skips_unindexed_hook_without_config_guard(tmp_path: Path) -> None:
+    calls: list[Path] = []
+
+    def hook(snapshot: Path) -> tuple[str, ...]:
+        calls.append(snapshot)
+        data = json.loads((snapshot / "config.json").read_text())
+        return ("top.safetensors",) if data.get("custom_layout") == "multi" else ()
+
+    recipe, checkpoint = _make_recipe(revision="d" * 40, shard_names=hook)
+    hub_cache = tmp_path / "hub"
+    model = ResolvedModel(recipe, checkpoint)
+    assert model.cached(hub_cache) is False
+    assert calls == []
+    model.verify(hub_cache)
+    assert calls == []
+
+    # A partial snapshot without config.json is not applicable before download completes.
+    snapshot = snapshot_directory(hub_cache, checkpoint, shard_names=hook)
+    snapshot.mkdir(parents=True)
+    model.verify(hub_cache)
+    assert calls and set(calls) == {snapshot}
+    with pytest.raises(UsageError, match="unreadable checkpoint shard metadata"):
+        model.verify(hub_cache, complete=True)
+
+
+def test_unindexed_hook_partial_config_key_error_wraps_as_usage_error(tmp_path: Path) -> None:
+    def hook(snapshot: Path) -> tuple[str, ...]:
+        data = json.loads((snapshot / "config.json").read_text())
+        return tuple(data["shard_names"])
+
+    recipe, checkpoint = _make_recipe(shard_names=hook)
+    local_dir = tmp_path / "partial-config"
+    local_dir.mkdir()
+    (local_dir / "config.json").write_text(json.dumps({"architectures": ["ToyForCausalLM"]}))
+    model = ResolvedModel(recipe, checkpoint, local_dir)
+    assert model.cached(tmp_path) is False
+    with pytest.raises(UsageError, match="unreadable checkpoint shard metadata"):
+        model.verify(tmp_path)
+    with pytest.raises(UsageError, match="unreadable checkpoint shard metadata"):
+        resolve(str(local_dir), tmp_path, recipes=(recipe,))
 
 
 def test_default_none_shard_names_preserves_unindexed_fallbacks(tmp_path: Path) -> None:

@@ -275,6 +275,13 @@ class Recipe:
     checkpoint directory, or `None` when the directory does not use a
     recipe-owned unindexed layout. It is consulted only when CSF, Diffusers,
     indexed safetensors, and single-file safetensors probes do not match.
+    Pre-download verification (`complete=False`) of a declared Hub checkpoint
+    skips the hook when the snapshot directory is absent and treats a hook
+    `FileNotFoundError` for not-yet-downloaded metadata as not applicable, while
+    still rejecting present empty shards. Local and post-download verification
+    (`complete=True`) requires every declared shard to be present and non-empty;
+    hook metadata errors other than that pre-download `FileNotFoundError` are
+    reported as usage errors.
     """
 
     name: str
