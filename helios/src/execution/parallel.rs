@@ -979,9 +979,8 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         let grammar_dma_rows = if graph_grammar_delivery
             && let Some(gd) = &self.local.manifest().grammar_delivery
         {
-            let rows = gd.controller.peek_step_hint(fence.0, graph_sampling_rows);
-            gd.controller.stage_step_hint(fence.0, rows);
-            rows
+            gd.controller
+                .resolve_and_stage_step_hint(fence.0, graph_sampling_rows)
         } else {
             0
         };
@@ -3035,7 +3034,12 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
     watchdog_state.begin_close();
     let shutdown = match result {
         Ok(()) => executor.close(),
-        Err(error) => executor.abandon(error),
+        Err(error) => {
+            if let Some(gd) = &executor.manifest().grammar_delivery {
+                gd.controller.cancel();
+            }
+            executor.abandon(error)
+        }
     };
     leases.finish_shutdown(&shutdown);
     drop(watchdog.take());

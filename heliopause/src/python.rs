@@ -181,6 +181,64 @@ fn validate_prepared_catalog(
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+#[derive(Clone, Copy)]
+enum GrammarControllerMode {
+    Coordinator,
+    Peer,
+    #[cfg(test)]
+    TestCoordinator,
+    #[cfg(test)]
+    TestPeer,
+}
+
+impl GrammarControllerMode {
+    fn from_role(peer_grammar_delivery: bool) -> Self {
+        if peer_grammar_delivery {
+            Self::Peer
+        } else {
+            Self::Coordinator
+        }
+    }
+
+    fn build(
+        self,
+        desc: helios_core::grammar_delivery::Descriptor,
+        request_capacity: usize,
+        completion_token_capacity: usize,
+        context: usize,
+        device: i32,
+    ) -> helios_core::Result<std::sync::Arc<helios_core::grammar_delivery::Controller>> {
+        match self {
+            Self::Coordinator => helios_core::grammar_delivery::Controller::new(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+                context,
+                device,
+            ),
+            Self::Peer => helios_core::grammar_delivery::Controller::new_peer(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+                context,
+                device,
+            ),
+            #[cfg(test)]
+            Self::TestCoordinator => helios_core::grammar_delivery::Controller::new_for_test(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+            ),
+            #[cfg(test)]
+            Self::TestPeer => helios_core::grammar_delivery::Controller::new_peer_for_test(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+            ),
+        }
+    }
+}
+
 pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<ExecutionManifest> {
     execution_manifest_with_role(value, false)
 }
@@ -189,44 +247,15 @@ pub(crate) fn execution_manifest_with_role(
     value: &Bound<'_, PyAny>,
     peer_grammar_delivery: bool,
 ) -> PyResult<ExecutionManifest> {
-    execution_manifest_with_grammar_builder(
+    execution_manifest_with_grammar_mode(
         value,
-        peer_grammar_delivery,
-        |desc, request_capacity, completion_token_capacity, context, device, is_peer| {
-            if is_peer {
-                helios_core::grammar_delivery::Controller::new_peer(
-                    desc,
-                    request_capacity,
-                    completion_token_capacity,
-                    context,
-                    device,
-                )
-            } else {
-                helios_core::grammar_delivery::Controller::new(
-                    desc,
-                    request_capacity,
-                    completion_token_capacity,
-                    context,
-                    device,
-                )
-            }
-        },
+        GrammarControllerMode::from_role(peer_grammar_delivery),
     )
 }
 
-fn execution_manifest_with_grammar_builder(
+fn execution_manifest_with_grammar_mode(
     value: &Bound<'_, PyAny>,
-    peer_grammar_delivery: bool,
-    build_grammar_controller: impl FnOnce(
-        helios_core::grammar_delivery::Descriptor,
-        usize,
-        usize,
-        usize,
-        i32,
-        bool,
-    ) -> helios_core::Result<
-        std::sync::Arc<helios_core::grammar_delivery::Controller>,
-    >,
+    grammar_mode: GrammarControllerMode,
 ) -> PyResult<ExecutionManifest> {
     macro_rules! field {
         ($value:expr, $name:literal, $kind:ty) => {
@@ -453,15 +482,15 @@ fn execution_manifest_with_grammar_builder(
                     "grammar_delivery ready_event_handle must be nonzero",
                 ));
             }
-            let controller = build_grammar_controller(
-                desc,
-                request_capacity,
-                completion_token_capacity,
-                context,
-                device,
-                peer_grammar_delivery,
-            )
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            let controller = grammar_mode
+                .build(
+                    desc,
+                    request_capacity,
+                    completion_token_capacity,
+                    context,
+                    device,
+                )
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
             Some(helios_core::grammar_delivery::Binding {
                 controller,
                 rank: 0,
@@ -1322,28 +1351,22 @@ mod binding_tests {
                 )
                 .unwrap();
 
-            let test_builder = |desc, req_cap, comp_cap, _ctx, _dev, is_peer| {
-                if is_peer {
-                    helios_core::grammar_delivery::Controller::new_peer_for_test(
-                        desc, req_cap, comp_cap,
-                    )
-                } else {
-                    helios_core::grammar_delivery::Controller::new_for_test(
-                        desc, req_cap, comp_cap,
-                    )
-                }
-            };
-
-            let coord =
-                execution_manifest_with_grammar_builder(&manifest, false, test_builder).unwrap();
+            let coord = execution_manifest_with_grammar_mode(
+                &manifest,
+                GrammarControllerMode::TestCoordinator,
+            )
+            .unwrap();
             let coord_gd = coord.grammar_delivery.as_ref().unwrap();
             assert!(!coord_gd.controller.is_peer());
             assert_eq!(coord_gd.rank, 0);
             assert_eq!(coord_gd.event, 77);
             coord.validate().unwrap();
 
-            let peer =
-                execution_manifest_with_grammar_builder(&manifest, true, test_builder).unwrap();
+            let peer = execution_manifest_with_grammar_mode(
+                &manifest,
+                GrammarControllerMode::TestPeer,
+            )
+            .unwrap();
             let peer_gd = peer.grammar_delivery.as_ref().unwrap();
             assert!(peer_gd.controller.is_peer());
             assert_eq!(peer_gd.rank, 0);

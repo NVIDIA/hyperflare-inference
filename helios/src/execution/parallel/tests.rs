@@ -5522,8 +5522,7 @@ mod handoff_perf_tests {
                 // proving peer COMMIT publication strictly precedes rank-0 local CUDA launch.
                 self.commit_barrier.wait();
                 let waiting_for_masks = if let Some(ctrl) = &self.emit_on_local_submit {
-                    let dma = ctrl.peek_step_hint(fence.0, 4);
-                    ctrl.clear_step_hint(fence.0);
+                    let dma = ctrl.take_step_hint(fence.0, 4);
                     if dma > 0 {
                         ctrl.emit_replicated_for_test(crate::grammar_delivery::ReplicatedFrame {
                             sequence: fence.0,
@@ -5536,8 +5535,7 @@ mod handoff_perf_tests {
                     false
                 } else {
                     let gd = self.manifest.grammar_delivery.as_ref().unwrap();
-                    let dma = gd.controller.peek_step_hint(fence.0, 4);
-                    gd.controller.clear_step_hint(fence.0);
+                    let dma = gd.controller.take_step_hint(fence.0, 4);
                     dma > 0
                 };
                 self.pending.push_back((fence, graph, waiting_for_masks));

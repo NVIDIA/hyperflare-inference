@@ -1739,21 +1739,29 @@ impl Controller {
         hints.remove(&sequence);
     }
 
-    /// Read the staged step hint for `sequence` without consuming it (falling back to the
-    /// active-slot upper bound) so multi-host `PREPARE` and rank-zero `COMMIT` agree on the
-    /// exact DMA row count.
-    pub(crate) fn peek_step_hint(&self, sequence: u64, fallback_packed_rows: usize) -> usize {
-        let hints = self.step_hints.lock().unwrap_or_else(|e| e.into_inner());
+    /// Resolve the DMA row upper bound for `sequence` and ensure it is staged in `step_hints`
+    /// under a single lock acquisition so multi-host `PREPARE` and rank-zero `COMMIT` agree on
+    /// the exact DMA row count.
+    pub(crate) fn resolve_and_stage_step_hint(
+        &self,
+        sequence: u64,
+        fallback_packed_rows: usize,
+    ) -> usize {
+        let mut hints = self.step_hints.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&rows) = hints.get(&sequence) {
             rows
-        } else if self.active_slot_mask() == 0 {
-            0
         } else {
-            fallback_packed_rows.min(self.descriptor.max_packed_rows)
+            let rows = if self.active_slot_mask() == 0 {
+                0
+            } else {
+                fallback_packed_rows.min(self.descriptor.max_packed_rows)
+            };
+            hints.insert(sequence, rows);
+            rows
         }
     }
 
-    fn take_step_hint(&self, sequence: u64, fallback_packed_rows: usize) -> usize {
+    pub(crate) fn take_step_hint(&self, sequence: u64, fallback_packed_rows: usize) -> usize {
         let mut hints = self.step_hints.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rows) = hints.remove(&sequence) {
             rows
@@ -1901,6 +1909,19 @@ impl Controller {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .abort_frame_for_rank(sequence, rank);
+    }
+
+    fn release_unready_and_abort_frame_rank(
+        &self,
+        sequence: u64,
+        rank: usize,
+        staging: &Staging,
+        dma_rows: usize,
+        generation: u32,
+    ) {
+        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        release_frame_if_unready(staging, &self.descriptor, dma_rows, generation);
+        frames.abort_frame_for_rank(sequence, rank);
     }
 
     fn finish_frame(&self, sequence: u64, rank: usize) -> Result<()> {
@@ -2449,13 +2470,18 @@ impl Transfers {
                 dma_rows,
             };
             if let Err(error) = self.binding.controller.send(Command::ProcessFrame(job)) {
-                // The worker channel is already disconnected; satisfy the queued stream wait with
-                // a fail-closed mask if not already released so `self.stream.synchronize()` cannot
-                // hang on teardown or race with active GPU DMA.
-                release_frame_if_unready(staging, desc, dma_rows, generation);
+                // The worker channel is already disconnected; serialize the fail-closed release
+                // under `self.frames` with `Controller::cancel()` so `self.stream.synchronize()`
+                // cannot hang on teardown or race with active GPU DMA.
                 self.binding
                     .controller
-                    .abort_frame_rank(sequence, self.binding.rank);
+                    .release_unready_and_abort_frame_rank(
+                        sequence,
+                        self.binding.rank,
+                        staging,
+                        dma_rows,
+                        generation,
+                    );
                 return Err(error);
             }
         }
