@@ -301,21 +301,10 @@ class _ForwardPickler(pickle.Pickler):
             return _Unavailable, (f'{type(value).__module__}.{type(value).__qualname__}',)
         if isinstance(value, MappedHostAllocation):
             # Preserve traced host/device tensor aliases while disarming cudaFreeHost on worker GC.
-            return (
-                _object,
-                (type(value),),
-                {
-                    "device": value.device,
-                    "nbytes": value.nbytes,
-                    "host_view": value.host_view,
-                    "device_view": value.device_view,
-                    "_host_pointer": 0,
-                    "_closed": True,
-                },
-                None,
-                None,
-                _set_state,
-            )
+            state = dict(vars(value))
+            state['_host_pointer'] = 0
+            state['_closed'] = True
+            return _object, (type(value),), state, None, None, _set_state
         if not isinstance(value, type) and (hasattr(type(value), '__del__')
                 or type(value).__module__.startswith('cutlass._mlir.')):
             return _Unavailable, (f'{type(value).__module__}.{type(value).__qualname__}',)

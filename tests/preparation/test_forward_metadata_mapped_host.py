@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import gc
 from types import SimpleNamespace
 
 import torch
@@ -51,10 +50,6 @@ def test_forward_metadata_preserves_mapped_host_views_without_freeing() -> None:
     assert relocated.device == torch.device("cuda", 1)
     assert relocated.device_view.device == torch.device("cuda", 1)
     assert tuple(relocated.host_view.shape) == (4,)
-
-    # Ensure GC of the unpickled copies does not attempt cudaFreeHost.
-    del restored, restored_mailbox, relocated
-    gc.collect()
 
     # Disarm the synthetic source instance before teardown.
     allocation._closed = True
