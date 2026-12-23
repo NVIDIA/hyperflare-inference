@@ -76,10 +76,11 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   `--allow-unsafe`, `--no-agents-md`, `--repo`, `--resume`,
   `--reasoning-effort` (a level the connected server reports; the server default
   applies when omitted), and on `exec` `--json`, `--output-schema`,
-  `--output-lark`. The TUI footer names the effort each turn is served and the
-  `/effort` command lists the reported levels or selects another for the rest of
-  the session, which is not written to `config.toml`. Inherits `[server]` connection
-  defaults (`host`, `port`, `api_key`, `api_key_file`) from
+  `--output-lark`. The TUI footer names the effort each turn is served, shows the
+  whole model id while the row has room for it, and elides the id only when the
+  row is full; the `/effort` command lists the reported levels or selects another
+  for the rest of the session, which is not written to `config.toml`. Inherits
+  `[server]` connection defaults (`host`, `port`, `api_key`, `api_key_file`) from
   `~/.config/flare/config.toml` or `--config` through the shared Flare
   configuration loader, stores interactive TUI preferences in
   `~/.config/flare-code/config.toml`, and persists per-repository session

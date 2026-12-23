@@ -106,6 +106,9 @@ const MAX_FORK_LANE_ROWS_FINISHED: usize = 4;
 /// the lane meets it; the newest card and failed rows keep their detail, so a lane can exceed the
 /// target by those cards.
 const MAX_FORK_LANE_LINES_RUNNING: usize = 14;
+/// Columns the footer reserves for the model name when the row cannot also hold the right-hand
+/// status segments. The name takes the full id whenever the row has slack beyond this floor.
+const FOOTER_MODEL_FLOOR_CHARS: usize = 26;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -2530,38 +2533,7 @@ impl TuiState {
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
-        let mut left_spans: Vec<Span<'static>> = vec![
-            Span::styled(
-                " FLARE ",
-                Style::default()
-                    .fg(p.badge_fg())
-                    .bg(p.cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" / CODE ", Style::default().fg(p.cyan)),
-            Span::styled(
-                clamp_display(&self.model_id, 26),
-                Style::default().fg(p.text),
-            ),
-        ];
-        if let Some(effort) = self.active_reasoning_effort() {
-            left_spans.push(Span::styled(
-                format!(" · effort {effort}"),
-                Style::default().fg(p.cyan),
-            ));
-        }
-        if self.spec_grammar_badge && area.width >= 92 {
-            left_spans.push(Span::styled(
-                " [SPEC+GRAMMAR]",
-                Style::default().fg(p.purple),
-            ));
-        }
-        if area.width >= 100 {
-            left_spans.push(Span::styled(
-                format!(" · {}", clamp_display(&self.repo_name, 18)),
-                Style::default().fg(p.muted),
-            ));
-        }
+        let total_w = area.width as usize;
 
         let mut right_spans: Vec<Span<'static>> = Vec::new();
         if self.working {
@@ -2606,10 +2578,70 @@ impl TuiState {
                 right_spans.push(Span::styled(metrics_text, Style::default().fg(p.muted)));
             }
         }
+        let right_width: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
+        // The left group is padded by at least one column and the right group is preceded by a
+        // space, so the model name budget leaves those two columns for the separation.
+        let right_reserve = if right_spans.is_empty() {
+            0
+        } else {
+            right_width + 2
+        };
+
+        let mut left_spans: Vec<Span<'static>> = vec![
+            Span::styled(
+                " FLARE ",
+                Style::default()
+                    .fg(p.badge_fg())
+                    .bg(p.cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" / CODE ", Style::default().fg(p.cyan)),
+        ];
+        let mut left_tail_spans: Vec<Span<'static>> = Vec::new();
+        if let Some(effort) = self.active_reasoning_effort() {
+            left_tail_spans.push(Span::styled(
+                format!(" · effort {effort}"),
+                Style::default().fg(p.cyan),
+            ));
+        }
+        if self.spec_grammar_badge && area.width >= 92 {
+            left_tail_spans.push(Span::styled(
+                " [SPEC+GRAMMAR]",
+                Style::default().fg(p.purple),
+            ));
+        }
+        if area.width >= 100 {
+            left_tail_spans.push(Span::styled(
+                format!(" · {}", clamp_display(&self.repo_name, 18)),
+                Style::default().fg(p.muted),
+            ));
+        }
+
+        // Every left segment except the model name has fixed content, so the model name takes the
+        // columns those segments and the right group leave behind. It keeps
+        // FOOTER_MODEL_FLOOR_CHARS columns while the row can hold that floor and shrinks below it
+        // only when the fixed segments alone fill the row.
+        let fixed_left_width: usize = left_spans
+            .iter()
+            .chain(left_tail_spans.iter())
+            .map(|s| s.content.chars().count())
+            .sum();
+        let row_left_for_model = total_w.saturating_sub(fixed_left_width).max(1);
+        let model_floor = self
+            .model_id
+            .chars()
+            .count()
+            .min(FOOTER_MODEL_FLOOR_CHARS)
+            .min(row_left_for_model);
+        let model_slack = total_w.saturating_sub(fixed_left_width + right_reserve);
+        let model_budget = model_slack.max(model_floor).min(row_left_for_model);
+        left_spans.push(Span::styled(
+            clamp_display(&self.model_id, model_budget),
+            Style::default().fg(p.text),
+        ));
+        left_spans.extend(left_tail_spans);
 
         let left_width: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
-        let right_width: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
-        let total_w = area.width as usize;
 
         let mut all = left_spans;
         if left_width + right_width + 2 <= total_w {
@@ -8120,6 +8152,52 @@ mod tests {
         ));
         let rendered = render_screen(&mut state, 100, 24);
         assert!(rendered.contains("· effort turbo"), "footer: {rendered}");
+    }
+
+    /// A row with slack shows the whole model id next to the effort and the repository name.
+    #[test]
+    fn footer_shows_the_whole_model_id_when_the_row_has_room() {
+        let mut state = sample_state();
+        state.show_telemetry = false;
+        state.reasoning_efforts = vec!["low".into(), "high".into(), "max".into()];
+        state.default_reasoning_effort = "high".into();
+        let rendered = render_screen(&mut state, 120, 30);
+        assert!(
+            rendered.contains("deepseek-ai/DeepSeek-V4.1-Flash · effort high"),
+            "footer cut the model name on a 120-column row: {rendered}"
+        );
+    }
+
+    /// The telemetry group keeps its own columns while the model id grows into the rest of the row.
+    #[test]
+    fn footer_model_id_and_telemetry_share_a_wide_row() {
+        let mut state = sample_state();
+        for width in [140u16, 200] {
+            let rendered = render_screen(&mut state, width, 40);
+            assert!(
+                rendered.contains("deepseek-ai/DeepSeek-V4.1-Flash"),
+                "footer cut the model name at {width} columns: {rendered}"
+            );
+            assert!(
+                rendered.contains("tok/s"),
+                "footer dropped telemetry at {width} columns: {rendered}"
+            );
+        }
+    }
+
+    /// A full row still elides the model id and keeps the telemetry group it cannot show in full.
+    #[test]
+    fn footer_elides_the_model_id_when_the_row_is_full() {
+        let mut state = sample_state();
+        let rendered = render_screen(&mut state, 80, 24);
+        assert!(
+            rendered.contains("deepseek-ai/DeepSeek-V4.1…"),
+            "footer did not elide the model name at 80 columns: {rendered}"
+        );
+        assert!(
+            rendered.contains("tok/s"),
+            "footer starved telemetry at 80 columns: {rendered}"
+        );
     }
 
     #[test]
