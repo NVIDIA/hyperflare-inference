@@ -184,6 +184,7 @@ fn fixture_tps_signed(
                         }),
                     });
                 }
+                let (graphs, execution) = crate::hub::tests::text_serving_catalog(1, None);
                 publish::PublishRank {
                     body: wire::RankBody {
                         rank,
@@ -201,12 +202,8 @@ fn fixture_tps_signed(
                             ..Default::default()
                         }],
                         initializers,
-                        graphs: vec![wire::Graph {
-                            name: "decode".into(),
-                            resource: 0,
-                            node_count: 1,
-                            ..Default::default()
-                        }],
+                        graphs,
+                        execution: Some(execution),
                         ..Default::default()
                     },
                     payloads: {

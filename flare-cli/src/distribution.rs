@@ -326,10 +326,12 @@ fn negotiate_cluster_deployment(
     {
         return Ok((core, None));
     }
-    let candidates = runtime_core::VerifiedCore::deployment_capabilities(
+    let load_options = args.load_options();
+    let candidates = runtime_core::VerifiedCore::deployment_capabilities_with_options(
         primary,
         std::slice::from_ref(publisher),
         None,
+        Some(&load_options),
     )
     .map_err(|e| e.to_string())?;
     let signed_tp = core

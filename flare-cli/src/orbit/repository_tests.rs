@@ -129,6 +129,7 @@ fn build_signed_repository_core(
             let id = PayloadId::of(&weights);
             let raw = parent.join(format!("{name}-w-{rank}.bin"));
             fs::write(&raw, &weights).unwrap();
+            let (graphs, execution) = crate::hub::tests::text_serving_catalog(1, None);
             publish::PublishRank {
                 body: wire::RankBody {
                     rank,
@@ -152,12 +153,8 @@ fn build_signed_repository_core(
                             role: wire::PayloadRole::Weights as i32,
                         }),
                     }],
-                    graphs: vec![wire::Graph {
-                        name: "decode".into(),
-                        resource: 0,
-                        node_count: 1,
-                        ..Default::default()
-                    }],
+                    graphs,
+                    execution: Some(execution),
                     ..Default::default()
                 },
                 payloads: vec![publish::PublishPayload {

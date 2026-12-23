@@ -475,6 +475,7 @@ fn two_deployment_core(dir: &Path) -> (PathBuf, Publisher) {
                 } else {
                     None
                 };
+                let (graphs, execution) = crate::hub::tests::text_serving_catalog(1, execution);
                 publish::PublishRank {
                     body: wire::RankBody {
                         rank,
@@ -493,13 +494,8 @@ fn two_deployment_core(dir: &Path) -> (PathBuf, Publisher) {
                                 role: wire::PayloadRole::Weights as i32,
                             }),
                         }],
-                        execution,
-                        graphs: vec![wire::Graph {
-                            name: "decode".into(),
-                            resource: 0,
-                            node_count: 1,
-                            ..Default::default()
-                        }],
+                        execution: Some(execution),
+                        graphs,
                         ..Default::default()
                     },
                     payloads: vec![publish::PublishPayload {

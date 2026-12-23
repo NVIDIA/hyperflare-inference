@@ -4516,8 +4516,9 @@ impl NativeResources {
     }
 
     /// Phase 1 of teardown: cancel grammar delivery, stop any persistent worker and all async
-    /// transfer channels without short-circuiting, then synchronize this rank's CUDA context while
-    /// all peer-accessible device memory, `MappedHost` mailboxes, and host workers remain live.
+    /// transfer channels without short-circuiting, then synchronize the green partition's worker
+    /// and compute streams in their own contexts and this rank's CUDA context while all
+    /// peer-accessible device memory, `MappedHost` mailboxes, and host workers remain live.
     ///
     /// Returns `false` when an undrained wake-tuning stream is active or when any worker, channel,
     /// or context fails to confirm drain, retaining the driver and preventing subsequent teardown
@@ -4539,12 +4540,18 @@ impl NativeResources {
             || unsafe {
                 let mut previous = null_mut();
                 let had_previous = (self.driver.context_get)(&mut previous) == 0;
+                // A failed upload or stream sync can leave work on a green-context stream.
+                // Synchronizing the primary context does not wait for those streams.
+                let partition_synced = self
+                    .green_partition
+                    .as_ref()
+                    .is_none_or(|partition| partition.synchronize_streams(&self.driver));
                 let synced = (self.driver.context_set)(self.context) == 0
                     && (self.driver.context_sync)() == 0;
                 if had_previous && previous != self.context {
                     let _ = (self.driver.context_set)(previous);
                 }
-                synced
+                partition_synced && synced
             },
         );
         if !drained {
@@ -9236,6 +9243,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 32,
                 max_cluster_size: 0,
+                allocations: vec![],
             },
             format::Graph {
                 name: "packed-speculative32x8-drafts7-tokens46".into(),
@@ -9246,6 +9254,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             },
             format::Graph {
                 name: "decode_b1".into(),
@@ -9256,6 +9265,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 16,
                 max_cluster_size: 2,
+                allocations: vec![],
             },
         ]);
         assert_eq!(
@@ -9273,6 +9283,7 @@ mod peer_usage_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         }]);
         assert!(resolve_compute_graph_bounds(&files, &reloc_core, None).is_err());
 
@@ -9285,6 +9296,7 @@ mod peer_usage_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         }]);
         assert!(resolve_compute_graph_bounds(&files, &trunc_core, None).is_err());
     }
@@ -9713,6 +9725,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             context: format::Context {
                 flags: 0,
@@ -13347,6 +13360,7 @@ mod startup_overlap_tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             reservations: vec![],
             execution: None,
@@ -13540,6 +13554,7 @@ mod persisting_l2_limit_tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             reservations: vec![],
             execution: None,
@@ -14578,6 +14593,7 @@ extern "C" __global__ void plain_noop(int* out) {
                     node_count: 1,
                     edge_count: 0,
                     functions: vec![0],
+                    allocations: Vec::new(),
                     min_compute_sms: 0,
                     max_cluster_size: 0,
                 },
@@ -15016,6 +15032,7 @@ mod early_tuning_tests {
                     functions: vec![0, 1, 2],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
                 Graph {
                     name: "deferred_tuner".into(),
@@ -15026,6 +15043,7 @@ mod early_tuning_tests {
                     functions: vec![4],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
                 Graph {
                     name: "decode1".into(),
@@ -15036,6 +15054,7 @@ mod early_tuning_tests {
                     functions: vec![1],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
                 Graph {
                     name: "bg_worker".into(),
@@ -15046,6 +15065,7 @@ mod early_tuning_tests {
                     functions: vec![3],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
             ],
             reservations: vec![],
@@ -15858,6 +15878,7 @@ mod early_tuning_tests {
                     functions: vec![1],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
                 format::Graph {
                     name: "t1_batch1".into(),
@@ -15868,6 +15889,7 @@ mod early_tuning_tests {
                     functions: vec![0, 1],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
                 format::Graph {
                     name: "decode1".into(),
@@ -15878,6 +15900,7 @@ mod early_tuning_tests {
                     functions: vec![2],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
                 format::Graph {
                     name: "decode2".into(),
@@ -15888,6 +15911,7 @@ mod early_tuning_tests {
                     functions: vec![1],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 },
             ],
             strided_initializers: vec![],

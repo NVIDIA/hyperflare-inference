@@ -26,6 +26,7 @@ pub struct ServingProfile<'a> {
     pub shared_ceiling: policy::SharedMemoryCeiling,
     pub ranks: Vec<RankNeeds>,
     pub deployment: Option<DeploymentCapabilities>,
+    pub(in crate::runtime_core) selection: Option<super::RankGraphSelection>,
     pub(in crate::runtime_core) cores: &'a [Core],
     pub(in crate::runtime_core) embedding_groups: Vec<model::EmbeddingGroup>,
 }
@@ -91,6 +92,13 @@ pub(super) struct UnifiedBudget {
 }
 
 impl ServingProfile<'_> {
+    pub fn prefill_chunk_tokens(&self) -> u64 {
+        self.selection
+            .as_ref()
+            .and_then(|selection| selection.prefill_chunk)
+            .unwrap_or(self.contract.prefill_chunk_size)
+    }
+
     pub fn validate_parameters(
         &self,
         overrides: &std::collections::BTreeMap<String, f32>,
@@ -116,7 +124,8 @@ impl ServingProfile<'_> {
         host: MemorySnapshot,
         options: &LoadOptions,
     ) -> Result<Option<ServingEstimate>> {
-        options.validate_limits(Some(self.contract.prefill_chunk_size))?;
+        options.validate_limits()?;
+        options.validate_prefill_chunk(Some(self.prefill_chunk_tokens()))?;
         if devices.is_empty() || devices.len() != self.ranks.len() {
             return Err(invalid("model rank count must match selected devices"));
         }
@@ -197,7 +206,11 @@ impl ServingProfile<'_> {
         } else {
             memory::minimum_kv_pages(active, cap.page_tokens, ceiling)?
         };
-        let (tokens, staging) = model::embedding_geometry(&self.embedding_groups, self.cores)?;
+        let (tokens, staging) = model::embedding_geometry(
+            &self.embedding_groups,
+            self.cores,
+            self.selection.as_ref().map(|selection| selection.graphs.as_slice()),
+        )?;
         let (embedding, queues) = model::embedding_profile(
             &self.embedding_groups,
             cap.engram.has_scale_planes,

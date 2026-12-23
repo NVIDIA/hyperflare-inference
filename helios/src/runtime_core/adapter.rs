@@ -2741,6 +2741,7 @@ mod tests {
                         functions: Vec::new(),
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: Vec::new(),
                     },
                     graph_bytes: Vec::new(),
                     executable: Some(0x3001usize as Handle),

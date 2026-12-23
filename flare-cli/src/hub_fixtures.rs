@@ -75,6 +75,7 @@ pub(crate) fn publish_fixture(
         }),
         ..Default::default()
     };
+    let (graphs, execution) = text_serving_catalog(1, None);
     let rank = wire::RankBody {
         rank: 0,
         deployment_id: deployment_id.into(),
@@ -97,12 +98,8 @@ pub(crate) fn publish_fixture(
                 role: wire::PayloadRole::Weights as i32,
             }),
         }],
-        graphs: vec![wire::Graph {
-            name: "decode".into(),
-            resource: 0,
-            node_count: 1,
-            ..Default::default()
-        }],
+        graphs,
+        execution: Some(execution),
         ..Default::default()
     };
     let mut request = export::PublishRequest {
@@ -167,6 +164,52 @@ pub(crate) fn publish_fixture(
     )
     .unwrap();
     (core, profile, publisher, COMMIT.to_owned())
+}
+
+/// Rank graphs and execution catalog of the smallest text core that graph selection accepts:
+/// batch-1 init, restore, snapshot, resume, and decode graphs, plus a decode graph at
+/// `max_active` requests when it exceeds one, all captured in executable resource 0. `execution`
+/// supplies the remaining execution fields, such as async transfer channels.
+pub(crate) fn text_serving_catalog(
+    max_active: u64,
+    execution: Option<flare_helios::runtime_core::wire::Execution>,
+) -> (
+    Vec<flare_helios::core::schema::wire::Graph>,
+    flare_helios::runtime_core::wire::Execution,
+) {
+    use flare_helios::{core::schema::wire, runtime_core::wire as rwire};
+    let mut serving: Vec<(String, &str, u64)> = ["init", "restore", "snapshot", "resume", "decode"]
+        .into_iter()
+        .map(|kind| (kind.to_owned(), kind, 1))
+        .collect();
+    if max_active > 1 {
+        serving.push((format!("decode{max_active}"), "decode", max_active));
+    }
+    let graphs = serving
+        .iter()
+        .map(|(name, _, _)| wire::Graph {
+            name: name.clone(),
+            resource: 0,
+            node_count: 1,
+            ..Default::default()
+        })
+        .collect();
+    let execution = rwire::Execution {
+        max_active,
+        graphs: serving
+            .into_iter()
+            .map(|(name, kind, batch_capacity)| rwire::ExecutionGraph {
+                name,
+                kind: kind.into(),
+                sampling_mode: "general".into(),
+                batch_capacity,
+                token_capacity: 1,
+                ..Default::default()
+            })
+            .collect(),
+        ..execution.unwrap_or_default()
+    };
+    (graphs, execution)
 }
 
 pub(crate) fn fixture(companions: &[&str]) -> Vec<u8> {
