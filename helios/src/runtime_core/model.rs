@@ -97,15 +97,31 @@ pub(super) fn embedding_groups(
 pub(super) fn embedding_geometry(
     engram: &[EmbeddingGroup],
     cores: &[Core],
+    selected: Option<&[HashSet<String>]>,
 ) -> Result<(Vec<usize>, u64)> {
-    let engram_tokens = engram.iter().map(|(_, ranks)| {
-        ranks.iter().flat_map(|rank| cores[*rank].execution.iter().flat_map(|exec| &exec.graphs))
-            .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
-                .is_ok_and(crate::engram::consumes))
-            .map(|graph| super::protobuf::size(graph.packed_tokens()))
-            .collect::<Result<Vec<_>>>()?.into_iter().max()
-            .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
-    }).collect::<Result<Vec<_>>>()?;
+    let engram_tokens = engram
+        .iter()
+        .map(|(_, ranks)| {
+            let tokens = ranks
+                .iter()
+                .flat_map(|&rank| {
+                    let kept = selected.map(|names| &names[rank]);
+                    cores[rank]
+                        .execution
+                        .iter()
+                        .flat_map(|exec| &exec.graphs)
+                        .filter(move |graph| kept.is_none_or(|names| names.contains(&graph.name)))
+                })
+                .filter(|graph| {
+                    crate::execution::GraphKind::try_from(graph.kind.as_str())
+                        .is_ok_and(crate::engram::consumes)
+                })
+                .map(|graph| graph.packed_tokens())
+                .max()
+                .ok_or_else(|| invalid("embedding tables lack a consuming graph"))?;
+            super::protobuf::size(tokens)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
         |total, ((index, ranks), tokens)| {
             total
@@ -812,7 +828,29 @@ impl LoadCatalog {
             }
         }
         server_config["assets"] = assets.into();
-        let prepared_active = options.select(&mut cores, &mut server_config)?;
+        let roce_pinned_addrs: Vec<Vec<u64>> = roce
+            .iter()
+            .map(|spec| {
+                let mut addrs = Vec::new();
+                if let Some(roce) = spec {
+                    if roce.region_bytes > 0 {
+                        addrs.push(roce.region_address);
+                    }
+                    if roce.counters_bytes > 0 {
+                        addrs.push(roce.counters_address);
+                    }
+                }
+                addrs
+            })
+            .collect();
+        let mut peer_memory = descriptor.peer_memory;
+        let prepared_active = options.select_with_topology(
+            &mut cores,
+            &mut server_config,
+            &roce_pinned_addrs,
+            Some(&mut peer_memory),
+            cluster.is_some(),
+        )?;
         let catalog = Self {
             core_envelope_digest,
             cores,
@@ -820,7 +858,7 @@ impl LoadCatalog {
             config: server_config,
             cluster,
             roce,
-            peer_memory: descriptor.peer_memory,
+            peer_memory,
             engram: descriptor.engram,
             options,
             prepared_active,
@@ -876,7 +914,7 @@ impl LoadCatalog {
             // Advisory host key with no planes to share: load_catalog drops the inert
             // share context with a startup note, so the load is provably private-tables.
         }
-        let (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
+        let (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores, None)?;
         let prepared: crate::model::PreparedContract =
             serde_json::from_value(server_config["model_contract"].clone())
                 .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
@@ -1638,7 +1676,7 @@ impl NativeModel {
                             codec_gpu_module.as_deref(),
                         )?;
                     }
-                    (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
+                    (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores, None)?;
                 }
             }
             let has_engram = !engram.is_empty();
@@ -4849,6 +4887,7 @@ mod identity_tests {
                 functions: graph_funcs.to_vec(),
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             reservations: vec![],
             execution: None,

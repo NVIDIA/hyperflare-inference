@@ -4497,6 +4497,7 @@ pub(crate) fn capture_rank(
             functions: functions.into_iter().collect(),
             min_compute_sms,
             max_cluster_size,
+            allocations: Vec::new(),
         });
         let source = file_source(path)?;
         graph_bytes += source.nbytes;
@@ -4616,7 +4617,7 @@ pub(crate) fn capture_rank(
                 } else {
                     bytes
                 };
-                reach.opaque_contents(&global.name, offset, data)?;
+                reach.opaque_module_contents(&global.name, offset, data)?;
                 writer.write_all(data)?;
                 module_bytes += data.len() as u64;
                 module_phase.advance_bytes(data.len() as u64);
@@ -4775,6 +4776,11 @@ pub(crate) fn capture_rank(
             Ok(())
         },
     )?;
+    // Populate per-graph transitive allocation reachability now that all graph nodes, module
+    // globals, and allocation contents have been scanned. `Reachability` tracks one rank's
+    // address space, so its results apply only to the single rank index this capture builds.
+    assert_eq!(output.index.ranks.len(), 1, "rank capture builds exactly one rank index");
+    reach.populate_graph_allocations(&mut output.index.ranks[0].graphs, &request.roots)?;
     if !request.strided_initializers.is_empty() {
         output.strided_initializers =
             resolve_strided_initializers(&output.allocations, &request.strided_initializers)?;
@@ -7789,10 +7795,10 @@ mod tests {
             )?;
             let scratch = scratch_group(&allocations).name.clone();
             let mut reach = Reachability::new(&allocations, &[], &inactive, &[])?;
-            reach.pointer(RANK0_SCRATCH.0 + 0x40)?;
-            assert!(!reach.reached.contains(&scratch));
-            reach.pointer(0x7941_2bc0_0010)?;
-            assert_eq!(reach.reached.contains(&scratch), retained);
+            reach.pointer(RANK0_SCRATCH.0 + 0x40);
+            assert!(!reach.reached().contains(&scratch));
+            reach.pointer(0x7941_2bc0_0010);
+            assert_eq!(reach.reached().contains(&scratch), retained);
         }
         Ok(())
     }

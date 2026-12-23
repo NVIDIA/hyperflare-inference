@@ -961,6 +961,14 @@ pub fn validate_rank(
                 return Err(invalid("graph names an absent function"));
             }
         }
+        for name in &graph.allocations {
+            if !extents.contains_key(name.as_str()) {
+                return Err(invalid(format!(
+                    "graph {:?} names an absent allocation {name:?}",
+                    graph.name
+                )));
+            }
+        }
     }
     if body.graphs.is_empty() || body.allocations.is_empty() {
         return Err(invalid("rank has no graphs or allocations"));
@@ -2014,6 +2022,7 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             ..Default::default()
         };
@@ -2963,6 +2972,21 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn validate_rank_requires_graph_allocations_to_exist_on_the_rank() {
+        let (mut rank, mut catalog) = module_rank();
+        rank.graphs[0].allocations.push("state".into());
+        validate_rank(&rank, 1, &mut catalog, &mut BTreeSet::new()).unwrap();
+        for name in ["missing", ""] {
+            rank.graphs[0].allocations.push(name.into());
+            let error = validate_rank(&rank, 1, &mut catalog, &mut BTreeSet::new())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("absent allocation"), "{error}");
+            rank.graphs[0].allocations.pop();
+        }
     }
 
     #[test]

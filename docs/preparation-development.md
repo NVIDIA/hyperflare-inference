@@ -97,7 +97,10 @@ route immutable b12x device constants into persistent VMM storage
 buffers on tight-VRAM topologies may pack them into a single VMM granule via
 `PeerSlab` (`ignition/preparation/peer_storage.py`), either carving explicit
 `PeerSlabSlice` views or passing the slab directly as an `ipc=` provider, and
-wrap raw device byte buffers with `CudaByteBufferView`. Callers with asymmetric auxiliary-stream forks may pass
+wrap raw device byte buffers with `CudaByteBufferView`. `PeerSlab.cudaIpcGetMemHandleBytes`
+exports a whole VMM handle only for overflow fallback allocations and raises `KeyError` for any
+other pointer outside an active suballocation, so peers never receive the backing slab's handle.
+Callers with asymmetric auxiliary-stream forks may pass
 a `compile_options` override (for example, `{'reorder_for_peak_memory': False}`)
 through `capture_forwards` to `ForwardCache`, merging over defaults without
 mutating them.
@@ -175,6 +178,11 @@ conflicting destination aliases, or declared weight-group spans lacking a
 matching retained view fail closed); `--no-weights` requires exact cached
 stored-data blobs; neither falls back on missing or incompatible metadata. See
 [native export transfers](runtime-core-design.md#native-export-transfers-and-progress).
+
+`RuntimeCore.write(..., roots=None)` retains every supplied allocation as a
+root of every graph. Passing a narrower set of allocation names lets export
+omit storage unreachable from those roots, captured graphs, module globals,
+and execution bindings.
 
 ## Persistent model tensor storage
 

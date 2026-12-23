@@ -540,6 +540,9 @@ pub(super) struct Graph {
     pub functions: Vec<usize>,
     pub min_compute_sms: u32,
     pub max_cluster_size: u32,
+    /// Allocations reachable from this graph; empty on cores exported without reachability
+    /// metadata, which load every allocation.
+    pub allocations: Vec<String>,
 }
 
 /// `CU_LAUNCH_ATTRIBUTE_COOPERATIVE`: nonzero `u32` enables cooperative grid launch.
@@ -942,6 +945,14 @@ impl Core {
             {
                 return Err(invalid("invalid graph resource or function dependency"));
             }
+            for name in &graph.allocations {
+                if !allocations.contains_key(name.as_str()) {
+                    return Err(invalid(format!(
+                        "graph {:?} names an absent allocation {name:?}",
+                        graph.name
+                    )));
+                }
+            }
         }
         if let Some(execution) = self.execution.as_ref() {
             super::protobuf::validate_persistent_workers(self, execution)?;
@@ -1160,6 +1171,7 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
         }
     }
@@ -1385,6 +1397,19 @@ mod tests {
         value.allocations[0].nbytes = 4000;
         value.allocations[0].data_spans = vec![[0, 4000]];
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn graph_allocations_must_exist_in_the_runtime_core() {
+        let mut value = core();
+        value.graphs[0].allocations.push("state".into());
+        value.validate().unwrap();
+        for name in ["missing", ""] {
+            value.graphs[0].allocations.push(name.into());
+            let error = value.validate().unwrap_err().to_string();
+            assert!(error.contains("absent allocation"), "{error}");
+            value.graphs[0].allocations.pop();
+        }
     }
 
     #[test]

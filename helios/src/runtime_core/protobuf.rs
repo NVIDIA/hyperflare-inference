@@ -212,52 +212,7 @@ pub(super) fn frontend_settings_for(
         "mask_token": tokens.mask_token,
         "additional_special_tokens": tokens.additional_special_tokens.map(|tokens| serde_json::json!({"values": tokens.values})),
     });
-    let image = value
-        .image
-        .map(|image| -> Result<serde_json::Value> {
-            use wire::image_settings::Profile;
-            Ok(match required(image.profile, "image profile")? {
-                Profile::Qwen(config) => serde_json::json!({"qwen": {
-                    "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
-                    "position_side": config.position_side, "image_token_id": config.image_token_id,
-                    "video_token_id": config.video_token_id,
-                }}),
-                Profile::Mimo(config) => serde_json::json!({"mimo": {
-                    "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
-                    "image_mean": config.image_mean, "image_std": config.image_std,
-                }}),
-                Profile::PatchMerge(config) => serde_json::json!({"patch_merge": {
-                    "patch_size": config.patch_size, "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
-                    "image_mean": config.image_mean, "image_std": config.image_std,
-                    "image_token": config.image_token, "start_token": config.start_token, "end_token": config.end_token,
-                }}),
-                Profile::AreaBudget(config) => serde_json::json!({"area_budget": {
-                    "patch_size": config.patch_size, "pooling_kernel_size": config.pooling_kernel_size,
-                    "max_soft_tokens": config.max_soft_tokens,
-                }}),
-                Profile::MaxSidePatchMerge(config) => serde_json::json!({"max_side_patch_merge": {
-                    "patch_size": config.patch_size,
-                    "spatial_merge_size": config.spatial_merge_size,
-                    "max_image_size": config.max_image_size,
-                    "image_mean": config.image_mean,
-                    "image_std": config.image_std,
-                    "image_token": config.image_token,
-                    "image_break_token": config.image_break_token,
-                    "image_end_token": config.image_end_token,
-                }}),
-                Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
-                    "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
-                    "max_width_height_ratio": config.max_width_height_ratio,
-                }}),
-                Profile::Deepseek4(_) => serde_json::json!({"deepseek4": {}}),
-                Profile::Moonvit(_) => serde_json::json!({"moonvit": {}}),
-                Profile::Step(_) => serde_json::json!({"step": {}}),
-                Profile::Radio(_) => serde_json::json!({"radio": {}}),
-                Profile::Glm(_) => serde_json::json!({"glm": {}}),
-                Profile::PaddedGrid(_) => serde_json::json!({"padded_grid": {}}),
-            })
-        })
-        .transpose()?;
+    let image = value.image.map(image_settings).transpose()?;
     let video = value.video.map(|video| {
         serde_json::json!({
             "temporal_patch_size": video.temporal_patch_size,
@@ -282,6 +237,51 @@ pub(super) fn frontend_settings_for(
         frontend["video"] = video;
     }
     Ok(frontend)
+}
+
+/// Serving-configuration JSON (`frontend.image`) for prepared image preprocessing settings.
+fn image_settings(image: wire::ImageSettings) -> Result<serde_json::Value> {
+    use wire::image_settings::Profile;
+    Ok(match required(image.profile, "image profile")? {
+        Profile::Qwen(config) => serde_json::json!({"qwen": {
+            "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
+            "position_side": config.position_side, "image_token_id": config.image_token_id,
+            "video_token_id": config.video_token_id,
+        }}),
+        Profile::Mimo(config) => serde_json::json!({"mimo": {
+            "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
+            "image_mean": config.image_mean, "image_std": config.image_std,
+        }}),
+        Profile::PatchMerge(config) => serde_json::json!({"patch_merge": {
+            "patch_size": config.patch_size, "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
+            "image_mean": config.image_mean, "image_std": config.image_std,
+            "image_token": config.image_token, "start_token": config.start_token, "end_token": config.end_token,
+        }}),
+        Profile::AreaBudget(config) => serde_json::json!({"area_budget": {
+            "patch_size": config.patch_size, "pooling_kernel_size": config.pooling_kernel_size,
+            "max_soft_tokens": config.max_soft_tokens,
+        }}),
+        Profile::MaxSidePatchMerge(config) => serde_json::json!({"max_side_patch_merge": {
+            "patch_size": config.patch_size,
+            "spatial_merge_size": config.spatial_merge_size,
+            "max_image_size": config.max_image_size,
+            "image_mean": config.image_mean,
+            "image_std": config.image_std,
+            "image_token": config.image_token,
+            "image_break_token": config.image_break_token,
+            "image_end_token": config.image_end_token,
+        }}),
+        Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
+            "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
+            "max_width_height_ratio": config.max_width_height_ratio,
+        }}),
+        Profile::Deepseek4(_) => serde_json::json!({"deepseek4": {}}),
+        Profile::Moonvit(_) => serde_json::json!({"moonvit": {}}),
+        Profile::Step(_) => serde_json::json!({"step": {}}),
+        Profile::Radio(_) => serde_json::json!({"radio": {}}),
+        Profile::Glm(_) => serde_json::json!({"glm": {}}),
+        Profile::PaddedGrid(_) => serde_json::json!({"padded_grid": {}}),
+    })
 }
 fn required<T>(value: Option<T>, name: &str) -> Result<T> {
     value.ok_or_else(|| invalid(format!("missing protobuf {name}")))
@@ -378,7 +378,9 @@ pub(super) fn node(value: wire::Node) -> Result<Node> {
     })
 }
 
-fn normalize_execution(execution: &mut Option<wire::Execution>) -> Result<()> {
+/// Expand omitted rectangular speculative capacities (`packed_token_capacity == 0`) to
+/// `batch_capacity * token_capacity` before graph selection reads the catalog.
+pub(super) fn normalize_execution(execution: &mut Option<wire::Execution>) -> Result<()> {
     if let Some(execution) = execution {
         for graph in &mut execution.graphs {
             if graph.kind == "speculative" && graph.packed_token_capacity == 0 {
@@ -770,6 +772,7 @@ pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
                 functions: convert(v.functions, size)?,
                 min_compute_sms: v.min_compute_sms,
                 max_cluster_size: v.max_cluster_size,
+                allocations: v.allocations,
             })
         })?,
         execution: value.execution,
@@ -2064,6 +2067,7 @@ pub(super) fn payload_rank(
                 functions: convert(graph.functions.clone(), size)?,
                 min_compute_sms: graph.min_compute_sms,
                 max_cluster_size: graph.max_cluster_size,
+                allocations: graph.allocations.clone(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2269,6 +2273,7 @@ mod payload_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             events: vec!["ready".into()],
             peers: vec![],
@@ -2513,6 +2518,7 @@ mod payload_tests {
                         functions: vec![],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     },
                     Graph {
                         name: "tune".into(),
@@ -2523,6 +2529,7 @@ mod payload_tests {
                         functions: vec![],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     },
                     Graph {
                         name: "worker_launch".into(),
@@ -2533,6 +2540,7 @@ mod payload_tests {
                         functions: vec![],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     },
                     Graph {
                         name: "worker_launch_2".into(),
@@ -2543,6 +2551,7 @@ mod payload_tests {
                         functions: vec![],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     },
                 ],
                 reservations: vec![],
@@ -2632,6 +2641,7 @@ mod payload_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         };
         let encoded_index = legacy_index.encode_to_vec();
         let decoded_index = wire::GraphIndex::decode(encoded_index.as_slice()).unwrap();
@@ -2647,6 +2657,7 @@ mod payload_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         };
         let encoded_payload = legacy_payload_graph.encode_to_vec();
         let decoded_payload = payload::Graph::decode(encoded_payload.as_slice()).unwrap();
@@ -2678,6 +2689,18 @@ mod payload_tests {
         let core_bounded = payload_rank(&body, [12, 0], &placements).unwrap();
         assert_eq!(core_bounded.graphs[0].min_compute_sms, 64);
         assert_eq!(core_bounded.graphs[0].max_cluster_size, 16);
+        assert!(core_bounded.graphs[0].allocations.is_empty());
+
+        // Additive tag 9 round-trips cleanly into format::Graph.
+        let with_reach = payload::Graph {
+            allocations: vec!["graph_pool".into(), "shared_w".into()],
+            ..bounded
+        };
+        let encoded_reach = with_reach.encode_to_vec();
+        let decoded_reach = payload::Graph::decode(encoded_reach.as_slice()).unwrap();
+        body.graphs = vec![decoded_reach];
+        let core_reach = payload_rank(&body, [12, 0], &placements).unwrap();
+        assert_eq!(core_reach.graphs[0].allocations, vec!["graph_pool", "shared_w"]);
     }
 
     #[test]

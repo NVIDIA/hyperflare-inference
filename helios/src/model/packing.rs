@@ -985,22 +985,30 @@ impl Inputs {
                                     .iter()
                                     .flatten(),
                             ),
-                            ImageFeatureIndex => values.extend(
-                                admission
-                                    .data
-                                    .vision_token_indices
-                                    .get(start..end)
-                                    .ok_or("image indices exceed admission")?
-                                    .iter()
-                                    .map(|v| {
-                                        let index = frame.scheduler.request(lane.request)?.feature_index(*v)?;
-                                        if index >= frame.config.contract.vision.features_per_request as i64 {
-                                            return Err("image feature index exceeds prepared execution arena".into());
-                                        }
-                                        Ok(index)
-                                    })
-                                    .collect::<Result<Vec<_>>>()?,
-                            ),
+                            ImageFeatureIndex => {
+                                if !frame.config.contract.vision.enabled()
+                                    && admission.data.vision_token_indices.is_empty()
+                                {
+                                    values.extend(std::iter::repeat_n(-1i64, end - start));
+                                } else {
+                                    values.extend(
+                                        admission
+                                            .data
+                                            .vision_token_indices
+                                            .get(start..end)
+                                            .ok_or("image indices exceed admission")?
+                                            .iter()
+                                            .map(|v| {
+                                                let index = frame.scheduler.request(lane.request)?.feature_index(*v)?;
+                                                if index >= frame.config.contract.vision.features_per_request as i64 {
+                                                    return Err("image feature index exceeds prepared execution arena".into());
+                                                }
+                                                Ok(index)
+                                            })
+                                            .collect::<Result<Vec<_>>>()?,
+                                    );
+                                }
+                            }
                             _ => {
                                 values.resize(lane.tokens, 0);
                                 for span in admission

@@ -6,7 +6,7 @@
 
 //! Select serving graph variants without changing captured storage layouts.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -71,6 +71,10 @@ pub struct LoadOptions {
     /// Optional gated background D2H Copy Engine batch quantum in bytes (`1M..=16M`).
     /// When absent, defaults to `GATED_BACKGROUND_BATCH_BYTES` (4 MiB).
     pub prefix_cache_background_batch_bytes: Option<usize>,
+    /// Drop vision encoder graphs and any allocations exclusively reachable from them.
+    pub no_vision: bool,
+    /// Drop prefill and mixed graphs whose prompt capacity exceeds this token ceiling.
+    pub max_prefill_chunk: Option<usize>,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
 }
@@ -142,7 +146,19 @@ impl LoadOptions {
         }
     }
 
-    pub(super) fn validate_limits(&self, prefill_chunk_size: Option<u64>) -> Result<()> {
+    pub(super) fn validate_prefill_chunk(&self, prefill_chunk_size: Option<u64>) -> Result<()> {
+        if let super::KvCacheLimit::Tokens(tokens) = self.kv_cache_limit
+            && let Some(chunk) = prefill_chunk_size
+            && tokens.get() < chunk
+        {
+            return Err(invalid(format!(
+                "KV limit of {tokens} tokens cannot hold one prepared prefill chunk of {chunk} tokens"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_limits(&self) -> Result<()> {
         self.prefix_cache
             .validate_compression()
             .and_then(|()| self.prefix_cache.validate_topology(self.cluster_rank.is_some()))
@@ -153,14 +169,6 @@ impl LoadOptions {
             return Err(invalid(
                 "exact and maximum verification token budgets are mutually exclusive",
             ));
-        }
-        if let super::KvCacheLimit::Tokens(tokens) = self.kv_cache_limit
-            && let Some(chunk) = prefill_chunk_size
-            && tokens.get() < chunk
-        {
-            return Err(invalid(format!(
-                "KV limit of {tokens} tokens cannot hold one prepared prefill chunk of {chunk} tokens"
-            )));
         }
         if let Some(limit) = self.memory_limit {
             limit.validate()?;
@@ -212,6 +220,13 @@ impl LoadOptions {
         active: usize,
         config: &Value,
     ) -> Result<SpeculationPlan> {
+        if self.mtp_verification_token_budget.is_some()
+            && self.mtp_max_verification_token_budget.is_some()
+        {
+            return Err(invalid(
+                "exact and maximum verification token budgets are mutually exclusive",
+            ));
+        }
         let raw_widths = config
             .get("speculative_widths")
             .map(|value| {
@@ -323,18 +338,20 @@ impl LoadOptions {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
-        self.validate_limits(config["prefill_chunk_size"].as_u64())?;
-        let execution = cores
-            .first()
-            .and_then(|p| p.execution.as_ref())
-            .ok_or_else(|| invalid("model core has no serving contract"))?;
-        let has_diffusion = execution.graphs.iter().any(|g| is_diffusion_kind(&g.kind));
-        let has_text = execution.graphs.iter().any(|g| {
-            crate::execution::GraphKind::try_from(g.kind.as_str())
-                .is_ok_and(crate::execution::GraphKind::is_text_forward)
-        });
-        let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
+        self.select_with_topology(cores, config, &[], None, self.cluster_rank.is_some())
+    }
+
+    pub(super) fn select_with_topology(
+        &self,
+        cores: &mut [Core],
+        config: &mut Value,
+        roce_pinned_addrs: &[Vec<u64>],
+        peer_memory: Option<&mut Vec<super::protobuf::wire::PeerMemory>>,
+        single_rank_cluster: bool,
+    ) -> Result<usize> {
+        self.validate_limits()?;
         let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
         if zero_kv
             && (self.prefix_cache.enabled()
@@ -349,6 +366,108 @@ impl LoadOptions {
                 "KV cache limits are not supported for models without a KV cache",
             ));
         }
+        if cores.first().is_none_or(|core| core.execution.is_none()) {
+            return Err(invalid("model core has no serving contract"));
+        }
+        let mut ranks = cores
+            .iter_mut()
+            .map(|core| {
+                Ok(RankCatalog {
+                    execution: core
+                        .execution
+                        .as_mut()
+                        .ok_or_else(|| invalid("rank lacks serving contract"))?,
+                    captured: core.graphs.iter().map(|graph| graph.name.as_str()).collect(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let GraphSelection {
+            active,
+            widths,
+            fixed,
+            selected_token_capacity,
+            has_vision,
+            prefill_chunk,
+            storage_options_dropped_graph,
+        } = self.select_execution_graphs(&mut ranks, config)?;
+        let keep_codec_module = (self.prefix_cache.compression
+            == crate::offload::KvCompression::Gpu)
+            .then(|| codec_gpu_module(config))
+            .flatten();
+        for core in cores.iter_mut() {
+            let Some(execution) = core.execution.as_ref() else {
+                return Err(invalid("rank lacks serving contract"));
+            };
+            let selected: HashSet<_> = execution.graphs.iter().map(|g| g.name.as_str())
+                .chain(execution.tuning_graphs.iter().map(|g| g.name.as_str()))
+                .chain(execution.persistent_workers.iter().map(|w| w.graph.as_str()))
+                .collect();
+            core.graphs.retain(|g| selected.contains(g.name.as_str()));
+            prune_kernels(core, keep_codec_module)?;
+        }
+        // Allocation pruning is opt-in: only a graph dropped by an option that exists to shed
+        // storage enables it, so concurrency and speculation narrowing keep every allocation.
+        if storage_options_dropped_graph {
+            prune_allocations(
+                cores,
+                single_rank_cluster,
+                roce_pinned_addrs,
+                peer_memory,
+            );
+        }
+        let selected_names: HashSet<String> = cores
+            .first()
+            .and_then(|c| c.execution.as_ref())
+            .map(|exec| exec.graphs.iter().map(|g| g.name.clone()).collect())
+            .unwrap_or_default();
+        let object = config
+            .as_object_mut()
+            .ok_or_else(|| invalid("server configuration must be an object"))?;
+        object.insert("max_active".into(), active.into());
+        if let Some(chunk) = prefill_chunk {
+            object.insert("prefill_chunk_size".into(), chunk.into());
+        }
+        if self.no_vision && has_vision {
+            disable_vision_in_config(object)?;
+        }
+        if storage_options_dropped_graph && !selected_names.is_empty() {
+            filter_model_contract_graphs(object, &selected_names)?;
+        }
+        object.insert("speculative_widths".into(), serde_json::json!(widths));
+        object.insert("speculative_fixed_width".into(), serde_json::json!(fixed));
+        if self.mtp_verification_token_budget.is_some() || self.mtp_max_verification_token_budget.is_some() {
+            object.insert(
+                "speculative_token_capacity".into(),
+                selected_token_capacity.into(),
+            );
+        }
+        object.remove("history_drafts");
+        object.remove("speculative_proposal_source");
+        Ok(active)
+    }
+
+    /// Narrow every rank's execution catalog in place to the graphs these options serve and
+    /// validate the selected catalog. Loading and pre-load deployment sizing both call this, so a
+    /// deployment judged compatible before loading selects the same graphs, prefill chunk, and
+    /// speculation geometry as the loader. `config` is the serving contract and is only read.
+    pub(super) fn select_execution_graphs(
+        &self,
+        ranks: &mut [RankCatalog<'_>],
+        config: &Value,
+    ) -> Result<GraphSelection> {
+        if self.max_prefill_chunk == Some(0) {
+            return Err(invalid("maximum prefill chunk must be positive"));
+        }
+        let execution = ranks
+            .first()
+            .map(|rank| &*rank.execution)
+            .ok_or_else(|| invalid("model core has no serving contract"))?;
+        let has_diffusion = execution.graphs.iter().any(|g| is_diffusion_kind(&g.kind));
+        let has_text = execution.graphs.iter().any(|g| {
+            crate::execution::GraphKind::try_from(g.kind.as_str())
+                .is_ok_and(crate::execution::GraphKind::is_text_forward)
+        });
+        let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
         let completion_token_capacity = crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
         let prepared = usize::try_from(execution.max_active)
             .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
@@ -357,11 +476,18 @@ impl LoadOptions {
             enabled, draft_tokens: drafts, fixed_width: fixed, widths, token_capacity,
             selected_token_capacity, ..
         } = self.speculation(execution, active, config)?;
-        let multi_rank = cores.len() > 1 || self.cluster_rank.is_some();
+        // An atomic image span must fit in one selected prefill chunk on every rank.
+        let image_span_max_tokens = match self.max_prefill_chunk {
+            Some(_) if has_vision && !self.no_vision => declared_image_span_max_tokens(config)?,
+            _ => None,
+        };
+        let multi_rank = ranks.len() > 1 || self.cluster_rank.is_some();
         let mut rank_catalog = None;
         let mut rank_tuning_catalog = None;
-        for (rank, core) in cores.iter_mut().enumerate() {
-            let execution = core.execution.as_mut().ok_or_else(|| invalid("rank lacks serving contract"))?;
+        let mut prefill_chunk = None;
+        let mut storage_options_dropped_graph = false;
+        for (rank, input) in ranks.iter_mut().enumerate() {
+            let execution = &mut *input.execution;
             if crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) != completion_token_capacity {
                 return Err(invalid("rank completion token capacities differ"));
             }
@@ -496,13 +622,16 @@ impl LoadOptions {
                     return Err(invalid("duplicate or unnamed persistent worker graph"));
                 }
             }
-            let resources: HashSet<_> = core.graphs.iter().map(|g| g.name.clone()).collect();
-            if names != resources || resources.len() != core.graphs.len() {
+            let resources: HashSet<_> = input.captured.iter().map(|name| (*name).to_owned()).collect();
+            if names != resources || resources.len() != input.captured.len() {
                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
             }
             let limits = batch_limits(&execution.graphs, enabled, active);
+            storage_options_dropped_graph |=
+                self.no_vision && execution.graphs.iter().any(|graph| graph.kind == "vision");
             execution.graphs.retain(|graph| {
-                within_batch_limit(graph, active, limits)
+                !(self.no_vision && graph.kind == "vision")
+                    && within_batch_limit(graph, active, limits)
                     && (is_diffusion_kind(&graph.kind)
                         || graph.speculation_enabled.is_none_or(|value| value == enabled))
                     && (graph.kind != "decode" || !enabled)
@@ -516,6 +645,37 @@ impl LoadOptions {
                             && self.mtp_verification_token_budget.is_none_or(|budget|
                                 graph.packed_token_capacity == (budget as u64).min(graph.batch_capacity * graph.token_capacity)))
             });
+            let saw_prefill_eligible = execution.graphs.iter().any(|g| g.kind == "prefill");
+            let saw_terminal_prefill_eligible =
+                execution.graphs.iter().any(|g| g.kind == "terminal_prefill");
+            if let Some(limit) = self.max_prefill_chunk {
+                let limit_u64 = limit as u64;
+                let anchored_chunk = anchored_prefill_chunk(&execution.graphs, limit_u64);
+                if saw_prefill_eligible && anchored_chunk.is_none() {
+                    let scored = execution.graphs.iter().any(|g| g.kind == "scored_prefill");
+                    return Err(invalid(if scored {
+                        format!("rank {rank} lacks a prefill graph matching a scored_prefill capacity within max_prefill_chunk {limit}")
+                    } else {
+                        format!("rank {rank} lacks prefill graph within max_prefill_chunk {limit}")
+                    }));
+                }
+                if rank == 0 {
+                    prefill_chunk = anchored_chunk;
+                }
+                if let (Some(chunk), Some(span_max_tokens)) = (anchored_chunk, image_span_max_tokens)
+                    && chunk < span_max_tokens
+                {
+                    return Err(invalid(format!(
+                        "rank {rank} prefill chunk of {chunk} tokens selected by max_prefill_chunk {limit} cannot hold the declared image span of {span_max_tokens} tokens"
+                    )));
+                }
+                let effective_limit = anchored_chunk.unwrap_or(limit_u64);
+                let before_chunk_limit = execution.graphs.len();
+                execution
+                    .graphs
+                    .retain(|graph| !exceeds_prefill_chunk_limit(graph, effective_limit));
+                storage_options_dropped_graph |= execution.graphs.len() < before_chunk_limit;
+            }
             let mut depths = std::collections::HashMap::new();
             for graph in &execution.graphs {
                 if let Some(depth) = graph.draft_tokens {
@@ -542,10 +702,30 @@ impl LoadOptions {
                     }
                 }
             }
-            if saw_vision && !execution.graphs.iter().any(|g| g.kind == "vision") {
+            if saw_vision
+                && !self.no_vision
+                && !execution.graphs.iter().any(|g| g.kind == "vision")
+            {
                 return Err(invalid(format!(
                     "rank {rank} lacks vision graph within selected geometry"
                 )));
+            }
+            if let Some(limit) = self.max_prefill_chunk {
+                if saw_prefill_eligible && !execution.graphs.iter().any(|g| g.kind == "prefill") {
+                    return Err(invalid(format!(
+                        "rank {rank} lacks prefill graph within max_prefill_chunk {limit}"
+                    )));
+                }
+                if saw_terminal_prefill_eligible
+                    && !execution
+                        .graphs
+                        .iter()
+                        .any(|g| g.kind == "terminal_prefill")
+                {
+                    return Err(invalid(format!(
+                        "rank {rank} lacks terminal_prefill graph within max_prefill_chunk {limit}"
+                    )));
+                }
             }
             if saw_text {
                 for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
@@ -594,7 +774,7 @@ impl LoadOptions {
                 if tuner.name.is_empty() || all_serving_names.contains(&tuner.name)
                     || !tuning_names.insert(tuner.name.as_str()) || tuner.outputs.is_empty()
                     || tuner.status_buffer.is_empty()
-                    || !core.graphs.iter().any(|graph| graph.name == tuner.name) {
+                    || !input.captured.contains(&tuner.name.as_str()) {
                     return Err(invalid("invalid startup tuning graph catalog"));
                 }
                 for output in tuner.outputs.iter().chain(std::iter::once(&tuner.status_buffer)) {
@@ -647,33 +827,65 @@ impl LoadOptions {
                 return Err(invalid("selected graph catalogs differ between ranks"));
             }
             rank_catalog = Some(catalog);
-            let selected: HashSet<_> = execution.graphs.iter().map(|g| g.name.as_str())
-                .chain(execution.tuning_graphs.iter().map(|g| g.name.as_str()))
-                .chain(execution.persistent_workers.iter().map(|w| w.graph.as_str()))
-                .collect();
-            core.graphs.retain(|g| selected.contains(g.name.as_str()));
-            let keep_codec_module = (self.prefix_cache.compression
-                == crate::offload::KvCompression::Gpu)
-                .then(|| codec_gpu_module(config))
-                .flatten();
-            prune_kernels(core, keep_codec_module)?;
         }
-        let object = config
-            .as_object_mut()
-            .ok_or_else(|| invalid("server configuration must be an object"))?;
-        object.insert("max_active".into(), active.into());
-        object.insert("speculative_widths".into(), serde_json::json!(widths));
-        object.insert("speculative_fixed_width".into(), serde_json::json!(fixed));
-        if self.mtp_verification_token_budget.is_some() || self.mtp_max_verification_token_budget.is_some() {
-            object.insert(
-                "speculative_token_capacity".into(),
-                selected_token_capacity.into(),
-            );
-        }
-        object.remove("history_drafts");
-        object.remove("speculative_proposal_source");
-        Ok(active)
+        self.validate_prefill_chunk(prefill_chunk.or_else(|| config["prefill_chunk_size"].as_u64()))?;
+        Ok(GraphSelection {
+            active,
+            widths,
+            fixed,
+            selected_token_capacity,
+            has_vision,
+            prefill_chunk,
+            storage_options_dropped_graph,
+        })
     }
+}
+
+/// One rank's input to [`LoadOptions::select_execution_graphs`]: its execution catalog, narrowed in
+/// place, and the names of every captured graph resource the rank carries.
+pub(super) struct RankCatalog<'a> {
+    pub execution: &'a mut super::protobuf::wire::Execution,
+    pub captured: Vec<&'a str>,
+}
+
+/// Serving geometry chosen by [`LoadOptions::select_execution_graphs`].
+pub(super) struct GraphSelection {
+    pub active: usize,
+    /// Selected verification widths; empty when speculation is disabled.
+    pub widths: Vec<usize>,
+    pub fixed: Option<usize>,
+    pub selected_token_capacity: u64,
+    pub has_vision: bool,
+    /// Prefill chunk anchored by `max_prefill_chunk`; `None` keeps the prepared chunk size.
+    pub prefill_chunk: Option<u64>,
+    /// Whether, on some rank, `no_vision` dropped a captured vision graph or `max_prefill_chunk`
+    /// dropped a graph that the concurrency and speculation rules keep. Only then is allocation
+    /// pruning enabled, so concurrency and speculation narrowing alone keep every allocation.
+    pub storage_options_dropped_graph: bool,
+}
+
+impl GraphSelection {
+    /// Whether the selected catalog serves speculative graphs.
+    pub fn speculation_enabled(&self) -> bool {
+        !self.widths.is_empty()
+    }
+}
+
+/// Maximum prompt tokens in one declared atomic image span.
+/// Without a declared span, bootstrap allows the image to cross prefill chunks.
+fn declared_image_span_max_tokens(config: &Value) -> Result<Option<u64>> {
+    let Some(span) = config
+        .pointer("/model_contract/frontend/image_tokens/span")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let max_tokens = span
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&tokens| tokens > 0)
+        .ok_or_else(|| invalid("declared image span requires positive max_tokens"))?;
+    Ok(Some(max_tokens))
 }
 
 pub(super) fn codec_gpu_module(config: &Value) -> Option<&str> {
@@ -688,12 +900,12 @@ fn is_diffusion_kind(kind: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct BatchLimits {
+pub(super) struct BatchLimits {
     text_max_batch: u64,
     diffusion_max_batch: u64,
 }
 
-fn batch_limits(
+pub(super) fn batch_limits(
     graphs: &[super::protobuf::wire::ExecutionGraph],
     speculative: bool,
     active: usize,
@@ -721,7 +933,7 @@ fn batch_limits(
     }
 }
 
-fn within_batch_limit(
+pub(super) fn within_batch_limit(
     graph: &super::protobuf::wire::ExecutionGraph,
     active: usize,
     limits: BatchLimits,
@@ -923,6 +1135,496 @@ fn prune_kernels(core: &mut Core, keep_module: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn graph_prefill_chunk_tokens(graph: &super::protobuf::wire::ExecutionGraph) -> Option<u64> {
+    match graph.kind.as_str() {
+        "prefill" | "terminal_prefill" => Some(if graph.batch_capacity > 1 {
+            graph.packed_token_capacity
+        } else {
+            graph.token_capacity
+        }),
+        "scored_prefill" => Some(graph.token_capacity),
+        "mixed" => Some(graph.prefill_capacity),
+        _ => None,
+    }
+}
+
+/// Largest prompt chunk at or below `limit` covered by a batch-1 general prefill graph and, when
+/// the catalog captures scored prefill, by a batch-1 scored prefill graph as well. The scheduler
+/// requires both catalogs to end exactly at the prefill chunk size, so the anchored chunk keeps
+/// every graph that serves it while graphs above it are dropped.
+fn anchored_prefill_chunk(
+    graphs: &[super::protobuf::wire::ExecutionGraph],
+    limit: u64,
+) -> Option<u64> {
+    let scored: BTreeSet<u64> = graphs
+        .iter()
+        .filter(|graph| graph.kind == "scored_prefill" && graph.batch_capacity == 1)
+        .map(|graph| graph.token_capacity)
+        .collect();
+    graphs
+        .iter()
+        .filter(|graph| {
+            graph.kind == "prefill"
+                && graph.batch_capacity == 1
+                && graph.packed_token_capacity == 0
+                && graph.sampling_mode == "general"
+                && graph.token_capacity <= limit
+                && (scored.is_empty() || scored.contains(&graph.token_capacity))
+        })
+        .map(|graph| graph.token_capacity)
+        .max()
+}
+
+fn exceeds_prefill_chunk_limit(
+    graph: &super::protobuf::wire::ExecutionGraph,
+    limit: u64,
+) -> bool {
+    graph_prefill_chunk_tokens(graph).is_some_and(|tokens| tokens > limit)
+}
+
+fn disable_vision_in_config(object: &mut serde_json::Map<String, Value>) -> Result<()> {
+    if let Some(contract) = object
+        .get_mut("model_contract")
+        .and_then(Value::as_object_mut)
+    {
+        let disabled = serde_json::to_value(crate::model::VisionCapabilities::disabled())
+            .map_err(|error| invalid(error.to_string()))?;
+        contract.insert("vision".into(), disabled);
+        if let Some(frontend) = contract.get_mut("frontend").and_then(Value::as_object_mut) {
+            frontend.remove("image_preparation");
+            frontend.remove("image_layout");
+            frontend.remove("image_tokens");
+        }
+    }
+    if let Some(frontend) = object.get_mut("frontend").and_then(Value::as_object_mut) {
+        frontend.remove("image");
+        frontend.remove("video");
+        frontend.remove("image_placeholder_token_id");
+    }
+    Ok(())
+}
+
+fn filter_model_contract_graphs(
+    object: &mut serde_json::Map<String, Value>,
+    selected_names: &HashSet<String>,
+) -> Result<()> {
+    if let Some(graphs) = object
+        .get_mut("model_contract")
+        .and_then(Value::as_object_mut)
+        .and_then(|contract| contract.get_mut("graphs"))
+        .and_then(Value::as_array_mut)
+    {
+        for entry in graphs.iter() {
+            if entry.get("graph").and_then(Value::as_str).is_none() {
+                return Err(invalid("model contract graph entry lacks a string graph name"));
+            }
+        }
+        graphs.retain(|entry| {
+            entry
+                .get("graph")
+                .and_then(Value::as_str)
+                .is_some_and(|name| selected_names.contains(name))
+        });
+    }
+    Ok(())
+}
+
+/// Prune allocations that no retained graph reaches when every retained graph carries
+/// export-recorded reachability (`Graph.allocations`). Cores exported without reachability keep
+/// every allocation and every `peer_memory` entry unchanged.
+fn prune_allocations(
+    cores: &mut [Core],
+    single_rank_cluster: bool,
+    roce_pinned_addrs: &[Vec<u64>],
+    peer_memory: Option<&mut Vec<super::protobuf::wire::PeerMemory>>,
+) {
+    let track_initialized = cores.len() > 1 || single_rank_cluster;
+    let Some(ranks) = cores
+        .iter()
+        .enumerate()
+        .map(|(rank_index, core)| {
+            PruneRank::from_metadata(PruneRankMetadata {
+                reachability: core.graphs.iter().map(|graph| graph.allocations.as_slice()),
+                roce_addresses: roce_pinned_addrs.get(rank_index).map_or(&[], Vec::as_slice),
+                execution: core.execution.as_ref(),
+                module_global_targets: core.modules.iter().flat_map(|module| {
+                    module.globals.iter().flat_map(|global| {
+                        global
+                            .relocations
+                            .iter()
+                            .map(|relocation| relocation.target.allocation.as_str())
+                    })
+                }),
+                contiguous_initialized: core
+                    .allocations
+                    .iter()
+                    .filter(|allocation| !allocation.data_spans.is_empty())
+                    .map(|allocation| allocation.name.as_str()),
+                strided_targets: core.strided_initializers.iter().flat_map(|strided| {
+                    strided.fields.iter().map(|field| field.allocation.as_str())
+                }),
+                allocations: &core.allocations,
+                track_initialized,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let exported_peer_addresses: HashSet<u64> = peer_memory
+        .as_deref()
+        .into_iter()
+        .flatten()
+        .map(|peer| peer.address)
+        .collect();
+    let masks = allocation_keep_masks(&ranks, single_rank_cluster, &exported_peer_addresses);
+    drop(ranks);
+
+    // Exact (owner rank, address) pairs of pruned device allocations, so `peer_memory` drops only
+    // entries whose owner allocation this pruning removed.
+    let mut pruned_device_addresses: HashSet<(u32, u64)> = HashSet::new();
+    for (rank_index, (core, keep)) in cores.iter_mut().zip(&masks).enumerate() {
+        let mut position = 0;
+        core.allocations.retain(|allocation| {
+            let retain = keep[position];
+            position += 1;
+            if !retain
+                && matches!(allocation.memory, super::format::Memory::Device)
+                && let Some(address) = allocation.address
+            {
+                pruned_device_addresses.insert((rank_index as u32, address));
+            }
+            retain
+        });
+    }
+    if !single_rank_cluster
+        && let Some(peers) = peer_memory
+        && !pruned_device_addresses.is_empty()
+    {
+        peers.retain(|peer| !pruned_device_addresses.contains(&(peer.owner, peer.address)));
+    }
+}
+
+/// One allocation as allocation pruning sees it.
+pub(super) struct PruneAllocation<'a> {
+    pub name: &'a str,
+    /// `None` for a wire memory kind this engine does not know, which no keep rule matches.
+    pub memory: Option<super::format::Memory>,
+    pub address: Option<u64>,
+    /// Bytes the allocation spans from `address`.
+    pub extent: u64,
+    /// Sized at load from a runtime capacity (`Allocation.sizing`).
+    pub runtime_sized: bool,
+    /// Carries bytes from a contiguous or strided initializer.
+    pub initialized: bool,
+}
+
+/// Allocation metadata supplied by either the decoded loader or authenticated wire format.
+pub(super) trait PruneAllocationSource<'a> {
+    fn prune_allocation(&'a self, initialized: &HashSet<&str>) -> PruneAllocation<'a>;
+    fn relocation_targets(&'a self) -> impl Iterator<Item = &'a str>;
+}
+
+impl<'a> PruneAllocationSource<'a> for super::format::Allocation {
+    fn prune_allocation(&'a self, initialized: &HashSet<&str>) -> PruneAllocation<'a> {
+        PruneAllocation {
+            name: &self.name,
+            memory: Some(self.memory),
+            address: self.address,
+            extent: self.extent() as u64,
+            runtime_sized: self.sizing.is_some(),
+            initialized: initialized.contains(self.name.as_str()),
+        }
+    }
+
+    fn relocation_targets(&'a self) -> impl Iterator<Item = &'a str> {
+        self.relocations
+            .iter()
+            .map(|relocation| relocation.target.allocation.as_str())
+    }
+}
+
+impl<'a> PruneAllocationSource<'a> for crate::core::schema::wire::Allocation {
+    fn prune_allocation(&'a self, initialized: &HashSet<&str>) -> PruneAllocation<'a> {
+        use super::protobuf::wire::Memory;
+
+        PruneAllocation {
+            name: &self.name,
+            memory: match Memory::try_from(self.memory) {
+                Ok(Memory::Device) => Some(super::format::Memory::Device),
+                Ok(Memory::MappedHost) => Some(super::format::Memory::MappedHost),
+                Ok(Memory::Peer) => Some(super::format::Memory::Peer),
+                Err(_) => None,
+            },
+            address: self.address,
+            extent: self.nbytes,
+            runtime_sized: self.sizing.is_some(),
+            initialized: initialized.contains(self.name.as_str()),
+        }
+    }
+
+    fn relocation_targets(&'a self) -> impl Iterator<Item = &'a str> {
+        self.relocations
+            .iter()
+            .filter_map(|relocation| relocation.target.as_ref())
+            .map(|target| target.allocation.as_str())
+    }
+}
+
+/// Allocation pruning input for one rank. Loading builds it from `format::Core` and pre-load
+/// deployment sizing from `RankBody` metadata, so both apply one keep rule
+/// ([`allocation_keep_masks`]).
+pub(super) struct PruneRank<'a> {
+    roots: HashSet<&'a str>,
+    allocations: Vec<PruneAllocation<'a>>,
+    /// Relocation targets of every allocation, concatenated in allocation order.
+    relocation_targets: Vec<&'a str>,
+    /// End of each allocation's run in `relocation_targets`, parallel to `allocations`.
+    relocation_ends: Vec<usize>,
+    /// Addresses inside the RoCE region and counters, whose backing allocations stay resident.
+    roce_addresses: &'a [u64],
+}
+
+/// Borrowed pruning inputs from a decoded core or an authenticated rank body.
+pub(super) struct PruneRankMetadata<'a, A, R, M, C, S> {
+    pub reachability: R,
+    pub roce_addresses: &'a [u64],
+    pub execution: Option<&'a super::protobuf::wire::Execution>,
+    pub module_global_targets: M,
+    pub contiguous_initialized: C,
+    pub strided_targets: S,
+    pub allocations: &'a [A],
+    pub track_initialized: bool,
+}
+
+impl<'a> PruneRank<'a> {
+    pub(super) fn from_metadata<A, R, M, C, S>(
+        metadata: PruneRankMetadata<'a, A, R, M, C, S>,
+    ) -> Option<Self>
+    where
+        A: PruneAllocationSource<'a>,
+        R: IntoIterator<Item = &'a [String]>,
+        M: IntoIterator<Item = &'a str>,
+        C: IntoIterator<Item = &'a str>,
+        S: IntoIterator<Item = &'a str>,
+    {
+        let mut rank =
+            Self::from_graph_reachability(metadata.reachability, metadata.roce_addresses)?;
+        rank.keep_execution_storage(metadata.execution?);
+        rank.roots.extend(metadata.module_global_targets);
+        // Both initializer kinds can store peer pointers. Only strided destinations are roots.
+        let mut initialized = HashSet::new();
+        if metadata.track_initialized {
+            initialized.extend(metadata.contiguous_initialized);
+        }
+        for target in metadata.strided_targets {
+            rank.keep(target);
+            if metadata.track_initialized {
+                initialized.insert(target);
+            }
+        }
+        for allocation in metadata.allocations {
+            rank.add_allocation(
+                allocation.prune_allocation(&initialized),
+                allocation.relocation_targets(),
+            );
+        }
+        Some(rank)
+    }
+
+    /// Start a rank from the reachability lists of its retained graphs. Returns `None`, which
+    /// keeps every allocation, when the rank retains no graph or a retained graph carries no
+    /// reachability.
+    fn from_graph_reachability(
+        reachability: impl IntoIterator<Item = &'a [String]>,
+        roce_addresses: &'a [u64],
+    ) -> Option<Self> {
+        let mut roots = HashSet::new();
+        for allocations in reachability {
+            if allocations.is_empty() {
+                return None;
+            }
+            roots.extend(allocations.iter().map(String::as_str));
+        }
+        (!roots.is_empty()).then(|| Self {
+            roots,
+            allocations: Vec::new(),
+            relocation_targets: Vec::new(),
+            relocation_ends: Vec::new(),
+            roce_addresses,
+        })
+    }
+
+    /// Keep storage the runtime binds outside graphs: execution buffers, persistent worker stop
+    /// flags and metrics, and async transfer device pools, controls, and completions.
+    pub(super) fn keep_execution_storage(&mut self, execution: &'a super::protobuf::wire::Execution) {
+        for buffer in &execution.buffers {
+            if let Some(reference) = &buffer.reference {
+                self.keep(&reference.allocation);
+            }
+        }
+        for worker in &execution.persistent_workers {
+            for reference in [&worker.stop_flag, &worker.metrics].into_iter().flatten() {
+                self.keep(&reference.allocation);
+            }
+        }
+        for channel in &execution.async_transfers {
+            self.keep(&channel.device_pool);
+            for reference in [&channel.control, &channel.device_completions].into_iter().flatten() {
+                self.keep(&reference.allocation);
+            }
+        }
+    }
+
+    /// Keep the named allocation and, transitively, its relocation targets.
+    pub(super) fn keep(&mut self, name: &'a str) {
+        self.roots.insert(name);
+    }
+
+    pub(super) fn add_allocation(
+        &mut self,
+        allocation: PruneAllocation<'a>,
+        relocation_targets: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.relocation_targets.extend(relocation_targets);
+        self.relocation_ends.push(self.relocation_targets.len());
+        self.allocations.push(allocation);
+    }
+
+    fn relocation_targets(&self, index: usize) -> &[&'a str] {
+        let start = index.checked_sub(1).map_or(0, |previous| self.relocation_ends[previous]);
+        &self.relocation_targets[start..self.relocation_ends[index]]
+    }
+}
+
+/// Decide, per rank and parallel to the allocations added to it, which allocations pruning keeps.
+/// An unresolved root keeps the entire rank, including peer imports needed for owner resolution.
+///
+/// Kept: allocations named by the rank's roots; runtime-sized, mapped-host, and RoCE-backing
+/// allocations; on a single-rank cluster member, every peer import and every device allocation
+/// exported to peers (`exported_peer_addresses`); and relocation targets of kept allocations,
+/// transitively. Across ranks, a kept peer import at an address keeps the device allocation at
+/// that address on every owning rank. An initialized owner can hold raw pointers used only by
+/// peers, even when a local buffer also pins the owner. Keep its entire rank in that case.
+pub(super) fn allocation_keep_masks(
+    ranks: &[PruneRank<'_>],
+    single_rank_cluster: bool,
+    exported_peer_addresses: &HashSet<u64>,
+) -> Vec<Vec<bool>> {
+    use super::format::Memory;
+
+    fn mark(keep: &mut [bool], pending: &mut Vec<usize>, index: usize) {
+        if !keep[index] {
+            keep[index] = true;
+            pending.push(index);
+        }
+    }
+    fn close_relocations(
+        rank: &PruneRank<'_>,
+        index: &HashMap<&str, usize>,
+        keep: &mut [bool],
+        pending: &mut Vec<usize>,
+    ) {
+        while let Some(allocation) = pending.pop() {
+            for target in rank.relocation_targets(allocation) {
+                if let Some(&target) = index.get(target) {
+                    mark(keep, pending, target);
+                }
+            }
+        }
+    }
+
+    let indices: Vec<HashMap<&str, usize>> = ranks
+        .iter()
+        .map(|rank| {
+            rank.allocations
+                .iter()
+                .enumerate()
+                .map(|(position, allocation)| (allocation.name, position))
+                .collect()
+        })
+        .collect();
+    let mut pending = Vec::new();
+    let mut masks: Vec<Vec<bool>> = ranks
+        .iter()
+        .zip(&indices)
+        .map(|(rank, index)| {
+            let mut keep = vec![false; rank.allocations.len()];
+            for root in &rank.roots {
+                let Some(&position) = index.get(root) else {
+                    pending.clear();
+                    keep.fill(true);
+                    return keep;
+                };
+                mark(&mut keep, &mut pending, position);
+            }
+            for (position, allocation) in rank.allocations.iter().enumerate() {
+                let backs_roce = allocation.address.is_some_and(|start| {
+                    let end = start.saturating_add(allocation.extent);
+                    rank.roce_addresses.iter().any(|&address| start <= address && address < end)
+                });
+                let pinned_cluster_peer = single_rank_cluster
+                    && (allocation.memory == Some(Memory::Peer)
+                        || (allocation.memory == Some(Memory::Device)
+                            && allocation
+                                .address
+                                .is_some_and(|address| exported_peer_addresses.contains(&address))));
+                if pinned_cluster_peer && allocation.initialized {
+                    pending.clear();
+                    keep.fill(true);
+                    return keep;
+                }
+                if allocation.runtime_sized
+                    || allocation.memory == Some(Memory::MappedHost)
+                    || backs_roce
+                    || pinned_cluster_peer
+                {
+                    mark(&mut keep, &mut pending, position);
+                }
+            }
+            close_relocations(rank, index, &mut keep, &mut pending);
+            keep
+        })
+        .collect();
+
+    if ranks.len() > 1 {
+        loop {
+            let needed_peer_addresses: HashSet<u64> = ranks
+                .iter()
+                .zip(&masks)
+                .flat_map(|(rank, keep)| rank.allocations.iter().zip(keep))
+                .filter(|(allocation, kept)| **kept && allocation.memory == Some(Memory::Peer))
+                .filter_map(|(allocation, _)| allocation.address)
+                .collect();
+            let mut changed = false;
+            for ((rank, index), keep) in ranks.iter().zip(&indices).zip(&mut masks) {
+                if keep.iter().all(|&kept| kept) {
+                    continue;
+                }
+                for (position, allocation) in rank.allocations.iter().enumerate() {
+                    if allocation.memory == Some(Memory::Device)
+                        && allocation.address.is_some_and(|a| needed_peer_addresses.contains(&a))
+                    {
+                        if allocation.initialized {
+                            keep.fill(true);
+                            pending.clear();
+                            changed = true;
+                            break;
+                        }
+                        mark(keep, &mut pending, position);
+                    }
+                }
+                changed |= !pending.is_empty();
+                close_relocations(rank, index, keep, &mut pending);
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    masks
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -984,6 +1686,7 @@ mod tests {
                 functions: vec![function],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             })
             .collect();
         let functions = execution
@@ -1042,7 +1745,7 @@ mod tests {
         for name in ["tune", "unused_tune"] {
             core.graphs.push(Graph {
                 name: name.into(), flags: 0, resource: name.into(), node_count: 1, edge_count: 0,
-                functions: vec![function], min_compute_sms: 0, max_cluster_size: 0,
+                functions: vec![function], min_compute_sms: 0, max_cluster_size: 0, allocations: vec![],
             });
         }
         let execution = core.execution.as_mut().unwrap();
@@ -1108,6 +1811,7 @@ mod tests {
                 functions: vec![function],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             });
             core.execution.as_mut().unwrap().persistent_workers = vec![wire::PersistentWorker {
                 worker_sm_count: 8,
@@ -1168,6 +1872,7 @@ mod tests {
             functions: vec![function],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         });
         two_workers[0]
             .execution
@@ -1200,6 +1905,37 @@ mod tests {
 
     fn config() -> Value {
         serde_json::json!({"speculative_token_capacity": 24, "speculative_widths": [1,2,3,4,5,6], "speculative_fixed_width": null})
+    }
+
+    #[test]
+    fn disabling_speculation_with_a_no_op_chunk_limit_keeps_draft_storage() {
+        let mut rank = core();
+        rank.execution.as_mut().unwrap().graphs.push(wire::ExecutionGraph {
+            name: "prefill".into(),
+            kind: "prefill".into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: 2048,
+            ..Default::default()
+        });
+        refresh_graph_resources(&mut rank);
+        for graph in &mut rank.graphs {
+            graph.allocations.push("weights".into());
+            if graph.name.starts_with("speculative") {
+                graph.allocations.push("mtp-weights".into());
+            }
+        }
+        let mut cfg = config();
+        cfg["prefill_chunk_size"] = 2048.into();
+        LoadOptions {
+            mtp_draft_tokens: Some(0),
+            max_prefill_chunk: Some(2048),
+            ..Default::default()
+        }
+        .select(std::slice::from_mut(&mut rank), &mut cfg)
+        .unwrap();
+        assert!(!rank.graphs.iter().any(|g| g.name.starts_with("speculative")));
+        assert!(rank.allocations.iter().any(|a| a.name == "mtp-weights"));
     }
 
     #[test]
@@ -1704,6 +2440,7 @@ mod tests {
                     functions: vec![0],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 });
             }
             LoadOptions {
@@ -2050,6 +2787,7 @@ mod tests {
                     functions: vec![0],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 });
             }
             LoadOptions {
@@ -2102,6 +2840,7 @@ mod tests {
                         functions: vec![0],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     });
                 }
             }
@@ -2196,6 +2935,7 @@ mod tests {
             name: graph.name.clone(), flags: 0, resource: graph.name.clone(),
             node_count: 1, edge_count: 0, functions: vec![0],
             min_compute_sms: 0, max_cluster_size: 0,
+            allocations: vec![],
         }).collect();
     }
 
@@ -2817,6 +3557,7 @@ mod tests {
                     functions: vec![function],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 })
                 .collect();
             let functions = execution
@@ -2958,6 +3699,7 @@ mod tests {
             functions: vec![],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         });
         let mut cfg = serde_json::json!({ "page_tokens": 0 });
         assert!(LoadOptions::default().select(&mut [mixed], &mut cfg).is_err());
@@ -2981,6 +3723,7 @@ mod tests {
             functions: vec![],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         });
         let mut cfg = serde_json::json!({ "page_tokens": 0 });
         let err = LoadOptions::default()
@@ -3078,6 +3821,7 @@ mod tests {
                     functions: vec![function],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 })
                 .collect();
             let functions = execution
@@ -3233,6 +3977,7 @@ mod tests {
                     functions: vec![function],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 })
                 .collect();
             let functions = execution
@@ -3396,6 +4141,7 @@ mod tests {
                 functions: vec![function],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             })
             .collect();
         let functions = execution
@@ -3460,6 +4206,1167 @@ mod tests {
 
 }
 
+
+/// A 45 by 45 merged grid needs 2,025 features and 45 row delimiters (2,070 tokens total).
+#[cfg(test)]
+pub(super) fn row_broken_fixture() -> super::protobuf::wire::ModelContract {
+    use super::protobuf::wire;
+
+    wire::ModelContract {
+        vision: Some(wire::VisionCapacity {
+            feature_slots: 1,
+            features_per_request: 2025,
+            max_images: 1,
+            patches_per_feature: 4,
+            patch_capacities: vec![8100],
+            patch_features: 588,
+        }),
+        frontend: Some(wire::FrontendContract {
+            image_preparation: Some(
+                wire::ImagePreparationKind::MaxSidePatchMergeImagePreparation as i32,
+            ),
+            image_layout: Some(wire::ImageLayoutKind::RowBrokenImageLayout as i32),
+            image_tokens: Some(wire::ImageTokenLayout {
+                feature_token: 99,
+                video_feature_token: None,
+                span: Some(wire::ImageSpan {
+                    start_token: 99,
+                    end_token: 101,
+                    max_tokens: 2070,
+                    interior_tokens: vec![100],
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod modal_and_reachability_pruning_tests {
+    use super::*;
+    use crate::runtime_core::{
+        format::{
+            Allocation, Context, Core, Function, Graph, Memory, Module, Relocation,
+            RelocationKind, Reference, StridedField, StridedInitializer,
+        },
+        protobuf::wire,
+    };
+    use std::collections::HashMap;
+
+    fn alloc(name: &str, addr: u64, memory: Memory) -> Allocation {
+        Allocation {
+            name: name.into(),
+            nbytes: 4096,
+            alignment: 256,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(addr),
+            memory,
+            sizing: None,
+        }
+    }
+
+    fn multimodal_core(with_reachability: bool) -> Core {
+        let mut execution = wire::Execution {
+            abi_version: crate::execution::ABI_VERSION,
+            max_active: 2,
+            input_frame_bytes: 4096,
+            buffers: vec![wire::Buffer {
+                name: "frame".into(),
+                nbytes: 4096,
+                dtype: "uint8".into(),
+                shape: vec![4096],
+                strides: vec![1],
+                reference: Some(wire::Reference {
+                    allocation: "host_frame".into(),
+                    offset: 0,
+                }),
+            }],
+            ..Default::default()
+        };
+        let specs = [
+            ("init1", "init", 1, 1, 0, vec!["shared_w"]),
+            ("restore1", "restore", 1, 1, 0, vec!["shared_w"]),
+            ("snapshot1", "snapshot", 1, 1, 0, vec!["shared_w"]),
+            ("resume1", "resume", 1, 1, 0, vec!["shared_w"]),
+            ("decode1", "decode", 1, 1, 0, vec!["shared_w", "decode_scratch"]),
+            ("prefill_2048", "prefill", 1, 2048, 0, vec!["shared_w", "prefill_small"]),
+            ("prefill_16384", "prefill", 1, 16384, 0, vec!["shared_w", "prefill_large"]),
+            ("tprefill_2048", "terminal_prefill", 1, 2048, 0, vec!["shared_w", "prefill_small"]),
+            ("tprefill_16384", "terminal_prefill", 1, 16384, 0, vec!["shared_w", "prefill_large"]),
+            ("vision_64", "vision", 1, 64, 0, vec!["shared_w", "vision_w", "vision_arena"]),
+        ];
+        let mut graphs = Vec::new();
+        let mut functions = Vec::new();
+        let mut modules = Vec::new();
+        for (id, (name, kind, batch, tokens, prefill_cap, allocs)) in specs.into_iter().enumerate() {
+            execution.graphs.push(wire::ExecutionGraph {
+                name: name.into(),
+                kind: kind.into(),
+                sampling_mode: "general".into(),
+                batch_capacity: batch,
+                token_capacity: tokens,
+                prefill_capacity: prefill_cap,
+                speculation_enabled: Some(false),
+                ..Default::default()
+            });
+            graphs.push(Graph {
+                name: name.into(),
+                flags: 0,
+                resource: format!("{name}.graph"),
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![id],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+                allocations: if with_reachability {
+                    allocs.into_iter().map(str::to_owned).collect()
+                } else {
+                    vec![]
+                },
+            });
+            functions.push(Function {
+                id,
+                module: name.into(),
+                symbol: "kern".into(),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            });
+            modules.push(Module {
+                name: name.into(),
+                file: format!("{name}.cubin"),
+                globals: vec![],
+            });
+        }
+        let mut vision_w = alloc("vision_w", 0x3000_0000, Memory::Device);
+        vision_w.relocations.push(Relocation {
+            offset: 0,
+            target: Reference {
+                allocation: "vision_reloc_leaf".into(),
+                offset: 0,
+            },
+            kind: RelocationKind::Pointer,
+        });
+        let mut kv = alloc("kv_pages", 0x9000_0000, Memory::Device);
+        kv.sizing = Some(wire::Sizing {
+            capacity: wire::Capacity::KvPages as i32,
+            unit_bytes: 4096,
+            maximum: 1024,
+            minimum: 1,
+            pin_in_device: false,
+        });
+        Core {
+            resources: HashMap::new(),
+            architecture: [12, 0],
+            allocations: vec![
+                alloc("host_frame", 0x1000_0000, Memory::MappedHost),
+                alloc("shared_w", 0x2000_0000, Memory::Device),
+                vision_w,
+                alloc("vision_reloc_leaf", 0x3100_0000, Memory::Device),
+                alloc("strided_pinned", 0x3200_0000, Memory::Device),
+                alloc("vision_arena", 0x3300_0000, Memory::Device),
+                alloc("decode_scratch", 0x4000_0000, Memory::Device),
+                alloc("prefill_small", 0x5000_0000, Memory::Device),
+                alloc("prefill_large", 0x6000_0000, Memory::Device),
+                kv,
+            ],
+            modules,
+            functions,
+            graphs,
+            reservations: vec![],
+            execution: Some(execution),
+            context: Context::default(),
+            events: vec![],
+            external_extents: vec![],
+            strided_initializers: vec![StridedInitializer {
+                resource: "weights".into(),
+                is_weight_payload: true,
+                offset: 0,
+                record_stride: 128,
+                record_count: 1,
+                fields: vec![
+                    StridedField {
+                        allocation: "shared_w".into(),
+                        destination_offset: 0,
+                        destination_stride: 64,
+                        source_offset: 0,
+                        nbytes: 64,
+                        inner_count: 1,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    },
+                    StridedField {
+                        allocation: "strided_pinned".into(),
+                        destination_offset: 0,
+                        destination_stride: 64,
+                        source_offset: 64,
+                        nbytes: 64,
+                        inner_count: 1,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    },
+                ],
+            }],
+        }
+    }
+
+    fn multimodal_config() -> Value {
+        serde_json::json!({
+            "page_tokens": 128,
+            "pages": 64,
+            "snapshots": 4,
+            "max_sequence_tokens": 32768,
+            "prefill_chunk_size": 16384,
+            "frontend": {
+                "image": {"qwen": {"min_pixels": 1, "max_pixels": 4}},
+                "image_placeholder_token_id": 99
+            },
+            "model_contract": {
+                "version": 3,
+                "vision": {"max_images": 1, "patch_capacities": [64]},
+                "frontend": {
+                    "image_preparation": 1,
+                    "image_layout": 1,
+                    "image_tokens": {"feature_token": 99}
+                },
+                "graphs": [
+                    {"graph": "decode1"},
+                    {"graph": "prefill_2048"},
+                    {"graph": "prefill_16384"},
+                    {"graph": "tprefill_2048"},
+                    {"graph": "tprefill_16384"},
+                    {"graph": "vision_64"}
+                ]
+            }
+        })
+    }
+
+    #[test]
+    #[ignore = "requires FLARE_PRUNING_TEST_CORE exported by pruning_core_fixture.py on the assigned GPU"]
+    fn exported_graph_pruning_releases_private_mappings_and_replays() {
+        use crate::runtime_core::{NativeResources, payload::Files, protection::AuthorizedKind, test_support};
+        use std::time::Duration;
+
+        let root = std::path::PathBuf::from(std::env::var_os("FLARE_PRUNING_TEST_CORE").unwrap());
+        for (no_vision, max_prefill_chunk) in [(false, None), (true, None), (false, Some(64)), (true, Some(64))] {
+            let AuthorizedKind::Payload(payload) = test_support::authorize(root.join("core")).kind else {
+                panic!("pruning fixture must publish a signed payload core");
+            };
+            let (files, mut ranks) = payload.into_parts();
+            let core = &ranks[0];
+            core.validate().unwrap();
+            files.validate(core).unwrap();
+            let mapping = |name: &str| {
+                let graph = core.graphs.iter().find(|g| g.name == name).unwrap();
+                let [allocation] = graph.allocations.as_slice() else {
+                    panic!("{name} must touch one mapping");
+                };
+                allocation.clone()
+            };
+            let targets = [
+                ("short", mapping("short"), 64, true),
+                ("long", mapping("long"), 128, max_prefill_chunk.is_none()),
+                ("image", mapping("image"), 64, !no_vision),
+            ];
+            let options = LoadOptions { no_vision, max_prefill_chunk, ..Default::default() };
+            options.select(&mut ranks, &mut serde_json::json!({"prefill_chunk_size": 128})).unwrap();
+            // SAFETY: the fixture owns the signed graphs and binds every kernel to its recorded VMM range.
+            let owner = unsafe { NativeResources::load_prepared(&files, ranks.remove(0), 0).unwrap() };
+            let worker = unsafe { crate::ReplayWorker::new(owner.graph_bundle(), 1).unwrap() };
+            for (name, allocation, bytes, retained) in targets {
+                let index = owner.graph_names().iter().position(|g| g == name);
+                assert_eq!(index.is_some(), retained, "{name}");
+                assert_eq!(owner.allocation(&allocation).is_ok(), retained, "{allocation}");
+                if let Some(index) = index {
+                    worker.submit(index, 2).unwrap();
+                    let result = worker.poll(Duration::from_secs(10)).unwrap().unwrap();
+                    assert!(result.error.is_none(), "{:?}", result.error);
+                    let data = owner.download(&allocation).unwrap();
+                    assert_eq!(data.len(), 12 << 20);
+                    assert!(data[..bytes].iter().all(|&value| value == 2));
+                    assert_eq!(data[bytes], 0);
+                }
+            }
+            assert!(worker.close().drained);
+        }
+    }
+
+    #[test]
+    fn no_vision_and_max_prefill_chunk_prune_graphs_and_allocations_but_pin_strided_destinations() {
+        let mut cores = [multimodal_core(true)];
+        let mut cfg = multimodal_config();
+        let opts = LoadOptions {
+            no_vision: true,
+            max_prefill_chunk: Some(4096),
+            kv_cache_limit: crate::runtime_core::KvCacheLimit::Tokens(
+                std::num::NonZeroU64::new(4096).unwrap(),
+            ),
+            ..Default::default()
+        };
+        opts.select(&mut cores, &mut cfg).unwrap();
+
+        let graph_names: HashSet<&str> = cores[0].graphs.iter().map(|g| g.name.as_str()).collect();
+        assert!(!graph_names.contains("vision_64"));
+        assert!(!graph_names.contains("prefill_16384"));
+        assert!(!graph_names.contains("tprefill_16384"));
+        assert!(graph_names.contains("prefill_2048"));
+        assert!(graph_names.contains("tprefill_2048"));
+
+        let alloc_names: HashSet<&str> =
+            cores[0].allocations.iter().map(|a| a.name.as_str()).collect();
+        assert!(!alloc_names.contains("vision_w"));
+        assert!(!alloc_names.contains("vision_reloc_leaf"));
+        assert!(!alloc_names.contains("vision_arena"));
+        assert!(!alloc_names.contains("prefill_large"));
+        assert!(alloc_names.contains("shared_w"));
+        assert!(alloc_names.contains("prefill_small"));
+        assert!(alloc_names.contains("decode_scratch"));
+        assert!(alloc_names.contains("host_frame"));
+        assert!(alloc_names.contains("kv_pages"));
+
+        // No retained graph reaches strided_pinned, yet strided destinations stay resident and
+        // the strided initializer keeps both fields.
+        assert_eq!(cores[0].strided_initializers.len(), 1);
+        assert!(alloc_names.contains("strided_pinned"));
+        assert_eq!(cores[0].strided_initializers[0].fields.len(), 2);
+
+        // Config capabilities and prefill_chunk_size updated cleanly.
+        assert_eq!(cfg["prefill_chunk_size"], 2048);
+        let disabled_vision: crate::model::VisionCapabilities =
+            serde_json::from_value(cfg["model_contract"]["vision"].clone()).unwrap();
+        assert!(!disabled_vision.enabled());
+        assert!(cfg["model_contract"]["frontend"].get("image_preparation").is_none());
+        assert!(cfg["frontend"].get("image").is_none());
+        let contract_graphs: HashSet<&str> = cfg["model_contract"]["graphs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("graph").and_then(Value::as_str))
+            .collect();
+        assert!(!contract_graphs.contains("vision_64"));
+        assert!(!contract_graphs.contains("prefill_16384"));
+        assert!(contract_graphs.contains("prefill_2048"));
+    }
+
+    fn push_prefill_graph(core: &mut Core, name: &str, kind: &str, tokens: u64, allocations: &[&str]) {
+        core.execution.as_mut().unwrap().graphs.push(wire::ExecutionGraph {
+            name: name.into(),
+            kind: kind.into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: tokens,
+            speculation_enabled: Some(false),
+            ..Default::default()
+        });
+        core.graphs.push(Graph {
+            name: name.into(),
+            flags: 0,
+            resource: format!("{name}.graph"),
+            node_count: 1,
+            edge_count: 0,
+            functions: vec![],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            allocations: allocations.iter().map(|name| (*name).to_owned()).collect(),
+        });
+    }
+
+    #[test]
+    fn max_prefill_chunk_anchors_to_a_capacity_shared_by_prefill_and_scored_prefill() {
+        // The only scored prefill graph exceeds the limit: loading must reject before any GPU
+        // allocation instead of keeping prompt logprob storage without a scored graph.
+        let mut cores = [multimodal_core(true)];
+        push_prefill_graph(&mut cores[0], "scored_16384", "scored_prefill", 16384, &["shared_w", "prefill_large"]);
+        let opts = LoadOptions {
+            max_prefill_chunk: Some(4096),
+            ..Default::default()
+        };
+        let error = opts
+            .select(&mut cores, &mut multimodal_config())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("scored_prefill"), "{error}");
+
+        // A general prefill graph of 8192 tokens fits the limit but has no scored partner, so the
+        // chunk anchors at 2048, where both catalogs end as the scheduler requires.
+        let mut cores = [multimodal_core(true)];
+        push_prefill_graph(&mut cores[0], "prefill_8192", "prefill", 8192, &["shared_w", "prefill_large"]);
+        push_prefill_graph(&mut cores[0], "scored_2048", "scored_prefill", 2048, &["shared_w", "prefill_small"]);
+        push_prefill_graph(&mut cores[0], "scored_16384", "scored_prefill", 16384, &["shared_w", "prefill_large"]);
+        let mut cfg = multimodal_config();
+        let opts = LoadOptions {
+            max_prefill_chunk: Some(8192),
+            ..Default::default()
+        };
+        opts.select(&mut cores, &mut cfg).unwrap();
+        assert_eq!(cfg["prefill_chunk_size"], 2048);
+        let names: HashSet<&str> = cores[0]
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert!(names.contains("prefill_2048") && names.contains("scored_2048"));
+        assert!(!names.contains("prefill_8192") && !names.contains("scored_16384"));
+        assert!(!cores[0].allocations.iter().any(|a| a.name == "prefill_large"));
+    }
+
+    #[test]
+    fn concurrency_narrowing_alone_keeps_every_allocation() {
+        // Dropping graphs through --max-concurrency does not enable allocation pruning; only
+        // --no-vision and --max-prefill-chunk do.
+        let mut cores = [multimodal_core(true)];
+        cores[0].allocations.push(alloc("decode2_scratch", 0x7000_0000, Memory::Device));
+        push_prefill_graph(&mut cores[0], "decode2", "decode", 1, &["shared_w", "decode2_scratch"]);
+        cores[0].execution.as_mut().unwrap().graphs.last_mut().unwrap().batch_capacity = 2;
+        let before = cores[0].allocations.len();
+        let opts = LoadOptions {
+            max_concurrency: Some(1),
+            ..Default::default()
+        };
+        opts.select(&mut cores, &mut multimodal_config()).unwrap();
+        assert!(!cores[0].graphs.iter().any(|g| g.name == "decode2"));
+        assert_eq!(cores[0].allocations.len(), before);
+    }
+
+    #[test]
+    fn storage_options_that_drop_no_graph_do_not_prune_after_concurrency_narrowing() {
+        // --no-vision on a core without vision graphs and --max-prefill-chunk at the prepared
+        // chunk drop no graph themselves, so the graph --max-concurrency drops does not enable
+        // pruning, and decode2_scratch, which only that graph reaches, stays allocated.
+        let text_only_core = || {
+            let mut core = multimodal_core(true);
+            core.execution.as_mut().unwrap().graphs.retain(|g| g.kind != "vision");
+            core.graphs.retain(|g| g.name != "vision_64");
+            core.allocations.push(alloc("decode2_scratch", 0x7000_0000, Memory::Device));
+            push_prefill_graph(&mut core, "decode2", "decode", 1, &["shared_w", "decode2_scratch"]);
+            core.execution.as_mut().unwrap().graphs.last_mut().unwrap().batch_capacity = 2;
+            core
+        };
+        for opts in [
+            LoadOptions {
+                no_vision: true,
+                max_concurrency: Some(1),
+                ..Default::default()
+            },
+            LoadOptions {
+                max_prefill_chunk: Some(16384),
+                max_concurrency: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let mut cores = [text_only_core()];
+            let before = cores[0].allocations.len();
+            opts.select(&mut cores, &mut multimodal_config()).unwrap();
+            assert!(!cores[0].graphs.iter().any(|g| g.name == "decode2"));
+            assert_eq!(cores[0].allocations.len(), before);
+        }
+    }
+
+    #[test]
+    fn one_missing_reachability_list_preserves_storage_and_peer_exports_on_every_rank() {
+        let mut ranks = [multimodal_core(true), multimodal_core(true)];
+        ranks[1].graphs.iter_mut().find(|g| g.name == "decode1").unwrap().allocations.clear();
+        let mut peers = vec![wire::PeerMemory {
+            owner: 0,
+            address: 0x3000_0000,
+            nbytes: 4096,
+            readers: vec![0, 1],
+        }];
+        LoadOptions { no_vision: true, ..Default::default() }
+            .select_with_topology(&mut ranks, &mut multimodal_config(), &[], Some(&mut peers), false)
+            .unwrap();
+        for rank in &ranks {
+            assert!(!rank.graphs.iter().any(|g| g.name == "vision_64"));
+            assert!(rank.allocations.iter().any(|a| a.name == "vision_w"));
+        }
+        assert_eq!(peers[0].address, 0x3000_0000);
+    }
+
+    #[test]
+    fn unknown_graph_root_keeps_the_rank_and_backing_storage_for_its_peer_imports() {
+        let reader_roots = ["local".into(), "missing".into()];
+        let owner_roots = ["local".into()];
+        let mut reader = PruneRank::from_graph_reachability([&reader_roots[..]], &[]).unwrap();
+        let mut owner = PruneRank::from_graph_reachability([&owner_roots[..]], &[]).unwrap();
+        let local = alloc("local", 0x1000, Memory::Device);
+        let scratch = alloc("scratch", 0x2000, Memory::Device);
+        let import = alloc("import", 0x3000, Memory::Peer);
+        let backing = alloc("backing", 0x3000, Memory::Device);
+        let initialized = HashSet::new();
+        for rank in [&mut reader, &mut owner] {
+            rank.add_allocation(local.prune_allocation(&initialized), []);
+            rank.add_allocation(scratch.prune_allocation(&initialized), []);
+        }
+        reader.add_allocation(import.prune_allocation(&initialized), []);
+        owner.add_allocation(backing.prune_allocation(&initialized), []);
+
+        let masks = allocation_keep_masks(&[reader, owner], false, &HashSet::new());
+        assert_eq!(masks[0], [true, true, true]);
+        assert_eq!(masks[1], [true, false, true]);
+    }
+
+    #[test]
+    fn legacy_cores_without_reachability_fail_closed_and_retain_all_allocations() {
+        let mut cores = [multimodal_core(false)];
+        let mut cfg = multimodal_config();
+        let before = cores[0].allocations.len();
+        let opts = LoadOptions {
+            no_vision: true,
+            max_prefill_chunk: Some(4096),
+            ..Default::default()
+        };
+        opts.select(&mut cores, &mut cfg).unwrap();
+        assert_eq!(cores[0].allocations.len(), before);
+    }
+
+    #[test]
+    fn noop_storage_option_does_not_filter_contract_graphs_dropped_by_concurrency() {
+        let mut core = multimodal_core(true);
+        let function = core.functions.len();
+        let mut decode2 = core.execution.as_ref().unwrap().graphs.iter()
+            .find(|graph| graph.name == "decode1")
+            .unwrap()
+            .clone();
+        decode2.name = "decode2".into();
+        decode2.batch_capacity = 2;
+        core.execution.as_mut().unwrap().graphs.push(decode2);
+        core.graphs.push(Graph {
+            name: "decode2".into(),
+            flags: 0,
+            resource: "decode2.graph".into(),
+            node_count: 1,
+            edge_count: 0,
+            functions: vec![function],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            allocations: vec!["shared_w".into(), "decode_scratch".into()],
+        });
+        core.functions.push(Function {
+            id: function,
+            module: "decode2".into(),
+            symbol: "kern".into(),
+            parameter_sizes: vec![],
+            attributes: vec![],
+        });
+        core.modules.push(Module {
+            name: "decode2".into(),
+            file: "decode2.cubin".into(),
+            globals: vec![],
+        });
+        let mut cores = [core];
+        let mut cfg = multimodal_config();
+        cfg["model_contract"]["graphs"].as_array_mut().unwrap()
+            .push(serde_json::json!({"graph": "decode2"}));
+        LoadOptions {
+            max_concurrency: Some(1),
+            max_prefill_chunk: Some(16384),
+            ..Default::default()
+        }
+        .select(&mut cores, &mut cfg)
+        .unwrap();
+        assert!(!cores[0].execution.as_ref().unwrap().graphs.iter()
+            .any(|graph| graph.name == "decode2"));
+        assert!(cfg["model_contract"]["graphs"].as_array().unwrap().iter()
+            .any(|entry| entry["graph"] == "decode2"));
+    }
+
+    #[test]
+    fn max_prefill_chunk_rejects_zero_or_empty_prefill_catalog() {
+        let mut cores = [multimodal_core(true)];
+        let mut cfg = multimodal_config();
+        let err_zero = LoadOptions {
+            max_prefill_chunk: Some(0),
+            ..Default::default()
+        }
+        .select(&mut cores, &mut cfg)
+        .unwrap_err();
+        assert!(err_zero.to_string().contains("positive"));
+
+        let err_small = LoadOptions {
+            max_prefill_chunk: Some(512),
+            ..Default::default()
+        }
+        .select(&mut cores, &mut cfg)
+        .unwrap_err();
+        assert!(err_small.to_string().contains("lacks prefill graph"));
+    }
+
+    #[test]
+    fn max_prefill_chunk_rejects_a_chunk_below_the_bracketed_image_envelope() {
+        // A declared atomic image span of `span_max_tokens` requires prefill chunks of at least
+        // `span_max_tokens`. A 4096-token limit anchors the chunk at 2048.
+        let bracketed = |span_max_tokens: u64| {
+            let mut cfg = multimodal_config();
+            cfg["model_contract"]["vision"] = serde_json::json!({
+                "feature_slots": 1, "features_per_request": 4096, "max_images": 1,
+                "patches_per_feature": 9, "patch_capacities": [36864], "patch_features": 768,
+            });
+            cfg["model_contract"]["frontend"]["image_layout"] =
+                (crate::model::contract::ImageLayoutKind::Bracketed as i32).into();
+            cfg["model_contract"]["frontend"]["image_tokens"] = serde_json::json!({
+                "feature_token": 99,
+                "span": {"start_token": 100, "end_token": 101, "max_tokens": span_max_tokens,
+                         "interior_tokens": [], "unscoped_tokens": []},
+            });
+            cfg
+        };
+        let chunk = LoadOptions {
+            max_prefill_chunk: Some(4096),
+            ..Default::default()
+        };
+
+        let error = chunk
+            .select(&mut [multimodal_core(true)], &mut bracketed(2049))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("image span of 2049 tokens"), "{error}");
+
+        let zero_error = chunk
+            .select(&mut [multimodal_core(true)], &mut bracketed(0))
+            .unwrap_err()
+            .to_string();
+        assert!(zero_error.contains("positive max_tokens"), "{zero_error}");
+
+        let mut cfg = bracketed(2048);
+        chunk.select(&mut [multimodal_core(true)], &mut cfg).unwrap();
+        assert_eq!(cfg["prefill_chunk_size"], 2048);
+
+        // Dropping vision removes the span requirement.
+        let mut cfg = bracketed(2049);
+        LoadOptions {
+            no_vision: true,
+            ..chunk
+        }
+        .select(&mut [multimodal_core(true)], &mut cfg)
+        .unwrap();
+        assert_eq!(cfg["prefill_chunk_size"], 2048);
+    }
+
+    #[test]
+    fn row_broken_spans_require_room_for_every_row_delimiter() {
+        let contract = row_broken_fixture();
+        let mut cfg = multimodal_config();
+        cfg["model_contract"] = serde_json::to_value(contract).unwrap();
+        let options = LoadOptions {
+            max_prefill_chunk: Some(2048),
+            ..Default::default()
+        };
+        let error = options
+            .select(&mut [multimodal_core(true)], &mut cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("image span of 2070 tokens"), "{error}");
+        assert_eq!(cfg["prefill_chunk_size"], 16384);
+
+        let mut text = cfg.clone();
+        LoadOptions {
+            no_vision: true,
+            ..options.clone()
+        }
+        .select(&mut [multimodal_core(true)], &mut text)
+        .unwrap();
+        assert_eq!(text["prefill_chunk_size"], 2048);
+        LoadOptions {
+            max_prefill_chunk: Some(16384),
+            ..options.clone()
+        }
+        .select(&mut [multimodal_core(true)], &mut cfg)
+        .unwrap();
+        assert_eq!(cfg["prefill_chunk_size"], 16384);
+
+        cfg["model_contract"]["frontend"]["image_tokens"]["span"] = Value::Null;
+        options
+            .select(&mut [multimodal_core(true)], &mut cfg)
+            .unwrap();
+        assert_eq!(cfg["prefill_chunk_size"], 2048);
+    }
+
+    #[test]
+    fn strided_initialized_peer_exports_pin_raw_targets_even_when_local_storage_pins_the_owner() {
+        for (cluster_rank, single_rank_cluster, with_reader) in [
+            (None, false, true),
+            (Some(0), true, false),
+            (None, true, false),
+        ] {
+            let mut owner = multimodal_core(true);
+            owner.allocations.push(alloc("table", 0x7100_0000, Memory::Device));
+            owner.strided_initializers[0].fields.push(StridedField {
+                allocation: "table".into(),
+                destination_offset: 0,
+                destination_stride: 64,
+                source_offset: 128,
+                nbytes: 64,
+                inner_count: 1,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+            });
+            owner.execution.as_mut().unwrap().buffers.push(wire::Buffer {
+                name: "table".into(),
+                reference: Some(wire::Reference { allocation: "table".into(), offset: 0 }),
+                ..Default::default()
+            });
+            let mut peers = vec![wire::PeerMemory {
+                owner: 0,
+                address: 0x7100_0000,
+                nbytes: 4096,
+                readers: vec![0, 1],
+            }];
+            let mut ranks = vec![owner];
+            if with_reader {
+                let mut reader = multimodal_core(true);
+                reader.allocations.push(alloc("import", 0x7100_0000, Memory::Peer));
+                reader.graphs[0].allocations.push("import".into());
+                ranks.push(reader);
+            }
+            LoadOptions { cluster_rank, no_vision: true, ..Default::default() }
+                .select_with_topology(
+                    &mut ranks,
+                    &mut multimodal_config(),
+                    &[],
+                    Some(&mut peers),
+                    single_rank_cluster,
+                )
+                .unwrap();
+            assert!(ranks[0].allocations.iter().any(|a| a.name == "vision_w"));
+            if let Some(reader) = ranks.get(1) {
+                assert!(!reader.allocations.iter().any(|a| a.name == "vision_w"));
+            }
+        }
+    }
+
+    #[test]
+    fn initialized_peer_exports_pin_raw_targets_even_when_local_storage_pins_the_owner() {
+        for cluster_rank in [None, Some(0)] {
+            let mut owner = multimodal_core(true);
+            let mut table = alloc("table", 0x7100_0000, Memory::Device);
+            table.data_spans.push([0, 64]);
+            owner.allocations.push(table);
+            owner.execution.as_mut().unwrap().buffers.push(wire::Buffer {
+                name: "table".into(),
+                reference: Some(wire::Reference { allocation: "table".into(), offset: 0 }),
+                ..Default::default()
+            });
+            let mut peers = vec![wire::PeerMemory {
+                owner: 0,
+                address: 0x7100_0000,
+                nbytes: 4096,
+                readers: vec![0, 1],
+            }];
+            let mut ranks = vec![owner];
+            if cluster_rank.is_none() {
+                let mut reader = multimodal_core(true);
+                reader.allocations.push(alloc("import", 0x7100_0000, Memory::Peer));
+                reader.graphs[0].allocations.push("import".into());
+                ranks.push(reader);
+            }
+            LoadOptions { cluster_rank, no_vision: true, ..Default::default() }
+                .select_with_topology(
+                    &mut ranks,
+                    &mut multimodal_config(),
+                    &[],
+                    Some(&mut peers),
+                    cluster_rank.is_some(),
+                )
+                .unwrap();
+            assert!(ranks[0].allocations.iter().any(|a| a.name == "vision_w"));
+            if let Some(reader) = ranks.get(1) {
+                assert!(!reader.allocations.iter().any(|a| a.name == "vision_w"));
+            }
+        }
+    }
+
+    #[test]
+    fn multi_rank_peer_closure_retains_owner_device_allocation_when_peer_kept() {
+        let mut rank0 = multimodal_core(true);
+        let mut rank1 = multimodal_core(true);
+        // Rank 0 owns peer_owner_dev at 0x7000_0000 (not directly listed by rank 0's retained graphs),
+        // while rank 1's retained decode1 graph imports it as Memory::Peer at 0x7000_0000.
+        rank0
+            .allocations
+            .push(alloc("peer_owner_dev", 0x7000_0000, Memory::Device));
+        rank1
+            .allocations
+            .push(alloc("peer_import", 0x7000_0000, Memory::Peer));
+        rank1
+            .graphs
+            .iter_mut()
+            .find(|g| g.name == "decode1")
+            .unwrap()
+            .allocations
+            .push("peer_import".into());
+
+        let mut cores = [rank0, rank1];
+        let mut cfg = multimodal_config();
+        LoadOptions {
+            no_vision: true,
+            ..Default::default()
+        }
+        .select(&mut cores, &mut cfg)
+        .unwrap();
+
+        assert!(
+            cores[0]
+                .allocations
+                .iter()
+                .any(|a| a.name == "peer_owner_dev"),
+            "owner rank must keep device allocation imported by another rank"
+        );
+        assert!(
+            !cores[0].allocations.iter().any(|a| a.name == "vision_w"),
+            "pruned vision_w should still be dropped"
+        );
+    }
+
+    #[test]
+    fn no_vision_and_intermediate_max_prefill_chunk_round_trip_prepared_contract_and_catalog() {
+        selected_multimodal_config(false);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn no_vision_bootstraps_a_video_capable_core_as_text_only() {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let (mut cfg, manifest) = selected_multimodal_config(true);
+        assert!(cfg["frontend"].get("video").is_none());
+        assert!(cfg["frontend"].get("image_placeholder_token_id").is_none());
+
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let directory = std::env::temp_dir().join(format!("flare-no-vision-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            json!({"path": path, "sha256": format!("{:x}", Sha256::digest(bytes))})
+        };
+        cfg["sampling_defaults"] = json!(crate::model::SamplingParameters::default());
+        cfg["assets"] = json!({
+            "tokenizer": asset("tokenizer.json", tokenizer.to_string(false).unwrap().as_bytes()),
+            "chat_template": asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}"),
+        });
+        let loaded = crate::server::Bootstrap::load(&cfg.to_string(), &manifest);
+        std::fs::remove_dir_all(directory).unwrap();
+        let loaded = loaded.unwrap();
+        assert!(loaded.images.is_none());
+        assert!(!loaded.model.contract.vision.enabled());
+        assert!(loaded.model.contract.frontend.image_tokens.is_none());
+    }
+
+    fn selected_multimodal_config(video: bool) -> (Value, crate::execution::ExecutionManifest) {
+        // Scored prefill anchoring is covered by
+        // max_prefill_chunk_anchors_to_a_capacity_shared_by_prefill_and_scored_prefill; the base
+        // test contract has no prompt logprob bindings, so this round trip uses general prefill.
+        let core = multimodal_core(true);
+
+        // Build a real PreparedContract JSON using serde_json::to_value so every field matches production schema.
+        let mut contract = crate::model::testing::metadata();
+        contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: 16,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![64],
+            patch_features: 0,
+        };
+        contract.frontend.image_preparation = Some(crate::model::contract::ImagePreparationKind::Qwen);
+        contract.frontend.image_layout = Some(crate::model::contract::ImageLayoutKind::Qwen);
+        contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
+            feature_token: 99,
+            video_feature_token: video.then_some(100),
+            span: None,
+        });
+        let orig_graphs = contract.graphs.clone();
+        contract.graphs = core
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .map(|g| {
+                let op = match g.kind.as_str() {
+                    "init" => crate::model::contract::GraphOperation::Init,
+                    "restore" => crate::model::contract::GraphOperation::Restore,
+                    "snapshot" => crate::model::contract::GraphOperation::Snapshot,
+                    "resume" => crate::model::contract::GraphOperation::Resume,
+                    "decode" => crate::model::contract::GraphOperation::Decode,
+                    "prefill" => crate::model::contract::GraphOperation::Prefill,
+                    "terminal_prefill" => crate::model::contract::GraphOperation::TerminalPrefill,
+                    "scored_prefill" => crate::model::contract::GraphOperation::ScoredPrefill,
+                    "mixed" => crate::model::contract::GraphOperation::Mixed,
+                    "speculative" => crate::model::contract::GraphOperation::Speculative,
+                    "vision" => crate::model::contract::GraphOperation::Vision,
+                    other => panic!("unexpected graph kind {other}"),
+                };
+                let mut gc = orig_graphs
+                    .iter()
+                    .find(|cand| cand.kind == op)
+                    .unwrap_or(&orig_graphs[0])
+                    .clone();
+                gc.graph = g.name.clone();
+                gc.kind = op;
+                gc
+            })
+            .collect();
+
+        let mut cfg = serde_json::json!({
+            "page_tokens": 128,
+            "pages": 64,
+            "snapshots": 4,
+            "max_sequence_tokens": 32768,
+            "prefill_chunk_size": 16384,
+            "identity": "11".repeat(32),
+            "model_id": "mm-test",
+            "frontend": {
+                "tokenizer": {}, "eos_token_ids": [1],
+                "image": {"qwen": {
+                    "min_pixels": 4096, "max_pixels": 65536, "position_side": 48,
+                    "image_token_id": 99, "video_token_id": 100
+                }},
+                "image_placeholder_token_id": 99
+            },
+            "model_contract": serde_json::to_value(&contract).unwrap(),
+        });
+        if video {
+            cfg["frontend"]["video"] = serde_json::json!({
+                "temporal_patch_size": 2, "chunk_frames": 2, "fps": 2.0,
+                "min_frames": 4, "max_frames": 768, "min_pixels": 4096,
+                "max_pixels": 65536, "framing": 2
+            });
+        }
+
+        let mut cores = [core];
+        // The 6144-token limit falls between the 2048 and 16384 general prefill graphs, so the chunk
+        // anchors at 2048.
+        LoadOptions {
+            no_vision: true,
+            max_prefill_chunk: Some(6144),
+            ..Default::default()
+        }
+        .select(&mut cores, &mut cfg)
+        .unwrap();
+
+        assert_eq!(cfg["prefill_chunk_size"], 2048);
+        let retained_names: HashSet<&str> = cores[0].graphs.iter().map(|g| g.name.as_str()).collect();
+        assert!(!retained_names.contains("prefill_16384"));
+        assert!(!retained_names.contains("vision_64"));
+        assert!(retained_names.contains("prefill_2048"));
+
+        // Deserializing cfg["model_contract"] into real PreparedContract and validating it
+        // through both PreparedContract::validate and model::catalog::validate must succeed!
+        let parsed: crate::model::PreparedContract =
+            serde_json::from_value(cfg["model_contract"].clone()).unwrap();
+        assert!(!parsed.vision.enabled());
+        assert!(parsed.frontend.image_preparation.is_none());
+        assert!(parsed.frontend.image_layout.is_none());
+        assert!(parsed.frontend.image_tokens.is_none());
+        assert!(parsed.graphs.iter().all(|g| retained_names.contains(g.graph.as_str())));
+
+        let execution = cores[0].execution.as_ref().unwrap();
+        let model_cfg = crate::model::ModelConfig {
+            completion_token_capacity: crate::execution::resolve_completion_token_capacity(
+                execution.completion_token_capacity,
+            ),
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 32768,
+            contract: parsed.clone(),
+            identity: [1; 32],
+            model_id: "mm-test".into(),
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: execution.max_active as usize,
+                max_active: execution.max_active as usize,
+                max_sequence_tokens: 32768,
+                prefill_chunk_size: cfg["prefill_chunk_size"].as_u64().unwrap() as usize,
+                pages: 64,
+                snapshots: 4,
+            },
+            eos_token_ids: vec![1],
+            sampling_ranges: Default::default(),
+            sampling_defaults: crate::model::SamplingParameters::default(),
+            max_new_tokens: 256,
+            speculative_widths: Vec::new(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 0,
+            decode_weight_bytes: 0,
+            device_pages: None,
+        };
+        let mut base_cfg = model_cfg.clone();
+        base_cfg.contract = crate::model::testing::metadata();
+        let mut manifest = crate::model::testing::manifest(&base_cfg);
+        let base_graphs = manifest.graphs.clone();
+        manifest.max_active = execution.max_active as usize;
+        manifest.graphs = execution
+            .graphs
+            .iter()
+            .enumerate()
+            .map(|(idx, g)| {
+                let kind = crate::execution::GraphKind::try_from(g.kind.as_str()).unwrap();
+                let input_bindings = base_graphs
+                    .iter()
+                    .find(|bg| bg.kind == kind)
+                    .unwrap_or(&base_graphs[0])
+                    .input_bindings
+                    .clone();
+                crate::execution::GraphDescriptor {
+                    confidence_width: g.confidence_width as usize,
+                    draft_tokens: g.draft_tokens.unwrap_or(0) as usize,
+                    name: g.name.clone(),
+                    kind,
+                    sampling_mode: crate::execution::SamplingMode::try_from(
+                        g.sampling_mode.as_str(),
+                    )
+                    .unwrap(),
+                    handle: idx + 1,
+                    batch_capacity: g.batch_capacity as usize,
+                    token_capacity: g.token_capacity as usize,
+                    packed_token_capacity: g.packed_token_capacity as usize,
+                    prefill_capacity: g.prefill_capacity as usize,
+                    estimated_duration_ns: 0,
+                    input_bindings,
+                    tuned_bindings: vec![],
+                    output_bindings: vec![],
+                    grammar_delivery: g.grammar_delivery,
+                }
+            })
+            .collect();
+        parsed.validate(&manifest).unwrap();
+        crate::model::catalog::validate(&model_cfg, &manifest).unwrap();
+        (cfg, manifest)
+    }
+
+    #[test]
+    fn single_concurrency_with_batch2_terminal_prefill_and_max_prefill_chunk_succeeds() {
+        let mut core = multimodal_core(true);
+        core.graphs.push(Graph {
+            name: "term_b2_8192".into(),
+            flags: 0,
+            resource: "term_b2_8192.graph".into(),
+            node_count: 1,
+            edge_count: 0,
+            functions: vec![0],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            allocations: vec!["shared_w".into(), "prefill_large".into()],
+        });
+        core.execution
+            .as_mut()
+            .unwrap()
+            .graphs
+            .push(wire::ExecutionGraph {
+                name: "term_b2_8192".into(),
+                kind: "terminal_prefill".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: 2,
+                token_capacity: 4096,
+                packed_token_capacity: 8192,
+                speculation_enabled: Some(false),
+                ..Default::default()
+            });
+        core.execution.as_mut().unwrap().max_active = 2;
+        let mut cores = [core];
+        let mut cfg = multimodal_config();
+        // max_concurrency=1 drops batch=2 terminal_prefill BEFORE max_prefill_chunk runs,
+        // so max_prefill_chunk=2048 must NOT falsely reject missing terminal_prefill.
+        LoadOptions {
+            max_concurrency: Some(1),
+            max_prefill_chunk: Some(2048),
+            ..Default::default()
+        }
+        .select(&mut cores, &mut cfg)
+        .unwrap();
+        assert_eq!(cfg["prefill_chunk_size"], 2048);
+        assert!(cores[0].graphs.iter().any(|g| g.name == "prefill_2048"));
+        assert!(!cores[0].graphs.iter().any(|g| g.name == "term_b2_8192"));
+    }
+
+    #[test]
+    fn roce_counters_and_legacy_peer_memory_and_initialized_peer_owner_fail_closed() {
+        // 1. RoCE counters Device allocation is pinned even if not listed in retained graph allocations.
+        let mut core = multimodal_core(true);
+        core.allocations
+            .push(alloc("roce_counters", 0x8000_0000, Memory::Device));
+        let mut cores = [core];
+        let mut cfg = multimodal_config();
+        let roce_addrs = vec![vec![0x8000_0000]];
+        LoadOptions {
+            no_vision: true,
+            ..Default::default()
+        }
+        .select_with_topology(&mut cores, &mut cfg, &roce_addrs, None, false)
+        .unwrap();
+        assert!(cores[0].allocations.iter().any(|a| a.name == "roce_counters"));
+        assert!(!cores[0].allocations.iter().any(|a| a.name == "vision_w"));
+
+        // 2. Legacy core (no reachability metadata) NEVER silently filters peer_memory.
+        let mut legacy = [multimodal_core(false)];
+        let mut legacy_cfg = multimodal_config();
+        let mut peers = vec![wire::PeerMemory {
+            owner: 0,
+            address: 0xDEAD_BEEF,
+            nbytes: 4096,
+            readers: vec![0],
+        }];
+        LoadOptions {
+            no_vision: true,
+            ..Default::default()
+        }
+        .select_with_topology(&mut legacy, &mut legacy_cfg, &[], Some(&mut peers), false)
+        .unwrap();
+        assert_eq!(peers.len(), 1, "legacy core must preserve peer_memory for fail-closed validation");
+
+        // 3. Multi-rank peer closure fails closed on owner when peer-only owner alloc has initialized data_spans.
+        let mut rank0 = multimodal_core(true);
+        let mut rank1 = multimodal_core(true);
+        let mut init_owner = alloc("peer_init_table", 0x7100_0000, Memory::Device);
+        init_owner.data_spans.push([0, 64]);
+        rank0.allocations.push(init_owner);
+        rank1.allocations.push(alloc("peer_import", 0x7100_0000, Memory::Peer));
+        rank1
+            .graphs
+            .iter_mut()
+            .find(|g| g.name == "decode1")
+            .unwrap()
+            .allocations
+            .push("peer_import".into());
+        let mut pair = [rank0, rank1];
+        let mut pair_cfg = multimodal_config();
+        LoadOptions {
+            no_vision: true,
+            ..Default::default()
+        }
+        .select_with_topology(&mut pair, &mut pair_cfg, &[], None, false)
+        .unwrap();
+        assert!(pair[0].allocations.iter().any(|a| a.name == "peer_init_table"));
+        assert!(pair[0].allocations.iter().any(|a| a.name == "vision_w"), "owner with initialized peer-only table fails closed");
+
+        // 4. Normal load with neither --no-vision nor --max-prefill-chunk (0 graphs dropped)
+        // skips prune_allocations completely and retains unattributed explicit roots.
+        let mut normal = multimodal_core(true);
+        normal.allocations.push(alloc("explicit_root", 0x8500_0000, Memory::Device));
+        let mut normal_cores = [normal];
+        let mut normal_cfg = multimodal_config();
+        LoadOptions::default()
+            .select(&mut normal_cores, &mut normal_cfg)
+            .unwrap();
+        assert!(normal_cores[0].allocations.iter().any(|a| a.name == "explicit_root"));
+    }
+}
 
 #[cfg(test)]
 mod codec_configuration_tests {

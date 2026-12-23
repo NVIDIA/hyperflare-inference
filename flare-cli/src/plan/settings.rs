@@ -131,6 +131,8 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
             "default",
         ),
         ("max_concurrency", args.max_concurrency.is_some(), "auto"),
+        ("no_vision", false, "default"),
+        ("max_prefill_chunk", false, "core"),
         (
             "memory_limit",
             args.server.config_memory_limit.is_some(),

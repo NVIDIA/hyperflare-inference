@@ -183,7 +183,7 @@ closure without reading other ranks' payloads. Roles (`PayloadUse`) attach to
 authenticated uses rather than content identity, so identical bytes shared
 across roles grant no extra authority.
 
-Two rank-body mechanisms support mixed residency and slab sharing:
+Rank bodies describe storage initialization, graph dependencies, and external data:
 
 - `StridedInitializer` scatters 2D or 3D (`inner_count`, `inner_source_stride`,
   `inner_destination_stride`) fixed-stride per-record fields from a `Weights` or
@@ -197,7 +197,13 @@ Two rank-body mechanisms support mixed residency and slab sharing:
   records optional per-launch `reserve_sms` (cooperative kernels only) and
   `min_compute_sms` fields (`0` meaning unspecified on legacy cores), all
   validated against the active Green Context compute partition or physical
-  device SM count.
+  device SM count. `Graph` also records optional per-graph reachability
+  (`allocations`): the names of every allocation the graph can reach, computed
+  at export ([graph reachability](runtime-core-design.md)). Both rank schema
+  validation and runtime format validation reject empty names and names absent
+  from the rank's allocation table. An empty list cannot distinguish a graph
+  without allocation references from a core exported without this field. Either
+  case disables pruning if the graph is retained.
 - `ExternalExtentTable` binds an `Execution.async_transfers` channel name to a
   `Weights`-role directory payload and ordered `Weights`-role segment slices.
   Each directory entry is 24 little-endian bytes (`segment_index: u32`,
@@ -257,7 +263,7 @@ the selected deployment's complete payload closure.
 
 ## Authentication and conversion
 
-Payload identity hashes exact stored payload bytes only—excluding safetensors
+Payload identity hashes exact stored payload bytes, excluding safetensors
 headers, tensor names, and filenames. Repacking or renaming without altering
 payload bytes is keyless; changing payload partitioning, bytes, or signed
 execution bindings requires a publisher signature. Packing and unpacking
@@ -293,7 +299,7 @@ consumed via subrange slices). Executable authentication is always mandatory.
 
 Recipes declare semantic weight owners and groups while Heliopause resolves
 them against retained capture storage. Stable owner bytes depend only on
-checkpoint bytes, declared packing, and TP partition—excluding pointers, tensor
+checkpoint bytes, declared packing, and TP partition, excluding pointers, tensor
 maps, counters, warmup residue, capacity padding, and tuning-dependent layouts.
 Export never requantizes to force cross-TP sharing.
 
@@ -303,7 +309,7 @@ boundaries. Tuning-dependent layouts occupy separate groups. Extraction records
 exact occupied byte intervals (strided holes do not confer ownership; aliases
 deduplicate deterministically to one stored copy) and accounts for every
 retained live byte as stable weight, tuned weight, initial state, or explicit
-zero/disposable storage—unclassified live bytes go to initial state and are
+zero/disposable storage. Unclassified live bytes go to initial state and are
 never dropped.
 
 Zero-block elision operates on fixed 64 KiB blocks relative to stable owner
@@ -482,12 +488,26 @@ triggering downloads.
 Loading resolves selected signed rank metadata, validates allocations and
 initializers, preflights open-file limits, pins all required file handles, and
 streams `Device` payload slices through runtime-sized process-wide bounded
-pinned staging (`16–128 MiB` total across ranks, scaled down under low
+pinned staging (`16 to 128 MiB` total across ranks, scaled down under low
 available host memory) while reading 4 KiB-aligned `MappedHost` spans directly
 into mapped host allocations (with per-worker aligned bounce buffers for
 unaligned edges and strided initializers). Format dispatch is explicit:
 `FORMAT_VERSION` 2 for payload cores and `ProtectedIndex` versions 4 and 6 for
 legacy cores.
+
+Graph selection runs on the signed rank metadata before any GPU allocation.
+When `--no-vision` or `--max-prefill-chunk` drops a graph and every retained
+graph on every rank carries `Graph.allocations`, loading omits the device
+allocations that no retained graph reaches, together with their initial data and
+the `peer_memory` entries of pruned owners; the always-kept allocation
+classes are specified under graph reachability and allocation pruning in
+[runtime-core-design.md](runtime-core-design.md). Cores whose graphs carry no
+reachability metadata load every allocation. If deployment sizing or loading
+encounters an unresolved `Graph.allocations` name during pruning, it keeps
+all allocations on that rank and preserves the backing storage of its peer
+imports. This retention rule does not bypass validation. Pruning changes only
+which allocations are created; signatures, payload identities, and captured
+graphs are verified and replayed unchanged.
 
 Legacy cache entries use container-digest companion keys under `blobs/legacy/`
 hardlinked as direct siblings of the legacy primary (never moved into

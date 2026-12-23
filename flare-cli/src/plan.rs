@@ -158,7 +158,7 @@ fn resolve(
     if args.verify_weights {
         core.verify_stored_data()?;
     }
-    let profile = core.serving_profile()?;
+    let profile = core.serving_profile(&selection.options)?;
     let contract = profile.contract;
     let names: Vec<_> = std::iter::once(contract.model_id.as_str())
         .chain(contract.served_names.iter().map(String::as_str))
@@ -316,7 +316,7 @@ fn resolve(
         visible_gpu_count: selection.devices.len(),
         prefix_cache: PrefixCache::from(&options),
         effective_sleep_level: idle.map(|_| sleep_level.resolve(default_level).as_u8()),
-        prefill_chunk_tokens: contract.prefill_chunk_size,
+        prefill_chunk_tokens: profile.prefill_chunk_tokens(),
         embedding_table_storage: args.embedding_table_storage.map_or("auto", |v| v.as_str()),
         requested_mtp_draft_tokens: options.mtp_draft_tokens,
         model: contract.model_id.clone(),
@@ -363,6 +363,10 @@ mod tests {
         contract.max_active = Some(active);
         contract.max_sequence_tokens = 32768;
         contract.page_tokens = 64;
+        let rank = &mut deployment.ranks[0].body;
+        let (graphs, execution) = crate::hub::tests::text_serving_catalog(active, None);
+        rank.graphs = graphs;
+        rank.execution = Some(execution);
         for (name, capacity, maximum, address) in [
             ("state", wire::Capacity::StateRows, 5, 0x100000000),
             ("kv", wire::Capacity::KvPages, 8192, 0x200000000),
@@ -556,6 +560,47 @@ mod tests {
     }
 
     #[test]
+    fn preview_checks_kv_limit_against_the_selected_prefill_chunk() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (core, profile, _, _) =
+            crate::hub::tests::publish_fixture(dir, "text", "sm120", "org/test", |req| {
+                let deployment = &mut req.deployments[0];
+                configure_caches(deployment, 1);
+                deployment.body.contract.as_mut().unwrap().prefill_chunk_size = 512;
+                let rank = &mut deployment.ranks[0].body;
+                for tokens in [128, 512] {
+                    let name = format!("prefill{tokens}");
+                    rank.graphs.push(flare_helios::core::schema::wire::Graph {
+                        name: name.clone(),
+                        node_count: 1,
+                        ..Default::default()
+                    });
+                    rank.execution.as_mut().unwrap().graphs.push(wire::ExecutionGraph {
+                        name,
+                        kind: "prefill".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 1,
+                        token_capacity: tokens,
+                        ..Default::default()
+                    });
+                }
+            });
+        let config = Configuration::default();
+        let preview = |flags: &[&str]| {
+            plan(
+                arguments(dir, &core, &profile, &config, flags),
+                &config,
+                vec![device([12, 0], false)],
+            )
+        };
+        assert!(preview(&["--kv-cache-limit", "128"]).is_err());
+        let report = preview(&["--kv-cache-limit", "128", "--max-prefill-chunk", "256"]).unwrap();
+        assert_eq!(report.prefill_chunk_tokens, 128);
+        assert_eq!(report.setting_sources["max_prefill_chunk"], "cli");
+    }
+
+    #[test]
     fn preview_rejects_a_signed_text_core_without_cache_allocations() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -589,6 +634,9 @@ mod tests {
                 let rank = &single.ranks[0];
                 let mut rank_body = rank.body.clone();
                 rank_body.deployment_id = body.deployment_id.clone();
+                let (graphs, execution) = crate::hub::tests::text_serving_catalog(4, None);
+                rank_body.graphs = graphs;
+                rank_body.execution = Some(execution);
                 let mut payloads = rank.payloads.clone();
                 payloads[0].relative = "weights/batch.safetensors".into();
                 request.deployments.push(PublishDeployment {

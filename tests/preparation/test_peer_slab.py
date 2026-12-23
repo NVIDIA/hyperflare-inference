@@ -396,6 +396,26 @@ def test_peer_slab_forwards_subgroup_ranks_to_ipc_export(monkeypatch):
         assert ps_raw._trace.close_calls == [0x77_0000]
 
 
+def test_peer_slab_export_rejects_pointers_without_an_active_allocation():
+    ps = _fake_peer_storage(rank=0, world=1)
+    with PeerSlab(ps, capacity_bytes=1024, fallback=True) as slab:
+        exports_after_init = list(ps._trace.export_calls)
+        # Before any carve the slab base is not a suballocation; exporting it must not leak the
+        # backing slab's whole VMM handle.
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            slab.cudaIpcGetMemHandleBytes(slab.device_ptr)
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            slab.cudaIpcGetMemHandleBytes(slab.device_ptr + 4096)
+        fb_ptr = slab.cudaMalloc(4096)
+        slab.cudaIpcGetMemHandleBytes(fb_ptr)
+        assert ps._trace.export_calls == [*exports_after_init, fb_ptr]
+        # A freed fallback allocation no longer exports.
+        slab.cudaFree(fb_ptr)
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            slab.cudaIpcGetMemHandleBytes(fb_ptr)
+        assert ps._trace.export_calls == [*exports_after_init, fb_ptr]
+
+
 def test_peer_slab_slice_guards_double_allocation_and_closed_parent():
     ps = _fake_peer_storage(rank=0, world=1)
     with PeerSlab(ps, capacity_bytes=1024) as slab:
@@ -626,3 +646,31 @@ def test_peer_slab_closed_handle_guard_recycled_va_and_unique_slab_ids():
             h2 = slab2.cudaIpcGetMemHandleBytes(slab2.suballocate(64).device_ptr)
             with pytest.raises(ValueError, match="PeerSlab handle mismatch"):
                 slab3.cudaIpcOpenMemHandleBytes(h2)
+
+
+def test_peer_slab_rejects_ipc_export_after_free_and_allows_reallocate():
+    ps = _fake_peer_storage(rank=0, world=1)
+    with PeerSlab(ps, capacity_bytes=512) as slab:
+        sl = slab.suballocate(128)
+        h_live = slab.cudaIpcGetMemHandleBytes(sl.device_ptr)
+        assert slab.cudaIpcOpenMemHandleBytes(h_live) == sl.device_ptr
+
+        slab.cudaFree(sl.device_ptr)
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            slab.cudaIpcGetMemHandleBytes(sl.device_ptr)
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            sl.cudaIpcGetMemHandleBytes(sl.device_ptr)
+
+        # Re-allocating through the slice restores active IPC export eligibility.
+        assert sl.cudaMalloc(64) == sl.device_ptr
+        assert slab.cudaIpcGetMemHandleBytes(sl.device_ptr) == h_live
+        sl.cudaFree(sl.device_ptr)
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            slab.cudaIpcGetMemHandleBytes(sl.device_ptr)
+
+        # Parent cudaMalloc export also rejects after cudaFree.
+        ptr = slab.cudaMalloc(64)
+        assert slab.cudaIpcOpenMemHandleBytes(slab.cudaIpcGetMemHandleBytes(ptr)) == ptr
+        slab.cudaFree(ptr)
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            slab.cudaIpcGetMemHandleBytes(ptr)

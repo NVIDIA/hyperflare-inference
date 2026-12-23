@@ -905,8 +905,10 @@ fn placement_min_per_gpu_bytes(
     load_options: &flare_helios::runtime_core::LoadOptions,
     memory_class: flare_helios::runtime_core::DeviceMemoryClass,
     host_snap: flare_helios::runtime_core::MemorySnapshot,
-    fallback_fixed_bytes: u64,
 ) -> Result<u64, Box<dyn std::error::Error>> {
+    if let Some(reason) = &caps.option_incompatibility {
+        return Err(format!("{}: {reason}", caps.deployment_id).into());
+    }
     // Match `DeploymentCapabilities::check_feasibility`: when `--max-concurrency` is omitted,
     // the loader fits automatic concurrency progressively against live memory, so placement
     // requires only the single-request footprint unless the operator requested an explicit
@@ -925,7 +927,7 @@ fn placement_min_per_gpu_bytes(
         .fold(0u64, |acc, r| acc.saturating_add(r.fixed_mapped_host_bytes));
     caps.ranks
         .iter()
-        .try_fold(fallback_fixed_bytes, |acc, rank| {
+        .try_fold(0u64, |acc, rank| {
             caps.min_rank_device_bytes(
                 rank,
                 &placement_options,
@@ -949,7 +951,6 @@ fn select_core_gpus(
     let local_ranks = if is_cluster { 1 } else { needs.len() };
     let candidate = if !is_cluster && !needs.is_empty() {
         let load_options = args.load_options();
-        let fallback_fixed_bytes = needs.iter().map(|n| n.device_bytes).max().unwrap_or(0);
         let (resident, min_per_gpu_bytes) = match caps {
             Some(caps) => {
                 let memory_class = probed_topology.map_or(
@@ -970,12 +971,11 @@ fn select_core_gpus(
                     &load_options,
                     memory_class,
                     host_snap,
-                    fallback_fixed_bytes,
                 )?;
                 let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
                 (is_resident, min_bytes)
             }
-            None => (true, fallback_fixed_bytes),
+            None => (true, needs.iter().map(|n| n.device_bytes).max().unwrap_or(0)),
         };
         Some(flare_helios::runtime_core::policy::DeploymentCandidate {
             id: caps.map_or("default", |c| c.deployment_id.as_str()).to_owned(),
@@ -1007,7 +1007,7 @@ fn configure_core_devices(
         let caps = if is_cluster {
             None
         } else {
-            core.deployment_capabilities()?
+            core.deployment_capabilities_with_options(Some(&args.load_options()))?
         };
         args.serving.gpus =
             select_core_gpus(args, &needs, is_cluster, caps.as_ref(), probed_topology)?.gpus;
@@ -1980,6 +1980,9 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            option_incompatibility: None,
+            speculation_enabled: None,
+            selected_prefill_chunk: None,
             ranks: vec![RankMemoryProfile {
                 rank: 0,
                 fixed_device_bytes: 54 * gib,
@@ -2027,7 +2030,6 @@ mod tests {
             &auto_opts,
             DeviceMemoryClass::UnifiedDedicated,
             host,
-            54 * gib,
         )
         .unwrap();
         assert!(auto_min < 60 * gib, "auto_min={auto_min}");
@@ -2061,7 +2063,6 @@ mod tests {
             &explicit_opts,
             DeviceMemoryClass::UnifiedDedicated,
             host,
-            54 * gib,
         )
         .unwrap();
         assert!(explicit_min > 60 * gib, "explicit_min={explicit_min}");
@@ -2103,7 +2104,6 @@ mod tests {
             &bad_tokens_opts,
             DeviceMemoryClass::UnifiedDedicated,
             host,
-            54 * gib,
         )
         .unwrap_err()
         .to_string();
@@ -2121,7 +2121,6 @@ mod tests {
             &bad_ctx_opts,
             DeviceMemoryClass::UnifiedDedicated,
             host,
-            54 * gib,
         )
         .unwrap_err()
         .to_string();

@@ -44,6 +44,15 @@ prefill extents, prepared page/snapshot capacities, selected concurrency,
 speculative widths, and serving defaults. Load-time selection may narrow
 concurrency and speculative width, ignores any `COPY_DRAFT` graphs, and packs
 inactive sentinels into bound `COPY_TOKEN_*` or `COPY_GRAMMAR_*` inputs.
+Under `--no-vision`, the loaded contract replaces `vision` with the disabled
+capability, strips frontend image settings and image token ids, and removes
+dropped vision graphs from `graphs`; text prefill graphs binding an
+`ImageFeatureIndex` input then receive `-1` at every token position (requests
+carrying image spans or non-negative vision indices are rejected). Under
+`--max-prefill-chunk`, `prefill_chunk_size` becomes the largest batch-1 general
+prefill capacity not above the limit that a batch-1 scored prefill graph also
+covers when the core captures scored prefill, and graphs exceeding it are
+removed.
 Physical cache capacities replace preparation counts after graph load. Core
 defaults fill missing settings while explicit startup options win. Optional
 preparation metadata and weight catalogs do not affect serving even when absent

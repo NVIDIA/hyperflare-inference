@@ -333,12 +333,14 @@ class PeerSlabSlice(_CudaRuntimeBridge):
         if size > self.nbytes:
             raise MemoryError(f"requested {size} bytes exceeds PeerSlabSlice size {self.nbytes}")
         self._allocated = True
+        self.slab._freed_suballocs.discard(self.device_ptr)
         return self.device_ptr
 
     def cudaFree(self, pointer: int) -> None:
         if int(pointer) != self.device_ptr:
             raise KeyError(f"pointer {int(pointer):#x} does not belong to this PeerSlabSlice")
         self._allocated = False
+        self.slab._freed_suballocs.add(self.device_ptr)
 
     def cudaIpcGetMemHandleBytes(self, pointer: int, *, ranks=None) -> bytes:
         if self.slab._closed:
@@ -468,6 +470,7 @@ class PeerSlab(_CudaRuntimeBridge):
         self._opened_suballocs: dict[int, int] = {}
         self._fallback_ptrs: set[int] = set()
         self._fallback_remote_ptrs: dict[int, int] = {}
+        self._freed_suballocs: set[int] = set()
         self._closed = False
 
     def _export_peer_handle(self, ptr: int, *, ranks=None) -> bytes:
@@ -587,6 +590,7 @@ class PeerSlab(_CudaRuntimeBridge):
         ptr = int(pointer)
         if ptr in self._suballocs:
             self._suballocs[ptr]._allocated = False
+            self._freed_suballocs.add(ptr)
             return
         if ptr in self._fallback_ptrs:
             self._fallback_ptrs.remove(ptr)
@@ -600,6 +604,8 @@ class PeerSlab(_CudaRuntimeBridge):
         ptr = int(pointer)
         sl = self._suballocs.get(ptr)
         if sl is not None:
+            if ptr in self._freed_suballocs:
+                raise KeyError(f"pointer {ptr:#x} does not belong to an active PeerSlab allocation")
             return _PEER_SLAB_HANDLE_STRUCT.pack(
                 _PEER_SLAB_HANDLE_MAGIC,
                 self._slab_id,
@@ -607,7 +613,11 @@ class PeerSlab(_CudaRuntimeBridge):
                 sl.byte_offset,
                 sl.nbytes,
             )
-        return self._export_peer_handle(ptr, ranks=ranks)
+        # Only overflow fallback allocations own a whole VMM handle. Exporting any other pointer,
+        # including the backing slab base, would hand peers a mapping of the entire live slab.
+        if ptr in self._fallback_ptrs:
+            return self._export_peer_handle(ptr, ranks=ranks)
+        raise KeyError(f"pointer {ptr:#x} does not belong to an active PeerSlab allocation")
 
     def cudaIpcOpenMemHandleBytes(self, data: bytes) -> int:
         if self._closed:
