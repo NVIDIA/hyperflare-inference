@@ -48,6 +48,7 @@ fit your machine.
 To prepare a core from a checkpoint, follow [model preparation](docs/model-preparation.md)
 and the official model recipes in
 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
+To build the `flare` command on Ubuntu, see [building from source](docs/building.md).
 For native Windows development and serving prebuilt model cores, follow
 [Windows serving](docs/windows.md#build-and-test-on-windows).
 See the [CLI guide](docs/cli-design.md) for configuration, the

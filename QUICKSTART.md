@@ -17,8 +17,8 @@ For Docker, see [the serving container](docs/packaging-and-release.md#serving-co
 
 1. Download Flare for your CPU architecture from a
    [binary release](docs/packaging-and-release.md#binary-releases), extract the
-   archive, and put its `flare` executable on your `PATH`. Alternatively, install a
-   [Debian package](docs/packaging-and-release.md#debian-package). Check the installation:
+   archive, and put its `flare` executable on your `PATH`. Alternatively, build and
+   install a [Debian package](docs/packaging-and-release.md#debian-package). Check the installation:
 
    ```sh
    flare --version
