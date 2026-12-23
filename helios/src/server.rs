@@ -2320,6 +2320,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
+    let protocol = protocol::Protocol::from_path(request.uri().path());
     if let Some(key) = &state.api_key {
         let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
         let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
