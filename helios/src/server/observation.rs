@@ -53,6 +53,10 @@ impl ObservationOptions {
         })
     }
 
+    pub fn writes_finish(&self) -> bool {
+        self.token_ids || self.timestamps
+    }
+
     pub fn finish(
         &self,
         response: &mut Value,

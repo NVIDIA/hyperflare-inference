@@ -253,7 +253,7 @@ mod tests {
             frames.extend(encoder.apply(0, events).unwrap());
 
             let responses = if streaming {
-                frames.into_iter().map(|frame| frame.data).collect()
+                frames.into_iter().map(|frame| frame.data.to_value()).collect()
             } else {
                 vec![encoder.response()]
             };
@@ -337,8 +337,8 @@ mod tests {
             let mut streamed = Vec::new();
             for token in 0..4 {
                 for frame in encoder.apply(0, decoder.push_logprob(value(token)).unwrap()).unwrap() {
-                    if frame.data["type"] == "response.output_text.delta" {
-                        streamed.extend(frame.data["logprobs"].as_array().unwrap().iter().cloned());
+                    if frame.data.to_value()["type"] == "response.output_text.delta" {
+                        streamed.extend(frame.data.to_value()["logprobs"].as_array().unwrap().iter().cloned());
                     }
                 }
             }
@@ -379,8 +379,8 @@ mod tests {
                     decoder.push_logprob(value(token)).unwrap()
                 };
                 for frame in encoder.apply(0, events).unwrap() {
-                    if frame.data["type"] == "response.output_text.delta" {
-                        streamed.extend(frame.data["logprobs"].as_array().unwrap().iter().cloned());
+                    if frame.data.to_value()["type"] == "response.output_text.delta" {
+                        streamed.extend(frame.data.to_value()["logprobs"].as_array().unwrap().iter().cloned());
                     }
                 }
             }
@@ -394,8 +394,8 @@ mod tests {
                 .apply(0, decoder.finish(Termination::Eos).unwrap())
                 .unwrap()
             {
-                if frame.data["type"] == "response.output_text.delta" {
-                    streamed.extend(frame.data["logprobs"].as_array().unwrap().iter().cloned());
+                if frame.data.to_value()["type"] == "response.output_text.delta" {
+                    streamed.extend(frame.data.to_value()["logprobs"].as_array().unwrap().iter().cloned());
                 }
             }
             encoder.finish(0, Termination::Eos, 6, 0, None).unwrap();
@@ -484,8 +484,8 @@ mod tests {
                     decoder.push_logprob(value(token)).unwrap()
                 };
                 for frame in encoder.apply(0, events).unwrap() {
-                    if frame.data["type"] == "response.output_text.delta" {
-                        streamed.extend(frame.data["logprobs"].as_array().unwrap().iter().cloned());
+                    if frame.data.to_value()["type"] == "response.output_text.delta" {
+                        streamed.extend(frame.data.to_value()["logprobs"].as_array().unwrap().iter().cloned());
                     }
                 }
             }
@@ -553,14 +553,14 @@ mod tests {
                 let final_frames = encoder.apply(0, decoder.finish(Termination::OutputLimit).unwrap()).unwrap();
                 let channel = if reasoning { "reasoning_content" } else { "content" };
                 assert_eq!(final_frames.len(), 1);
-                assert_eq!(final_frames[0].data["choices"][0]["delta"][channel], &token_text[4..]);
+                assert_eq!(final_frames[0].data.to_value()["choices"][0]["delta"][channel], &token_text[4..]);
                 frames.extend(final_frames);
                 frames.extend(encoder.finish(0, Termination::OutputLimit, 1, 0, None).unwrap());
 
                 let mut available = Vec::new();
                 let (mut consumed, mut entries, mut pending, mut loader_missing) = (0, 0, 0, 0);
                 for frame in frames {
-                    let choice = &frame.data["choices"][0];
+                    let choice = &frame.data.to_value()["choices"][0];
                     for entry in choice["logprobs"]["content"].as_array().into_iter().flatten() {
                         assert_eq!(entry["token"], "token_id:0");
                         available.extend(entry["bytes"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8));
@@ -666,13 +666,13 @@ mod tests {
                 let (mut entries, mut tops) = (vec![], vec![]);
                 for s in &samples[..2] {
                     for frame in enc.apply(0, decoder.push_logprob(s.value.clone()).unwrap()).unwrap() {
-                        let (e, t) = extract(protocol, &frame.data);
+                        let (e, t) = extract(protocol, &frame.data.to_value());
                         entries.extend(e);
                         tops.extend(t);
                     }
                 }
                 for frame in enc.apply(0, decoder.finish(Termination::OutputLimit).unwrap()).unwrap() {
-                    let (e, t) = extract(protocol, &frame.data);
+                    let (e, t) = extract(protocol, &frame.data.to_value());
                     entries.extend(e);
                     tops.extend(t);
                 }
@@ -857,7 +857,7 @@ mod prompt_tests {
         encoder.set_logprobs(Some(crate::server::inference::LogprobOptions { top: 1, token_ids: false, ids: vec![] }), frontend.clone(), true);
         encoder.set_prompt_logprobs(Some(1), frontend, true, vec![3]);
         let frames = encoder.prompt_logprobs(0, 0, &[0, 1], &values).unwrap();
-        assert_eq!(frames[0].data["choices"][0]["logprobs"]["token_logprobs"], json!([null, -3.]));
+        assert_eq!(frames[0].data.to_value()["choices"][0]["logprobs"]["token_logprobs"], json!([null, -3.]));
         assert!(encoder.prompt_logprobs(0, 0, &[0], &[None]).is_err());
         assert!(encoder.response()["choices"][0]["prompt_logprobs"].as_array().unwrap().is_empty());
     }

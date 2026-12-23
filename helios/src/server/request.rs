@@ -587,7 +587,7 @@ fn prepare_inference_inner(
         .contract
         .resolve_core_parameters(&opts.core_parameters)?;
     let stop_sequences = opts.token_stops.clone();
-    super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
+    super::stops::validate_token_sequences(&stop_sequences, config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
     super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
     if grammar.is_some() && !stop_sequences.is_empty() {
