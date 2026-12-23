@@ -914,6 +914,7 @@ impl RequestScheduler {
             policy: PolicyConfig::default(),
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
+            shared_prefixes: super::shared_prefix::SharedPrefixIndex::new(0, 0),
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,

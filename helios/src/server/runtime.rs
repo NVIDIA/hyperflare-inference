@@ -5024,14 +5024,15 @@ impl<'a> Worker<'a> {
             }
             if incoming.prompt.data.audio_reference.is_some() {
                 if let Err(error) = self.scheduler.assign_audio_input(handle) {
-                    self.scheduler.cancel(handle)?;
                     if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                        self.scheduler.cancel_for_readmission(handle)?;
                         incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                         match parked {
                             Some(parked) => self.parked.insert(position, (incoming, parked)),
                             None => self.pending.insert(position, incoming),
                         }
                     } else {
+                        self.scheduler.cancel(handle)?;
                         incoming.fail(error);
                     }
                     continue;
@@ -5055,14 +5056,15 @@ impl<'a> Worker<'a> {
                 .collect();
             let inputs = conditioned_inputs_from_images(&selected_images);
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
-                self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                    self.scheduler.cancel_for_readmission(handle)?;
                     incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                     match parked {
                         Some(parked) => self.parked.insert(position, (incoming, parked)),
                         None => self.pending.insert(position, incoming),
                     }
                 } else {
+                    self.scheduler.cancel(handle)?;
                     incoming.fail(error);
                 }
                 continue;

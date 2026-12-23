@@ -773,7 +773,11 @@ fn terminal_noop_and_cancel_preserve_queued_speculative_storage() {
                 assert!(emitted.iter().all(|event| event.request == handles[1]));
                 if cancel {
                     assert_eq!(scheduler.free_page_count(), free + held);
-                    let next = scheduler.admit(tests::spec(page - 3, 2)).unwrap();
+                    // Distinct tokens keep this admission cold: a prompt sharing the earlier
+                    // prompts' first hash block would restore the checkpoint captured there.
+                    let mut cold = tests::spec(page - 3, 2);
+                    cold.prompt.iter_mut().for_each(|token| *token += 512);
+                    let next = scheduler.admit(cold).unwrap();
                     assert_eq!(next.slot, handles[0].slot);
                     assert_eq!(next.generation, handles[0].generation + 1);
                     assert!(scheduler.request(handles[0]).is_err());

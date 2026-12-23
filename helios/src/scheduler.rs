@@ -19,6 +19,7 @@ mod learning;
 mod policy;
 mod refresh;
 mod service;
+mod shared_prefix;
 mod sharing;
 mod utility;
 pub use utility::ValueRate;
@@ -235,6 +236,8 @@ pub struct SchedulerStats {
     pub checkpoint_anchor_captures: u64,
     pub checkpoint_message_captures: u64,
     pub checkpoint_endpoint_captures: u64,
+    /// Completed captures where a prompt stops matching an earlier admitted prompt.
+    pub checkpoint_shared_prefix_captures: u64,
     pub checkpoint_skip_unknown_cost: u64,
     pub checkpoint_skip_work_budget: u64,
     pub checkpoint_skip_storage: u64,
@@ -301,6 +304,8 @@ struct BoundaryCapture {
     consumed_tokens: u64,
     resume: RequestPhase,
     role: RetentionRole,
+    /// Kept by repayment; see `ArmedCapture::repaid`.
+    repaid: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -361,6 +366,8 @@ pub struct LiveRequest {
     prefix_tokens: u64,
     admission_reused_tokens: u64,
     inbound_reused_tokens: u64,
+    /// This admission recorded the prompt in `shared_prefixes`.
+    recorded_shared_prefix: bool,
     message_boundaries: Vec<usize>,
     checkpoints: CheckpointAccounting,
     anchor_guard: Option<SnapshotId>,
@@ -945,6 +952,8 @@ pub struct RequestScheduler {
     policy: PolicyConfig,
     candidates: std::cell::RefCell<Vec<policy::Candidate>>,
     checkpoint_selections: std::cell::RefCell<Option<checkpoints::SelectionCache>>,
+    /// Block digests of recently admitted prompts, bounded by the cache's snapshots and page tokens.
+    shared_prefixes: shared_prefix::SharedPrefixIndex,
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
@@ -1032,6 +1041,10 @@ impl RequestScheduler {
             capabilities.page_tokens,
         )?;
         let forecasts = rounds::Forecasts::new(capabilities.completion_token_capacity);
+        let shared_prefixes = shared_prefix::SharedPrefixIndex::new(
+            limits.snapshots as usize,
+            (limits.pages as usize).saturating_mul(capabilities.page_tokens),
+        );
         Ok(Self {
             plan_owner: Arc::new(()),
             limits,
@@ -1068,6 +1081,7 @@ impl RequestScheduler {
             policy: PolicyConfig::default(),
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
+            shared_prefixes,
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
@@ -1595,9 +1609,12 @@ impl RequestScheduler {
     }
 
     /// Evict every unpinned ready GPU prefix-cache checkpoint, reclaim storage whose last-use
-    /// fence has already completed, and queue eviction notices for any attached host store.
+    /// fence has already completed, queue eviction notices for any attached host store, and
+    /// forget the prompts recorded for shared-prefix captures.
     pub fn reset_prefix_cache(&mut self) -> Result<crate::execution::CacheResetReport> {
         let report = self.cache.evict_all_unpinned();
+        // Prompts seen before the reset no longer select captures after it.
+        self.shared_prefixes.clear();
         self.finish_eviction(report)
     }
 
@@ -3320,6 +3337,16 @@ impl RequestScheduler {
                 self.cache.touch(id, demand_epoch)?;
             }
         }
+        // `no-store` prompts leave no prefix-cache state, including recorded digests.
+        let recorded_shared_prefix = fresh_admission
+            && !spec.prompt_logprobs
+            && spec.cache_write_policy.allows_gpu_checkpoints();
+        if recorded_shared_prefix {
+            // A readmitted request keeps the endpoint found at its first admission; its own
+            // recorded prompt would otherwise count as an earlier prompt it has parted from.
+            checkpoints.set_shared_prefix(self.shared_prefixes.shared_tokens(&history));
+            self.shared_prefixes.record(&history);
+        }
         let message_boundaries = spec.message_boundaries;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
@@ -3363,6 +3390,7 @@ impl RequestScheduler {
             prefix_tokens: consumed,
             admission_reused_tokens: consumed,
             inbound_reused_tokens: consumed - lookup.consumed_tokens,
+            recorded_shared_prefix,
             message_boundaries,
             checkpoints,
             anchor_guard: None,
@@ -5069,7 +5097,7 @@ impl RequestScheduler {
                     if !is_unconditional && measured_copy_ns.is_none() {
                         self.snapshot_discovery = Some(handle);
                     }
-                    let copy_ns = if !is_unconditional && capture.copy_ns == 0 {
+                    let copy_ns = if !is_unconditional && !capture.repaid && capture.copy_ns == 0 {
                         measured_copy_ns.unwrap_or(0)
                     } else {
                         capture.copy_ns
@@ -5100,6 +5128,7 @@ impl RequestScheduler {
                         consumed_tokens: endpoint,
                         resume,
                         role: armed.map_or(RetentionRole::Endpoint, |capture| capture.role),
+                        repaid: armed.is_some_and(|capture| capture.repaid),
                     });
                 } else {
                     request.terminal_snapshot = Some(snapshot);
@@ -5227,6 +5256,7 @@ impl RequestScheduler {
             RetentionRole::Message => self.stats.checkpoint_message_captures += 1,
             RetentionRole::Endpoint => self.stats.checkpoint_endpoint_captures += 1,
         }
+        self.stats.checkpoint_shared_prefix_captures += u64::from(capture.repaid);
         match capture.kind {
             BoundaryKind::Message => self.stats.message_checkpoints += 1,
             BoundaryKind::Prompt => self.stats.prompt_checkpoints += 1,
@@ -5389,6 +5419,18 @@ impl RequestScheduler {
     /// Cancels scheduling immediately; resources remain reserved through last GPU use.
     pub fn cancel(&mut self, handle: RequestHandle) -> Result<()> {
         self.retire(handle, false).map(|_| ())
+    }
+
+    /// Cancels a request the runtime admits again from its pending queue, such as one that
+    /// found no free vision or audio slot after admission. The prompt it recorded at this
+    /// admission is removed from `shared_prefixes`, so the readmission does not match it.
+    pub fn cancel_for_readmission(&mut self, handle: RequestHandle) -> Result<()> {
+        if self.request(handle)?.recorded_shared_prefix
+            && let Some(request) = &self.slots[handle.slot as usize].request
+        {
+            self.shared_prefixes.forget(&request.history);
+        }
+        self.cancel(handle)
     }
 
     /// Publishes an immutable terminal snapshot after all writes have completed.
