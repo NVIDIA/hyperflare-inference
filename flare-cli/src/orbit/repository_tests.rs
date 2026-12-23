@@ -835,6 +835,10 @@ fn controller_rejects_relative_and_parent_traversal_download_replies() {
                     sleep: false,
                     sparse_transfer: false,
                     rendezvous_auth: false,
+                    self_update: false,
+                    cli_version: None,
+                    os: None,
+                    arch: None,
                 };
                 exchange_hello(&mut session, &hello).unwrap();
                 let (tag, len) = session.read_header().unwrap();

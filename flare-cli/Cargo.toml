@@ -30,6 +30,8 @@ serde_json = "1.0"
 sha2 = "0.10.9"
 # Orbit agents fetch authenticated core chunks over HTTP.
 ureq = "3"
+# Orbit agents extract Linux release .tgz archives during remote self-update.
+flate2 = "1"
 libloading = "0.8.9"
 # Fleet control signs grants and encrypts agent sessions with the ring Helios already links.
 ring = "0.17.14"

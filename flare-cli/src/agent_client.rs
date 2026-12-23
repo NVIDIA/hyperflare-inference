@@ -118,6 +118,10 @@ impl Client {
             sleep: true,
             sparse_transfer: true,
             rendezvous_auth: true,
+            self_update: true,
+            cli_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            os: Some(std::env::consts::OS.to_owned()),
+            arch: Some(std::env::consts::ARCH.to_owned()),
         };
         let hello = exchange_hello(&mut session, &mine)?;
         if hello.kind != "node" {

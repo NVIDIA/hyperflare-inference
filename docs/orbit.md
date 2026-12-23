@@ -263,8 +263,8 @@ frames up to hundreds of GiB, and one encryption thread per connection. Unknown 
 `PAIR`. Frame tags live in [`flare-cli/src/orbit/mod.rs`](../flare-cli/src/orbit/mod.rs).
 
 Controllers and agents must match exact protocol version `7`; `HELLO` negotiates optional
-`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, and `rendezvous_auth`
-flags within version 7.
+`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, `rendezvous_auth`, and
+`self_update` flags within version 7.
 `rendezvous_auth` advertises that an agent reads `Grant.rendezvous_token`, writes an ephemeral
 mode-`0600` token file unlinked on group exit, and passes `--rendezvous-token-file` to
 `flare run`; when all participating agents advertise `rendezvous_auth`, `flare orbit run` and
@@ -360,3 +360,21 @@ fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
   `STATUS` `spec_digest` / `supports_spec_digest`), refuses mixed legacy fleets before
   stopping any group, keeps `--dry-run` strictly read-only (zero `DOWNLOAD` RPCs, trust-store
   writes, or `CONTROLLERS` sync), and collects start errors across all planned starts.
+- **Remote agent updates (`flare orbit update`, `UPDATE` frame 28):** Resolves the latest
+  (or `--version`) GitHub Release from `NVIDIA/hyperflare-inference`, inspects all paired
+  nodes (or `--cluster` / `--nodes`), and sends only the target release tag in `UPDATE` to
+  each agent needing an update. Each remote agent fetches the release metadata and its own
+  platform archive (`flare-linux-amd64.tgz` or `flare-linux-arm64.tgz`) directly over HTTPS
+  from `NVIDIA/hyperflare-inference` (never accepting a controller-supplied executable),
+  verifies the release asset's GitHub SHA-256 digest when present, extracts `flare/flare`,
+  validates its ELF architecture, writes it to a private temp file beside its installed
+  executable, probes `<temp> --version` against the release version, atomically replaces its
+  installed executable, and re-execs in place with its existing arguments (preserving node
+  keys, authorized controllers, caches, and systemd unit configuration). When serving groups
+  are running on nodes scheduled for update, `orbit update` warns on stderr before making
+  changes: saved `[[group]]` workloads are stopped cleanly (rank zero first) and relaunched
+  detached once agents reconnect on the target version; ephemeral groups (absent from
+  `orbit.toml`) cannot be relaunched automatically and are refused unless `--stop` is passed.
+  `--dry-run` prints the update plan and running-group warnings without modifying any node,
+  and `--force` reinstalls nodes already reporting the target version. Agents predating
+  `HELLO.self_update` must be updated once locally with `flare agent install`.

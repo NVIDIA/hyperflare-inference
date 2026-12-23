@@ -1093,6 +1093,27 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
             let defaults = cli::Run::orbit_defaults();
             controller.apply(dry_run, &defaults).map(|_| ())
         }
+        cli::OrbitCommand::Update {
+            cluster,
+            nodes,
+            version,
+            stop,
+            force,
+            dry_run,
+        } => {
+            let defaults = cli::Run::orbit_defaults();
+            controller.update(
+                orbit::controller::UpdateOptions {
+                    cluster,
+                    nodes: nodes.unwrap_or_default(),
+                    version,
+                    stop,
+                    force,
+                    dry_run,
+                },
+                &defaults,
+            )
+        }
         cli::OrbitCommand::Run(run) => {
             let run_matches = matches.subcommand_matches("run").unwrap();
             controller.run(
