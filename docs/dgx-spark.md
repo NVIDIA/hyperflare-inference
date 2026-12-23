@@ -23,8 +23,8 @@ df -h ~
 ```
 
 `nvidia-smi` should list `NVIDIA GB10`. The model needs about 25 GiB of disk
-space, and at least 40 GiB of `available` memory is a comfortable starting point.
-Close other GPU applications, including other model servers, if less is available.
+space. As an estimate, allow at least 40 GiB of `available` memory. Close other
+GPU applications, including other model servers, if less is available.
 
 ## Install Flare
 
@@ -53,6 +53,10 @@ Flare downloads the model prepared for the Spark's GPU. On first use, it shows
 the publisher, signing key fingerprint, and model license. Review them, then type
 the publisher namespace, `local-inference-lab`, to accept. See
 [publisher trust](signing.md).
+
+Requests with long prompts, reported at about 28,000 to 53,000 tokens, can fail
+intermittently with `device error 6` on this model. See
+[issue #52](https://github.com/NVIDIA/hyperflare-inference/issues/52).
 
 The CPU and GPU share memory on a Spark, and Flare uses most of the available
 memory by default. To leave room for a desktop or other applications, set a
