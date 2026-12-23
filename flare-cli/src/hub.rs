@@ -72,6 +72,32 @@ pub fn cached(source: &str, args: &crate::cli::Run) -> Result<flare_helios::core
     )
 }
 
+/// Resolve a bound cache entry for `flare plan` without downloading a core, while preserving
+/// `args.hub.offline` for publisher identity lookups.
+pub fn cached_for_plan(
+    source: &str,
+    args: &crate::cli::Run,
+) -> Result<flare_helios::core::cache::Entry> {
+    let options = resolve_hardware(source, &args.hub, args.gpus.len())?;
+    flare::hub::cached_entry(
+        source,
+        &options,
+        args.gpus.len(),
+        &args.publisher_keys,
+        args.trust_store.as_deref(),
+        &[],
+    )
+}
+
+/// Fetch only signed primary metadata for a Hugging Face repository via HTTP Range requests.
+pub fn remote_metadata(
+    source: &str,
+    args: &crate::cli::Run,
+) -> Result<flare::hub::RemoteCoreMetadata> {
+    let options = resolve_hardware(source, &args.hub, args.gpus.len())?;
+    flare::hub::fetch_remote_metadata(source, &options, args.gpus.len())
+}
+
 pub fn download(
     source: &str,
     options: &HubOptions,

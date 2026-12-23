@@ -28,6 +28,28 @@ use crate::options::HubOptions;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[path = "hub_remote_metadata.rs"]
+mod remote_metadata;
+pub use remote_metadata::{RemoteCoreMetadata, fetch_remote_metadata, fetch_remote_metadata_at};
+
+/// Error returned when a cached Hub core for the requested source, revision, or tensor-parallel
+/// size is absent from the local cache.
+#[derive(Debug)]
+pub struct MissingCachedSource(String);
+
+impl std::fmt::Display for MissingCachedSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingCachedSource {}
+
+/// Validate a `--filename` value before performing cache or network work.
+pub fn validate_requested_filename(filename: &str) -> Result<String> {
+    choose_file([], Some(filename))
+}
+
 /// Acquisition cannot verify the core until a matching public profile is supplied.
 #[derive(Debug)]
 pub struct PublisherKeyRequired {
@@ -310,6 +332,161 @@ fn download_with_token_at(
     )
 }
 
+fn resolve_source_target<'a>(
+    source: &'a str,
+    options: &HubOptions,
+    gpu_count: usize,
+) -> Result<(&'a str, String, HubOptions, usize)> {
+    let (id, given_revision) = repository(source)?;
+    let detected_plan = if options.revision.is_none()
+        && given_revision.is_none()
+        && gpu_count == 0
+        && options.auto_gpu_count.is_none()
+    {
+        crate::hardware::detect_hub_plan(None).ok()
+    } else {
+        None
+    };
+    let mut effective_options = options.clone();
+    if gpu_count == 0 && effective_options.auto_gpu_count.is_none() {
+        effective_options.auto_gpu_count = detected_plan
+            .as_ref()
+            .map(|plan| plan.compatible_gpu_count)
+            .filter(|&count| count > 0);
+    }
+    let local_gpu_count = effective_local_gpu_count(gpu_count, &effective_options);
+    let fallback_max_tp = fallback_max_tp(local_gpu_count, &effective_options.tensor_parallel);
+    let revision = match effective_options.revision.as_deref().or(given_revision) {
+        Some(revision) => revision.to_owned(),
+        None => match detected_plan.as_ref() {
+            Some(plan) => plan.platform.to_owned(),
+            None => crate::hardware::detect(local_gpu_count)?.to_owned(),
+        },
+    };
+    validate_relative(&revision)?;
+    Ok((id, revision, effective_options, fallback_max_tp))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_verified_cached_entry(
+    model_root: &Path,
+    id: &str,
+    revision: &str,
+    options: &HubOptions,
+    gpu_count: usize,
+    publisher_keys: &[std::path::PathBuf],
+    trust_store: Option<&std::path::Path>,
+    supplied_profiles: &[flare_helios::runtime_core::Publisher],
+    select_default: bool,
+) -> Result<flare_helios::core::cache::Entry> {
+    let (entry, expected_envelope) =
+        offline_entry_with_expected(model_root, id, revision, options, gpu_count)?;
+    let primary = entry_primary(&entry)?;
+    if flare_helios::core::conversion::form(&primary)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        let metadata = flare_helios::core::reader::Metadata::open(&primary)?;
+        let claim = payload_core_claim(&metadata.envelope)?;
+        let resolved = crate::trust::resolve_identity_for_claim(
+            claim,
+            publisher_keys,
+            supplied_profiles,
+            options,
+            trust_store,
+        )?;
+        let actual = *flare_helios::core::PayloadId::of(&metadata.envelope).as_bytes();
+        if actual != expected_envelope {
+            return Err(format!(
+                "cached core for {id}@{revision} does not match the signed envelope recorded for its source; refresh source online or load cached entry by explicit path"
+            )
+            .into());
+        }
+        let source = select_core_source_for_options(
+            metadata,
+            Some(expected_envelope),
+            &resolved.profiles,
+            options,
+            gpu_count,
+        )?;
+        let store = flare_helios::core::cache::Root::open(model_root)?;
+        store.check_ready_installed(&entry, &source)?;
+        if select_default {
+            store.publish_entry(&entry)?;
+        }
+        return Ok(entry);
+    }
+    if options.rank.is_some() {
+        return Err("--rank is supported only for payload-format cores".into());
+    }
+    let resolved = crate::trust::resolve_identity_with(
+        &primary,
+        publisher_keys,
+        supplied_profiles,
+        options,
+        trust_store,
+    )?;
+    verify_offline_binding(&entry, expected_envelope, id, revision, &resolved.profiles)?;
+    verify_offline_entry(&entry, options, gpu_count, &resolved.profiles)?;
+    if select_default {
+        flare_helios::core::cache::Root::open(model_root)?.publish_entry(&entry)?;
+    }
+    Ok(entry)
+}
+
+/// Resolve and verify an already-cached Hub entry without downloading a core or changing the
+/// default version. Respects `options.offline` for publisher identity lookups.
+///
+/// Returns [`MissingCachedSource`] when no bound cache entry matches the requested source,
+/// revision, and tensor-parallel selection; integrity, trust-store, and option validation
+/// failures propagate directly.
+pub fn cached_entry(
+    source: &str,
+    options: &HubOptions,
+    gpu_count: usize,
+    publisher_keys: &[std::path::PathBuf],
+    trust_store: Option<&std::path::Path>,
+    supplied_profiles: &[flare_helios::runtime_core::Publisher],
+) -> Result<flare_helios::core::cache::Entry> {
+    let (id, revision, effective_options, _) = resolve_source_target(source, options, gpu_count)?;
+    if let Some(filename) = &effective_options.filename {
+        choose_file([], Some(filename))?;
+    }
+    // Validate caller-supplied key files and trust store before concluding a cache miss so bad
+    // local flags fail immediately rather than falling back to remote network calls.
+    crate::trust::publishers(publisher_keys, false, || {
+        Err(std::io::Error::other("unused"))
+    })?;
+    crate::trust::trusted_profiles(trust_store)?;
+    let model_root = crate::cache_support::model_root(effective_options.core_cache.as_deref())
+        .map_err(|error| error.to_string())?;
+    if !model_root.exists() {
+        let sizes = crate::cache_support::requested_tensor_parallel(
+            &effective_options.tensor_parallel,
+            gpu_count,
+        )
+        .map_err(|error| error.to_string())?;
+        return Err(Box::new(MissingCachedSource(missing_source(
+            id,
+            &revision,
+            &effective_options,
+            &sizes,
+            &model_root,
+        ))));
+    }
+    load_verified_cached_entry(
+        &model_root,
+        id,
+        &revision,
+        &effective_options,
+        gpu_count,
+        publisher_keys,
+        trust_store,
+        supplied_profiles,
+        false,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn download_for_model_at(
     endpoint: &str,
@@ -328,35 +505,9 @@ fn download_for_model_at(
     // A single-rank sparse acquisition must never replace refs/<model>.
     let select_default = select_default && options.rank.is_none();
     check_cancel(counters.as_ref())?;
-    let (id, given_revision) = repository(source)?;
-    let detected_plan =
-        if options.revision.is_none()
-            && given_revision.is_none()
-            && gpu_count == 0
-            && options.auto_gpu_count.is_none()
-        {
-            crate::hardware::detect_hub_plan(None).ok()
-        } else {
-            None
-        };
-    let mut effective_options = options.clone();
-    if gpu_count == 0 && effective_options.auto_gpu_count.is_none() {
-        effective_options.auto_gpu_count = detected_plan
-            .as_ref()
-            .map(|plan| plan.compatible_gpu_count)
-            .filter(|&count| count > 0);
-    }
+    let (id, revision, effective_options, fallback_max_tp) =
+        resolve_source_target(source, options, gpu_count)?;
     let options = &effective_options;
-    let local_gpu_count = effective_local_gpu_count(gpu_count, options);
-    let fallback_max_tp = fallback_max_tp(local_gpu_count, &options.tensor_parallel);
-    let revision = match options.revision.as_deref().or(given_revision) {
-        Some(revision) => revision.to_owned(),
-        None => match detected_plan.as_ref() {
-            Some(plan) => plan.platform.to_owned(),
-            None => crate::hardware::detect(local_gpu_count)?.to_owned(),
-        },
-    };
-    validate_relative(&revision)?;
     if let Some(filename) = &options.filename {
         choose_file([], Some(filename))?;
     }
@@ -364,59 +515,17 @@ fn download_for_model_at(
         .map_err(|error| error.to_string())?;
     log::info!("Prepared-model cache: {}", model_root.display());
     let load_verified_offline_entry = || -> Result<flare_helios::core::cache::Entry> {
-        let (entry, expected_envelope) =
-            offline_entry_with_expected(&model_root, id, &revision, options, gpu_count)?;
-        let primary = entry_primary(&entry)?;
-        if flare_helios::core::conversion::form(&primary)
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            let metadata = flare_helios::core::reader::Metadata::open(&primary)?;
-            let claim = payload_core_claim(&metadata.envelope)?;
-            let resolved = crate::trust::resolve_identity_for_claim(
-                claim,
-                publisher_keys,
-                supplied_profiles,
-                options,
-                trust_store,
-            )?;
-            let actual = *flare_helios::core::PayloadId::of(&metadata.envelope).as_bytes();
-            if actual != expected_envelope {
-                return Err(format!(
-                    "cached core for {id}@{revision} does not match the signed envelope recorded for its source; refresh source online or load cached entry by explicit path"
-                )
-                .into());
-            }
-            let source = select_core_source_for_options(
-                metadata,
-                Some(expected_envelope),
-                &resolved.profiles,
-                options,
-                gpu_count,
-            )?;
-            let store = flare_helios::core::cache::Root::open(&model_root)?;
-            store.check_ready_installed(&entry, &source)?;
-            if select_default {
-                store.publish_entry(&entry)?;
-            }
-            return Ok(entry);
-        }
-        if options.rank.is_some() {
-            return Err("--rank is supported only for payload-format cores".into());
-        }
-        let resolved = crate::trust::resolve_identity_with(
-            &primary,
-            publisher_keys,
-            supplied_profiles,
+        load_verified_cached_entry(
+            &model_root,
+            id,
+            &revision,
             options,
+            gpu_count,
+            publisher_keys,
             trust_store,
-        )?;
-        verify_offline_binding(&entry, expected_envelope, id, &revision, &resolved.profiles)?;
-        verify_offline_entry(&entry, options, gpu_count, &resolved.profiles)?;
-        if select_default {
-            flare_helios::core::cache::Root::open(&model_root)?.publish_entry(&entry)?;
-        }
-        Ok(entry)
+            supplied_profiles,
+            select_default,
+        )
     };
     if options.offline {
         return load_verified_offline_entry();
@@ -2789,7 +2898,13 @@ fn offline_entry_with_expected(
     // The unqualified record establishes the latest resolved commit. Its own
     // expected envelope is not used when an exact-TP record supplies the entry.
     let Some(latest) = store.read_source_ref(&unqualified)? else {
-        return Err(missing_source(repository, revision, options, &sizes, root).into());
+        return Err(Box::new(MissingCachedSource(missing_source(
+            repository,
+            revision,
+            options,
+            &sizes,
+            root,
+        ))));
     };
     let commit = latest.revision().to_owned();
     let exact = source_selector_for_rank(
@@ -2818,7 +2933,13 @@ fn offline_entry_with_expected(
             return Ok((entry, expected));
         }
     }
-    Err(missing_source(repository, revision, options, &sizes, root).into())
+    Err(Box::new(MissingCachedSource(missing_source(
+        repository,
+        revision,
+        options,
+        &sizes,
+        root,
+    ))))
 }
 
 fn verify_offline_binding(
@@ -4962,15 +5083,22 @@ fn transport_error(error: &HttpError) -> String {
     error.to_string()
 }
 
-fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+fn parse_content_range_optional(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let range = value.trim().strip_prefix("bytes ")?;
     let (range, total) = range.split_once('/')?;
     let (start, end) = range.split_once('-')?;
-    Some((
-        start.trim().parse().ok()?,
-        end.trim().parse().ok()?,
-        total.trim().parse().ok()?,
-    ))
+    let total = total.trim();
+    let total = if total == "*" {
+        None
+    } else {
+        Some(total.parse().ok()?)
+    };
+    Some((start.trim().parse().ok()?, end.trim().parse().ok()?, total))
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (start, end, total) = parse_content_range_optional(value)?;
+    Some((start, end, total?))
 }
 
 /// Whether the token may be sent to `current` for a request that started at

@@ -43,7 +43,10 @@ fn selection_load_options(args: &crate::cli::Run) -> flare_helios::runtime_core:
     options
 }
 
-fn requested_tensor_parallel(args: &crate::cli::Run, deployment_id: Option<&str>) -> Option<u32> {
+pub(crate) fn requested_tensor_parallel(
+    args: &crate::cli::Run,
+    deployment_id: Option<&str>,
+) -> Option<u32> {
     let multi_host_launch = args.rank.is_some() || has_multi_host_transport_flags(args);
     args.hub.tensor_parallel.first().copied().or_else(|| {
         if !args.hosts.is_empty() {

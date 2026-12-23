@@ -60,16 +60,21 @@ provides single-GPU variants for DGX/RTX Spark (`gb10`) and RTX PRO 6000 Blackwe
 
 See [published cores](docs/cli-design.md#downloading-published-cores).
 
-To preview placement and memory on this host before serving, use a local or
-cached core. The second command shows how a memory cap affects the plan.
+To preview placement and memory on this host before serving, pass a local path,
+a cached core, or an uncached Hugging Face repository. For an uncached
+repository, `flare plan` reads only the primary container's signed metadata
+using HTTP `Range` requests without downloading bulk weights or modifying the
+cache. The second command shows how a memory cap affects the plan.
 
 ```sh
 flare plan /data/models/model.safetensors
-flare plan /data/models/model.safetensors --memory-limit 30G --json
+flare plan local-inference-lab/Qwen3.8-Flash-Next-FLARE --memory-limit 30G --json
 ```
 
 Flare probes visible GPUs and verifies signed metadata without loading the
-model or starting a server. The report explains why Flare chose a deployment,
+model or starting a server. Pass `--offline` to require a local or cached core;
+`--verify-weights` hashes local stored payloads and is rejected for uncached
+remote repositories. The report explains why Flare chose a deployment,
 which settings came from flags or configuration, and how memory is divided
 among weights, caches and transfer pools. Graph upload can change automatic
 concurrency and cache sizes. See [serving plans](docs/cli-design.md#serving-plans).

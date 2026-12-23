@@ -108,6 +108,17 @@ pub fn declared_format(path: &Path) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
+/// Decode and validate a serialized `flare.locations` protobuf tensor.
+pub fn decode_locations(bytes: &[u8]) -> Result<wire::LocationSet> {
+    if bytes.is_empty() || bytes.len() > schema::MAX_BODY {
+        return Err(invalid("invalid core metadata tensor length"));
+    }
+    let locations = wire::LocationSet::decode(bytes)
+        .map_err(|e| invalid(format!("invalid payload locations: {e}")))?;
+    schema::validate_locations(&locations)?;
+    Ok(locations)
+}
+
 impl Metadata {
     pub fn open(path: &Path) -> Result<Self> {
         let path = if path.is_dir() {
@@ -120,10 +131,7 @@ impl Metadata {
             return Err(invalid("expected a payload-format model core"));
         }
         let envelope = read_metadata(&primary.tensor(MANIFEST)?)?;
-        let locations =
-            wire::LocationSet::decode(read_metadata(&primary.tensor(LOCATIONS)?)?.as_slice())
-                .map_err(|e| invalid(format!("invalid payload locations: {e}")))?;
-        schema::validate_locations(&locations)?;
+        let locations = decode_locations(&read_metadata(&primary.tensor(LOCATIONS)?)?)?;
         Ok(Self {
             path,
             envelope,

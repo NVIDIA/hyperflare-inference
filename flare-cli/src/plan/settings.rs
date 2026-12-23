@@ -63,7 +63,7 @@ impl Source {
     }
 
     pub fn remote(
-        remote: &super::remote::RemoteCore,
+        remote: &flare::hub::RemoteCoreMetadata,
         publisher: &str,
         download_bytes: u64,
         download_files: usize,

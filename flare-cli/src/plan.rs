@@ -6,17 +6,15 @@
 //! Preview local serving policy using signed metadata and the launcher's isolated GPU probe.
 
 mod display;
-mod remote;
 mod settings;
 use crate::{cli::Run, config::Configuration, environment, trust};
 use flare_helios::{
     core::cache::Entry,
     engram::Storage,
     runtime_core::{
-        CapabilitySelection, CoreClaim, DeviceMemoryClass, SelectedDeployment,
+        CapabilitySelection, CoreClaim, DeviceMemoryClass, SelectedDeployment, VerifiedCore,
         plan::{
-            CacheEstimate, DeploymentDecision, MemoryEstimate, MetadataPlan, ServingProfile,
-            SpeculationPlan,
+            CacheEstimate, DeploymentDecision, MemoryEstimate, ServingProfile, SpeculationPlan,
         },
         policy::{self, GpuTopology, SettingSource},
     },
@@ -142,13 +140,14 @@ pub fn run(
             }
             let core = args.core.as_ref().ok_or("rank zero requires a core")?;
             let source = core.to_str().ok_or("repository must be UTF-8")?.to_owned();
-            let fetched = remote::fetch(&source, &args)?;
+            let fetched = crate::hub::remote_metadata(&source, &args)?;
             let resolved = resolve_remote_identity(&fetched, &args)?;
-            if let Ok(names) = MetadataPlan::catalog_model_names(
+            let catalog = VerifiedCore::authenticate_metadata_catalog(
                 &fetched.manifest,
                 fetched.body_store(),
                 &resolved.profiles,
-            ) {
+            )?;
+            if let Ok(names) = VerifiedCore::catalog_model_names_for(&catalog) {
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 let had_gpus = !args.gpus.is_empty();
                 config
@@ -168,7 +167,7 @@ pub fn run(
                 config,
                 matches,
                 &fetched,
-                &resolved.profiles,
+                &catalog,
                 selection,
                 topology.as_ref(),
             )?
@@ -188,25 +187,38 @@ fn try_local_core(
 ) -> Result<Option<(std::path::PathBuf, Option<Entry>)>> {
     let core = args.core.as_ref().ok_or("rank zero requires a core")?;
     if crate::hub::is_repository(core) && !args.hub.offline {
+        let text = core.to_str().ok_or("repository must be UTF-8")?;
         // Avoid creating an empty cache root when inspecting an uncached remote core.
         let cache_root = crate::cache_support::model_root(args.hub.core_cache.as_deref())
             .map_err(|error| error.to_string())?;
-        if !cache_root.exists() {
-            return Ok(None);
-        }
-        let store = flare_helios::core::cache::Root::open(&cache_root)?;
-        let local_installed = crate::cache_support::local_model(&store, core)
-            .map_err(|error| error.to_string())?;
-        if local_installed.is_none() {
-            let text = core.to_str().ok_or("repository must be UTF-8")?;
-            if let Ok(entry) = crate::hub::cached(text, args) {
+        if cache_root.exists() {
+            let store = flare_helios::core::cache::Root::open(&cache_root)?;
+            if let Some((entry, pinned)) = crate::cache_support::local_model(&store, core)
+                .map_err(|error| error.to_string())?
+            {
+                let (entry, _) = crate::hub::refresh_model(
+                    &store,
+                    entry,
+                    pinned,
+                    args,
+                    crate::CoreSource::Installed,
+                )?;
                 let root = entry.directory().canonicalize().map_err(|e| {
                     format!("cannot access core {}: {e}", entry.directory().display())
                 })?;
                 return Ok(Some((root, Some(entry))));
             }
-            return Ok(None);
         }
+        return match crate::hub::cached_for_plan(text, args) {
+            Ok(entry) => {
+                let root = entry.directory().canonicalize().map_err(|e| {
+                    format!("cannot access core {}: {e}", entry.directory().display())
+                })?;
+                Ok(Some((root, Some(entry))))
+            }
+            Err(error) if error.is::<flare::hub::MissingCachedSource>() => Ok(None),
+            Err(error) => Err(error),
+        };
     }
     let (root, _, lease) =
         crate::resolve_core_path(args, crate::CoreSource::Installed, progress)?;
@@ -214,7 +226,7 @@ fn try_local_core(
 }
 
 fn resolve_remote_identity(
-    fetched: &remote::RemoteCore,
+    fetched: &flare::hub::RemoteCoreMetadata,
     args: &Run,
 ) -> Result<flare::trust::ResolvedIdentity> {
     let payload_claim = flare_helios::core::protection::Claim::read(&fetched.manifest)?;
@@ -233,64 +245,50 @@ fn resolve_remote_identity(
     )
 }
 
-fn requested_tensor_parallel(args: &Run, deployment_id: Option<&str>) -> Option<u32> {
-    args.hub.tensor_parallel.first().copied().or_else(|| {
-        if deployment_id.is_none() && !args.gpus.is_empty() {
-            Some(args.gpus.len() as u32)
-        } else {
-            None
-        }
-    })
-}
-
 fn resolve_remote(
     args: Run,
     config: &Configuration,
     matches: &clap::ArgMatches,
-    fetched: &remote::RemoteCore,
-    publishers: &[flare_helios::runtime_core::Publisher],
+    fetched: &flare::hub::RemoteCoreMetadata,
+    catalog: &flare_helios::core::protection::VerifiedCore,
     selection: CapabilitySelection,
     topology: Option<&GpuTopology>,
 ) -> Result<Plan> {
-    if args.hub.tensor_parallel.len() > 1 {
-        return Err("select one tensor-parallel size for a run".into());
-    }
     let pinned = args.deployment.is_some();
-    let tensor_parallel = requested_tensor_parallel(&args, args.deployment.as_deref());
-    let metadata_plan = MetadataPlan::open(
-        &fetched.manifest,
+    let tensor_parallel = trust::requested_tensor_parallel(&args, args.deployment.as_deref());
+    let (core, selected_deployment) = VerifiedCore::open_metadata_only(
+        catalog,
         &fetched.locations,
-        fetched.body_store(),
-        publishers,
+        Some(&fetched.primary_tensors),
         args.deployment.as_deref(),
         tensor_parallel,
         (!pinned).then_some(&selection),
         args.rank.filter(|&rank| rank != 0 || args.prestaged),
     )?;
-    let identity = metadata_plan.identity()?;
+    let identity = core.identity()?;
     if identity.cluster.is_some() {
         return Err(MULTI_HOST.into());
     }
-    let (download_bytes, download_files) = metadata_plan.download_closure(
+    let (download_bytes, download_files) = core.download_closure(
         fetched.primary_size,
         &fetched.filename,
         &fetched.sibling_sizes,
     )?;
     let source = Source::remote(
         fetched,
-        &metadata_plan.publisher().name,
+        &core.publisher().name,
         download_bytes,
         download_files,
     );
-    let profile = metadata_plan.serving_profile()?;
+    let profile = core.serving_profile()?;
     build_plan(
         args,
         config,
         matches,
         source,
         identity.tensor_parallel,
-        metadata_plan.deployment_id().map(str::to_owned),
-        metadata_plan.selected_deployment(),
+        core.deployment_id().map(str::to_owned),
+        selected_deployment.as_ref(),
         profile,
         selection,
         topology,
@@ -1387,7 +1385,7 @@ mod tests {
         )
         .unwrap();
 
-        let fetched = remote::fetch_at(
+        let fetched = flare::hub::fetch_remote_metadata_at(
             &server.endpoint,
             "org/test-remote",
             "gb202",
@@ -1402,7 +1400,6 @@ mod tests {
             "expected metadata-only Range transfer << 2 MiB primary, got {transferred} bytes"
         );
         assert_eq!(fetched.metadata_bytes_transferred, transferred);
-        assert!(fetched.range_requests >= 2);
         assert_eq!(
             server.redirect_hits.load(std::sync::atomic::Ordering::Relaxed),
             1,
@@ -1418,13 +1415,19 @@ mod tests {
             &["--memory-limit", "10G"],
         );
         let resolved_id = resolve_remote_identity(&fetched, &remote_args).unwrap();
+        let catalog = VerifiedCore::authenticate_metadata_catalog(
+            &fetched.manifest,
+            fetched.body_store(),
+            &resolved_id.profiles,
+        )
+        .unwrap();
         let (selection, topology) = topology_and_selection(&remote_args, devices);
         let remote_report = resolve_remote(
             remote_args,
             &config,
             &remote_matches,
             &fetched,
-            &resolved_id.profiles,
+            &catalog,
             selection,
             Some(&topology),
         )
@@ -1560,29 +1563,49 @@ mod tests {
         writer.finish().unwrap();
 
         let commit = "abcdef0123456789abcdef0123456789abcdef01";
+        let companion_sizes: Vec<(String, u64)> = orig_meta
+            .locations
+            .locations
+            .iter()
+            .filter(|loc| !loc.file.is_empty())
+            .map(|loc| (loc.file.clone(), 4096u64))
+            .collect();
         let server = start_mock_hub(
             "org/ext-bodies",
             "gb202",
             commit,
             primary_bytes,
-            vec![("weights/layer-000.safetensors".into(), 1024)],
+            companion_sizes,
             MockMode::NormalRange,
         );
-        let fetched =
-            remote::fetch_at(&server.endpoint, "org/ext-bodies", "gb202", 1, None, None).unwrap();
-        assert_eq!(fetched.external_bodies.len(), signed.external_bodies.len());
+        let fetched = flare::hub::fetch_remote_metadata_at(
+            &server.endpoint,
+            "org/ext-bodies",
+            "gb202",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fetched.external_body_count, signed.external_bodies.len());
         assert!(fetched.metadata_bytes_transferred < 128 * 1024);
 
         let config = Configuration::default();
         let (args, matches) = arguments(dir, Path::new("org/ext-bodies@gb202"), &profile, &config, &[]);
         let resolved_id = resolve_remote_identity(&fetched, &args).unwrap();
+        let catalog = VerifiedCore::authenticate_metadata_catalog(
+            &fetched.manifest,
+            fetched.body_store(),
+            &resolved_id.profiles,
+        )
+        .unwrap();
         let (selection, topology) = topology_and_selection(&args, vec![device([12, 0], false)]);
         let report = resolve_remote(
             args,
             &config,
             &matches,
             &fetched,
-            &resolved_id.profiles,
+            &catalog,
             selection,
             Some(&topology),
         )
@@ -1608,10 +1631,17 @@ mod tests {
             vec![],
             MockMode::Status(404),
         );
-        let err = remote::fetch_at(&s404.endpoint, "org/missing", "gb202", 1, None, None)
-            .err()
-            .unwrap()
-            .to_string();
+        let err = flare::hub::fetch_remote_metadata_at(
+            &s404.endpoint,
+            "org/missing",
+            "gb202",
+            1,
+            None,
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(err.contains("404"), "{err}");
 
         // 401 Unauthorized / 403 Forbidden (private/gated)
@@ -1624,10 +1654,17 @@ mod tests {
                 vec![],
                 MockMode::Status(status),
             );
-            let err = remote::fetch_at(&s_auth.endpoint, "org/gated", "gb202", 1, None, None)
-                .err()
-                .unwrap()
-                .to_string();
+            let err = flare::hub::fetch_remote_metadata_at(
+                &s_auth.endpoint,
+                "org/gated",
+                "gb202",
+                1,
+                None,
+                None,
+            )
+            .err()
+            .unwrap()
+            .to_string();
             assert!(err.contains(&status.to_string()), "{err}");
             assert!(err.contains("HF_TOKEN"), "{err}");
         }
@@ -1641,10 +1678,17 @@ mod tests {
             vec![],
             MockMode::IgnoreRangeReturn200,
         );
-        let err = remote::fetch_at(&s200.endpoint, "org/no-range", "gb202", 1, None, None)
-            .err()
-            .unwrap()
-            .to_string();
+        let err = flare::hub::fetch_remote_metadata_at(
+            &s200.endpoint,
+            "org/no-range",
+            "gb202",
+            1,
+            None,
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(err.contains("200") && err.contains("206"), "{err}");
         assert_eq!(s200.bytes_sent.load(std::sync::atomic::Ordering::Relaxed), 0);
 
@@ -1657,30 +1701,72 @@ mod tests {
             vec![],
             MockMode::FallbackToTp1,
         );
-        let fetched = remote::fetch_at(&s_fb.endpoint, "org/fallback", "gb202", 1, None, None).unwrap();
+        let fetched = flare::hub::fetch_remote_metadata_at(
+            &s_fb.endpoint,
+            "org/fallback",
+            "gb202",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(fetched.revision, "gb202-tp1");
 
-        // Tampered Ed25519 signature must fail closed
+        // Missing companion files in remote revision must fail closed during closure estimation.
+        let config = Configuration::default();
+        let (args, matches) = arguments(dir, Path::new("org/fallback@gb202"), &profile, &config, &[]);
+        let resolved_missing = resolve_remote_identity(&fetched, &args).unwrap();
+        let catalog_missing = VerifiedCore::authenticate_metadata_catalog(
+            &fetched.manifest,
+            fetched.body_store(),
+            &resolved_missing.profiles,
+        )
+        .unwrap();
+        let (selection, topology) = topology_and_selection(&args, vec![device([12, 0], false)]);
+        let err = resolve_remote(
+            args,
+            &config,
+            &matches,
+            &fetched,
+            &catalog_missing,
+            selection,
+            Some(&topology),
+        )
+        .err()
+        .expect("missing companion files in remote revision must fail closed")
+        .to_string();
+        assert!(err.contains("missing companion file"), "{err}");
+
+        // Tampered Ed25519 signature must fail closed (either at catalog or deployment/rank verify).
         let mut tampered = fetched;
         let last = tampered.manifest.len() - 1;
         tampered.manifest[last] ^= 0xff;
-        let config = Configuration::default();
         let (args, matches) = arguments(dir, Path::new("org/fallback@gb202"), &profile, &config, &[]);
         let resolved_id = resolve_remote_identity(&tampered, &args);
         if let Ok(resolved) = resolved_id {
-            let (selection, topology) = topology_and_selection(&args, vec![device([12, 0], false)]);
-            let err = resolve_remote(
-                args,
-                &config,
-                &matches,
-                &tampered,
+            let err = match VerifiedCore::authenticate_metadata_catalog(
+                &tampered.manifest,
+                tampered.body_store(),
                 &resolved.profiles,
-                selection,
-                Some(&topology),
-            )
-            .err()
-            .expect("tampered manifest signature must be rejected")
-            .to_string();
+            ) {
+                Ok(catalog) => {
+                    let (selection, topology) =
+                        topology_and_selection(&args, vec![device([12, 0], false)]);
+                    resolve_remote(
+                        args,
+                        &config,
+                        &matches,
+                        &tampered,
+                        &catalog,
+                        selection,
+                        Some(&topology),
+                    )
+                    .err()
+                    .expect("tampered manifest signature must be rejected")
+                    .to_string()
+                }
+                Err(err) => err.to_string(),
+            };
             assert!(
                 err.contains("signature") || err.contains("invalid") || err.contains("envelope"),
                 "{err}"
@@ -1690,24 +1776,136 @@ mod tests {
         // Untrusted / empty publisher profile must fail closed
         let empty_profile = dir.join("empty-pub.json");
         std::fs::write(&empty_profile, "[]").unwrap();
-        let fetched_valid =
-            remote::fetch_at(&s_fb.endpoint, "org/fallback", "gb202", 1, None, None).unwrap();
-        let (args, matches) =
+        let fetched_valid = flare::hub::fetch_remote_metadata_at(
+            &s_fb.endpoint,
+            "org/fallback",
+            "gb202",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        let (args, _) =
             arguments(dir, Path::new("org/fallback@gb202"), &empty_profile, &config, &[]);
         let resolved_empty = resolve_remote_identity(&fetched_valid, &args).unwrap();
-        let (selection, topology) = topology_and_selection(&args, vec![device([12, 0], false)]);
-        let err = resolve_remote(
-            args,
-            &config,
-            &matches,
-            &fetched_valid,
+        let err = VerifiedCore::authenticate_metadata_catalog(
+            &fetched_valid.manifest,
+            fetched_valid.body_store(),
             &resolved_empty.profiles,
-            selection,
-            Some(&topology),
         )
         .err()
         .expect("unknown publisher key must fail closed")
         .to_string();
         assert!(err.contains("publisher"), "{err}");
+    }
+
+    #[test]
+    fn try_local_core_surfaces_offline_missing_bad_flags_and_corrupted_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (core, profile) = signed_core(dir);
+        let config = Configuration::default();
+        let mut progress = StartupProgress::silent();
+
+        let online_arguments = |core: &Path, flags: &[&str]| {
+            let store = dir.join("trust.toml");
+            let cache = dir.join("cache");
+            let matches = Cli::command()
+                .try_get_matches_from(
+                    [
+                        "flare",
+                        "plan",
+                        core.to_str().unwrap(),
+                        "--json",
+                        "--publisher-keys",
+                        profile.to_str().unwrap(),
+                        "--trust-store",
+                        store.to_str().unwrap(),
+                        "--core-cache",
+                        cache.to_str().unwrap(),
+                    ]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+                )
+                .unwrap();
+            let mut cli = Cli::from_arg_matches(&matches).unwrap();
+            config.apply(&mut cli, &matches, dir).unwrap();
+            let Command::Plan(plan) = cli.command else {
+                panic!("expected a plan")
+            };
+            plan.into_run()
+        };
+
+        // Invalid --filename must fail immediately instead of falling back to remote network calls.
+        let bad_filename_args = online_arguments(
+            Path::new("org/bad-filename@gb202"),
+            &["--filename", "README.md"],
+        );
+        let err = try_local_core(&bad_filename_args, &mut progress)
+            .err()
+            .expect("invalid --filename must not fall back to remote planning")
+            .to_string();
+        assert!(err.contains("--filename"), "{err}");
+
+        // Uncached Hub repository with valid flags returns Ok(None) without creating cache root.
+        let uncached_args = online_arguments(Path::new("org/uncached-valid@gb202"), &[]);
+        assert!(try_local_core(&uncached_args, &mut progress).unwrap().is_none());
+        assert!(!dir.join("cache").exists());
+
+        // --offline on an uncached Hub repository must fail immediately without remote fallback.
+        let (offline_args, _) = arguments(
+            dir,
+            Path::new("org/uncached-offline@gb202"),
+            &profile,
+            &config,
+            &["--offline"],
+        );
+        let err = try_local_core(&offline_args, &mut progress)
+            .err()
+            .expect("--offline must reject an uncached Hub repo")
+            .to_string();
+        assert!(err.contains("not available in the Flare cache"), "{err}");
+
+        // Corrupted/mismatched cached envelope binding must surface immediately instead of
+        // silently falling back to the network.
+        let cache_root = dir.join("cache");
+        let store = flare_helios::core::cache::Root::open(&cache_root).unwrap();
+        let publishers: Vec<flare_helios::runtime_core::Publisher> =
+            serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+        let source = flare_helios::core::cache::CoreSource::open(
+            &core,
+            &publishers,
+            flare_helios::core::protection::Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap();
+        let model_key = flare_helios::core::cache::model_key("test-model").unwrap();
+        let installed = store
+            .install_core_staged(source, &model_key, "entry-tp1")
+            .unwrap();
+        let wrong_envelope = [0xAAu8; 32];
+        let tampered_args = online_arguments(Path::new("org/tampered@gb202"), &[]);
+        crate::hub::remember_download(
+            &cache_root,
+            "org/tampered",
+            "gb202",
+            "0123456789abcdef0123456789abcdef01234567",
+            "model.safetensors",
+            &tampered_args.hub,
+            0,
+            &installed,
+            wrong_envelope,
+        )
+        .unwrap();
+        let err = try_local_core(&tampered_args, &mut progress)
+            .err()
+            .expect("tampered cached envelope binding must not be swallowed")
+            .to_string();
+        assert!(
+            err.contains("does not match the signed envelope"),
+            "unexpected error: {err}"
+        );
     }
 }
