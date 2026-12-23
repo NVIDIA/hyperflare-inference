@@ -3991,6 +3991,11 @@ pub(in crate::runtime_core) fn attach_grammar_delivery_ranks(
         return Ok(());
     };
     if is_remote_peer {
+        if ranks.len() != 1 {
+            return Err(invalid(
+                "remote peer grammar_delivery requires exactly one local rank",
+            ));
+        }
         let controller = crate::grammar_delivery::Controller::new_peer(
             descriptor,
             req_cap,

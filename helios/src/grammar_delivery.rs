@@ -882,6 +882,7 @@ struct FrameState {
     finished_mask: u16,
     aborted_mask: u16,
     active: bool,
+    delivered: bool,
 }
 
 fn all_ranks_mask_for_world(world: usize) -> u16 {
@@ -923,37 +924,30 @@ impl FrameTable {
         all_ranks_mask_for_world(self.world)
     }
 
-    fn rank_bit(&self, rank: usize) -> Result<u16> {
-        rank_bit_for_world(self.world, rank).ok_or_else(|| {
-            Error::execution(
-                ExecutionError::State,
-                "grammar delivery rank exceeds configured local world size",
-            )
-        })
+    fn rank_bit(&self, rank: usize) -> std::result::Result<u16, &'static str> {
+        rank_bit_for_world(self.world, rank)
+            .ok_or("grammar delivery rank exceeds configured local world size")
     }
 
-    fn validate_start_for_rank(&self, sequence: u64, rank: usize) -> Result<()> {
+    fn validate_start_for_rank(
+        &self,
+        sequence: u64,
+        rank: usize,
+    ) -> std::result::Result<(), &'static str> {
         let bit = self.rank_bit(rank)?;
         let frame = sequence as usize % STAGING_FRAMES;
         let state = &self.frames[frame];
         if state.active {
             if state.sequence != sequence {
-                return Err(Error::execution(
-                    ExecutionError::State,
+                return Err(
                     "grammar delivery staging frame reused before prior submission finished",
-                ));
+                );
             }
             if (state.started_mask & bit) != 0 {
-                return Err(Error::execution(
-                    ExecutionError::State,
-                    "grammar delivery rank started the same staging frame twice",
-                ));
+                return Err("grammar delivery rank started the same staging frame twice");
             }
             if state.aborted_mask != 0 {
-                return Err(Error::execution(
-                    ExecutionError::State,
-                    "grammar delivery staging frame was aborted",
-                ));
+                return Err("grammar delivery staging frame was aborted");
             }
         }
         Ok(())
@@ -964,27 +958,20 @@ impl FrameTable {
         sequence: u64,
         rank: usize,
         dma_rows_fn: impl FnOnce() -> usize,
-    ) -> Result<(usize, u32, usize)> {
+    ) -> std::result::Result<(usize, u32, usize), &'static str> {
         let bit = self.rank_bit(rank)?;
         let frame = sequence as usize % STAGING_FRAMES;
         if self.frames[frame].active {
             if self.frames[frame].sequence != sequence {
-                return Err(Error::execution(
-                    ExecutionError::State,
+                return Err(
                     "grammar delivery staging frame reused before prior submission finished",
-                ));
+                );
             }
             if (self.frames[frame].started_mask & bit) != 0 {
-                return Err(Error::execution(
-                    ExecutionError::State,
-                    "grammar delivery rank started the same staging frame twice",
-                ));
+                return Err("grammar delivery rank started the same staging frame twice");
             }
             if self.frames[frame].aborted_mask != 0 {
-                return Err(Error::execution(
-                    ExecutionError::State,
-                    "grammar delivery staging frame was aborted",
-                ));
+                return Err("grammar delivery staging frame was aborted");
             }
             self.frames[frame].started_mask |= bit;
             return Ok((
@@ -1004,6 +991,7 @@ impl FrameTable {
             finished_mask: 0,
             aborted_mask: 0,
             active: true,
+            delivered: false,
         };
         Ok((frame, generation, dma_rows))
     }
@@ -1026,7 +1014,11 @@ impl FrameTable {
         }
     }
 
-    fn finish_frame_for_rank(&mut self, sequence: u64, rank: usize) -> Result<()> {
+    fn finish_frame_for_rank(
+        &mut self,
+        sequence: u64,
+        rank: usize,
+    ) -> std::result::Result<(), &'static str> {
         let bit = self.rank_bit(rank)?;
         let all_ranks = self.all_ranks_mask();
         let frame = sequence as usize % STAGING_FRAMES;
@@ -1037,10 +1029,7 @@ impl FrameTable {
             || (state.finished_mask & bit) != 0
             || (state.aborted_mask & bit) != 0
         {
-            return Err(Error::execution(
-                ExecutionError::State,
-                "grammar delivery completion does not match its active staging frame",
-            ));
+            return Err("grammar delivery completion does not match its active staging frame");
         }
         state.finished_mask |= bit;
         if (state.finished_mask | state.aborted_mask) == all_ranks {
@@ -1057,18 +1046,18 @@ impl FrameTable {
     }
 
     #[cfg(test)]
-    fn validate_start(&self, sequence: u64) -> Result<()> {
+    fn validate_start(&self, sequence: u64) -> std::result::Result<(), &'static str> {
         self.validate_start_for_rank(sequence, 0)
     }
 
     #[cfg(test)]
-    fn begin_frame(&mut self, sequence: u64) -> Result<(usize, u32)> {
+    fn begin_frame(&mut self, sequence: u64) -> std::result::Result<(usize, u32), &'static str> {
         let (frame, generation, _) = self.begin_frame_for_rank(sequence, 0, || 1)?;
         Ok((frame, generation))
     }
 
     #[cfg(test)]
-    fn finish_frame(&mut self, sequence: u64) -> Result<()> {
+    fn finish_frame(&mut self, sequence: u64) -> std::result::Result<(), &'static str> {
         self.finish_frame_for_rank(sequence, 0)
     }
 }
@@ -1819,16 +1808,22 @@ impl Controller {
                 "replicated grammar row_mask_index references out-of-range compact mask row",
             ));
         }
-        let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
         let frame = sequence as usize % STAGING_FRAMES;
-        let state = &frames.frames[frame];
+        let state = &mut frames.frames[frame];
         if !state.active || state.sequence != sequence || state.dma_rows != dma_rows {
             return Err(Error::execution(
                 ExecutionError::State,
                 "replicated grammar masks do not match an active peer staging frame",
+            ));
+        }
+        if state.delivered {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "replicated grammar masks delivered to an already-ready peer staging frame",
             ));
         }
         if let Some(staging_frames) = self.staging.as_ref() {
@@ -1861,6 +1856,7 @@ impl Controller {
             }
             publish_staging_ready(staging, state.generation);
         }
+        state.delivered = true;
         Ok(())
     }
 
@@ -1902,7 +1898,9 @@ impl Controller {
                 "grammar delivery controller is cancelled",
             ));
         }
-        frames.validate_start_for_rank(sequence, rank)
+        frames
+            .validate_start_for_rank(sequence, rank)
+            .map_err(|msg| Error::execution(ExecutionError::State, msg))
     }
 
     fn begin_frame(
@@ -1918,9 +1916,11 @@ impl Controller {
                 "grammar delivery controller is cancelled",
             ));
         }
-        frames.begin_frame_for_rank(sequence, rank, || {
-            self.take_step_hint(sequence, fallback_packed_rows)
-        })
+        frames
+            .begin_frame_for_rank(sequence, rank, || {
+                self.take_step_hint(sequence, fallback_packed_rows)
+            })
+            .map_err(|msg| Error::execution(ExecutionError::State, msg))
     }
 
     fn abort_frame_rank(&self, sequence: u64, rank: usize) {
@@ -1948,6 +1948,7 @@ impl Controller {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .finish_frame_for_rank(sequence, rank)
+            .map_err(|msg| Error::execution(ExecutionError::State, msg))
     }
 }
 
@@ -2696,28 +2697,54 @@ mod kani_proofs {
             }
         }
 
-        // Verify start/finish/abort bitmask retirement invariants for any world in 1..=16.
-        let r0 = kani::any::<u8>() as usize;
-        let r1 = kani::any::<u8>() as usize;
-        kani::assume(r0 < world && r1 < world);
-        let b0 = rank_bit_for_world(world, r0).unwrap();
-        let b1 = rank_bit_for_world(world, r1).unwrap();
-        if r0 == r1 {
-            assert_eq!(b0 & b1, b0);
-        } else {
-            assert_eq!(b0 & b1, 0);
-            assert_ne!((b0 | b1) & all_ranks, 0);
-        }
+        // Verify start/finish/abort bitmask retirement invariants through `FrameTable` directly.
+        let mut table = FrameTable::new(world);
+        let seq: u64 = kani::any();
+        let frame = seq as usize % STAGING_FRAMES;
+        let (f0, g0, d0) = table.begin_frame_for_rank(seq, 0, || 2).unwrap();
+        assert_eq!(f0, frame);
+        assert_ne!(g0, 0);
+        assert_eq!(d0, 2);
+        assert!(table.frames[frame].active);
+        assert!(table.validate_start_for_rank(seq, 0).is_err());
 
-        let finished_mask: u16 = kani::any::<u16>() & all_ranks;
-        let aborted_mask: u16 = kani::any::<u16>() & all_ranks;
-        kani::assume((finished_mask & aborted_mask) == 0);
-        let retired = (finished_mask | aborted_mask) == all_ranks;
-        let count = (finished_mask.count_ones() + aborted_mask.count_ones()) as usize;
-        if retired {
-            assert_eq!(count, world);
+        if world == 1 {
+            if kani::any() {
+                table.finish_frame_for_rank(seq, 0).unwrap();
+            } else {
+                table.abort_frame_for_rank(seq, 0);
+            }
+            assert!(!table.frames[frame].active);
         } else {
-            assert!(count < world);
+            let r1 = kani::any::<u8>() as usize;
+            kani::assume(r1 > 0 && r1 < world);
+            let (f1, g1, d1) = table.begin_frame_for_rank(seq, r1, || 99).unwrap();
+            assert_eq!((f1, g1, d1), (f0, g0, d0));
+
+            let abort_r0: bool = kani::any();
+            if abort_r0 {
+                table.abort_frame_for_rank(seq, 0);
+                assert!(table.finish_frame_for_rank(seq, 0).is_err());
+                // After any rank aborts, an unstarted rank cannot start this frame.
+                if world > 2 {
+                    let other = kani::any::<u8>() as usize;
+                    kani::assume(other < world && other != 0 && other != r1);
+                    assert!(table.validate_start_for_rank(seq, other).is_err());
+                }
+                table.finish_frame_for_rank(seq, r1).unwrap();
+            } else {
+                table.finish_frame_for_rank(seq, 0).unwrap();
+                assert!(table.finish_frame_for_rank(seq, 0).is_err());
+                table.abort_frame_for_rank(seq, r1);
+            }
+
+            let state = &table.frames[frame];
+            assert_eq!(state.finished_mask & state.aborted_mask, 0);
+            if world == 2 {
+                assert!(!state.active);
+            } else {
+                assert!(state.active);
+            }
         }
     }
 }
@@ -3439,9 +3466,13 @@ mod tests {
             peer.deliver_replicated(1, 2, 1, &[1, -1, -1, -1], &[1, 2])
                 .is_err()
         );
-        // Valid replicated frame succeeds.
+        // Valid replicated frame succeeds; duplicate delivery to the same active frame fails closed.
         peer.deliver_replicated(1, 2, 1, &[0, 0, -1, -1], &[0x55, 0xaa])
             .unwrap();
+        assert!(
+            peer.deliver_replicated(1, 2, 1, &[0, 0, -1, -1], &[0x55, 0xaa])
+                .is_err()
+        );
         // After cancellation, late delivery is ignored without error.
         peer.cancel();
         peer.deliver_replicated(1, 2, 1, &[0, -1, -1, -1], &[0, 0])
