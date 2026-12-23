@@ -441,7 +441,7 @@ impl RankVmmState {
             execution_context: rank.execution_context(),
             device: rank.device,
             rank: rank.rank,
-            integrated: rank.integrated,
+            integrated: rank.is_unified(),
             multi_host,
             peer_readers: rank.peer_readers.clone(),
             persistent_worker: rank.persistent_worker.clone(),

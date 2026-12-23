@@ -77,6 +77,17 @@ impl DeviceMemoryClass {
         !matches!(self, Self::Discrete)
     }
 
+    /// Explicit conservatism rank (`Discrete < UnifiedDedicated < UnifiedShared`) used to
+    /// select the most restrictive policy across heterogeneous ranks independently of enum
+    /// declaration order.
+    pub const fn conservatism_rank(self) -> u8 {
+        match self {
+            Self::Discrete => 0,
+            Self::UnifiedDedicated => 1,
+            Self::UnifiedShared => 2,
+        }
+    }
+
     /// Promote `UnifiedShared` concurrency and KV policy to `UnifiedDedicated` when an explicit
     /// `--memory-limit` (`greedy` or numeric) defines the serving memory envelope.
     pub const fn with_memory_limit(self, limit: Option<MemoryLimit>) -> Self {
@@ -103,7 +114,7 @@ pub fn most_conservative_memory_class(
 ) -> DeviceMemoryClass {
     classes
         .into_iter()
-        .max()
+        .max_by_key(|class| class.conservatism_rank())
         .unwrap_or(DeviceMemoryClass::Discrete)
 }
 
@@ -1699,6 +1710,30 @@ mod tests {
                 }
             }
         }
+        assert!(
+            DeviceMemoryClass::Discrete.conservatism_rank()
+                < DeviceMemoryClass::UnifiedDedicated.conservatism_rank()
+        );
+        assert!(
+            DeviceMemoryClass::UnifiedDedicated.conservatism_rank()
+                < DeviceMemoryClass::UnifiedShared.conservatism_rank()
+        );
+        assert_eq!(
+            most_conservative_memory_class([
+                DeviceMemoryClass::Discrete,
+                DeviceMemoryClass::UnifiedShared,
+                DeviceMemoryClass::UnifiedDedicated,
+            ]),
+            DeviceMemoryClass::UnifiedShared
+        );
+        assert_eq!(
+            most_conservative_memory_class([
+                DeviceMemoryClass::Discrete,
+                DeviceMemoryClass::UnifiedDedicated,
+            ]),
+            DeviceMemoryClass::UnifiedDedicated
+        );
+        assert_eq!(most_conservative_memory_class([]), DeviceMemoryClass::Discrete);
     }
 
     #[test]

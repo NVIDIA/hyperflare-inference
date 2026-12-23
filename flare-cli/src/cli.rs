@@ -1376,7 +1376,8 @@ pub struct CoreOptions {
     pub gpus: Vec<i32>,
 
     /// Shared KV capacity: auto, memory, context, concurrency, or a positive token count (e.g. 262144).
-    /// `auto` uses `memory` on discrete GPUs and `concurrency` on unified-memory GPUs.
+    /// `auto` uses `memory` on discrete and dedicated unified-memory GPUs, and `shared` on shared
+    /// unified-memory workstations without `--memory-limit`.
     #[arg(
         long,
         default_value = "auto",

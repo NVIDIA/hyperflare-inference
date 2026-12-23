@@ -746,7 +746,7 @@ impl NativeResources {
         // Keep raw system availability for consumption deltas. Clamping both observations
         // to CUDA's smaller total can hide driver/graph allocations while RAM is plentiful.
         #[cfg(unix)]
-        let free = if self.integrated {
+        let free = if self.is_unified() {
             let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
             shared_available(&info, usize::MAX)? as u64
         } else {
@@ -969,7 +969,7 @@ pub(super) fn host_vmm_supported_for_cores(
     !zero_kv
         && extend != KvCacheExtend::Off
         && ranks.iter().zip(cores.iter()).all(|(rank, core)| {
-            if rank.integrated {
+            if rank.is_unified() {
                 return false;
             }
             let Ok(Some((_, host_granularity))) =
@@ -3218,6 +3218,30 @@ pub(super) struct AutomaticConcurrencyFitRequest<'a> {
     pub(super) host_pt_budget: &'a HostPtBudget,
 }
 
+/// Resolve the `(device_pages, host_extend_target_pages)` KV footprint required by
+/// Stage-1 automatic concurrency fitting (`active > 2`, or `active > 1` for explicit
+/// `KvCacheLimit::Tokens`), shared between prefix-cache pool withholding and
+/// `automatic_concurrency_candidate_fits`.
+pub(super) fn automatic_stage1_fit_pages(
+    automatic: bool,
+    enforce_stage1: bool,
+    extend: KvCacheExtend,
+    ram_can_spill: bool,
+    minimum_pages: u64,
+    target_pages: u64,
+    stage1_target_pages: u64,
+) -> (u64, Option<u64>) {
+    if !automatic || !enforce_stage1 {
+        (minimum_pages, None)
+    } else if ram_can_spill && extend == KvCacheExtend::Ram {
+        (target_pages.max(minimum_pages), Some(stage1_target_pages))
+    } else if matches!(extend, KvCacheExtend::Tokens(_)) {
+        (target_pages.max(minimum_pages), None)
+    } else {
+        (stage1_target_pages, None)
+    }
+}
+
 /// Evaluate whether an automatic-concurrency candidate fits in local VRAM (and host RAM when
 /// `--kv-cache-extend <TOKENS>` or explicit `ram` Stage-1 targets require spilling beyond `pages`),
 /// accounting for `pin_in_device` KV planes so `size_caches` steps down concurrency before mapping
@@ -3593,11 +3617,11 @@ impl NativeModel {
             if policy.occupied.is_none() {
                 continue;
             }
-            let fixed = if rank.integrated {
+            let fixed = if rank.is_unified() {
                 cores
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |total, (p, _)| {
                         fixed_bytes(p, true)
                             .and_then(|n| {
@@ -3617,7 +3641,7 @@ impl NativeModel {
             };
             let current = unsafe { rank.memory_snapshot()? };
             let loaded = fixed
-                .checked_add(if rank.integrated {
+                .checked_add(if rank.is_unified() {
                     embedding_host_bytes
                 } else {
                     0
@@ -3629,7 +3653,7 @@ impl NativeModel {
                 loaded,
                 policy,
                 headroom(&self.server_config, Some(prepared))?,
-                rank.integrated,
+                rank.is_unified(),
                 0,
             )?;
         }
@@ -3722,27 +3746,27 @@ impl NativeModel {
                 memory.free = memory.free.saturating_sub(additional_device_bytes);
             }
         }
-        let integrated = self.ranks.iter().filter(|rank| rank.integrated).count() as u64;
+        let integrated = self.ranks.iter().filter(|rank| rank.is_unified()).count() as u64;
         let integrated_state = (integrated > 0)
             .then(|| -> Result<(MemorySnapshot, u64, u64)> {
                 let free = observations
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .map(|(m, _)| m.free)
                     .min()
                     .unwrap();
                 let total = observations
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .map(|(m, _)| m.total)
                     .min()
                     .unwrap();
                 let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |n, (p, _)| {
                         fixed_bytes(p, true).and_then(|bytes| {
                             n.checked_add(bytes)
@@ -3752,7 +3776,7 @@ impl NativeModel {
                 let observed_drop = initial
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .map(|(m, _)| m.free.saturating_sub(free))
                     .max()
                     .unwrap_or(0);
@@ -3947,12 +3971,12 @@ impl NativeModel {
         let mut available = Vec::new();
         let mut loaded_bytes = Vec::new();
         for (index, (rank, core)) in self.ranks.iter().zip(cores.iter()).enumerate() {
-            let (memory, loaded, future, share) = if rank.integrated {
+            let (memory, loaded, future, share) = if rank.is_unified() {
                 let memory = MemorySnapshot {
                     free: observations
                         .iter()
                         .zip(&self.ranks)
-                        .filter(|(_, r)| r.integrated)
+                        .filter(|(_, r)| r.is_unified())
                         .map(|(m, _)| m.free)
                         .min()
                         .unwrap(),
@@ -3961,7 +3985,7 @@ impl NativeModel {
                 let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |n, (p, _)| {
                         fixed_bytes(p, true).and_then(|bytes| {
                             n.checked_add(bytes)
@@ -4005,7 +4029,7 @@ impl NativeModel {
                     loaded,
                     policy,
                     reserve,
-                    rank.integrated,
+                    rank.is_unified(),
                     future,
                 )? / share,
             );
@@ -4057,20 +4081,19 @@ impl NativeModel {
             options.kv_cache_limit,
             active as u64,
         );
+        let host_vmm_supported =
+            host_vmm_supported_for_cores(&self.ranks, cores, zero_kv, options.kv_cache_extend);
         let mut pool_host_charge = 0u64;
         if let Some(pool) = options.prefix_cache.pool.as_ref().filter(|_| !probe) {
-            let serving_pages = if automatic
-                && self.cluster().is_none()
-                && enforce_stage1
-                && options.kv_cache_extend != KvCacheExtend::Ram
-                && !matches!(options.kv_cache_extend, KvCacheExtend::Tokens(_))
-            {
-                stage1_target_pages
-            } else if automatic && self.cluster().is_none() && enforce_stage1 {
-                target_pages.max(minimum_pages)
-            } else {
-                minimum_pages
-            };
+            let (serving_pages, _) = automatic_stage1_fit_pages(
+                automatic,
+                enforce_stage1,
+                options.kv_cache_extend,
+                host_vmm_supported && has_spillable_kv_plane(cores),
+                minimum_pages,
+                target_pages,
+                stage1_target_pages,
+            );
             let minimum = cores
                 .iter()
                 .map(|core| {
@@ -4102,7 +4125,7 @@ impl NativeModel {
                     .zip(&minimum)
                     .zip(&self.ranks)
                     .map(|((&available, &minimum), rank)| {
-                        (available.saturating_sub(minimum), rank.integrated)
+                        (available.saturating_sub(minimum), rank.is_unified())
                     })
                     .collect(),
             };
@@ -4140,7 +4163,7 @@ impl NativeModel {
             };
             for ((available, charge), rank) in available.iter_mut().zip(charges).zip(&self.ranks) {
                 *available = available.saturating_sub(charge);
-                if rank.integrated {
+                if rank.is_unified() {
                     pool_host_charge = pool_host_charge.saturating_add(charge);
                 }
             }
@@ -4154,8 +4177,6 @@ impl NativeModel {
                 .as_ref()
                 .is_some_and(|exec| !exec.async_transfers.is_empty())
         });
-        let host_vmm_supported =
-            host_vmm_supported_for_cores(&self.ranks, cores, zero_kv, options.kv_cache_extend);
         let used_host_before_async = host_future.saturating_add(pool_host_charge);
         let host_ram_before_async = if host_vmm_supported {
             host_budget_for(used_host_before_async)?
@@ -4196,7 +4217,7 @@ impl NativeModel {
             )
         };
         let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
-        let rank_integrated: Vec<bool> = self.ranks.iter().map(|r| r.integrated).collect();
+        let rank_integrated: Vec<bool> = self.ranks.iter().map(|r| r.is_unified()).collect();
         let discrete_ranks = rank_integrated.iter().filter(|&&i| !i).count();
         let (mut discrete_avail, discrete_total) = if discrete_ranks > 0 {
             async_transfer_host_ram(
@@ -4210,7 +4231,7 @@ impl NativeModel {
         if discrete_ranks > 0 && has_async_transfers {
             let physical = host_ram_bytes().map(|s| s.free);
             for (rank, core) in self.ranks.iter().zip(cores.iter()) {
-                if rank.integrated
+                if rank.is_unified()
                     || core
                         .execution
                         .as_ref()
@@ -4328,7 +4349,7 @@ impl NativeModel {
                 .zip(cores.iter())
                 .enumerate()
             {
-                let (ram_avail, ram_total, local_ranks) = if rank.integrated {
+                let (ram_avail, ram_total, local_ranks) = if rank.is_unified() {
                     (
                         avail.saturating_sub(
                             min_kv_reserve[idx].saturating_add(min_pool_reserve[idx]),
@@ -4345,7 +4366,7 @@ impl NativeModel {
                     ram_total,
                     local_ranks,
                     options.pool_ram_limit,
-                    rank.integrated,
+                    rank.is_unified(),
                 );
                 *avail = avail.saturating_sub(planned.device_reserve);
                 async_transfer_host_total =
@@ -4453,7 +4474,7 @@ impl NativeModel {
                 .ranks
                 .iter()
                 .zip(&min_pool_reserve)
-                .filter(|(rank, _)| rank.integrated)
+                .filter(|(rank, _)| rank.is_unified())
                 .fold(0u64, |total, (_, &bytes)| total.saturating_add(bytes));
             let pool_host_free = capture_host_free(integrated_min)?;
             let preferred_reserve = compute_preferred_kv_reserve(
@@ -4468,7 +4489,7 @@ impl NativeModel {
                 minimum_pages,
                 ceiling,
                 preferred_tokens,
-                |rank, pages| capture_cost(self.ranks[rank].integrated, pages, pool_host_free),
+                |rank, pages| capture_cost(self.ranks[rank].is_unified(), pages, pool_host_free),
             )?;
             let pinned_tokens_floor = if zero_kv {
                 vec![0; cores.len()]
@@ -4484,7 +4505,7 @@ impl NativeModel {
                     ceiling,
                     &host_pt_budget,
                     |rank, pages| {
-                        capture_cost(self.ranks[rank].integrated, pages, pool_host_free)
+                        capture_cost(self.ranks[rank].is_unified(), pages, pool_host_free)
                     },
                 )?
             };
@@ -4527,7 +4548,7 @@ impl NativeModel {
                 .ok_or_else(|| invalid("agreed device pool footprint overflow"))?;
             for (budget, rank) in available.iter_mut().zip(&self.ranks) {
                 *budget = budget.saturating_sub(per_rank);
-                if rank.integrated {
+                if rank.is_unified() {
                     device_pool_integrated_bytes =
                         device_pool_integrated_bytes.saturating_add(per_rank);
                 }
@@ -4536,20 +4557,18 @@ impl NativeModel {
         let host_growth = capture_host_free(device_pool_integrated_bytes)?;
         let replicated_kv_allocs = replicated_kv_allocations(cores, &contract);
         if automatic {
-            // Multi-host proposals can shrink through agreement. A local rank checks the
-            // mandatory floor first. Single-host probes shed concurrency down to 2 (`enforce_stage1`)
-            // before allowing KV capacity to drop below the Stage-1 sequence-length target.
-            let (pages, host_extend_target_pages) = if probe && self.cluster().is_some() {
-                (minimum_pages, None)
-            } else if !enforce_stage1 {
-                (minimum_pages, None)
-            } else if l0_eligible && options.kv_cache_extend == KvCacheExtend::Ram {
-                (target_pages.max(minimum_pages), Some(stage1_target_pages))
-            } else if matches!(options.kv_cache_extend, KvCacheExtend::Tokens(_)) {
-                (target_pages.max(minimum_pages), None)
-            } else {
-                (stage1_target_pages, None)
-            };
+            // Both single-host and multi-host ranks enforce Stage-1 sequence-length KV targets
+            // during `Probe` and `Allocate`, matching the footprint withheld from prefix-cache
+            // pool registration so infeasible slot counts step down before `pool::start`.
+            let (pages, host_extend_target_pages) = automatic_stage1_fit_pages(
+                true,
+                enforce_stage1,
+                options.kv_cache_extend,
+                l0_eligible,
+                minimum_pages,
+                target_pages,
+                stage1_target_pages,
+            );
             let mut fits = automatic_concurrency_candidate_fits(
                 cores,
                 &available,
@@ -4569,7 +4588,7 @@ impl NativeModel {
                     local_ranks: self.ranks.len(),
                     host_pt_budget: &host_pt_budget,
                 },
-                |idx, p| capture_cost(self.ranks[idx].integrated, p, host_growth),
+                |idx, p| capture_cost(self.ranks[idx].is_unified(), p, host_growth),
             )?;
             if probe {
                 return Ok(CacheSizing::CandidateFits(fits));
@@ -4608,7 +4627,7 @@ impl NativeModel {
             }
         }
         let capture_reserve = |rank: usize, pages: u64| -> Option<u64> {
-            capture_cost(self.ranks[rank].integrated, pages, host_growth)
+            capture_cost(self.ranks[rank].is_unified(), pages, host_growth)
         };
         let (mut local_rows, local_device_pages, _) = capacities(
             cores,
@@ -4668,7 +4687,11 @@ impl NativeModel {
         } else if ceiling.is_some_and(|limit| pages == limit.maximum) {
             match options.kv_cache_limit {
                 KvCacheLimit::Tokens(_) => "token limit".into(),
-                mode => mode.to_string(),
+                mode => super::policy::effective_kv_limit_label(
+                    mode,
+                    host_class,
+                    options.memory_limit,
+                ),
             }
         } else if pages == extent {
             "prepared extent".into()
@@ -4760,7 +4783,7 @@ impl NativeModel {
             ));
         }
         #[cfg(target_os = "linux")]
-        let meminfo_warning = if self.ranks.iter().any(|rank| rank.integrated) {
+        let meminfo_warning = if self.ranks.iter().any(|rank| rank.is_unified()) {
             LinuxMemInfo::read().and_then(|info| {
                 append_integrated_meminfo(&mut summary, info, limiting == "memory")
             })
@@ -6270,7 +6293,7 @@ pub(super) mod tests {
             owner.allocate(&p, &phase).unwrap();
             let memory = owner.memory_snapshot().unwrap();
             assert_eq!(memory.total, initial.total);
-            let loaded = fixed_bytes(&p, owner.integrated)
+            let loaded = fixed_bytes(&p, owner.is_unified())
                 .unwrap()
                 .max(initial.free.saturating_sub(memory.free));
             let remaining = |cap| {
@@ -6279,7 +6302,7 @@ pub(super) mod tests {
                     owner.memory_class,
                     memory.total,
                 );
-                limited_budget(memory, loaded, policy, 0, owner.integrated, 0)
+                limited_budget(memory, loaded, policy, 0, owner.is_unified(), 0)
             };
             assert!(remaining(loaded.saturating_sub(1)).is_err());
             assert_eq!(remaining(loaded + (16 << 20)).unwrap(), 16 << 20);
@@ -10286,6 +10309,92 @@ Threads:\t48
         // 3. Stage 3: 2 GiB cache budget cannot hold C=2 floor (1.5 GiB rows + 1 GiB min KV = 2.5 GiB),
         //    so survival fallback drops 2 -> 1 (1 GiB rows + 0.5 GiB min KV = 1.5 GiB <= 2 GiB).
         assert_eq!(solve_slots(2 * gib, 8), Some(1));
+    }
+
+    #[test]
+    fn automatic_stage1_fit_pages_matches_probe_allocate_and_pool_withholding() {
+        let min_pages = 256;
+        let target_pages = 512;
+        let stage1_pages = 2_048;
+
+        // Disabled when concurrency is explicit or Stage 2 holds 2 slots (`!enforce_stage1`).
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                false,
+                true,
+                KvCacheExtend::Auto,
+                false,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (min_pages, None)
+        );
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                true,
+                false,
+                KvCacheExtend::Auto,
+                false,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (min_pages, None)
+        );
+        // Stage 1 with Off/Auto requires stage1_pages in device memory.
+        for extend in [KvCacheExtend::Off, KvCacheExtend::Auto] {
+            assert_eq!(
+                automatic_stage1_fit_pages(
+                    true,
+                    true,
+                    extend,
+                    true,
+                    min_pages,
+                    target_pages,
+                    stage1_pages,
+                ),
+                (stage1_pages, None)
+            );
+        }
+        // Stage 1 with Ram uses host extension when spillable, and device memory when not.
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                true,
+                true,
+                KvCacheExtend::Ram,
+                true,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (target_pages, Some(stage1_pages))
+        );
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                true,
+                true,
+                KvCacheExtend::Ram,
+                false,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (stage1_pages, None)
+        );
+        // Stage 1 with explicit Tokens checks target_pages in VRAM (host target handled separately).
+        assert_eq!(
+            automatic_stage1_fit_pages(
+                true,
+                true,
+                KvCacheExtend::Tokens(NonZeroU64::new(262_144).unwrap()),
+                true,
+                min_pages,
+                target_pages,
+                stage1_pages,
+            ),
+            (target_pages, None)
+        );
     }
 
     #[test]

@@ -479,8 +479,9 @@ impl DeploymentCapabilities {
                 prepared as u64,
             );
             if class_cap < prepared as u64 {
+                let effective_class = host_class.with_memory_limit(options.memory_limit);
                 budgets.concurrency_reason = Some(format!(
-                    "capped at {class_cap} of {prepared} for {host_class} memory class"
+                    "capped at {class_cap} of {prepared} for {effective_class} memory class"
                 ));
             }
             class_cap
@@ -499,18 +500,14 @@ impl DeploymentCapabilities {
             .map(|p| p.maximum)
             .min()
             .unwrap_or(0);
+        let any_unified = devices.iter().any(DeviceCapability::is_unified);
         for active in (min..=max).rev() {
             trial.max_concurrency = Some(active as usize);
-            let stage1_tokens = if options.max_concurrency.is_none()
+            let enforce_stage1 = options.max_concurrency.is_none()
                 && self.page_tokens > 0
                 && logical > 0
-                && policy::enforces_context_before_concurrency(options.kv_cache_limit, active)
-                && options.kv_cache_extend != crate::runtime_core::KvCacheExtend::Ram
-                && !matches!(
-                    options.kv_cache_extend,
-                    crate::runtime_core::KvCacheExtend::Tokens(_)
-                )
-            {
+                && policy::enforces_context_before_concurrency(options.kv_cache_limit, active);
+            if active > min && enforce_stage1 {
                 let ceiling = memory::page_ceiling_for_draft(
                     options.kv_cache_limit,
                     host_class,
@@ -536,23 +533,52 @@ impl DeploymentCapabilities {
                     ceiling.map(|c| c.maximum),
                     virtual_pages,
                 );
-                Some(target_pages.saturating_mul(logical))
-            } else if active > min {
-                memory::preferred_kv_tokens(options, self.has_device_pool)
-            } else {
-                None
-            };
-            if active > min
-                && stage1_tokens.is_some()
-                && let Feasibility::Infeasible { reason, .. } =
-                    evaluate_memory(self, devices, host, None, &trial, stage1_tokens, None)?
-            {
-                budgets.concurrency_reason = Some(format!(
-                    "{active} requests with full-context KV target: {reason}"
-                ));
-                continue;
+                let target_tokens = target_pages.saturating_mul(logical);
+                let stage1_check = match options.kv_cache_extend {
+                    crate::runtime_core::KvCacheExtend::Tokens(_) => {
+                        memory::preferred_kv_tokens(options, self.has_device_pool)
+                            .map(|tokens| (Some(tokens), None))
+                    }
+                    crate::runtime_core::KvCacheExtend::Ram if !any_unified => {
+                        let preferred = memory::preferred_kv_tokens(options, self.has_device_pool);
+                        let host_target = std::num::NonZeroU64::new(target_tokens);
+                        (preferred.is_some() || host_target.is_some())
+                            .then_some((preferred, host_target))
+                    }
+                    crate::runtime_core::KvCacheExtend::Ram => None,
+                    crate::runtime_core::KvCacheExtend::Off
+                    | crate::runtime_core::KvCacheExtend::Auto => {
+                        Some((Some(target_tokens), None))
+                    }
+                };
+                if let Some((preferred, host_target)) = stage1_check
+                    && let Feasibility::Infeasible { reason, .. } = evaluate_memory(
+                        self,
+                        devices,
+                        host,
+                        None,
+                        &trial,
+                        preferred,
+                        host_target,
+                        None,
+                    )?
+                {
+                    budgets.concurrency_reason = Some(format!(
+                        "{active} requests with full-context KV target: {reason}"
+                    ));
+                    continue;
+                }
             }
-            match evaluate_memory(self, devices, host, None, &trial, None, Some(&mut budgets))? {
+            match evaluate_memory(
+                self,
+                devices,
+                host,
+                None,
+                &trial,
+                None,
+                None,
+                Some(&mut budgets),
+            )? {
                 Feasibility::Feasible => return Ok((active, budgets)),
                 Feasibility::Infeasible { reason, .. } if active == min => {
                     return Err(invalid(reason));

@@ -1510,8 +1510,6 @@ impl NativeModel {
                 None if cores.iter().any(|c| {
                     super::device_memory::probe_device_memory_class(true, c.architecture)
                         == super::policy::DeviceMemoryClass::UnifiedShared
-                        || super::device_memory::probe_device_memory_class(false, c.architecture)
-                            == super::policy::DeviceMemoryClass::UnifiedShared
                 }) =>
                 {
                     let caps = NativeResources::visible_device_capabilities(devices)?;
@@ -1534,7 +1532,7 @@ impl NativeModel {
                 )?);
             }
             if let Some(reason) = options.embedding_share_requirement(
-                model.ranks.iter().any(|rank| rank.integrated),
+                model.ranks.iter().any(|rank| rank.is_unified()),
             ) {
                 if options.embedding_table_share_from_config {
                     // Sharing is qualified on discrete GPUs only; a host-wide key must not
@@ -1616,7 +1614,7 @@ impl NativeModel {
                 }
             }
             let has_engram = !engram.is_empty();
-            let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
+            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
             let initial = match before_contexts {
                 Some(initial) => initial,
                 None => model
@@ -1638,7 +1636,7 @@ impl NativeModel {
                 let fixed_model_bytes = cores
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |acc, (core, _)| {
                         Ok::<u64, crate::Error>(
                             acc.saturating_add(super::memory::fixed_bytes(core, true)?),
@@ -1647,7 +1645,7 @@ impl NativeModel {
                 let min_device_pool_bytes = cores
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |acc, (core, _)| {
                         Ok::<u64, crate::Error>(
                             acc.saturating_add(super::memory::min_device_pool_bytes(core)?),
@@ -1656,14 +1654,14 @@ impl NativeModel {
                 let min_free = initial
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .map(|(m, _)| m.free)
                     .min()
                     .unwrap_or(0);
                 let min_total = initial
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .map(|(m, _)| m.total)
                     .min()
                     .unwrap_or(0);
@@ -1673,7 +1671,7 @@ impl NativeModel {
                     .as_u64()
                     .unwrap_or(0);
                 let rank_integrated: Vec<bool> =
-                    model.ranks.iter().map(|r| r.integrated).collect();
+                    model.ranks.iter().map(|r| r.is_unified()).collect();
                 let draft_page_offset = super::memory::draft_page_offset(&prepared);
                 let kv_concurrency_bytes = unified_kv_priority_bytes(
                     cores,
@@ -1726,7 +1724,7 @@ impl NativeModel {
                 let wddm_non_local_budget = model
                     .ranks
                     .iter()
-                    .filter(|r| !r.integrated)
+                    .filter(|r| !r.is_unified())
                     .filter_map(|rank| {
                         rank.wddm_adapter
                             .get_or_init(|| super::wddm::Adapter::open(rank.device))
@@ -1831,7 +1829,7 @@ impl NativeModel {
                     options.kv_cache_extend,
                 );
                 let rank_integrated: Vec<bool> =
-                    model.ranks.iter().map(|r| r.integrated).collect();
+                    model.ranks.iter().map(|r| r.is_unified()).collect();
                 let os_reserve = flare_selene::offload::host_reserve_bytes(host.total);
                 let host_avail_pinned = {
                     let base = host
@@ -2313,7 +2311,7 @@ impl NativeModel {
                 && !options.prefix_cache.enabled()
                 && model.cluster().is_none()
                 && model.ranks.len() == 1
-                && !model.ranks[0].integrated
+                && !model.ranks[0].is_unified()
                 && super::selection::fixed_batch_staging(
                     cores[0].execution.as_ref().unwrap(),
                     &prepared,
@@ -2639,8 +2637,10 @@ impl NativeModel {
                             && slots == class_cap
                             && class_cap < prepared_active
                         {
+                            let effective_class =
+                                host_class.with_memory_limit(options.memory_limit);
                             format!(
-                                "automatic {slots} of {prepared_active} for {host_class} memory class"
+                                "automatic {slots} of {prepared_active} for {effective_class} memory class"
                             )
                         } else {
                             format!("automatic {slots} of {prepared_active} for KV cache")
@@ -2942,7 +2942,7 @@ impl NativeModel {
                 .filter(|(_, rank)| *rank == 0)
                 .map(|(shared, _)| shared.cache_bytes())
                 .sum();
-            let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
+            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
             if let Some(warning) = super::memory::read_process_vm_swap().and_then(|vm_swap| {
                 super::memory::engram_swap_warning(vm_swap, engram_cache_bytes, any_integrated)
             }) {
@@ -3312,7 +3312,7 @@ impl NativeModel {
             .cluster
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
-        let integrated = self.ranks.iter().any(|rank| rank.integrated);
+        let integrated = self.ranks.iter().any(|rank| rank.is_unified());
         struct PhaseScanObserver(crate::startup::PhaseReporter);
         impl crate::offload::ScanObserver for PhaseScanObserver {
             fn start(&self, label: &str, total: usize) {

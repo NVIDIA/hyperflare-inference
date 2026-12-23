@@ -1699,9 +1699,19 @@ fn check_deployment_feasibility(
     options: &LoadOptions,
     preferred_tokens: Option<u64>,
 ) -> Result<Feasibility> {
-    evaluate_memory(cap, devices, host_ram, requested_rank, options, preferred_tokens, None)
+    evaluate_memory(
+        cap,
+        devices,
+        host_ram,
+        requested_rank,
+        options,
+        preferred_tokens,
+        None,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_memory(
     cap: &DeploymentCapabilities,
     devices: &[DeviceCapability],
@@ -1709,6 +1719,7 @@ fn evaluate_memory(
     requested_rank: Option<u32>,
     options: &LoadOptions,
     preferred_tokens: Option<u64>,
+    host_extend_target: Option<NonZeroU64>,
     mut budgets: Option<&mut plan::Budgets>,
 ) -> Result<Feasibility> {
     options
@@ -1838,7 +1849,10 @@ fn evaluate_memory(
             if !dev.is_unified() {
                 continue;
             }
-            unified_class = unified_class.max(dev.memory_class);
+            unified_class = super::policy::most_conservative_memory_class([
+                unified_class,
+                dev.memory_class,
+            ]);
             shared_memory = Some(match shared_memory {
                 None => dev.memory,
                 Some(prev) => MemorySnapshot {
@@ -2144,8 +2158,13 @@ fn evaluate_memory(
         budgets.async_host = async_host_ram.free;
     }
     let pinned_host_for_pt = total_fixed_mapped_host.saturating_add(engram_plan.staging_bytes);
-    // Host RAM for `--kv-cache-extend <TOKENS>` KV bytes beyond each rank's VRAM: rank-private
-    // planes count on every local rank, replicated planes once for the whole host.
+    let host_kv_target = match options.kv_cache_extend {
+        KvCacheExtend::Tokens(target_tokens) => Some((target_tokens, false)),
+        _ => host_extend_target.map(|target_tokens| (target_tokens, true)),
+    };
+    // Host RAM for `--kv-cache-extend <TOKENS>` (and Stage-1 `--kv-cache-extend ram` targets)
+    // KV bytes beyond each rank's VRAM: rank-private planes count on every local rank, replicated
+    // planes once for the whole host.
     let mut kv_host_private = 0u64;
     let mut kv_host_replicated = 0u64;
 
@@ -2255,7 +2274,7 @@ fn evaluate_memory(
                 reason,
             });
         }
-        if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
+        if let Some((target_tokens, stage1_ram_extend)) = host_kv_target
             && !rank.kv_planes.is_empty()
         {
             let page_tokens = cap.logical_page_tokens.max(1);
@@ -2281,10 +2300,15 @@ fn evaluate_memory(
                 .checked_add(spillable_min_kv_bytes)
                 .ok_or_else(|| invalid("KV cache target overflows address space"))?;
             if required_device_kv > max_vram_for_kv {
+                let label = if stage1_ram_extend {
+                    format!("--kv-cache-extend ram target ({target_tokens} tokens)")
+                } else {
+                    format!("--kv-cache-extend {target_tokens}")
+                };
                 return Ok(Feasibility::Infeasible {
                     scope: InfeasibilityScope::Device,
                     reason: format!(
-                        "rank {} --kv-cache-extend {target_tokens} needs {} device KV backing ({} pinned device KV backing + {} minimum spillable KV) > {} available VRAM",
+                        "rank {} {label} needs {} device KV backing ({} pinned device KV backing + {} minimum spillable KV) > {} available VRAM",
                         rank.rank,
                         format_gib(required_device_kv),
                         format_gib(target_kv.pinned),
@@ -2314,16 +2338,34 @@ fn evaluate_memory(
             kv_host_replicated = kv_host_replicated.max(shared_spill);
         }
     }
-    if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
-        && host_ram.total > 0
+    if let Some((target_tokens, stage1_ram_extend)) = host_kv_target
+        && (stage1_ram_extend || host_ram.total > 0)
     {
         let host_needed = kv_host_private.saturating_add(kv_host_replicated);
-        let host_available = host_ram.free.saturating_sub(total_host_required);
+        let host_available = if stage1_ram_extend {
+            if host_ram.total > 0 {
+                flare_selene::offload::host_pool_budget_from(
+                    host_after_fixed,
+                    host_ram.total,
+                    offload_plan.host_future,
+                    true,
+                )
+            } else {
+                0
+            }
+        } else {
+            host_ram.free.saturating_sub(total_host_required)
+        };
         if host_needed > host_available {
+            let label = if stage1_ram_extend {
+                format!("--kv-cache-extend ram target ({target_tokens} tokens)")
+            } else {
+                format!("--kv-cache-extend {target_tokens}")
+            };
             return Ok(Feasibility::Infeasible {
                 scope: InfeasibilityScope::Host,
                 reason: format!(
-                    "{host_prefix}--kv-cache-extend {target_tokens} needs {} host RAM for KV beyond VRAM > {} available; combined VRAM + host RAM cannot back the target",
+                    "{host_prefix}{label} needs {} host RAM for KV beyond VRAM > {} available; combined VRAM + host RAM cannot back the target",
                     format_gib(host_needed),
                     format_gib(host_available),
                 ),
@@ -2455,9 +2497,7 @@ fn select_from_matching<'a>(
                 cand_pref.is_some() && check(cand, &trial_opts, cand_pref)?.is_some();
             if misses_target || cand_pref.is_none() {
                 if let Some(reason) = check(cand, &trial_opts, None)? {
-                    if rejection.is_none() {
-                        rejection = Some(reason);
-                    }
+                    rejection = Some(reason);
                     continue;
                 }
             }
@@ -5395,6 +5435,7 @@ mod tests {
                     Some(rank),
                     &LoadOptions::default(),
                     None,
+                    None,
                     Some(&mut budgets),
                 )
                 .unwrap();
@@ -6440,5 +6481,212 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn preview_device_pool_stage2_holds_two_slots_below_128k_kv() {
+        use crate::runtime_core::{RankNeeds, memory::tests::core};
+        let mut cap = qwen38_pooled(0);
+        cap.max_active = 8;
+        cap.max_sequence_tokens = 131_072;
+        cap.ranks[0].kv_planes[0].unit_bytes = 4 * MIB; // 128 Ki = 2,048 pages = 8 GiB; 2-slot floor = 1 GiB
+        cap.ranks[0].state_row_unit_bytes = 256 * MIB;
+        let mut rank = core(256 * MIB, 4 * MIB, 16_384);
+        rank.execution = Some(rwire::Execution {
+            graphs: vec![rwire::ExecutionGraph {
+                kind: "decode".into(),
+                batch_capacity: 8,
+                token_capacity: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let profile = plan::ServingProfile {
+            contract: &rwire::ServingContract::default(),
+            candidates: &[],
+            ranks: vec![RankNeeds {
+                architecture: cap.architecture,
+                device_bytes: cap.ranks[0].fixed_device_bytes,
+            }],
+            deployment: Some(cap),
+            cores: &[rank],
+            embedding_groups: Vec::new(),
+        };
+        // Fixed (6 GiB) + min pool (338 MiB) + context/headroom (~2.6 GiB) + async reserve (~0.4 GiB)
+        // + 2-slot rows (0.75 GiB) + 2-slot min KV (1 GiB) = ~11.1 GiB fits in 14 GiB free,
+        // while 128 Ki KV (8 GiB) requires ~18 GiB > 14 GiB. Stage 1 sheds 8..3, and Stage 2
+        // must hold 2 slots instead of stepping down to 1.
+        let estimate = profile
+            .estimate(
+                &[discrete_gpu(14, 24)],
+                ram(64 * GIB, 64 * GIB),
+                &LoadOptions::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(estimate.concurrency, 2);
+        assert!(estimate.device_kv_pages * 64 < 131_072);
+    }
+
+    #[test]
+    fn preview_discrete_kv_extend_ram_enforces_stage1_against_vram_plus_host_ram() {
+        use crate::runtime_core::{RankNeeds, memory::tests::core};
+        let mut cap = qwen38_resident(0);
+        cap.max_active = 8;
+        cap.max_sequence_tokens = 131_072;
+        cap.ranks[0].fixed_device_bytes = 64 * GIB;
+        cap.ranks[0].fixed_mapped_host_bytes = 0;
+        cap.ranks[0].kv_planes[0].unit_bytes = 4 * MIB; // 128 Ki = 8 GiB; C=8 Stage 1 = 184 Ki = 11.5 GiB
+        cap.ranks[0].state_row_unit_bytes = 512 * MIB; // C=8 rows = 4.5 GiB
+        let mut rank = core(512 * MIB, 4 * MIB, 16_384);
+        rank.execution = Some(rwire::Execution {
+            graphs: vec![rwire::ExecutionGraph {
+                kind: "decode".into(),
+                batch_capacity: 8,
+                token_capacity: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let profile = plan::ServingProfile {
+            contract: &rwire::ServingContract::default(),
+            candidates: &[],
+            ranks: vec![RankNeeds {
+                architecture: cap.architecture,
+                device_bytes: cap.ranks[0].fixed_device_bytes,
+            }],
+            deployment: Some(cap),
+            cores: &[rank],
+            embedding_groups: Vec::new(),
+        };
+        let options = LoadOptions {
+            kv_cache_extend: KvCacheExtend::Ram,
+            ..Default::default()
+        };
+        // 75 GiB free VRAM holds fixed (~66.6 GiB with headroom/context) + C=8 rows (4.5 GiB) +
+        // C=8 minimum KV (4 GiB) => ~3.9 GiB VRAM for KV, requiring ~7.6 GiB host spill for C=8
+        // Stage 1 (11.5 GiB).
+        // With tight host RAM (4 GiB free / 16 GiB total -> ~3.5 GiB usable after host reserve),
+        // combined VRAM + host RAM cannot fit C=8 Stage 1, so `estimate` must shed concurrency.
+        let tight = profile
+            .estimate(&[discrete_gpu(75, 96)], ram(4 * GIB, 16 * GIB), &options)
+            .unwrap()
+            .unwrap();
+        assert!(
+            tight.concurrency < 8,
+            "tight host RAM should shed concurrency under --kv-cache-extend ram, got {}",
+            tight.concurrency
+        );
+        // With plentiful host RAM (64 GiB free / 64 GiB total), combined VRAM + host RAM backs
+        // C=8 Stage 1 cleanly and preserves full concurrency.
+        let plentiful = profile
+            .estimate(&[discrete_gpu(75, 96)], ram(64 * GIB, 64 * GIB), &options)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plentiful.concurrency, 8);
+    }
+
+    #[test]
+    fn preview_unified_shared_greedy_reports_promoted_memory_class_in_concurrency_reason() {
+        use crate::runtime_core::{RankNeeds, memory::tests::core};
+        let mut cap = qwen38_resident(0);
+        cap.architecture = [12, 1];
+        cap.max_active = 16;
+        cap.ranks[0].fixed_device_bytes = 20 * GIB;
+        cap.ranks[0].fixed_mapped_host_bytes = 0;
+        let mut rank = core(4 * MIB, 2 * MIB, 65_536);
+        rank.execution = Some(rwire::Execution {
+            graphs: vec![rwire::ExecutionGraph {
+                kind: "decode".into(),
+                batch_capacity: 16,
+                token_capacity: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let profile = plan::ServingProfile {
+            contract: &rwire::ServingContract::default(),
+            candidates: &[],
+            ranks: vec![RankNeeds {
+                architecture: cap.architecture,
+                device_bytes: cap.ranks[0].fixed_device_bytes,
+            }],
+            deployment: Some(cap),
+            cores: &[rank],
+            embedding_groups: Vec::new(),
+        };
+        let dev = DeviceCapability {
+            architecture: [12, 1],
+            memory_class: DeviceMemoryClass::UnifiedShared,
+            memory: MemorySnapshot {
+                free: 112 * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: Some(48),
+        };
+        let estimate = profile
+            .estimate(
+                &[dev],
+                ram(112 * GIB, 128 * GIB),
+                &LoadOptions {
+                    memory_limit: Some(MemoryLimit::Greedy),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(estimate.concurrency, 8);
+        let reason = estimate.concurrency_reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("unified_dedicated"),
+            "expected promoted memory class in reason, got: {reason}"
+        );
+    }
+
+    #[test]
+    fn select_from_matching_reports_minimal_single_slot_rejection_reason() {
+        let mut first = qwen38_resident(0);
+        first.deployment_id = "sm121-big-a".into();
+        first.architecture = [12, 1];
+        first.max_active = 4;
+        first.ranks[0].fixed_device_bytes = 70 * GIB;
+        let mut second = first.clone();
+        second.deployment_id = "sm121-big-b".into();
+        second.index = 1;
+        let dev = DeviceCapability {
+            architecture: [12, 1],
+            memory_class: DeviceMemoryClass::UnifiedShared,
+            memory: MemorySnapshot {
+                free: 112 * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: Some(48),
+        };
+        // Explicit 16 Ki token limit fails `page_ceiling` at c_max=4 (needs 32 Ki),
+        // passes at trial_c=1 (needs 8 Ki), and fails the 50% UnifiedShared 64 GiB ceiling.
+        let options = LoadOptions {
+            kv_cache_limit: KvCacheLimit::Tokens(NonZeroU64::new(16_384).unwrap()),
+            ..Default::default()
+        };
+        let err = select_deployment(
+            &[first, second],
+            Some(1),
+            None,
+            &CapabilitySelection {
+                devices: vec![dev],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("--memory-limit greedy"),
+            "expected 1-slot UnifiedShared memory rejection with greedy hint, got: {err}"
+        );
+        assert!(
+            !err.contains("requires at least"),
+            "must not latch c_max page_ceiling rejection over 1-slot failure: {err}"
+        );
     }
 }

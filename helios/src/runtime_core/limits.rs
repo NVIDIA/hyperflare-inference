@@ -10,8 +10,9 @@ use std::{fmt, num::NonZeroU64, str::FromStr};
 /// The history capacity to retain in the shared physical page pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvCacheLimit {
-    /// Automatic policy: `memory` on discrete GPUs, `concurrency` ceiling with the
-    /// `8,192`-token/request floor on unified-memory GPUs, and a no-op on `zero_kv` cores.
+    /// Automatic policy: `memory` on discrete and dedicated unified-memory GPUs, `shared`
+    /// (`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 32,768)` tokens) on shared
+    /// unified-memory workstations without `--memory-limit`, and a no-op on `zero_kv` cores.
     #[default]
     Auto,
     Memory,
@@ -266,9 +267,17 @@ impl PoolMemoryLimit {
     }
 
     /// Compute the upper byte cap given `available` and `total` memory for the tier.
+    ///
+    /// Callers must validate the limit with `LoadOptions::validate_limits` first;
+    /// `MemoryLimit::Greedy` is rejected for pool limits.
     pub fn cap_bytes(self, available: u64, total: u64) -> u64 {
+        debug_assert_ne!(
+            self.0,
+            MemoryLimit::Greedy,
+            "MemoryLimit::Greedy is rejected for PoolMemoryLimit"
+        );
         match self.0 {
-            MemoryLimit::Greedy => 0, // Rejected by pool validation.
+            MemoryLimit::Greedy => 0,
             MemoryLimit::Bytes(bytes) => bytes,
             MemoryLimit::Reserve(reserve) => available.saturating_sub(reserve),
             MemoryLimit::Fraction(fraction) => ((total as f64) * fraction).floor().max(0.0) as u64,

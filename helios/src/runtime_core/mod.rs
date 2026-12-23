@@ -379,8 +379,7 @@ pub struct NativeResources {
     cold_wake_tuning_graphs: Vec<sleep::ColdWakeTuningGraph>,
     reservations: Vec<(u64, usize)>,
     execution: Option<protobuf::wire::Execution>,
-    // An integrated GPU (GB10) registers host memory without pinning it.
-    integrated: bool,
+    // Probed memory topology (`is_unified()` identifies unified-DRAM GPUs such as GB10).
     memory_class: policy::DeviceMemoryClass,
     // Windows WDDM and devices lacking identity-addressed host registration back MappedHost via CUDA VMM.
     host_vmm: bool,
@@ -1652,7 +1651,6 @@ impl NativeResources {
                 cold_wake_tuning_graphs: Vec::new(),
                 reservations: vec![],
                 execution: core.execution.clone(),
-                integrated: integrated != 0,
                 memory_class: device_memory::probe_device_memory_class(
                     integrated != 0,
                     core.architecture,
@@ -1997,7 +1995,7 @@ impl NativeResources {
         {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let (device_result, host_result) = std::thread::scope(|scope| {
-                let integrated = self.integrated;
+                let integrated = self.is_unified();
                 let existing = &self.allocations;
                 let cancel_ref = &cancel;
                 let host_worker = std::thread::Builder::new()
@@ -2143,7 +2141,7 @@ impl NativeResources {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let (mapped, pending) = unsafe {
                 prepare_mapped_host_vmas(
-                    self.integrated,
+                    self.is_unified(),
                     &self.peer_readers,
                     &self.allocations,
                     core,
@@ -2155,6 +2153,10 @@ impl NativeResources {
             unsafe { self.register_pending_mapped_host(core, pending, None, &cancel)? };
         }
         Ok(())
+    }
+
+    pub(super) const fn is_unified(&self) -> bool {
+        self.memory_class.is_unified()
     }
 
     fn peer_intervals(&self) -> Vec<(u64, u64)> {
