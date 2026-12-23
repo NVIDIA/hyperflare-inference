@@ -8,11 +8,21 @@
 pub use super::DeploymentDecision;
 use super::{DeploymentCapabilities, Feasibility, evaluate_memory};
 use crate::Result;
-use crate::runtime_core::{
-    DeviceCapability, LoadOptions, MemorySnapshot, RankNeeds,
-    format::{Core, invalid},
-    memory, model, policy, protobuf, wire,
+use crate::core::{
+    protection as payload_auth, reader as payload_reader,
+    schema::{self as payload_schema, wire as payload_wire},
 };
+use crate::runtime_core::{
+    DeviceCapability, LoadOptions, MemorySnapshot, Publisher, RankNeeds, SelectedDeployment,
+    engram,
+    format::{Core, Placement, invalid},
+    memory,
+    model::{self, ClusterIdentity, CoreIdentity},
+    policy, protobuf, publishers, wire,
+};
+use prost::Message as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 pub use crate::runtime_core::{
     memory::{CacheEstimate, DevicePoolEstimate, RankCacheEstimate},
     selection::SpeculationPlan,
@@ -588,5 +598,490 @@ impl DeploymentCapabilities {
             }
         }
         unreachable!("the minimum concurrency returns its feasibility result")
+    }
+}
+
+/// Authenticated payload-core metadata for pre-download planning without companion files.
+pub struct MetadataPlan {
+    verified: payload_auth::VerifiedCore,
+    locations: payload_wire::LocationSet,
+    decisions: Vec<DeploymentDecision>,
+    selected: Option<SelectedDeployment>,
+    cores: Vec<Core>,
+    embedding_groups: Vec<model::EmbeddingGroup>,
+}
+
+fn merge_publishers(extra: &[Publisher]) -> Result<Vec<Publisher>> {
+    let mut profiles = publishers::embedded()?;
+    for publisher in extra {
+        publisher.validate()?;
+        if let Some(previous) = profiles.iter().find(|p| {
+            p.public_key == publisher.public_key && p.namespace == publisher.namespace
+        }) {
+            if previous != publisher {
+                return Err(invalid(
+                    "conflicting identities for the same publisher key and namespace",
+                ));
+            }
+        } else {
+            profiles.push(publisher.clone());
+        }
+    }
+    Ok(profiles)
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_locations(bytes: &[u8]) -> Result<payload_wire::LocationSet> {
+    if bytes.is_empty() || bytes.len() > payload_schema::MAX_BODY {
+        return Err(invalid("invalid core metadata tensor length"));
+    }
+    let locations = payload_wire::LocationSet::decode(bytes)
+        .map_err(|e| invalid(format!("invalid payload locations: {e}")))?;
+    payload_schema::validate_locations(&locations)?;
+    Ok(locations)
+}
+
+fn placement_span(
+    placements: &BTreeMap<Vec<u8>, Placement>,
+    use_: &payload_wire::PayloadUse,
+) -> Result<wire::Span> {
+    let slice = use_
+        .slice
+        .as_ref()
+        .ok_or_else(|| invalid("payload use has no slice"))?;
+    let placement = placements
+        .get(&slice.payload_id)
+        .ok_or_else(|| invalid("payload has no physical placement"))?;
+    Ok(wire::Span {
+        filename: placement.token.clone(),
+        offset: placement
+            .offset
+            .checked_add(slice.offset)
+            .ok_or_else(|| invalid("payload span overflow"))?,
+        nbytes: slice.nbytes,
+    })
+}
+
+fn build_engram_wire(
+    verified: &payload_auth::VerifiedCore,
+    engram_proto: &payload_wire::Engram,
+    placements: &BTreeMap<Vec<u8>, Placement>,
+) -> Result<wire::Engram> {
+    let mut tables = Vec::with_capacity(engram_proto.tables.len());
+    for table in &engram_proto.tables {
+        let plane = |value: &Option<payload_wire::PayloadUse>| {
+            value
+                .as_ref()
+                .map(|use_| placement_span(placements, use_))
+                .transpose()
+        };
+        tables.push(wire::EngramTable {
+            layer: table.layer,
+            rows: table.rows,
+            embedding_width: table.embedding_width,
+            scale_block: table.scale_block,
+            weights: plane(&table.weights)?,
+            scales: plane(&table.scales)?,
+            hash: table.hash.as_ref().map(|hash| wire::EngramHash {
+                method: hash.method,
+                orders: hash.orders.clone(),
+                multipliers: hash.multipliers.clone(),
+                primes: hash.primes.clone(),
+                offsets: hash.offsets.clone(),
+            }),
+            weight_buffer: table.weight_buffer.clone(),
+            scale_buffer: table.scale_buffer.clone(),
+            hash_buffer: table.hash_buffer.clone(),
+            ready_event: table.ready_event.clone(),
+            encoding: table.encoding,
+            request_buffer: table.request_buffer.clone(),
+            prefetch_buffer: table.prefetch_buffer.clone(),
+            global_scale: table.global_scale,
+            shards: table
+                .shards
+                .iter()
+                .map(|shard| {
+                    let owned = verified
+                        .ranks()
+                        .iter()
+                        .any(|rank| rank.rank == shard.rank);
+                    let plane = |value: &Option<payload_wire::PayloadUse>| {
+                        value
+                            .as_ref()
+                            .filter(|_| owned)
+                            .map(|use_| placement_span(placements, use_))
+                            .transpose()
+                    };
+                    Ok(wire::EngramTableShard {
+                        rank: shard.rank,
+                        first_row: shard.first_row,
+                        rows: shard.rows,
+                        weights: plane(&shard.weights)?,
+                        scales: plane(&shard.scales)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        });
+    }
+    Ok(wire::Engram {
+        token_map: engram_proto.token_map.clone(),
+        pad_token_id: engram_proto.pad_token_id,
+        compressed_vocabulary: engram_proto.compressed_vocabulary,
+        tables,
+    })
+}
+
+impl MetadataPlan {
+    /// Authenticate the core catalog from signed envelope bytes and return its model names.
+    pub fn catalog_model_names(
+        envelope: &[u8],
+        bodies: Option<Arc<dyn payload_auth::BodyStore>>,
+        publishers: &[Publisher],
+    ) -> Result<Vec<String>> {
+        let profiles = merge_publishers(publishers)?;
+        let catalog = payload_auth::verify_with_bodies(
+            envelope,
+            bodies,
+            &profiles,
+            payload_auth::Selection::Catalog,
+        )?;
+        if catalog.deployment_count() == 0 {
+            return Ok(vec![catalog.core().model_identity.clone()]);
+        }
+        let deployment = catalog.deployment_body(0)?;
+        let Some(contract) = deployment.contract.as_ref() else {
+            return Ok(vec![catalog.core().model_identity.clone()]);
+        };
+        Ok(std::iter::once(contract.model_id.clone())
+            .chain(contract.served_names.iter().cloned())
+            .collect())
+    }
+
+    /// Authenticate signed payload metadata and select a deployment without opening companion files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        envelope: &[u8],
+        locations_bytes: &[u8],
+        bodies: Option<Arc<dyn payload_auth::BodyStore>>,
+        publishers: &[Publisher],
+        deployment_id: Option<&str>,
+        tensor_parallel: Option<u32>,
+        capability_selection: Option<&super::CapabilitySelection>,
+        rank: Option<usize>,
+    ) -> Result<Self> {
+        let locations = decode_locations(locations_bytes)?;
+        let profiles = merge_publishers(publishers)?;
+        let rank_u32 = rank
+            .map(|r| u32::try_from(r).map_err(|_| invalid("rank id exceeds the core rank domain")))
+            .transpose()?;
+        let catalog = payload_auth::verify_with_bodies(
+            envelope,
+            bodies,
+            &profiles,
+            payload_auth::Selection::Catalog,
+        )?;
+
+        let (verified, decisions, selected) = if let Some(target_id) = deployment_id {
+            let mut available = Vec::with_capacity(catalog.deployment_count());
+            let mut found = None;
+            for index in 0..catalog.deployment_count() {
+                let body = catalog.deployment_body(index)?;
+                if body.deployment_id == target_id {
+                    found = Some(index);
+                    break;
+                }
+                available.push(body.deployment_id);
+            }
+            let index = found.ok_or_else(|| {
+                invalid(format!(
+                    "core has no deployment named {target_id:?} (available: {available:?})"
+                ))
+            })?;
+            let verified = catalog.verify_deployment(index, rank_u32)?;
+            if let Some(expected_tp) = tensor_parallel {
+                let actual_tp = verified
+                    .deployment()
+                    .map_or(0, |deployment| deployment.tensor_parallel);
+                if actual_tp > 0 && actual_tp != expected_tp {
+                    return Err(invalid(format!(
+                        "deployment {target_id:?} has tensor-parallel size {actual_tp}, but --tensor-parallel requested {expected_tp}"
+                    )));
+                }
+            }
+            (verified, Vec::new(), None)
+        } else if let Some(selection) = capability_selection {
+            let mut candidates = Vec::with_capacity(catalog.deployment_count());
+            for index in 0..catalog.deployment_count() {
+                let body = catalog.deployment_body(index)?;
+                if tensor_parallel.is_some_and(|tp| body.tensor_parallel != tp) {
+                    continue;
+                }
+                let verified = catalog.verify_deployment(index, rank_u32)?;
+                let deployment = verified
+                    .deployment()
+                    .ok_or_else(|| invalid("verified deployment lacks a body"))?;
+                candidates.push(DeploymentCapabilities::from_bodies(
+                    index,
+                    &verified.core().hardware_identity,
+                    deployment,
+                    verified.ranks(),
+                )?);
+            }
+            if candidates.is_empty() && tensor_parallel.is_some() {
+                let available: Vec<u32> = (0..catalog.deployment_count())
+                    .map(|index| catalog.deployment_body(index).map(|b| b.tensor_parallel))
+                    .collect::<Result<Vec<_>>>()?;
+                return Err(invalid(format!(
+                    "core has no tensor-parallel size {} deployment (available: {available:?})",
+                    tensor_parallel.unwrap()
+                )));
+            }
+            let (chosen, decisions) = super::select_deployment_with_decisions(
+                &candidates,
+                tensor_parallel,
+                rank_u32,
+                selection,
+            )?;
+            let verified = catalog.verify_deployment(chosen.index, rank_u32)?;
+            (verified, decisions, Some(chosen))
+        } else if let Some(tp) = tensor_parallel {
+            if tp == 0 {
+                return Err(invalid("tensor-parallel size must be positive"));
+            }
+            let mut matches = Vec::new();
+            let mut available = Vec::with_capacity(catalog.deployment_count());
+            for index in 0..catalog.deployment_count() {
+                let body = catalog.deployment_body(index)?;
+                available.push(body.tensor_parallel);
+                if body.tensor_parallel == tp {
+                    matches.push(index);
+                }
+            }
+            let index = match matches.as_slice() {
+                [index] => *index,
+                [] => {
+                    return Err(invalid(format!(
+                        "core has no tensor-parallel size {tp} deployment (available: {available:?})"
+                    )));
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "core has multiple tensor-parallel size {tp} deployments; select one with --deployment"
+                    )));
+                }
+            };
+            (catalog.verify_deployment(index, rank_u32)?, Vec::new(), None)
+        } else {
+            if catalog.deployment_count() != 1 {
+                return Err(invalid(
+                    "core contains multiple deployments; select one with --deployment or --tensor-parallel",
+                ));
+            }
+            (catalog.verify_deployment(0, rank_u32)?, Vec::new(), None)
+        };
+
+        let deployment = verified
+            .deployment()
+            .ok_or_else(|| invalid("verified payload core has no deployment"))?;
+        let ids = payload_reader::required_payloads(&verified)?;
+        let mut placements = BTreeMap::new();
+        let mut file_indices = BTreeMap::new();
+        for (idx, id) in ids.iter().enumerate() {
+            let nbytes = verified.catalog().length(id)?;
+            let token = hex_bytes(id);
+            file_indices.insert(token.clone(), idx);
+            placements.insert(
+                id.clone(),
+                Placement {
+                    token,
+                    offset: 0,
+                    nbytes,
+                },
+            );
+        }
+        let architecture: [i32; 2] = deployment
+            .architecture
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("deployment architecture must name a compute capability"))?;
+        let mut cores = Vec::with_capacity(verified.ranks().len());
+        for rank in verified.ranks() {
+            cores.push(protobuf::payload_rank(rank, architecture, &placements)?);
+        }
+        if cores.is_empty() {
+            return Err(invalid("payload core authenticates no rank"));
+        }
+        let embedding_groups = if deployment.cluster.is_none()
+            && let Some(engram_proto) = deployment.engram.as_ref()
+        {
+            let catalog_wire = build_engram_wire(&verified, engram_proto, &placements)?;
+            model::embedding_groups(&cores, |local, core| {
+                engram::decode_with_locations(
+                    catalog_wire.clone(),
+                    std::slice::from_ref(core),
+                    local,
+                    cores.len(),
+                    |span| {
+                        let idx = *file_indices.get(&span.filename).ok_or_else(|| {
+                            invalid("embedding payload is absent from the verified closure")
+                        })?;
+                        Ok((idx, span.offset))
+                    },
+                )
+            })?
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            verified,
+            locations,
+            decisions,
+            selected,
+            cores,
+            embedding_groups,
+        })
+    }
+
+    pub fn identity(&self) -> Result<CoreIdentity> {
+        let body = self.verified.core();
+        let deployment = self
+            .verified
+            .deployment()
+            .ok_or_else(|| invalid("verified payload core has no deployment"))?;
+        Ok(CoreIdentity {
+            model: body.model_identity.clone(),
+            hardware: body.hardware_identity.clone(),
+            tensor_parallel: deployment.tensor_parallel,
+            architecture: deployment.architecture.clone(),
+            payload_format: true,
+            cluster: deployment.cluster.as_ref().map(|c| ClusterIdentity {
+                world: c.world,
+                export: c.export_id.clone(),
+            }),
+        })
+    }
+
+    pub fn deployment_id(&self) -> Option<&str> {
+        self.verified
+            .deployment()
+            .map(|deployment| deployment.deployment_id.as_str())
+    }
+
+    pub fn publisher(&self) -> &Publisher {
+        self.verified.publisher()
+    }
+
+    pub fn selected_deployment(&self) -> Option<&SelectedDeployment> {
+        self.selected.as_ref()
+    }
+
+    pub fn signature_count(&self) -> usize {
+        self.verified.signature_count()
+    }
+
+    pub fn serving_profile(&self) -> Result<ServingProfile<'_>> {
+        let deployment = self
+            .verified
+            .deployment()
+            .ok_or_else(|| invalid("verified payload core has no deployment"))?;
+        let contract = deployment
+            .contract
+            .as_ref()
+            .ok_or_else(|| invalid("core has no serving contract"))?;
+        let architecture = [
+            deployment.architecture.first().copied().unwrap_or(0),
+            deployment.architecture.get(1).copied().unwrap_or(0),
+        ];
+        let ranks = self
+            .cores
+            .iter()
+            .map(|core| RankNeeds {
+                architecture,
+                device_bytes: core
+                    .allocations
+                    .iter()
+                    .filter(|allocation| {
+                        matches!(
+                            allocation.memory,
+                            crate::runtime_core::format::Memory::Device
+                        )
+                    })
+                    .map(|allocation| allocation.nbytes as u64)
+                    .sum::<u64>()
+                    .saturating_add(memory::min_device_pool_bytes(core).unwrap_or(0)),
+            })
+            .collect();
+        let cap = DeploymentCapabilities::from_bodies(
+            0,
+            &self.verified.core().hardware_identity,
+            deployment,
+            self.verified.ranks(),
+        )?;
+        Ok(ServingProfile {
+            contract,
+            candidates: &self.decisions,
+            ranks,
+            deployment: Some(cap),
+            cores: &self.cores,
+            embedding_groups: self.embedding_groups.clone(),
+        })
+    }
+
+    /// Compute total download bytes and file count for the selected deployment's payload closure.
+    pub fn download_closure(
+        &self,
+        primary_size: u64,
+        primary_filename: &str,
+        sibling_sizes: &BTreeMap<String, u64>,
+    ) -> Result<(u64, usize)> {
+        let ids = payload_reader::required_payloads(&self.verified)?;
+        let locations: BTreeMap<&[u8], &payload_wire::PayloadLocation> = self
+            .locations
+            .locations
+            .iter()
+            .map(|loc| (loc.payload_id.as_slice(), loc))
+            .collect();
+        let prefix = match primary_filename.rsplit_once('/') {
+            Some((dir, _)) => dir,
+            None => "",
+        };
+        let mut total_bytes = primary_size;
+        let mut file_count = 1usize;
+        let mut seen_local: BTreeSet<String> = BTreeSet::new();
+        let mut seen_external: BTreeSet<(u32, String)> = BTreeSet::new();
+        for id in &ids {
+            let Some(loc) = locations.get(id.as_slice()) else {
+                continue;
+            };
+            if loc.file.is_empty() {
+                continue;
+            }
+            if loc.external_repository_id == 0 {
+                let repo_path = if prefix.is_empty() {
+                    loc.file.clone()
+                } else {
+                    format!("{prefix}/{}", loc.file)
+                };
+                if seen_local.insert(repo_path.clone()) {
+                    file_count += 1;
+                    let bytes = sibling_sizes
+                        .get(&repo_path)
+                        .copied()
+                        .unwrap_or_else(|| self.verified.catalog().length(id).unwrap_or(0));
+                    total_bytes = total_bytes.saturating_add(bytes);
+                }
+            } else {
+                if seen_external.insert((loc.external_repository_id, loc.file.clone())) {
+                    file_count += 1;
+                }
+                let bytes = self.verified.catalog().length(id)?;
+                total_bytes = total_bytes.saturating_add(bytes);
+            }
+        }
+        Ok((total_bytes, file_count))
     }
 }
