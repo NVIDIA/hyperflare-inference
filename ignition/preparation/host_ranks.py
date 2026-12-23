@@ -1128,6 +1128,37 @@ class HostRendezvous(_RendezvousBase):
         else:
             reject(f"unknown rank channel {hello.get('channel')!r}")
 
+    def _admit_fabric(self, controls, source, key, *, server_factory, progress, label: str):
+        if self.checkpoint_fabric is None:
+            return None
+        from .checkpoint_fabric import FabricSource
+
+        fabric = FabricSource(
+            source,
+            key,
+            self.identity,
+            self.world,
+            server_factory=server_factory,
+            **self.checkpoint_fabric,
+        )
+        for control in controls:
+            send_json(control, {"cmd": "checkpoint-fabric", "config": self.checkpoint_fabric})
+        endpoints = [fabric.transport.endpoint]
+        for control in controls:
+            reply = receive_json(control)
+            if not isinstance(reply, dict) or "endpoint" not in reply:
+                raise RuntimeError(f"peer did not send its {label} fabric endpoint")
+            endpoints.append(reply["endpoint"])
+        for control in controls:
+            send_json(control, {"endpoints": endpoints})
+        fabric.transport.configure(endpoints)
+        for control in controls:
+            if receive_json(control) != {"fabric_ready": True}:
+                raise RuntimeError(f"peer did not confirm its {label} fabric endpoints")
+        if progress is not None:
+            progress(f"{label}: fabric TCP, {fabric.streams} streams per peer")
+        return fabric
+
     def prepare(self, snapshot, config, prepare, *, checkpoint, progress=None, core_storage=None):
         """Prepare every rank before returning the root-owned group; any failure ends every rank.
 
@@ -1157,26 +1188,14 @@ class HostRendezvous(_RendezvousBase):
         try:
             key = self._key
             with phase(progress, "Admit checkpoint range readers"):
-                if self.checkpoint_fabric is not None:
-                    from .checkpoint_fabric import FabricSource
-
-                    fabric = FabricSource(source, key, self.identity, self.world, **self.checkpoint_fabric)
-                    for control in controls:
-                        send_json(control, {"cmd": "checkpoint-fabric", "config": self.checkpoint_fabric})
-                    endpoints = [fabric.transport.endpoint]
-                    for control in controls:
-                        reply = receive_json(control)
-                        if not isinstance(reply, dict) or "endpoint" not in reply:
-                            raise RuntimeError("peer did not send its checkpoint fabric endpoint")
-                        endpoints.append(reply["endpoint"])
-                    for control in controls:
-                        send_json(control, {"endpoints": endpoints})
-                    fabric.transport.configure(endpoints)
-                    for control in controls:
-                        if receive_json(control) != {"fabric_ready": True}:
-                            raise RuntimeError("peer did not confirm its checkpoint fabric endpoints")
-                    if progress is not None:
-                        progress(f"checkpoint ranges: fabric TCP, {fabric.streams} streams per peer")
+                fabric = self._admit_fabric(
+                    controls,
+                    source,
+                    key,
+                    server_factory=SourceServer,
+                    progress=progress,
+                    label="checkpoint ranges",
+                )
                 for rank, control in enumerate(controls, 1):
                     send_json(control, {
                         "cmd": "checkpoint-source",
@@ -1236,6 +1255,100 @@ class HostRendezvous(_RendezvousBase):
             if fabric is not None:
                 fabric.close()
             source.close()
+
+    def rebuild(self, importer, config, rebuild_rank, *, progress=None, core_storage=None):
+        """Rebuild every rank from rank zero's verified `PreparedWeightImporter` over fabric TCP."""
+        import torch.distributed as dist
+
+        from ignition.progress import phase
+
+        if dist.is_initialized():
+            raise RuntimeError("rank preparation requires exclusive ownership of the control group")
+        if importer.tensor_parallel != self.world:
+            raise ValueError(
+                f"prepared core tensor_parallel={importer.tensor_parallel} disagrees with rendezvous world={self.world}"
+            )
+        controls = [self.peers[rank].control for rank in range(1, self.world)]
+        _watch_until_closed(controls, self.stopping, "a tensor-parallel peer disconnected before shutdown")
+        from .prepared_source import (
+            PreparedSourceServer,
+            _peer_engram_manifest_subset,
+            _peer_metadata_subset,
+        )
+
+        readers = []
+        fabric = None
+        try:
+            engram_manifest = _peer_engram_manifest_subset(importer.engram_manifest())
+            key = self._key
+            with phase(progress, "Admit prepared-weight range readers"):
+                fabric = self._admit_fabric(
+                    controls,
+                    importer,
+                    key,
+                    server_factory=PreparedSourceServer,
+                    progress=progress,
+                    label="prepared weights",
+                )
+                for rank, control in enumerate(controls, 1):
+                    peer_meta = _peer_metadata_subset(importer._metadata, rank)
+                    send_json(control, {
+                        "cmd": "prepared-core-source",
+                        "metadata": peer_meta,
+                        "engram_manifest": engram_manifest,
+                    })
+                    control_sock = control.sock if isinstance(control, AuthChannel) else control
+                    reader = PreparedSourceServer(
+                        importer, control_sock, key, rank, self.identity,
+                        transport=None if fabric is None else {"streams": fabric.streams},
+                    )
+                    readers.append(reader)
+                    reader.thread.start()
+                for reader in readers:
+                    reader.wait_ready()
+            with phase(progress, "Connect tensor-parallel ranks"):
+                _use_interface(self.address[0])
+                self.store = dist.TCPStore(self.address[0], 0, self.world, True, timeout=_PREPARATION_TIMEOUT,
+                                           wait_for_workers=False)
+                from .core_snapshot import _OPTIONS
+
+                active_options = _OPTIONS.get()
+                assignment = {"store": (self.address[0], self.store.port), "config": config, "prepare": rebuild_rank,
+                              "exporting": core_storage is not None, "export_options": active_options}
+                for control in controls:
+                    send_assignment(control, assignment)
+                dist.init_process_group("gloo", store=self.store, rank=0, world_size=self.world,
+                                        timeout=_PREPARATION_TIMEOUT)
+            model = rebuild_rank(importer, config, rank=0, group=dist.group.WORLD, progress=progress,
+                                 **({} if core_storage is None else {"core_storage": core_storage}))
+            if getattr(config, "retain_graphs", False):
+                model.export_manifest()
+            else:
+                model.manifest()
+            for reader in readers:
+                reader.join()
+            if fabric is not None:
+                fabric.join()
+            with phase(progress, "Wait for tensor-parallel ranks", total=len(controls)) as stage:
+                reports = []
+                for control in controls:
+                    message = receive_json(control)
+                    if not isinstance(message, dict) or "report" not in message:
+                        raise RuntimeError(f"peer rebuild failed: {message}")
+                    reports.append(message["report"])
+                    stage.update(advance=1)
+            group = HostRankGroup(self, model, reports,
+                                  checkpoint_fabric=fabric if core_storage is not None else None)
+            if core_storage is not None:
+                fabric = None
+            return group
+        except BaseException:  # noqa: BLE001 - Preparation interruption must end every rank.
+            traceback.print_exc()
+            print("flare: terminating tensor-parallel rank group: rebuild failed", flush=True)
+            os._exit(1)
+        finally:
+            if fabric is not None:
+                fabric.close()
 
     def finish(self):
         """Wait for every peer to report its exit, then release the rendezvous."""
@@ -1721,15 +1834,31 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             fabric.configure(endpoints_msg["endpoints"])
             send_json(control, {"fabric_ready": True})
             command = receive_json(control)
-        if not (isinstance(command, dict) and command.get("cmd") == "checkpoint-source"):
-            raise RuntimeError(f"rank zero sent {command!r} before its checkpoint")
-        checkpoint_ref = SimpleNamespace(repository=command["repository"], revision=command["revision"])
+        peer_identity = source_identity() if identity is None else identity
         control_sock = control.sock if isinstance(control, AuthChannel) else control
-        source = RemoteSource(control_sock, token(checkpoint_token_file), rank,
-                              source_identity() if identity is None else identity, checkpoint_ref,
-                              directory=export_staging, on_created=owned_sources.append, fabric=fabric)
-        source_scope = source.activate()
-        snapshot = source_scope.__enter__()
+        if isinstance(command, dict) and command.get("cmd") == "prepared-core-source":
+            from .prepared_source import RemotePreparedWeightImporter
+
+            source = RemotePreparedWeightImporter(
+                control_sock,
+                token(checkpoint_token_file),
+                rank,
+                peer_identity,
+                command["metadata"],
+                engram_manifest=command.get("engram_manifest"),
+                fabric=fabric,
+            )
+            owned_sources.append(source)
+            snapshot = source
+        elif isinstance(command, dict) and command.get("cmd") == "checkpoint-source":
+            checkpoint_ref = SimpleNamespace(repository=command["repository"], revision=command["revision"])
+            source = RemoteSource(control_sock, token(checkpoint_token_file), rank,
+                                  peer_identity, checkpoint_ref,
+                                  directory=export_staging, on_created=owned_sources.append, fabric=fabric)
+            source_scope = source.activate()
+            snapshot = source_scope.__enter__()
+        else:
+            raise RuntimeError(f"rank zero sent {command!r} before its source assignment")
         assignment = receive_assignment(control)
         if not isinstance(assignment, dict) or not callable(assignment.get("prepare")):
             raise ValueError("invalid preparation assignment payload")
@@ -1884,8 +2013,9 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             for region in storage.host_regions:
                 region.close()
         dist.destroy_process_group()
-        source_scope.__exit__(None, None, None)
-        source_scope = None
+        if source_scope is not None:
+            source_scope.__exit__(None, None, None)
+            source_scope = None
         source.close()
         _cleanup_peer_atom_dir()
         finished.set()

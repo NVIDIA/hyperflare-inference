@@ -177,9 +177,14 @@
 [x] Implement the recipe importer that validates a prepared-weight catalog and
     the core rebuild command designed in runtime-core-design.md.
 
-[ ] Implement multi-host core rebuild (`--ranks > 1`) and `Recipe.rebuild`
-    callbacks in external recipe packages (`hyperflare-recipes`) consuming
-    `PreparedWeightImporter`. See runtime-core-design.md.
+[x] Implement multi-host core rebuild (`--ranks > 1`) and unified multi-TP
+    LCM core rebuild (`--tp N[,N...]`) in `ignition/cli/rebuild.py`,
+    `ignition/preparation/prepared_source.py`, and
+    `heliopause/src/export/lcm_atoms.rs`. See runtime-core-design.md.
+
+[ ] Implement per-recipe `Recipe.rebuild` callbacks in external recipe packages
+    (`hyperflare-recipes`) consuming `PreparedWeightImporter`. See
+    runtime-core-design.md.
 
 [ ] Run the host offload isolation measurements for the memory tier and the
     composite store with qualify/host_cache_isolation.py in

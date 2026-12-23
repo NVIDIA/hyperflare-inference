@@ -64,7 +64,15 @@ overrides (`--max-concurrency`, `--prefill-chunk-size`, `--autotune-effort`,
 `--no-compile`, and recipe-declared parameters), validates compatibility against
 the source core's weight semantics, tensor-parallel size, and GPU architecture,
 and invokes `Recipe.rebuild(importer, plan, ...)` to export a new signed core
-without reading the original checkpoint.
+without reading the original checkpoint. Multi-host rebuild (`--ranks > 1` with
+`--rendezvous`, `--checkpoint-token-file`, `--transfer-streams`, `--roce-ring`,
+`--roce-chain`) streams verified per-rank weight spans and frontend assets from
+rank zero to peers over authenticated fabric TCP channels. Unified multi-TP
+rebuild (`--tp N[,N...]`, `--fail-on-divergence`) rebuilds each listed
+tensor-parallel deployment from the matching source deployment and assembles one
+signed core sharing canonical LCM weight shards. Single-deployment rebuild also
+supports `--reuse-weights` to reuse the cached default version's signed weight
+hashes and mappings without rehashing live weight bytes.
 
 See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
@@ -168,9 +176,9 @@ four Helios `GraphOperation` ABI groups (`SpeculationParameters`,
 Recipes declare model-specific groups directly; undeclared flags raise usage
 errors, and resolved values serialize into `PreparationManifest`.
 
-- **Weight caching (`--no-weights` vs `--reuse-weights`, `export` only).**
-  Mutually exclusive, and both are rejected during unified multi-deployment
-  (`--tp` or recipe-declared multi-variant) export. Normal export hashes live
+- **Weight caching (`--no-weights` vs `--reuse-weights`, `export` and single-deployment `rebuild`).**
+  Mutually exclusive on `export`, and both are rejected during unified
+  multi-deployment (`--tp` or recipe-declared multi-variant) export or rebuild. Normal export hashes live
   weights and reuses matching cached blobs; `--no-weights` keeps live hashing
   and fails on any missing or changed weight payload (state and executable
   payloads still write fresh). `--reuse-weights` reuses the cached default
@@ -187,8 +195,8 @@ errors, and resolved values serialize into `PreparationManifest`.
   initializers, conflicting destination aliases (including zero-versus-stored
   overlaps), or declared weight-group spans lacking a matching retained view
   fail export.
-- **Unified multi-TP export (`--tp`, `--fail-on-divergence`, `export` only).**
-  `--tp N[,N...]` exports comma-separated tensor-parallel sizes into one signed
+- **Unified multi-TP export and rebuild (`--tp`, `--fail-on-divergence`).**
+  `--tp N[,N...]` exports or rebuilds comma-separated tensor-parallel sizes into one signed
   core sharing canonical LCM weight shards (defaulting to a single deployment
   sized by `--gpus`, or `--ranks` on multi-host exports). When `--tuning-gpus`
   is also supplied across multiple `--tp` sizes on single-host exports, each
