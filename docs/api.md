@@ -301,16 +301,51 @@ offload, and async-transfer series. Key invariants:
   `process_open_fds`, and `process_start_time_seconds` series. Open-descriptor
   counts exclude the descriptor used to read procfs. Each series is omitted when
   its source is unavailable; the JSON metrics snapshot has no process fields.
-- **Queue, lookup, and admission counters/gauges.**
+- **Queue, lookup and admission counters/gauges.**
   `flare_cache_lookup_tokens_total` (prompt tokens offered to GPU prefix
   lookups, paired with `flare_cache_reused_tokens_total`),
+  `flare_host_cache_lookup_tokens_total` (uncached prompt tokens above each
+  admission's resident GPU prefix offered to host prefix store lookups, paired
+  with `flare_host_cache_reused_tokens_total`),
+  `flare_active_requests` (live physical model slots; decrements when the
+  scheduler retires the slot on generation
+  completion, before `flare_http_inflight_requests` releases its ingress
+  permit when the HTTP delivery stream finishes or drops),
   `flare_pending_requests` (waiting for first admission),
   `flare_parked_requests` (live RAII count of requests waiting for readmission
   after preemption, reasoning budget cut, speculative-grammar transition, TML
   frame guard transition, or failed/retried host restore;
   `flare_swapped_requests` is its KV-page preemption subset, so do not sum
   `parked + swapped`), and `flare_admission_rejections_total{reason}`
-  (`http_slots`, `generation_capacity`, `request_queue`).
+  (`http_slots`, `generation_capacity`, `request_queue`). `/metrics` is the
+  canonical live telemetry surface (engine stdout logs startup lines only and
+  does not print periodic stats lines).
+- **Prompt accounting.** `flare_prompt_tokens_cached_total` adds GPU reuse at
+  admission (`flare_cache_reused_tokens_total`) and host reuse on successful
+  restore (`flare_host_cache_reused_tokens_total`). These counts are disjoint
+  within each admission, and every readmission counts separately.
+  `flare_prompt_tokens_total` adds this cached total to
+  `flare_prefill_tokens_total`, which accrues as prefill steps finish, including
+  scored prefill. The ratio `delta(flare_prompt_tokens_cached_total) /
+  delta(flare_prompt_tokens_total)` measures the cached share of tokens counted
+  in a scrape window. Cancellation before prefill can leave reuse without any
+  corresponding prefill, and reuse and prefill can fall in different windows.
+  For the admission lookup reuse ratio, divide `delta(flare_prompt_tokens_cached_total)`
+  by `delta(flare_cache_lookup_tokens_total)`; this denominator excludes
+  `prompt_logprobs` requests. For successfully completed requests, use
+  `flare_request_prompt_tokens_sum` for total prompt tokens and
+  `flare_request_prefill_computed_tokens_sum` for prompt tokens not supplied
+  by prefix reuse at first admission.
+- **Generation accounting.** `flare_generated_tokens_total` counts tokens
+  committed by model steps, already clipped at EOS on the GPU, plus host-forced
+  reasoning-close tokens. `flare_emitted_tokens_total` equals
+  `flare_request_generated_tokens_sum`, the sum of `usage.completion_tokens`
+  across completed text generations. It excludes in-flight, cancelled
+  (including choices whose worker is cancelled by `parallel_tool_calls: false`
+  even when the HTTP response succeeds with `usage.completion_tokens`), and
+  failed requests. When a string stop, token stop, or TMLv0 frame guard cuts a
+  burst on the host, only the generated counter includes the discarded tail.
+  Usage can include EOS and matched stop tokens withheld from visible text.
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or
   `flare_requests_failed_total`.
@@ -348,11 +383,40 @@ offload, and async-transfer series. Key invariants:
 - **First-response window (`first_response`).** `median_seconds` (null when
   empty), `samples`, `window_seconds` (60 s), `capacity` (4,096), `truncated`
   (HTTP admission to first offered answer or reasoning text).
-- **Configured draft length (Prometheus text only).** `flare_speculative_draft_tokens`
-  reports the maximum proposal depth of the selected speculative graphs before
-  any requests run, or zero with speculation disabled. The `depth` series of
-  `flare_speculative_drafts_total` cover completion storage capacity, which may
-  exceed the configured depth.
+- **Configured draft length and vLLM speculative-decoding aliases (Prometheus text only).**
+  `flare_speculative_draft_tokens` reports the maximum proposal depth of the
+  selected speculative graphs before any requests run, or zero with speculation
+  disabled. The `depth` series of `flare_speculative_drafts_total` cover
+  completion storage capacity, which may exceed the configured depth. When
+  speculative decoding is active (`flare_speculative_draft_tokens > 0` or
+  `flare_draft_request_rounds_total > 0`), `/metrics` emits five aliases for
+  `vllm bench serve`:
+
+  - `vllm:spec_decode_num_drafts_total` (`flare_draft_request_rounds_total`)
+  - `vllm:spec_decode_num_draft_tokens_total` (`flare_verification_draft_tokens_total`)
+  - `vllm:spec_decode_num_accepted_tokens_total` (`flare_accepted_draft_tokens_total`)
+  - `vllm:spec_decode_num_verified_tokens_total` (`flare_verification_draft_tokens_total`)
+  - `vllm:spec_decode_num_accepted_tokens_per_pos_total{position}` (accepted drafts
+    by zero-based position)
+
+  Each scrape reads all five aliases from one snapshot. They count live lanes
+  that advance generation in speculative and mixed graphs. They exclude retired
+  lanes, device errors and terminal no-ops. Offers are capped at the lane's
+  token budget minus one; accepted drafts are capped at that offer. The
+  per-position counts sum to the accepted token total. Non-speculative cores
+  omit all `vllm:spec_decode_*` series.
+
+  `/metrics` omits `vllm:spec_decode_num_draft_tokens_per_pos_total` because
+  `vllm bench serve` releases before [vLLM PR #67610](https://github.com/vllm-project/vllm/pull/67610)
+  match `"num_draft_tokens"` by substring. They count offered tokens twice if
+  both the scalar and per-position series are present. These releases divide
+  each position's accepted count by `vllm:spec_decode_num_drafts_total`, which
+  understates later positions when draft lengths vary. Clients with PR #67610
+  report exact scalar totals, acceptance rate and acceptance length, but report
+  `NaN` for per-position rates without the per-position offered series.
+  `flare_speculative_drafts_total` provides offered and accepted counts by
+  one-based depth and source for raw speculative graph outcomes, including
+  lanes retired after submission.
 - **Dashboard `DEPTH`.** `Δverification_drafts / Δverification_rounds` over the
   window (planned per-request draft lengths including zero-draft rounds,
   excluding prefill, resume sampling, padding, failed lanes, and non-progressing

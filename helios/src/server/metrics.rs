@@ -12,7 +12,7 @@
 
 use std::{
     fmt::Write,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering, fence},
 };
 
 pub(super) mod scheduler;
@@ -364,7 +364,7 @@ impl<const N: usize> Histogram<N> {
     fn observe(&self, buckets: &Buckets<N>, value: u64) {
         let index = buckets.index(value);
         self.counts[index].fetch_add(1, Ordering::Relaxed);
-        self.sum.fetch_add(value, Ordering::Relaxed);
+        self.sum.fetch_add(value, Ordering::Release);
     }
 
     /// Adds a plain store of bucket counts and their sum, which shares this
@@ -375,17 +375,32 @@ impl<const N: usize> Histogram<N> {
                 count.fetch_add(u64::from(*added), Ordering::Relaxed);
             }
         }
-        self.sum.fetch_add(sum, Ordering::Relaxed);
+        self.sum.fetch_add(sum, Ordering::Release);
     }
 
-    fn render(&self, text: &mut String, name: &str, help: &str, buckets: &Buckets<N>) {
+    fn snapshot(&self) -> ([u64; N], u64) {
+        // Each release addition publishes its bucket updates. Acquiring the sum
+        // covers all contributing additions through the sum's RMW release sequence.
+        let sum = self.sum.load(Ordering::Acquire);
+        let counts = self.counts.each_ref().map(|count| count.load(Ordering::Relaxed));
+        (counts, sum)
+    }
+
+    fn render_snapshot(
+        text: &mut String,
+        name: &str,
+        help: &str,
+        buckets: &Buckets<N>,
+        counts: [u64; N],
+        sum: u64,
+    ) {
         let _ = writeln!(
             text,
             "# HELP flare_{name} {help}\n# TYPE flare_{name} histogram"
         );
         let mut cumulative = 0;
-        for (count, &bound) in self.counts.iter().zip(&buckets.bounds) {
-            cumulative += count.load(Ordering::Relaxed);
+        for (count, &bound) in counts.into_iter().zip(&buckets.bounds) {
+            cumulative += count;
             let _ = write!(text, "flare_{name}_bucket{{le=\"");
             if bound == u64::MAX {
                 text.push_str("+Inf");
@@ -395,8 +410,13 @@ impl<const N: usize> Histogram<N> {
             let _ = writeln!(text, "\"}} {cumulative}");
         }
         let _ = write!(text, "flare_{name}_sum ");
-        buckets.write_exposed(text, self.sum.load(Ordering::Relaxed));
+        buckets.write_exposed(text, sum);
         let _ = writeln!(text, "\nflare_{name}_count {cumulative}");
+    }
+
+    fn render(&self, text: &mut String, name: &str, help: &str, buckets: &Buckets<N>) {
+        let (counts, sum) = self.snapshot();
+        Self::render_snapshot(text, name, help, buckets, counts, sum);
     }
 }
 
@@ -508,9 +528,8 @@ pub(super) struct Metrics {
         std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,
     prefill_tokens: AtomicU64,
     generated_tokens: AtomicU64,
-    accepted_drafts: AtomicU64,
-    draft_rounds: AtomicU64,
-    verification_drafts: AtomicU64,
+    /// Offered and accepted prefixes of live, progressing lanes, indexed by length minus one.
+    draft_lengths: Vec<[AtomicU64; 2]>,
     verification_rounds: AtomicU64,
     speculative_draft_tokens: u64,
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
@@ -588,6 +607,7 @@ pub(super) struct Metrics {
     /// `flare_swapped_requests <= flare_parked_requests` holds on every scrape.
     parked_and_swapped: AtomicU64,
     host_lookups: AtomicU64,
+    host_lookup_tokens: AtomicU64,
     host_hits: AtomicU64,
     host_reused_tokens: AtomicU64,
     host_stored: AtomicU64,
@@ -657,7 +677,8 @@ impl Metrics {
             speculative: (0..=crate::execution::REQUEST_LANES)
                 .map(|_| (0..token_capacity).map(|_| RoundMetrics::default()).collect())
                 .collect(),
-            draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
+            draft_sources: (1..token_capacity).map(|_| Default::default()).collect(),
+            draft_lengths: (1..token_capacity).map(|_| Default::default()).collect(),
             ..Self::default()
         }
     }
@@ -708,20 +729,70 @@ impl Metrics {
         self
     }
 
-    pub fn progress(&self, prefill: u64, generated: usize, accepted: u64, rounds: u64,
-        verification_drafts: u64, verification_rounds: u64) {
+    pub fn progress(
+        &self,
+        prefill: u64,
+        generated: usize,
+        verification_rounds: u64,
+        drafts: &[(u16, u16)],
+    ) {
+        if !drafts.is_empty() {
+            let depth = self.draft_lengths.len();
+            for &(offered, _) in drafts {
+                let offered = usize::from(offered).min(depth);
+                if offered > 0 {
+                    self.draft_lengths[offered - 1][0].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // A reader that observes any acceptance before its acquire fence
+            // must see at least the corresponding offers after that fence.
+            fence(Ordering::Release);
+            for &(offered, accepted) in drafts {
+                let accepted = usize::from(accepted.min(offered)).min(depth);
+                if accepted > 0 {
+                    self.draft_lengths[accepted - 1][1].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         for (counter, value) in [
             (&self.prefill_tokens, prefill),
             (&self.generated_tokens, generated as u64),
-            (&self.accepted_drafts, accepted),
-            (&self.draft_rounds, rounds),
-            (&self.verification_drafts, verification_drafts),
             (&self.verification_rounds, verification_rounds),
         ] {
             if value != 0 {
                 counter.fetch_add(value, Ordering::Relaxed);
             }
         }
+    }
+
+    /// A prefix of length n covers positions 0..n. Sum suffixes in place,
+    /// retaining configured positions even before the first offer.
+    fn draft_positions(&self) -> Vec<(u64, u64)> {
+        let mut depth = self.speculative_draft_tokens as usize;
+        // This probe only skips allocation for inactive cores. Never reuse it
+        // as an offer sample: those loads must follow the acquire fence.
+        if depth == 0 && self.draft_lengths.iter().all(|c| c[0].load(Ordering::Relaxed) == 0) {
+            return Vec::new();
+        }
+        let mut positions: Vec<_> = self
+            .draft_lengths
+            .iter()
+            .map(|counts| (0, counts[1].load(Ordering::Relaxed)))
+            .collect();
+        // As in snapshot, pair with progress's release fence across all lengths.
+        fence(Ordering::Acquire);
+        let (mut offered, mut accepted) = (0, 0);
+        let buckets = self.draft_lengths.iter().zip(&mut positions);
+        for (i, (counts, position)) in buckets.enumerate().rev() {
+            offered += counts[0].load(Ordering::Relaxed);
+            accepted += position.1;
+            *position = (offered, accepted);
+            if offered != 0 {
+                depth = depth.max(i + 1);
+            }
+        }
+        positions.truncate(depth);
+        positions
     }
 
     /// Records one completed generation in the per-request histograms;
@@ -842,9 +913,6 @@ impl Metrics {
             draft_steps: if learned_drafter { self.learned_draft_steps.load(Ordering::Relaxed) } else { 0 },
             prefill_tokens: self.prefill_tokens.load(Ordering::Relaxed),
             generated_tokens: self.generated_tokens.load(Ordering::Relaxed),
-            accepted_drafts: self.accepted_drafts.load(Ordering::Relaxed),
-            draft_rounds: self.draft_rounds.load(Ordering::Relaxed),
-            verification_drafts: self.verification_drafts.load(Ordering::Relaxed),
             verification_rounds: self.verification_rounds.load(Ordering::Relaxed),
             active: self.active_requests.load(Ordering::Relaxed),
             pending: self.pending.load(Ordering::Relaxed),
@@ -873,6 +941,17 @@ impl Metrics {
             decode_weight_bytes: self.decode_weight_bytes,
             ..Snapshot::default()
         };
+        for (i, counts) in self.draft_lengths.iter().enumerate() {
+            snapshot.accepted_drafts += (i + 1) as u64 * counts[1].load(Ordering::Relaxed);
+        }
+        // An accepted prefix can be shorter than its offer, so the acquire
+        // fence must separate the two entire scans, not individual buckets.
+        fence(Ordering::Acquire);
+        for (i, counts) in self.draft_lengths.iter().enumerate() {
+            let offered = counts[0].load(Ordering::Relaxed);
+            snapshot.draft_rounds += offered;
+            snapshot.verification_drafts += (i + 1) as u64 * offered;
+        }
         for widths in &self.speculative {
             for counts in widths {
                 let rounds = counts.rounds.load(Ordering::Relaxed);
@@ -998,9 +1077,20 @@ impl Metrics {
     }
 
     pub fn scheduler(&self, stats: SchedulerStats) {
-        if stats.host_lookups != 0 || stats.host_hits != 0 {
+        let host_active = stats.host_lookups != 0 || stats.host_hits != 0;
+        if host_active {
+            self.host_lookups.store(stats.host_lookups, Ordering::Relaxed);
+            self.host_lookup_tokens
+                .store(stats.host_lookup_tokens, Ordering::Relaxed);
+        }
+        self.cache_lookups
+            .store(stats.cache_lookups, Ordering::Relaxed);
+        self.cache_lookup_tokens
+            .store(stats.cache_lookup_tokens, Ordering::Relaxed);
+        // The scheduler worker publishes cumulative lookup totals before their outcomes.
+        fence(Ordering::Release);
+        if host_active {
             for (target, value) in [
-                (&self.host_lookups, stats.host_lookups),
                 (&self.host_hits, stats.host_hits),
                 (&self.host_reused_tokens, stats.host_reused_tokens),
                 (&self.host_inbound_waiting, stats.inbound_waiting as u64),
@@ -1009,9 +1099,7 @@ impl Metrics {
             }
         }
         for (target, value) in [
-            (&self.cache_lookups, stats.cache_lookups),
             (&self.cache_hits, stats.cache_hits),
-            (&self.cache_lookup_tokens, stats.cache_lookup_tokens),
             (&self.cache_misses, stats.cache_lookups - stats.cache_hits),
             (&self.reused_tokens, stats.reused_tokens),
             (&self.snapshot_publications, stats.snapshot_publications),
@@ -1632,13 +1720,16 @@ impl Metrics {
         text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
         for (index, outcomes) in self.draft_sources.iter().enumerate() {
             let depth = index + 1;
-            for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
-                let value = count.load(Ordering::Relaxed);
-                let _ = writeln!(
-                    text,
-                    "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"{outcome}\"}} {value}"
-                );
-            }
+            let offered = outcomes[0].load(Ordering::Relaxed);
+            let accepted = outcomes[1].load(Ordering::Relaxed);
+            let _ = writeln!(
+                text,
+                "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"offered\"}} {offered}"
+            );
+            let _ = writeln!(
+                text,
+                "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"accepted\"}} {accepted}"
+            );
         }
         text.push_str("# HELP flare_requests_finished_total Terminal text generations by finish reason.\n# TYPE flare_requests_finished_total counter\n");
         for (reason, label) in FinishReason::LABELS {
@@ -1648,207 +1739,277 @@ impl Metrics {
                 "flare_requests_finished_total{{finish_reason=\"{label}\"}} {value}"
             );
         }
+        let prefill_tokens = self.prefill_tokens.load(Ordering::Relaxed);
+        // The worker records generation before completing directly or handing
+        // the request to the response consumer through the staged completion
+        // mutex. Acquiring the histogram sum therefore also covers generation.
+        let (generated_hist_counts, emitted_tokens) = self.request_generated_tokens.snapshot();
+        let generated_tokens = self.generated_tokens.load(Ordering::Relaxed);
+        // Both alias families use the same samples, even during a concurrent completion.
+        let draft_pos_counts = self.draft_positions();
+        let draft_rounds = draft_pos_counts.first().map_or(0, |&(offered, _)| offered);
+        let verification_drafts: u64 = draft_pos_counts.iter().map(|p| p.0).sum();
+        let accepted_drafts: u64 = draft_pos_counts.iter().map(|p| p.1).sum();
+        let verification_rounds = self.verification_rounds.load(Ordering::Relaxed);
+        let reused_tokens = self.reused_tokens.load(Ordering::Relaxed);
+        let cache_hits = self.cache_hits.load(Ordering::Relaxed);
+        let cache_misses = self.cache_misses.load(Ordering::Relaxed);
+        let host_reused_tokens = self.host_reused_tokens.load(Ordering::Relaxed);
+        let host_hits = self.host_hits.load(Ordering::Relaxed);
+        // Reading an outcome pairs this acquire fence with the scheduler's
+        // release fence, so lookup totals include at least that admission.
+        fence(Ordering::Acquire);
+        let cache_lookup_tokens = self.cache_lookup_tokens.load(Ordering::Relaxed);
+        let cache_lookups = self.cache_lookups.load(Ordering::Relaxed);
+        let host_lookup_tokens = self.host_lookup_tokens.load(Ordering::Relaxed);
+        let host_lookups = self.host_lookups.load(Ordering::Relaxed);
+        let prompt_tokens_cached = reused_tokens.saturating_add(host_reused_tokens);
+        let prompt_tokens_total = prefill_tokens.saturating_add(prompt_tokens_cached);
+        if self.speculative_draft_tokens > 0 || draft_rounds > 0 {
+            for (name, help, value) in [
+                (
+                    "vllm:spec_decode_num_drafts_total",
+                    "Alias of flare_draft_request_rounds_total for vLLM tooling compatibility.",
+                    draft_rounds,
+                ),
+                (
+                    "vllm:spec_decode_num_draft_tokens_total",
+                    "Alias of flare_verification_draft_tokens_total for vLLM tooling compatibility.",
+                    verification_drafts,
+                ),
+                (
+                    "vllm:spec_decode_num_accepted_tokens_total",
+                    "Alias of flare_accepted_draft_tokens_total for vLLM tooling compatibility.",
+                    accepted_drafts,
+                ),
+                (
+                    "vllm:spec_decode_num_verified_tokens_total",
+                    "Alias of flare_verification_draft_tokens_total for vLLM tooling compatibility.",
+                    verification_drafts,
+                ),
+            ] {
+                let _ = writeln!(text, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}");
+            }
+            if !draft_pos_counts.is_empty() {
+                text.push_str("# HELP vllm:spec_decode_num_accepted_tokens_per_pos_total Accepted drafts by zero-based position in progressing live request rounds.\n# TYPE vllm:spec_decode_num_accepted_tokens_per_pos_total counter\n");
+                for (pos, &(_, accepted)) in draft_pos_counts.iter().enumerate() {
+                    let _ = writeln!(
+                        text,
+                        "vllm:spec_decode_num_accepted_tokens_per_pos_total{{position=\"{pos}\"}} {accepted}"
+                    );
+                }
+            }
+        }
         for (name, help, value) in [
             (
                 "prefill_tokens_total",
                 "Prompt tokens consumed by successful completed prefill work, excluding padding and prefix reuse.",
-                &self.prefill_tokens,
+                prefill_tokens,
+            ),
+            (
+                "prompt_tokens_cached_total",
+                "GPU prefix reuse at admission plus host prefix reuse on successful restore (flare_cache_reused_tokens_total + flare_host_cache_reused_tokens_total).",
+                prompt_tokens_cached,
+            ),
+            (
+                "prompt_tokens_total",
+                "Reuse at admission or restore (flare_prompt_tokens_cached_total) plus completed prefill steps (flare_prefill_tokens_total). Reuse can precede cancellation or fall in a different scrape window. For completed requests see flare_request_prompt_tokens_sum and flare_request_prefill_computed_tokens_sum.",
+                prompt_tokens_total,
             ),
             (
                 "generated_tokens_total",
-                "Committed generated tokens, including host-forced tokens, EOS and tokens subsequently withheld by text stops.",
-                &self.generated_tokens,
+                "Model-step tokens clipped at EOS on the GPU, plus host-forced reasoning-close tokens. Includes burst tails skipped after a host stop.",
+                generated_tokens,
             ),
             (
                 "accepted_draft_tokens_total",
                 "Accepted draft tokens from progressing live request rounds, excluding the bonus token.",
-                &self.accepted_drafts,
+                accepted_drafts,
             ),
             (
                 "draft_request_rounds_total",
                 "Progressing live request rounds offering at least one draft; denominator for mean acceptance length.",
-                &self.draft_rounds,
+                draft_rounds,
             ),
             (
                 "verification_draft_tokens_total",
                 "Draft positions allocated for progressing live request rounds, including rejected drafts and excluding padding.",
-                &self.verification_drafts,
+                verification_drafts,
             ),
             (
                 "verification_request_rounds_total",
                 "Progressing live decode or verification request rounds, including zero-draft rounds; denominator for mean planned verification depth.",
-                &self.verification_rounds,
+                verification_rounds,
             ),
             (
                 "requests_admitted_total",
                 "Requests admitted into a physical model slot.",
-                &self.admitted,
+                self.admitted.load(Ordering::Relaxed),
             ),
             (
                 "requests_completed_total",
                 "Served HTTP and Decisions requests whose generation and output validation completed successfully (including explicit token stops), plus direct in-process ModelRuntime::generate* requests whose model generation completed successfully.",
-                &self.completed,
+                self.completed.load(Ordering::Relaxed),
             ),
             (
                 "reasoning_budget_cuts_total",
                 "Requests whose reasoning was closed by their hard token budget.",
-                &self.reasoning_budget_cuts,
+                self.reasoning_budget_cuts.load(Ordering::Relaxed),
             ),
             (
                 "requests_cancelled_total",
                 "Queued, active, or unread served HTTP and Decisions requests cancelled or disconnected before output validation completes (or before model generation completes for direct in-process ModelRuntime::generate* callers).",
-                &self.cancelled,
+                self.cancelled.load(Ordering::Relaxed),
             ),
             (
                 "requests_failed_total",
                 "Model requests failed by admission, execution, grammar, or output processing.",
-                &self.failed,
+                self.failed.load(Ordering::Relaxed),
             ),
             (
                 "mixed_grammar_decode_steps_total",
                 "Successful decode and speculative submissions containing both grammar-constrained and unconstrained request lanes.",
-                &self.mixed_grammar_decode_steps,
+                self.mixed_grammar_decode_steps.load(Ordering::Relaxed),
             ),
             (
                 "cache_lookups_total",
                 "Prefix lookups during model admission, including admissions rejected for resource pressure.",
-                &self.cache_lookups,
+                cache_lookups,
             ),
             (
                 "cache_hits_total",
                 "Prefix lookups returning a GPU-ready checkpoint.",
-                &self.cache_hits,
+                cache_hits,
             ),
             (
                 "cache_lookup_tokens_total",
                 "Prompt tokens of admitted requests offered to GPU prefix lookups; flare_cache_reused_tokens_total counts the tokens found.",
-                &self.cache_lookup_tokens,
+                cache_lookup_tokens,
             ),
             (
                 "cache_reused_tokens_total",
-                "Tokens covered by checkpoints returned from prefix lookups.",
-                &self.reused_tokens,
+                "Tokens covered by checkpoints returned from GPU prefix lookups (disjoint from flare_host_cache_reused_tokens_total).",
+                reused_tokens,
             ),
             (
                 "snapshot_publications_total",
                 "Unique checkpoints made visible after completed GPU writes.",
-                &self.snapshot_publications,
+                self.snapshot_publications.load(Ordering::Relaxed),
             ),
             (
                 "message_checkpoints_total",
                 "Exact rendered message endpoints retained after completed snapshot copies.",
-                &self.message_checkpoints,
+                self.message_checkpoints.load(Ordering::Relaxed),
             ),
             (
                 "prompt_checkpoints_total",
                 "Exact prompt endpoints retained after completed snapshot copies.",
-                &self.prompt_checkpoints,
+                self.prompt_checkpoints.load(Ordering::Relaxed),
             ),
             (
                 "snapshot_evictions_total",
                 "Checkpoints logically evicted; GPU retirement may still be pending.",
-                &self.snapshot_evictions,
+                self.snapshot_evictions.load(Ordering::Relaxed),
             ),
             (
                 "preemptions_total",
                 "KV page preemptions initiated, including repeat preemptions of a request.",
-                &self.preemptions,
+                self.preemptions.load(Ordering::Relaxed),
             ),
             (
                 "device_kv_pages_demoted_total",
                 "Idle checkpoint KV pages migrated from device memory (VRAM) to host-backed CUDA VMM.",
-                &self.device_pages_demoted,
+                self.device_pages_demoted.load(Ordering::Relaxed),
             ),
             (
                 "device_kv_pages_promoted_total",
                 "Prefix-hit checkpoint KV pages promoted from host-backed CUDA VMM back into device memory (VRAM).",
-                &self.device_pages_promoted,
+                self.device_pages_promoted.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_lookups_total",
                 "Host prefix store lookups above the GPU checkpoint during admission.",
-                &self.host_lookups,
+                host_lookups,
+            ),
+            (
+                "host_cache_lookup_tokens_total",
+                "Prompt tokens beyond each admitted request's resident GPU prefix offered to host prefix lookups; flare_host_cache_reused_tokens_total counts the tokens restored.",
+                host_lookup_tokens,
             ),
             (
                 "host_cache_hits_total",
                 "Requests attached to a successfully restored host prefix.",
-                &self.host_hits,
+                host_hits,
             ),
             (
                 "host_cache_reused_tokens_total",
-                "Successfully restored tokens beyond each request's admission GPU prefix.",
-                &self.host_reused_tokens,
+                "Successfully restored tokens beyond each request's admission GPU prefix (disjoint from flare_cache_reused_tokens_total).",
+                host_reused_tokens,
             ),
             (
                 "host_cache_row_refills_total",
                 "Compacted endpoints restored by complete record replacement.",
-                &self.host_row_refills,
+                self.host_row_refills.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_reoffer_calls_total",
                 "Store calls for reoffered publications.",
-                &self.host_reoffer_calls,
+                self.host_reoffer_calls.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_reoffer_present_total",
                 "Reoffered publication calls answered PRESENT.",
-                &self.host_reoffer_present,
+                self.host_reoffer_present.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_retry_success_total",
                 "Deferred publications admitted or found present after resource progress.",
-                &self.host_retry_success,
+                self.host_retry_success.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_stored_total",
                 "Published checkpoints whose copy to the host store completed.",
-                &self.host_stored,
+                self.host_stored.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_store_skipped_total",
                 "Published checkpoints the host store did not copy: already present, in flight, or no free slabs.",
-                &self.host_store_skipped,
+                self.host_store_skipped.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_store_failed_total",
                 "Host store copy-outs that failed after draining their transfers.",
-                &self.host_store_failed,
+                self.host_store_failed.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_fetched_total",
                 "Host store chains restored into GPU pages and rows.",
-                &self.host_fetched,
+                self.host_fetched.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_fetch_failed_total",
                 "Host store restores that failed; their requests were re-admitted without the host store.",
-                &self.host_fetch_failed,
+                self.host_fetch_failed.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_bytes_out_total",
                 "Bytes copied from GPU checkpoints to the host store.",
-                &self.host_bytes_out,
+                self.host_bytes_out.load(Ordering::Relaxed),
             ),
             (
                 "host_cache_bytes_in_total",
                 "Bytes copied from the host store into GPU pages and rows.",
-                &self.host_bytes_in,
+                self.host_bytes_in.load(Ordering::Relaxed),
             ),
         ] {
-            metric(
-                &mut text,
-                name,
-                "counter",
-                help,
-                value.load(Ordering::Relaxed),
-            );
+            metric(&mut text, name, "counter", help, value);
         }
         metric(
             &mut text,
             "cache_misses_total",
             "counter",
             "Prefix lookups without a GPU-ready checkpoint.",
-            self.cache_misses.load(Ordering::Relaxed),
+            cache_misses,
         );
         text.push_str("# HELP flare_graph_launches_total Successful native CUDA graph submissions.\n# TYPE flare_graph_launches_total counter\n");
         for (kind, count) in [
@@ -1940,11 +2101,6 @@ impl Metrics {
                 "Prompt tokens per completed request minus the tokens GPU or host prefix reuse supplied at its first admission.",
             ),
             (
-                &self.request_generated_tokens,
-                "request_generated_tokens",
-                "Committed generated tokens per completed request, including EOS and tokens withheld by text stops.",
-            ),
-            (
                 &self.request_max_tokens,
                 "request_max_tokens",
                 "Output token limit of each completed request: the client's limit, else the server default capped by the remaining context.",
@@ -1957,6 +2113,21 @@ impl Metrics {
         ] {
             histogram.render(&mut text, name, help, &TOKEN_COUNTS);
         }
+        Histogram::render_snapshot(
+            &mut text,
+            "request_generated_tokens",
+            "Generated tokens per completed request, including EOS and tokens withheld by text stops.",
+            &TOKEN_COUNTS,
+            generated_hist_counts,
+            emitted_tokens,
+        );
+        metric(
+            &mut text,
+            "emitted_tokens_total",
+            "counter",
+            "Sum of usage.completion_tokens for completed text generations (flare_request_generated_tokens_sum). Excludes in-flight, cancelled (including parallel_tool_calls: false worker cancellations) and failed requests, and burst tails skipped after a host stop or TMLv0 frame guard.",
+            emitted_tokens,
+        );
         self.request_choices.render(
             &mut text,
             "request_choices",
@@ -1999,7 +2170,7 @@ impl Metrics {
             ),
             (
                 "active_requests",
-                "Physical model slots with a live request.",
+                "Physical model slots with a live request (decrements when the scheduler retires the slot on generation completion, before HTTP response delivery drops its ingress permit; see flare_http_inflight_requests).",
                 &self.active_requests,
             ),
             (
@@ -2998,6 +3169,170 @@ mod tests {
         assert!(text.contains("flare_engram_gather_outcomes_total{outcome=\"mixed\"} 4\n"));
     }
 
+    fn scrape_counter(text: &str, name: &str) -> u64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or_else(|| panic!("missing integer counter {name}"))
+    }
+
+    #[test]
+    fn progress_clamps_draft_lengths_and_matches_rendered_totals() {
+        let metrics = Metrics::new(0, 0, 0, 4);
+        metrics.progress(0, 11, 5, &[(0, 1), (5, 6), (1, 3), (3, 2), (2, 0)]);
+        let snapshot = metrics.snapshot(true);
+        assert_eq!(snapshot.draft_rounds, 4);
+        assert_eq!(snapshot.verification_drafts, 9);
+        assert_eq!(snapshot.accepted_drafts, 6);
+        let text = metrics.render();
+        for (name, expected) in [
+            ("flare_draft_request_rounds_total", snapshot.draft_rounds),
+            ("flare_verification_draft_tokens_total", snapshot.verification_drafts),
+            ("flare_accepted_draft_tokens_total", snapshot.accepted_drafts),
+        ] {
+            assert_eq!(scrape_counter(&text, name), expected, "{name}");
+        }
+        assert_eq!(metrics.draft_positions(), [(4, 3), (3, 2), (2, 1)]);
+
+        let plain = Metrics::new(0, 0, 0, 1);
+        plain.progress(0, 1, 1, &[(1, 1)]);
+        assert_eq!(plain.snapshot(false).draft_rounds, 0);
+        assert!(!plain.render().contains("vllm:spec_decode_"));
+    }
+
+    #[test]
+    fn vllm_bench_serve_counts_adaptive_draft_tokens_once() {
+        let mut metrics = Metrics::new(0, 0, 0, 8);
+        metrics.speculative_draft_tokens = 7;
+        metrics.progress(0, 14, 3, &[(7, 6), (5, 4), (3, 1)]);
+        let text = metrics.render();
+        let offered = scrape_counter(&text, "flare_verification_draft_tokens_total");
+        assert_eq!(offered, 15);
+
+        // Match the substring tests in vllm/benchmarks/serve.py. Only the parser
+        // that separates both position series checks them before scalar totals.
+        for (parser, separate_positions) in [
+            ("fetch_spec_decode_metrics (6f42d974cf)", false),
+            ("parse_spec_decode_metrics (150ddcc9d3)", true),
+        ] {
+            let (mut num_drafts, mut draft_tokens, mut accepted_tokens, mut verified_tokens) =
+                (0, 0, 0, 0);
+            let mut accepted_per_pos = [0; 7];
+            let mut draft_per_pos = [0; 7];
+            for line in text.lines().map(str::trim) {
+                if !line.starts_with("vllm:spec_decode") {
+                    continue;
+                }
+                let (sample, value) = line.split_once(' ').unwrap();
+                let name = sample.split('{').next().unwrap();
+                if !name.ends_with("_total") {
+                    continue;
+                }
+                let value = value.parse::<f64>().unwrap() as u64;
+                let position = || {
+                    let (_, pos) = sample.split_once("position=\"").unwrap();
+                    pos.split_once('"').unwrap().0.parse::<usize>().unwrap()
+                };
+                if separate_positions && name.contains("num_accepted_tokens_per_pos") {
+                    accepted_per_pos[position()] += value;
+                } else if separate_positions && name.contains("num_draft_tokens_per_pos") {
+                    draft_per_pos[position()] += value;
+                } else if name.contains("num_drafts") {
+                    num_drafts += value;
+                } else if name.contains("num_draft_tokens") {
+                    draft_tokens += value;
+                } else if name.contains("num_accepted_tokens_per_pos") {
+                    accepted_per_pos[position()] += value;
+                } else if name.contains("num_accepted_tokens") {
+                    accepted_tokens += value;
+                } else if name.contains("num_verified_tokens_total") {
+                    verified_tokens += value;
+                }
+            }
+            assert_eq!(num_drafts, 3, "{parser}");
+            assert_eq!(draft_tokens, offered, "{parser}");
+            assert_eq!(accepted_tokens, 11, "{parser}");
+            assert_eq!(verified_tokens, 15, "{parser}");
+            assert_eq!(accepted_per_pos, [3, 2, 2, 2, 1, 1, 0], "{parser}");
+            assert_eq!(draft_per_pos, [0; 7], "{parser}");
+        }
+    }
+
+    #[test]
+    fn concurrent_scrapes_keep_counters_within_denominators() {
+        let mut metrics = Metrics::new(0, 0, 0, 4);
+        metrics.speculative_draft_tokens = 3;
+        let metrics = &metrics;
+        // Rendezvous before each batch, not between a counter update and its scrape.
+        let (start, batches) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for batch in 0..32 {
+                    start.send(()).unwrap();
+                    for step in 1..=256 {
+                        let n = batch * 256 + step;
+                        metrics.progress(0, 9, 3, &[(1, 1), (2, 2), (3, 3)]);
+                        metrics.scheduler(SchedulerStats {
+                            cache_lookups: 2 * n,
+                            cache_hits: n,
+                            cache_lookup_tokens: 8 * n,
+                            reused_tokens: 8 * n,
+                            host_lookups: n,
+                            host_hits: n,
+                            host_lookup_tokens: 4 * n,
+                            host_reused_tokens: 4 * n,
+                            ..SchedulerStats::default()
+                        });
+                        metrics.request_generated_tokens.observe(&TOKEN_COUNTS, 9);
+                    }
+                }
+            });
+            for () in batches {
+                let snapshot = metrics.snapshot(true);
+                assert!(snapshot.accepted_drafts <= snapshot.verification_drafts);
+                let text = metrics.render();
+                let count = |name: &str| scrape_counter(&text, name);
+                let offered = count("flare_verification_draft_tokens_total");
+                let accepted = count("flare_accepted_draft_tokens_total");
+                assert!(accepted <= offered);
+                let draft_rounds = count("flare_draft_request_rounds_total");
+                assert!(draft_rounds <= offered && offered <= 3 * draft_rounds);
+                assert_eq!(count("vllm:spec_decode_num_drafts_total"), draft_rounds);
+                assert_eq!(count("vllm:spec_decode_num_draft_tokens_total"), offered);
+                assert_eq!(count("vllm:spec_decode_num_verified_tokens_total"), offered);
+                assert_eq!(count("vllm:spec_decode_num_accepted_tokens_total"), accepted);
+                assert!(!text.contains("vllm:spec_decode_num_draft_tokens_per_pos_total"));
+                let accepted_per_pos = [0, 1, 2].map(|pos| {
+                    count(&format!(
+                        "vllm:spec_decode_num_accepted_tokens_per_pos_total{{position=\"{pos}\"}}"
+                    ))
+                });
+                assert!(accepted_per_pos.is_sorted_by(|a, b| a >= b));
+                assert_eq!(accepted_per_pos.iter().sum::<u64>(), accepted);
+                assert!(accepted_per_pos.iter().all(|&n| n <= draft_rounds));
+                for (pos, pair) in metrics.draft_positions().iter().enumerate() {
+                    assert!(pair.1 <= pair.0, "position {pos}: {pair:?}");
+                }
+                for cache in ["flare_cache", "flare_host_cache"] {
+                    let hits = count(&format!("{cache}_hits_total"));
+                    let lookups = count(&format!("{cache}_lookups_total"));
+                    let reused = count(&format!("{cache}_reused_tokens_total"));
+                    let tokens = count(&format!("{cache}_lookup_tokens_total"));
+                    assert!(hits <= lookups && reused <= tokens, "{cache}");
+                }
+                let outcomes = count("flare_cache_hits_total") + count("flare_cache_misses_total");
+                assert!(outcomes <= count("flare_cache_lookups_total"));
+                let emitted = count("flare_emitted_tokens_total");
+                assert_eq!(emitted, count("flare_request_generated_tokens_sum"));
+                assert!(emitted <= count("flare_generated_tokens_total"));
+                assert!(emitted <= 9 * count("flare_request_generated_tokens_count"));
+            }
+        });
+        assert_eq!(
+            scrape_counter(&metrics.render(), "flare_emitted_tokens_total"),
+            32 * 256 * 9
+        );
+    }
+
     #[test]
     fn speculative_metrics_preserve_depth_and_clipped_progress() {
         let metrics = Metrics::new(0, 0, 0, 16);
@@ -3050,7 +3385,7 @@ mod tests {
     #[test]
     fn snapshot_json_round_trips_beside_the_prometheus_counters() {
         let metrics = Metrics::new(100, 128, 0, 16);
-        metrics.progress(40, 3, 2, 1, 5, 2);
+        metrics.progress(40, 3, 2, &[(5, 2)]);
         metrics.scheduler(SchedulerStats {
             active_requests: 2,
             free_pages: 10,
@@ -3538,6 +3873,14 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.speculative[0].len(), capacity);
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
+        let drafts = u16::try_from(drafts).unwrap();
+        metrics.progress(0, capacity, 1, &[(drafts, drafts)]);
+        let text = metrics.render();
+        assert!(!text.contains("vllm:spec_decode_num_draft_tokens_per_pos_total"));
+        assert!(text.contains(&format!(
+            "vllm:spec_decode_num_accepted_tokens_per_pos_total{{position=\"{}\"}} 1\n",
+            drafts - 1
+        )));
     }
 }
 
@@ -3668,4 +4011,105 @@ fn grammar_readiness_wait_renders_separately_from_embedding_readiness_wait() {
     let rendered = metrics.render();
     assert!(rendered.contains("flare_replay_readiness_wait_nanoseconds_total 15\n"));
     assert!(rendered.contains("flare_grammar_readiness_wait_nanoseconds_total 42\n"));
+}
+
+#[cfg(test)]
+#[test]
+fn vllm_spec_decode_aliases_and_prompt_emitted_parity_counters_match_flare_metrics() {
+    // Non-speculative core omits all vllm:spec_decode_* series while still exposing
+    // prompt totals, emitted tokens, and host lookup token counters.
+    let plain = Metrics::new(100, 128, 0, 16);
+    plain.progress(250, 14, 1, &[]);
+    plain.scheduler(SchedulerStats {
+        cache_lookups: 2,
+        cache_hits: 1,
+        cache_lookup_tokens: 400,
+        reused_tokens: 100,
+        host_lookups: 1,
+        host_lookup_tokens: 300,
+        host_hits: 1,
+        host_reused_tokens: 50,
+        ..SchedulerStats::default()
+    });
+    plain.request_completed(
+        0,
+        &RequestRecord::default(),
+        CompletedRequest {
+            prompt_tokens: 400,
+            reused_prompt_tokens: 150,
+            generated_tokens: 1,
+        },
+    );
+    let plain_text = plain.render();
+    assert!(!plain_text.contains("vllm:spec_decode_"));
+    for line in [
+        "flare_prefill_tokens_total 250",
+        "flare_prompt_tokens_cached_total 150",
+        "flare_prompt_tokens_total 400",
+        "flare_generated_tokens_total 14",
+        "flare_emitted_tokens_total 1",
+        "flare_request_generated_tokens_sum 1",
+        "flare_host_cache_lookup_tokens_total 300",
+        "flare_host_cache_reused_tokens_total 50",
+    ] {
+        assert!(
+            plain_text.lines().any(|value| value == line),
+            "missing {line}"
+        );
+    }
+
+    // Speculative core emits vllm:spec_decode_* aliases consistent with flare_* counters,
+    // including zero-based per-position counts up to configured draft depth.
+    let mut spec = Metrics::new(100, 128, 0, 16);
+    spec.speculative_draft_tokens = 3;
+    let cold_spec = spec.render();
+    for line in [
+        "vllm:spec_decode_num_drafts_total 0",
+        "vllm:spec_decode_num_draft_tokens_total 0",
+        "vllm:spec_decode_num_accepted_tokens_total 0",
+        "vllm:spec_decode_num_verified_tokens_total 0",
+        "vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"0\"} 0",
+        "vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 0",
+        "vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"2\"} 0",
+    ] {
+        assert!(
+            cold_spec.lines().any(|value| value == line),
+            "missing cold spec line {line}"
+        );
+    }
+    assert!(!cold_spec.contains("vllm:spec_decode_num_draft_tokens_per_pos_total"));
+    assert!(
+        !cold_spec.contains("vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"3\"}")
+    );
+
+    spec.progress(120, 9, 1, &[(3, 2)]);
+    let records = [CompletionRecord {
+        status: 1,
+        vector: Some(crate::execution::TokenVector {
+            verification_width: 4,
+            emitted_count: 3,
+            offered_drafts: 3,
+            accepted_drafts: 2,
+            copy_offered_mask: 0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }];
+    spec.speculative_completed(1, 4, 3, 500, &records);
+    let warm_spec = spec.render();
+    assert!(!warm_spec.contains("vllm:spec_decode_num_draft_tokens_per_pos_total"));
+    for line in [
+        "vllm:spec_decode_num_drafts_total 1",
+        "vllm:spec_decode_num_draft_tokens_total 3",
+        "vllm:spec_decode_num_accepted_tokens_total 2",
+        "vllm:spec_decode_num_verified_tokens_total 3",
+        "vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"0\"} 1",
+        "vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 1",
+        "vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"2\"} 0",
+    ] {
+        assert!(
+            warm_spec.lines().any(|value| value == line),
+            "missing warm spec line {line}"
+        );
+    }
 }

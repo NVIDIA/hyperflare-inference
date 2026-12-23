@@ -226,6 +226,7 @@ pub struct SchedulerStats {
     /// draft writes (not yet held by a request and not in `cached_pages`).
     pub reserved_kv_pages: usize,
     pub host_lookups: u64,
+    pub host_lookup_tokens: u64,
     pub host_hits: u64,
     pub host_reused_tokens: u64,
     /// Requests waiting in `Inbound` for a host restore; they count as active.
@@ -3864,8 +3865,9 @@ impl RequestScheduler {
         self.cache.has_pins() && (self.pinned_eviction_pressure || self.has_starved_request())
     }
 
-    pub fn record_host_lookup(&mut self) {
+    pub fn record_host_lookup_tokens(&mut self, lookup_tokens: u64) {
         self.stats.host_lookups += 1;
+        self.stats.host_lookup_tokens += lookup_tokens;
     }
 
     /// Keep model-declared bidirectional spans inside one prefill submission.
