@@ -132,8 +132,8 @@ docker run --rm --name flare \
 
 ## Debian package
 
-`flare-inference` installs `/usr/bin/flare` (serving, host-agent, and Orbit
-commands) on Ubuntu 24.04 (`amd64` and `arm64`; ARM64 includes RoCE for DGX
+`flare-inference` installs `/usr/bin/flare` (serving, host-agent, Orbit, and
+`flare code` commands) on Ubuntu 24.04 (`amd64` and `arm64`; ARM64 includes RoCE for DGX
 Spark). The package name avoids colliding with Ubuntu's `flare` game package;
 the installed command is `flare`.
 
