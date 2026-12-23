@@ -4451,6 +4451,172 @@ SOURCE: /[\s\S]+/
     }
 
     #[test]
+    fn delimited_args_lark_answer_prose_parses_following_tool_call_end_to_end() {
+        use crate::output::{Input, OutputPipeline, Termination};
+        use crate::server::protocol::{Encoder, PromptUsage};
+
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let eos = config.eos_token_ids[0];
+        let lark = r#"start: /[^\n\[\]]+\n?/"#;
+        let call = r#"[TOOL_CALLS]get_weather[ARGS]{"city":"Tokyo"}"#;
+
+        for protocol in [Protocol::Chat, Protocol::Responses] {
+            for strict in [false, true] {
+                let body = match protocol {
+                    Protocol::Chat => {
+                        let mut b = weather_request(json!("auto"), strict);
+                        b["grammar"] = json!(lark);
+                        b
+                    }
+                    Protocol::Responses => json!({
+                        "model": "test",
+                        "input": "Tokyo weather",
+                        "tools": [{
+                            "type": "function",
+                            "name": "get_weather",
+                            "strict": strict,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                                "required": ["city"],
+                                "additionalProperties": false
+                            }
+                        }],
+                        "tool_choice": "auto",
+                        "grammar": lark
+                    }),
+                    _ => unreachable!(),
+                };
+                let request = decode(protocol, body, false).unwrap().request;
+                let prepared = crate::server::request::prepare_inference(
+                    &frontend, None, &compiler, &config, &request, 0, false,
+                ).unwrap();
+                let mut grammar = prepared.prompt.grammar.unwrap();
+                let output_cfg = prepared.output.unwrap();
+                assert!(output_cfg.content.structured);
+                assert!(output_cfg.structured_allows_tools);
+                let mut parser = OutputPipeline::new(output_cfg);
+                let mut encoder = Encoder::new(
+                    protocol, "test".into(), config.model_id.clone(), 0, 1,
+                    vec![PromptUsage { tokens: prepared.prompt.tokens.len(), image_tokens: 0 }],
+                    request.tools.clone(), request.tool_choice.clone(), request.parallel_tool_calls,
+                    false, json!({}),
+                );
+                if strict {
+                    let validators =
+                        crate::server::request::compile_strict_validators(&compiler, &request)
+                            .unwrap();
+                    encoder.set_strict_validators(validators);
+                }
+                let stream = format!("[THINK]Check city.[/THINK]Checking Tokyo.\n{call}");
+                for id in frontend.encode(&stream, false).unwrap() {
+                    assert!(
+                        grammar.allows(id),
+                        "protocol={protocol:?} strict={strict}: grammar rejected token {id}"
+                    );
+                    grammar.advance(id).unwrap();
+                    let text = frontend.decode(&[id], false).unwrap();
+                    for piece in [Input::Token(id), Input::Text(&text)] {
+                        let events = parser.push(piece).unwrap();
+                        encoder.apply(0, events).unwrap();
+                    }
+                }
+                assert!(
+                    grammar.allows(eos),
+                    "protocol={protocol:?} strict={strict}: grammar rejected EOS after tool call"
+                );
+                grammar.advance(eos).unwrap();
+                let tail = parser.finish(Termination::Eos).unwrap();
+                encoder.apply(0, tail).unwrap();
+                encoder.finish(0, Termination::Eos, 12, 0, None).unwrap();
+                let response = encoder.response();
+                match protocol {
+                    Protocol::Chat => {
+                        let choice = &response["choices"][0];
+                        assert_eq!(choice["finish_reason"], "tool_calls", "strict={strict}");
+                        assert_eq!(choice["message"]["reasoning_content"], "Check city.", "strict={strict}");
+                        assert_eq!(choice["message"]["content"], "Checking Tokyo.\n", "strict={strict}");
+                        let tool_calls = choice["message"]["tool_calls"].as_array().unwrap();
+                        assert_eq!(tool_calls.len(), 1, "strict={strict}");
+                        assert_eq!(tool_calls[0]["function"]["name"], "get_weather", "strict={strict}");
+                        assert_eq!(
+                            tool_calls[0]["function"]["arguments"],
+                            r#"{"city":"Tokyo"}"#,
+                            "strict={strict}"
+                        );
+                    }
+                    Protocol::Responses => {
+                        let items = response["output"].as_array().unwrap();
+                        let message = items
+                            .iter()
+                            .find(|item| item["type"] == "message")
+                            .expect("missing message item");
+                        assert_eq!(message["content"][0]["text"], "Checking Tokyo.\n", "strict={strict}");
+                        let call_item = items
+                            .iter()
+                            .find(|item| item["type"] == "function_call")
+                            .expect("missing function_call item");
+                        assert_eq!(call_item["name"], "get_weather", "strict={strict}");
+                        assert_eq!(call_item["arguments"], r#"{"city":"Tokyo"}"#, "strict={strict}");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // JSON answer constraints (`json_object` and `json_schema`) remain verbatim after
+        // answer text starts so control markers inside JSON strings stay plain content.
+        for response_format in [
+            json!({"type": "json_object"}),
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "reply",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"note": {"type": "string"}},
+                        "required": ["note"],
+                        "additionalProperties": false
+                    }
+                }
+            }),
+        ] {
+            let mut body = weather_request(json!("auto"), true);
+            body["response_format"] = response_format;
+            let request = decode(Protocol::Chat, body, false).unwrap().request;
+            let prepared = crate::server::request::prepare_inference(
+                &frontend, None, &compiler, &config, &request, 0, false,
+            ).unwrap();
+            let output_cfg = prepared.output.unwrap();
+            assert!(output_cfg.content.structured);
+            assert!(!output_cfg.structured_allows_tools);
+            let mut parser = OutputPipeline::new(output_cfg);
+            let mut encoder = Encoder::new(
+                Protocol::Chat, "test".into(), config.model_id.clone(), 0, 1,
+                vec![PromptUsage { tokens: prepared.prompt.tokens.len(), image_tokens: 0 }],
+                request.tools, request.tool_choice, request.parallel_tool_calls, false, json!({}),
+            );
+            let json_stream = r#"{"note":"literal [THINK] and [TOOL_CALLS] inside json"}"#;
+            for id in frontend.encode(json_stream, false).unwrap() {
+                let text = frontend.decode(&[id], false).unwrap();
+                for piece in [Input::Token(id), Input::Text(&text)] {
+                    let events = parser.push(piece).unwrap();
+                    encoder.apply(0, events).unwrap();
+                }
+            }
+            let tail = parser.finish(Termination::Eos).unwrap();
+            encoder.apply(0, tail).unwrap();
+            encoder.finish(0, Termination::Eos, 8, 0, None).unwrap();
+            let response = encoder.response();
+            let choice = &response["choices"][0];
+            assert_eq!(choice["finish_reason"], "stop");
+            assert_eq!(choice["message"]["content"], json_stream);
+            assert!(choice["message"].get("tool_calls").is_none());
+            assert!(choice["message"].get("reasoning_content").is_none());
+        }
+    }
+
+    #[test]
     fn forced_non_strict_tools_preserve_stops_and_continuations() {
         let (frontend, compiler, config) = delimited_args_renderer();
         for choice in [json!("required"), json!({"type":"function","function":{"name":"get_weather"}})] {
