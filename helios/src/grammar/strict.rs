@@ -56,9 +56,13 @@ pub(crate) fn compiles_forced_tool_choice(
     match kind {
         ToolParserKind::DelimitedArgsJson => true,
         ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => !has_lark_answer,
-        ToolParserKind::TmlJson => matches!(
+        ToolParserKind::TmlJson | ToolParserKind::Atem => matches!(
             start,
-            Some(OutputStart::RecipientHeader | OutputStart::RecipientFrame | OutputStart::Reasoning)
+            Some(
+                OutputStart::RecipientHeader
+                    | OutputStart::RecipientFrame
+                    | OutputStart::Reasoning
+            )
         ),
         _ => false,
     }
@@ -96,6 +100,21 @@ fn valid_wire_ident(name: &str) -> bool {
                 || c.is_whitespace()
                 || matches!(c, '"' | '\'' | '<' | '>' | '&' | '\\' | '\u{ff5c}')
         })
+}
+
+fn is_safe_atem_recipient(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "self" | "user" | "commentary" | "tool")
+        && !name.contains("<|")
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn escape_atem_attr(name: &str) -> String {
+    name.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[cfg(test)]
@@ -2607,6 +2626,7 @@ impl GrammarCompiler {
             ToolParserKind::GlmArgumentTags => {
                 self.compile_strict_glm(answer_constraint, envelope, plan, presentation)
             }
+            ToolParserKind::Atem => self.compile_forced_atem(answer_constraint, envelope, plan),
             other => Err(grammar_err(format!(
                 "strict function tool schemas are not supported for {other:?} tool syntax"
             ))),
@@ -3916,6 +3936,129 @@ impl GrammarCompiler {
             rules.push_str(&format!("start: @glm_reasoning ws {body_branches} ws\n"));
         } else {
             rules.push_str(&format!("start: ws {body_branches} ws\n"));
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn compile_forced_atem(
+        &self,
+        answer_constraint: Option<AnswerConstraint<'_>>,
+        envelope: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+    ) -> Result<RequestGrammar> {
+        use crate::output::tagged::OutputStart;
+        if !plan.require_call
+            || plan
+                .tools
+                .iter()
+                .any(|tool| matches!(tool.constraint, ToolConstraint::StrictSchema(_)))
+        {
+            return Err(grammar_err(
+                "strict function tool schemas are not supported for Atem tool syntax",
+            ));
+        }
+        let recipient = envelope
+            .recipient
+            .as_ref()
+            .ok_or_else(|| grammar_err("missing ATEM recipient envelope"))?;
+        if plan.tools.is_empty() {
+            return Err(grammar_err(
+                "strict tool grammar requires at least one active tool",
+            ));
+        }
+        let mut subgrammars = Vec::new();
+        self.prepare_answer_subgrammar(answer_constraint, false, false, &mut subgrammars)?;
+
+        let mut eom_body = GrammarWithLexer::from_lark(format!(
+            "{}start: atem_eom_body\n",
+            self.delimited_region("atem_eom_body", "<|eom|>", &["<|eom|>", "<|eot|>"])
+        ));
+        eom_body.name = Some("atem_eom_body".into());
+        subgrammars.push(eom_body);
+
+        let param_open = serde_json::to_string("<atem:parameter name=\"").unwrap();
+        let attr_close = serde_json::to_string("\">").unwrap();
+        let invoke_close = self.marker("</atem:invoke>");
+        let mut free_params = GrammarWithLexer::from_lark(format!(
+            "ws: /[ \\t\\r\\n]*/\n\
+             ATEM_PARAM_KEY: /[^\"\\r\\n<>]+/\n\
+             {}\
+             atem_param: {param_open} ATEM_PARAM_KEY {attr_close} atem_param_val\n\
+             start: ws (atem_param ws)* {invoke_close}\n",
+            self.delimited_region(
+                "atem_param_val",
+                "</atem:parameter>",
+                &["</atem:parameter>", "<|eom|>", "<|eot|>", "<|start|>"]
+            ),
+        ));
+        free_params.name = Some("atem_free_params".into());
+        subgrammars.push(free_params);
+
+        let message = self.marker("<|message|>");
+        let restart = format!("{} {}", self.marker("<|start|>"), self.marker("assistant"));
+        let resume = format!("{} {restart}", self.marker("<|eom|>"));
+        let open = self.marker("<atem:function_calls>");
+        let close = self.marker("</atem:function_calls>");
+        let to_prefix = self.marker(" to=");
+        let invoke_open = serde_json::to_string("<atem:invoke name=\"").unwrap();
+
+        let mut rules = format!(
+            "ws: /[ \\t\\r\\n]*/\n\
+             resume: {resume}\n\
+             reasoning: {to_prefix} \"self\" {message} @atem_eom_body {restart}\n\
+             commentary: {to_prefix} \"commentary\" {message} @atem_eom_body {restart}\n\
+             atem_invoke_open: {invoke_open}\n"
+        );
+
+        let mut recipient_branches = Vec::with_capacity(plan.tools.len() + 1);
+        let mut generic_names = Vec::with_capacity(plan.tools.len());
+        for (index, tool) in plan.tools.iter().enumerate() {
+            if tool.name.is_empty() {
+                return Err(grammar_err("ATEM tool name must not be empty"));
+            }
+            let escaped = escape_atem_attr(&tool.name);
+            let escaped_lit = serde_json::to_string(&escaped).unwrap();
+            generic_names.push(escaped_lit.clone());
+            if is_safe_atem_recipient(&tool.name) {
+                let name_lit = serde_json::to_string(&tool.name).unwrap();
+                rules.push_str(&format!(
+                    "named_tool_{index}: {name_lit} {message} {open} ws atem_invoke_open {escaped_lit} {attr_close} @atem_free_params ws {close}\n"
+                ));
+                recipient_branches.push(format!("named_tool_{index}"));
+            }
+        }
+        rules.push_str(&format!(
+            "generic_invoke_name: {}\n\
+             generic_tool: \"tool\" {message} {open} ws atem_invoke_open generic_invoke_name {attr_close} @atem_free_params ws {close}\n",
+            generic_names.join(" | ")
+        ));
+        recipient_branches.push("generic_tool".into());
+        rules.push_str(&format!(
+            "tool: {to_prefix} ({})\n",
+            recipient_branches.join(" | ")
+        ));
+        if plan.single_call {
+            rules.push_str("tools: tool\n");
+        } else {
+            rules.push_str("tools: tool (resume (reasoning | commentary)* tool)*\n");
+        }
+        rules.push_str("tail: (reasoning | commentary)* tools\n");
+        match recipient.start {
+            OutputStart::RecipientHeader => rules.push_str("start: tail\n"),
+            OutputStart::RecipientFrame => rules.push_str(&format!("start: {restart} tail\n")),
+            OutputStart::Reasoning => {
+                rules.push_str(&format!("start: @atem_eom_body {restart} tail\n"))
+            }
+            OutputStart::Content => {
+                return Err(grammar_err(
+                    "required tool choice cannot continue a plain ATEM text frame",
+                ));
+            }
+            OutputStart::ToolBody => {
+                return Err(grammar_err(
+                    "forced ATEM tool grammar cannot continue an already-opened tool body",
+                ));
+            }
         }
         self.finish_composed(rules, subgrammars)
     }
@@ -9372,6 +9515,564 @@ SOURCE: /[\s\S]+/
         assert!(
             !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "exec", "bbb")),
             "hyphenated identifier grammar must reject non-matching input"
+        );
+    }
+
+    fn atem_compiler_and_controls(eot_is_eos: bool) -> (tokenizers::Tokenizer, GrammarCompiler, Vec<(u32, String)>, u32) {
+        let tokenizer = byte_tokenizer_with_special(&[
+            "<|start|>",
+            "<|message|>",
+            "<|eom|>",
+            "<|eot|>",
+        ]);
+        let controls: Vec<(u32, String)> = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+            .into_iter()
+            .map(|s| (tokenizer.token_to_id(s).unwrap(), s.to_owned()))
+            .collect();
+        let eos_ids: Vec<u32> = if eot_is_eos {
+            vec![256, tokenizer.token_to_id("<|eot|>").unwrap()]
+        } else {
+            vec![256]
+        };
+        let eos = *eos_ids.last().unwrap();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &eos_ids, &controls).unwrap();
+        (tokenizer, compiler, controls, eos)
+    }
+
+    fn atem_envelope(start: OutputStart, tools: &[&str]) -> OutputEnvelope {
+        OutputEnvelope {
+            delimited_args: None,
+            recipient: Some(crate::grammar::RecipientEnvelope {
+                syntax: ToolParserKind::Atem,
+                start,
+                tools: tools.iter().map(|s| (*s).to_owned()).collect(),
+            }),
+            reasoning_end: None,
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            response: None,
+            message_close: None,
+            tool_body_start: false,
+        }
+    }
+
+    fn atem_encode(tokenizer: &tokenizers::Tokenizer, text: &str) -> Vec<u32> {
+        tokenizer.encode(text, false).unwrap().get_ids().to_vec()
+    }
+
+    fn atem_accepts(
+        tokenizer: &tokenizers::Tokenizer,
+        grammar: &RequestGrammar,
+        text: &str,
+        eos: u32,
+    ) -> bool {
+        let mut g = grammar.clone();
+        atem_encode(tokenizer, text)
+            .into_iter()
+            .chain([eos])
+            .all(|id| g.advance(id).is_ok())
+    }
+
+    fn atem_round_trip(
+        tokenizer: &tokenizers::Tokenizer,
+        controls: &[(u32, String)],
+        start: OutputStart,
+        tools: &[&str],
+        text: &str,
+    ) -> Vec<Event> {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::Atem,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::RecipientHeaders,
+            open: "<|start|>assistant to=self<|message|>".into(),
+            close: "<|eom|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let mut parser = OutputPipeline::new(OutputConfig {
+            syntax,
+            control_tokens: controls.to_vec(),
+            content: TaggedConfig {
+                structured: false,
+                start,
+                tools: tools
+                    .iter()
+                    .map(|name| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "parameters": {"type": "object", "properties": {}}
+                            }
+                        })
+                    })
+                    .collect(),
+            },
+        });
+        let mut events = Vec::new();
+        let mut pending = Vec::new();
+        let flush_pending = |pending: &mut Vec<u32>,
+                             parser: &mut OutputPipeline,
+                             events: &mut Vec<Event>| {
+            if !pending.is_empty() {
+                let piece = tokenizer.decode(pending, false).unwrap();
+                events.extend(parser.push(Input::Text(&piece)).unwrap());
+                pending.clear();
+            }
+        };
+        for id in atem_encode(tokenizer, text) {
+            if let Some((_, marker)) = controls.iter().find(|(ctrl_id, _)| *ctrl_id == id) {
+                flush_pending(&mut pending, &mut parser, &mut events);
+                events.extend(parser.push(Input::Token(id)).unwrap());
+                events.extend(parser.push(Input::Text(marker)).unwrap());
+            } else {
+                pending.push(id);
+            }
+        }
+        flush_pending(&mut pending, &mut parser, &mut events);
+        events.extend(parser.finish(Termination::Eos).unwrap());
+        events
+    }
+
+    fn extracted_tool_calls(events: &[Event]) -> Vec<(String, Value)> {
+        let mut calls = Vec::new();
+        let mut current: Option<(String, String)> = None;
+        for event in events {
+            match event {
+                Event::ToolBegin { name, .. } => {
+                    current = Some((name.clone(), String::new()));
+                }
+                Event::ToolArguments { text, .. } => {
+                    if let Some((_, buf)) = &mut current {
+                        buf.push_str(text);
+                    }
+                }
+                Event::ToolEnd { .. } => {
+                    let (name, args) = current.take().unwrap();
+                    calls.push((name, serde_json::from_str(&args).unwrap()));
+                }
+                _ => {}
+            }
+        }
+        calls
+    }
+
+    #[test]
+    fn forced_atem_constrains_recipients_starts_parameters_and_round_trips() {
+        for has_lark_answer in [false, true] {
+            for start in [
+                OutputStart::RecipientHeader,
+                OutputStart::RecipientFrame,
+                OutputStart::Reasoning,
+            ] {
+                assert!(
+                    compiles_forced_tool_choice(
+                        ToolParserKind::Atem,
+                        has_lark_answer,
+                        Some(start)
+                    ),
+                    "expected ATEM forced choice enabled for {start:?} (lark={has_lark_answer})"
+                );
+            }
+            for start in [Some(OutputStart::Content), Some(OutputStart::ToolBody), None] {
+                assert!(
+                    !compiles_forced_tool_choice(ToolParserKind::Atem, has_lark_answer, start),
+                    "expected ATEM forced choice disabled for {start:?} (lark={has_lark_answer})"
+                );
+            }
+        }
+
+        let (tokenizer, compiler, controls, eos) = atem_compiler_and_controls(true);
+        let resume = "<|eom|><|start|>assistant";
+        let reasoning = format!(" to=self<|message|>Plan café 世界{resume}");
+        let commentary = format!(" to=commentary<|message|>Checking.{resume}");
+        let lookup_call = " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">hello\n</atem:invoke> world</atem:parameter><atem:parameter name=\"n\">3</atem:parameter></atem:invoke></atem:function_calls>";
+        let empty_call = " to=tool<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n</atem:invoke>\n</atem:function_calls>";
+        let calc_call = " to=calc<|message|><atem:function_calls><atem:invoke name=\"calc\"><atem:parameter name=\"expr\">1+1</atem:parameter></atem:invoke></atem:function_calls>";
+
+        let tools = ["lookup", "calc"];
+        let make_plan = |single_call: bool| ToolGrammarPlan {
+            tools: tools
+                .iter()
+                .map(|name| StrictToolSpec {
+                    name: (*name).into(),
+                    constraint: ToolConstraint::Free,
+                })
+                .collect(),
+            syntax: Some((ToolParserKind::Atem, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call,
+        };
+
+        // Parallel allowed (`single_call: false`) across valid OutputStart modes.
+        let parallel_plan = make_plan(false);
+        let header_env = atem_envelope(OutputStart::RecipientHeader, &tools);
+        let header_grammar = compiler
+            .compile_presented_strict_tools(None, Some(&header_env), &parallel_plan, None)
+            .unwrap();
+        let parallel_stream = format!("{reasoning}{commentary}{lookup_call}{resume}{reasoning}{calc_call}");
+        for stream in [lookup_call, empty_call, &parallel_stream] {
+            assert!(
+                atem_accepts(&tokenizer, &header_grammar, stream, eos),
+                "header grammar should accept {stream}"
+            );
+            let events = atem_round_trip(
+                &tokenizer,
+                &controls,
+                OutputStart::RecipientHeader,
+                &tools,
+                stream,
+            );
+            let calls = extracted_tool_calls(&events);
+            assert!(!calls.is_empty(), "expected parsed tool call for {stream}");
+        }
+        let parallel_events = atem_round_trip(
+            &tokenizer,
+            &controls,
+            OutputStart::RecipientHeader,
+            &tools,
+            &parallel_stream,
+        );
+        assert_eq!(
+            extracted_tool_calls(&parallel_events),
+            vec![
+                (
+                    "lookup".into(),
+                    json!({"q": "hello\n</atem:invoke> world", "n": "3"})
+                ),
+                ("calc".into(), json!({"expr": "1+1"})),
+            ]
+        );
+        let reasoning_text: String = parallel_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reasoning(r) => Some(r.as_str()),
+                _ => None,
+            })
+            .collect();
+        let content_text: String = parallel_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Content(c) => Some(c.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning_text, "Plan café 世界Plan café 世界");
+        assert_eq!(content_text, "Checking.");
+
+        // Explicit rejections on header grammar.
+        for bad in [
+            "",
+            " to=user<|message|>hello",
+            &format!("{reasoning} to=user<|message|>done"),
+            " to=other<|message|><atem:function_calls><atem:invoke name=\"other\"></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"calc\"></atem:invoke></atem:function_calls>",
+            " to=lookup.lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"\">x</atem:parameter></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">unclosed</atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|eom|></atem:parameter></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|start|></atem:parameter></atem:invoke></atem:function_calls>",
+            &format!("{lookup_call}{resume}"),
+            &format!("{lookup_call}{resume}{reasoning}"),
+        ] {
+            assert!(
+                !atem_accepts(&tokenizer, &header_grammar, bad, eos),
+                "header grammar should reject {bad:?}"
+            );
+        }
+
+        // Non-EOS `<|eot|>` cannot appear inside reasoning or parameter bodies.
+        let (tok_no_eot_eos, comp_no_eot_eos, _, eos_only) = atem_compiler_and_controls(false);
+        let no_eot_grammar = comp_no_eot_eos
+            .compile_presented_strict_tools(None, Some(&header_env), &parallel_plan, None)
+            .unwrap();
+        for bad in [
+            " to=self<|message|>early<|eot|>after<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|eot|></atem:parameter></atem:invoke></atem:function_calls>",
+        ] {
+            assert!(
+                !atem_accepts(&tok_no_eot_eos, &no_eot_grammar, bad, eos_only),
+                "grammar should reject non-EOS <|eot|> inside {bad:?}"
+            );
+        }
+
+        // `single_call: true` rejects a second call.
+        let single_plan = make_plan(true);
+        let single_grammar = compiler
+            .compile_presented_strict_tools(None, Some(&header_env), &single_plan, None)
+            .unwrap();
+        assert!(atem_accepts(&tokenizer, &single_grammar, &format!("{reasoning}{lookup_call}"), eos));
+        assert!(!atem_accepts(&tokenizer, &single_grammar, &parallel_stream, eos));
+
+        // `OutputStart::RecipientFrame` requires leading `<|start|>assistant`.
+        let frame_env = atem_envelope(OutputStart::RecipientFrame, &tools);
+        let frame_grammar = compiler
+            .compile_presented_strict_tools(None, Some(&frame_env), &single_plan, None)
+            .unwrap();
+        let frame_stream = format!("<|start|>assistant{lookup_call}");
+        assert!(atem_accepts(&tokenizer, &frame_grammar, &frame_stream, eos));
+        assert!(!atem_accepts(&tokenizer, &frame_grammar, lookup_call, eos));
+        let frame_events = atem_round_trip(
+            &tokenizer,
+            &controls,
+            OutputStart::RecipientFrame,
+            &tools,
+            &frame_stream,
+        );
+        assert_eq!(extracted_tool_calls(&frame_events).len(), 1);
+
+        // `OutputStart::Reasoning` closes initial reasoning before calling a tool.
+        let reasoning_env = atem_envelope(OutputStart::Reasoning, &tools);
+        let reasoning_grammar = compiler
+            .compile_presented_strict_tools(None, Some(&reasoning_env), &single_plan, None)
+            .unwrap();
+        let reasoning_stream = format!("Initial thought{resume}{lookup_call}");
+        assert!(atem_accepts(&tokenizer, &reasoning_grammar, &reasoning_stream, eos));
+        assert!(!atem_accepts(
+            &tokenizer,
+            &reasoning_grammar,
+            &format!("Initial thought{resume} to=user<|message|>nope"),
+            eos
+        ));
+        let reasoning_events = atem_round_trip(
+            &tokenizer,
+            &controls,
+            OutputStart::Reasoning,
+            &tools,
+            &reasoning_stream,
+        );
+        assert_eq!(extracted_tool_calls(&reasoning_events).len(), 1);
+        let initial_reasoning: String = reasoning_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reasoning(r) => Some(r.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(initial_reasoning, "Initial thought");
+
+        // `OutputStart::Content` and `OutputStart::ToolBody` reject forced ATEM compilation.
+        for start in [OutputStart::Content, OutputStart::ToolBody] {
+            let env = atem_envelope(start, &tools);
+            assert!(
+                compiler
+                    .compile_presented_strict_tools(None, Some(&env), &single_plan, None)
+                    .is_err(),
+                "expected rejection for {start:?}"
+            );
+        }
+
+        // Strict schema tools remain rejected on ATEM even with `require_call: true`,
+        // and non-required plans remain rejected on ATEM.
+        let schema = json!({"type":"object","additionalProperties":false});
+        for require_call in [false, true] {
+            let strict_plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "lookup".into(),
+                    constraint: ToolConstraint::StrictSchema(&schema),
+                }],
+                syntax: Some((ToolParserKind::Atem, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call,
+                single_call: false,
+            };
+            assert!(
+                compiler
+                    .compile_presented_strict_tools(None, Some(&header_env), &strict_plan, None)
+                    .is_err(),
+                "strict schema must stay rejected on ATEM (require_call={require_call})"
+            );
+        }
+        let non_required = ToolGrammarPlan {
+            require_call: false,
+            ..make_plan(false)
+        };
+        assert!(
+            compiler
+                .compile_presented_strict_tools(None, Some(&header_env), &non_required, None)
+                .is_err()
+        );
+
+        // CustomGrammar is treated as free wire syntax without marking `strict: true`.
+        let mut presentation = TaggedConfig {
+            structured: false,
+            start: OutputStart::RecipientHeader,
+            tools: vec![json!({"type":"function","function":{"name":"code"}})],
+        };
+        let custom_plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "code".into(),
+                constraint: ToolConstraint::CustomGrammar {
+                    syntax: "lark",
+                    source: "start: \"ok\"",
+                },
+            }],
+            syntax: Some((ToolParserKind::Atem, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: true,
+        };
+        let custom_env = atem_envelope(OutputStart::RecipientHeader, &["code"]);
+        let custom_grammar = compiler
+            .compile_presented_strict_tools(
+                None,
+                Some(&custom_env),
+                &custom_plan,
+                Some(&mut presentation),
+            )
+            .unwrap();
+        assert_ne!(presentation.tools[0]["function"]["strict"], Value::Bool(true));
+        assert!(atem_accepts(
+            &tokenizer,
+            &custom_grammar,
+            " to=code<|message|><atem:function_calls><atem:invoke name=\"code\"><atem:parameter name=\"input\">free text</atem:parameter></atem:invoke></atem:function_calls>",
+            eos
+        ));
+    }
+
+    #[test]
+    fn forced_atem_routes_reserved_and_special_tool_names_via_generic_tool_recipient() {
+        let (tokenizer, compiler, controls, eos) = atem_compiler_and_controls(true);
+        let tools = [
+            "self",
+            "user",
+            "commentary",
+            "tool",
+            "my tool",
+            "a<|b",
+            "q&a\"<x>'",
+        ];
+        let env = atem_envelope(OutputStart::RecipientHeader, &tools);
+        let plan = ToolGrammarPlan {
+            tools: tools
+                .iter()
+                .map(|name| StrictToolSpec {
+                    name: (*name).into(),
+                    constraint: ToolConstraint::Free,
+                })
+                .collect(),
+            syntax: Some((ToolParserKind::Atem, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: true,
+        };
+        let grammar = compiler
+            .compile_presented_strict_tools(None, Some(&env), &plan, None)
+            .unwrap();
+
+        for name in tools {
+            let escaped = escape_atem_attr(name);
+            let generic_stream = format!(
+                " to=tool<|message|><atem:function_calls><atem:invoke name=\"{escaped}\"><atem:parameter name=\"k\">v</atem:parameter></atem:invoke></atem:function_calls>"
+            );
+            assert!(
+                atem_accepts(&tokenizer, &grammar, &generic_stream, eos),
+                "expected to=tool invocation to accept {name:?}"
+            );
+            let events = atem_round_trip(
+                &tokenizer,
+                &controls,
+                OutputStart::RecipientHeader,
+                &tools,
+                &generic_stream,
+            );
+            assert_eq!(
+                extracted_tool_calls(&events),
+                vec![(name.to_owned(), json!({"k": "v"}))],
+                "round-trip mismatch for {name:?}"
+            );
+        }
+
+        // Reserved, whitespace, and `<|` names must not emit as direct `to=<name>` tool calls.
+        for unsafe_name in ["self", "user", "commentary", "my tool", "a<|b"] {
+            let escaped = escape_atem_attr(unsafe_name);
+            let direct_stream = format!(
+                " to={unsafe_name}<|message|><atem:function_calls><atem:invoke name=\"{escaped}\"></atem:invoke></atem:function_calls>"
+            );
+            assert!(
+                !atem_accepts(&tokenizer, &grammar, &direct_stream, eos),
+                "unsafe name {unsafe_name:?} must not be accepted as direct to=<name> tool call"
+            );
+        }
+    }
+
+    #[test]
+    fn forced_atem_32_tool_catalog_stays_within_parser_limits_and_round_trips() {
+        let (tokenizer, compiler, controls, eos) = atem_compiler_and_controls(true);
+        let owned_names: Vec<String> = (0..32).map(|i| format!("tool_{i:02}")).collect();
+        let names: Vec<&str> = owned_names.iter().map(String::as_str).collect();
+        let env = atem_envelope(OutputStart::RecipientHeader, &names);
+        let plan = ToolGrammarPlan {
+            tools: owned_names
+                .iter()
+                .map(|name| StrictToolSpec {
+                    name: name.clone(),
+                    constraint: ToolConstraint::Free,
+                })
+                .collect(),
+            syntax: Some((ToolParserKind::Atem, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: false,
+        };
+        let mut answer_props = Map::new();
+        let mut answer_req = Vec::new();
+        for i in 0..24 {
+            let k = format!("field_{i:02}");
+            answer_props.insert(k.clone(), json!({"type": "string"}));
+            answer_req.push(json!(k));
+        }
+        let answer_schema = json!({
+            "type": "object",
+            "properties": answer_props,
+            "required": answer_req,
+            "additionalProperties": false
+        });
+        let grammar = compiler
+            .compile_presented_strict_tools(
+                Some(AnswerConstraint::Json(&answer_schema)),
+                Some(&env),
+                &plan,
+                None,
+            )
+            .unwrap();
+        let stream = " to=tool_00<|message|><atem:function_calls><atem:invoke name=\"tool_00\"><atem:parameter name=\"x\">a</atem:parameter></atem:invoke></atem:function_calls><|eom|><|start|>assistant to=tool<|message|><atem:function_calls><atem:invoke name=\"tool_31\"><atem:parameter name=\"y\">b</atem:parameter></atem:invoke></atem:function_calls>";
+        assert!(atem_accepts(&tokenizer, &grammar, stream, eos));
+        assert!(!atem_accepts(&tokenizer, &grammar, " to=user<|message|>{}", eos));
+        assert!(!atem_accepts(
+            &tokenizer,
+            &grammar,
+            " to=tool_99<|message|><atem:function_calls><atem:invoke name=\"tool_99\"></atem:invoke></atem:function_calls>",
+            eos
+        ));
+        let events = atem_round_trip(
+            &tokenizer,
+            &controls,
+            OutputStart::RecipientHeader,
+            &names,
+            stream,
+        );
+        assert_eq!(
+            extracted_tool_calls(&events),
+            vec![
+                ("tool_00".into(), json!({"x": "a"})),
+                ("tool_31".into(), json!({"y": "b"})),
+            ]
         );
     }
 }

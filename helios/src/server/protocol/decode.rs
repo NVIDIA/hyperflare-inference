@@ -4577,6 +4577,439 @@ SOURCE: /[\s\S]+/
         }
     }
 
+    fn atem_renderer() -> (Frontend, GrammarCompiler, crate::server::ModelConfig) {
+        use crate::frontend::{Asset, FrontendAssets, FrontendSettings, TemplateEncoding};
+        use sha2::{Digest, Sha256};
+
+        const TEMPLATE: &str = concat!(
+            "{%- for m in messages -%}",
+            "<|start|>{{ m.role }}<|message|>{{ m.content }}",
+            "{%- if not (loop.last and continue_final_message | default(false)) -%}<|eot|>{%- endif -%}",
+            "{%- mark -%}",
+            "{%- endfor -%}",
+            "{%- if add_generation_prompt | default(true) and not (continue_final_message | default(false)) -%}",
+            "{%- if open_frame | default('header') == 'header' -%}<|start|>assistant",
+            "{%- elif open_frame == 'reasoning' -%}<|start|>assistant to=self<|message|>",
+            "{%- elif open_frame == 'content' -%}<|start|>assistant to=user<|message|>",
+            "{%- elif open_frame == 'tool_body' -%}<|start|>assistant to=tool<|message|>",
+            "{%- endif -%}",
+            "{%- endif -%}"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-atem-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let tokenizer = crate::grammar::tests::byte_tokenizer_with_special(&[
+            "<|start|>",
+            "<|message|>",
+            "<|eom|>",
+            "<|eot|>",
+        ]);
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let eos_ids = vec![
+            tokenizer.token_to_id("<eos>").unwrap(),
+            tokenizer.token_to_id("<|eot|>").unwrap(),
+        ];
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            image_placeholder_token_id: None,
+            tokenizer: Default::default(),
+            eos_token_ids: eos_ids.clone(),
+            template_encoding: TemplateEncoding::Text,
+            image: None,
+            video: None,
+        };
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", tokenizer.to_string(false).unwrap().as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", TEMPLATE.as_bytes())),
+            },
+            json!({"add_generation_prompt": true})
+                .as_object()
+                .unwrap()
+                .clone(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.eos_token_ids = eos_ids;
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        config.contract.frontend = crate::model::contract::FrontendContract {
+            tools: Some(crate::model::contract::ToolParser {
+                kind: crate::model::contract::ToolParserKind::Atem,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            }),
+            reasoning: Some(crate::model::contract::ReasoningParser {
+                kind: crate::model::contract::ReasoningParserKind::RecipientHeaders,
+                open: "<|start|>assistant to=self<|message|>".into(),
+                close: "<|eom|>".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec![],
+            }),
+            image_preparation: None,
+            image_layout: None,
+            rejected_tokens: vec![],
+            position_dimensions: 0,
+            assistant_marker: "<|start|>assistant".into(),
+            message_end_markers: vec!["<|eom|>".into(), "<|eot|>".into()],
+            prefix_boundary: None,
+            image_tokens: None,
+            speech: None,
+            reasoning_effort: None,
+        };
+        let delimiters =
+            crate::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend)
+                .unwrap();
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &config.eos_token_ids,
+            &delimiters,
+        )
+        .unwrap();
+        (frontend, compiler, config)
+    }
+
+    #[test]
+    fn atem_forced_tool_choice_constrains_required_named_allowed_and_preserves_opt_outs() {
+        use crate::output::{Event, Input, OutputPipeline, Termination};
+
+        let (frontend, compiler, config) = atem_renderer();
+        let eos = *config.eos_token_ids.last().unwrap();
+        let prepare = |protocol: Protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+        };
+        let accepts = |grammar: &crate::grammar::RequestGrammar, text: &str| {
+            let mut g = grammar.clone();
+            frontend
+                .encode(text, false)
+                .unwrap()
+                .into_iter()
+                .chain([eos])
+                .all(|id| g.advance(id).is_ok())
+        };
+        let round_trip_calls = |output: crate::output::OutputConfig, text: &str| {
+            let mut parser = OutputPipeline::new(output);
+            let mut events = Vec::new();
+            for id in frontend.encode(text, false).unwrap() {
+                let piece = frontend.decode(&[id], false).unwrap();
+                events.extend(parser.push(Input::Token(id)).unwrap());
+                events.extend(parser.push(Input::Text(&piece)).unwrap());
+            }
+            events.extend(parser.finish(Termination::Eos).unwrap());
+            let mut calls = Vec::new();
+            let mut current: Option<(String, String)> = None;
+            for event in events {
+                match event {
+                    Event::ToolBegin { name, .. } => current = Some((name, String::new())),
+                    Event::ToolArguments { text, .. } => {
+                        if let Some((_, buf)) = &mut current {
+                            buf.push_str(&text);
+                        }
+                    }
+                    Event::ToolEnd { .. } => {
+                        let (name, args) = current.take().unwrap();
+                        calls.push((name, serde_json::from_str::<Value>(&args).unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+            calls
+        };
+
+        let named = json!({"type":"function","function":{"name":"get_weather"}});
+        let resume = "<|eom|><|start|>assistant";
+        let reasoning = format!(" to=self<|message|>Plan{resume}");
+        let commentary = format!(" to=commentary<|message|>Checking{resume}");
+        let weather_call = " to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls>";
+        let generic_weather_call = " to=tool<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls>";
+        let calc_call = " to=calculate<|message|><atem:function_calls><atem:invoke name=\"calculate\"><atem:parameter name=\"expr\">2+2</atem:parameter></atem:invoke></atem:function_calls>";
+
+        // Chat `required` and `named` choices.
+        for choice in [json!("required"), named.clone()] {
+            let mut body = weather_request(choice.clone(), false);
+            body["parallel_tool_calls"] = json!(true);
+            let prepared = prepare(Protocol::Chat, body.clone()).unwrap();
+            let output = prepared.output.unwrap();
+            assert_eq!(output.content.start, crate::output::tagged::OutputStart::RecipientHeader);
+            let grammar = prepared.prompt.grammar.unwrap();
+            assert!(!grammar.allows(eos));
+            assert!(accepts(&grammar, weather_call));
+            assert!(accepts(&grammar, generic_weather_call));
+            let with_thought = format!("{reasoning}{commentary}{weather_call}");
+            assert!(accepts(&grammar, &with_thought));
+            assert_eq!(
+                round_trip_calls(output.clone(), &with_thought),
+                vec![("get_weather".into(), json!({"city": "Tokyo"}))]
+            );
+            assert_eq!(accepts(&grammar, calc_call), choice != named);
+            assert!(!accepts(&grammar, " to=user<|message|>Tokyo is sunny."));
+            assert!(!accepts(
+                &grammar,
+                " to=unknown<|message|><atem:function_calls><atem:invoke name=\"unknown\"></atem:invoke></atem:function_calls>"
+            ));
+            assert!(!accepts(
+                &grammar,
+                " to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:invoke></atem:function_calls>"
+            ));
+            assert!(!accepts(&grammar, &format!("{weather_call}{resume}")));
+
+            let pair = format!("{weather_call}{resume}{generic_weather_call}");
+            assert!(accepts(&grammar, &pair));
+            assert_eq!(round_trip_calls(output, &pair).len(), 2);
+
+            let mut single = body.clone();
+            single["parallel_tool_calls"] = json!(false);
+            let single_grammar = prepare(Protocol::Chat, single)
+                .unwrap()
+                .prompt
+                .grammar
+                .unwrap();
+            assert!(accepts(&single_grammar, weather_call));
+            assert!(!accepts(&single_grammar, &pair));
+
+            // Valid response_format / Lark still force a tool call rather than an answer.
+            for (key, value) in [
+                ("response_format", json!({"type":"json_object"})),
+                ("grammar", json!(r#"start: "yes""#)),
+            ] {
+                let mut formatted = body.clone();
+                formatted[key] = value;
+                let constrained = prepare(Protocol::Chat, formatted)
+                    .unwrap()
+                    .prompt
+                    .grammar
+                    .unwrap();
+                assert!(accepts(&constrained, weather_call));
+                assert!(!accepts(&constrained, " to=user<|message|>{}"));
+                assert!(!accepts(&constrained, " to=user<|message|>yes"));
+            }
+        }
+
+        // `ToolChoice::Allowed { required: true, .. }` constrains to the allowed subset.
+        let mut allowed_request = decode(Protocol::Chat, weather_request(json!("auto"), false), false)
+            .unwrap()
+            .request;
+        allowed_request.tool_choice = crate::server::inference::ToolChoice::Allowed {
+            tools: vec!["get_weather".into()],
+            required: true,
+        };
+        let allowed_prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &allowed_request,
+            0,
+            false,
+        )
+        .unwrap();
+        let allowed_grammar = allowed_prepared.prompt.grammar.unwrap();
+        assert!(accepts(&allowed_grammar, weather_call));
+        assert!(!accepts(&allowed_grammar, calc_call));
+        assert!(!accepts(&allowed_grammar, " to=user<|message|>No call"));
+
+        // Non-strict `auto` does not attach a forced grammar.
+        assert!(
+            prepare(Protocol::Chat, weather_request(json!("auto"), false))
+                .unwrap()
+                .prompt
+                .grammar
+                .is_none()
+        );
+
+        // `strict: true` stays rejected on ATEM for both `auto` and `required`.
+        for choice in [json!("auto"), json!("required")] {
+            let err = prepare(Protocol::Chat, weather_request(choice.clone(), true))
+                .err()
+                .expect("strict: true must stay rejected on ATEM");
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                "strict ATEM under {choice}: got {err:?}"
+            );
+        }
+
+        // Stops, ignore_eos, and continuations preserve opt-outs.
+        for choice in [json!("required"), named.clone()] {
+            for extra in [
+                json!({"stop_token_ids": [1]}),
+                json!({"stop_token_sequences": [[1, 2]]}),
+                json!({"ignore_eos": true}),
+                json!({"continue_final_message": true, "messages": [
+                    {"role": "user", "content": "Tokyo"},
+                    {"role": "assistant", "content": "Checking"}
+                ]}),
+            ] {
+                let mut body = weather_request(choice.clone(), false);
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let prepared = prepare(Protocol::Chat, body).unwrap();
+                assert!(
+                    prepared.prompt.grammar.is_none(),
+                    "expected opt-out for {choice}: {extra}"
+                );
+            }
+        }
+
+        // `OutputStart::RecipientFrame` and `OutputStart::Reasoning` compile;
+        // `OutputStart::Content` and `OutputStart::ToolBody` opt out.
+        for (kwargs, expected_start, expect_grammar) in [
+            (
+                json!({"add_generation_prompt": false}),
+                crate::output::tagged::OutputStart::RecipientFrame,
+                true,
+            ),
+            (
+                json!({"open_frame": "reasoning"}),
+                crate::output::tagged::OutputStart::Reasoning,
+                true,
+            ),
+            (
+                json!({"open_frame": "content"}),
+                crate::output::tagged::OutputStart::Content,
+                false,
+            ),
+            (
+                json!({"open_frame": "tool_body"}),
+                crate::output::tagged::OutputStart::ToolBody,
+                false,
+            ),
+        ] {
+            let mut body = weather_request(json!("required"), false);
+            body["chat_template_kwargs"] = kwargs.clone();
+            let prepared = prepare(Protocol::Chat, body).unwrap();
+            assert_eq!(prepared.output.as_ref().unwrap().content.start, expected_start);
+            assert_eq!(
+                prepared.prompt.grammar.is_some(),
+                expect_grammar,
+                "kwargs={kwargs}"
+            );
+            if expected_start == crate::output::tagged::OutputStart::RecipientFrame {
+                let g = prepared.prompt.grammar.unwrap();
+                assert!(accepts(&g, &format!("<|start|>assistant{weather_call}")));
+                assert!(!accepts(&g, weather_call));
+            } else if expected_start == crate::output::tagged::OutputStart::Reasoning {
+                let g = prepared.prompt.grammar.unwrap();
+                assert!(accepts(&g, &format!("Plan{resume}{weather_call}")));
+                assert!(!accepts(&g, &format!("Plan{resume} to=user<|message|>no")));
+            }
+        }
+
+        // Invalid `response_format` JSON schemas and Lark grammars still fail admission.
+        let invalid_schemas = [
+            json!({"$ref": "#/$defs/missing"}),
+            json!({"type": "integer", "minimum": 5, "maximum": 1}),
+            json!({"type": "string", "minLength": -1}),
+        ];
+        for choice in [json!("required"), named] {
+            for bad_lark in ["start: missing_rule", "not valid lark @@@"] {
+                let mut body = weather_request(choice.clone(), false);
+                body["grammar"] = json!(bad_lark);
+                let err = prepare(Protocol::Chat, body)
+                    .err()
+                    .expect("invalid lark should be rejected");
+                assert!(
+                    matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                    "ATEM invalid lark {bad_lark:?} under {choice}: got {err:?}"
+                );
+            }
+            for schema in &invalid_schemas {
+                let mut body = weather_request(choice.clone(), false);
+                body["response_format"] = json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "bad", "strict": true, "schema": schema}
+                });
+                let err = prepare(Protocol::Chat, body)
+                    .err()
+                    .expect("invalid schema should be rejected");
+                assert!(
+                    matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                    "ATEM invalid schema {schema} under {choice}: got {err:?}"
+                );
+            }
+        }
+
+        // 32-tool required ATEM catalog with 24-field answer schema compiles and round-trips.
+        let tools: Vec<Value> = (0..32)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{i:02}"),
+                        "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}
+                    }
+                })
+            })
+            .collect();
+        let mut answer_props = serde_json::Map::new();
+        let mut answer_req = Vec::new();
+        for i in 0..24 {
+            let k = format!("field_{i:02}");
+            answer_props.insert(k.clone(), json!({"type": "string"}));
+            answer_req.push(json!(k));
+        }
+        let big_body = json!({
+            "messages": [{"role": "user", "content": "Call any tool"}],
+            "tools": tools,
+            "tool_choice": "required",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "big_answer",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": answer_props,
+                        "required": answer_req,
+                        "additionalProperties": false
+                    }
+                }
+            }
+        });
+        let big_prepared = prepare(Protocol::Chat, big_body).unwrap();
+        let big_grammar = big_prepared.prompt.grammar.unwrap();
+        let big_stream = " to=tool_31<|message|><atem:function_calls><atem:invoke name=\"tool_31\"><atem:parameter name=\"x\">ok</atem:parameter></atem:invoke></atem:function_calls>";
+        assert!(!big_grammar.allows(eos));
+        assert!(accepts(&big_grammar, big_stream));
+        assert!(!accepts(&big_grammar, " to=user<|message|>{}"));
+        assert_eq!(
+            round_trip_calls(big_prepared.output.unwrap(), big_stream),
+            vec![("tool_31".into(), json!({"x": "ok"}))]
+        );
+    }
+
     #[test]
     fn token_segments_json_schema_and_delimited_args_pipeline_end_to_end() {
         let (frontend, compiler, config) = delimited_args_renderer();
