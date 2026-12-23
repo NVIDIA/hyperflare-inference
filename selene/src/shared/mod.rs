@@ -18,6 +18,8 @@ pub mod codec_layout;
 pub mod frame;
 #[cfg(feature = "codec")]
 pub mod gpu_codec;
+#[cfg(feature = "codec")]
+pub mod weave;
 pub mod identity;
 pub mod index;
 pub mod limits;
