@@ -3210,31 +3210,56 @@ mod tests {
         let logs = TempDir::new().unwrap();
         let mut exec = ToolExecutor::new(repo.path().to_path_buf(), logs.path().to_path_buf());
 
-        // 1. Command exits 0 immediately while a backgrounded subshell keeps the PTY open for
-        // 80ms so `run_pty_command` enters the post-exit drain window; firing `tool_interrupt`
-        // during that drain window must not turn the succeeded command into an error.
+        // 1. The parent shell exits 0 while a backgrounded subshell holds the PTY open. The
+        // subshell waits until the parent is reaped, reports that, and then keeps writing until
+        // the test releases it, so `tool_interrupt` is set while the drain loop already holds the
+        // exit status and is still reading chunks. Firing it in that window must not turn the
+        // succeeded command into an error.
+        //
+        // `run_pty_command` breaks out of the drain once a 25ms receive timeout elapses more than
+        // 120ms after it saw the exit status, so the subshell's own writes are what hold the
+        // drain open. The test releases the subshell only after setting the interrupt, which
+        // makes `tail-after-exit` evidence that a drain loop still holding the exit status read
+        // the interrupt.
+        //
+        // The parent shell is the PTY session leader, so its exit hangs up the terminal and
+        // signals the subshell. The parent therefore waits for the subshell's readiness file
+        // before exiting, so the subshell installs its `HUP` ignore before the hangup arrives.
+        let ready_path = repo.path().join("post-exit-drain-ready");
+        let ready_arg = ready_path.to_string_lossy().into_owned();
+        let release_path = repo.path().join("post-exit-drain-release");
+        let release_arg = release_path.to_string_lossy().into_owned();
         let (interrupt_tx, interrupt_rx) = watch::channel(ToolInterruptSignal::default());
         let (display_tx, mut display_rx) = mpsc::unbounded_channel::<String>();
         let interrupt_sender = interrupt_tx.clone();
+        let trigger_release = release_path.clone();
         let trigger_task = tokio::spawn(async move {
             let mut seen = String::new();
             while let Some(chunk) = display_rx.recv().await {
                 seen.push_str(&chunk);
-                if seen.contains("parent-done") {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                if seen.contains("subshell-saw-exit") {
                     let _ = interrupt_sender.send(ToolInterruptSignal {
                         seq: 1,
                         target_steer_id: 1,
                     });
+                    fs::write(&trigger_release, "release\n").unwrap();
                     break;
                 }
             }
         });
 
+        let drain_command = format!(
+            "echo parent-done; ( trap '' HUP; : > '{ready_arg}'; parent=$$; \
+             while kill -0 \"$parent\" 2>/dev/null; do :; done; \
+             echo subshell-saw-exit; \
+             while [ ! -e '{release_arg}' ]; do echo keepalive; sleep 0.01; done; \
+             echo tail-after-exit ) & \
+             while [ ! -e '{ready_arg}' ]; do :; done; exit 0"
+        );
         let drain_out = exec
             .shell(
                 "drain-ok",
-                "echo parent-done; (trap '' HUP; sleep 0.06; echo tail-after-exit) & exit 0",
+                &drain_command,
                 None,
                 Some(10),
                 &AllowAllAuthorizer,
