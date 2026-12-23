@@ -25,7 +25,11 @@ serializes `PreparationManifest` exclusively from `plan.parameters` and
 checkpoint provenance
 ([preparation metadata](runtime-core-design.md#preparation-metadata)), and
 `BasePreparationConfig` (`ignition/preparation/bootstrap.py`) forwards universal
-and ABI fields via `common_preparation_kwargs`.
+and ABI fields via `common_preparation_kwargs`. Recipes that support rebuilding
+signed cores without re-reading source checkpoints bind an optional
+`Recipe.rebuild` (`ignition/declaration.py`) consuming `PreparedWeightImporter`
+(`ignition/preparation/prepared_weights.py`) with baseline parameters hydrated
+through `RecipeParameters.from_manifest`.
 
 ## Operator declaration, tuning, and binding
 

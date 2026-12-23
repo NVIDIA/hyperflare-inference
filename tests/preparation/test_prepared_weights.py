@@ -280,6 +280,208 @@ def test_prepared_weight_importer_open_rejects_invalid_tp_and_rank_bounds():
             PreparedWeightImporter.open("dummy", profiles=(), rank=bad_rank)
 
 
+class _FakeNativeSpanCore:
+    """In-memory stand-in for `NativePreparedCore` exercising span alignment and chunking."""
+
+    def __init__(self, alloc_bytes: dict[int, bytes]):
+        self.alloc_bytes = alloc_bytes
+        self.read_calls: list[tuple[int, int, int, int]] = []
+
+    def read_allocation_span_into(self, rank: int, allocation: int, offset: int, buffer) -> int:
+        view = memoryview(buffer).cast("B")
+        nbytes = len(view)
+        self.read_calls.append((rank, allocation, offset, nbytes))
+        raw = self.alloc_bytes[allocation]
+        if offset < 0 or offset + nbytes > len(raw):
+            raise ValueError(f"span [{offset}, {offset + nbytes}) out of bounds")
+        view[:] = raw[offset : offset + nbytes]
+        return nbytes
+
+    def close(self) -> None:
+        pass
+
+
+def _make_fake_importer(alloc_bytes: dict[int, bytes], views: list[dict]) -> tuple[PreparedWeightImporter, _FakeNativeSpanCore]:
+    from ignition.preparation.prepared_weights import PreparedCoreSource
+
+    native = _FakeNativeSpanCore(alloc_bytes)
+    metadata = {
+        "source_path": "/tmp/fake-core",
+        "core_id": "00" * 32,
+        "model_identity": "test/fake",
+        "hardware_identity": "NVIDIA RTX",
+        "publisher": {},
+        "deployment_id": "dep-0",
+        "tensor_parallel": 1,
+        "architecture": [12, 0],
+        "preparation": None,
+        "serving_contract": None,
+        "frontend": None,
+        "sampling_defaults": None,
+        "engram": None,
+        "assets": [],
+        "ranks": [
+            {
+                "rank": 0,
+                "version": 1,
+                "views": views,
+                "unavailable": [],
+                "external_extents": [],
+            }
+        ],
+    }
+    source = PreparedCoreSource(
+        source="/tmp/fake-core",
+        profiles=(),
+        cache=None,
+        deployment="dep-0",
+        tensor_parallel=1,
+    )
+    return PreparedWeightImporter(native, source, metadata), native
+
+
+def test_load_views_preserves_aliases_on_mixed_dtype_overlapping_span_and_rejects_unaligned():
+    # Bytes [0..2) are sentinel bytes outside any cataloged view and must never be read.
+    # uint8 view covers [2..10) (element_bytes=1, aligned at offset 2).
+    # float32 view covers [4..16) (element_bytes=4, aligned at offset 4).
+    f32_values = torch.tensor([1.5, -2.25, 3.75], dtype=torch.float32)
+    f32_raw = bytes(memoryview(f32_values.numpy()).cast("B"))
+    backing = bytes([0xFF, 0xFF, 0x11, 0x22]) + f32_raw  # 16 bytes total
+    views = [
+        {
+            "name": "u8_prefix",
+            "group": "misc",
+            "dtype": "uint8",
+            "element_bytes": 1,
+            "shape": [8],
+            "stride": [1],
+            "layout_type": "",
+            "allocation": 0,
+            "allocation_name": "a0",
+            "memory": "device",
+            "offset": 2,
+            "nbytes": 8,
+            "storage_class": "weights",
+            "packing": None,
+            "sources": [],
+            "padding": [],
+            "statistics_domain": "",
+        },
+        {
+            "name": "f32_overlap",
+            "group": "misc",
+            "dtype": "float32",
+            "element_bytes": 4,
+            "shape": [3],
+            "stride": [1],
+            "layout_type": "",
+            "allocation": 0,
+            "allocation_name": "a0",
+            "memory": "device",
+            "offset": 4,
+            "nbytes": 12,
+            "storage_class": "weights",
+            "packing": None,
+            "sources": [],
+            "padding": [],
+            "statistics_domain": "",
+        },
+    ]
+    importer, native = _make_fake_importer({0: backing}, views)
+
+    loaded = importer.load_views(rank=0, device="cpu", preserve_aliases=True)
+    # Single span read starting at offset 2 (never touches unvalidated bytes [0..2)).
+    assert native.read_calls == [(0, 0, 2, 14)]
+    assert torch.equal(loaded["u8_prefix"], torch.tensor(list(backing[2:10]), dtype=torch.uint8))
+    assert torch.equal(loaded["f32_overlap"], f32_values)
+    # Both tensors alias the exact same underlying storage with the exact +2 byte delta.
+    assert loaded["u8_prefix"].untyped_storage().data_ptr() == loaded["f32_overlap"].untyped_storage().data_ptr()
+    assert loaded["f32_overlap"].data_ptr() - loaded["u8_prefix"].data_ptr() == 2
+    # Mutating overlapping bytes through u8_prefix is immediately visible in f32_overlap.
+    replacement = torch.tensor([9.5], dtype=torch.float32)
+    loaded["u8_prefix"][2:6].copy_(replacement.view(torch.uint8))
+    assert loaded["f32_overlap"][0].item() == pytest.approx(9.5)
+
+    # An overlapping view whose allocation offset is not self-aligned cannot be aliased via
+    # tensor.set_; preserve_aliases=True must raise ValueError instead of silently copying.
+    bad_views = [
+        views[0],
+        {
+            **views[1],
+            "name": "f32_unaligned",
+            "offset": 3,
+            "nbytes": 12,
+        },
+    ]
+    bad_importer, _ = _make_fake_importer({0: backing}, bad_views)
+    with pytest.raises(ValueError, match="not aligned to element size 4"):
+        bad_importer.load_views(rank=0, device="cpu", preserve_aliases=True)
+    # Disabling preserve_aliases still materializes independent copies cleanly.
+    copied = bad_importer.load_views(rank=0, device="cpu", preserve_aliases=False)
+    assert copied["u8_prefix"].untyped_storage().data_ptr() != copied["f32_unaligned"].untyped_storage().data_ptr()
+
+
+def test_materialize_span_tensor_chunks_non_cpu_staging(monkeypatch):
+    from ignition.preparation import prepared_weights as pw
+
+    raw = bytes(range(20))
+    importer, native = _make_fake_importer({0: raw}, [])
+
+    class _FakeTargetDevice:
+        type = "cuda"
+
+    copied_slices: list[tuple[int, int, bytes]] = []
+
+    class _FakeDeviceTensor:
+        def __init__(self, size: int):
+            self._buf = bytearray(size)
+
+        def __getitem__(self, key):
+            assert isinstance(key, slice)
+            start, stop, step = key.indices(len(self._buf))
+            assert step == 1
+            return _FakeSlice(self._buf, start, stop)
+
+    class _FakeSlice:
+        def __init__(self, buf: bytearray, start: int, stop: int):
+            self._buf = buf
+            self._start = start
+            self._stop = stop
+
+        def zero_(self):
+            for idx in range(self._start, self._stop):
+                self._buf[idx] = 0
+
+        def copy_(self, src, *, non_blocking=False):
+            data = bytes(src.numpy())
+            copied_slices.append((self._start, self._stop, data))
+            self._buf[self._start : self._stop] = data
+
+    real_empty = torch.empty
+    real_device = torch.device
+
+    def fake_device(dev):
+        return _FakeTargetDevice() if dev == "fake_cuda" else real_device(dev)
+
+    def fake_empty(size, *, dtype=None, device="cpu"):
+        if isinstance(device, _FakeTargetDevice):
+            return _FakeDeviceTensor(size)
+        return real_empty(size, dtype=dtype, device=device)
+
+    monkeypatch.setattr(pw, "_CUDA_STAGING_CHUNK_BYTES", 5)
+    monkeypatch.setattr(torch, "device", fake_device)
+    monkeypatch.setattr(torch, "empty", fake_empty)
+
+    dst = importer._materialize_span_tensor(0, 0, 4, 12, device="fake_cuda", leading_pad=2)
+    assert native.read_calls == [
+        (0, 0, 4, 5),
+        (0, 0, 9, 5),
+        (0, 0, 14, 2),
+    ]
+    assert bytes(dst._buf) == b"\x00\x00" + raw[4:16]
+    assert [(s, e) for s, e, _ in copied_slices] == [(2, 7), (7, 12), (12, 14)]
+
+
 # ---------------------------------------------------------------------------
 # End-to-end GPU signed core export -> delete checkpoint -> ignition rebuild
 # ---------------------------------------------------------------------------
@@ -296,7 +498,15 @@ class _ToyRebuildParameters(RecipeParameters):
     )
 
 
-def _toy_server_config(asset_dir: Path, *, max_active: int, prefill_chunk: int, assets_override=None):
+def _toy_server_config(
+    asset_dir: Path,
+    *,
+    max_active: int,
+    prefill_chunk: int,
+    assets_override=None,
+    frontend_override=None,
+    sampling_defaults_override=None,
+):
     from ignition.preparation import contract as c, runtime_core_pb2 as p
 
     if assets_override is None:
@@ -371,17 +581,25 @@ def _toy_server_config(asset_dir: Path, *, max_active: int, prefill_chunk: int, 
         "page_tokens": 64,
         "max_active": max_active,
         "reserve_bytes": 0,
-        "frontend": {"tokenizer": {"eos_token": "<eos>"}, "eos_token_ids": [1]},
-        "sampling_defaults": {
-            "seed": 0,
-            "temperature": 1.0,
-            "top_p": 1.0,
-            "top_k": -1,
-            "min_p": 0.0,
-            "repetition_penalty": 1.0,
-            "presence_penalty": 0.0,
-            "frequency_penalty": 0.0,
-        },
+        "frontend": (
+            dict(frontend_override)
+            if frontend_override is not None
+            else {"tokenizer": {"eos_token": "<eos>"}, "eos_token_ids": [1]}
+        ),
+        "sampling_defaults": (
+            dict(sampling_defaults_override)
+            if sampling_defaults_override is not None
+            else {
+                "seed": 0,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": -1,
+                "min_p": 0.0,
+                "repetition_penalty": 1.0,
+                "presence_penalty": 0.0,
+                "frequency_penalty": 0.0,
+            }
+        ),
         "assets": assets,
         "model_contract": model_contract,
     }
@@ -397,6 +615,8 @@ def _build_toy_prepared_model(
     core_storage,
     asset_dir: Path,
     assets_override=None,
+    frontend_override=None,
+    sampling_defaults_override=None,
 ):
     from ignition.preparation.capture import capture_forwards
     from ignition.preparation.execution import GraphSignature
@@ -447,6 +667,8 @@ def _build_toy_prepared_model(
         max_active=max_active,
         prefill_chunk=prefill_chunk,
         assets_override=assets_override,
+        frontend_override=frontend_override,
+        sampling_defaults_override=sampling_defaults_override,
     )
     return PreparedModel(
         device=device,
@@ -533,6 +755,8 @@ def _make_toy_recipe(tmp_path: Path, ckpt_dir: Path):
             core_storage=core_storage,
             asset_dir=asset_staging,
             assets_override=assets,
+            frontend_override=importer.frontend,
+            sampling_defaults_override=importer.sampling_defaults,
         )
 
     checkpoint = Checkpoint(

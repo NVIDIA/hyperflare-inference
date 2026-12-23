@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use helios_core::core::{
-    PayloadId, cache, conversion, prepared_weights, protection, reader,
+    PayloadId, cache, container, conversion, prepared_weights, protection, reader,
     schema::{self, wire as pwire},
 };
 use helios_core::runtime_core::{
@@ -99,13 +99,141 @@ struct ValidatedView {
     storage_class: ViewStorageClass,
 }
 
+struct AllocationInitializers {
+    /// Indices into `rank_body.initializers` targeting this allocation with a readable role.
+    plain: Vec<usize>,
+    /// `(strided_idx, field_idx)` into `rank_body.strided_initializers` targeting this allocation
+    /// with a readable role.
+    strided: Vec<(usize, usize)>,
+}
+
 struct ValidatedRank {
     rank: u32,
     catalog_version: u32,
-    body: pwire::RankBody,
     views: Vec<ValidatedView>,
     view_index: BTreeMap<String, usize>,
     unavailable: Vec<String>,
+    alloc_initializers: Vec<AllocationInitializers>,
+}
+
+struct ActivePlainInit {
+    init_start: u64,
+    init_end: u64,
+    payload_slice: container::Slice,
+}
+
+struct ActiveStridedField<'a> {
+    record_count: u64,
+    record_stride: u64,
+    field: &'a pwire::StridedField,
+    inner_count: u64,
+    inner_src_stride: u64,
+    inner_dst_stride: u64,
+    inner_span: u64,
+    payload_slice: container::Slice,
+}
+
+struct SpanReadPlan<'a> {
+    plain: Vec<ActivePlainInit>,
+    strided: Vec<ActiveStridedField<'a>>,
+}
+
+impl SpanReadPlan<'_> {
+    fn read_chunk_into(&self, chunk_offset: u64, dst: &mut [u8]) -> Result<()> {
+        dst.fill(0);
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let chunk_end = chunk_offset
+            .checked_add(dst.len() as u64)
+            .ok_or_else(|| invalid("read span offset overflow"))?;
+
+        for init in &self.plain {
+            let lo = chunk_offset.max(init.init_start);
+            let hi = chunk_end.min(init.init_end);
+            if lo >= hi {
+                continue;
+            }
+            let src_rel = lo - init.init_start;
+            let dst_rel = (lo - chunk_offset) as usize;
+            let copy_len = (hi - lo) as usize;
+            init.payload_slice
+                .read_at(src_rel, &mut dst[dst_rel..dst_rel + copy_len])?;
+        }
+
+        for active in &self.strided {
+            let field = active.field;
+            let Some((rec_begin, rec_end)) = weight_payload::periodic_range_bounds(
+                field.destination_offset,
+                active.record_count,
+                field.destination_stride,
+                active.inner_span,
+                chunk_offset,
+                chunk_end,
+            )?
+            else {
+                continue;
+            };
+            for rec in rec_begin..rec_end {
+                let rec_dst_base = field
+                    .destination_offset
+                    .checked_add(
+                        rec.checked_mul(field.destination_stride)
+                            .ok_or_else(|| invalid("strided destination offset overflow"))?,
+                    )
+                    .ok_or_else(|| invalid("strided destination offset overflow"))?;
+                let rec_src_base = rec
+                    .checked_mul(active.record_stride)
+                    .and_then(|s| s.checked_add(field.source_offset))
+                    .ok_or_else(|| invalid("strided source offset overflow"))?;
+                let Some((in_begin, in_end)) = weight_payload::periodic_range_bounds(
+                    rec_dst_base,
+                    active.inner_count,
+                    active.inner_dst_stride,
+                    field.nbytes,
+                    chunk_offset,
+                    chunk_end,
+                )?
+                else {
+                    continue;
+                };
+                for inner in in_begin..in_end {
+                    let piece_dst_start = rec_dst_base
+                        .checked_add(
+                            inner
+                                .checked_mul(active.inner_dst_stride)
+                                .ok_or_else(|| invalid("strided inner dst offset overflow"))?,
+                        )
+                        .ok_or_else(|| invalid("strided inner dst offset overflow"))?;
+                    let piece_dst_end = piece_dst_start
+                        .checked_add(field.nbytes)
+                        .ok_or_else(|| invalid("strided inner dst end overflow"))?;
+                    let lo = chunk_offset.max(piece_dst_start);
+                    let hi = chunk_end.min(piece_dst_end);
+                    if lo >= hi {
+                        continue;
+                    }
+                    let piece_src_start = rec_src_base
+                        .checked_add(
+                            inner
+                                .checked_mul(active.inner_src_stride)
+                                .ok_or_else(|| invalid("strided inner src offset overflow"))?,
+                        )
+                        .ok_or_else(|| invalid("strided inner src offset overflow"))?;
+                    let src_rel = piece_src_start
+                        .checked_add(lo - piece_dst_start)
+                        .ok_or_else(|| invalid("strided source read offset overflow"))?;
+                    let dst_rel = (lo - chunk_offset) as usize;
+                    let copy_len = (hi - lo) as usize;
+                    active
+                        .payload_slice
+                        .read_at(src_rel, &mut dst[dst_rel..dst_rel + copy_len])?;
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 struct RoleTracker {
@@ -171,135 +299,99 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-fn any_run_overlaps(
-    runs: &[(u64, u64)],
-    view_offset: u64,
-    target_start: u64,
-    target_end: u64,
-) -> bool {
-    if target_start >= target_end || runs.is_empty() {
-        return false;
-    }
-    let idx = runs.partition_point(|&(_, rel_end)| view_offset + rel_end <= target_start);
-    runs.get(idx)
-        .is_some_and(|&(rel_start, _)| view_offset + rel_start < target_end)
-}
-
 fn deployment_tensor_parallel(body: &pwire::DeploymentBody) -> Result<u32> {
     schema::effective_tensor_parallel(body)
         .ok_or_else(|| invalid("deployment has no effective tensor-parallel size"))
 }
 
-fn periodic_range_bounds(
-    base: u64,
-    count: u64,
-    stride: u64,
-    width: u64,
-    span_start: u64,
-    span_end: u64,
-) -> Result<Option<(u64, u64)>> {
-    if count == 0 || width == 0 || span_start >= span_end {
-        return Ok(None);
+fn sampling_float_range_json(range: &rwire::SamplingFloatRange) -> Option<Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(min) = range.min {
+        map.insert("min".into(), json!(min));
     }
-    let first_end = base
-        .checked_add(width)
-        .ok_or_else(|| invalid("strided initializer extent overflow"))?;
-    if count == 1 {
-        return Ok(ranges_overlap(base, first_end, span_start, span_end).then_some((0, 1)));
+    if let Some(max) = range.max {
+        map.insert("max".into(), json!(max));
     }
-    if stride < width {
-        return Err(invalid(
-            "strided initializer stride is smaller than field width",
-        ));
-    }
-    let last_start = (count - 1)
-        .checked_mul(stride)
-        .and_then(|s| base.checked_add(s))
-        .ok_or_else(|| invalid("strided initializer extent overflow"))?;
-    let last_end = last_start
-        .checked_add(width)
-        .ok_or_else(|| invalid("strided initializer extent overflow"))?;
-    if span_end <= base || span_start >= last_end {
-        return Ok(None);
-    }
-    let first_idx = if span_start <= base {
-        0
-    } else {
-        let rel = span_start - base;
-        let q = rel / stride;
-        let rem = rel % stride;
-        if rem < width { q } else { q + 1 }
-    };
-    if first_idx >= count {
-        return Ok(None);
-    }
-    let last_idx = ((span_end - 1 - base) / stride).min(count - 1);
-    if first_idx > last_idx {
-        return Ok(None);
-    }
-    Ok(Some((first_idx, last_idx + 1)))
+    (!map.is_empty()).then_some(Value::Object(map))
 }
 
-fn strided_field_overlaps_range(
-    field: &pwire::StridedField,
-    record_count: u64,
-    run_start: u64,
-    run_end: u64,
-) -> Result<bool> {
-    if record_count == 0 || field.nbytes == 0 || run_start >= run_end {
-        return Ok(false);
+fn sampling_int_range_json(range: &rwire::SamplingIntRange) -> Option<Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(min) = range.min {
+        map.insert("min".into(), json!(min));
     }
-    let (inner_count, _, inner_dst_stride) = schema::normalize_strided_inner(
-        field.nbytes,
-        field.inner_count,
-        field.inner_source_stride,
-        field.inner_destination_stride,
-    )
-    .ok_or_else(|| invalid("strided initializer has invalid inner geometry"))?;
-    let inner_span = if inner_count == 1 {
-        field.nbytes
-    } else {
-        (inner_count - 1)
-            .checked_mul(inner_dst_stride)
-            .and_then(|s| s.checked_add(field.nbytes))
-            .ok_or_else(|| invalid("strided initializer inner extent overflow"))?
-    };
-    let Some((rec_begin, rec_end)) = periodic_range_bounds(
-        field.destination_offset,
-        record_count,
-        field.destination_stride,
-        inner_span,
-        run_start,
-        run_end,
-    )?
-    else {
-        return Ok(false);
-    };
-    if inner_count == 1 {
-        return Ok(true);
+    if let Some(max) = range.max {
+        map.insert("max".into(), json!(max));
     }
-    for rec in rec_begin..rec_end {
-        let rec_base = field
-            .destination_offset
-            .checked_add(
-                rec.checked_mul(field.destination_stride)
-                    .ok_or_else(|| invalid("strided initializer record offset overflow"))?,
-            )
-            .ok_or_else(|| invalid("strided initializer record offset overflow"))?;
-        if periodic_range_bounds(
-            rec_base,
-            inner_count,
-            inner_dst_stride,
-            field.nbytes,
-            run_start,
-            run_end,
-        )?
-        .is_some()
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
+fn sampling_defaults_json(sampling: &rwire::DefaultSamplingParameters) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(seed) = sampling.seed {
+        map.insert("seed".into(), json!(seed));
+    }
+    if let Some(temperature) = sampling.temperature {
+        map.insert("temperature".into(), json!(temperature));
+    }
+    if let Some(top_k) = sampling.top_k {
+        map.insert("top_k".into(), json!(top_k));
+    }
+    if let Some(top_p) = sampling.top_p {
+        map.insert("top_p".into(), json!(top_p));
+    }
+    if let Some(min_p) = sampling.min_p {
+        map.insert("min_p".into(), json!(min_p));
+    }
+    if let Some(repetition_penalty) = sampling.repetition_penalty {
+        map.insert("repetition_penalty".into(), json!(repetition_penalty));
+    }
+    if let Some(presence_penalty) = sampling.presence_penalty {
+        map.insert("presence_penalty".into(), json!(presence_penalty));
+    }
+    if let Some(frequency_penalty) = sampling.frequency_penalty {
+        map.insert("frequency_penalty".into(), json!(frequency_penalty));
+    }
+    if let Some(ranges) = sampling.ranges.as_ref() {
+        let mut rmap = serde_json::Map::new();
+        if let Some(r) = ranges.temperature.as_ref().and_then(sampling_float_range_json) {
+            rmap.insert("temperature".into(), r);
+        }
+        if let Some(r) = ranges.top_k.as_ref().and_then(sampling_int_range_json) {
+            rmap.insert("top_k".into(), r);
+        }
+        if let Some(r) = ranges.top_p.as_ref().and_then(sampling_float_range_json) {
+            rmap.insert("top_p".into(), r);
+        }
+        if let Some(r) = ranges.min_p.as_ref().and_then(sampling_float_range_json) {
+            rmap.insert("min_p".into(), r);
+        }
+        if let Some(r) = ranges
+            .repetition_penalty
+            .as_ref()
+            .and_then(sampling_float_range_json)
         {
-            return Ok(true);
+            rmap.insert("repetition_penalty".into(), r);
+        }
+        if let Some(r) = ranges
+            .presence_penalty
+            .as_ref()
+            .and_then(sampling_float_range_json)
+        {
+            rmap.insert("presence_penalty".into(), r);
+        }
+        if let Some(r) = ranges
+            .frequency_penalty
+            .as_ref()
+            .and_then(sampling_float_range_json)
+        {
+            rmap.insert("frequency_penalty".into(), r);
+        }
+        if !rmap.is_empty() {
+            map.insert("ranges".into(), Value::Object(rmap));
         }
     }
-    Ok(false)
+    Value::Object(map)
 }
 
 fn validate_rank_catalog(
@@ -342,10 +434,23 @@ fn validate_rank_catalog(
         unavailable.push(name.clone());
     }
 
-    // Index plain and strided initializers by allocation name.
+    // Index plain and strided initializers by allocation name and allocation index.
+    let alloc_index_by_name: BTreeMap<&str, usize> = rank_body
+        .allocations
+        .iter()
+        .enumerate()
+        .map(|(idx, alloc)| (alloc.name.as_str(), idx))
+        .collect();
+    let mut alloc_initializers: Vec<AllocationInitializers> = (0..rank_body.allocations.len())
+        .map(|_| AllocationInitializers {
+            plain: Vec::new(),
+            strided: Vec::new(),
+        })
+        .collect();
+
     let mut plain_by_alloc: BTreeMap<&str, Vec<(&pwire::Initializer, pwire::PayloadRole, u64, u64)>> =
         BTreeMap::new();
-    for init in &rank_body.initializers {
+    for (init_idx, init) in rank_body.initializers.iter().enumerate() {
         let Some(source) = init.source.as_ref() else {
             continue;
         };
@@ -365,13 +470,19 @@ fn validate_rank_catalog(
             .entry(init.allocation.as_str())
             .or_default()
             .push((init, role, start, end));
+        if (is_weight_role(role)
+            || (allow_initial_state && role == pwire::PayloadRole::InitialState))
+            && let Some(&alloc_idx) = alloc_index_by_name.get(init.allocation.as_str())
+        {
+            alloc_initializers[alloc_idx].plain.push(init_idx);
+        }
     }
 
     let mut strided_by_alloc: BTreeMap<
         &str,
         Vec<(&pwire::StridedInitializer, &pwire::StridedField, pwire::PayloadRole)>,
     > = BTreeMap::new();
-    for strided in &rank_body.strided_initializers {
+    for (strided_idx, strided) in rank_body.strided_initializers.iter().enumerate() {
         if strided.record_count == 0 {
             continue;
         }
@@ -380,7 +491,10 @@ fn validate_rank_catalog(
             .as_ref()
             .ok_or_else(|| invalid("strided initializer has no source"))?;
         let role = schema::role_of(source)?;
-        for field in &strided.fields {
+        let readable_role = is_weight_role(role)
+            || (allow_initial_state && role == pwire::PayloadRole::InitialState);
+        let has_slice = source.slice.is_some();
+        for (field_idx, field) in strided.fields.iter().enumerate() {
             if field.nbytes == 0 {
                 continue;
             }
@@ -388,6 +502,14 @@ fn validate_rank_catalog(
                 .entry(field.allocation.as_str())
                 .or_default()
                 .push((strided, field, role));
+            if readable_role
+                && has_slice
+                && let Some(&alloc_idx) = alloc_index_by_name.get(field.allocation.as_str())
+            {
+                alloc_initializers[alloc_idx]
+                    .strided
+                    .push((strided_idx, field_idx));
+            }
         }
     }
 
@@ -463,7 +585,7 @@ fn validate_rank_catalog(
                 .offset
                 .checked_add(width)
                 .ok_or_else(|| invalid("allocation relocation offset overflow"))?;
-            if any_run_overlaps(&runs, view.offset, reloc.offset, reloc_end) {
+            if weight_payload::sorted_ranges_overlap(&runs, view.offset, reloc.offset, reloc_end) {
                 return Err(invalid(format!(
                     "prepared weight view {:?} overlaps driver relocation at offset {}",
                     view.name, reloc.offset
@@ -477,7 +599,12 @@ fn validate_rank_catalog(
                 if !ranges_overlap(view.offset, view_end, init_start, init_end) {
                     continue;
                 }
-                let touched_occupied = any_run_overlaps(&runs, view.offset, init_start, init_end);
+                let touched_occupied = weight_payload::sorted_ranges_overlap(
+                    &runs,
+                    view.offset,
+                    init_start,
+                    init_end,
+                );
                 if touched_occupied {
                     roles.record(&view.name, role, allow_initial_state)?;
                 }
@@ -490,7 +617,7 @@ fn validate_rank_catalog(
         }
         if let Some(strideds) = strided_by_alloc.get(alloc.name.as_str()) {
             for &(strided, field, role) in strideds {
-                if !strided_field_overlaps_range(
+                if !weight_payload::strided_field_overlaps_range(
                     field,
                     strided.record_count,
                     view.offset,
@@ -504,7 +631,7 @@ fn validate_rank_catalog(
                 for &(rel_start, rel_end) in &runs[first_run..] {
                     let abs_start = view.offset + rel_start;
                     let abs_end = view.offset + rel_end;
-                    if strided_field_overlaps_range(
+                    if weight_payload::strided_field_overlaps_range(
                         field,
                         strided.record_count,
                         abs_start,
@@ -538,21 +665,21 @@ fn validate_rank_catalog(
     Ok(ValidatedRank {
         rank: rank_body.rank,
         catalog_version: catalog.version,
-        body: rank_body.clone(),
         views,
         view_index,
         unavailable,
+        alloc_initializers,
     })
 }
 
-fn read_span_into(
-    rank: &pwire::RankBody,
+fn prepare_span_plan<'a>(
+    rank: &'a pwire::RankBody,
+    validated: &ValidatedRank,
     payloads: &reader::PayloadFiles,
     allocation_index: usize,
     span_offset: u64,
-    allow_initial_state: bool,
-    dst: &mut [u8],
-) -> Result<()> {
+    span_len: u64,
+) -> Result<SpanReadPlan<'a>> {
     let alloc = rank.allocations.get(allocation_index).ok_or_else(|| {
         invalid(format!(
             "allocation index {allocation_index} is out of bounds"
@@ -570,7 +697,6 @@ fn read_span_into(
             alloc.name
         )));
     }
-    let span_len = dst.len() as u64;
     let span_end = span_offset
         .checked_add(span_len)
         .ok_or_else(|| invalid("read span offset overflow"))?;
@@ -580,25 +706,18 @@ fn read_span_into(
             alloc.name, alloc.nbytes
         )));
     }
-    dst.fill(0);
-    if dst.is_empty() {
-        return Ok(());
+    if span_len == 0 {
+        return Ok(SpanReadPlan {
+            plain: Vec::new(),
+            strided: Vec::new(),
+        });
     }
 
-    for init in &rank.initializers {
-        if init.allocation != alloc.name {
-            continue;
-        }
-        let Some(source) = init.source.as_ref() else {
-            continue;
-        };
-        let role = schema::role_of(source)?;
-        if !is_weight_role(role)
-            && !(allow_initial_state && role == pwire::PayloadRole::InitialState)
-        {
-            continue;
-        }
-        let Some(slice) = source.slice.as_ref() else {
+    let alloc_inits = &validated.alloc_initializers[allocation_index];
+    let mut plain = Vec::new();
+    for &init_idx in &alloc_inits.plain {
+        let init = &rank.initializers[init_idx];
+        let Some(slice) = init.source.as_ref().and_then(|s| s.slice.as_ref()) else {
             continue;
         };
         if slice.nbytes == 0 {
@@ -608,124 +727,62 @@ fn read_span_into(
         let init_end = init_start
             .checked_add(slice.nbytes)
             .ok_or_else(|| invalid("initializer extent overflow"))?;
-        let lo = span_offset.max(init_start);
-        let hi = span_end.min(init_end);
-        if lo >= hi {
+        if !ranges_overlap(span_offset, span_end, init_start, init_end) {
             continue;
         }
         let payload_slice = payloads.slice(slice)?;
-        let src_rel = lo - init_start;
-        let dst_rel = (lo - span_offset) as usize;
-        let copy_len = (hi - lo) as usize;
-        payload_slice.read_at(src_rel, &mut dst[dst_rel..dst_rel + copy_len])?;
+        plain.push(ActivePlainInit {
+            init_start,
+            init_end,
+            payload_slice,
+        });
     }
 
-    for strided in &rank.strided_initializers {
-        if strided.record_count == 0 {
+    let mut strided = Vec::new();
+    for &(strided_idx, field_idx) in &alloc_inits.strided {
+        let entry = &rank.strided_initializers[strided_idx];
+        let field = &entry.fields[field_idx];
+        if !weight_payload::strided_field_overlaps_range(
+            field,
+            entry.record_count,
+            span_offset,
+            span_end,
+        )? {
             continue;
         }
-        let Some(source) = strided.source.as_ref() else {
+        let Some(slice) = entry.source.as_ref().and_then(|s| s.slice.as_ref()) else {
             continue;
         };
-        let role = schema::role_of(source)?;
-        if !is_weight_role(role)
-            && !(allow_initial_state && role == pwire::PayloadRole::InitialState)
-        {
-            continue;
-        }
-        let Some(slice) = source.slice.as_ref() else {
-            continue;
+        let (inner_count, inner_src_stride, inner_dst_stride) = schema::normalize_strided_inner(
+            field.nbytes,
+            field.inner_count,
+            field.inner_source_stride,
+            field.inner_destination_stride,
+        )
+        .ok_or_else(|| invalid("strided initializer has invalid inner geometry"))?;
+        let inner_span = if inner_count == 1 {
+            field.nbytes
+        } else {
+            (inner_count - 1)
+                .checked_mul(inner_dst_stride)
+                .and_then(|s| s.checked_add(field.nbytes))
+                .ok_or_else(|| invalid("strided initializer inner extent overflow"))?
         };
+        // Resolve the payload slice only after confirming this field overlaps the requested span.
         let payload_slice = payloads.slice(slice)?;
-        for field in &strided.fields {
-            if field.allocation != alloc.name || field.nbytes == 0 {
-                continue;
-            }
-            let (inner_count, inner_src_stride, inner_dst_stride) =
-                schema::normalize_strided_inner(
-                    field.nbytes,
-                    field.inner_count,
-                    field.inner_source_stride,
-                    field.inner_destination_stride,
-                )
-                .ok_or_else(|| invalid("strided initializer has invalid inner geometry"))?;
-            let inner_span = if inner_count == 1 {
-                field.nbytes
-            } else {
-                (inner_count - 1)
-                    .checked_mul(inner_dst_stride)
-                    .and_then(|s| s.checked_add(field.nbytes))
-                    .ok_or_else(|| invalid("strided initializer inner extent overflow"))?
-            };
-            let Some((rec_begin, rec_end)) = periodic_range_bounds(
-                field.destination_offset,
-                strided.record_count,
-                field.destination_stride,
-                inner_span,
-                span_offset,
-                span_end,
-            )?
-            else {
-                continue;
-            };
-            for rec in rec_begin..rec_end {
-                let rec_dst_base = field
-                    .destination_offset
-                    .checked_add(
-                        rec.checked_mul(field.destination_stride)
-                            .ok_or_else(|| invalid("strided destination offset overflow"))?,
-                    )
-                    .ok_or_else(|| invalid("strided destination offset overflow"))?;
-                let rec_src_base = rec
-                    .checked_mul(strided.record_stride)
-                    .and_then(|s| s.checked_add(field.source_offset))
-                    .ok_or_else(|| invalid("strided source offset overflow"))?;
-                let Some((in_begin, in_end)) = periodic_range_bounds(
-                    rec_dst_base,
-                    inner_count,
-                    inner_dst_stride,
-                    field.nbytes,
-                    span_offset,
-                    span_end,
-                )?
-                else {
-                    continue;
-                };
-                for inner in in_begin..in_end {
-                    let piece_dst_start = rec_dst_base
-                        .checked_add(
-                            inner
-                                .checked_mul(inner_dst_stride)
-                                .ok_or_else(|| invalid("strided inner dst offset overflow"))?,
-                        )
-                        .ok_or_else(|| invalid("strided inner dst offset overflow"))?;
-                    let piece_dst_end = piece_dst_start
-                        .checked_add(field.nbytes)
-                        .ok_or_else(|| invalid("strided inner dst end overflow"))?;
-                    let lo = span_offset.max(piece_dst_start);
-                    let hi = span_end.min(piece_dst_end);
-                    if lo >= hi {
-                        continue;
-                    }
-                    let piece_src_start = rec_src_base
-                        .checked_add(
-                            inner
-                                .checked_mul(inner_src_stride)
-                                .ok_or_else(|| invalid("strided inner src offset overflow"))?,
-                        )
-                        .ok_or_else(|| invalid("strided inner src offset overflow"))?;
-                    let src_rel = piece_src_start
-                        .checked_add(lo - piece_dst_start)
-                        .ok_or_else(|| invalid("strided source read offset overflow"))?;
-                    let dst_rel = (lo - span_offset) as usize;
-                    let copy_len = (hi - lo) as usize;
-                    payload_slice.read_at(src_rel, &mut dst[dst_rel..dst_rel + copy_len])?;
-                }
-            }
-        }
+        strided.push(ActiveStridedField {
+            record_count: entry.record_count,
+            record_stride: entry.record_stride,
+            field,
+            inner_count,
+            inner_src_stride,
+            inner_dst_stride,
+            inner_span,
+            payload_slice,
+        });
     }
 
-    Ok(())
+    Ok(SpanReadPlan { plain, strided })
 }
 
 fn is_explicit_core_path(source: &str) -> bool {
@@ -867,7 +924,6 @@ struct PreparedCoreInner {
     preparation: Option<rwire::PreparationManifest>,
     ranks: BTreeMap<u32, ValidatedRank>,
     payloads: Option<reader::PayloadFiles>,
-    allow_initial_state: bool,
     _entry: Option<cache::Entry>,
 }
 
@@ -962,7 +1018,6 @@ impl PreparedCoreInner {
             preparation,
             ranks,
             payloads,
-            allow_initial_state,
             _entry: entry,
         })
     }
@@ -976,6 +1031,12 @@ impl PreparedCoreInner {
     fn rank_entry(&self, rank: u32) -> Result<&ValidatedRank> {
         self.ranks
             .get(&rank)
+            .ok_or_else(|| invalid(format!("rank {rank} is not loaded in this prepared core")))
+    }
+
+    fn rank_body(&self, rank: u32) -> Result<&pwire::RankBody> {
+        self.verified
+            .rank(rank)
             .ok_or_else(|| invalid(format!("rank {rank} is not loaded in this prepared core")))
     }
 
@@ -995,9 +1056,21 @@ impl PreparedCoreInner {
         Ok((rank_entry, &rank_entry.views[idx]))
     }
 
-    fn read_view_into(&self, rank: u32, name: &str, dst: &mut [u8]) -> Result<usize> {
+    fn prepare_span_plan(
+        &self,
+        rank: u32,
+        allocation: usize,
+        offset: u64,
+        nbytes: u64,
+    ) -> Result<SpanReadPlan<'_>> {
         let payloads = self.require_payloads()?;
-        let (rank_entry, view_entry) = self.view_entry(rank, name)?;
+        let rank_entry = self.rank_entry(rank)?;
+        let rank_body = self.rank_body(rank)?;
+        prepare_span_plan(rank_body, rank_entry, payloads, allocation, offset, nbytes)
+    }
+
+    fn read_view_into(&self, rank: u32, name: &str, dst: &mut [u8]) -> Result<usize> {
+        let (_, view_entry) = self.view_entry(rank, name)?;
         let expected = usize::try_from(view_entry.view.nbytes)
             .map_err(|_| invalid("prepared weight view exceeds host memory size"))?;
         if dst.len() != expected {
@@ -1008,14 +1081,13 @@ impl PreparedCoreInner {
                 expected
             )));
         }
-        read_span_into(
-            &rank_entry.body,
-            payloads,
+        let plan = self.prepare_span_plan(
+            rank,
             view_entry.view.allocation as usize,
             view_entry.view.offset,
-            self.allow_initial_state,
-            dst,
+            view_entry.view.nbytes,
         )?;
+        plan.read_chunk_into(view_entry.view.offset, dst)?;
         Ok(expected)
     }
 
@@ -1026,16 +1098,8 @@ impl PreparedCoreInner {
         offset: u64,
         dst: &mut [u8],
     ) -> Result<usize> {
-        let payloads = self.require_payloads()?;
-        let rank_entry = self.rank_entry(rank)?;
-        read_span_into(
-            &rank_entry.body,
-            payloads,
-            allocation,
-            offset,
-            self.allow_initial_state,
-            dst,
-        )?;
+        let plan = self.prepare_span_plan(rank, allocation, offset, dst.len() as u64)?;
+        plan.read_chunk_into(offset, dst)?;
         Ok(dst.len())
     }
 
@@ -1099,7 +1163,7 @@ impl PreparedCoreInner {
         Ok(())
     }
 
-    fn metadata_json(&self) -> Value {
+    fn metadata_json(&self) -> Result<Value> {
         let core = self.verified.core();
         let publisher = core.publisher.as_ref().map(|p| {
             json!({
@@ -1155,11 +1219,12 @@ impl PreparedCoreInner {
                 "decode_weight_bytes": c.decode_weight_bytes,
             })
         });
-        let frontend = core.frontend.as_ref().map(|f| serde_json::to_value(f).unwrap_or(Value::Null));
-        let sampling_defaults = core
-            .sampling_defaults
+        let frontend = core
+            .frontend
             .as_ref()
-            .map(|s| serde_json::to_value(s).unwrap_or(Value::Null));
+            .map(|f| super::binding::message_to_json("FrontendSettings", f))
+            .transpose()?;
+        let sampling_defaults = core.sampling_defaults.as_ref().map(sampling_defaults_json);
         let engram = self.deployment.engram.as_ref().map(|e| {
             json!({
                 "pad_token_id": e.pad_token_id,
@@ -1241,17 +1306,21 @@ impl PreparedCoreInner {
                         })
                     })
                     .collect();
-                let external_extents: Vec<Value> = rank_entry
-                    .body
-                    .external_extents
-                    .iter()
-                    .map(|ext| {
-                        json!({
-                            "channel": ext.channel,
-                            "segments": ext.segments.len(),
-                        })
+                let external_extents: Vec<Value> = self
+                    .verified
+                    .rank(rank_entry.rank)
+                    .map(|body| {
+                        body.external_extents
+                            .iter()
+                            .map(|ext| {
+                                json!({
+                                    "channel": ext.channel,
+                                    "segments": ext.segments.len(),
+                                })
+                            })
+                            .collect()
                     })
-                    .collect();
+                    .unwrap_or_default();
                 json!({
                     "rank": rank_entry.rank,
                     "version": rank_entry.catalog_version,
@@ -1262,7 +1331,7 @@ impl PreparedCoreInner {
             })
             .collect();
 
-        json!({
+        Ok(json!({
             "source_path": self.source_path.display().to_string(),
             "core_id": PayloadId::from_bytes(self.verified.core_id()).to_hex(),
             "model_identity": core.model_identity,
@@ -1278,7 +1347,7 @@ impl PreparedCoreInner {
             "engram": engram,
             "assets": assets,
             "ranks": ranks,
-        })
+        }))
     }
 }
 
@@ -1323,10 +1392,10 @@ fn write_span_to_py_buffer(
             "destination buffer length {total} does not match view nbytes {expected}"
         )));
     }
+    let plan = inner
+        .prepare_span_plan(rank, allocation, span_offset, total as u64)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
     if total == 0 {
-        inner
-            .read_allocation_span_into(rank, allocation, span_offset, &mut [])
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         return Ok(0);
     }
     let mut chunk = vec![0u8; total.min(BUFFER_COPY_CHUNK)];
@@ -1336,10 +1405,8 @@ fn write_span_to_py_buffer(
         let chunk_offset = span_offset
             .checked_add(done as u64)
             .ok_or_else(|| PyValueError::new_err("read span offset overflow"))?;
-        py.detach(|| {
-            inner.read_allocation_span_into(rank, allocation, chunk_offset, &mut chunk[..count])
-        })
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        py.detach(|| plan.read_chunk_into(chunk_offset, &mut chunk[..count]))
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let dst_cells = py_buf.as_mut_slice(py).ok_or_else(|| {
             PyValueError::new_err("destination buffer must be a contiguous writable byte buffer")
         })?;
@@ -1355,7 +1422,10 @@ fn write_span_to_py_buffer(
 impl NativePreparedCore {
     fn metadata(&self) -> PyResult<String> {
         let inner = self.active()?;
-        serde_json::to_string(&inner.metadata_json())
+        let value = inner
+            .metadata_json()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        serde_json::to_string(&value)
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
@@ -1937,7 +2007,7 @@ mod tests {
         )
         .unwrap();
 
-        let meta = opened.metadata_json();
+        let meta = opened.metadata_json().unwrap();
         assert_eq!(meta["deployment_id"], "dep-0");
         assert_eq!(meta["preparation"]["recipe"], "toy-recipe");
         assert_eq!(meta["ranks"][0]["views"][0]["storage_class"], "weights");
@@ -2159,7 +2229,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(allowed.metadata_json()["ranks"][0]["views"][0]["storage_class"], "initial_state");
+        assert_eq!(allowed.metadata_json().unwrap()["ranks"][0]["views"][0]["storage_class"], "initial_state");
 
         // 3. Mismatched element_bytes vs dtype width fails validation.
         let dtype_dir = tmp.path().join("bad-dtype");
@@ -2616,7 +2686,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(opened.metadata_json()["tensor_parallel"], 1);
+        assert_eq!(opened.metadata_json().unwrap()["tensor_parallel"], 1);
 
         let compat = json!({
             "version": 1,
@@ -2665,9 +2735,9 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(meta_only.metadata_json()["tensor_parallel"], 1);
-        assert_eq!(meta_only.metadata_json()["ranks"], json!([]));
-        assert_eq!(meta_only.metadata_json()["preparation"]["recipe"], "toy-recipe");
+        assert_eq!(meta_only.metadata_json().unwrap()["tensor_parallel"], 1);
+        assert_eq!(meta_only.metadata_json().unwrap()["ranks"], json!([]));
+        assert_eq!(meta_only.metadata_json().unwrap()["preparation"]["recipe"], "toy-recipe");
 
         assert!(
             PreparedCoreInner::open(
@@ -2722,5 +2792,494 @@ mod tests {
             !uncreated_cache.exists(),
             "resolve_source_path must not create a missing cache directory on lookup"
         );
+    }
+
+    #[test]
+    fn uncataloged_strided_initializers_do_not_break_view_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core_dir = tmp.path().join("uncataloged-strided");
+        let (key, profiles, pub_bytes) = test_signer();
+
+        // Cataloged view lives in allocation 0 [0..16).
+        // Two uncataloged StridedInitializers exist on the same rank:
+        //   1. Targeting allocation 1 (no cataloged views at all).
+        //   2. Targeting allocation 0 [64..128) (disjoint from the cataloged view).
+        // Neither payload is in `needed_payloads`; reading the cataloged view must not
+        // eagerly resolve those unselected payloads.
+        let view_bytes: Vec<u8> = (0u8..16).map(|i| i.wrapping_add(0x10)).collect();
+        let view_id = PayloadId::of(&view_bytes);
+
+        let uncat_other_alloc = vec![0xAAu8; 32];
+        let uncat_other_id = PayloadId::of(&uncat_other_alloc);
+
+        let uncat_same_alloc = vec![0xBBu8; 32];
+        let uncat_same_id = PayloadId::of(&uncat_same_alloc);
+
+        let rank = pwire::RankBody {
+            rank: 0,
+            deployment_id: "dep-0".into(),
+            context: Some(rwire::Context::default()),
+            allocations: vec![
+                pwire::Allocation {
+                    name: "a0".into(),
+                    nbytes: 256,
+                    alignment: 64,
+                    address: Some(0x0800_0000_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                },
+                pwire::Allocation {
+                    name: "a1-uncataloged".into(),
+                    nbytes: 256,
+                    alignment: 64,
+                    address: Some(0x0800_0001_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                },
+            ],
+            initializers: vec![pwire::Initializer {
+                allocation: "a0".into(),
+                destination_offset: 0,
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: view_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: 16,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+            }],
+            strided_initializers: vec![
+                pwire::StridedInitializer {
+                    source: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: uncat_other_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 32,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                    record_stride: 16,
+                    record_count: 2,
+                    fields: vec![pwire::StridedField {
+                        allocation: "a1-uncataloged".into(),
+                        destination_offset: 0,
+                        destination_stride: 16,
+                        source_offset: 0,
+                        nbytes: 8,
+                        inner_count: 1,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    }],
+                },
+                pwire::StridedInitializer {
+                    source: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: uncat_same_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 32,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                    record_stride: 16,
+                    record_count: 2,
+                    fields: vec![pwire::StridedField {
+                        allocation: "a0".into(),
+                        destination_offset: 64,
+                        destination_stride: 16,
+                        source_offset: 0,
+                        nbytes: 8,
+                        inner_count: 1,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    }],
+                },
+            ],
+            payloads: vec![
+                pwire::PayloadDescriptor {
+                    id: view_id.as_bytes().to_vec(),
+                    nbytes: 16,
+                },
+                pwire::PayloadDescriptor {
+                    id: uncat_other_id.as_bytes().to_vec(),
+                    nbytes: 32,
+                },
+                pwire::PayloadDescriptor {
+                    id: uncat_same_id.as_bytes().to_vec(),
+                    nbytes: 32,
+                },
+            ],
+            prepared_weights: Some(pwire::PreparedWeightCatalog {
+                version: 1,
+                views: vec![pwire::PreparedWeightView {
+                    name: "weights.cataloged".into(),
+                    group: "misc".into(),
+                    dtype: "uint8".into(),
+                    element_bytes: 1,
+                    shape: vec![16],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 16,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                }],
+                unavailable: vec!["weights.unavailable".into()],
+            }),
+            ..Default::default()
+        };
+
+        write_test_core(
+            &core_dir,
+            &key,
+            pub_bytes,
+            vec![(
+                base_deployment("dep-0", 1, base_preparation_manifest(4, false)),
+                vec![(
+                    rank,
+                    vec![
+                        (
+                            pwire::PayloadRole::Weights,
+                            "weights/cataloged.safetensors".into(),
+                            view_bytes.clone(),
+                        ),
+                        (
+                            pwire::PayloadRole::Weights,
+                            "weights/uncat-other.safetensors".into(),
+                            uncat_other_alloc,
+                        ),
+                        (
+                            pwire::PayloadRole::Weights,
+                            "weights/uncat-same.safetensors".into(),
+                            uncat_same_alloc,
+                        ),
+                    ],
+                )],
+            )],
+            vec![],
+        );
+
+        let opened = PreparedCoreInner::open(
+            core_dir.to_str().unwrap(),
+            &profiles,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+
+        let mut buf = vec![0u8; 16];
+        opened.read_view_into(0, "weights.cataloged", &mut buf).unwrap();
+        assert_eq!(buf, view_bytes);
+
+        // Multi-chunk reading via SpanReadPlan matches single-shot reads.
+        let plan = opened.prepare_span_plan(0, 0, 0, 16).unwrap();
+        let mut first_half = vec![0u8; 8];
+        let mut second_half = vec![0u8; 8];
+        plan.read_chunk_into(0, &mut first_half).unwrap();
+        plan.read_chunk_into(8, &mut second_half).unwrap();
+        assert_eq!(first_half, view_bytes[..8]);
+        assert_eq!(second_half, view_bytes[8..]);
+    }
+
+    #[test]
+    fn metadata_json_frontend_and_sampling_defaults_round_trip_through_serving_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (key, profiles, pub_bytes) = test_signer();
+
+        let cases = vec![
+            (
+                "vision-qwen-no-ranges",
+                rwire::FrontendSettings {
+                    tokenizer: Some(rwire::TokenizerSettings {
+                        eos_token: Some("<|im_end|>".into()),
+                        additional_special_tokens: Some(rwire::TokenList {
+                            values: vec!["<|vision_start|>".into(), "<|vision_end|>".into()],
+                        }),
+                        ..Default::default()
+                    }),
+                    image: Some(rwire::ImageSettings {
+                        profile: Some(rwire::image_settings::Profile::Qwen(
+                            rwire::QwenImageSettings {
+                                min_pixels: 3136,
+                                max_pixels: 12845056,
+                                position_side: 28,
+                                image_token_id: 151655,
+                                video_token_id: 151656,
+                            },
+                        )),
+                    }),
+                    eos_token_ids: vec![151645],
+                    template_encoding: rwire::TemplateEncoding::TemplateText as i32,
+                    prompt_encoder: rwire::PromptEncoder::PromptJinja as i32,
+                    image_placeholder_token_id: Some(151655),
+                    video: Some(rwire::VideoInputSettings {
+                        temporal_patch_size: 2,
+                        chunk_frames: 4,
+                        fps: 2.0,
+                        min_frames: 4,
+                        max_frames: 64,
+                        min_pixels: 3136,
+                        max_pixels: 12845056,
+                        framing: rwire::VideoFramingKind::TimestampedBracketedVideoFraming as i32,
+                    }),
+                },
+                rwire::DefaultSamplingParameters {
+                    seed: Some(0),
+                    temperature: Some(0.7),
+                    top_k: Some(20),
+                    top_p: Some(0.8),
+                    min_p: Some(0.0),
+                    repetition_penalty: Some(1.0),
+                    presence_penalty: Some(0.0),
+                    frequency_penalty: Some(0.0),
+                    ranges: None,
+                },
+                json!({
+                    "tokenizer": {"path": "t.json", "sha256": "00"},
+                    "chat_template": {"path": "c.jinja", "sha256": "11"},
+                }),
+            ),
+            (
+                "vision-deepseek-partial-ranges",
+                rwire::FrontendSettings {
+                    tokenizer: Some(rwire::TokenizerSettings {
+                        eos_token: Some("<eos>".into()),
+                        ..Default::default()
+                    }),
+                    image: Some(rwire::ImageSettings {
+                        profile: Some(rwire::image_settings::Profile::Deepseek4(
+                            rwire::Empty {},
+                        )),
+                    }),
+                    eos_token_ids: vec![1],
+                    template_encoding: rwire::TemplateEncoding::TemplateText as i32,
+                    prompt_encoder: rwire::PromptEncoder::DeepseekV41 as i32,
+                    image_placeholder_token_id: None,
+                    video: None,
+                },
+                rwire::DefaultSamplingParameters {
+                    seed: Some(42),
+                    temperature: Some(1.0),
+                    top_k: Some(-1),
+                    top_p: Some(0.95),
+                    min_p: Some(0.05),
+                    repetition_penalty: Some(1.0),
+                    presence_penalty: Some(0.0),
+                    frequency_penalty: Some(0.0),
+                    ranges: Some(rwire::SamplingRanges {
+                        temperature: Some(rwire::SamplingFloatRange {
+                            min: Some(0.1),
+                            max: Some(2.0),
+                        }),
+                        top_k: Some(rwire::SamplingIntRange {
+                            min: Some(-1),
+                            max: Some(100),
+                        }),
+                        top_p: None,
+                        min_p: None,
+                        repetition_penalty: None,
+                        presence_penalty: None,
+                        frequency_penalty: None,
+                    }),
+                },
+                json!({
+                    "tokenizer": {"path": "t.json", "sha256": "00"},
+                }),
+            ),
+        ];
+
+        for (label, expected_frontend, expected_sampling, assets_json) in cases {
+            let dir = tmp.path().join(label);
+            let scratch = tempfile::tempdir().unwrap();
+            let graph_path = scratch.path().join("graph.bin");
+            std::fs::write(&graph_path, b"dummy-graph").unwrap();
+
+            let bytes = vec![0x33u8; 16];
+            let id = PayloadId::of(&bytes);
+            let blob_path = scratch.path().join("w.bin");
+            std::fs::write(&blob_path, &bytes).unwrap();
+            let source = payload_export::pin_file(&blob_path, bytes.len() as u64)
+                .unwrap()
+                .into();
+
+            let rank = pwire::RankBody {
+                rank: 0,
+                deployment_id: "dep-0".into(),
+                context: Some(rwire::Context::default()),
+                allocations: vec![pwire::Allocation {
+                    name: "a0".into(),
+                    nbytes: 16,
+                    alignment: 16,
+                    address: Some(0x0800_0000_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                }],
+                initializers: vec![pwire::Initializer {
+                    allocation: "a0".into(),
+                    destination_offset: 0,
+                    source: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 16,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                graphs: vec![pwire::Graph {
+                    name: "decode".into(),
+                    flags: 0,
+                    resource: 0,
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                }],
+                payloads: vec![pwire::PayloadDescriptor {
+                    id: id.as_bytes().to_vec(),
+                    nbytes: 16,
+                }],
+                prepared_weights: Some(pwire::PreparedWeightCatalog {
+                    version: 1,
+                    views: vec![pwire::PreparedWeightView {
+                        name: "w".into(),
+                        group: "misc".into(),
+                        dtype: "uint8".into(),
+                        element_bytes: 1,
+                        shape: vec![16],
+                        stride: vec![1],
+                        layout_type: String::new(),
+                        allocation: 0,
+                        offset: 0,
+                        nbytes: 16,
+                        packing: None,
+                        sources: vec![],
+                        padding: vec![],
+                        statistics_domain: String::new(),
+                    }],
+                    unavailable: vec![],
+                }),
+                ..Default::default()
+            };
+
+            let core_id = [0x22u8; 32];
+            let request = payload_export::PublishRequest {
+                core: pwire::CoreBody {
+                    format_version: 2,
+                    core_id: core_id.to_vec(),
+                    model_identity: "test-org/vision-model".into(),
+                    hardware_identity: "NVIDIA RTX".into(),
+                    publisher: Some(pwire::PublisherMetadata {
+                        namespace: "test-org".into(),
+                        official_source: "https://huggingface.co/test-org/vision-model".into(),
+                        development: false,
+                        license_name: "Apache-2.0".into(),
+                        license_link: "https://apache.org/licenses/LICENSE-2.0".into(),
+                        ranks: 1,
+                    }),
+                    frontend: Some(expected_frontend.clone()),
+                    sampling_defaults: Some(expected_sampling),
+                    payloads: vec![],
+                    assets: vec![],
+                    deployments: vec![],
+                },
+                payloads: vec![],
+                deployments: vec![payload_export::PublishDeployment {
+                    body: base_deployment("dep-0", 1, base_preparation_manifest(4, false)),
+                    payloads: vec![],
+                    ranks: vec![payload_export::PublishRank {
+                        body: rank,
+                        payloads: vec![payload_export::PublishPayload {
+                            role: pwire::PayloadRole::Weights,
+                            relative: "weights/w.safetensors".into(),
+                            source,
+                            id,
+                            tensor: None,
+                        }],
+                        resources: vec![payload_export::PublishResource {
+                            kind: pwire::ExecutableKind::Graph,
+                            path: graph_path,
+                            nbytes: 11,
+                        }],
+                    }],
+                }],
+                core_id,
+                public_key: pub_bytes,
+                accepted: "test-org".into(),
+                no_weights: false,
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            payload_export::publish(&request, &key, payload_export::Destination::Directory(&dir))
+                .unwrap();
+
+            let opened = PreparedCoreInner::open(
+                dir.to_str().unwrap(),
+                &profiles,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            let meta = opened.metadata_json().unwrap();
+
+            // Verify flattened Proto3 JSON shape for oneof ImageSettings.profile and omitted null ranges.
+            assert!(
+                meta["frontend"]["image"].get("profile").is_none(),
+                "{label}: ImageSettings.profile must flatten oneof variant, got {}",
+                meta["frontend"]
+            );
+            assert!(
+                meta["sampling_defaults"]["seed"].is_u64(),
+                "{label}: sampling_defaults.seed must be a JSON integer, got {}",
+                meta["sampling_defaults"]
+            );
+            if expected_sampling.ranges.is_none() {
+                assert!(
+                    meta["sampling_defaults"].get("ranges").is_none(),
+                    "{label}: absent ranges must be omitted, got {}",
+                    meta["sampling_defaults"]
+                );
+            }
+
+            // Round-trip directly through export_capture's serving_metadata validator.
+            let server = json!({
+                "model_id": "test-org/vision-model",
+                "identity": "42",
+                "served_names": ["vision-model"],
+                "max_sequence_tokens": 4096,
+                "prefill_chunk_size": 512,
+                "pages": 32,
+                "state_rows": 16,
+                "snapshots": 8,
+                "page_tokens": 64,
+                "max_active": 4,
+                "frontend": meta["frontend"],
+                "sampling_defaults": meta["sampling_defaults"],
+                "assets": assets_json,
+            });
+            let mut index = rwire::ModelIndex::default();
+            crate::export::binding::serving_metadata(&mut index, &server)
+                .unwrap_or_else(|e| panic!("{label}: serving_metadata rejected round-tripped metadata: {e}"));
+            assert_eq!(index.frontend, Some(expected_frontend), "{label}: frontend round-trip mismatch");
+            assert_eq!(index.sampling_defaults, Some(expected_sampling), "{label}: sampling_defaults round-trip mismatch");
+        }
     }
 }

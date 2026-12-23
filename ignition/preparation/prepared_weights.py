@@ -23,6 +23,8 @@ from typing import Any
 
 from . import provenance
 
+_CUDA_STAGING_CHUNK_BYTES = 32 << 20
+
 SUPPORTED_DTYPES: Mapping[str, int] = MappingProxyType({
     "bool": 1,
     "uint8": 1,
@@ -776,23 +778,46 @@ class PreparedWeightImporter:
         nbytes: int,
         *,
         device,
+        leading_pad: int = 0,
     ):
         import torch
 
-        cpu_bytes = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
-        if nbytes > 0:
-            self._native.read_allocation_span_into(
-                int(rank),
-                int(allocation),
-                int(offset),
-                memoryview(cpu_bytes.numpy()),
-            )
+        if leading_pad < 0:
+            raise ValueError(f"leading_pad must be non-negative, got {leading_pad}")
+        total_bytes = leading_pad + nbytes
         target = torch.device(device)
         if target.type == "cpu":
+            cpu_bytes = torch.empty(total_bytes, dtype=torch.uint8, device="cpu")
+            if leading_pad > 0:
+                cpu_bytes[:leading_pad].zero_()
+            if nbytes > 0:
+                self._native.read_allocation_span_into(
+                    int(rank),
+                    int(allocation),
+                    int(offset),
+                    memoryview(cpu_bytes[leading_pad:].numpy()),
+                )
             return cpu_bytes
-        dst = torch.empty(nbytes, dtype=torch.uint8, device=target)
+        dst = torch.empty(total_bytes, dtype=torch.uint8, device=target)
+        if leading_pad > 0:
+            dst[:leading_pad].zero_()
         if nbytes > 0:
-            dst.copy_(cpu_bytes, non_blocking=False)
+            chunk_size = min(nbytes, _CUDA_STAGING_CHUNK_BYTES)
+            staging = torch.empty(chunk_size, dtype=torch.uint8, device="cpu")
+            staging_view = memoryview(staging.numpy())
+            done = 0
+            while done < nbytes:
+                count = min(chunk_size, nbytes - done)
+                self._native.read_allocation_span_into(
+                    int(rank),
+                    int(allocation),
+                    int(offset + done),
+                    staging_view[:count],
+                )
+                dst[leading_pad + done : leading_pad + done + count].copy_(
+                    staging[:count], non_blocking=False,
+                )
+                done += count
         return dst
 
     def _view_from_span(
@@ -801,15 +826,20 @@ class PreparedWeightImporter:
         span_offset: int,
         view: PreparedWeightViewSpec,
         *,
+        leading_pad: int = 0,
         restore_provenance: bool,
     ):
         import torch
 
-        rel_bytes = view.offset - span_offset
-        if rel_bytes < 0 or rel_bytes + view.nbytes > span_tensor.numel():
+        delta = view.offset - span_offset
+        rel_bytes = leading_pad + delta
+        if delta < 0 or rel_bytes + view.nbytes > span_tensor.numel():
             raise ValueError(f"weight view {view.name!r} falls outside materialized span")
         if rel_bytes % view.element_bytes != 0:
-            return None
+            raise ValueError(
+                f"weight view {view.name!r} byte offset {rel_bytes} inside materialized span "
+                f"is not aligned to element size {view.element_bytes}"
+            )
         elem_offset = rel_bytes // view.element_bytes
         dtype = view.torch_dtype()
         tensor = torch.empty(0, dtype=dtype, device=span_tensor.device)
@@ -842,9 +872,7 @@ class PreparedWeightImporter:
         span = self._materialize_span_tensor(
             rank, view.allocation, view.offset, view.nbytes, device=device,
         )
-        tensor = self._view_from_span(span, view.offset, view, restore_provenance=restore_provenance)
-        assert tensor is not None
-        return tensor
+        return self._view_from_span(span, view.offset, view, restore_provenance=restore_provenance)
 
     def load_views(
         self,
@@ -900,18 +928,33 @@ class PreparedWeightImporter:
                 else device
             )
             for span_start, span_end, members in _merge_overlapping_views(alloc_views):
+                leading_pad = 0
+                if len(members) > 1:
+                    for view in members:
+                        if view.offset % view.element_bytes != 0:
+                            raise ValueError(
+                                f"cannot preserve storage aliases for overlapping views in "
+                                f"allocation {alloc_idx}: view {view.name!r} at byte offset "
+                                f"{view.offset} is not aligned to element size {view.element_bytes}"
+                            )
+                    align = math.lcm(*(view.element_bytes for view in members))
+                    leading_pad = span_start % align
                 span_tensor = self._materialize_span_tensor(
-                    rank, alloc_idx, span_start, span_end - span_start, device=target,
+                    rank,
+                    alloc_idx,
+                    span_start,
+                    span_end - span_start,
+                    device=target,
+                    leading_pad=leading_pad,
                 )
                 for view in members:
-                    tensor = self._view_from_span(
-                        span_tensor, span_start, view, restore_provenance=restore_provenance,
+                    result[view.name] = self._view_from_span(
+                        span_tensor,
+                        span_start,
+                        view,
+                        leading_pad=leading_pad,
+                        restore_provenance=restore_provenance,
                     )
-                    if tensor is None:
-                        tensor = self.load_tensor(
-                            view.name, rank=rank, device=target, restore_provenance=restore_provenance,
-                        )
-                    result[view.name] = tensor
         return result
 
     def read_asset(self, name: str) -> bytes:

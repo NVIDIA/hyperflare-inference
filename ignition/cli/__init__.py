@@ -23,16 +23,47 @@ _PREPARATION_COMMANDS = ("export", "debug-serve", "bench")
 _REBUILD_COMMAND = "rebuild"
 
 
-def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
-                           recipes=(), prog="ignition", recipe=None, checkpoint=None) -> None:
+def _add_shared_preparation_arguments(
+    subparser: argparse.ArgumentParser,
+    *,
+    command: str,
+    include_multi_host: bool,
+    gpus_help: str,
+    recipes=(),
+    prog="ignition",
+    recipe=None,
+    checkpoint=None,
+) -> None:
     from .help import catalog_epilog, model_epilog
 
-    subparser.usage = "%(prog)s CORE [options]"
     subparser.epilog = (
         model_epilog(recipe, checkpoint, prog=prog)
         if recipe is not None and checkpoint is not None
         else catalog_epilog(recipes=recipes, prog=prog)
     )
+    subparser.add_argument("--official-source", metavar="URL", help="published checkpoint repository URL")
+    subparser.add_argument("--gpus", metavar="LIST", help=gpus_help)
+    subparser.add_argument("--verbose", action="store_true", help="per-phase detail on stderr")
+
+    params = RecipeParameters() if recipe is None else recipe.parameters
+    context = ParameterContext(recipe=recipe, checkpoint=checkpoint, root=params, defaults=params, command=command)
+    params.add_arguments(subparser, context, include_multi_host=include_multi_host)
+
+    advanced = next((g for g in subparser._action_groups if g.title == "advanced options"), None)
+    if advanced is None:
+        advanced = subparser.add_argument_group("advanced options")
+    advanced.add_argument(
+        "--tuning-gpus", metavar="LIST",
+        help="local GPUs for kernel tuning, starting with --gpus and followed by complete"
+             " TP replicas; serving TP size is unchanged (default: serving GPUs)",
+    )
+    if not include_multi_host:
+        subparser.set_defaults(roce_ring=False, roce_chain=False)
+
+
+def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
+                           recipes=(), prog="ignition", recipe=None, checkpoint=None) -> None:
+    subparser.usage = "%(prog)s CORE [options]"
     subparser.add_argument(
         "core", metavar="CORE",
         help="signed payload core file, directory, or local cache entry (MODEL or MODEL@VERSION)",
@@ -65,63 +96,37 @@ def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
         "--repo-id", metavar="NAMESPACE/REPOSITORY",
         help="Hugging Face target used to organize local cache publication (default: recipe target)",
     )
-    subparser.add_argument("--official-source", metavar="URL", help="published checkpoint repository URL")
-    subparser.add_argument(
-        "--gpus", metavar="LIST",
-        help="GPU indices matching the selected deployment's tensor-parallel size (default: first GPUs that fit)",
+    _add_shared_preparation_arguments(
+        subparser,
+        command="rebuild",
+        include_multi_host=False,
+        gpus_help="GPU indices matching the selected deployment's tensor-parallel size (default: first GPUs that fit)",
+        recipes=recipes,
+        prog=prog,
+        recipe=recipe,
+        checkpoint=checkpoint,
     )
-    subparser.add_argument("--verbose", action="store_true", help="per-phase detail on stderr")
-
-    params = RecipeParameters() if recipe is None else recipe.parameters
-    context = ParameterContext(recipe=recipe, checkpoint=checkpoint, root=params, defaults=params, command="rebuild")
-    params.add_arguments(subparser, context, include_multi_host=False)
-
-    advanced = next((g for g in subparser._action_groups if g.title == "advanced options"), None)
-    if advanced is None:
-        advanced = subparser.add_argument_group("advanced options")
-    advanced.add_argument(
-        "--tuning-gpus", metavar="LIST",
-        help="local GPUs for kernel tuning, starting with --gpus and followed by complete"
-             " TP replicas; serving TP size is unchanged (default: serving GPUs)",
-    )
-    subparser.set_defaults(roce_ring=False, roce_chain=False)
 
 
 def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, command: str,
                                     recipes=(), prog="ignition", recipe=None, checkpoint=None) -> None:
-    from .help import catalog_epilog, model_epilog
-
     subparser.usage = "%(prog)s [MODEL] [options]"
-    subparser.epilog = (
-        model_epilog(recipe, checkpoint, prog=prog)
-        if recipe is not None and checkpoint is not None
-        else catalog_epilog(recipes=recipes, prog=prog)
-    )
     subparser.add_argument(
         "model", nargs="?", metavar="MODEL",
         help="recipe alias, repository id, or checkpoint directory (default: defaults.model)",
     )
-    subparser.add_argument("--official-source", metavar="URL", help="published checkpoint repository URL")
-    subparser.add_argument(
-        "--gpus", metavar="LIST",
-        help="GPU indices relative to CUDA_VISIBLE_DEVICES when set, otherwise NVML indices;"
-             " such as 0, 0,1, or 0-3;"
-             " their count is the tensor-parallel size (default: first GPUs that fit)",
-    )
-    subparser.add_argument("--verbose", action="store_true", help="per-phase detail on stderr")
-
     include_multi_host = command in ("export", "debug-serve")
-    params = RecipeParameters() if recipe is None else recipe.parameters
-    context = ParameterContext(recipe=recipe, checkpoint=checkpoint, root=params, defaults=params, command=command)
-    params.add_arguments(subparser, context, include_multi_host=include_multi_host)
-
-    advanced = next((g for g in subparser._action_groups if g.title == "advanced options"), None)
-    if advanced is None:
-        advanced = subparser.add_argument_group("advanced options")
-    advanced.add_argument(
-        "--tuning-gpus", metavar="LIST",
-        help="local GPUs for kernel tuning, starting with --gpus and followed by complete"
-             " TP replicas; serving TP size is unchanged (default: serving GPUs)",
+    _add_shared_preparation_arguments(
+        subparser,
+        command=command,
+        include_multi_host=include_multi_host,
+        gpus_help="GPU indices relative to CUDA_VISIBLE_DEVICES when set, otherwise NVML indices;"
+                  " such as 0, 0,1, or 0-3;"
+                  " their count is the tensor-parallel size (default: first GPUs that fit)",
+        recipes=recipes,
+        prog=prog,
+        recipe=recipe,
+        checkpoint=checkpoint,
     )
 
     if include_multi_host:
@@ -146,8 +151,6 @@ def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, comma
             "--rendezvous", metavar="ADDR:PORT",
             help="IPv4 address and port on which rank zero admits its peers",
         )
-    else:
-        subparser.set_defaults(roce_ring=False, roce_chain=False)
 
 
 def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> argparse.ArgumentParser:
@@ -342,19 +345,25 @@ def _all_recipe_option_arities(recipes: Sequence, *, include_multi_host: bool) -
     return arities
 
 
-def _prescan(tokens: Sequence[str], arities: Mapping[str, OptionArity]) -> tuple[bool, Path | None, str | None]:
-    """Scan subcommand tokens to detect `--help`, `--config`, and positional `MODEL`."""
+def _prescan_tokens(
+    tokens: Sequence[str],
+    arities: Mapping[str, OptionArity],
+    *,
+    value_flags: frozenset[str] = frozenset(),
+) -> tuple[bool, Path | None, str | None, dict[str, list[str]]]:
+    """Scan subcommand tokens for help, `--config`, selected value flags, and first positional."""
     wants_help = False
     config_path: Path | None = None
-    raw_model: str | None = None
+    first_positional: str | None = None
+    captured: dict[str, list[str]] = {flag: [] for flag in value_flags}
     i = 0
     n = len(tokens)
     after_double_dash = False
     while i < n:
         tok = tokens[i]
         if after_double_dash:
-            if raw_model is None:
-                raw_model = tok
+            if first_positional is None:
+                first_positional = tok
             i += 1
             continue
         if tok == "--":
@@ -367,15 +376,21 @@ def _prescan(tokens: Sequence[str], arities: Mapping[str, OptionArity]) -> tuple
             continue
         if tok.startswith("--"):
             flag, eq, inline = tok.partition("=")
-            if flag == "--config":
+            if flag == "--config" or flag in value_flags:
                 if eq:
-                    config_path = Path(inline)
+                    val: str | None = inline
                     i += 1
                 elif i + 1 < n:
-                    config_path = Path(tokens[i + 1])
+                    val = tokens[i + 1]
                     i += 2
                 else:
+                    val = None
                     i += 1
+                if val is not None:
+                    if flag == "--config":
+                        config_path = Path(val)
+                    else:
+                        captured[flag].append(val)
                 continue
             arity = arities.get(flag)
             if arity is not None:
@@ -396,9 +411,15 @@ def _prescan(tokens: Sequence[str], arities: Mapping[str, OptionArity]) -> tuple
         if tok.startswith("-") and tok != "-":
             i += 1
             continue
-        if raw_model is None:
-            raw_model = tok
+        if first_positional is None:
+            first_positional = tok
         i += 1
+    return wants_help, config_path, first_positional, captured
+
+
+def _prescan(tokens: Sequence[str], arities: Mapping[str, OptionArity]) -> tuple[bool, Path | None, str | None]:
+    """Scan subcommand tokens to detect `--help`, `--config`, and positional `MODEL`."""
+    wants_help, config_path, raw_model, _ = _prescan_tokens(tokens, arities)
     return wants_help, config_path, raw_model
 
 
@@ -423,89 +444,24 @@ def _prescan_rebuild(
     tokens: Sequence[str], arities: Mapping[str, OptionArity],
 ) -> tuple[bool, Path | None, str | None, str | None, str | None, list[Path], Path | None]:
     """Scan `ignition rebuild` tokens for help, config, core locator, deployment, and profiles."""
-    wants_help = False
-    config_path: Path | None = None
-    raw_core: str | None = None
-    deployment: str | None = None
-    raw_tensor_parallel: str | None = None
-    publisher_keys: list[Path] = []
-    development_publisher: Path | None = None
-    i = 0
-    n = len(tokens)
-    after_double_dash = False
-    while i < n:
-        tok = tokens[i]
-        if after_double_dash:
-            if raw_core is None:
-                raw_core = tok
-            i += 1
-            continue
-        if tok == "--":
-            after_double_dash = True
-            i += 1
-            continue
-        if tok in ("-h", "--help"):
-            wants_help = True
-            i += 1
-            continue
-        if tok.startswith("--"):
-            flag, eq, inline = tok.partition("=")
-
-            def _take_value():
-                nonlocal i
-                if eq:
-                    i += 1
-                    return inline
-                if i + 1 < n:
-                    val = tokens[i + 1]
-                    i += 2
-                    return val
-                i += 1
-                return None
-
-            if flag == "--config":
-                val = _take_value()
-                if val is not None:
-                    config_path = Path(val)
-                continue
-            if flag == "--deployment":
-                deployment = _take_value()
-                continue
-            if flag == "--tensor-parallel":
-                raw_tensor_parallel = _take_value()
-                continue
-            if flag == "--publisher-key":
-                val = _take_value()
-                if val is not None:
-                    publisher_keys.append(Path(val))
-                continue
-            if flag == "--development-publisher":
-                val = _take_value()
-                if val is not None:
-                    development_publisher = Path(val)
-                continue
-            arity = arities.get(flag)
-            if arity is not None:
-                if eq:
-                    i += 1
-                elif arity.min_args == 1:
-                    i += 2 if i + 1 < n else 1
-                elif arity.max_args == 1 and arity.optional_choices is not None:
-                    if i + 1 < n and not tokens[i + 1].startswith("-") and tokens[i + 1] in arity.optional_choices:
-                        i += 2
-                    else:
-                        i += 1
-                else:
-                    i += 1
-                continue
-            i += 1
-            continue
-        if tok.startswith("-") and tok != "-":
-            i += 1
-            continue
-        if raw_core is None:
-            raw_core = tok
-        i += 1
+    wants_help, config_path, raw_core, captured = _prescan_tokens(
+        tokens,
+        arities,
+        value_flags=frozenset({
+            "--deployment",
+            "--tensor-parallel",
+            "--publisher-key",
+            "--development-publisher",
+        }),
+    )
+    deployment = captured["--deployment"][-1] if captured["--deployment"] else None
+    raw_tensor_parallel = captured["--tensor-parallel"][-1] if captured["--tensor-parallel"] else None
+    publisher_keys = [Path(val) for val in captured["--publisher-key"]]
+    development_publisher = (
+        Path(captured["--development-publisher"][-1])
+        if captured["--development-publisher"]
+        else None
+    )
     return (
         wants_help, config_path, raw_core, deployment, raw_tensor_parallel,
         publisher_keys, development_publisher,
