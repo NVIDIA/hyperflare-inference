@@ -80,7 +80,7 @@ model assets and exported model cores retain their upstream terms; see
 
 本仓库是 NVIDIA/hyperflare-inference 的内部 fork：上游基座加一套本地补丁（`x-api-key` 鉴权、Gemini `/v1beta` 适配、Responses `additional_tools` 等）。
 
-**当前版本：Flare v0.7.8** —— 上游 tag `v0.7.8`（提交 `4c89a8c9`）的树加全套本地补丁，即默认分支 `all-078`；标签 `v0.7.8` 指向这条线，Release 说明里有补丁清单与二进制校验值。纯上游基线在 `main`（每个上游版本一个「upstream base」提交）；上一代生产线 `all-077-imageref` / `all-076-larkfix` / `all-075` 留作回退。
+**当前版本：Flare v0.7.10** —— 上游 tag `v0.7.10`（提交 `94820e10`）的树加全套本地补丁，即默认分支 `all-0710`；标签 `v0.7.10` 指向这条线，Release 说明里有补丁清单与二进制校验值。纯上游基线在 `main`（每个上游版本一个「upstream base」提交）；上一代生产线 `all-078` / `all-077-imageref` / `all-076-larkfix` / `all-075` 留作回退。
 
 - [模型导出方法](docs/model-export.md)：用 Ignition 把 HF checkpoint 自导出成 Flare core 的实操手册（合格配置、环境钉版、验签、起服务、坑）。
 - [自导出启动脚本](scripts/self-export/run_export.sh)：手册里那条导出命令的参数化版本，默认即合格配置。
