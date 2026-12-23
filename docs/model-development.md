@@ -134,8 +134,7 @@ does not establish frontend correctness. Follow
   tokenizes to that token, and a control built from request fields (such as
   `'<|' + role + '|>'`) counts as request text.
 - Load templates through the shared compiler without bypassing
-  missing-annotation errors; compatibility substitutions apply only to exact
-  template bytes of an existing supported core.
+  missing-annotation errors.
 
 ### Programmatic encoder integration
 

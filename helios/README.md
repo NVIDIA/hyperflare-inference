@@ -166,11 +166,9 @@ lists without copying accumulated contents while preserving Hugging Face
 spacing, Unicode, key order, and float formatting (following Transformers
 `utils/chat_template_utils.py` at revision
 `4cc2aa84301c9aa210b5513dab9fefae03981f6e`, Apache-2.0, with MiniJinja 2.24.0
-as a dev reference). Four exact deployed templates are upgraded in memory using
-SHA-256-guarded insertion patches in `helios/src/frontend/templates.rs`
-(`qwen38.patch.json`, `step5.patch.json`, `kimi3.patch.json`, and
-`kimi3_legacy.patch.json`, the Kimi K3 patches inserting
-`{%- mark ns.segments | length -%}`); Helios embeds no upstream template text.
+as a dev reference). Chat templates loaded with boundary marks enabled must
+include message-boundary mark annotations (`{%- mark -%}` or
+`{%- mark expression -%}`); Helios embeds no upstream template text.
 
 The Jinja renderer tracks which output bytes originate from request strings and
 object keys (`RenderedPrompt::ordinary`), propagating ordinary ranges through

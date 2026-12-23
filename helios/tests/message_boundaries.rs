@@ -16,6 +16,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn try_frontend(template: &str, encoding: TemplateEncoding) -> flare_helios::Result<Frontend> {
+    try_frontend_with_strip(template, encoding, vec![], Map::new(), false)
+}
+
 fn frontend(template: &str, encoding: TemplateEncoding) -> Frontend {
     frontend_with_merges(template,encoding,vec![])
 }
@@ -42,6 +46,16 @@ fn frontend_with_strip(
     defaults: Map<String, Value>,
     strip: bool,
 ) -> Frontend {
+    try_frontend_with_strip(template, encoding, merges, defaults, strip).unwrap()
+}
+
+fn try_frontend_with_strip(
+    template: &str,
+    encoding: TemplateEncoding,
+    merges: Vec<(String,String)>,
+    defaults: Map<String, Value>,
+    strip: bool,
+) -> flare_helios::Result<Frontend> {
     static SERIAL: AtomicUsize = AtomicUsize::new(0);
     let directory = std::env::temp_dir().join(format!(
         "flare-message-boundaries-{}-{}",
@@ -89,7 +103,7 @@ fn frontend_with_strip(
             sha256: format!("{:x}", Sha256::digest(bytes)),
         }
     };
-    let frontend = Frontend::load(
+    let result = Frontend::load(
         FrontendAssets {
             tokenizer: asset(
                 "tokenizer.json",
@@ -100,10 +114,9 @@ fn frontend_with_strip(
         },
         defaults,
     )
-    .unwrap()
-    .with_template_encoding(encoding);
+    .map(|loaded| loaded.with_template_encoding(encoding));
     std::fs::remove_dir_all(directory).unwrap();
-    frontend
+    result
 }
 
 #[test]
@@ -303,10 +316,11 @@ fn gemma_templates_checkpoint_preamble_messages_and_tool_rounds() {
 fn segmented_xtml_preserves_boundaries_before_seeded_assistant_and_later_turns() {
     let source = include_str!("fixtures/templates/kimi3/chat_template.jinja");
     let annotated = frontend(source, TemplateEncoding::TokenSegments);
-    let upgraded = frontend(
+    assert!(try_frontend(
         &source.replace("{%- mark ns.segments | length -%}", ""),
         TemplateEncoding::TokenSegments,
-    );
+    )
+    .is_err());
     let messages = json!([
         {"role":"system","content":"Long instructions. ".repeat(1000)},
         {"role":"assistant","content":"Opening reply"},
@@ -314,17 +328,13 @@ fn segmented_xtml_preserves_boundaries_before_seeded_assistant_and_later_turns()
         {"role":"assistant","reasoning_content":"Thinking", "content":"Answer"},
         {"role":"user","content":"Follow-up"}
     ]);
-    let expected = check_messages(&annotated, messages.as_array().unwrap());
     let mut changed = messages.as_array().unwrap().clone();
     changed[2]["content"] = "Different question".into();
-    for frontend in [&annotated, &upgraded] {
-        let (tokens, boundaries) = check_messages(frontend, messages.as_array().unwrap());
-        assert_eq!((tokens.clone(), boundaries.clone()), expected);
-        assert_eq!(boundaries.len(), 6);
-        let (other, other_boundaries) = check_messages(frontend, &changed);
-        assert_eq!(boundaries[..3], other_boundaries[..3]);
-        assert_eq!(tokens[..boundaries[2]], other[..other_boundaries[2]]);
-    }
+    let (tokens, boundaries) = check_messages(&annotated, messages.as_array().unwrap());
+    assert_eq!(boundaries.len(), 6);
+    let (other, other_boundaries) = check_messages(&annotated, &changed);
+    assert_eq!(boundaries[..3], other_boundaries[..3]);
+    assert_eq!(tokens[..boundaries[2]], other[..other_boundaries[2]]);
 }
 
 #[test]
