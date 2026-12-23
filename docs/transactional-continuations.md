@@ -27,9 +27,9 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 | --- | --- |
 | `GetCapabilities` | Reports loaded `model_id`, aliases, `max_model_len`, `vocab_size`, `max_concurrency`, `strict_tools`, `speculative_grammar_delivery`, `tool_parser_kind`, `allow_logprobs`, `core_parameters`, `default_max_tokens`, `prefill_chunk_size`, sleep state, vision capabilities (`supports_vision`, `max_image_bytes`, `max_images_per_prompt`), and the `reasoning_effort` vocabulary (`reasoning_efforts`, `default_reasoning_effort`): the core's declared list or, when the contract declares none, the levels its prompt encoder or prepared chat template implements, with the level a turn that names none is served. Both are empty when that frontend implements no level; a derived list is advisory and does not reject a turn. |
 | `CreateContinuation` | Creates an in-memory continuation record from initial messages, static tool schemas, `core_parameters`, `cache_salt`, and optional `reasoning_effort`, with optional zero-decode prompt prefill (`prefill: true`). |
-| `GetContinuation` / `DeleteContinuation` | Looks up or removes an in-memory continuation record. |
-| `Append` | Client-streaming zero-decode background prefill (`max_new_tokens = 0`, zero age price) publishing an `Anchor` checkpoint. Clients stream incremental chunks (`flush_prefill: true`) so post-tool prefill overlaps with local command execution. `Append` inherits the parent continuation's resolved `reasoning_effort` template options so subsequent `require_exact_prefix` turns match the prefilled prefix. |
-| `Session` | Bidirectional single-branch turn stream handling `StartTurn` (immutable inherited headers, grammar-only `TOOL_CHOICE_ALLOWED` subsetting, `require_exact_prefix` verification, structured `AnswerConstraint`, sampling, `continue_final_message`, `reasoning_effort`) and `CancelTurn`. `StartTurn.reasoning_effort` resolves standard level names through the same ladders as the HTTP routes and fails with `invalid_argument` outside a core-declared vocabulary; a turn that names none is served the core-declared `default_reasoning_effort`, or the encoder default when the core declares none. |
+| `GetContinuation` / `DeleteContinuation` | Looks up or removes an in-memory continuation record. When `DeleteContinuation.evict_prefix_cache` is true, Helios also reaps cancelled requests and eagerly evicts unpinned GPU prefix-cache checkpoints along the deleted continuation's branch strictly beyond `evict_stop_continuation_id` (or `parent_continuation_id` when unset) without advancing GDSF cache-pressure inflation, returning `evicted_checkpoints` and `evicted_pages`. |
+| `Append` | Client-streaming zero-decode background prefill (`max_new_tokens = 0`, zero age price) publishing an `Anchor` checkpoint. Clients stream incremental chunks (`flush_prefill: true`) so post-tool prefill overlaps with local command execution. `Append` inherits the parent continuation's resolved `reasoning_effort` template options so subsequent `require_exact_prefix` turns match the prefilled prefix. Setting `AppendHeader.ephemeral_prefix_cache = true` keeps newly published checkpoints in GPU VRAM only (suppressing host-tier offload offers), evicts superseded intermediate `flush_prefill` side-leaves once a later chunk or final prefill replaces them, and eagerly evicts checkpoints published beyond the parent prefix if the stream aborts or fails before completing. |
+| `Session` | Bidirectional single-branch turn stream handling `StartTurn` (immutable inherited headers, grammar-only `TOOL_CHOICE_ALLOWED` subsetting, `require_exact_prefix` verification, structured `AnswerConstraint`, sampling, `continue_final_message`, `reasoning_effort`, `ephemeral_prefix_cache`) and `CancelTurn`. Setting `StartTurn.ephemeral_prefix_cache = true` keeps newly published checkpoints in GPU VRAM only and eagerly evicts checkpoints published beyond the matched parent prefix if the turn is cancelled, disconnected, or errors before saving a continuation. `StartTurn.reasoning_effort` resolves standard level names through the same ladders as the HTTP routes and fails with `invalid_argument` outside a core-declared vocabulary; a turn that names none is served the core-declared `default_reasoning_effort`, or the encoder default when the core declares none. |
 
 ## Runtime execution invariants
 
@@ -195,12 +195,28 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   TRANSACTION`, or `ACTIVE EDIT TRANSACTION`) followed by a trailing `Role::User`
   sub-mission prompt, keeping full conversation history,
   tool results, hydrated pins, and current-turn reasoning intact in KV cache
-  with zero duplicate worker base lineages. Workers eagerly delete their
-  previous intermediate continuation via `DeleteContinuation` on every round and
-  `Append` transition (retaining at most one live record per active worker) and
-  delete their final continuation on join, cancellation, or error. The trunk
-  likewise deletes superseded intermediate turn continuations after each
-  round's forks join and on cancellation or error, and automatically rebuilds
+  with zero duplicate worker base lineages. Workers set
+  `ephemeral_prefix_cache = true` on `StartTurn` and `AppendHeader` so worker
+  checkpoints stay in GPU VRAM (without triggering host-tier offload offers)
+  and abort/error cleanup immediately ejects checkpoints beyond the parent
+  prefix even when round 1 fails or cancels before producing a continuation
+  handle. Workers eagerly delete their previous intermediate continuation via
+  `DeleteContinuation(evict_prefix_cache = false)` on every round and `Append`
+  transition (retaining at most one live record per active worker while keeping
+  VRAM reuse across the worker's own rounds) and delete their final
+  continuation on join, cancellation, user termination, or error via
+  `DeleteContinuation(evict_prefix_cache = true, evict_stop_continuation_id =
+  parent_continuation_id)`, immediately ejecting every unpinned checkpoint
+  along the worker's prefix chain strictly beyond the trunk parent (while
+  leaving live sibling branches intact, including siblings sharing an
+  intermediate prefix, until those siblings also exit) and restoring
+  single-child ancestor compaction on the trunk. Superseded intermediate
+  `Append(flush_prefill: true)` side-leaves are evicted as soon as the final
+  `Append` prefill commits, and unused `Append` continuations are likewise
+  deleted with `evict_prefix_cache = true` up to the active worker
+  continuation. The trunk likewise deletes
+  superseded intermediate turn continuations after each round's forks join and
+  on cancellation or error, and automatically rebuilds
   from the saved transcript via `CreateContinuation` if the server reports
   `not_found` after a restart or LRU eviction. Each saved `SessionRecord` also
   stores a SHA-256 `prefix_fingerprint` of message 0 and the static tool

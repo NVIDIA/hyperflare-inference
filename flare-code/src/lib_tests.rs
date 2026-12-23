@@ -306,7 +306,7 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
                 .unwrap()
                 .deleted_ids
                 .push(req.into_inner().continuation_id);
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -632,7 +632,7 @@ async fn parallel_modify_3way_merges_writes_conflict_markers_auto_pins_and_disca
                 .unwrap()
                 .deleted_ids
                 .push(req.into_inner().continuation_id);
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -886,7 +886,7 @@ async fn loop_guard_steer_rewind_fork_and_compaction_work_end_to_end() {
                 .unwrap()
                 .deleted_ids
                 .push(req.into_inner().continuation_id);
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -1248,7 +1248,7 @@ async fn worker_eagerly_deletes_intermediate_continuations_across_many_rounds_an
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -1512,7 +1512,7 @@ async fn cancelled_turn_cleans_up_ephemeral_continuations_and_preserves_next_tur
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -1762,7 +1762,7 @@ async fn evicted_trunk_continuation_recovers_automatically_on_next_turn_and_prob
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -1995,7 +1995,7 @@ async fn cancelled_turn_after_modify_keeps_rewind_checkpoint_and_rewinds_files()
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -2221,7 +2221,7 @@ async fn multi_round_trunk_eagerly_deletes_superseded_trunk_continuations() {
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -2482,7 +2482,7 @@ async fn loop_guard_on_strict_tools_avoids_continue_final_message_on_trunk_and_w
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -2738,7 +2738,7 @@ async fn output_schema_instructs_user_delta_and_repeated_identical_tool_calls_br
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -2946,7 +2946,7 @@ async fn lark_answer_format_defers_to_tool_free_final_turn_under_strict_tools() 
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -3152,7 +3152,7 @@ async fn worker_blocks_redundant_rereads_and_jittered_read_cycles_while_allowing
                 .unwrap()
                 .store
                 .delete(&req.into_inner().continuation_id);
-            Ok(Response::new(DeleteContinuationResponse { deleted }))
+            Ok(Response::new(DeleteContinuationResponse { deleted, ..Default::default() }))
         }
 
         async fn append(
@@ -3452,7 +3452,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
                 .unwrap()
                 .store
                 .delete(&req.into_inner().continuation_id);
-            Ok(Response::new(DeleteContinuationResponse { deleted }))
+            Ok(Response::new(DeleteContinuationResponse { deleted, ..Default::default() }))
         }
 
         async fn append(
@@ -3834,7 +3834,7 @@ async fn repository_guidance_reaches_created_continuation_message_zero_until_dis
             &self,
             _: Request<DeleteContinuationRequest>,
         ) -> Result<Response<DeleteContinuationResponse>, Status> {
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -3996,7 +3996,7 @@ async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_
                 .unwrap()
                 .store
                 .delete(&req.into_inner().continuation_id);
-            Ok(Response::new(DeleteContinuationResponse { deleted }))
+            Ok(Response::new(DeleteContinuationResponse { deleted, ..Default::default() }))
         }
 
         async fn append(
@@ -4355,7 +4355,7 @@ async fn parallel_fanout_steer_broadcasts_to_all_workers_and_informs_trunk_on_re
         ) -> Result<Response<DeleteContinuationResponse>, Status> {
             let mut st = self.0.lock().unwrap();
             let deleted = st.store.delete(&req.into_inner().continuation_id);
-            Ok(Response::new(DeleteContinuationResponse { deleted }))
+            Ok(Response::new(DeleteContinuationResponse { deleted, ..Default::default() }))
         }
         async fn append(
             &self,
@@ -4634,6 +4634,7 @@ async fn worker_tool_batch_skips_unstarted_calls_on_steer_and_preserves_overlay_
             let mut st = self.0.lock().unwrap();
             Ok(Response::new(DeleteContinuationResponse {
                 deleted: st.store.delete(&req.into_inner().continuation_id),
+                ..Default::default()
             }))
         }
         async fn append(
@@ -4912,6 +4913,7 @@ async fn esc_cancel_atomically_discards_parallel_modify_overlays_even_if_sibling
             let mut st = self.0.lock().unwrap();
             Ok(Response::new(DeleteContinuationResponse {
                 deleted: st.store.delete(&req.into_inner().continuation_id),
+                ..Default::default()
             }))
         }
         async fn append(
@@ -5148,6 +5150,7 @@ async fn premature_zero_tool_finish_reprompts_worker_until_it_inspects_workspace
             let mut st = self.0.lock().unwrap();
             Ok(Response::new(DeleteContinuationResponse {
                 deleted: st.store.delete(&req.into_inner().continuation_id),
+                ..Default::default()
             }))
         }
         async fn append(
@@ -5349,6 +5352,7 @@ async fn steer_after_single_shell_append_avoids_exact_prefix_bpe_boundary_violat
             let mut st = self.0.lock().unwrap();
             Ok(Response::new(DeleteContinuationResponse {
                 deleted: st.store.delete(&req.into_inner().continuation_id),
+                ..Default::default()
             }))
         }
         async fn append(
@@ -5609,7 +5613,7 @@ async fn concurrent_btw_forks_from_active_worker_trunk_continuation_and_pins_unt
             if deleted {
                 st.deleted_ids.push(id);
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted }))
+            Ok(Response::new(DeleteContinuationResponse { deleted, ..Default::default() }))
         }
         async fn append(
             &self,
@@ -5966,6 +5970,7 @@ async fn vision_worker_views_image_and_expands_image_pins_to_main_thread() {
             let mut st = self.0.lock().unwrap();
             Ok(Response::new(DeleteContinuationResponse {
                 deleted: st.store.delete(&req.into_inner().continuation_id),
+                ..Default::default()
             }))
         }
         async fn append(
@@ -6286,6 +6291,7 @@ async fn vision_probe_receives_vision_scout_prompt_and_hydrates_image_pins() {
             let mut st = self.0.lock().unwrap();
             Ok(Response::new(DeleteContinuationResponse {
                 deleted: st.store.delete(&req.into_inner().continuation_id),
+                ..Default::default()
             }))
         }
         async fn append(
@@ -6489,7 +6495,7 @@ async fn single_modify_persists_full_worktree_on_success_and_rolls_back_on_failu
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -6769,7 +6775,7 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -6914,7 +6920,7 @@ async fn second_loop_break_truncates_prior_recovery_and_preserves_kept_reasoning
             &self,
             _: Request<DeleteContinuationRequest>,
         ) -> Result<Response<DeleteContinuationResponse>, Status> {
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
         async fn append(
             &self,
@@ -7100,7 +7106,7 @@ async fn reasoning_effort_flag_reaches_start_turn_and_rejects_undeclared_levels(
             &self,
             _: Request<DeleteContinuationRequest>,
         ) -> Result<Response<DeleteContinuationResponse>, Status> {
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -7288,7 +7294,7 @@ async fn steer_esc_first_press_interrupts_worker_tool_preserves_overlay_and_seco
             if !st.store.delete(&id) {
                 return Err(Status::not_found(format!("continuation {id:?} not found")));
             }
-            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+            Ok(Response::new(DeleteContinuationResponse { deleted: true, ..Default::default() }))
         }
 
         async fn append(
@@ -7695,7 +7701,7 @@ async fn parallel_batch_esc_interrupts_blocked_shell_worker_after_fast_sibling_c
         ) -> Result<Response<DeleteContinuationResponse>, Status> {
             let mut st = self.0.lock().unwrap();
             let deleted = st.store.delete(&req.into_inner().continuation_id);
-            Ok(Response::new(DeleteContinuationResponse { deleted }))
+            Ok(Response::new(DeleteContinuationResponse { deleted, ..Default::default() }))
         }
         async fn append(
             &self,
@@ -8038,6 +8044,472 @@ async fn parallel_batch_esc_interrupts_blocked_shell_worker_after_fast_sibling_c
     let st = state.lock().unwrap();
     assert!(st.saw_slow_worker_interrupted_and_steered);
     assert!(st.saw_fast_worker_shell_succeeded);
+    drop(st);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn worker_threads_mark_ephemeral_and_evict_vram_up_to_parent_on_exit_and_failure() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_turns: usize,
+        worker_start_ephemeral: Vec<bool>,
+        trunk_start_ephemeral: Vec<bool>,
+        append_ephemeral: Vec<bool>,
+        deletes: Vec<(String, bool, String)>,
+    }
+
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _req: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 8,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 60)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 60)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let req = req.into_inner();
+            let mut st = self.0.lock().unwrap();
+            let deleted = st.store.delete(&req.continuation_id);
+            st.deletes.push((
+                req.continuation_id,
+                req.evict_prefix_cache,
+                req.evict_stop_continuation_id,
+            ));
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted,
+                ..Default::default()
+            }))
+        }
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut stream = req.into_inner();
+            let mut ephemeral = false;
+            while let Ok(Some(msg)) = stream.message().await {
+                if let Some(append_request::Payload::Header(h)) = msg.payload {
+                    ephemeral = h.ephemeral_prefix_cache;
+                }
+            }
+            let mut st = self.0.lock().unwrap();
+            st.append_ephemeral.push(ephemeral);
+            let id = st.store.put("w-app");
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&id, "", 95)),
+                prompt_tokens: 95,
+                reused_tokens: 80,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(16);
+
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let is_worker = allowed_tools(&start).contains(&"finish");
+                let parent = start.parent_continuation_id.clone();
+
+                let delta_text: String = start
+                    .delta_messages
+                    .iter()
+                    .flat_map(|m| m.parts.iter())
+                    .filter_map(|p| match p.part.as_ref()? {
+                        message_part::Part::Text(t) => Some(t.as_str()),
+                        message_part::Part::ToolResult(tr) => Some(tr.content.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+
+                enum Action {
+                    Trunk(usize, String),
+                    FailRound2,
+                    OkFinish(String),
+                    OkShell(String),
+                    FailRound1(String),
+                }
+                let action = {
+                    let mut st = state.lock().unwrap();
+                    if is_worker {
+                        st.worker_start_ephemeral.push(start.ephemeral_prefix_cache);
+                    } else {
+                        st.trunk_start_ephemeral.push(start.ephemeral_prefix_cache);
+                    }
+                    if !is_worker {
+                        st.trunk_turns += 1;
+                        let turn = st.trunk_turns;
+                        let cid = st.store.put("trunk");
+                        Action::Trunk(turn, cid)
+                    } else if parent.starts_with("w-fail-") {
+                        Action::FailRound2
+                    } else if parent.starts_with("w-app-") {
+                        Action::OkFinish(st.store.put("w-ok-final"))
+                    } else if delta_text.contains("ACTIVE CALL 1 OF 2") {
+                        Action::OkShell(st.store.put("w-ok-1"))
+                    } else {
+                        Action::FailRound1(st.store.put("w-fail"))
+                    }
+                };
+
+                match action {
+                    Action::Trunk(turn, cid) => {
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 1,
+                                event: Some(session_server_event::Event::Started(TurnStarted {
+                                    turn_id: format!("t-{turn}"),
+                                    prompt_tokens: 60,
+                                    reused_tokens: 60,
+                                    speculative_grammar_active: true,
+                                    parent_prefix_tokens: 60,
+                                })),
+                            }))
+                            .await;
+                        if turn == 1 {
+                            // Dispatch two parallel scouts: one runs shell (Append) + finish,
+                            // the second fails with a session error on round 2.
+                            let _ = tx
+                                .send(Ok(SessionServerEvent {
+                                    sequence: 2,
+                                    event: Some(session_server_event::Event::ToolCallDelta(
+                                        ToolCallDelta {
+                                            call_index: 0,
+                                            id: "call-ok".into(),
+                                            name: "scout".into(),
+                                            arguments_delta: String::new(),
+                                            completed: true,
+                                            arguments_json: r#"{"question":"run ok shell"}"#.into(),
+                                        },
+                                    )),
+                                }))
+                                .await;
+                            let _ = tx
+                                .send(Ok(SessionServerEvent {
+                                    sequence: 3,
+                                    event: Some(session_server_event::Event::ToolCallDelta(
+                                        ToolCallDelta {
+                                            call_index: 1,
+                                            id: "call-fail".into(),
+                                            name: "scout".into(),
+                                            arguments_delta: String::new(),
+                                            completed: true,
+                                            arguments_json: r#"{"question":"fail on round 2"}"#
+                                                .into(),
+                                        },
+                                    )),
+                                }))
+                                .await;
+                        } else {
+                            let _ = tx
+                                .send(Ok(SessionServerEvent {
+                                    sequence: 2,
+                                    event: Some(session_server_event::Event::TextDelta(
+                                        TextDelta {
+                                            text: "Done.".into(),
+                                        },
+                                    )),
+                                }))
+                                .await;
+                        }
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 4,
+                                event: Some(session_server_event::Event::Completed(
+                                    TurnCompleted {
+                                        continuation: Some(cont_info(&cid, &parent, 70)),
+                                        finish_reason: if turn == 1 {
+                                            "tool_calls".into()
+                                        } else {
+                                            "stop".into()
+                                        },
+                                        prompt_tokens: 60,
+                                        reused_tokens: 60,
+                                        output_tokens: 10,
+                                        ttft_ms: 1,
+                                        elapsed_ms: 1,
+                                    },
+                                )),
+                            }))
+                            .await;
+                    }
+                    Action::FailRound2 => {
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 1,
+                                event: Some(session_server_event::Event::Error(
+                                    crate::proto::SessionError {
+                                        code: "internal".into(),
+                                        message: "simulated worker round 2 failure".into(),
+                                    },
+                                )),
+                            }))
+                            .await;
+                    }
+                    Action::OkFinish(cid) => {
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 1,
+                                event: Some(session_server_event::Event::Started(TurnStarted {
+                                    turn_id: "w-ok-2".into(),
+                                    prompt_tokens: 95,
+                                    reused_tokens: 95,
+                                    speculative_grammar_active: true,
+                                    parent_prefix_tokens: 95,
+                                })),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 2,
+                                event: Some(session_server_event::Event::ToolCallDelta(
+                                    ToolCallDelta {
+                                        call_index: 0,
+                                        id: "fin-1".into(),
+                                        name: "finish".into(),
+                                        arguments_delta: String::new(),
+                                        completed: true,
+                                        arguments_json: r#"{"success":true,"summary":"ok","pins":[]}"#
+                                            .into(),
+                                    },
+                                )),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 3,
+                                event: Some(session_server_event::Event::Completed(
+                                    TurnCompleted {
+                                        continuation: Some(cont_info(&cid, &parent, 105)),
+                                        finish_reason: "tool_calls".into(),
+                                        prompt_tokens: 95,
+                                        reused_tokens: 95,
+                                        output_tokens: 10,
+                                        ttft_ms: 1,
+                                        elapsed_ms: 1,
+                                    },
+                                )),
+                            }))
+                            .await;
+                    }
+                    Action::OkShell(cid) => {
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 1,
+                                event: Some(session_server_event::Event::Started(TurnStarted {
+                                    turn_id: "w-ok-1".into(),
+                                    prompt_tokens: 80,
+                                    reused_tokens: 70,
+                                    speculative_grammar_active: true,
+                                    parent_prefix_tokens: 70,
+                                })),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 2,
+                                event: Some(session_server_event::Event::ToolCallDelta(
+                                    ToolCallDelta {
+                                        call_index: 0,
+                                        id: "sh-1".into(),
+                                        name: "shell".into(),
+                                        arguments_delta: String::new(),
+                                        completed: true,
+                                        arguments_json: r#"{"command":"echo ok"}"#.into(),
+                                    },
+                                )),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 3,
+                                event: Some(session_server_event::Event::Completed(
+                                    TurnCompleted {
+                                        continuation: Some(cont_info(&cid, &parent, 85)),
+                                        finish_reason: "tool_calls".into(),
+                                        prompt_tokens: 80,
+                                        reused_tokens: 70,
+                                        output_tokens: 5,
+                                        ttft_ms: 1,
+                                        elapsed_ms: 1,
+                                    },
+                                )),
+                            }))
+                            .await;
+                    }
+                    Action::FailRound1(cid) => {
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 1,
+                                event: Some(session_server_event::Event::Started(TurnStarted {
+                                    turn_id: "w-fail-1".into(),
+                                    prompt_tokens: 80,
+                                    reused_tokens: 70,
+                                    speculative_grammar_active: true,
+                                    parent_prefix_tokens: 70,
+                                })),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 2,
+                                event: Some(session_server_event::Event::ToolCallDelta(
+                                    ToolCallDelta {
+                                        call_index: 0,
+                                        id: "rd-1".into(),
+                                        name: "read".into(),
+                                        arguments_delta: String::new(),
+                                        completed: true,
+                                        arguments_json: r#"{"path":"hello.txt"}"#.into(),
+                                    },
+                                )),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Ok(SessionServerEvent {
+                                sequence: 3,
+                                event: Some(session_server_event::Event::Completed(
+                                    TurnCompleted {
+                                        continuation: Some(cont_info(&cid, &parent, 85)),
+                                        finish_reason: "tool_calls".into(),
+                                        prompt_tokens: 80,
+                                        reused_tokens: 70,
+                                        output_tokens: 5,
+                                        ttft_ms: 1,
+                                        elapsed_ms: 1,
+                                    },
+                                )),
+                            }))
+                            .await;
+                    }
+                }
+            });
+
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_turns: 0,
+        worker_start_ephemeral: Vec::new(),
+        trunk_start_ephemeral: Vec::new(),
+        append_ephemeral: Vec::new(),
+        deletes: Vec::new(),
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("hello.txt"), "hello\n").unwrap();
+
+    let mut cfg = HarnessConfig::new(repo);
+    cfg.allow_unsafe = true;
+    cfg.session_store_dir = Some(tmp.path().join("sessions"));
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let res = session
+        .run_turn("check repo", AnswerFormat::None, cancel_rx, &mut |_| {}, &AutoAllowApproval)
+        .await
+        .unwrap();
+    assert_eq!(res.text, "Done.");
+
+    let st = state.lock().unwrap();
+    assert!(
+        !st.trunk_start_ephemeral.is_empty() && st.trunk_start_ephemeral.iter().all(|&e| !e),
+        "trunk turns must not set ephemeral_prefix_cache: {:?}",
+        st.trunk_start_ephemeral
+    );
+    assert!(
+        st.worker_start_ephemeral.len() >= 4 && st.worker_start_ephemeral.iter().all(|&e| e),
+        "all worker turns must set ephemeral_prefix_cache: {:?}",
+        st.worker_start_ephemeral
+    );
+    assert!(
+        !st.append_ephemeral.is_empty() && st.append_ephemeral.iter().all(|&e| e),
+        "worker Append calls must set ephemeral_prefix_cache: {:?}",
+        st.append_ephemeral
+    );
+
+    // Intermediate worker advances delete without VRAM eviction.
+    assert!(
+        st.deletes
+            .iter()
+            .any(|(id, evict, _)| id.starts_with("w-ok-1") && !*evict),
+        "intermediate worker advance must keep VRAM live: {:?}",
+        st.deletes
+    );
+    assert!(
+        st.deletes
+            .iter()
+            .any(|(id, evict, _)| id.starts_with("w-app-") && !*evict),
+        "Append->next-round advance must keep VRAM live: {:?}",
+        st.deletes
+    );
+    // Final worker exits (both normal finish and error) evict VRAM up to the trunk parent.
+    assert!(
+        st.deletes.iter().any(|(id, evict, stop)| {
+            id.starts_with("w-ok-final-") && *evict && stop.starts_with("trunk-")
+        }),
+        "successful worker exit must evict VRAM up to trunk continuation: {:?}",
+        st.deletes
+    );
+    assert!(
+        st.deletes.iter().any(|(id, evict, stop)| {
+            id.starts_with("w-fail-") && *evict && stop.starts_with("trunk-")
+        }),
+        "failed worker exit must evict VRAM up to trunk continuation: {:?}",
+        st.deletes
+    );
     drop(st);
 
     server_task.abort();

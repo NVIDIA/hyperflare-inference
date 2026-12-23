@@ -3396,6 +3396,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             thinking_token_budget: None,
             require_exact_prefix,
             reasoning_effort: self.config.reasoning_effort.clone(),
+            ephemeral_prefix_cache: false,
         };
         tx.send(SessionClientEvent {
             event: Some(session_client_event::Event::Start(start)),
@@ -4690,6 +4691,7 @@ async fn run_single_worker(
                         tools: Vec::new(),
                         core_parameters: BTreeMap::new().into_iter().collect(),
                         cache_salt: String::new(),
+                        ephemeral_prefix_cache: true,
                     };
                     let _ = req_tx
                         .send(AppendRequest {
@@ -4829,7 +4831,12 @@ async fn run_single_worker(
                     current_cont_id = info.continuation_id;
                     current_cont_is_append = true;
                     used_appended = true;
-                } else if ctx.client.delete_continuation(info.continuation_id).await.is_ok() {
+                } else if ctx
+                    .client
+                    .delete_continuation_evicting(info.continuation_id, current_cont_id.clone())
+                    .await
+                    .is_ok()
+                {
                     deleted_continuations += 1;
                 }
             }
@@ -4966,6 +4973,7 @@ async fn stream_worker_turn(
         thinking_token_budget: None,
         require_exact_prefix,
         reasoning_effort,
+        ephemeral_prefix_cache: true,
     };
     tx.send(SessionClientEvent {
         event: Some(session_client_event::Event::Start(start)),
@@ -5184,7 +5192,10 @@ async fn delete_active_worker_continuation(
 ) -> usize {
     if let Some(old) = active_worker_cont.take()
         && old != parent_id
-        && client.delete_continuation(old).await.is_ok()
+        && client
+            .delete_continuation_evicting(old, parent_id.to_owned())
+            .await
+            .is_ok()
     {
         *deleted_count += 1;
     }

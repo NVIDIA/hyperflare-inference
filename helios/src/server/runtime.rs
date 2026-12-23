@@ -1343,6 +1343,11 @@ pub struct WakeReport {
 
 enum AdminCommand {
     CacheReset(mpsc::SyncSender<Result<crate::execution::CacheResetReport>>),
+    EvictPrefixBranch {
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+        reply: Option<mpsc::SyncSender<Result<crate::execution::CacheResetReport>>>,
+    },
     Sleep {
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
@@ -2521,6 +2526,34 @@ impl ModelRuntime {
     pub fn reset_cache(&self) -> Result<crate::execution::CacheResetReport> {
         self.admin_request(AdminCommand::CacheReset)
     }
+    /// Eagerly evict unpinned GPU prefix-cache checkpoints along the branch(es) matching
+    /// `histories` strictly beyond `retain_up_to_tokens` and notify any attached host store.
+    pub fn evict_prefix_branch(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) -> Result<crate::execution::CacheResetReport> {
+        self.admin_request(|reply| AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: Some(reply),
+        })
+    }
+    /// Fire-and-forget variant of [`Self::evict_prefix_branch`] used by abort/cancel cleanup paths.
+    pub fn evict_prefix_branch_detached(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) {
+        if !self.healthy() || histories.is_empty() {
+            return;
+        }
+        let _ = self.admin_tx.send(AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: None,
+        });
+    }
     /// Drain native execution and Selene transfers, evict GPU KV, and release VMM physical backing.
     pub fn sleep(
         &self,
@@ -3455,6 +3488,36 @@ impl<'a> Worker<'a> {
                 self.flush_store_evictions();
                 self.update_metrics();
                 let _ = reply.send(result);
+                Ok(())
+            }
+            AdminCommand::EvictPrefixBranch {
+                histories,
+                retain_up_to_tokens,
+                reply,
+            } => {
+                if self.sleeping_level().is_some() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                    }
+                    return Ok(());
+                }
+                // Reap any recently dropped cancellation flags so cancelled branch
+                // requests unpin their checkpoints before branch eviction runs.
+                if self.drain_and_reap()?.is_break() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                    }
+                    return Ok(());
+                }
+                let _ = self.poll_kv_migration(executor)?;
+                let result = self
+                    .scheduler
+                    .evict_prefix_branch(&histories, retain_up_to_tokens);
+                self.flush_store_evictions();
+                self.update_metrics();
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
                 Ok(())
             }
             AdminCommand::Sleep {

@@ -715,13 +715,33 @@ impl FlareClient {
         Ok(client.get_continuation(req).await?.into_inner())
     }
 
-    /// Calls `ContinuationService/DeleteContinuation`.
+    /// Calls `ContinuationService/DeleteContinuation` without evicting GPU KV checkpoints.
     pub async fn delete_continuation(
         &self,
         continuation_id: String,
     ) -> Result<DeleteContinuationResponse, ClientError> {
         let mut client = self.grpc.clone();
-        let req = self.auth_request(DeleteContinuationRequest { continuation_id })?;
+        let req = self.auth_request(DeleteContinuationRequest {
+            continuation_id,
+            evict_prefix_cache: false,
+            evict_stop_continuation_id: String::new(),
+        })?;
+        Ok(client.delete_continuation(req).await?.into_inner())
+    }
+
+    /// Calls `ContinuationService/DeleteContinuation` and eagerly evicts unpinned GPU
+    /// prefix-cache checkpoints along the branch strictly beyond `stop_continuation_id`.
+    pub async fn delete_continuation_evicting(
+        &self,
+        continuation_id: String,
+        stop_continuation_id: String,
+    ) -> Result<DeleteContinuationResponse, ClientError> {
+        let mut client = self.grpc.clone();
+        let req = self.auth_request(DeleteContinuationRequest {
+            continuation_id,
+            evict_prefix_cache: true,
+            evict_stop_continuation_id: stop_continuation_id,
+        })?;
         Ok(client.delete_continuation(req).await?.into_inner())
     }
 

@@ -83,6 +83,7 @@ impl Fixture {
                                 snapshot_backing_pages: node.snapshot_backing_pages,
                                 host_restore_ns: node.host_restore_ns,
                                 clock_base_l: node.clock_base_l,
+                                offloadable: node.offloadable,
                             },
                         )
                     })
@@ -717,4 +718,199 @@ fn reclaimable_projection_matches_eviction_with_pins() {
     }
     assert!(cases >= 30);
     println!("CACHE_RECLAIMABLE_CASES {cases}");
+}
+
+#[test]
+fn evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins_and_inflation() {
+    let make_history = |tokens: &[u32]| {
+        let mut history = PrefixHistory::new([7; 32]);
+        history.append(tokens, &[]).unwrap();
+        history
+    };
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 64).unwrap();
+    let trunk_tokens: Vec<u32> = (0..64).collect();
+    let trunk_history = make_history(&trunk_tokens);
+    let trunk_id = cache
+        .publish_with_retention(
+            &trunk_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(1),
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+
+    // Sibling branch off trunk (e.g., advancing trunk or another active worker).
+    let mut sibling_tokens = trunk_tokens.clone();
+    sibling_tokens.extend(1000..1064);
+    let sibling_history = make_history(&sibling_tokens);
+    let sibling_id = cache
+        .publish_with_retention(
+            &sibling_history,
+            &Publication {
+                parent: Some(trunk_id),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(1)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(2),
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            2,
+        )
+        .unwrap()
+        .id();
+
+    // Ephemeral branch off trunk: root -> mid -> leaf, plus an Append-style side leaf off mid.
+    let mut branch_tokens = trunk_tokens.clone();
+    branch_tokens.extend(2000..2192);
+    let branch_history = make_history(&branch_tokens);
+    let b_root = cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: Some(trunk_id),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(3),
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            3,
+        )
+        .unwrap()
+        .id();
+    let b_mid = cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: Some(b_root),
+                consumed_tokens: 192,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(4),
+                    consumed_tokens: 192,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Message,
+            4,
+        )
+        .unwrap()
+        .id();
+    let b_leaf = cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: Some(b_mid),
+                consumed_tokens: 256,
+                tail_pages: vec![PageId(4)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(5),
+                    consumed_tokens: 256,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            5,
+        )
+        .unwrap()
+        .id();
+    let mut side_tokens = branch_tokens[..192].to_vec();
+    side_tokens.extend(3000..3064);
+    let side_history = make_history(&side_tokens);
+    let b_side = cache
+        .publish_with_retention(
+            &side_history,
+            &Publication {
+                parent: Some(b_mid),
+                consumed_tokens: 256,
+                tail_pages: vec![PageId(5)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(6),
+                    consumed_tokens: 256,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            6,
+        )
+        .unwrap()
+        .id();
+
+    // Trunk now has 2 children (sibling + b_root), blocking single-child compaction.
+    assert_eq!(cache.checkpoint(trunk_id).unwrap().child_count(), 2);
+    assert_eq!(cache.checkpoint(trunk_id).unwrap().only_child(), None);
+
+    // Pinning b_leaf protects b_leaf -> b_mid -> b_root, and passing only branch_history
+    // must NOT touch the live sibling branch b_side sharing b_mid.
+    cache.pin(b_leaf).unwrap();
+    let inflation_before = cache.inflation_l;
+    let partial = cache.evict_branch(&[branch_history.clone()], 64).unwrap();
+    assert_eq!(partial.retired.len(), 0);
+    assert_eq!(cache.inflation_l, inflation_before);
+    assert!(cache.checkpoint(b_leaf).is_ok());
+    assert!(cache.checkpoint(b_mid).is_ok());
+    assert!(cache.checkpoint(b_root).is_ok());
+    assert!(cache.checkpoint(b_side).is_ok());
+
+    // Record an in-flight GPU use on b_leaf (fence 2) before unpinning so retirement stays fenced.
+    // Evicting branch_history retires only b_leaf while preserving shared b_mid/b_root for b_side.
+    cache.mark_used(b_leaf, Fence(2)).unwrap();
+    cache.unpin(b_leaf).unwrap();
+    let branch_only = cache.evict_branch(&[branch_history.clone()], 64).unwrap();
+    assert_eq!(branch_only.retired.len(), 1);
+    assert_eq!(branch_only.retired[0].checkpoint, b_leaf);
+    assert_eq!(branch_only.pages_scheduled, 1);
+    assert_eq!(cache.inflation_l, inflation_before);
+    assert!(cache.checkpoint(b_leaf).is_err());
+    assert!(cache.checkpoint(b_side).is_ok());
+    assert!(cache.checkpoint(b_mid).is_ok());
+    assert!(cache.checkpoint(b_root).is_ok());
+
+    // Once b_side also finishes, evicting side_history reclaims b_side -> b_mid -> b_root
+    // and restores trunk.only_child back to sibling_id.
+    let rest = cache.evict_branch(&[side_history], 64).unwrap();
+    assert_eq!(rest.retired.len(), 3);
+    assert_eq!(rest.pages_scheduled, 3);
+    assert_eq!(cache.inflation_l, inflation_before);
+
+    // Branch nodes are gone, trunk and sibling survive, and trunk.only_child is restored.
+    assert!(cache.checkpoint(b_root).is_err());
+    assert!(cache.checkpoint(b_mid).is_err());
+    assert!(cache.checkpoint(b_leaf).is_err());
+    assert!(cache.checkpoint(b_side).is_err());
+    assert!(cache.checkpoint(trunk_id).is_ok());
+    assert!(cache.checkpoint(sibling_id).is_ok());
+    assert_eq!(cache.checkpoint(trunk_id).unwrap().child_count(), 1);
+    assert_eq!(
+        cache.checkpoint(trunk_id).unwrap().only_child(),
+        Some(sibling_id)
+    );
+
+    // Fenced pages on b_leaf's ancestor chain (PageId(2..=4)) do not reclaim until fence 2
+    // completes, while b_side (PageId(5), outside b_leaf's chain) reclaims at fence 1.
+    let before_fence = cache.advance_completed(Fence(1)).unwrap();
+    assert!(!before_fence.reusable.pages.contains(&PageId(2)));
+    assert!(!before_fence.reusable.pages.contains(&PageId(3)));
+    assert!(!before_fence.reusable.pages.contains(&PageId(4)));
+    assert!(before_fence.reusable.pages.contains(&PageId(5)));
+    let after_fence = cache.advance_completed(Fence(2)).unwrap();
+    assert!(after_fence.reusable.pages.contains(&PageId(2)));
+    assert!(after_fence.reusable.pages.contains(&PageId(3)));
+    assert!(after_fence.reusable.pages.contains(&PageId(4)));
 }

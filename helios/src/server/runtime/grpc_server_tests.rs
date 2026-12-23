@@ -176,6 +176,29 @@ async fn spawn_grpc_http_server(
 }
 
 async fn spawn_grpc_http_server_from(
+    fixture: Fixture,
+    api_key: Option<String>,
+    served_names: Vec<String>,
+    has_grammar_delivery: bool,
+    reasoning_effort: Option<crate::model::contract::EnumValues>,
+) -> (
+    SocketAddr,
+    Arc<Frontend>,
+    mpsc::Receiver<WorkerMessage>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (addr, frontend, receiver, _admin_rx, server_task) = spawn_grpc_http_server_with_admin(
+        fixture,
+        api_key,
+        served_names,
+        has_grammar_delivery,
+        reasoning_effort,
+    )
+    .await;
+    (addr, frontend, receiver, server_task)
+}
+
+async fn spawn_grpc_http_server_with_admin(
     mut fixture: Fixture,
     api_key: Option<String>,
     served_names: Vec<String>,
@@ -185,6 +208,7 @@ async fn spawn_grpc_http_server_from(
     SocketAddr,
     Arc<Frontend>,
     mpsc::Receiver<WorkerMessage>,
+    mpsc::Receiver<AdminCommand>,
     tokio::task::JoinHandle<()>,
 ) {
     let vocabulary = fixture.frontend.tokenizer().get_vocab_size(true);
@@ -204,7 +228,7 @@ async fn spawn_grpc_http_server_from(
     )
     .unwrap();
     let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(16);
-    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(16);
     let model = Arc::new(ModelRuntime {
         sender,
         admin_tx,
@@ -283,7 +307,7 @@ async fn spawn_grpc_http_server_from(
     let server_task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (addr, frontend, receiver, server_task)
+    (addr, frontend, receiver, admin_rx, server_task)
 }
 
 async fn http_get_json(addr: SocketAddr, uri: &str, bearer: Option<&str>) -> (StatusCode, Value) {
@@ -523,6 +547,7 @@ async fn single_port_http_and_grpc_capabilities_continuations_append_and_session
                 tools: Vec::new(),
                 core_parameters: HashMap::new(),
                 cache_salt: String::new(),
+                ephemeral_prefix_cache: false,
             })),
         },
         AppendRequest {
@@ -583,6 +608,7 @@ async fn single_port_http_and_grpc_capabilities_continuations_append_and_session
             thinking_token_budget: None,
             require_exact_prefix: false,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -648,6 +674,7 @@ async fn single_port_http_and_grpc_capabilities_continuations_append_and_session
             thinking_token_budget: None,
             require_exact_prefix: false,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -677,6 +704,7 @@ async fn single_port_http_and_grpc_capabilities_continuations_append_and_session
     let del = client
         .delete_continuation(DeleteContinuationRequest {
             continuation_id: created.continuation_id.clone(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1099,6 +1127,7 @@ async fn append_inherits_non_default_reasoning_effort_preserving_require_exact_p
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: Some("low".into()),
+            ephemeral_prefix_cache: false,
         },
     )
     .await;
@@ -1115,6 +1144,7 @@ async fn append_inherits_non_default_reasoning_effort_preserving_require_exact_p
                 tools: Vec::new(),
                 core_parameters: HashMap::new(),
                 cache_salt: String::new(),
+                ephemeral_prefix_cache: false,
             })),
         },
         AppendRequest {
@@ -1145,6 +1175,7 @@ async fn append_inherits_non_default_reasoning_effort_preserving_require_exact_p
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: Some("low".into()),
+            ephemeral_prefix_cache: false,
         },
     )
     .await;
@@ -1207,6 +1238,7 @@ async fn session_turn_rejects_reasoning_effort_outside_the_declared_vocabulary()
             thinking_token_budget: None,
             require_exact_prefix: false,
             reasoning_effort: Some("turbo".into()),
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -1496,6 +1528,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -1555,6 +1588,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -1623,6 +1657,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -1667,6 +1702,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             thinking_token_budget: None,
             require_exact_prefix: false,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -1701,6 +1737,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -1720,6 +1757,7 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
     let _ = server_task.await;
     worker_thread.join().unwrap();
 }
+
 
 #[tokio::test]
 async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefix() {
@@ -1909,6 +1947,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         },
     )
     .await;
@@ -1949,6 +1988,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         },
     )
     .await;
@@ -1973,6 +2013,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
                 tools: Vec::new(),
                 core_parameters: HashMap::new(),
                 cache_salt: String::new(),
+                ephemeral_prefix_cache: false,
             })),
         },
         AppendRequest {
@@ -1996,6 +2037,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
     client
         .delete_continuation(DeleteContinuationRequest {
             continuation_id: fork1_cont,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2023,6 +2065,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         },
     )
     .await;
@@ -2031,12 +2074,14 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
     client
         .delete_continuation(DeleteContinuationRequest {
             continuation_id: app_cont,
+            ..Default::default()
         })
         .await
         .unwrap();
     client
         .delete_continuation(DeleteContinuationRequest {
             continuation_id: fork1_done,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2076,6 +2121,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         },
     )
     .await;
@@ -2083,6 +2129,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
     client
         .delete_continuation(DeleteContinuationRequest {
             continuation_id: fork2_done,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2128,6 +2175,7 @@ async fn grpc_parallel_forks_inherit_thinking_and_append_chains_with_exact_prefi
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         },
     )
     .await;
@@ -2270,6 +2318,7 @@ async fn grpc_cancel_turn_preserves_parent_continuation_and_allows_exact_prefix_
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -2314,6 +2363,7 @@ async fn grpc_cancel_turn_preserves_parent_continuation_and_allows_exact_prefix_
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -2337,6 +2387,7 @@ async fn grpc_cancel_turn_preserves_parent_continuation_and_allows_exact_prefix_
     let _ = server_task.await;
     worker_thread.join().unwrap();
 }
+
 
 #[tokio::test]
 async fn grpc_continue_final_message_merges_assistant_parts_and_preserves_exact_prefix() {
@@ -2468,6 +2519,7 @@ async fn grpc_continue_final_message_merges_assistant_parts_and_preserves_exact_
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -2506,6 +2558,7 @@ async fn grpc_continue_final_message_merges_assistant_parts_and_preserves_exact_
             thinking_token_budget: None,
             require_exact_prefix: true,
             reasoning_effort: None,
+            ephemeral_prefix_cache: false,
         })),
     })
     .await
@@ -2532,6 +2585,565 @@ async fn grpc_continue_final_message_merges_assistant_parts_and_preserves_exact_
 
     drop(tx);
     drop(stream);
+    drop(client);
+    worker_stop.store(true, Ordering::Release);
+    server_task.abort();
+    let _ = server_task.await;
+    worker_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn grpc_ephemeral_branch_evicts_vram_up_to_parent_on_delete_and_abort() {
+    let fixture = grpc_tool_fixture();
+    let identity = fixture.config.identity;
+    let eos = fixture.config.eos_token_ids[0];
+    let (addr, frontend, rx, admin_rx, server_task) =
+        spawn_grpc_http_server_with_admin(fixture, None, vec!["evict-test".into()], true, None)
+            .await;
+
+    let reply_tokens = frontend.encode("branch reply", false).unwrap();
+    let captured_policies = Arc::new(Mutex::new(Vec::<crate::cache::PrefixCacheWritePolicy>::new()));
+    let captured_evictions = Arc::new(Mutex::new(Vec::<(usize, u64)>::new()));
+    let worker_policies = Arc::clone(&captured_policies);
+    let worker_evictions = Arc::clone(&captured_evictions);
+    let worker_stop = Arc::new(AtomicBool::new(false));
+    let worker_stop_bg = Arc::clone(&worker_stop);
+
+    // Back the mock worker with a real PrefixCheckpointCache so we verify exact key matching,
+    // trunk preservation, sibling preservation, and abort cleanup end to end.
+    let worker_thread = std::thread::spawn(move || {
+        let mut cache = crate::cache::PrefixCheckpointCache::new(identity, 128, 128, 64).unwrap();
+        let mut next_page = 0u32;
+        let mut next_snap = 1u32;
+        let mut epoch = 1u64;
+
+        let publish_for_prompt = |cache: &mut crate::cache::PrefixCheckpointCache,
+                                  next_page: &mut u32,
+                                  next_snap: &mut u32,
+                                  epoch: &mut u64,
+                                  tokens: &[u32],
+                                  salt: Option<&str>| {
+            let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+                identity,
+                std::iter::empty::<(&str, f32)>(),
+                salt,
+            );
+            history.append(tokens, &[]).unwrap();
+            let initial_lookup = cache.lookup(&history).unwrap();
+            let consumed = tokens.len() as u64;
+            let mut parent = initial_lookup.checkpoint;
+            let mut parent_tokens = initial_lookup.consumed_tokens;
+            // Publish page-aligned checkpoints (every 64 tokens, matching RequestScheduler's
+            // chunked prefill) plus the terminal endpoint so mid-turn prefixes match realistic
+            // page boundaries.
+            let mut boundary = ((parent_tokens / 64) + 1) * 64;
+            while boundary <= consumed {
+                let tail_pages = vec![crate::cache::PageId(*next_page)];
+                *next_page += 1;
+                let snap = crate::cache::SnapshotId(*next_snap);
+                *next_snap += 1;
+                *epoch += 1;
+                let res = cache
+                    .publish_with_retention(
+                        &history,
+                        &crate::cache::Publication {
+                            parent,
+                            consumed_tokens: boundary,
+                            tail_pages,
+                            snapshot: crate::cache::StateSnapshot {
+                                id: snap,
+                                consumed_tokens: boundary,
+                            },
+                            ready_after: crate::cache::Fence(0),
+                        },
+                        crate::cache::RetentionRole::Anchor,
+                        *epoch,
+                    )
+                    .unwrap();
+                parent = Some(res.id());
+                parent_tokens = boundary;
+                boundary += 64;
+            }
+            if consumed > parent_tokens {
+                let snap = crate::cache::SnapshotId(*next_snap);
+                *next_snap += 1;
+                *epoch += 1;
+                let _ = cache
+                    .publish_with_retention(
+                        &history,
+                        &crate::cache::Publication {
+                            parent,
+                            consumed_tokens: consumed,
+                            tail_pages: Vec::new(),
+                            snapshot: crate::cache::StateSnapshot {
+                                id: snap,
+                                consumed_tokens: consumed,
+                            },
+                            ready_after: crate::cache::Fence(0),
+                        },
+                        crate::cache::RetentionRole::Endpoint,
+                        *epoch,
+                    )
+                    .unwrap();
+            }
+            initial_lookup.consumed_tokens
+        };
+
+        while !worker_stop_bg.load(Ordering::Acquire) {
+            while let Ok(cmd) = admin_rx.try_recv() {
+                if let AdminCommand::EvictPrefixBranch {
+                    histories,
+                    retain_up_to_tokens,
+                    reply,
+                } = cmd
+                {
+                    let report = cache
+                        .evict_branch(&histories, retain_up_to_tokens)
+                        .map(|ev| {
+                            let _ = cache.advance_completed(crate::cache::Fence(0));
+                            let stats = cache.stats();
+                            crate::execution::CacheResetReport {
+                                evicted_checkpoints: ev.retired.len(),
+                                evicted_pages: ev.pages_scheduled,
+                                evicted_snapshots: ev.snapshots_scheduled,
+                                remaining_checkpoints: stats.published_checkpoints
+                                    + stats.pending_checkpoints,
+                            }
+                        });
+                    if let Ok(ref rep) = report {
+                        worker_evictions
+                            .lock()
+                            .unwrap()
+                            .push((rep.evicted_checkpoints, retain_up_to_tokens));
+                    }
+                    if let Some(reply) = reply {
+                        let _ = reply.send(report);
+                    }
+                }
+            }
+            if let Ok(WorkerMessage::Text(group)) = rx.recv_timeout(Duration::from_millis(10)) {
+                for incoming in group {
+                    worker_policies
+                        .lock()
+                        .unwrap()
+                        .push(incoming.prompt.cache_write_policy);
+                    let prompt_len = incoming.prompt.tokens.len();
+                    let reused = publish_for_prompt(
+                        &mut cache,
+                        &mut next_page,
+                        &mut next_snap,
+                        &mut epoch,
+                        &incoming.prompt.tokens,
+                        incoming.prompt.cache_salt.as_deref(),
+                    );
+                    if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                        let _ = adm.send(Ok(()));
+                    }
+                    if incoming.prompt.prefill_only {
+                        let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                            prompt_tokens: prompt_len,
+                            generated_tokens: 0,
+                            reused_prompt_tokens: reused,
+                            reason: "stop",
+                            termination: crate::output::Termination::Eos,
+                            stop_sequence: None,
+                        });
+                    } else {
+                        if let Some(ft) = incoming.first_token.take() {
+                            let _ = ft.send(Ok(reused));
+                        }
+                        for &tok in &reply_tokens {
+                            let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+                        }
+                        let mut full = incoming.prompt.tokens.clone();
+                        full.extend_from_slice(&reply_tokens);
+                        publish_for_prompt(
+                            &mut cache,
+                            &mut next_page,
+                            &mut next_snap,
+                            &mut epoch,
+                            &full,
+                            incoming.prompt.cache_salt.as_deref(),
+                        );
+                        let _ = incoming.events.blocking_send(GenerationEvent::Token(eos));
+                        let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                            prompt_tokens: prompt_len,
+                            generated_tokens: reply_tokens.len() as u32 + 1,
+                            reused_prompt_tokens: reused,
+                            reason: "stop",
+                            termination: crate::output::Termination::Eos,
+                            stop_sequence: None,
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ContinuationServiceClient::new(channel);
+
+    let tool_def = ToolDefinition {
+        name: "finish".into(),
+        description: "Finish".into(),
+        parameters_json: r#"{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}"#.into(),
+        strict: false,
+    };
+
+    // 1. Create trunk continuation with enough tokens to span > 1 KV page (64 tokens).
+    let trunk = client
+        .create_continuation(CreateContinuationRequest {
+            messages: vec![
+                ConversationMessage {
+                    role: Role::System as i32,
+                    parts: vec![MessagePart {
+                        part: Some(message_part::Part::Text("system ".repeat(24))),
+                    }],
+                    phase: String::new(),
+                },
+                user_msg(&"trunk context ".repeat(16)),
+            ],
+            tools: vec![tool_def],
+            core_parameters: HashMap::new(),
+            cache_salt: "evict-sess".into(),
+            prefill: true,
+            reasoning_effort: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(trunk.consumed_tokens >= 64);
+
+    // 2. Run an ephemeral worker turn + streaming Append off the trunk.
+    let (tx1, rx1) = tokio::sync::mpsc::channel::<SessionClientEvent>(4);
+    let out1 = async_stream::stream! {
+        let mut rx = rx1;
+        while let Some(ev) = rx.recv().await { yield ev; }
+    };
+    let mut stream1 = client.session(out1).await.unwrap().into_inner();
+    tx1.send(SessionClientEvent {
+        event: Some(session_client_event::Event::Start(StartTurn {
+            parent_continuation_id: trunk.continuation_id.clone(),
+            delta_messages: vec![user_msg(&"worker-1 step ".repeat(16))],
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: false,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            continue_final_message: String::new(),
+            max_output_tokens: Some(64),
+            thinking_token_budget: None,
+            require_exact_prefix: false,
+            reasoning_effort: None,
+            ephemeral_prefix_cache: true,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut w1_id = None;
+    while let Some(msg) = stream1.message().await.unwrap() {
+        if let session_server_event::Event::Completed(done) = msg.event.unwrap() {
+            w1_id = done.continuation.map(|c| c.continuation_id);
+            break;
+        }
+    }
+    let w1_id = w1_id.expect("worker round 1 continuation");
+    drop(tx1);
+    drop(stream1);
+
+    let (atx, arx) = tokio::sync::mpsc::channel::<AppendRequest>(8);
+    let astream = async_stream::stream! {
+        let mut rx = arx;
+        while let Some(ev) = rx.recv().await { yield ev; }
+    };
+    atx.send(AppendRequest {
+        payload: Some(append_request::Payload::Header(AppendHeader {
+            parent_continuation_id: w1_id.clone(),
+            role: Role::Tool as i32,
+            tool_call_id: "c1".into(),
+            tool_name: "shell".into(),
+            is_error: false,
+            tools: Vec::new(),
+            core_parameters: HashMap::new(),
+            cache_salt: String::new(),
+            ephemeral_prefix_cache: true,
+        })),
+    })
+    .await
+    .unwrap();
+    atx.send(AppendRequest {
+        payload: Some(append_request::Payload::Chunk(AppendChunk {
+            text: "chunk-one ".repeat(16),
+            flush_prefill: true,
+        })),
+    })
+    .await
+    .unwrap();
+    atx.send(AppendRequest {
+        payload: Some(append_request::Payload::Chunk(AppendChunk {
+            text: "chunk-two ".repeat(16),
+            flush_prefill: true,
+        })),
+    })
+    .await
+    .unwrap();
+    drop(atx);
+    let w2_id = client
+        .append(astream)
+        .await
+        .unwrap()
+        .into_inner()
+        .continuation
+        .unwrap()
+        .continuation_id;
+
+    // Advancing W1 -> W2 deletes W1 without evicting VRAM.
+    let adv_del = client
+        .delete_continuation(DeleteContinuationRequest {
+            continuation_id: w1_id,
+            evict_prefix_cache: false,
+            evict_stop_continuation_id: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(adv_del.deleted);
+    assert_eq!(adv_del.evicted_checkpoints, 0);
+
+    // 3. Create a sibling branch off the trunk so we verify siblings stay intact.
+    let (tx_sib, rx_sib) = tokio::sync::mpsc::channel::<SessionClientEvent>(4);
+    let out_sib = async_stream::stream! {
+        let mut rx = rx_sib;
+        while let Some(ev) = rx.recv().await { yield ev; }
+    };
+    let mut stream_sib = client.session(out_sib).await.unwrap().into_inner();
+    tx_sib
+        .send(SessionClientEvent {
+            event: Some(session_client_event::Event::Start(StartTurn {
+                parent_continuation_id: trunk.continuation_id.clone(),
+                delta_messages: vec![user_msg(&"sibling-2 step ".repeat(16))],
+                tools: Vec::new(),
+                tool_choice: None,
+                parallel_tool_calls: false,
+                answer_constraint: None,
+                sampling: None,
+                core_parameters: HashMap::new(),
+                cache_salt: String::new(),
+                continue_final_message: String::new(),
+                max_output_tokens: Some(64),
+                thinking_token_budget: None,
+                require_exact_prefix: false,
+                reasoning_effort: None,
+                ephemeral_prefix_cache: true,
+            })),
+        })
+        .await
+        .unwrap();
+    let mut sib_id = None;
+    while let Some(msg) = stream_sib.message().await.unwrap() {
+        if let session_server_event::Event::Completed(done) = msg.event.unwrap() {
+            sib_id = done.continuation.map(|c| c.continuation_id);
+            break;
+        }
+    }
+    let sib_id = sib_id.expect("sibling continuation");
+    drop(tx_sib);
+    drop(stream_sib);
+
+    // 4. Delete worker 1's leaf with evict_prefix_cache=true stopping at trunk:
+    //    must evict worker 1's entire subtree (including Append side-leaves) while
+    //    leaving trunk and sibling intact.
+    let fin_del = client
+        .delete_continuation(DeleteContinuationRequest {
+            continuation_id: w2_id,
+            evict_prefix_cache: true,
+            evict_stop_continuation_id: trunk.continuation_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(fin_del.deleted);
+    assert!(
+        fin_del.evicted_checkpoints >= 3,
+        "expected worker prompt, reply, and Append checkpoints to evict; got {}",
+        fin_del.evicted_checkpoints
+    );
+    assert!(fin_del.evicted_pages > 0);
+
+    // 5a. Probe a turn off the sibling continuation to verify sibling's checkpoints
+    //     above trunk survived worker 1's eviction, then evict the probe up to sibling.
+    let (tx_probe, rx_probe) = tokio::sync::mpsc::channel::<SessionClientEvent>(4);
+    let out_probe = async_stream::stream! {
+        let mut rx = rx_probe;
+        while let Some(ev) = rx.recv().await { yield ev; }
+    };
+    let mut stream_probe = client.session(out_probe).await.unwrap().into_inner();
+    tx_probe
+        .send(SessionClientEvent {
+            event: Some(session_client_event::Event::Start(StartTurn {
+                parent_continuation_id: sib_id.clone(),
+                delta_messages: vec![user_msg(&"sibling-probe ".repeat(16))],
+                tools: Vec::new(),
+                tool_choice: None,
+                parallel_tool_calls: false,
+                answer_constraint: None,
+                sampling: None,
+                core_parameters: HashMap::new(),
+                cache_salt: String::new(),
+                continue_final_message: String::new(),
+                max_output_tokens: Some(64),
+                thinking_token_budget: None,
+                require_exact_prefix: false,
+                reasoning_effort: None,
+                ephemeral_prefix_cache: true,
+            })),
+        })
+        .await
+        .unwrap();
+    let mut probe_reused = 0u64;
+    let mut probe_id = None;
+    while let Some(msg) = stream_probe.message().await.unwrap() {
+        match msg.event.unwrap() {
+            session_server_event::Event::Started(started) => probe_reused = started.reused_tokens,
+            session_server_event::Event::Completed(done) => {
+                probe_id = done.continuation.map(|c| c.continuation_id);
+                break;
+            }
+            session_server_event::Event::Error(err) => {
+                panic!("sibling probe failed unexpectedly: {err:?}")
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        probe_reused > trunk.consumed_tokens,
+        "sibling prefix ({probe_reused}) must remain cached above trunk ({})",
+        trunk.consumed_tokens
+    );
+    drop(tx_probe);
+    drop(stream_probe);
+    let probe_del = client
+        .delete_continuation(DeleteContinuationRequest {
+            continuation_id: probe_id.expect("probe continuation"),
+            evict_prefix_cache: true,
+            evict_stop_continuation_id: sib_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(probe_del.deleted);
+    assert!(probe_del.evicted_checkpoints >= 1);
+
+    // 5b. Run a failed ephemeral turn (TOOL_CHOICE_REQUIRED unsatisfied) off sibling:
+    //     BranchAbortCleanup must automatically evict its newly published checkpoints.
+    let evictions_before_abort = captured_evictions.lock().unwrap().len();
+    let (tx_fail, rx_fail) = tokio::sync::mpsc::channel::<SessionClientEvent>(4);
+    let out_fail = async_stream::stream! {
+        let mut rx = rx_fail;
+        while let Some(ev) = rx.recv().await { yield ev; }
+    };
+    let mut stream_fail = client.session(out_fail).await.unwrap().into_inner();
+    tx_fail
+        .send(SessionClientEvent {
+            event: Some(session_client_event::Event::Start(StartTurn {
+                parent_continuation_id: sib_id.clone(),
+                delta_messages: vec![user_msg(&"abort-round ".repeat(16))],
+                tools: Vec::new(),
+                tool_choice: Some(ToolChoice {
+                    mode: ToolChoiceMode::ToolChoiceRequired as i32,
+                    named_tool: String::new(),
+                    allowed_tools: Vec::new(),
+                    require_tool_call: false,
+                }),
+                parallel_tool_calls: false,
+                answer_constraint: None,
+                sampling: None,
+                core_parameters: HashMap::new(),
+                cache_salt: String::new(),
+                continue_final_message: String::new(),
+                max_output_tokens: Some(64),
+                thinking_token_budget: None,
+                require_exact_prefix: false,
+                reasoning_effort: None,
+                ephemeral_prefix_cache: true,
+            })),
+        })
+        .await
+        .unwrap();
+    let mut saw_started = false;
+    let mut fail_error = None;
+    while let Some(msg) = stream_fail.message().await.unwrap() {
+        match msg.event.unwrap() {
+            session_server_event::Event::Started(_) => {
+                saw_started = true;
+            }
+            session_server_event::Event::Error(err) => {
+                fail_error = Some(err);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let fail_error = fail_error.expect("unsatisfied TOOL_CHOICE_REQUIRED must error");
+    assert!(
+        saw_started,
+        "expected Started before post-generation TOOL_CHOICE_REQUIRED error, got early error: {fail_error:?}"
+    );
+    drop(tx_fail);
+    drop(stream_fail);
+
+    // Wait briefly for the detached BranchAbortCleanup eviction to execute on the worker thread.
+    let mut saw_abort_eviction = false;
+    for _ in 0..40 {
+        if captured_evictions.lock().unwrap().len() > evictions_before_abort {
+            saw_abort_eviction = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        saw_abort_eviction,
+        "aborted ephemeral turn must trigger BranchAbortCleanup eviction"
+    );
+    assert!(
+        captured_evictions
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|&(evicted, _)| evicted >= 1),
+        "aborted ephemeral turn must evict its newly published checkpoints"
+    );
+
+    // 6. Fail-safe: missing evict_stop_continuation_id deletes the record without evicting VRAM.
+    let missing_stop = client
+        .delete_continuation(DeleteContinuationRequest {
+            continuation_id: sib_id,
+            evict_prefix_cache: true,
+            evict_stop_continuation_id: "cont-missing-stop".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(missing_stop.deleted);
+    assert_eq!(missing_stop.evicted_checkpoints, 0);
+
+    // Verify trunk used Default policy while ephemeral turns/Appends used GpuOnly.
+    let policies = captured_policies.lock().unwrap();
+    assert_eq!(policies[0], crate::cache::PrefixCacheWritePolicy::Default);
+    assert!(
+        policies[1..]
+            .iter()
+            .all(|&p| p == crate::cache::PrefixCacheWritePolicy::GpuOnly),
+        "ephemeral worker turns and appends must use GpuOnly policy: {policies:?}"
+    );
+    drop(policies);
+
     drop(client);
     worker_stop.store(true, Ordering::Release);
     server_task.abort();

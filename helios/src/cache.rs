@@ -75,7 +75,7 @@ const REUSE_PRIORITY_MULTIPLIER: u128 = 4;
 pub(crate) const FALLBACK_NS_PER_TOKEN: u64 = 125_000;
 
 /// Per-request prefix-cache write ceiling derived from HTTP `Cache-Control`
-/// request directives (RFC 9111 `no-store`).
+/// request directives (RFC 9111 `no-store`) or continuation ephemerality.
 ///
 /// Ordered from least restrictive (`Default`) to most restrictive (`NoStore`)
 /// so combining directives selects the strictest policy via `Ord::max`.
@@ -84,6 +84,9 @@ pub enum PrefixCacheWritePolicy {
     /// Publish GPU checkpoints and offer them to any attached host store.
     #[default]
     Default,
+    /// Publish GPU checkpoints for in-VRAM reuse without offering them to any
+    /// attached host/disk/pool store; existing GPU and host prefixes remain readable.
+    GpuOnly,
     /// Do not publish new GPU checkpoints, initiate host/pool inbound restores,
     /// mutate shared checkpoint retention roles, or emit host-offload offers
     /// for this request; existing GPU VRAM prefixes remain readable.
@@ -95,6 +98,12 @@ impl PrefixCacheWritePolicy {
     /// restore inbound host/pool checkpoints into GPU VRAM.
     pub fn allows_gpu_checkpoints(self) -> bool {
         !matches!(self, Self::NoStore)
+    }
+
+    /// Whether a request with this policy may offer checkpoints or reuse
+    /// notifications to an attached host/disk/pool store.
+    pub fn allows_host_offload(self) -> bool {
+        matches!(self, Self::Default)
     }
 }
 
@@ -128,6 +137,7 @@ pub struct Checkpoint {
     snapshot_backing_pages: usize,
     host_restore_ns: Option<u64>,
     clock_base_l: u128,
+    offloadable: bool,
 }
 
 impl Checkpoint {
@@ -188,6 +198,10 @@ impl Checkpoint {
     /// Highest GPU fence that wrote or read this checkpoint's pages.
     pub(crate) fn last_write_fence(&self) -> Fence {
         self.last_use.max(self.ready_after)
+    }
+    /// Whether this checkpoint may be offered to attached host/disk/pool stores.
+    pub(crate) fn offloadable(&self) -> bool {
+        self.offloadable
     }
 }
 
@@ -557,6 +571,22 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
+    /// Configures whether a checkpoint may be offered to attached host stores.
+    /// Existing checkpoints promote from `false` to `true`, never demoting an
+    /// already-offloadable shared prefix back to GPU-only.
+    pub(crate) fn set_offloadable(&mut self, id: CheckpointId, offloadable: bool) -> Result<()> {
+        self.checkpoint(id)?;
+        let node = self.nodes.get_mut(&id).unwrap();
+        node.offloadable = offloadable;
+        Ok(())
+    }
+
+    pub(crate) fn mark_offloadable(&mut self, id: CheckpointId) -> Result<()> {
+        self.checkpoint(id)?;
+        self.nodes.get_mut(&id).unwrap().offloadable = true;
+        Ok(())
+    }
+
     pub fn publish_with_retention(
         &mut self,
         history: &PrefixHistory,
@@ -699,6 +729,7 @@ impl PrefixCheckpointCache {
             snapshot_backing_pages: cost.snapshot_backing_pages,
             host_restore_ns: cost.host_restore_ns,
             clock_base_l: self.inflation_l,
+            offloadable: true,
         };
         self.next_id = next_id;
         self.owned_pages.extend(candidate_pages);
@@ -1038,15 +1069,28 @@ impl PrefixCheckpointCache {
         known_only_child: Option<Option<CheckpointId>>,
         freeable_snapshot_pages: Option<usize>,
     ) -> RetiredResources {
-        let leaf_priority = self
-            .nodes
-            .get(&id)
-            .filter(|node| node.ready)
-            .map(|node| self.gdsf_priority(node, false, freeable_snapshot_pages))
-            .unwrap_or(0);
+        self.retire_leaf_inner(id, known_only_child, freeable_snapshot_pages, true)
+    }
+
+    fn retire_leaf_inner(
+        &mut self,
+        id: CheckpointId,
+        known_only_child: Option<Option<CheckpointId>>,
+        freeable_snapshot_pages: Option<usize>,
+        advance_inflation: bool,
+    ) -> RetiredResources {
+        let leaf_priority = if advance_inflation {
+            self.nodes
+                .get(&id)
+                .filter(|node| node.ready)
+                .map(|node| self.gdsf_priority(node, false, freeable_snapshot_pages))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let node = self.nodes.remove(&id).unwrap();
         self.uncount(&node);
-        if node.ready && leaf_priority > 0 {
+        if advance_inflation && node.ready && leaf_priority > 0 {
             self.inflation_l = self.inflation_l.max(leaf_priority);
         }
         self.prefixes.remove(&node.prefix);
@@ -1447,6 +1491,85 @@ impl PrefixCheckpointCache {
             report.retired.push(retired);
         }
         report
+    }
+
+    /// Retire every unpinned, ready leaf checkpoint (bottom-up) matching any
+    /// history in `histories` strictly deeper than `retain_up_to_tokens`.
+    /// Checkpoints at or below `retain_up_to_tokens`, pinned checkpoints (and
+    /// their ancestors), and sibling branches (including siblings sharing a
+    /// common intermediate prefix above `retain_up_to_tokens`) remain
+    /// untouched, GPU read retirement fences stay enforced, and GDSF
+    /// `inflation_l` is not advanced.
+    pub fn evict_branch(
+        &mut self,
+        histories: &[PrefixHistory],
+        retain_up_to_tokens: u64,
+    ) -> Result<EvictionReport> {
+        for history in histories {
+            self.history_matches(history)?;
+        }
+        let mut report = EvictionReport::default();
+        if self.nodes.is_empty() || histories.is_empty() {
+            return Ok(report);
+        }
+        let mut children: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
+        let mut in_branch: HashSet<CheckpointId> = HashSet::new();
+        for node in self.nodes.values() {
+            if let Some(parent) = node.parent {
+                children.entry(parent).or_default().push(node.id);
+            }
+            if node.prefix.consumed_tokens > retain_up_to_tokens
+                && histories
+                    .iter()
+                    .any(|history| history.key_at(node.prefix.consumed_tokens) == Some(node.prefix))
+            {
+                in_branch.insert(node.id);
+            }
+        }
+        if in_branch.is_empty() {
+            return Ok(report);
+        }
+        let mut worklist: Vec<CheckpointId> = in_branch
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.nodes
+                    .get(id)
+                    .is_some_and(|node| node.ready && node.pins == 0 && node.child_count == 0)
+            })
+            .collect();
+        while let Some(id) = worklist.pop() {
+            let Some((ready, pins, child_count, parent)) = self
+                .nodes
+                .get(&id)
+                .map(|node| (node.ready, node.pins, node.child_count, node.parent))
+            else {
+                continue;
+            };
+            if !ready || pins != 0 || child_count != 0 || !in_branch.contains(&id) {
+                continue;
+            }
+            let only_child = if let Some(parent_id) = parent {
+                let list = children.entry(parent_id).or_default();
+                if let Some(pos) = list.iter().position(|&c| c == id) {
+                    list.swap_remove(pos);
+                }
+                Some(if list.len() == 1 { Some(list[0]) } else { None })
+            } else {
+                None
+            };
+            children.remove(&id);
+            let retired = self.retire_leaf_inner(id, only_child, None, false);
+            if let Some(parent_id) = parent
+                && in_branch.contains(&parent_id)
+            {
+                worklist.push(parent_id);
+            }
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+        }
+        Ok(report)
     }
 
     /// What `evict` could retire if `pin(id)` had happened: both of its rules
