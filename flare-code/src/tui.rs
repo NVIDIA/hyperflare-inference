@@ -264,8 +264,6 @@ pub enum ToolCardState {
 pub struct ToolWorkerLane {
     pub fork_id: String,
     pub worker_index: u32,
-    /// Workspace backend label the worker runs under, from the fork's `ForkStarted` event.
-    pub backend: String,
     pub running: bool,
     /// The worker's model round is in its reasoning phase, from the fork's `WorkerThinking` events.
     pub thinking: bool,
@@ -305,8 +303,6 @@ pub struct ForkWorkerCard {
 pub struct ForkActivityItem {
     pub fork_id: String,
     pub kind: ForkKind,
-    /// Workspace backend label the fork's workers run under, from its `ForkStarted` event.
-    pub backend: String,
     pub workers: Vec<ForkWorkerCard>,
     pub running: bool,
     pub succeeded: usize,
@@ -941,7 +937,7 @@ impl TuiState {
                 fork_id,
                 kind,
                 labels,
-                backend,
+                ..
             } => {
                 if !fork_id.starts_with("btw-") {
                     self.finish_streaming_assistant();
@@ -986,7 +982,6 @@ impl TuiState {
                                 tool.worker = Some(ToolWorkerLane {
                                     fork_id: fork_id.clone(),
                                     worker_index: worker_idx as u32,
-                                    backend: backend.clone(),
                                     running: true,
                                     thinking: false,
                                     succeeded: false,
@@ -1012,7 +1007,6 @@ impl TuiState {
                 self.transcript.push(TranscriptItem::Fork(ForkActivityItem {
                     fork_id,
                     kind,
-                    backend,
                     workers,
                     running: true,
                     succeeded: 0,
@@ -3764,18 +3758,18 @@ fn thinking_indicator(spinner: &str, p: Palette) -> Span<'static> {
 }
 
 /// Status text and color for a fork: a spinner and worker count while it runs, otherwise a `✓` or
-/// `✗` with the fork's summary.
+/// `✗` with the fork's summary. Includes a leading uncolored separator space after the badge pill.
 fn fork_status(fork: &ForkActivityItem, width: usize, spinner: &str, p: Palette) -> (String, Color) {
     if fork.running {
-        (format!("{spinner} running ({} worker(s))", fork.total), p.cyan)
+        (format!(" {spinner} running ({} worker(s))", fork.total), p.cyan)
     } else if fork.succeeded > 0 {
         (
-            format!("✓ {}", clamp_display(&fork.summary, width.saturating_sub(28).max(16))),
+            format!(" ✓ {}", clamp_display(&fork.summary, width.saturating_sub(28).max(16))),
             p.green,
         )
     } else {
         (
-            format!("✗ {}", clamp_display(&fork.summary, width.saturating_sub(28).max(16))),
+            format!(" ✗ {}", clamp_display(&fork.summary, width.saturating_sub(28).max(16))),
             p.red,
         )
     }
@@ -6665,7 +6659,6 @@ mod tests {
         ForkActivityItem {
             fork_id: "fork-1".into(),
             kind,
-            backend: "overlayfs".into(),
             workers,
             running,
             succeeded: 0,
@@ -7135,9 +7128,17 @@ mod tests {
             lane_headers[1]
         );
 
-        // The indicator matches the main thread's thinking row: purple and italic.
+        // The indicator matches the main thread's thinking row: purple and italic, and the status
+        // span after the colored badge pill keeps an uncolored leading separator cell.
         let mut lines = Vec::new();
         render_fork_block(&mut lines, "  ", 100, &fork, "⠋", false, None, FLARE_DARK);
+        assert_eq!(lines[0].spans[1].style.bg, Some(FLARE_DARK.gold));
+        assert_eq!(lines[0].spans[2].style.bg, None);
+        assert!(
+            lines[0].spans[2].content.starts_with(' '),
+            "running fork status must keep an uncolored gap after the badge pill: {:?}",
+            lines[0].spans
+        );
         for line in &lines {
             for span in line
                 .spans
@@ -7149,14 +7150,37 @@ mod tests {
             }
         }
 
-        // A fork that is no longer running drops the indicator even if a lane flag lingers.
+        // A fork that is no longer running drops the indicator even if a lane flag lingers, and
+        // both succeeded and failed status spans keep the uncolored gap after the badge pill.
         fork.running = false;
         fork.succeeded = 2;
+        fork.summary = "2/2 workers passed".into();
         let finished = fork_card_rows(&fork);
         assert!(
             !finished.iter().any(|row| row.contains("Thinking…")),
             "a finished fork shows no reasoning indicator: {finished:?}"
         );
+        for (succeeded, prefix) in [(2, " ✓ "), (0, " ✗ ")] {
+            fork.succeeded = succeeded;
+            let mut status_lines = Vec::new();
+            render_fork_block(
+                &mut status_lines,
+                "  ",
+                100,
+                &fork,
+                "⠋",
+                false,
+                None,
+                FLARE_DARK,
+            );
+            assert_eq!(status_lines[0].spans[1].style.bg, Some(FLARE_DARK.gold));
+            assert_eq!(status_lines[0].spans[2].style.bg, None);
+            assert!(
+                status_lines[0].spans[2].content.starts_with(prefix),
+                "finished fork status must keep an uncolored gap after the badge pill: {:?}",
+                status_lines[0].spans
+            );
+        }
     }
 
     #[test]

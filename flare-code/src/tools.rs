@@ -3218,9 +3218,11 @@ mod tests {
         //
         // `run_pty_command` breaks out of the drain once a 25ms receive timeout elapses more than
         // 120ms after it saw the exit status, so the subshell's own writes are what hold the
-        // drain open. The test releases the subshell only after setting the interrupt, which
-        // makes `tail-after-exit` evidence that a drain loop still holding the exit status read
-        // the interrupt.
+        // drain open. The test releases the subshell only after setting the interrupt, and the
+        // subshell caps its keepalive loop and prints `tail-after-exit` only when the release file
+        // exists, so a missed drain window unblocks `reader_handle.join()` and fails the assertion
+        // promptly while `tail-after-exit` remains evidence that the active drain loop saw the
+        // interrupt.
         //
         // The parent shell is the PTY session leader, so its exit hangs up the terminal and
         // signals the subshell. The parent therefore waits for the subshell's readiness file
@@ -3252,8 +3254,8 @@ mod tests {
             "echo parent-done; ( trap '' HUP; : > '{ready_arg}'; parent=$$; \
              while kill -0 \"$parent\" 2>/dev/null; do :; done; \
              echo subshell-saw-exit; \
-             while [ ! -e '{release_arg}' ]; do echo keepalive; sleep 0.01; done; \
-             echo tail-after-exit ) & \
+             i=0; while [ ! -e '{release_arg}' ] && [ \"$i\" -lt 200 ]; do echo keepalive; sleep 0.01; i=$((i + 1)); done; \
+             if [ -e '{release_arg}' ]; then echo tail-after-exit; fi ) & \
              while [ ! -e '{ready_arg}' ]; do :; done; exit 0"
         );
         let drain_out = exec
