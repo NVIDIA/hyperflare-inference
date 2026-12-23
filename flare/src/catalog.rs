@@ -114,6 +114,9 @@ pub struct CatalogEntry {
     pub published_build: PublishedBuild,
     #[serde(skip_deserializing)]
     pub deployments: Vec<PublishedDeployment>,
+    /// A partial upload can leave one layout uncertain alongside a complete build.
+    #[serde(skip_deserializing)]
+    pub incomplete_deployment_ids: Vec<String>,
     #[serde(deserialize_with = "null_default")]
     pub revision: String,
     #[serde(deserialize_with = "null_default")]
@@ -133,7 +136,8 @@ impl CatalogEntry {
         if target.tensor_parallel == 1 && self.published_build == PublishedBuild::SingleGpu {
             return Listed;
         }
-        self.deployments
+        let evidence = self
+            .deployments
             .iter()
             .filter(|d| d.tensor_parallel == target.tensor_parallel)
             .map(|d| match d.topology {
@@ -150,7 +154,18 @@ impl CatalogEntry {
                 PublishedBuild::Unknown => Unknown,
                 PublishedBuild::SingleGpu if self.deployments.is_empty() => Unknown,
                 _ => Unavailable,
+            });
+        if evidence == Unavailable
+            && self.incomplete_deployment_ids.iter().any(|id| {
+                deployment(id, target.tensor_parallel).is_some_and(|d| {
+                    d.platform.is_none_or(|p| p == target.platform)
+                        && d.topology.is_none_or(|layout| layout == target.topology)
+                })
             })
+        {
+            return Unknown;
+        }
+        evidence
     }
 }
 
@@ -588,11 +603,7 @@ fn deployment(id: &str, width: u32) -> Option<PublishedDeployment> {
 
 /// Group graph files by deployment within the selected core directory. A
 /// pooled single-GPU deployment can share a revision with multi-GPU builds.
-fn published_build(
-    remote: &HubEntry,
-    platform: &str,
-    deployments: &mut Vec<PublishedDeployment>,
-) -> PublishedBuild {
+fn published_build(remote: &HubEntry, platform: &str, entry: &mut CatalogEntry) -> PublishedBuild {
     use PublishedBuild::*;
     if remote.siblings.is_empty() || crate::hub::validate_commit(&remote.sha).is_err() {
         return Unknown;
@@ -638,20 +649,20 @@ fn published_build(
     if ranks.is_empty() {
         return if single_gpu { SingleGpu } else { Unknown };
     }
-    let mut incomplete = false;
     for (id, (graphs, malformed)) in ranks {
         let width = graphs.len() as u32;
-        if malformed || width == 0 || !graphs.iter().copied().eq(0..width) {
-            incomplete = true;
-            continue;
-        }
-        if let Some(listed) = deployment(id, width) {
-            deployments.push(listed);
+        if !malformed
+            && width > 0
+            && graphs.iter().copied().eq(0..width)
+            && let Some(listed) = deployment(id, width)
+        {
+            entry.deployments.push(listed);
         } else {
-            incomplete = true;
+            entry.incomplete_deployment_ids.push(id.to_owned());
         }
     }
-    for d in deployments.iter().filter(|d| d.tensor_parallel == 1) {
+    let mut incomplete = !entry.incomplete_deployment_ids.is_empty();
+    for d in entry.deployments.iter().filter(|d| d.tensor_parallel == 1) {
         if d.topology.is_none() || d.platform == Some(platform) {
             return SingleGpu;
         }
@@ -723,8 +734,7 @@ fn enrich(mut item: HubEntry, lookup: Lookup<'_>, client: &MetadataClient<'_>) -
         let Some(target) = target else {
             return candidate;
         };
-        candidate.published_build =
-            published_build(&remote, target.platform, &mut candidate.deployments);
+        candidate.published_build = published_build(&remote, target.platform, &mut candidate);
         let evidence = candidate.deployment_match(target);
         if evidence == DeploymentMatch::Listed {
             return candidate;
@@ -1016,7 +1026,7 @@ mod tests {
     }
 
     fn published_build(remote: &HubEntry) -> PublishedBuild {
-        super::published_build(remote, "gb202", &mut Vec::new())
+        super::published_build(remote, "gb202", &mut CatalogEntry::default())
     }
 
     fn revision(files: &[&str]) -> HubEntry {
@@ -1042,12 +1052,12 @@ mod tests {
             let mut remote = revision(&files.iter().map(String::as_str).collect::<Vec<_>>());
             for configured in [1, 2] {
                 remote.config = json!({"flare":{"tensor_parallel":configured}});
-                let mut deployments = vec![];
+                let mut entry = CatalogEntry::default();
                 assert_eq!(
-                    super::published_build(&remote, "gb202", &mut deployments),
+                    super::published_build(&remote, "gb202", &mut entry),
                     PublishedBuild::Unknown
                 );
-                assert!(deployments.is_empty());
+                assert!(entry.deployments.is_empty());
             }
         }
     }
@@ -1064,7 +1074,7 @@ mod tests {
             "deployments/broken/rank-bad/graphs.safetensors",
         ]);
         let mut entry = CatalogEntry::default();
-        entry.published_build = super::published_build(&remote, "gb202", &mut entry.deployments);
+        entry.published_build = super::published_build(&remote, "gb202", &mut entry);
         assert_eq!(entry.deployments.len(), 1);
         assert_eq!(
             entry.deployment_match(SearchTarget::new("gb202", 2)),
@@ -1090,8 +1100,7 @@ mod tests {
                 &format!("deployments/{id}/rank-1/graphs.safetensors"),
             ]);
             let mut entry = CatalogEntry::default();
-            entry.published_build =
-                super::published_build(&remote, platform, &mut entry.deployments);
+            entry.published_build = super::published_build(&remote, platform, &mut entry);
             let target = SearchTarget::new(platform, 2);
             assert_eq!(entry.deployments[0].platform, None);
             assert_eq!(entry.deployments[0].topology, Some(expected));
@@ -1120,7 +1129,7 @@ mod tests {
         ]);
         remote.config = json!({"flare":{"tensor_parallel":4}});
         let mut entry = CatalogEntry::default();
-        entry.published_build = super::published_build(&remote, "gb202", &mut entry.deployments);
+        entry.published_build = super::published_build(&remote, "gb202", &mut entry);
         let evidence = |tensor_parallel, topology| {
             entry.deployment_match(SearchTarget {
                 platform: "gb202",
@@ -1202,6 +1211,53 @@ mod tests {
             assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
             entry
         })
+    }
+
+    #[test]
+    fn incomplete_local_upload_stays_unknown_beside_complete_builds() {
+        let local = SearchTarget::new("gb202", 2);
+        let cluster = SearchTarget {
+            topology: Topology::MultiHost,
+            ..local
+        };
+        use DeploymentMatch::{Listed, Unavailable, Unknown};
+        for (sibling, expected, local_status, cluster_status) in [
+            (
+                "gb202-tp1",
+                SearchTarget::new("gb202", 1),
+                Unknown,
+                Unavailable,
+            ),
+            ("gb202-tp2-cluster", cluster, Unknown, Listed),
+            ("gb202-tp2-pool", local, Listed, Unavailable),
+        ] {
+            let mut files = vec![
+                json!({"rfilename":"model.safetensors"}),
+                json!({"rfilename":"deployments/gb202-tp2/rank-0/graphs.safetensors"}),
+            ];
+            for rank in 0..expected.tensor_parallel {
+                files.push(json!({"rfilename":
+                    format!("deployments/{sibling}/rank-{rank}/graphs.safetensors")}));
+            }
+            let entry = fetch_test_entry(
+                Lookup::Discover(Some(local)),
+                &[
+                    (
+                        "/api/models/a/core/refs",
+                        json!({"branches":[{"name":"gb202"}]}),
+                    ),
+                    (
+                        "/api/models/a/core/revision/gb202?blobs=true",
+                        json!({"sha":"1".repeat(40), "siblings":files}),
+                    ),
+                ],
+                false,
+            );
+            assert_eq!(entry.deployments.len(), 1);
+            assert_eq!(entry.deployment_match(expected), Listed);
+            assert_eq!(entry.deployment_match(local), local_status);
+            assert_eq!(entry.deployment_match(cluster), cluster_status);
+        }
     }
 
     #[test]

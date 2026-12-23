@@ -21,7 +21,8 @@ fn target_platform(args: &ModelSearch) -> Result<Option<String>, Box<dyn std::er
         return Ok(Some(platform.clone()));
     }
     if !args.gpus.is_empty() {
-        crate::environment::visibility(&args.gpus, None)?;
+        let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        crate::environment::visibility(&args.gpus, inherited.as_deref())?;
         let probe = probe_capabilities_isolated(&[])?;
         let topology = probe
             .topology
@@ -220,12 +221,19 @@ fn render(results: &Value, mut output: Canvas) -> String {
         if model["revision"] != "" {
             details.push(format!("Revision {}", text(&model["revision"])));
         }
-        let updated = text(&model["revision_updated_at"]);
-        if !updated.is_empty() {
-            let date = match updated.split_once('T') {
-                Some((date, time)) if date.len() == 10 && time.ends_with('Z') => date,
-                _ => &updated,
-            };
+        let updated = &model["revision_updated_at"];
+        if let Some(raw) = updated.as_str().filter(|s| !s.is_empty()) {
+            let date = raw
+                .split_once('T')
+                .filter(|(date, time)| {
+                    time.ends_with('Z')
+                        && date.len() == 10
+                        && date.bytes().enumerate().all(|(i, b)| match i {
+                            4 | 7 => b == b'-',
+                            _ => b.is_ascii_digit(),
+                        })
+                })
+                .map_or_else(|| text(updated), |(date, _)| date.to_owned());
             details.push(format!("Hub updated {date}"));
         }
         if let Some(size) = model["revision_bytes"].as_u64() {
@@ -471,6 +479,19 @@ mod tests {
         assert_eq!(plain.matches("Hub updated").count(), 1);
         assert!(plain.contains("Only multi-GPU deployments listed"));
         assert!(plain.contains("Single-GPU support unknown"));
+    }
+
+    #[test]
+    fn malformed_hub_dates_keep_the_full_escaped_timestamp() {
+        let entry = CatalogEntry {
+            id: "publisher/core".into(),
+            revision_updated_at: "2026\x1bT18:06:29Z".into(),
+            ..Default::default()
+        };
+        let results = report("", None, false, &[entry]);
+        let plain = render(&results, Canvas::sized(80, false));
+        assert!(plain.contains(r"Hub updated 2026\u{1b}T18:06:29Z"));
+        assert!(!plain.contains('\x1b'));
     }
 
     #[test]

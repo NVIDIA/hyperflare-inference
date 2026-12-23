@@ -76,6 +76,18 @@ fn windows_rejects_multi_host_options_before_loading() {
 }
 
 #[test]
+fn model_search_checks_gpu_indices_against_inherited_visibility() {
+    let output = Command::new(env!("CARGO_BIN_EXE_flare"))
+        .args(["models", "search", "--gpus", "1"])
+        .env("CUDA_VISIBLE_DEVICES", "0")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("--gpus 1 is outside CUDA_VISIBLE_DEVICES=0"), "{error}");
+}
+
+#[test]
 fn help_exits_successfully_before_accessing_files() {
     for arguments in [
         vec!["--help"],
