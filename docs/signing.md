@@ -66,10 +66,18 @@ its original `config.json` on `main`. Publish signed cores on the
 to allow interactive key import. Tags affect discovery only. The verification
 key on the official source's `main` branch still governs publisher identity.
 
-Check the listing with `flare models search ORG/NAME --platform gb10 --all`,
-substituting the repository ID and target platform. The
+For tensor-parallel discovery, preserve the default deployment IDs and the
+directory layout under `deployments/<id>/rank-<n>/graphs.safetensors`.
+The CLI checks for consecutive ranks from zero through N minus one.
+For example, `gb202-tp2` identifies two local GPUs and `gb10-tp2-cluster`
+identifies two hosts. Both forms accept the exporter's `-pool` suffix.
+Custom IDs and packed files can leave the host layout unknown. A TP count
+in `config.json` alone cannot establish the layout.
+
+Check the listing with `flare models search ORG/NAME --platform gb10 --tp 2 --all`,
+substituting the repository ID, platform and rank count. The
 [search results](cli-design.md#searching-for-published-cores) include the
-reason when Flare cannot identify a single-GPU build.
+reason when Flare cannot identify a matching build.
 
 ## Create and rotate a key
 

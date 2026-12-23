@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Published Hub discovery hints; signed core inspection remains authoritative.
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,6 +37,34 @@ impl PublishedBuild {
     }
 }
 
+/// Unverified layout of one deployment on the selected platform revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Topology {
+    SingleHost,
+    MultiHost,
+}
+
+impl Topology {
+    pub fn for_search(platform: &str, tp: u32) -> Self {
+        // A DGX Station can have both GB300 and PCIe GPUs. Only the selected
+        // platform determines the search, even when both are visible.
+        if tp > 1 && matches!(platform, "ga10b" | "gb10" | "gb10b" | "gb300") {
+            Topology::MultiHost
+        } else {
+            Topology::SingleHost
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PublishedDeployment {
+    pub id: String,
+    pub tensor_parallel: u32,
+    /// Publisher-defined IDs can omit the distinction between local and cluster ranks.
+    pub topology: Option<Topology>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CatalogEntry {
@@ -60,6 +88,8 @@ pub struct CatalogEntry {
     pub hardware: String,
     #[serde(skip_deserializing)]
     pub published_build: PublishedBuild,
+    #[serde(skip_deserializing)]
+    pub deployments: Vec<PublishedDeployment>,
     #[serde(deserialize_with = "null_default")]
     pub revision: String,
     #[serde(deserialize_with = "null_default")]
@@ -71,6 +101,14 @@ pub struct CatalogEntry {
     pub revision_bytes: Option<u64>,
     #[serde(deserialize_with = "null_default")]
     pub base_model: String,
+}
+
+impl CatalogEntry {
+    pub fn lists_deployment(&self, tp: u32, topology: Topology) -> bool {
+        self.deployments
+            .iter()
+            .any(|d| d.tensor_parallel == tp && d.topology == Some(topology))
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -403,11 +441,20 @@ fn revision_inventory(item: &HubEntry) -> Option<u64> {
 }
 #[derive(Clone, Copy)]
 enum Lookup<'a> {
-    Discover(Option<&'a str>),
+    Discover(Option<&'a str>, u32),
     Recommendation(&'a str),
 }
 
-fn apply_refs(entry: &mut CatalogEntry, refs: Refs, lookup: Lookup<'_>) -> Option<(String, bool)> {
+impl<'a> Lookup<'a> {
+    fn target(self) -> (Option<&'a str>, u32) {
+        match self {
+            Self::Discover(hardware, tp) => (hardware, tp),
+            Self::Recommendation(target) => (Some(target), 1),
+        }
+    }
+}
+
+fn apply_refs(entry: &mut CatalogEntry, refs: Refs, lookup: Lookup<'_>) -> Vec<(String, bool)> {
     let branches: BTreeSet<_> = refs
         .branches
         .into_iter()
@@ -424,33 +471,46 @@ fn apply_refs(entry: &mut CatalogEntry, refs: Refs, lookup: Lookup<'_>) -> Optio
         .map(|name| name.to_ascii_uppercase())
         .collect::<Vec<_>>()
         .join(" / ");
-    let fallback = branches.first()?;
-    let hardware = match lookup {
-        Lookup::Discover(hardware) => hardware,
-        Lookup::Recommendation(target) => Some(target),
+    let mut revisions = Vec::new();
+    let Some(fallback) = branches.first() else {
+        return revisions;
     };
+    let (hardware, tp) = lookup.target();
     if let Some(target) = hardware.filter(|t| crate::hub::tp_revision_alias(t)) {
         if branches.contains(target) {
-            return Some((target.to_owned(), true));
+            revisions.push((target.to_owned(), true));
         }
-        for alias in flare_helios::runtime_core::policy::hub_revision_fallbacks(target, 1) {
-            if branches.contains(&alias) {
-                return Some((alias, true));
-            }
+        // A publisher can list TP1 on the platform branch and TP2 separately.
+        // Preserve automatic single-GPU lookup and never substitute a smaller TP.
+        let alias = format!("{target}-tp{tp}");
+        if (tp > 1 || revisions.is_empty()) && branches.contains(&alias) {
+            revisions.push((alias, true));
         }
-        entry.published_build = PublishedBuild::Unavailable(if platforms.contains(target) {
-            "No automatic download for this GPU"
-        } else {
+        if !revisions.is_empty() {
+            return revisions;
+        }
+        entry.published_build = PublishedBuild::Unavailable(if !platforms.contains(target) {
             "No build listed for this GPU"
+        } else if tp > 1 {
+            "No platform revision or exact TP revision listed"
+        } else {
+            "No automatic download for this GPU"
         });
     }
     // Another revision can supply display metadata only.
-    matches!(lookup, Lookup::Discover(_)).then(|| (fallback.clone(), false))
+    if matches!(lookup, Lookup::Discover(..)) {
+        revisions.push((fallback.clone(), false));
+    }
+    revisions
 }
 
 /// Group graph files by deployment within the selected core directory. A
 /// pooled single-GPU deployment can share a revision with multi-GPU builds.
-fn published_build(remote: &HubEntry) -> PublishedBuild {
+fn published_build(
+    remote: &HubEntry,
+    platform: &str,
+    deployments: &mut Vec<PublishedDeployment>,
+) -> PublishedBuild {
     use PublishedBuild::*;
     if remote.siblings.is_empty() || crate::hub::validate_commit(&remote.sha).is_err() {
         return Unknown;
@@ -491,17 +551,35 @@ fn published_build(remote: &HubEntry) -> PublishedBuild {
     if ranks.is_empty() {
         return if single_gpu { SingleGpu } else { Unknown };
     }
-    if ranks
-        .values()
-        .any(|group| group.len() == 1 && group.contains(&0))
-    {
+    let mut incomplete = false;
+    for (id, group) in ranks {
+        let width = group.len() as u32;
+        if width == 0 || !group.iter().copied().eq(0..width) {
+            incomplete = true;
+            continue;
+        }
+        // Heliopause's default deployment IDs encode the target and transport.
+        // Count ranks per deployment first. Neither a TP suffix nor a revision's
+        // config.json alone describes all deployments of a combined core.
+        let base = id.strip_suffix("-pool").unwrap_or(id);
+        let local = format!("{platform}-tp{width}");
+        let topology = if base == local {
+            Some(Topology::SingleHost)
+        } else if base.strip_suffix("-cluster") == Some(local.as_str()) {
+            Some(Topology::MultiHost)
+        } else {
+            None
+        };
+        deployments.push(PublishedDeployment {
+            id: id.to_owned(),
+            tensor_parallel: width,
+            topology,
+        });
+    }
+    if deployments.iter().any(|d| d.tensor_parallel == 1) {
         return SingleGpu;
     }
-    if single_gpu
-        || ranks
-            .values()
-            .any(|group| group.is_empty() || !group.iter().copied().eq(0..group.len() as u32))
-    {
+    if single_gpu || incomplete {
         return Unknown;
     }
     Unavailable("Only multi-GPU deployments listed")
@@ -533,36 +611,44 @@ fn enrich(mut item: HubEntry, lookup: Lookup<'_>, client: &MetadataClient<'_>) -
             apply_config(&mut item.entry, &item.config);
         }
     }
-    if let Some(refs) = client.optional::<Refs>(&format!("{base}/refs"), 256 * 1024) {
-        if let Some((revision, matches_target)) = apply_refs(&mut item.entry, refs, lookup) {
-            let encoded: String =
-                url::form_urlencoded::byte_serialize(revision.as_bytes()).collect();
-            if let Some(mut remote) = client.optional::<HubEntry>(
-                &format!("{base}/revision/{encoded}?blobs=true"),
-                2 * 1024 * 1024,
-            ) {
-                apply_revision(&mut item.entry, &revision, &remote);
-                if remote
-                    .siblings
-                    .iter()
-                    .any(|file| file.rfilename == "config.json")
-                    && crate::hub::validate_commit(&remote.sha).is_ok()
-                {
-                    if let Some(config) = client.optional::<Value>(
-                        &format!("/{}/raw/{}/config.json", item.entry.id, remote.sha),
-                        64 * 1024,
-                    ) {
-                        apply_config(&mut item.entry, &config);
-                        remote.config = config;
-                    }
-                }
-                if matches_target {
-                    item.entry.published_build = published_build(&remote);
-                }
+    let Some(refs) = client.optional::<Refs>(&format!("{base}/refs"), 256 * 1024) else {
+        return item.entry;
+    };
+    let (platform, tp) = lookup.target();
+    let mut first = None;
+    for (revision, matches_target) in apply_refs(&mut item.entry, refs, lookup) {
+        let encoded: String = url::form_urlencoded::byte_serialize(revision.as_bytes()).collect();
+        let Some(mut remote) = client.optional::<HubEntry>(
+            &format!("{base}/revision/{encoded}?blobs=true"),
+            2 * 1024 * 1024,
+        ) else {
+            continue;
+        };
+        let mut candidate = item.entry.clone();
+        apply_revision(&mut candidate, &revision, &remote);
+        if remote
+            .siblings
+            .iter()
+            .any(|file| file.rfilename == "config.json")
+            && crate::hub::validate_commit(&remote.sha).is_ok()
+            && let Some(config) = client.optional::<Value>(
+                &format!("/{}/raw/{}/config.json", item.entry.id, remote.sha),
+                64 * 1024,
+            )
+        {
+            apply_config(&mut candidate, &config);
+            remote.config = config;
+        }
+        if let Some(platform) = platform.filter(|_| matches_target) {
+            candidate.published_build =
+                published_build(&remote, platform, &mut candidate.deployments);
+            if tp == 1 || candidate.lists_deployment(tp, Topology::for_search(platform, tp)) {
+                return candidate;
             }
         }
+        first.get_or_insert(candidate);
     }
-    item.entry
+    first.unwrap_or(item.entry)
 }
 
 /// Check one prepared repository without searching the Hub or reading another
@@ -602,6 +688,25 @@ pub(crate) fn search_with_recommendation(
     hardware: Option<&str>,
     recommended: Option<&str>,
 ) -> crate::settings::Result<Vec<CatalogEntry>> {
+    search_catalog(query, hardware, 1, recommended)
+}
+
+/// Inspect the requested platform revision or its exact TP alias. Availability
+/// hints never affect acquisition or signed deployment selection.
+pub fn search_for_tensor_parallel(
+    query: &str,
+    platform: &str,
+    tensor_parallel: u32,
+) -> crate::settings::Result<Vec<CatalogEntry>> {
+    search_catalog(query, Some(platform), tensor_parallel, None)
+}
+
+fn search_catalog(
+    query: &str,
+    hardware: Option<&str>,
+    tensor_parallel: u32,
+    recommended: Option<&str>,
+) -> crate::settings::Result<Vec<CatalogEntry>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
@@ -629,8 +734,11 @@ pub(crate) fn search_with_recommendation(
                     let Some(item) = entries.get(index) else {
                         break;
                     };
-                    *slots[index].lock().unwrap_or_else(|e| e.into_inner()) =
-                        enrich(item.clone(), Lookup::Discover(hardware), &client);
+                    *slots[index].lock().unwrap_or_else(|e| e.into_inner()) = enrich(
+                        item.clone(),
+                        Lookup::Discover(hardware, tensor_parallel),
+                        &client,
+                    );
                 }
             });
         }
@@ -714,9 +822,9 @@ mod tests {
             apply_refs(
                 &mut entry,
                 refs(&["gb10", "gb202-tp1", "gb202"]),
-                Lookup::Discover(Some("gb202"))
+                Lookup::Discover(Some("gb202"), 1)
             ),
-            Some(("gb202".into(), true))
+            vec![("gb202".into(), true)]
         );
         assert_eq!(entry.hardware, "GB10 / GB202");
         let tagged = serde_json::from_value(json!({
@@ -724,8 +832,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            apply_refs(&mut entry, tagged, Lookup::Discover(Some("gb202"))),
-            Some(("gb202-tp1".into(), true))
+            apply_refs(&mut entry, tagged, Lookup::Discover(Some("gb202"), 1)),
+            vec![("gb202-tp1".into(), true)]
         );
         assert_eq!(entry.published_build, PublishedBuild::Unknown);
         for (target, published) in [
@@ -741,9 +849,9 @@ mod tests {
                 apply_refs(
                     &mut entry,
                     refs(&[published]),
-                    Lookup::Discover(Some(target))
+                    Lookup::Discover(Some(target), 1)
                 ),
-                Some((published.into(), false))
+                vec![(published.into(), false)]
             );
             assert!(matches!(
                 entry.published_build,
@@ -759,9 +867,13 @@ mod tests {
                 for suffix in ["", "-tp1", "-tp8"] {
                     let name = format!("{published}{suffix}");
                     let mut entry = CatalogEntry::default();
-                    let (revision, matched) =
-                        apply_refs(&mut entry, refs(&[&name]), Lookup::Discover(Some(target)))
-                            .unwrap();
+                    let (revision, matched) = apply_refs(
+                        &mut entry,
+                        refs(&[&name]),
+                        Lookup::Discover(Some(target), 1),
+                    )
+                    .pop()
+                    .unwrap();
                     let expected = target == published && (suffix.is_empty() || suffix == "-tp1");
                     assert_eq!(entry.hardware, published.to_ascii_uppercase());
                     assert_eq!(revision, name);
@@ -772,7 +884,10 @@ mod tests {
                         refs(&[&name]),
                         Lookup::Recommendation(target),
                     );
-                    assert_eq!(selected, expected.then(|| (name.clone(), true)));
+                    assert_eq!(
+                        selected.into_iter().next(),
+                        expected.then(|| (name.clone(), true))
+                    );
                     assert_eq!(recommendation.published_build, entry.published_build);
                     assert_eq!(
                         matches!(entry.published_build, PublishedBuild::Unavailable(_)),
@@ -789,7 +904,7 @@ mod tests {
             let mut entry = CatalogEntry::default();
             assert_eq!(
                 apply_refs(&mut entry, refs(&names), Lookup::Recommendation("gb10")),
-                None
+                vec![]
             );
             assert_eq!(entry.published_build, PublishedBuild::Unknown);
         }
@@ -799,9 +914,9 @@ mod tests {
                 apply_refs(
                     &mut entry,
                     refs(&["gb202", "gb10"]),
-                    Lookup::Discover(target)
+                    Lookup::Discover(target, 1)
                 ),
-                Some(("gb10".into(), false))
+                vec![("gb10".into(), false)]
             );
             assert_eq!(entry.published_build, PublishedBuild::Unknown);
         }
@@ -809,9 +924,135 @@ mod tests {
         assert_eq!(unverified.entry.published_build, PublishedBuild::Unknown);
     }
 
+    fn published_build(remote: &HubEntry) -> PublishedBuild {
+        super::published_build(remote, "gb202", &mut Vec::new())
+    }
+
     fn revision(files: &[&str]) -> HubEntry {
         item(json!({"sha":"1".repeat(40),"siblings":files.iter()
             .map(|name| json!({"rfilename":name})).collect::<Vec<_>>()}))
+    }
+
+    #[test]
+    fn rank_groups_describe_each_deployment_independently() {
+        let mut remote = revision(&[
+            "model.safetensors",
+            "deployments/gb202-tp2-pool/rank-0/graphs.safetensors",
+            "deployments/gb202-tp2-pool/rank-1/graphs.safetensors",
+            "deployments/gb202-tp3-cluster-pool/rank-2/graphs.safetensors",
+            "deployments/gb202-tp3-cluster-pool/rank-1/graphs.safetensors",
+            "deployments/gb202-tp3-cluster-pool/rank-0/graphs.safetensors",
+            "deployments/opaque/rank-0/graphs.safetensors",
+            "deployments/opaque/rank-1/graphs.safetensors",
+            "deployments/gb202-tp4/rank-0/graphs.safetensors",
+            "deployments/gb202-tp4/rank-2/graphs.safetensors",
+            "deployments/gb10-tp2-cluster/rank-0/graphs.safetensors",
+            "deployments/gb10-tp2-cluster/rank-1/graphs.safetensors",
+        ]);
+        remote.config = json!({"flare":{"tensor_parallel":4}});
+        let mut entry = CatalogEntry::default();
+        super::published_build(&remote, "gb202", &mut entry.deployments);
+        assert!(entry.lists_deployment(2, Topology::SingleHost));
+        assert!(!entry.lists_deployment(2, Topology::MultiHost));
+        assert!(entry.lists_deployment(3, Topology::MultiHost));
+        assert!(!entry.lists_deployment(3, Topology::SingleHost));
+        assert!(!entry.lists_deployment(4, Topology::SingleHost));
+        assert_eq!(entry.deployments.len(), 4);
+        assert_eq!(
+            entry
+                .deployments
+                .iter()
+                .filter(|d| d.topology.is_none())
+                .count(),
+            2
+        );
+        let spoofed = item(
+            json!({"deployments":[{"id":"gb202-tp2","tensor_parallel":2,"topology":"single_host"}]}),
+        );
+        assert!(spoofed.entry.deployments.is_empty());
+    }
+
+    fn fetch_test_entry(
+        target: Lookup<'_>,
+        responses: &[(&str, Value)],
+        close_after_last: bool,
+    ) -> CatalogEntry {
+        use std::{
+            io::{ErrorKind, Write},
+            net::TcpListener,
+            thread,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let closing = AtomicBool::new(false);
+        let client = MetadataClient {
+            endpoint: &endpoint,
+            ..MetadataClient::new(Duration::from_secs(4), close_after_last.then_some(&closing))
+        };
+        thread::scope(|scope| {
+            let lookup = scope.spawn(|| enrich(repository_entry("a/core"), target, &client));
+            for (index, (path, body)) in responses.iter().enumerate() {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            assert!(!lookup.is_finished(), "expected GET {path}");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("expected GET {path}: {e}"),
+                    }
+                };
+                let (requested, _, _) = crate::hub::tests::read_http_request(&mut socket).unwrap();
+                assert_eq!(requested, *path);
+                if close_after_last && index + 1 == responses.len() {
+                    closing.store(true, Ordering::Release);
+                }
+                let body = body.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            let entry = lookup.join().unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            entry
+        })
+    }
+
+    #[test]
+    fn exact_tp_revision_can_supply_a_build_missing_from_the_platform_branch() {
+        let responses = [
+            (
+                "/api/models/a/core/refs",
+                json!({"branches":[{"name":"gb300"},{"name":"gb300-tp1"},{"name":"gb300-tp2"}]}),
+            ),
+            (
+                "/api/models/a/core/revision/gb300?blobs=true",
+                json!({
+                    "sha":"1".repeat(40), "lastModified":"2026-11-05T12:00:00Z",
+                    "siblings":[{"rfilename":"model.safetensors"},
+                        {"rfilename":"deployments/gb300-tp2/rank-0/graphs.safetensors"},
+                        {"rfilename":"deployments/gb300-tp2/rank-1/graphs.safetensors"}]
+                }),
+            ),
+            (
+                "/api/models/a/core/revision/gb300-tp2?blobs=true",
+                json!({
+                    "sha":"2".repeat(40), "lastModified":"2026-12-15T12:00:00Z",
+                    "siblings":[{"rfilename":"model.safetensors"},
+                        {"rfilename":"deployments/gb300-tp2-cluster/rank-0/graphs.safetensors"},
+                        {"rfilename":"deployments/gb300-tp2-cluster/rank-1/graphs.safetensors"}]
+                }),
+            ),
+        ];
+        let entry = fetch_test_entry(Lookup::Discover(Some("gb300"), 2), &responses, false);
+        assert_eq!(entry.revision, "gb300-tp2");
+        assert_eq!(entry.revision_updated_at, "2026-12-15T12:00:00Z");
+        assert!(entry.lists_deployment(2, Topology::MultiHost));
+        assert!(!entry.lists_deployment(2, Topology::SingleHost));
     }
 
     #[test]
@@ -912,12 +1153,6 @@ mod tests {
     }
     #[test]
     fn closing_during_a_recommendation_stops_the_next_request() {
-        use std::{
-            io::{ErrorKind, Write},
-            net::TcpListener,
-            thread,
-        };
-
         let responses = [
             (
                 "/api/models/a/core/refs",
@@ -931,52 +1166,13 @@ mod tests {
             ),
         ];
         for stop_after in 1..=responses.len() {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let endpoint = format!("http://{}", listener.local_addr().unwrap());
-            let closing = AtomicBool::new(false);
-            let client = MetadataClient {
-                endpoint: &endpoint,
-                ..MetadataClient::new(Duration::from_secs(4), Some(&closing))
-            };
-            thread::scope(|scope| {
-                let lookup = scope.spawn(|| {
-                    enrich(
-                        repository_entry("a/core"),
-                        Lookup::Recommendation("gb10"),
-                        &client,
-                    )
-                });
-                for (index, (path, body)) in responses.iter().take(stop_after).enumerate() {
-                    let mut socket = loop {
-                        match listener.accept() {
-                            Ok((socket, _)) => break socket,
-                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                                assert!(!lookup.is_finished(), "expected GET {path}");
-                                thread::sleep(Duration::from_millis(1));
-                            }
-                            Err(e) => panic!("expected GET {path}: {e}"),
-                        }
-                    };
-                    let (requested, _, _) =
-                        crate::hub::tests::read_http_request(&mut socket).unwrap();
-                    assert_eq!(requested, *path);
-                    if index + 1 == stop_after {
-                        closing.store(true, Ordering::Release);
-                    }
-                    let body = body.to_string();
-                    write!(
-                        socket,
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .unwrap();
-                }
-                let entry = lookup.join().unwrap();
-                assert_eq!(entry.hardware, "GB10");
-                assert_eq!(entry.revision == "gb10", stop_after == 2);
-                assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-            });
+            let entry = fetch_test_entry(
+                Lookup::Recommendation("gb10"),
+                &responses[..stop_after],
+                true,
+            );
+            assert_eq!(entry.hardware, "GB10");
+            assert_eq!(entry.revision == "gb10", stop_after == 2);
         }
     }
     #[test]
@@ -988,7 +1184,7 @@ mod tests {
         assert_eq!(found.len(), 1);
         let result = enrich(
             found.remove(0),
-            Lookup::Discover(Some("gb10")),
+            Lookup::Discover(Some("gb10"), 1),
             &MetadataClient::new(Duration::ZERO, None),
         );
         assert_eq!(result.author, "a");

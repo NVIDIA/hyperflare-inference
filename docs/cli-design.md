@@ -505,6 +505,9 @@ from `ignition export` and `debug-serve`.
 ```sh
 flare models search
 flare models search qwen --platform gb10
+flare models search --platform gb202 --tp 2
+flare models search --gpus 1,2
+flare models search --platform gb10 --tensor-parallel 4
 flare models search qwen --all --json
 ```
 
@@ -518,18 +521,43 @@ part of the repository ID, ignoring case. It keeps up to 50 matches ranked
 by downloads before filtering by GPU. Use `flare models list` for the local
 cache.
 
-By default, search uses the same GPU platform detection as `flare download`.
-Use `--platform gb10` to choose a target without probing the host. With a
-target, search shows repositories that list a single-GPU deployment on the
-platform revision or its `-tp1` fallback. Use `--all` to include other
-matches with the reason each build was excluded. If detection cannot select
-one platform, search shows all matches without a GPU filter.
+By default, search uses the GPU platform detection from `flare download`
+and shows single-GPU deployments. Use `--platform` to choose a target
+without probing the host or `--gpus` to select visible GPU ordinals on one
+platform. If detection cannot select one platform, browsing shows all
+matches. An explicit TP request requires a detected or selected platform.
 
-`--json` reports the target `platform` (null without a target), whether
-`single_gpu_only` is active, the number of matches `hidden` by the filter,
-and a `models` array. Each entry gives the repository `id`, its
-`published_build` status (`single_gpu`, `unavailable`, or `unknown`) and
-`reason`. A different platform's `revision` may supply display metadata.
+`--tensor-parallel N` (alias `--tp N`) requests exactly N ranks. With
+`--gpus`, N defaults to the number of selected GPUs. An explicit N overrides
+that count. For N greater than one, the selected platform determines the
+layout, even when a host contains GPUs from several platforms.
+
+| Selected platform | TP2 search target |
+|---|---|
+| `gb10`, `ga10b`, `gb10b` | Two hosts with one integrated GPU each |
+| `gb300` | Two hosts with one GB300 each, including DGX Station searches |
+| Other platforms, including `gb202` RTX cards | Two GPUs on one host |
+
+For example, on a DGX Station with GB300 at ordinal 0 and two GB202 cards
+at ordinals 1 and 2, `--gpus 1,2` searches for local TP2. `--gpus 0 --tp 2`
+searches for a two-host GB300 deployment. Search does not check peer
+availability, transport support, local capacity or memory fit.
+
+For TP1, search checks the platform revision or its `-tp1` fallback. For
+larger N, it checks the platform revision and, if no matching deployment
+is listed, the exact `<platform>-tp<N>` revision when present. To download
+a match on a separate revision, select it with `ORG/MODEL@REVISION`.
+Search checks each deployment's rank files against the
+[exporter's naming convention](signing.md#make-a-core-discoverable-on-hugging-face).
+Use `--all` to include other matches and see why they were excluded.
+
+`--json` reports `platform`, `tensor_parallel` and `topology` (null without a
+target), whether results are `filtered`, whether `single_gpu_only` is active,
+the number of matches `hidden` and a `models` array. Each entry gives the
+repository `id`, the target's `published_build` status (`single_gpu`,
+`single_host`, `multi_host`, `unavailable` or `unknown`), a `reason` and the
+`deployments` observed on the target revision. A different platform's
+`revision` may supply display metadata.
 When the Hub reports an update time for the displayed revision, the terminal
 shows its UTC date as `Hub updated YYYY-MM-DD`. JSON preserves the full
 timestamp in `revision_updated_at` or an empty string if unavailable.
