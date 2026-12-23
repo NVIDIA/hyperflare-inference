@@ -10278,3 +10278,1111 @@ async fn rewind_rebuild_uses_target_tree_agents_md_for_message_zero() {
     );
     server_task.abort();
 }
+
+fn unique_prose(seed: usize, sentences: usize) -> String {
+    const SUBSYSTEMS: &[&str] = &[
+        "scheduler",
+        "cache",
+        "orchestrator",
+        "grammar",
+        "workspace",
+        "codec",
+        "offload",
+        "engram",
+        "frontend",
+        "checkpoint",
+    ];
+    const ACTIONS: &[&str] = &[
+        "validated invariant",
+        "checked alignment",
+        "verified boundary",
+        "confirmed refcount",
+        "inspected signature",
+        "measured throughput",
+        "audited lock order",
+        "recorded snapshot",
+    ];
+    let mut out = String::new();
+    for i in 0..sentences {
+        let sub = SUBSYSTEMS[(seed.wrapping_mul(7) + i * 3) % SUBSYSTEMS.len()];
+        let act = ACTIONS[(seed.wrapping_mul(5) + i * 5) % ACTIONS.len()];
+        let line = 100 + seed * 37 + i * 19;
+        let code = 1000 + seed * 97 + i * 13;
+        out.push_str(&format!(
+            "Step {seed}.{i} {act} in {sub} module at line {line} (tag-{code}). "
+        ));
+    }
+    out
+}
+
+fn proto_message_bytes(msg: &ConversationMessage) -> usize {
+    let mut total = 0usize;
+    for part in &msg.parts {
+        match &part.part {
+            Some(message_part::Part::Text(t)) => total += t.len(),
+            Some(message_part::Part::Reasoning(r)) => total += r.len(),
+            Some(message_part::Part::ToolCall(tc)) => {
+                total += tc.name.len() + tc.arguments_json.len();
+            }
+            Some(message_part::Part::ToolResult(tr)) => {
+                total += tr.name.len() + tr.content.len();
+            }
+            Some(message_part::Part::ImageUrl(u)) => total += u.len(),
+            None => {}
+        }
+    }
+    total
+}
+
+fn assert_proto_messages_have_no_orphaned_tools(messages: &[ConversationMessage]) {
+    let mut open_call_ids: BTreeSet<&str> = BTreeSet::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        let role = Role::try_from(msg.role).unwrap_or(Role::Unspecified);
+        match role {
+            Role::Assistant => {
+                assert!(
+                    open_call_ids.is_empty(),
+                    "message {idx}: unanswered tool calls {:?} before next assistant message",
+                    open_call_ids
+                );
+                for part in &msg.parts {
+                    if let Some(message_part::Part::ToolCall(tc)) = &part.part {
+                        open_call_ids.insert(tc.id.as_str());
+                    }
+                }
+            }
+            Role::Tool => {
+                for part in &msg.parts {
+                    if let Some(message_part::Part::ToolResult(tr)) = &part.part {
+                        assert!(
+                            open_call_ids.remove(tr.id.as_str()),
+                            "message {idx}: orphaned tool result {:?} ({}) with no matching assistant tool_call",
+                            tr.id,
+                            tr.name
+                        );
+                    }
+                }
+            }
+            _ => {
+                assert!(
+                    open_call_ids.is_empty(),
+                    "message {idx}: unanswered tool calls {:?} before role {:?}",
+                    open_call_ids,
+                    role
+                );
+            }
+        }
+    }
+    assert!(
+        open_call_ids.is_empty(),
+        "dangling tool calls {:?} at end of continuation",
+        open_call_ids
+    );
+}
+
+#[tokio::test]
+async fn partial_compaction_retains_recent_tail_summarizes_evicted_prefix_only_and_clamps_thinking_budget()
+{
+    use crate::orchestrator::DETERMINISTIC_LEDGER_HEADER;
+
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        created_requests: Vec<CreateContinuationRequest>,
+        compaction_starts: Vec<StartTurn>,
+        deleted_ids: Vec<String>,
+        trunk_turn_count: usize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-reasoning-model".into(),
+                max_model_len: 1000,
+                default_max_tokens: 512,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let r = req.into_inner();
+            let tokens: u64 = r
+                .messages
+                .iter()
+                .map(|m| (proto_message_bytes(m) as u64 / 4).max(10))
+                .sum();
+            let mut st = self.0.lock().unwrap();
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            st.created_requests.push(r);
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", tokens)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            self.0
+                .lock()
+                .unwrap()
+                .deleted_ids
+                .push(req.into_inner().continuation_id);
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            let seq = self
+                .0
+                .lock()
+                .unwrap()
+                .next_id
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&format!("app-{seq}"), "", 120)),
+                prompt_tokens: 120,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    let tools = allowed_tools(&start);
+
+                    // Compaction summarization request (empty allowed_tools + compaction prompt).
+                    if delta.contains("Summarize our session so far") {
+                        state.lock().unwrap().compaction_starts.push(start.clone());
+                        // Deliberately omit all completed_edits and touched_files from the LLM
+                        // summary so only the zero-LLM deterministic ledger can recall them.
+                        send_text_turn(
+                            &tx,
+                            "compact-tmp",
+                            &json!({
+                                "goal": "Maintain alpha and beta modules",
+                                "completed_edits": [],
+                                "open_issues": ["follow up"],
+                                "touched_files": []
+                            })
+                            .to_string(),
+                            400,
+                        );
+                        continue;
+                    }
+
+                    // Worker turn: `modify` edits lib.rs or shared.rs, `scout` pins untouched.rs.
+                    if tools.contains(&"edit") {
+                        let seq = state
+                            .lock()
+                            .unwrap()
+                            .next_id
+                            .fetch_add(1, AtomicOrdering::Relaxed);
+                        if delta.contains("[YOUR MODIFY ASSIGNMENT]") {
+                            if delta.contains("Edit lib.rs") {
+                                send_tool_call_turn(
+                                    &tx,
+                                    &format!("w-mod-{seq}"),
+                                    vec![(
+                                        0,
+                                        "we-1",
+                                        "edit",
+                                        json!({
+                                            "path": "lib.rs",
+                                            "target": "pub fn alpha() -> i32 {\n    1\n}",
+                                            "replacement": "pub fn alpha() -> i32 {\n    42\n}"
+                                        })
+                                        .to_string(),
+                                    )],
+                                    250,
+                                );
+                            } else {
+                                send_tool_call_turn(
+                                    &tx,
+                                    &format!("w-mod-{seq}"),
+                                    vec![(
+                                        0,
+                                        "we-2",
+                                        "edit",
+                                        json!({
+                                            "path": "shared.rs",
+                                            "target": "fn top() -> i32 { 1 }",
+                                            "replacement": "fn top() -> i32 { 99 }"
+                                        })
+                                        .to_string(),
+                                    )],
+                                    250,
+                                );
+                            }
+                        } else {
+                            send_finish_turn(
+                                &tx,
+                                &format!("w-fin-{seq}"),
+                                json!({
+                                    "success": true,
+                                    "summary": "Applied requested edit cleanly.",
+                                    "pins": []
+                                }),
+                                280,
+                            );
+                        }
+                        continue;
+                    }
+
+                    if tools.contains(&"read") && !tools.contains(&"edit") {
+                        let seq = state
+                            .lock()
+                            .unwrap()
+                            .next_id
+                            .fetch_add(1, AtomicOrdering::Relaxed);
+                        send_finish_turn(
+                            &tx,
+                            &format!("w-scout-{seq}"),
+                            json!({
+                                "success": true,
+                                "summary": "Inspected untouched.rs constant KEEP.",
+                                "pins": [{
+                                    "path": "untouched.rs",
+                                    "start_line": 1,
+                                    "end_line": 1,
+                                    "note": "KEEP flag"
+                                }]
+                            }),
+                            220,
+                        );
+                        continue;
+                    }
+
+                    // Main trunk turns.
+                    let (turn_idx, seq) = {
+                        let mut st = state.lock().unwrap();
+                        st.trunk_turn_count += 1;
+                        (
+                            st.trunk_turn_count,
+                            st.next_id.fetch_add(1, AtomicOrdering::Relaxed),
+                        )
+                    };
+                    let cont_id = format!("trunk-{seq}");
+                    let pad = unique_prose(turn_idx, 10);
+                    if delta.contains("Turn 1:") && !delta.contains("[tool:") {
+                        send_tool_call_turn(
+                            &tx,
+                            &cont_id,
+                            vec![
+                                (
+                                    0,
+                                    "call-scout-1",
+                                    "scout",
+                                    json!({"question": "Inspect untouched.rs"}).to_string(),
+                                ),
+                                (
+                                    1,
+                                    "call-mod-1",
+                                    "modify",
+                                    json!({"task": "Edit lib.rs alpha to 42"}).to_string(),
+                                ),
+                            ],
+                            300,
+                        );
+                    } else if delta.contains("Turn 2:") && !delta.contains("[tool:") {
+                        send_tool_call_turn(
+                            &tx,
+                            &cont_id,
+                            vec![(
+                                0,
+                                "call-mod-2",
+                                "modify",
+                                json!({"task": "Edit shared.rs top to 99"}).to_string(),
+                            )],
+                            450,
+                        );
+                    } else if delta.contains("Turn 6:") {
+                        // Cross 85% threshold (900 / 1000) to trigger partial compaction.
+                        send_text_turn(
+                            &tx,
+                            &cont_id,
+                            &format!("RECENT_TAIL_MARKER_TURN6 {pad}"),
+                            900,
+                        );
+                    } else {
+                        send_text_turn(
+                            &tx,
+                            &cont_id,
+                            &format!("Trunk reply {turn_idx} {pad}"),
+                            300 + (turn_idx as u64 * 40),
+                        );
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+    // Default keep_recent_ratio is 0.60 and thinking_token_budget is Some(256).
+    assert!((cfg.compaction_keep_recent_ratio - 0.60).abs() < 1e-9);
+    assert_eq!(cfg.compaction_thinking_token_budget, Some(256));
+
+    let mut session = AgentSession::connect_with_client(cfg, client).await.unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let mut events = Vec::new();
+    for t in 1..=6 {
+        let pad = unique_prose(100 + t, 8);
+        let prompt = format!("Turn {t}: keep INVARIANT_{t} intact. {pad}");
+        session
+            .run_turn(
+                &prompt,
+                AnswerFormat::None,
+                cancel_rx.clone(),
+                |ev| events.push(ev),
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+    }
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextCompacted { before_tokens: 900, .. })),
+        "expected ContextCompacted event at 900/1000: {events:?}"
+    );
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.compaction_starts.len(), 1);
+    let comp_start = &st.compaction_starts[0];
+    // Partial compaction summarizes ONLY the evicted prefix (no parent_continuation_id,
+    // session tools + cache_salt preserved for prefix cache reuse, ephemeral_prefix_cache=true).
+    assert!(
+        comp_start.parent_continuation_id.is_empty(),
+        "partial compaction must summarize evicted prefix standalone, not full live continuation"
+    );
+    assert!(!comp_start.tools.is_empty());
+    assert_eq!(comp_start.cache_salt, session.session_id());
+    assert!(comp_start.ephemeral_prefix_cache);
+    // default_max_tokens=512 clamps thinking_token_budget from 256 to 512/4 = 128.
+    assert_eq!(comp_start.thinking_token_budget, Some(128));
+
+    let comp_delta = extract_delta_text(comp_start);
+    assert!(
+        comp_delta.contains("Turn 1:"),
+        "evicted prefix sent to summarizer must contain earliest turn"
+    );
+    assert!(
+        !comp_delta.contains("RECENT_TAIL_MARKER_TURN6"),
+        "summarizer must NOT receive the verbatim retained tail turns"
+    );
+
+    // Inspect the fresh compacted continuation created after summarization.
+    let fresh_req = st.created_requests.last().unwrap();
+    assert!(
+        fresh_req.messages.len() > 2,
+        "rho=0.6 partial compaction must retain verbatim tail messages after handoff, got {} messages",
+        fresh_req.messages.len()
+    );
+    assert_proto_messages_have_no_orphaned_tools(&fresh_req.messages);
+
+    // Handoff (message index 1) must include the deterministic ledger with 100% evicted edit +
+    // read recall even though the mock LLM returned empty completed_edits/touched_files.
+    let handoff_text = match &fresh_req.messages[1].parts[0].part {
+        Some(message_part::Part::Text(t)) => t.as_str(),
+        other => panic!("expected text handoff message, got {other:?}"),
+    };
+    assert!(handoff_text.contains(DETERMINISTIC_LEDGER_HEADER));
+    assert!(
+        handoff_text.contains("lib.rs"),
+        "deterministic ledger must recall evicted edit to lib.rs:\n{handoff_text}"
+    );
+    assert!(
+        handoff_text.contains("untouched.rs"),
+        "deterministic ledger must recall evicted scout pin on untouched.rs:\n{handoff_text}"
+    );
+
+    // Retained tail must preserve recent turn verbatim.
+    let retained_joined: String = fresh_req.messages[2..]
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .filter_map(|p| match &p.part {
+            Some(message_part::Part::Text(t)) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        retained_joined.contains("RECENT_TAIL_MARKER_TURN6"),
+        "retained tail must keep latest turn verbatim"
+    );
+
+    // Persisted transcript_fallback mirrors [handoff, ...retained] with zero orphaned tools.
+    let fb = &session.session_record().transcript_fallback;
+    assert_eq!(fb.len(), fresh_req.messages.len() - 1);
+    assert_eq!(fb[0].role, "user");
+    assert_eq!(fb[0].text, handoff_text);
+    assert_ne!(fb[1].role, "tool");
+
+    drop(st);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn compaction_keep_recent_ratio_zero_restores_full_wipe_and_retries_without_thinking_budget()
+{
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        created_requests: Vec<CreateContinuationRequest>,
+        compaction_budgets_seen: Vec<Option<u32>>,
+        compaction_parents_seen: Vec<String>,
+        trunk_turns: usize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-non-reasoning".into(),
+                max_model_len: 1000,
+                default_max_tokens: 2048,
+                max_concurrency: 4,
+                strict_tools: false,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            st.created_requests.push(req.into_inner());
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    if delta.contains("Summarize our session so far") {
+                        let attempt = {
+                            let mut st = state.lock().unwrap();
+                            st.compaction_budgets_seen.push(start.thinking_token_budget);
+                            st.compaction_parents_seen
+                                .push(start.parent_continuation_id.clone());
+                            st.compaction_budgets_seen.len()
+                        };
+                        if attempt == 1 && start.thinking_token_budget.is_some() {
+                            // Simulate a non-reasoning model rejecting thinking_token_budget.
+                            let _ = tx.try_send(Ok(SessionServerEvent {
+                                sequence: 1,
+                                event: Some(session_server_event::Event::Error(
+                                    crate::proto::SessionError {
+                                        code: "invalid_argument".into(),
+                                        message: "thinking_token_budget is not supported by this model's reasoning format".into(),
+                                    },
+                                )),
+                            }));
+                        } else {
+                            send_text_turn(
+                                &tx,
+                                "compact-ok",
+                                &json!({
+                                    "goal": "Full wipe summary",
+                                    "completed_edits": [],
+                                    "open_issues": [],
+                                    "touched_files": []
+                                })
+                                .to_string(),
+                                920,
+                            );
+                        }
+                        continue;
+                    }
+
+                    let turn_num = {
+                        let mut st = state.lock().unwrap();
+                        st.trunk_turns += 1;
+                        st.trunk_turns
+                    };
+                    let prompt_tokens = if turn_num >= 4 { 900 } else { 200 * turn_num as u64 };
+                    send_text_turn(
+                        &tx,
+                        &format!("t-{turn_num}"),
+                        &format!("Reply {turn_num} {}", "y".repeat(300)),
+                        prompt_tokens,
+                    );
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+    cfg.compaction_keep_recent_ratio = 0.0;
+
+    let mut session = AgentSession::connect_with_client(cfg, client).await.unwrap();
+    assert_eq!(session.compaction_keep_recent_ratio(), 0.0);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let mut compacted = false;
+    for t in 1..=4 {
+        session
+            .run_turn(
+                &format!("Prompt {t} {}", "z".repeat(300)),
+                AnswerFormat::None,
+                cancel_rx.clone(),
+                |ev| {
+                    if matches!(ev, AgentEvent::ContextCompacted { .. }) {
+                        compacted = true;
+                    }
+                },
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(compacted);
+
+    let st = state.lock().unwrap();
+    // First attempt sent Some(256); second attempt automatically retried with None.
+    assert_eq!(st.compaction_budgets_seen, vec![Some(256), None]);
+    // Full-wipe mode summarizes directly off the live parent continuation.
+    assert!(st.compaction_parents_seen.iter().all(|p| !p.is_empty()));
+    // Full-wipe fresh continuation contains ONLY [System, User(handoff)].
+    let fresh = st.created_requests.last().unwrap();
+    assert_eq!(fresh.messages.len(), 2);
+    assert_eq!(session.session_record().transcript_fallback.len(), 1);
+
+    drop(st);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn multi_turn_18_turn_compaction_stress_test_verifies_tail_recall_zero_orphans_and_multi_round_bounds()
+{
+    use crate::orchestrator::{
+        COMPACTION_HANDOFF_HEADER, DETERMINISTIC_LEDGER_HEADER, MAX_DETERMINISTIC_LEDGER_BYTES,
+    };
+
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        created_requests: Vec<CreateContinuationRequest>,
+        compaction_starts: Vec<StartTurn>,
+        current_prompt_tokens: u64,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-stress-model".into(),
+                max_model_len: 4000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let r = req.into_inner();
+            let byte_len: usize = r.messages.iter().map(proto_message_bytes).sum();
+            let tokens = (byte_len as u64 / 4).max(80);
+            let mut st = self.0.lock().unwrap();
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            st.current_prompt_tokens = tokens;
+            st.created_requests.push(r);
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", tokens)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let tokens = self.0.lock().unwrap().current_prompt_tokens;
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                tokens,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            let seq = self
+                .0
+                .lock()
+                .unwrap()
+                .next_id
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&format!("app-{seq}"), "", 150)),
+                prompt_tokens: 150,
+                reused_tokens: 120,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    let tools = allowed_tools(&start);
+
+                    if delta.contains("Summarize our session so far") {
+                        let evict_bytes: usize =
+                            start.delta_messages.iter().map(proto_message_bytes).sum();
+                        state.lock().unwrap().compaction_starts.push(start.clone());
+                        // Intentionally omit completed_edits and touched_files in the LLM JSON
+                        // summary to stress-test 100% deterministic ledger recall.
+                        send_text_turn(
+                            &tx,
+                            "compact-stress",
+                            &json!({
+                                "goal": "Iterative 18-turn feature implementation",
+                                "completed_edits": [],
+                                "open_issues": ["continue next turn"],
+                                "touched_files": []
+                            })
+                            .to_string(),
+                            (evict_bytes as u64 / 4).max(100),
+                        );
+                        continue;
+                    }
+
+                    // Worker: write a distinct module file `mod_NN.rs` per modify turn.
+                    if tools.contains(&"write") {
+                        let seq = state
+                            .lock()
+                            .unwrap()
+                            .next_id
+                            .fetch_add(1, AtomicOrdering::Relaxed);
+                        if delta.contains("[YOUR MODIFY ASSIGNMENT]") {
+                            let tag = delta
+                                .lines()
+                                .find(|l| l.starts_with("Create file "))
+                                .unwrap_or("Create file mod_0.rs");
+                            let fname = tag.trim_start_matches("Create file ").trim();
+                            send_tool_call_turn(
+                                &tx,
+                                &format!("w-wr-{seq}"),
+                                vec![(
+                                    0,
+                                    "ww-1",
+                                    "write",
+                                    json!({
+                                        "path": fname,
+                                        "content": format!("pub fn fn_{seq}() -> usize {{ {seq} }}\n")
+                                    })
+                                    .to_string(),
+                                )],
+                                300,
+                            );
+                        } else {
+                            send_finish_turn(
+                                &tx,
+                                &format!("w-mfin-{seq}"),
+                                json!({
+                                    "success": true,
+                                    "summary": "Wrote module file and verified syntax.",
+                                    "pins": []
+                                }),
+                                320,
+                            );
+                        }
+                        continue;
+                    }
+
+                    // Worker: read-only scout returns a verified disk pin on untouched.rs.
+                    if tools.contains(&"read") && !tools.contains(&"write") {
+                        let seq = state
+                            .lock()
+                            .unwrap()
+                            .next_id
+                            .fetch_add(1, AtomicOrdering::Relaxed);
+                        send_finish_turn(
+                            &tx,
+                            &format!("w-sfin-{seq}"),
+                            json!({
+                                "success": true,
+                                "summary": "Verified untouched.rs constant.",
+                                "pins": [{
+                                    "path": "untouched.rs",
+                                    "start_line": 1,
+                                    "end_line": 1,
+                                    "note": "verified pin"
+                                }]
+                            }),
+                            250,
+                        );
+                        continue;
+                    }
+
+                    // Trunk turn: accumulate realistic prompt token growth from delta byte size.
+                    let delta_bytes: usize =
+                        start.delta_messages.iter().map(proto_message_bytes).sum();
+                    let (new_tokens, seq) = {
+                        let mut st = state.lock().unwrap();
+                        st.current_prompt_tokens += (delta_bytes as u64 / 4).max(160);
+                        (
+                            st.current_prompt_tokens,
+                            st.next_id.fetch_add(1, AtomicOrdering::Relaxed),
+                        )
+                    };
+                    let cont_id = format!("st-{seq}");
+
+                    if let Some(mod_line) = delta
+                        .lines()
+                        .find(|l| l.starts_with("STRESS_EDIT:"))
+                        && !delta.contains("[tool:")
+                    {
+                        let fname = mod_line.trim_start_matches("STRESS_EDIT:").trim();
+                        send_tool_call_turn(
+                            &tx,
+                            &cont_id,
+                            vec![(
+                                0,
+                                &format!("tc-m-{seq}"),
+                                "modify",
+                                json!({"task": format!("Create file {fname}")}).to_string(),
+                            )],
+                            new_tokens,
+                        );
+                    } else if delta.contains("STRESS_SCOUT") && !delta.contains("[tool:") {
+                        send_tool_call_turn(
+                            &tx,
+                            &cont_id,
+                            vec![(
+                                0,
+                                &format!("tc-s-{seq}"),
+                                "scout",
+                                json!({"question": "Check untouched.rs"}).to_string(),
+                            )],
+                            new_tokens,
+                        );
+                    } else {
+                        let reply = format!(
+                            "Completed step {seq}. {}",
+                            unique_prose(seq + 50, 12)
+                        );
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.current_prompt_tokens += (reply.len() as u64 / 4).max(80);
+                        }
+                        send_text_turn(&tx, &cont_id, &reply, new_tokens);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client).await.unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let mut compaction_events: Vec<(u64, u64)> = Vec::new();
+    let mut created_files: Vec<String> = Vec::new();
+
+    // Run 18 interleaved turns (every 3rd turn edits a new file on disk, every 3rd+1 scouts).
+    for turn in 1..=18 {
+        let filler = unique_prose(200 + turn, 12);
+        let prompt = if turn % 3 == 1 {
+            let fname = format!("mod_{turn:02}.rs");
+            created_files.push(fname.clone());
+            format!("STRESS_EDIT:{fname}\nTurn {turn} edit request. {filler}")
+        } else if turn % 3 == 2 {
+            format!("STRESS_SCOUT\nTurn {turn} inspect request. {filler}")
+        } else {
+            format!("Turn {turn} synthesis check. {filler}")
+        };
+
+        session
+            .run_turn(
+                &prompt,
+                AnswerFormat::None,
+                cancel_rx.clone(),
+                |ev| {
+                    if let AgentEvent::ContextCompacted {
+                        before_tokens,
+                        after_tokens,
+                    } = ev
+                    {
+                        compaction_events.push((before_tokens, after_tokens));
+                    }
+                },
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+    }
+
+    assert!(
+        compaction_events.len() >= 2,
+        "18-turn stress session must trigger at least 2 compaction rounds, got {:?}",
+        compaction_events
+    );
+    for &(before, after) in &compaction_events {
+        assert!(
+            after < before,
+            "compaction must strictly reduce prompt tokens: before={before}, after={after}"
+        );
+    }
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.compaction_starts.len(), compaction_events.len());
+    for (idx, start) in st.compaction_starts.iter().enumerate() {
+        assert!(
+            start.parent_continuation_id.is_empty(),
+            "round {} must summarize evicted prefix only",
+            idx + 1
+        );
+        assert_eq!(
+            start.thinking_token_budget,
+            Some(256),
+            "round {} must clamp thinking_token_budget to 256 (default_max_tokens=1024)",
+            idx + 1
+        );
+        assert!(start.ephemeral_prefix_cache);
+    }
+
+    // Verify every compacted continuation created after initial session creation (index >= 1).
+    let compacted_reqs = &st.created_requests[1..];
+    assert_eq!(compacted_reqs.len(), compaction_events.len());
+    for (idx, req) in compacted_reqs.iter().enumerate() {
+        assert_proto_messages_have_no_orphaned_tools(&req.messages);
+        assert!(
+            req.messages.len() > 2,
+            "round {} must retain verbatim tail messages",
+            idx + 1
+        );
+        let handoff = match &req.messages[1].parts[0].part {
+            Some(message_part::Part::Text(t)) => t.as_str(),
+            other => panic!("expected text handoff, got {other:?}"),
+        };
+        assert_eq!(
+            handoff.matches(COMPACTION_HANDOFF_HEADER).count(),
+            1,
+            "round {} nested handoff header",
+            idx + 1
+        );
+        assert_eq!(
+            handoff.matches(DETERMINISTIC_LEDGER_HEADER).count(),
+            1,
+            "round {} nested deterministic ledger header",
+            idx + 1
+        );
+        let ledger_slice = handoff
+            .split_once(DETERMINISTIC_LEDGER_HEADER)
+            .map(|(_, rest)| DETERMINISTIC_LEDGER_HEADER.len() + rest.len())
+            .unwrap_or(0);
+        assert!(
+            ledger_slice <= MAX_DETERMINISTIC_LEDGER_BYTES,
+            "round {} ledger size {ledger_slice} exceeded cap {MAX_DETERMINISTIC_LEDGER_BYTES}",
+            idx + 1
+        );
+        let (before_tok, after_tok) = compaction_events[idx];
+        let retained_bytes: usize = req.messages[2..].iter().map(proto_message_bytes).sum();
+        let evicted_bytes: usize = st.compaction_starts[idx]
+            .delta_messages
+            .iter()
+            .skip(1)
+            .take(st.compaction_starts[idx].delta_messages.len().saturating_sub(2))
+            .map(proto_message_bytes)
+            .sum();
+        println!(
+            "[stress round {}] before_tokens={} after_tokens={} evicted_msgs={} retained_msgs={} evicted_bytes={} retained_bytes={} ledger_bytes={}",
+            idx + 1,
+            before_tok,
+            after_tok,
+            st.compaction_starts[idx].delta_messages.len().saturating_sub(2),
+            req.messages.len() - 2,
+            evicted_bytes,
+            retained_bytes,
+            ledger_slice
+        );
+    }
+
+    // Check 100% edit recall across the final post-compaction transcript (every single file
+    // created during the 18 turns must be present in EITHER the deterministic handoff ledger OR
+    // the verbatim retained tail!).
+    let final_transcript_text: String = session
+        .session_record()
+        .transcript_fallback
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for fname in &created_files {
+        assert!(
+            final_transcript_text.contains(fname),
+            "100% edit recall violated: {fname} missing from post-compaction transcript"
+        );
+    }
+    assert!(
+        final_transcript_text.contains("untouched.rs"),
+        "inspected pin path untouched.rs must remain recalled after multi-round compaction"
+    );
+    println!(
+        "[stress summary] turns=18 compaction_rounds={} created_files={}/{} recalled_pct=100.0%",
+        compaction_events.len(),
+        created_files.len(),
+        created_files.len()
+    );
+
+    drop(st);
+    server_task.abort();
+}

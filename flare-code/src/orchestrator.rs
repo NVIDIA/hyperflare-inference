@@ -4,9 +4,12 @@
  */
 
 //! Structured orchestration helpers for `scout`, `audit`, and `modify` forked workers,
-//! disk-hydrated `pins`, unified diff formatting, and `85%` context compaction.
+//! disk-hydrated `pins`, unified diff formatting, and partial tail-preserving context compaction.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,12 +19,30 @@ pub use crate::grammar::{
     build_worker_return_schema,
 };
 use crate::{
+    session_store::StoredMessage,
     tools::{CodePin, HydratedImagePin, HydratedPin, ImagePin, format_binary_size},
     workspace::{MergeConflict, WorkspaceDiff},
 };
 
 /// Default context occupancy ratio (`last_prompt_tokens / max_model_len`) triggering compaction.
 pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.85;
+/// Default fraction of transcript byte budget retained verbatim at the tail during compaction.
+pub const DEFAULT_COMPACTION_KEEP_RECENT_RATIO: f64 = 0.60;
+/// Lower bound for `compaction_keep_recent_ratio` (`0.0` summarizes and replaces the full history).
+pub const MIN_COMPACTION_KEEP_RECENT_RATIO: f64 = 0.0;
+/// Upper bound for `compaction_keep_recent_ratio` so compaction always frees context headroom.
+pub const MAX_COMPACTION_KEEP_RECENT_RATIO: f64 = 0.85;
+/// Default reasoning token budget applied to internal compaction summarization requests.
+pub const DEFAULT_COMPACTION_THINKING_TOKEN_BUDGET: u32 = 256;
+/// Upper bound for the internal compaction reasoning token budget.
+pub const MAX_COMPACTION_THINKING_TOKEN_BUDGET: u32 = 1024;
+/// Maximum byte length of the formatted deterministic removed-step ledger appended to a handoff.
+pub const MAX_DETERMINISTIC_LEDGER_BYTES: usize = 2_400;
+/// Leading header emitted by [`format_compaction_handoff`] and recognized on multi-round compaction.
+pub const COMPACTION_HANDOFF_HEADER: &str = "Compacted session context:";
+/// Section header emitted by [`RemovedStepLedger::format_bounded`].
+pub const DETERMINISTIC_LEDGER_HEADER: &str =
+    "Removed-step ledger (deterministic, from evicted turns):";
 /// Maximum mid-stream loop-guard restarts allowed in a single user turn.
 pub const MAX_LOOP_BREAKS_PER_TURN: usize = 2;
 /// Minimum clean reasoning character count required to keep reasoning across a loop-guard restart
@@ -380,7 +401,7 @@ pub fn format_conflicts_section(
     out
 }
 
-/// One touched-file entry emitted by `85%` context anchor compaction.
+/// One touched-file entry emitted by context anchor compaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionTouchedFile {
     pub path: String,
@@ -396,9 +417,524 @@ pub struct CompactionSummary {
     pub touched_files: Vec<CompactionTouchedFile>,
 }
 
+/// One file modification mechanically recorded from evicted transcript steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerFileEdit {
+    pub path: String,
+    pub op: String,
+}
+
+/// One command execution mechanically recorded from evicted transcript steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerCommand {
+    pub command: String,
+    pub status: String,
+}
+
+/// Zero-LLM deterministic ledger extracted from transcript messages evicted during compaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemovedStepLedger {
+    pub evicted_message_count: usize,
+    pub modified_files: Vec<LedgerFileEdit>,
+    pub read_files: Vec<String>,
+    pub commands: Vec<LedgerCommand>,
+    pub user_requests: Vec<String>,
+}
+
+impl RemovedStepLedger {
+    /// Returns `true` when no evicted edits, reads, commands, or requests were extracted.
+    pub fn is_empty(&self) -> bool {
+        self.modified_files.is_empty()
+            && self.read_files.is_empty()
+            && self.commands.is_empty()
+            && self.user_requests.is_empty()
+    }
+
+    /// Formats the ledger into deterministic Markdown-free plain text bounded to at most
+    /// `max_bytes` UTF-8 bytes, prioritizing modified files and failed commands first.
+    pub fn format_bounded(&self, max_bytes: usize) -> String {
+        if self.is_empty() || max_bytes == 0 {
+            return String::new();
+        }
+        let header = format!("{DETERMINISTIC_LEDGER_HEADER}\n");
+        if header.len() > max_bytes {
+            return truncate_utf8_bytes(&header, max_bytes).to_owned();
+        }
+
+        // Order commands so failures always appear before passing commands under tight byte caps.
+        let mut ordered_commands: Vec<&LedgerCommand> = Vec::with_capacity(self.commands.len());
+        for cmd in &self.commands {
+            if cmd.status.starts_with("FAILED") {
+                ordered_commands.push(cmd);
+            }
+        }
+        for cmd in &self.commands {
+            if !cmd.status.starts_with("FAILED") {
+                ordered_commands.push(cmd);
+            }
+        }
+
+        let sections: Vec<(&str, Vec<String>)> = vec![
+            (
+                "Modified files:\n",
+                self.modified_files
+                    .iter()
+                    .map(|e| format!("- {} ({})\n", e.path, e.op))
+                    .collect(),
+            ),
+            (
+                "Commands:\n",
+                ordered_commands
+                    .into_iter()
+                    .map(|c| format!("- `{}` -> {}\n", c.command, c.status))
+                    .collect(),
+            ),
+            (
+                "Inspected files:\n",
+                self.read_files
+                    .iter()
+                    .map(|p| format!("- {p}\n"))
+                    .collect(),
+            ),
+            (
+                "Evicted requests:\n",
+                self.user_requests
+                    .iter()
+                    .map(|r| format!("- {r}\n"))
+                    .collect(),
+            ),
+        ];
+
+        const FOOTER_RESERVE: usize = 24;
+        let total_rows: usize = sections.iter().map(|(_, r)| r.len()).sum();
+        let mut emitted_rows = 0usize;
+        let mut out = header;
+        let mut omitted = 0usize;
+
+        for (title, rows) in sections {
+            if rows.is_empty() {
+                continue;
+            }
+            let remaining_after_first = total_rows.saturating_sub(emitted_rows + omitted + 1);
+            let first_reserve = if remaining_after_first > 0 || omitted > 0 {
+                FOOTER_RESERVE
+            } else {
+                0
+            };
+            if out.len() + title.len() + rows[0].len() + first_reserve > max_bytes {
+                omitted += rows.len();
+                continue;
+            }
+            out.push_str(title);
+            for (idx, row) in rows.iter().enumerate() {
+                let remaining_after = total_rows.saturating_sub(emitted_rows + omitted + 1);
+                let reserve = if remaining_after > 0 || omitted > 0 {
+                    FOOTER_RESERVE
+                } else {
+                    0
+                };
+                if out.len() + row.len() + reserve <= max_bytes {
+                    out.push_str(row);
+                    emitted_rows += 1;
+                } else {
+                    omitted += rows.len() - idx;
+                    break;
+                }
+            }
+        }
+
+        if omitted > 0 {
+            let footer = format!("... (+{omitted} omitted)\n");
+            if out.len() + footer.len() <= max_bytes {
+                out.push_str(&footer);
+            }
+        }
+
+        debug_assert!(out.len() <= max_bytes);
+        out
+    }
+}
+
+/// Clamps `compaction_keep_recent_ratio` into `[0.0, 0.85]`, returning
+/// [`DEFAULT_COMPACTION_KEEP_RECENT_RATIO`] for non-finite inputs.
+pub fn clamp_compaction_keep_recent_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(
+            MIN_COMPACTION_KEEP_RECENT_RATIO,
+            MAX_COMPACTION_KEEP_RECENT_RATIO,
+        )
+    } else {
+        DEFAULT_COMPACTION_KEEP_RECENT_RATIO
+    }
+}
+
+/// Clamps an optional compaction `thinking_token_budget` into a positive bounded range strictly
+/// below `default_max_tokens` (when reported), ensuring reasoning never exhausts the output
+/// budget before the structured compaction summary is emitted.
+pub fn clamp_compaction_thinking_budget(
+    requested: Option<u32>,
+    default_max_tokens: u32,
+) -> Option<u32> {
+    let raw = requested?;
+    if default_max_tokens == 1 {
+        return None;
+    }
+    let mut budget = raw.clamp(1, MAX_COMPACTION_THINKING_TOKEN_BUDGET);
+    if default_max_tokens > 1 {
+        let quarter = (default_max_tokens / 4).max(1);
+        let cap = quarter.min(default_max_tokens - 1);
+        budget = budget.min(cap);
+    }
+    Some(budget)
+}
+
+fn stored_message_weight(msg: &StoredMessage) -> usize {
+    let mut bytes = msg.text.len();
+    if let Some(reasoning) = &msg.reasoning {
+        bytes = bytes.saturating_add(reasoning.len());
+    }
+    for tc in &msg.tool_calls {
+        bytes = bytes
+            .saturating_add(tc.name.len())
+            .saturating_add(tc.arguments_json.len());
+    }
+    if let Some(name) = &msg.tool_name {
+        bytes = bytes.saturating_add(name.len());
+    }
+    bytes = bytes.saturating_add(msg.image_urls.len().saturating_mul(512));
+    bytes.max(1)
+}
+
+/// Computes a turn- and tool-group-aligned split index `split_idx` (`0..=messages.len()`) for
+/// context compaction where `messages[..split_idx]` is evicted and summarized and
+/// `messages[split_idx..]` is retained verbatim.
+///
+/// Guarantees:
+/// - Setting `keep_recent_ratio == 0.0` returns `messages.len()` (full-history compaction).
+/// - An assistant message with `tool_calls` is never separated from its following `tool` result
+///   messages, and `retained` never starts with a `tool` message.
+/// - When partial splitting would evict nothing (or a single negligible message `< 10%` of total
+///   weight), returns `messages.len()` so compaction always reclaims context budget.
+pub fn split_compaction_transcript(messages: &[StoredMessage], keep_recent_ratio: f64) -> usize {
+    let ratio = clamp_compaction_keep_recent_ratio(keep_recent_ratio);
+    if messages.is_empty() || ratio <= 0.0 {
+        return messages.len();
+    }
+
+    // Partition into atomic groups: every assistant message carrying tool calls absorbs all
+    // immediately following `tool` messages, and any stray `tool` message attaches to the
+    // preceding group so no group beyond index 0 can ever start with role `"tool"`.
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    let mut i = 0usize;
+    while i < messages.len() {
+        if messages[i].role == "tool" {
+            if let Some(prev) = groups.last_mut() {
+                prev.end = i + 1;
+            } else {
+                groups.push(i..(i + 1));
+            }
+            i += 1;
+        } else if messages[i].role == "assistant" && !messages[i].tool_calls.is_empty() {
+            let start = i;
+            i += 1;
+            while i < messages.len() && messages[i].role == "tool" {
+                i += 1;
+            }
+            groups.push(start..i);
+        } else {
+            groups.push(i..(i + 1));
+            i += 1;
+        }
+    }
+
+    if groups.len() <= 1 {
+        return messages.len();
+    }
+
+    let group_weights: Vec<usize> = groups
+        .iter()
+        .map(|range| {
+            messages[range.clone()]
+                .iter()
+                .map(stored_message_weight)
+                .fold(0usize, usize::saturating_add)
+        })
+        .collect();
+    let total_weight: usize = group_weights.iter().copied().fold(0, usize::saturating_add);
+    if total_weight == 0 {
+        return messages.len();
+    }
+
+    let target_keep = ((total_weight as f64) * ratio).ceil() as usize;
+    let mut retained_weight = 0usize;
+    let mut split_group = groups.len();
+    for g in (0..groups.len()).rev() {
+        retained_weight = retained_weight.saturating_add(group_weights[g]);
+        split_group = g;
+        if retained_weight >= target_keep {
+            break;
+        }
+    }
+
+    // Prefer keeping a `user` turn paired with its immediate `assistant` response when doing so
+    // still leaves at least 15% of total weight in the evicted prefix.
+    if split_group > 1
+        && messages[groups[split_group].start].role == "assistant"
+        && messages[groups[split_group - 1].start].role == "user"
+    {
+        let stepped_retained = retained_weight.saturating_add(group_weights[split_group - 1]);
+        let stepped_evicted = total_weight.saturating_sub(stepped_retained);
+        if stepped_evicted.saturating_mul(100) >= total_weight.saturating_mul(15) {
+            split_group -= 1;
+            retained_weight = stepped_retained;
+        }
+    }
+
+    let split_idx = groups[split_group].start;
+    if split_idx == 0 {
+        return messages.len();
+    }
+    let evicted_weight = total_weight.saturating_sub(retained_weight);
+    if split_idx == 1 && evicted_weight.saturating_mul(10) < total_weight {
+        return messages.len();
+    }
+    split_idx
+}
+
+/// Mechanically extracts a zero-LLM [`RemovedStepLedger`] from the evicted transcript prefix.
+///
+/// Captures modified files, inspected/read files, executed commands (with exit status or failure
+/// signals), and bounded evicted user requests without invoking the language model. Previously
+/// compacted handoffs inside `evicted` have their structured file/command facts carried forward in
+/// deduplicated form without nesting headers or growing unboundedly.
+pub fn extract_removed_step_ledger(
+    evicted: &[StoredMessage],
+    retained: &[StoredMessage],
+    touched_files: &BTreeSet<String>,
+) -> RemovedStepLedger {
+    let mut call_lookup: HashMap<&str, (&str, &str)> = HashMap::new();
+    let mut shell_calls_in_order: Vec<(&str, String)> = Vec::new();
+    let mut handled_shell_ids: BTreeSet<&str> = BTreeSet::new();
+
+    let mut modified_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut read_set: BTreeSet<String> = BTreeSet::new();
+    let mut commands: Vec<LedgerCommand> = Vec::new();
+    let mut command_seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut user_requests: Vec<String> = Vec::new();
+    let mut request_seen: BTreeSet<String> = BTreeSet::new();
+
+    let mut push_command = |command: String, status: String| {
+        let cmd = sanitize_ledger_line(&command, 80);
+        let st = sanitize_ledger_line(&status, 96);
+        if cmd.is_empty() {
+            return;
+        }
+        if command_seen.insert((cmd.clone(), st.clone())) {
+            commands.push(LedgerCommand {
+                command: cmd,
+                status: st,
+            });
+        }
+    };
+
+    let mut push_request = |raw: &str| {
+        let cleaned = sanitize_ledger_line(raw, 120);
+        if !cleaned.is_empty() && request_seen.insert(cleaned.clone()) && user_requests.len() < 8 {
+            user_requests.push(cleaned);
+        }
+    };
+
+    // Pass 1: index assistant tool calls so paired tool results can inspect their arguments.
+    for msg in evicted {
+        if msg.role == "assistant" {
+            for tc in &msg.tool_calls {
+                if !tc.id.is_empty() {
+                    call_lookup.insert(tc.id.as_str(), (tc.name.as_str(), tc.arguments_json.as_str()));
+                }
+                match tc.name.as_str() {
+                    "edit" | "write" => {
+                        if let Some(path) = extract_json_path(&tc.arguments_json) {
+                            modified_map
+                                .entry(path)
+                                .or_insert_with(|| tc.name.clone());
+                        }
+                    }
+                    "read" | "view_image" => {
+                        if let Some(path) = extract_json_path(&tc.arguments_json) {
+                            read_set.insert(path);
+                        }
+                    }
+                    "shell" => {
+                        if let Some(cmd) = extract_json_string_field(&tc.arguments_json, "command") {
+                            shell_calls_in_order.push((tc.id.as_str(), cmd));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Pass 2: inspect tool results and user messages (including prior compaction handoffs).
+    for msg in evicted {
+        match msg.role.as_str() {
+            "tool" => {
+                let paired = msg
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| call_lookup.get(id).copied());
+                let tool_name = msg
+                    .tool_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| paired.map(|(n, _)| n))
+                    .unwrap_or("");
+                let args_json = paired.map(|(_, a)| a).unwrap_or("");
+
+                match tool_name {
+                    "edit" | "write" => {
+                        let op = if msg.is_error {
+                            format!("{tool_name} (failed)")
+                        } else {
+                            tool_name.to_owned()
+                        };
+                        if let Some(path) = extract_json_path(args_json) {
+                            modified_map.insert(path, op);
+                        } else {
+                            for path in extract_diff_paths(&msg.text) {
+                                modified_map.insert(path, op.clone());
+                            }
+                        }
+                    }
+                    "modify" => {
+                        for (path, op) in extract_modify_changed_files(&msg.text) {
+                            modified_map.insert(path, op);
+                        }
+                        for path in extract_diff_paths(&msg.text) {
+                            modified_map.entry(path).or_insert_with(|| "modify".into());
+                        }
+                        for path in extract_hydrated_pin_paths(&msg.text) {
+                            read_set.insert(path);
+                        }
+                        if msg.is_error || msg.text.starts_with("success: false") {
+                            let task = extract_json_string_field(args_json, "task")
+                                .unwrap_or_else(|| "modify".into());
+                            let reason = extract_summary_or_failure(&msg.text)
+                                .unwrap_or_else(|| "failed".into());
+                            push_command(format!("modify: {task}"), format!("FAILED: {reason}"));
+                        }
+                    }
+                    "read" | "view_image" => {
+                        if let Some(path) = extract_json_path(args_json) {
+                            read_set.insert(path);
+                        }
+                    }
+                    "scout" | "audit" => {
+                        for path in extract_hydrated_pin_paths(&msg.text) {
+                            read_set.insert(path);
+                        }
+                    }
+                    "shell" => {
+                        if let Some(id) = msg.tool_call_id.as_deref() {
+                            handled_shell_ids.insert(id);
+                        }
+                        let cmd = extract_json_string_field(args_json, "command")
+                            .or_else(|| msg.text.lines().next().map(str::to_owned))
+                            .unwrap_or_else(|| "shell".into());
+                        let status = summarize_command_outcome(&msg.text, msg.is_error);
+                        push_command(cmd, status);
+                    }
+                    _ => {
+                        for path in extract_diff_paths(&msg.text) {
+                            modified_map.entry(path).or_insert_with(|| "patch".into());
+                        }
+                        for path in extract_hydrated_pin_paths(&msg.text) {
+                            read_set.insert(path);
+                        }
+                    }
+                }
+            }
+            "user" => {
+                let trimmed = msg.text.trim_start();
+                if trimmed.starts_with(COMPACTION_HANDOFF_HEADER) {
+                    ingest_prior_handoff(
+                        trimmed,
+                        touched_files,
+                        &mut modified_map,
+                        &mut read_set,
+                        &mut push_command,
+                        &mut push_request,
+                    );
+                } else if trimmed.contains("[OUTPUT FORMAT]")
+                    && trimmed.contains("Summarize our session so far")
+                {
+                    // Skip internal compaction meta-prompts if ever present in fallback history.
+                } else {
+                    extract_inline_tool_markers(
+                        &msg.text,
+                        &mut read_set,
+                        &mut push_command,
+                    );
+                    let request_body = strip_steer_notice_prefix(trimmed);
+                    if let Some(first) = first_meaningful_line(request_body) {
+                        push_request(first);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Record any shell calls whose tool result was absent in the evicted slice.
+    for (id, cmd) in shell_calls_in_order {
+        if id.is_empty() || !handled_shell_ids.contains(id) {
+            push_command(cmd, "executed".into());
+        }
+    }
+
+    // Guarantee 100% recall of verified `touched_files` modified prior to the retained tail even
+    // when diff output was truncated or omitted.
+    for path in touched_files {
+        if modified_map.contains_key(path) {
+            continue;
+        }
+        let mentioned_in_retained = retained
+            .iter()
+            .any(|msg| stored_message_mentions_path(msg, path));
+        if retained.is_empty() || !mentioned_in_retained {
+            modified_map.insert(path.clone(), "modified".into());
+        }
+    }
+
+    let modified_files = modified_map
+        .into_iter()
+        .map(|(path, op)| LedgerFileEdit { path, op })
+        .collect();
+    let read_files = read_set.into_iter().collect();
+
+    RemovedStepLedger {
+        evicted_message_count: evicted.len(),
+        modified_files,
+        read_files,
+        commands,
+        user_requests,
+    }
+}
+
 /// Parses a structured compaction JSON answer, filters `touched_files` against verified repo paths,
 /// and formats a concise handoff prompt for the fresh anchored continuation.
 pub fn format_compaction_handoff(raw: &str, touched_files: &BTreeSet<String>) -> String {
+    format_compaction_handoff_with_ledger(raw, touched_files, None)
+}
+
+/// Parses a structured compaction JSON answer, filters `touched_files` against verified repo paths,
+/// and appends an optional zero-LLM [`RemovedStepLedger`] bounded to
+/// [`MAX_DETERMINISTIC_LEDGER_BYTES`].
+pub fn format_compaction_handoff_with_ledger(
+    raw: &str,
+    touched_files: &BTreeSet<String>,
+    ledger: Option<&RemovedStepLedger>,
+) -> String {
     let trimmed = raw.trim();
     let candidate = trimmed
         .strip_prefix("```json")
@@ -406,11 +942,11 @@ pub fn format_compaction_handoff(raw: &str, touched_files: &BTreeSet<String>) ->
         .and_then(|rest| rest.strip_suffix("```"))
         .map(str::trim)
         .unwrap_or(trimmed);
-    if let Ok(mut parsed) = serde_json::from_str::<CompactionSummary>(candidate) {
+    let mut out = if let Ok(mut parsed) = serde_json::from_str::<CompactionSummary>(candidate) {
         parsed
             .touched_files
             .retain(|item| touched_files.contains(&item.path));
-        let mut out = String::from("Compacted session context:\n");
+        let mut out = format!("{COMPACTION_HANDOFF_HEADER}\n");
         out.push_str(&format!("Goal: {}\n", parsed.goal.trim()));
         if !parsed.completed_edits.is_empty() {
             out.push_str("Completed edits:\n");
@@ -432,7 +968,399 @@ pub fn format_compaction_handoff(raw: &str, touched_files: &BTreeSet<String>) ->
         }
         out
     } else {
-        format!("Compacted session context:\n{}", raw.trim())
+        format!("{COMPACTION_HANDOFF_HEADER}\n{}\n", raw.trim())
+    };
+
+    if let Some(ledger) = ledger
+        && !ledger.is_empty()
+    {
+        let rendered = ledger.format_bounded(MAX_DETERMINISTIC_LEDGER_BYTES);
+        if !rendered.is_empty() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+            out.push_str(&rendered);
+        }
+    }
+    out
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
+}
+
+fn sanitize_ledger_line(raw: &str, max_chars: usize) -> String {
+    let mut collapsed = String::new();
+    for word in raw.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    let mut chars = collapsed.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+fn normalize_ledger_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"' || c == '\'');
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if stripped.is_empty() || stripped == "/dev/null" {
+        return None;
+    }
+    Some(stripped.to_owned())
+}
+
+fn extract_json_string_field(arguments_json: &str, field: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(arguments_json).ok()?;
+    let text = val.get(field)?.as_str()?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn extract_json_path(arguments_json: &str) -> Option<String> {
+    extract_json_string_field(arguments_json, "path").and_then(|p| normalize_ledger_path(&p))
+}
+
+fn extract_modify_changed_files(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Changed files (")
+            && let Some((_, list)) = rest.split_once("): ")
+        {
+            for item in list.split(", ") {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                if let Some((path_part, stats_part)) = item.rsplit_once(" (")
+                    && stats_part.ends_with(')')
+                    && let Some(path) = normalize_ledger_path(path_part)
+                {
+                    out.push((path, format!("modify ({stats_part}")));
+                } else if let Some(path) = normalize_ledger_path(item) {
+                    out.push((path, "modify".into()));
+                }
+            }
+        } else if let Some(rest) =
+            trimmed.strip_prefix("[merged together with sibling modify task(s); changed files: ")
+            && let Some(list) = rest.strip_suffix(']')
+        {
+            for item in list.split(", ") {
+                if let Some(path) = normalize_ledger_path(item) {
+                    out.push((path, "modify (merged)".into()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_diff_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let candidate = rest.strip_prefix("b/").unwrap_or(rest);
+            if let Some(path) = normalize_ledger_path(candidate) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn extract_hydrated_pin_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("--- ")
+            .and_then(|s| s.strip_suffix(" ---"))
+        {
+            if inner.starts_with("a/") || inner.starts_with("/dev/null") {
+                continue;
+            }
+            let head = inner.split(" (").next().unwrap_or(inner).trim();
+            if let Some((path_part, span_part)) = head.rsplit_once(':')
+                && let Some((start_s, end_s)) = span_part.split_once('-')
+                && !start_s.is_empty()
+                && !end_s.is_empty()
+                && start_s.bytes().all(|b| b.is_ascii_digit())
+                && end_s.bytes().all(|b| b.is_ascii_digit())
+                && let Some(path) = normalize_ledger_path(path_part)
+            {
+                out.push(path);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[image ")
+            && let Some((_, after_idx)) = rest.split_once("] ")
+            && let Some((path_part, _)) = after_idx.split_once(" (")
+            && let Some(path) = normalize_ledger_path(path_part)
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn extract_exit_code(text: &str) -> Option<i32> {
+    let lower = text.to_ascii_lowercase();
+    for needle in [
+        "exit code ",
+        "exit status ",
+        "exited with code ",
+        "exited with status ",
+        "exit=",
+        "status=",
+    ] {
+        if let Some(pos) = lower.find(needle) {
+            let rest = lower[pos + needle.len()..].trim_start();
+            let digits: String = rest
+                .chars()
+                .enumerate()
+                .take_while(|&(i, c)| (i == 0 && c == '-') || c.is_ascii_digit())
+                .map(|(_, c)| c)
+                .collect();
+            if let Ok(code) = digits.parse::<i32>() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn extract_failure_signal(text: &str) -> Option<String> {
+    let mut expect_next_failure_line = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if expect_next_failure_line {
+            return Some(sanitize_ledger_line(trimmed, 88));
+        }
+        if lower == "failures:" {
+            expect_next_failure_line = true;
+            continue;
+        }
+        if lower.contains("panicked at")
+            || lower.contains("assertion ")
+            || lower.contains("assertionerror")
+            || lower.contains("error[")
+            || lower.starts_with("error:")
+            || lower.starts_with("fatal:")
+            || lower.starts_with("failed ")
+            || lower.contains(" ... failed")
+            || lower.contains("failed:")
+        {
+            return Some(sanitize_ledger_line(trimmed, 88));
+        }
+    }
+    None
+}
+
+fn summarize_command_outcome(text: &str, is_error: bool) -> String {
+    let exit_code = extract_exit_code(text);
+    let failure = extract_failure_signal(text);
+    let failed = is_error || exit_code.is_some_and(|c| c != 0) || failure.is_some();
+    if failed {
+        match (exit_code, failure) {
+            (Some(code), Some(sig)) => format!("FAILED (exit {code}): {sig}"),
+            (Some(code), None) => format!("FAILED (exit {code})"),
+            (None, Some(sig)) => format!("FAILED: {sig}"),
+            (None, None) => "FAILED".into(),
+        }
+    } else if let Some(0) = exit_code {
+        "ok (exit 0)".into()
+    } else {
+        "ok".into()
+    }
+}
+
+fn extract_summary_or_failure(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Summary:") {
+            let clean = sanitize_ledger_line(rest, 80);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    extract_failure_signal(text)
+}
+
+fn extract_inline_tool_markers<F>(
+    text: &str,
+    read_set: &mut BTreeSet<String>,
+    push_command: &mut F,
+) where
+    F: FnMut(String, String),
+{
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("[tool:read ")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let path_part = rest.split(':').next().unwrap_or(rest);
+            if let Some(path) = normalize_ledger_path(path_part) {
+                read_set.insert(path);
+            }
+        } else if let Some(cmd) = trimmed
+            .strip_prefix("[tool:shell ")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let tail: String = lines[idx + 1..].join("\n");
+            let status = summarize_command_outcome(&tail, false);
+            push_command(cmd.to_owned(), status);
+        }
+    }
+}
+
+fn strip_steer_notice_prefix(text: &str) -> &str {
+    if text.starts_with("[Mid-transaction user steer")
+        && let Some((_, rest)) = text.split_once("\n\n")
+    {
+        return rest.trim();
+    }
+    text
+}
+
+fn first_meaningful_line(text: &str) -> Option<&str> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("[tool:")
+            || trimmed.starts_with("L")
+                && trimmed
+                    .strip_prefix('L')
+                    .and_then(|s| s.split_once(": "))
+                    .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        return Some(trimmed);
+    }
+    None
+}
+
+fn stored_message_mentions_path(msg: &StoredMessage, path: &str) -> bool {
+    msg.text.contains(path)
+        || msg
+            .tool_calls
+            .iter()
+            .any(|tc| tc.arguments_json.contains(path))
+}
+
+fn ingest_prior_handoff<Fc, Fr>(
+    text: &str,
+    touched_files: &BTreeSet<String>,
+    modified_map: &mut BTreeMap<String, String>,
+    read_set: &mut BTreeSet<String>,
+    push_command: &mut Fc,
+    push_request: &mut Fr,
+) where
+    Fc: FnMut(String, String),
+    Fr: FnMut(&str),
+{
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        TouchedFiles,
+        ModifiedFiles,
+        InspectedFiles,
+        Commands,
+        EvictedRequests,
+    }
+
+    let mut section = Section::None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        match trimmed {
+            "Touched files:" => {
+                section = Section::TouchedFiles;
+                continue;
+            }
+            "Modified files:" => {
+                section = Section::ModifiedFiles;
+                continue;
+            }
+            "Inspected files:" => {
+                section = Section::InspectedFiles;
+                continue;
+            }
+            "Commands:" => {
+                section = Section::Commands;
+                continue;
+            }
+            "Evicted requests:" => {
+                section = Section::EvictedRequests;
+                continue;
+            }
+            "Completed edits:" | "Open issues:" | DETERMINISTIC_LEDGER_HEADER => {
+                section = Section::None;
+                continue;
+            }
+            _ => {}
+        }
+
+        let Some(item) = trimmed.strip_prefix("- ") else {
+            continue;
+        };
+        match section {
+            Section::ModifiedFiles => {
+                if let Some((path_part, op_part)) = item.split_once(" (")
+                    && let Some(op) = op_part.strip_suffix(')')
+                    && let Some(path) = normalize_ledger_path(path_part)
+                {
+                    modified_map.entry(path).or_insert_with(|| op.to_owned());
+                } else if let Some(path) = normalize_ledger_path(item) {
+                    modified_map.entry(path).or_insert_with(|| "modified".into());
+                }
+            }
+            Section::TouchedFiles => {
+                if let Some((path_part, _)) = item.split_once(": ")
+                    && let Some(path) = normalize_ledger_path(path_part)
+                    && touched_files.contains(&path)
+                {
+                    modified_map.entry(path).or_insert_with(|| "modified".into());
+                }
+            }
+            Section::InspectedFiles => {
+                if let Some(path) = normalize_ledger_path(item) {
+                    read_set.insert(path);
+                }
+            }
+            Section::Commands => {
+                if let Some((cmd_part, status_part)) = item.split_once(" -> ")
+                    && status_part.starts_with("FAILED")
+                {
+                    let cmd = cmd_part.trim().trim_matches('`');
+                    push_command(cmd.to_owned(), status_part.to_owned());
+                }
+            }
+            Section::EvictedRequests => {
+                push_request(item);
+            }
+            Section::None => {}
+        }
     }
 }
 
@@ -512,5 +1440,353 @@ mod tests {
         assert!(rendered_large.contains("src/big.rs (+300 -0)"));
         assert!(rendered_large.contains("truncated 140 remaining diff line(s)"));
         assert!(!rendered_large.contains("+line 250\n"));
+    }
+
+    fn stored_user(text: &str) -> StoredMessage {
+        StoredMessage {
+            role: "user".into(),
+            text: text.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+        }
+    }
+
+    fn stored_assistant(text: &str, tool_calls: Vec<(&str, &str, &str)>) -> StoredMessage {
+        use crate::session_store::StoredToolCall;
+        StoredMessage {
+            role: "assistant".into(),
+            text: text.into(),
+            reasoning: None,
+            tool_calls: tool_calls
+                .into_iter()
+                .map(|(id, name, args)| StoredToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments_json: args.into(),
+                })
+                .collect(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+        }
+    }
+
+    fn stored_tool(id: &str, name: &str, text: &str, is_error: bool) -> StoredMessage {
+        StoredMessage {
+            role: "tool".into(),
+            text: text.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some(id.into()),
+            tool_name: Some(name.into()),
+            is_error,
+            image_urls: Vec::new(),
+        }
+    }
+
+    fn assert_valid_tool_split(messages: &[StoredMessage], split_idx: usize) {
+        let evicted = &messages[..split_idx];
+        let retained = &messages[split_idx..];
+
+        assert_ne!(
+            retained.first().map(|m| m.role.as_str()),
+            Some("tool"),
+            "retained tail must never start with an orphaned tool result (split_idx={split_idx})"
+        );
+
+        let verify_slice = |slice: &[StoredMessage], label: &str| {
+            let mut open_ids: BTreeSet<&str> = BTreeSet::new();
+            for msg in slice {
+                if msg.role == "assistant" {
+                    assert!(
+                        open_ids.is_empty(),
+                        "{label}: unanswered tool calls {:?} before next assistant turn",
+                        open_ids
+                    );
+                    for tc in &msg.tool_calls {
+                        open_ids.insert(tc.id.as_str());
+                    }
+                } else if msg.role == "tool" {
+                    let id = msg
+                        .tool_call_id
+                        .as_deref()
+                        .expect("tool message must carry tool_call_id");
+                    assert!(
+                        open_ids.remove(id),
+                        "{label}: orphaned tool result {id} with no preceding matching tool_call"
+                    );
+                } else {
+                    assert!(
+                        open_ids.is_empty(),
+                        "{label}: unanswered tool calls {:?} before role {}",
+                        open_ids,
+                        msg.role
+                    );
+                }
+            }
+            assert!(
+                open_ids.is_empty(),
+                "{label}: dangling tool calls {:?} at end of slice",
+                open_ids
+            );
+        };
+
+        verify_slice(evicted, "evicted");
+        verify_slice(retained, "retained");
+    }
+
+    #[test]
+    fn compaction_ratio_and_thinking_budget_clamping_enforce_bounds() {
+        assert_eq!(clamp_compaction_keep_recent_ratio(0.0), 0.0);
+        assert_eq!(clamp_compaction_keep_recent_ratio(0.60), 0.60);
+        assert_eq!(clamp_compaction_keep_recent_ratio(-0.25), 0.0);
+        assert_eq!(
+            clamp_compaction_keep_recent_ratio(1.5),
+            MAX_COMPACTION_KEEP_RECENT_RATIO
+        );
+        assert_eq!(
+            clamp_compaction_keep_recent_ratio(f64::NAN),
+            DEFAULT_COMPACTION_KEEP_RECENT_RATIO
+        );
+        assert_eq!(
+            clamp_compaction_keep_recent_ratio(f64::INFINITY),
+            DEFAULT_COMPACTION_KEEP_RECENT_RATIO
+        );
+
+        assert_eq!(clamp_compaction_thinking_budget(None, 1024), None);
+        assert_eq!(clamp_compaction_thinking_budget(Some(256), 0), Some(256));
+        assert_eq!(clamp_compaction_thinking_budget(Some(256), 1024), Some(256));
+        assert_eq!(clamp_compaction_thinking_budget(Some(256), 512), Some(128));
+        assert_eq!(clamp_compaction_thinking_budget(Some(5000), 0), Some(1024));
+        assert_eq!(clamp_compaction_thinking_budget(Some(5000), 1024), Some(256));
+        assert_eq!(clamp_compaction_thinking_budget(Some(0), 1024), Some(1));
+        assert_eq!(clamp_compaction_thinking_budget(Some(256), 1), None);
+    }
+
+    #[test]
+    fn split_compaction_transcript_preserves_atomic_tool_groups_and_tail_ratio() {
+        // Multi-turn history with parallel tool calls (2 results per assistant turn).
+        let pad = "x".repeat(400);
+        let mut multi_turn = Vec::new();
+        for t in 1..=6 {
+            multi_turn.push(stored_user(&format!("Turn {t} request: {pad}")));
+            multi_turn.push(stored_assistant(
+                "",
+                vec![
+                    (&format!("c{t}a"), "scout", r#"{"question":"inspect"}"#),
+                    (&format!("c{t}b"), "modify", r#"{"task":"patch"}"#),
+                ],
+            ));
+            multi_turn.push(stored_tool(
+                &format!("c{t}a"),
+                "scout",
+                &format!("Summary: scout {t} {pad}"),
+                false,
+            ));
+            multi_turn.push(stored_tool(
+                &format!("c{t}b"),
+                "modify",
+                &format!("Summary: modify {t} {pad}"),
+                false,
+            ));
+            multi_turn.push(stored_assistant(&format!("Completed turn {t}. {pad}"), vec![]));
+        }
+
+        // Legacy rho=0.0 performs a full-history eviction.
+        assert_eq!(split_compaction_transcript(&multi_turn, 0.0), multi_turn.len());
+
+        for ratio in [0.15, 0.35, 0.50, 0.60, 0.75, 0.85] {
+            let split_idx = split_compaction_transcript(&multi_turn, ratio);
+            assert!(
+                split_idx > 0 && split_idx < multi_turn.len(),
+                "expected partial split for ratio={ratio}, got split_idx={split_idx}"
+            );
+            assert_valid_tool_split(&multi_turn, split_idx);
+
+            let total_w: usize = multi_turn.iter().map(stored_message_weight).sum();
+            let retained_w: usize = multi_turn[split_idx..]
+                .iter()
+                .map(stored_message_weight)
+                .sum();
+            assert!(
+                (retained_w as f64) / (total_w as f64) >= ratio,
+                "retained weight fraction {:.3} fell below requested ratio {ratio}",
+                (retained_w as f64) / (total_w as f64)
+            );
+        }
+
+        // Single-user-turn history with 6 sequential tool rounds must split between tool groups
+        // without ever splitting an assistant call from its matching tool results.
+        let mut single_turn = vec![stored_user(&format!("Big task: {pad}"))];
+        for r in 1..=6 {
+            single_turn.push(stored_assistant(
+                "",
+                vec![(&format!("r{r}"), "modify", r#"{"task":"step"}"#)],
+            ));
+            single_turn.push(stored_tool(
+                &format!("r{r}"),
+                "modify",
+                &format!("step {r} result {pad}"),
+                false,
+            ));
+        }
+        single_turn.push(stored_assistant(&format!("Final report {pad}"), vec![]));
+
+        let split_single = split_compaction_transcript(&single_turn, 0.60);
+        assert!(split_single > 0 && split_single < single_turn.len());
+        assert_valid_tool_split(&single_turn, split_single);
+    }
+
+    #[test]
+    fn deterministic_ledger_captures_edits_reads_commands_and_bounds_multi_round_growth() {
+        let evicted = vec![
+            stored_user("Fix parser edge case and keep MAX_DEPTH=8 invariant."),
+            stored_assistant(
+                "",
+                vec![
+                    ("tc-1", "scout", r#"{"question":"Locate parser"}"#),
+                    ("tc-2", "read", r#"{"path":"src/config.rs"}"#),
+                ],
+            ),
+            stored_tool(
+                "tc-1",
+                "scout",
+                "success: true\nSummary: Found parser.\n\nPins (verbatim from disk):\n--- src/parser.rs:10-40 (entry point) ---\nL10: pub fn parse() {}",
+                false,
+            ),
+            stored_tool("tc-2", "read", "L1: pub const MAX_DEPTH: usize = 8;", false),
+            stored_assistant(
+                "",
+                vec![
+                    ("tc-3", "modify", r#"{"task":"Patch parser"}"#),
+                    ("tc-4", "edit", r#"{"path":"src/validator.rs","target":"a","replacement":"b"}"#),
+                    ("tc-5", "shell", r#"{"command":"cargo test parser::edge","cwd":"."}"#),
+                    ("tc-6", "shell", r#"{"command":"cargo check","cwd":"."}"#),
+                ],
+            ),
+            stored_tool(
+                "tc-3",
+                "modify",
+                "success: true\nSummary: Updated parser.\n\nChanged files (1, +14 -3): src/parser.rs (+14 -3)\n```diff\n--- a/src/parser.rs\n+++ b/src/parser.rs\n+fn ok() {}\n```",
+                false,
+            ),
+            stored_tool("tc-4", "edit", "updated src/validator.rs", false),
+            stored_tool(
+                "tc-5",
+                "shell",
+                "exit code 101\ntest parser::tests::edge ... FAILED\nthread 'edge' panicked at src/parser.rs:42: expected 8, got 7",
+                true,
+            ),
+            stored_tool("tc-6", "shell", "exit code 0\nFinished dev profile", false),
+        ];
+
+        let mut touched = BTreeSet::new();
+        touched.insert("src/parser.rs".into());
+        touched.insert("src/validator.rs".into());
+        touched.insert("src/extra_modified.rs".into());
+
+        let ledger = extract_removed_step_ledger(&evicted, &[], &touched);
+        let mod_paths: BTreeSet<&str> = ledger
+            .modified_files
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        assert!(mod_paths.contains("src/parser.rs"));
+        assert!(mod_paths.contains("src/validator.rs"));
+        assert!(mod_paths.contains("src/extra_modified.rs"));
+        assert!(
+            ledger
+                .modified_files
+                .iter()
+                .any(|e| e.path == "src/parser.rs" && e.op.contains("+14 -3")),
+            "expected diff stats in modify op: {:?}",
+            ledger.modified_files
+        );
+        assert!(ledger.read_files.contains(&"src/parser.rs".to_owned()));
+        assert!(ledger.read_files.contains(&"src/config.rs".to_owned()));
+        assert!(
+            ledger.commands.iter().any(|c| {
+                c.command == "cargo test parser::edge"
+                    && c.status.starts_with("FAILED (exit 101)")
+                    && c.status.contains("FAILED")
+            }),
+            "expected failed command signal: {:?}",
+            ledger.commands
+        );
+        assert!(
+            ledger
+                .user_requests
+                .iter()
+                .any(|r| r.contains("MAX_DEPTH=8"))
+        );
+
+        // Even if the LLM compaction summary omits every edit and touched file, the deterministic
+        // ledger in the formatted handoff preserves 100% of modified paths and command failures.
+        let forgetful_llm_json =
+            r#"{"goal":"fix parser","completed_edits":[],"open_issues":[],"touched_files":[]}"#;
+        let handoff_r1 =
+            format_compaction_handoff_with_ledger(forgetful_llm_json, &touched, Some(&ledger));
+        assert!(handoff_r1.contains("src/parser.rs (modify (+14 -3))"));
+        assert!(handoff_r1.contains("src/validator.rs (edit)"));
+        assert!(handoff_r1.contains("src/extra_modified.rs (modified)"));
+        assert!(handoff_r1.contains("cargo test parser::edge"));
+
+        // Under a tight byte cap, failed commands take precedence over passing commands and total
+        // output never exceeds max_bytes.
+        let tight = ledger.format_bounded(340);
+        assert!(tight.len() <= 340);
+        assert!(tight.contains("src/parser.rs"));
+        assert!(tight.contains("FAILED (exit 101)"));
+
+        // Multi-round compaction: feed previous handoffs back through 4 compaction rounds and
+        // verify O(1) bounded ledger growth, zero nested headers, and preserved edit history.
+        let mut prev_handoff = handoff_r1;
+        for round in 2..=5 {
+            let file = format!("src/round_{round}.rs");
+            touched.insert(file.clone());
+            let round_evicted = vec![
+                stored_user(&prev_handoff),
+                stored_user(&format!("Round {round} task: update {file}")),
+                stored_assistant(
+                    "",
+                    vec![(&format!("r{round}-m"), "modify", r#"{"task":"update"}"#)],
+                ),
+                stored_tool(
+                    &format!("r{round}-m"),
+                    "modify",
+                    &format!("success: true\nSummary: updated.\n\nChanged files (1, +5 -1): {file} (+5 -1)"),
+                    false,
+                ),
+            ];
+            let next_ledger = extract_removed_step_ledger(&round_evicted, &[], &touched);
+            let rendered_ledger = next_ledger.format_bounded(MAX_DETERMINISTIC_LEDGER_BYTES);
+            assert!(
+                rendered_ledger.len() <= MAX_DETERMINISTIC_LEDGER_BYTES,
+                "round {round} ledger exceeded cap: {}",
+                rendered_ledger.len()
+            );
+            prev_handoff = format_compaction_handoff_with_ledger(
+                forgetful_llm_json,
+                &touched,
+                Some(&next_ledger),
+            );
+            assert_eq!(
+                prev_handoff.matches(DETERMINISTIC_LEDGER_HEADER).count(),
+                1,
+                "round {round} nested deterministic ledger headers:\n{prev_handoff}"
+            );
+            assert_eq!(
+                prev_handoff.matches(COMPACTION_HANDOFF_HEADER).count(),
+                1,
+                "round {round} nested compaction handoff headers:\n{prev_handoff}"
+            );
+            assert!(prev_handoff.contains("src/parser.rs (modify (+14 -3))"));
+            assert!(prev_handoff.contains(&format!("{file} (modify (+5 -1))")));
+        }
     }
 }

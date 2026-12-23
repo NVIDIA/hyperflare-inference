@@ -66,11 +66,14 @@ use crate::{
     },
     loop_guard::{LoopDetection, LoopGuard},
     orchestrator::{
+        DEFAULT_COMPACTION_KEEP_RECENT_RATIO, DEFAULT_COMPACTION_THINKING_TOKEN_BUDGET,
         DEFAULT_COMPACTION_THRESHOLD, MAX_LOOP_BREAKS_PER_TURN, MIN_KEPT_REASONING_CHARS,
-        build_compaction_answer_constraint, build_compaction_schema, format_compaction_handoff,
+        build_compaction_answer_constraint, build_compaction_schema,
+        clamp_compaction_keep_recent_ratio, clamp_compaction_thinking_budget,
+        extract_removed_step_ledger, format_compaction_handoff_with_ledger,
         format_conflicts_section, format_diff_section, format_image_pins_block, format_pins_block,
         format_scout_output_with_images, parse_audit_args, parse_modify_args, parse_scout_args,
-        parse_worker_return_json,
+        parse_worker_return_json, split_compaction_transcript,
     },
     proto::{
         AnswerConstraint, AppendChunk, AppendHeader, AppendRequest, CapabilitiesResponse,
@@ -194,6 +197,12 @@ pub struct HarnessConfig {
     pub session_store_dir: Option<PathBuf>,
     /// Context occupancy fraction (`last_prompt_tokens / max_model_len`) triggering compaction.
     pub compaction_threshold: f64,
+    /// Fraction of transcript byte budget retained verbatim at the tail during compaction
+    /// (`[0.0, 0.85]`; default `0.60`, and `0.0` summarizes and replaces the full history).
+    pub compaction_keep_recent_ratio: f64,
+    /// Optional reasoning token cap applied to internal compaction summarization turns so
+    /// reasoning models leave ample output budget for the structured JSON summary.
+    pub compaction_thinking_token_budget: Option<u32>,
 }
 
 impl HarnessConfig {
@@ -210,6 +219,8 @@ impl HarnessConfig {
             home_dir: None,
             session_store_dir: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+            compaction_keep_recent_ratio: DEFAULT_COMPACTION_KEEP_RECENT_RATIO,
+            compaction_thinking_token_budget: Some(DEFAULT_COMPACTION_THINKING_TOKEN_BUDGET),
         }
     }
 }
@@ -1303,10 +1314,12 @@ impl AgentSession {
     }
 
     async fn connect_with_client_mode(
-        config: HarnessConfig,
+        mut config: HarnessConfig,
         client: FlareClient,
         attach: ResumeAttach,
     ) -> Result<Self, HarnessError> {
+        config.compaction_keep_recent_ratio =
+            clamp_compaction_keep_recent_ratio(config.compaction_keep_recent_ratio);
         let mut capabilities = client.get_capabilities().await?;
         if capabilities.is_sleeping {
             let _ = client.wake_up().await;
@@ -1406,6 +1419,27 @@ impl AgentSession {
         if threshold.is_finite() {
             self.config.compaction_threshold = threshold.clamp(0.50, 0.95);
         }
+    }
+
+    /// Returns the fraction (`0.0..=0.85`) of recent transcript budget retained verbatim on
+    /// compaction (`0.0` performs full-history compaction).
+    pub fn compaction_keep_recent_ratio(&self) -> f64 {
+        clamp_compaction_keep_recent_ratio(self.config.compaction_keep_recent_ratio)
+    }
+
+    /// Updates the fraction of recent transcript budget retained verbatim on compaction.
+    pub fn set_compaction_keep_recent_ratio(&mut self, ratio: f64) {
+        self.config.compaction_keep_recent_ratio = clamp_compaction_keep_recent_ratio(ratio);
+    }
+
+    /// Returns the configured reasoning token cap for internal compaction summarization turns.
+    pub fn compaction_thinking_token_budget(&self) -> Option<u32> {
+        self.config.compaction_thinking_token_budget
+    }
+
+    /// Updates the reasoning token cap for internal compaction summarization turns.
+    pub fn set_compaction_thinking_token_budget(&mut self, budget: Option<u32>) {
+        self.config.compaction_thinking_token_budget = budget;
     }
 
     /// Returns the reasoning effort requested for this session's turns, if any.
@@ -2336,6 +2370,7 @@ impl AgentSession {
                     None,
                     continue_final_message.clone(),
                     require_exact_prefix,
+                    SingleTurnOverrides::default(),
                     &cancel_rx,
                     steer.as_ref().map(|s| (s, trunk_steer_cursor)),
                     &mut on_event,
@@ -2513,6 +2548,7 @@ impl AgentSession {
                                     None,
                                     String::new(),
                                     false,
+                                    SingleTurnOverrides::default(),
                                     &cancel_rx,
                                     steer.as_ref().map(|s| (s, trunk_steer_cursor)),
                                     &mut on_event,
@@ -3731,47 +3767,150 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             return Ok(());
         }
         let before_tokens = self.last_prompt_tokens;
-        let schema_json = build_compaction_schema(&self.touched_files);
-        let compaction_prompt = format!(
-            "Summarize our session so far so a fresh continuation can resume without losing work.\n\n\
+
+        let keep_ratio =
+            clamp_compaction_keep_recent_ratio(self.config.compaction_keep_recent_ratio);
+        let split_idx = split_compaction_transcript(&self.record.transcript_fallback, keep_ratio);
+        let evicted = &self.record.transcript_fallback[..split_idx];
+        let retained = &self.record.transcript_fallback[split_idx..];
+        let is_partial = !evicted.is_empty() && !retained.is_empty();
+
+        // Extract deterministic evicted-step facts before summarizing so file edits, reads, and
+        // command failures cannot be lost if the language model omits them.
+        let ledger = extract_removed_step_ledger(evicted, retained, &self.touched_files);
+        let mut effective_touched_files = self.touched_files.clone();
+        for edit in &ledger.modified_files {
+            effective_touched_files.insert(edit.path.clone());
+        }
+
+        let schema_json = build_compaction_schema(&effective_touched_files);
+        let compaction_prompt = if is_partial {
+            format!(
+                "Summarize our session so far (ONLY the earlier turns above; the most recent turns are retained verbatim separately) so a fresh continuation can resume without losing work.\n\n\
 [OUTPUT FORMAT] Respond ONLY with a JSON value matching this exact JSON Schema (no Markdown fences or surrounding prose):\n{schema_json}"
-        );
+            )
+        } else {
+            format!(
+                "Summarize our session so far so a fresh continuation can resume without losing work.\n\n\
+[OUTPUT FORMAT] Respond ONLY with a JSON value matching this exact JSON Schema (no Markdown fences or surrounding prose):\n{schema_json}"
+            )
+        };
         let strict_tools_active = strict_tools_enabled(&self.capabilities);
-        let constraint =
-            strict_tools_active.then(|| build_compaction_answer_constraint(&self.touched_files));
-        let outcome = self
-            .stream_single_turn(
-                &self.record.continuation_id.clone(),
+        let constraint = strict_tools_active
+            .then(|| build_compaction_answer_constraint(&effective_touched_files));
+        let thinking_budget = clamp_compaction_thinking_budget(
+            self.config.compaction_thinking_token_budget,
+            self.capabilities.default_max_tokens,
+        );
+
+        let (summary_parent_id, summary_delta_messages, base_overrides) = if is_partial {
+            let mut msgs = Vec::with_capacity(evicted.len() + 2);
+            msgs.push(text_message(
+                Role::System,
+                &Self::main_system_prompt_text(&self.config, &self.capabilities),
+            ));
+            for stored in evicted {
+                msgs.push(stored_to_proto_message(stored));
+            }
+            msgs.push(text_message(Role::User, &compaction_prompt));
+            (
+                String::new(),
+                msgs,
+                SingleTurnOverrides {
+                    tools: Self::session_tools(&self.capabilities),
+                    cache_salt: self.record.session_id.clone(),
+                    thinking_token_budget: thinking_budget,
+                    ephemeral_prefix_cache: true,
+                },
+            )
+        } else {
+            (
+                self.record.continuation_id.clone(),
                 vec![text_message(Role::User, &compaction_prompt)],
+                SingleTurnOverrides {
+                    tools: Vec::new(),
+                    cache_salt: String::new(),
+                    thinking_token_budget: thinking_budget,
+                    ephemeral_prefix_cache: true,
+                },
+            )
+        };
+
+        let outcome = match self
+            .stream_single_turn(
+                &summary_parent_id,
+                summary_delta_messages.clone(),
                 strict_tools_active.then(|| allowed_tool_choice(&[], false)),
                 false,
-                constraint,
+                constraint.clone(),
                 None,
                 String::new(),
                 false,
+                base_overrides.clone(),
                 cancel_rx,
                 None,
                 &mut |_| {},
                 false,
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(HarnessError::Session {
+                ref code,
+                ref message,
+            }) if thinking_budget.is_some()
+                && code == "invalid_argument"
+                && message.contains("thinking_token_budget") =>
+            {
+                let mut fallback_overrides = base_overrides;
+                fallback_overrides.thinking_token_budget = None;
+                self.stream_single_turn(
+                    &summary_parent_id,
+                    summary_delta_messages,
+                    strict_tools_active.then(|| allowed_tool_choice(&[], false)),
+                    false,
+                    constraint,
+                    None,
+                    String::new(),
+                    false,
+                    fallback_overrides,
+                    cancel_rx,
+                    None,
+                    &mut |_| {},
+                    false,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let SingleTurnOutcome::Completed(done) = outcome else {
             return Ok(());
         };
-        let handoff = format_compaction_handoff(&done.text, &self.touched_files);
-        let _ = self.client.delete_continuation(done.continuation_id).await;
+        let handoff = format_compaction_handoff_with_ledger(
+            &done.text,
+            &effective_touched_files,
+            (!ledger.is_empty()).then_some(&ledger),
+        );
+        if !done.continuation_id.is_empty() {
+            let _ = self.client.delete_continuation(done.continuation_id).await;
+        }
+
+        let retained_owned: Vec<StoredMessage> = retained.to_vec();
+        let mut fresh_messages = Vec::with_capacity(2 + retained_owned.len());
+        fresh_messages.push(text_message(
+            Role::System,
+            &Self::main_system_prompt_text(&self.config, &self.capabilities),
+        ));
+        fresh_messages.push(text_message(Role::User, &handoff));
+        for stored in &retained_owned {
+            fresh_messages.push(stored_to_proto_message(stored));
+        }
 
         let fresh = self
             .client
             .create_continuation(CreateContinuationRequest {
-                messages: vec![
-                    text_message(
-                        Role::System,
-                        &Self::main_system_prompt_text(&self.config, &self.capabilities),
-                    ),
-                    text_message(Role::User, &handoff),
-                ],
+                messages: fresh_messages,
                 tools: Self::session_tools(&self.capabilities),
                 core_parameters: BTreeMap::new().into_iter().collect(),
                 cache_salt: self.record.session_id.clone(),
@@ -3786,7 +3925,8 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             &self.config,
             &self.capabilities,
         ));
-        self.record.transcript_fallback = vec![StoredMessage {
+        let mut new_transcript = Vec::with_capacity(1 + retained_owned.len());
+        new_transcript.push(StoredMessage {
             role: "user".into(),
             text: handoff,
             reasoning: None,
@@ -3795,9 +3935,11 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             tool_name: None,
             is_error: false,
             image_urls: Vec::new(),
-        }];
+        });
+        new_transcript.extend(retained_owned);
+        self.record.transcript_fallback = new_transcript;
         // Pre-compaction checkpoints reference the discarded transcript layout and cannot safely
-        // replay against the single handoff summary.
+        // replay against the compacted transcript.
         self.record.checkpoints.clear();
         self.record.updated_unix_ms = now_unix_ms();
         self.last_prompt_tokens = fresh.consumed_tokens;
@@ -3823,6 +3965,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         sampling: Option<SamplingConfig>,
         continue_final_message: String,
         require_exact_prefix: bool,
+        overrides: SingleTurnOverrides,
         cancel_rx: &watch::Receiver<bool>,
         steer: Option<(&SteerChannel, u64)>,
         on_event: &mut F,
@@ -3835,19 +3978,19 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         let start = StartTurn {
             parent_continuation_id: parent_continuation_id.to_owned(),
             delta_messages,
-            tools: Vec::new(),
+            tools: overrides.tools,
             tool_choice,
             parallel_tool_calls,
             answer_constraint,
             sampling,
             core_parameters: BTreeMap::new().into_iter().collect(),
-            cache_salt: String::new(),
+            cache_salt: overrides.cache_salt,
             continue_final_message,
             max_output_tokens: None,
-            thinking_token_budget: None,
+            thinking_token_budget: overrides.thinking_token_budget,
             require_exact_prefix,
             reasoning_effort: self.config.reasoning_effort.clone(),
-            ephemeral_prefix_cache: false,
+            ephemeral_prefix_cache: overrides.ephemeral_prefix_cache,
         };
         tx.send(SessionClientEvent {
             event: Some(session_client_event::Event::Start(start)),
@@ -4058,6 +4201,14 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             }
         }
     }
+}
+
+#[derive(Clone, Default)]
+struct SingleTurnOverrides {
+    tools: Vec<ToolDefinition>,
+    cache_salt: String,
+    thinking_token_budget: Option<u32>,
+    ephemeral_prefix_cache: bool,
 }
 
 struct SingleTurnCompleted {
