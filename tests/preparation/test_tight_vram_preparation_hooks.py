@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -1090,6 +1091,7 @@ def test_in_process_compile_override_validation_and_execution(monkeypatch, tmp_p
     started = threading.Event()
     release = threading.Event()
     live_kernel = object()
+    concurrent_kernel = object()
     temp_kernel = object()
 
     def fake_compile(payload, device, options, path, num_threads, grad_enabled, extra_roots, sm_budget):
@@ -1106,24 +1108,36 @@ def test_in_process_compile_override_validation_and_execution(monkeypatch, tmp_p
         dict(kernel_side_table.constant_args),
     )
     try:
-        with compile_pool._preserve_kernel_side_table():
-            live_idx = kernel_side_table.add_kernel(live_kernel)
-            with compile_pool.in_process_compile_override(True):
-                with compile_pool.CompilePool("cpu", workers=4) as pool:
-                    assert pool.workers == 1
-                    fut = pool.submit_payload(b"ok", out)
-                    # Non-blocking contract: submit_payload returns before _compile_forward finishes.
-                    assert started.wait(timeout=5.0)
-                    assert not fut.done()
-                    release.set()
-                    assert fut.result(timeout=5.0) is None
-                    assert isinstance(pool.pool, compile_pool.ThreadPoolExecutor)
-            assert kernel_side_table.id_to_kernel[live_idx] is live_kernel
-            assert temp_kernel not in kernel_side_table.kernel_to_id
+        live_idx = kernel_side_table.add_kernel(live_kernel)
+        with compile_pool.in_process_compile_override(True):
+            with compile_pool.CompilePool("cpu", workers=4) as pool:
+                assert pool.workers == 1
+                fut = pool.submit_payload(b"ok", out)
+                # Non-blocking contract: submit_payload returns before _compile_forward finishes.
+                assert started.wait(timeout=5.0)
+                assert not fut.done()
+                assert isinstance(pool.pool, compile_pool._DaemonCompileExecutor)
+                assert pool.pool._thread is not None and pool.pool._thread.daemon
+                # Registration and lock-free lookup from a live forward remain valid while the
+                # background in-process compile runs, and the registration survives the reset.
+                concurrent_idx = kernel_side_table.add_kernel(concurrent_kernel)
+                assert kernel_side_table.get_kernel(live_idx) is live_kernel
+                assert kernel_side_table.get_kernel(concurrent_idx) is concurrent_kernel
+                release.set()
+                assert fut.result(timeout=5.0) is None
+        assert kernel_side_table.get_kernel(live_idx) is live_kernel
+        assert kernel_side_table.get_kernel(concurrent_idx) is concurrent_kernel
+        assert kernel_side_table.get_kernel(kernel_side_table.add_kernel(temp_kernel)) is temp_kernel
     finally:
         with kernel_side_table.lock:
             kernel_side_table.id_to_kernel, kernel_side_table.kernel_to_id, kernel_side_table.constant_args = saved_tables
-    assert calls == [(b"ok", torch.device("cpu"), calls[0][2], str(out))]
+    assert len(calls) == 1
+    payload, device, options, path = calls[0]
+    assert payload == b"ok"
+    assert device == torch.device("cpu")
+    assert path == str(out)
+    assert options["compile_threads"] == 1
+    assert options == {**compile_pool._OPTIONS, "compile_threads": 1}
 
     def failing_compile(*args):
         raise RuntimeError("boom")
@@ -1151,6 +1165,19 @@ def test_in_process_compile_override_validation_and_execution(monkeypatch, tmp_p
         assert (res.capacity, res.limit, res.min_worker_bytes) == (1, 1, 256 << 20)
         assert compile_pool.allocate_workers([res], [8], ["spark0"]) == [1]
 
+    # An integrated headroom override above headroom_bytes gates in-process capacity.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (2 << 30, 123 << 30))
+    monkeypatch.setattr(compile_pool.host_memory, "available_bytes", lambda: 2 << 30)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    with host_memory.integrated_headroom_bytes_override(2 << 30), compile_pool.in_process_compile_override(True):
+        res_tight = compile_pool.compiler_resources(
+            torch.device("cuda:0"), headroom_bytes=1 << 30, compile_workers=1
+        )
+        assert res_tight.headroom == (2 << 30)
+        assert res_tight.capacity == 0
+        with pytest.raises(MemoryError, match="no capacity"):
+            compile_pool.allocate_workers([res_tight], [1], ["spark0"])
+
     # Discrete GPU: enforces VRAM headroom and reports capacity=0 when free - headroom < 256 MiB.
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1200 << 20, 96 << 30))
@@ -1161,3 +1188,49 @@ def test_in_process_compile_override_validation_and_execution(monkeypatch, tmp_p
         assert res_disc.capacity == 0
         with pytest.raises(MemoryError):
             compile_pool.allocate_workers([res_disc], [1], ["gpu0"])
+
+
+def test_in_process_compile_stalled_close_times_out_without_pinning_exit():
+    script = textwrap.dedent(
+        """
+        import contextlib
+        import threading
+        from ignition.preparation import compile_pool
+        from ignition.preparation.aot import _CompilationHeartbeat
+
+        started = threading.Event()
+        never = threading.Event()
+
+        def stalled_compile(payload, device, options, path, *rest):
+            started.set()
+            never.wait()
+
+        compile_pool._compile_forward = stalled_compile
+        heartbeat = _CompilationHeartbeat.__new__(_CompilationHeartbeat)
+        heartbeat.collective_error = None
+        heartbeat.heartbeat_interval = 0.05
+        heartbeat.stall_timeout = 0.2
+        heartbeat.next_heartbeat = float("inf")
+        with compile_pool.in_process_compile_override(True):
+            scope = contextlib.ExitStack()
+            pool = scope.enter_context(compile_pool.CompilePool("cpu", workers=1))
+            pool.submit_payload(b"payload", "artifact.pt")
+            assert started.wait(5)
+            try:
+                heartbeat.close_compiler(scope, pool, closing_status="done")
+            except TimeoutError as failure:
+                assert "compiler shutdown timed out" in str(failure)
+            else:
+                raise AssertionError("stalled compiler close did not time out")
+        print("stalled-close-exited")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "stalled-close-exited" in result.stdout

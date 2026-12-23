@@ -6,7 +6,9 @@
 
 import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import queue
+import threading
+from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -122,20 +124,19 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     available = host_memory.available_bytes()
     if shared:
         available = min(available, free)
+    reserve = headroom if shared else headroom_bytes
+    budget = available if shared else free
     if _IN_PROCESS_COMPILE_OVERRIDE.get():
         # In-process compilation reuses the parent's CUDA primary context and Python process.
         in_process_bytes = _SMALL_INTEGRATED_WORKER_DEVICE_BYTES
-        if (
-            available - headroom < in_process_bytes
-            if shared
-            else free - headroom_bytes < in_process_bytes
-        ):
+        if budget - reserve < in_process_bytes:
             torch.cuda.empty_cache()
             free = device_memory_info(device)[0]
             available = host_memory.available_bytes()
             if shared:
                 available = min(available, free)
-        capacity = 1 if free - headroom_bytes >= in_process_bytes else 0
+            budget = available if shared else free
+        capacity = 1 if budget - reserve >= in_process_bytes else 0
         return CompilerResources(capacity, available, 1, in_process_bytes, headroom, in_process_bytes)
     if small_integrated:
         device_bytes = _SMALL_INTEGRATED_WORKER_DEVICE_BYTES
@@ -146,13 +147,13 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
         worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
         min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
-    if (available - headroom < max_workers * worker_bytes if shared
-            else free - headroom_bytes < max_workers * device_bytes):
+    if budget - reserve < max_workers * (worker_bytes if shared else device_bytes):
         torch.cuda.empty_cache()
         free = device_memory_info(device)[0]
         if shared:
             available = min(host_memory.available_bytes(), free)
-    capacity = max(0, (free - headroom_bytes) // device_bytes)
+        budget = available if shared else free
+    capacity = max(0, (budget - reserve) // device_bytes)
     if compile_workers is None:
         capacity = min(_DEFAULT_MAX_WORKERS, capacity)
     return CompilerResources(capacity, available, limit, worker_bytes, headroom, min_worker_bytes)
@@ -232,33 +233,83 @@ def _compile_forward(
 
 @contextmanager
 def _preserve_kernel_side_table():
-    """Isolate and restore Triton kernel_side_table entries across in-process Dynamo resets."""
+    """Keep Triton kernel_side_table entries intact while an in-process Dynamo reset runs."""
     from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 
-    names = ("id_to_kernel", "kernel_to_id", "constant_args")
+    # Hold the table lock only for the reset window so add_kernel() stays serialized while
+    # lock-free get_kernel() lookups of live forwards keep resolving against the live tables.
     with kernel_side_table.lock:
-        saved = [getattr(kernel_side_table, name) for name in names]
-        for name in names:
-            setattr(kernel_side_table, name, {})
-    try:
-        yield
-    finally:
-        with kernel_side_table.lock:
-            for name, table in zip(names, saved):
-                setattr(kernel_side_table, name, table)
+        instance = kernel_side_table.__dict__
+        had_reset = "reset_table" in instance
+        previous_reset = instance.get("reset_table")
+        kernel_side_table.reset_table = lambda: None
+        try:
+            yield
+        finally:
+            if had_reset:
+                instance["reset_table"] = previous_reset
+            else:
+                del instance["reset_table"]
 
 
-def _compile_forward_in_process(device, *args):
+def _compile_forward_in_process(payload, device, *rest):
     try:
-        with _preserve_kernel_side_table():
-            try:
-                _compile_forward(*args)
-            finally:
+        try:
+            _compile_forward(payload, device, *rest)
+        finally:
+            with _preserve_kernel_side_table():
                 torch._dynamo.reset()
     finally:
-        host_memory.release_unused()
+        host_memory.release_unused(generation=0)
         if device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+class _DaemonCompileExecutor:
+    """Run serial compile work on a daemon thread so a stalled compile cannot pin process exit."""
+
+    def __init__(self):
+        self._tasks: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._closed = False
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = Future()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("cannot submit to a closed in-process compiler")
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name="flare-in-process-compiler", daemon=True
+                )
+                self._thread.start()
+            self._tasks.put((future, fn, args, kwargs))
+        return future
+
+    def _run(self):
+        while True:
+            task = self._tasks.get()
+            if task is None:
+                return
+            future, fn, args, kwargs = task
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as error:  # noqa: BLE001 - deliver compile failures through the Future.
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+
+    def shutdown(self, wait=True):
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._tasks.put(None)
+            thread = self._thread
+        if wait and thread is not None:
+            thread.join()
 
 
 class CompilePool:
@@ -317,10 +368,10 @@ class CompilePool:
         )
         if self._in_process:
             if self.pool is None:
-                # Run in a single background thread so the main thread keeps servicing
+                # Run on a daemon background thread so the main thread keeps servicing
                 # _CompilationHeartbeat polls without spawning a second CUDA primary context.
-                self.pool = ThreadPoolExecutor(max_workers=1)
-            return self.pool.submit(_compile_forward_in_process, self.device, *args)
+                self.pool = _DaemonCompileExecutor()
+            return self.pool.submit(_compile_forward_in_process, *args)
         if self.pool is None:
             runtime_patches.apply()
             if os.name == "nt":
