@@ -16,7 +16,8 @@ fn read_bytes(asset: &Asset) -> Result<Vec<u8>, String> {
     if asset.range.is_some() {
         return Err("reference fixture requires a source configuration file".into());
     }
-    let bytes = std::fs::read(&asset.path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&asset.path)
+        .map_err(|e| format!("{}: {e}", asset.path.display()))?;
     if format!("{:x}", Sha256::digest(&bytes)) != asset.sha256 {
         return Err("reference fixture asset SHA256 mismatch".into());
     }
@@ -42,6 +43,9 @@ pub fn parse_chat_template_arg(
             let path = iter
                 .next()
                 .ok_or_else(|| "--chat-template requires a path".to_owned())?;
+            if path.is_empty() || path.to_str().is_some_and(|value| value.starts_with("--")) {
+                return Err("--chat-template requires a path".into());
+            }
             if chat_template
                 .replace(std::path::PathBuf::from(path))
                 .is_some()
@@ -76,8 +80,8 @@ pub fn chat_template_asset(
         return Ok(snapshot);
     };
     verify_asset(&snapshot)?;
-    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let path = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Asset {
         range: None,
         sha256: format!("{:x}", Sha256::digest(&bytes)),

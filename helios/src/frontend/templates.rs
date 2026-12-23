@@ -71,4 +71,62 @@ mod tests {
         );
         assert!(compile_unmarked("{{ messages }}").is_ok());
     }
+
+    #[test]
+    fn test_support_chat_template_cli_helpers_validate_arguments_and_report_paths() {
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+
+        let parse = |args: &[&str]| {
+            super::super::test_support::parse_chat_template_arg(
+                args.iter().map(OsString::from),
+            )
+        };
+        assert_eq!(
+            parse(&["snap", "fixture", "--chat-template", "tpl.jinja"]).unwrap(),
+            (
+                vec![OsString::from("snap"), OsString::from("fixture")],
+                Some(PathBuf::from("tpl.jinja"))
+            )
+        );
+        assert_eq!(
+            parse(&["--chat-template=tpl.jinja", "snap"]).unwrap(),
+            (vec![OsString::from("snap")], Some(PathBuf::from("tpl.jinja")))
+        );
+        for invalid in [
+            &["--chat-template"][..],
+            &["--chat-template", ""][..],
+            &["--chat-template", "--other"][..],
+            &["--chat-template="][..],
+        ] {
+            assert_eq!(
+                parse(invalid).unwrap_err(),
+                "--chat-template requires a path",
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(
+            parse(&["--chat-template", "a", "--chat-template=b"]).unwrap_err(),
+            "--chat-template may be specified at most once"
+        );
+
+        let fixture_path = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/templates/kimi3/chat_template.jinja"
+        ));
+        let bytes = std::fs::read(&fixture_path).unwrap();
+        let snapshot = super::super::Asset {
+            path: fixture_path,
+            range: None,
+            sha256: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes)),
+        };
+        let missing = Path::new("nonexistent-chat-template-for-test.jinja");
+        let error = super::super::test_support::chat_template_asset(snapshot, Some(missing))
+            .err()
+            .expect("missing override file must fail");
+        assert!(
+            error.contains("nonexistent-chat-template-for-test.jinja"),
+            "missing path in error: {error}"
+        );
+    }
 }

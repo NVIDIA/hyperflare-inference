@@ -316,11 +316,18 @@ fn gemma_templates_checkpoint_preamble_messages_and_tool_rounds() {
 fn segmented_xtml_preserves_boundaries_before_seeded_assistant_and_later_turns() {
     let source = include_str!("fixtures/templates/kimi3/chat_template.jinja");
     let annotated = frontend(source, TemplateEncoding::TokenSegments);
-    assert!(try_frontend(
+    let error = try_frontend(
         &source.replace("{%- mark ns.segments | length -%}", ""),
         TemplateEncoding::TokenSegments,
     )
-    .is_err());
+    .err()
+    .expect("unannotated Kimi K3 template must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("chat template requires message-boundary mark annotations"),
+        "unexpected error: {error}"
+    );
     let messages = json!([
         {"role":"system","content":"Long instructions. ".repeat(1000)},
         {"role":"assistant","content":"Opening reply"},
