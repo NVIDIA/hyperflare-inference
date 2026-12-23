@@ -2117,6 +2117,12 @@ fn undrained_migration_error(outcome: &KvMigrationOutcome) -> Option<Error> {
     }
 }
 
+#[derive(Default)]
+struct PeerGrammarScratch {
+    row_mask_index: Vec<i32>,
+    compact_masks: Vec<i32>,
+}
+
 /// Drain graph frames already submitted on a peer before abandoning after an undrained migration.
 fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
     executor: &mut E,
@@ -2124,6 +2130,7 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
     leases: &mut crate::offload::PeerGraphLeases,
     started: &mut VecDeque<Instant>,
     completion_buf: &mut Vec<u8>,
+    grammar_scratch: &mut PeerGrammarScratch,
     watchdog_state: &Arc<WatchdogState>,
     timeout: Duration,
 ) -> Result<()> {
@@ -2139,16 +2146,21 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
             let _ = channel.nonblocking(false);
             match message {
                 Ok(Some((GRAMMAR_MASKS, bytes))) => {
-                    let delivered = wire::decode_grammar_masks(&bytes, executor.manifest())
-                        .and_then(|(fence, dma_rows, used_compact_rows, row_mask_index, compact_masks)| {
-                            executor.deliver_grammar_masks(
-                                fence,
-                                dma_rows,
-                                used_compact_rows,
-                                &row_mask_index,
-                                &compact_masks,
-                            )
-                        });
+                    let delivered = wire::decode_grammar_masks_into(
+                        &bytes,
+                        executor.manifest(),
+                        &mut grammar_scratch.row_mask_index,
+                        &mut grammar_scratch.compact_masks,
+                    )
+                    .and_then(|(fence, dma_rows, used_compact_rows)| {
+                        executor.deliver_grammar_masks(
+                            fence,
+                            dma_rows,
+                            used_compact_rows,
+                            &grammar_scratch.row_mask_index,
+                            &grammar_scratch.compact_masks,
+                        )
+                    });
                     if delivered.is_err() {
                         channel_closed = true;
                         if let Some(gd) = &executor.manifest().grammar_delivery {
@@ -2215,6 +2227,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     let mut latched_undrained_error: Option<Error> = None;
     let mut started = VecDeque::new();
     let mut completion_buf = Vec::new();
+    let mut grammar_scratch = PeerGrammarScratch::default();
     enum WakeTuningState {
         Closed,
         Ready,
@@ -2249,6 +2262,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                             leases,
                             &mut started,
                             &mut completion_buf,
+                            &mut grammar_scratch,
                             watchdog_state,
                             timeout,
                         );
@@ -2288,6 +2302,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     leases,
                     &mut started,
                     &mut completion_buf,
+                    &mut grammar_scratch,
                     watchdog_state,
                     timeout,
                 );
@@ -2443,6 +2458,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                             leases,
                             &mut started,
                             &mut completion_buf,
+                            &mut grammar_scratch,
                             watchdog_state,
                             timeout,
                         );
@@ -2450,14 +2466,18 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                 }
                 GRAMMAR_MASKS => {
-                    let (fence, dma_rows, used_compact_rows, row_mask_index, compact_masks) =
-                        wire::decode_grammar_masks(&bytes, executor.manifest())?;
+                    let (fence, dma_rows, used_compact_rows) = wire::decode_grammar_masks_into(
+                        &bytes,
+                        executor.manifest(),
+                        &mut grammar_scratch.row_mask_index,
+                        &mut grammar_scratch.compact_masks,
+                    )?;
                     executor.deliver_grammar_masks(
                         fence,
                         dma_rows,
                         used_compact_rows,
-                        &row_mask_index,
-                        &compact_masks,
+                        &grammar_scratch.row_mask_index,
+                        &grammar_scratch.compact_masks,
                     )?;
                     watchdog_state.record_progress();
                 }
@@ -2721,6 +2741,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         leases,
                         &mut started,
                         &mut completion_buf,
+                        &mut grammar_scratch,
                         watchdog_state,
                         timeout,
                     );
@@ -2751,6 +2772,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     leases,
                     &mut started,
                     &mut completion_buf,
+                    &mut grammar_scratch,
                     watchdog_state,
                     timeout,
                 );
@@ -2778,6 +2800,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     leases,
                     &mut started,
                     &mut completion_buf,
+                    &mut grammar_scratch,
                     watchdog_state,
                     timeout,
                 );

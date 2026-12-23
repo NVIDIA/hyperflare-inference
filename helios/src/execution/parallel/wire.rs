@@ -611,16 +611,20 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
         let masks_bytes = desc
             .masks_bytes()
             .ok_or_else(|| invalid("grammar delivery masks size overflow"))?;
-        let packet_bytes = 24usize
-            .checked_add(index_bytes)
-            .and_then(|n| n.checked_add(masks_bytes));
-        if packet_bytes.is_none_or(|n| n > MAX_PACKET) {
+        if grammar_masks_packet_bytes(index_bytes, masks_bytes).is_none() {
             return Err(invalid(
                 "grammar delivery compact mask payload exceeds the tensor-parallel control packet capacity",
             ));
         }
     }
     Ok(())
+}
+
+fn grammar_masks_packet_bytes(index_bytes: usize, masks_bytes: usize) -> Option<usize> {
+    24usize
+        .checked_add(index_bytes)?
+        .checked_add(masks_bytes)
+        .filter(|&n| n <= MAX_PACKET)
 }
 
 /// Logical I/O schema only; CUDA addresses and handles never cross processes.
@@ -886,10 +890,12 @@ pub(super) fn encode_grammar_masks_into(
     }
 }
 
-pub(super) fn decode_grammar_masks(
+pub(super) fn decode_grammar_masks_into(
     bytes: &[u8],
     manifest: &ExecutionManifest,
-) -> Result<(Fence, usize, usize, Vec<i32>, Vec<i32>)> {
+    row_mask_index: &mut Vec<i32>,
+    compact_masks: &mut Vec<i32>,
+) -> Result<(Fence, usize, usize)> {
     let gd = manifest
         .grammar_delivery
         .as_ref()
@@ -911,15 +917,19 @@ pub(super) fn decode_grammar_masks(
     let raw_index = reader.bytes(index_bytes)?;
     let raw_masks = reader.bytes(masks_bytes)?;
     reader.end()?;
-    let row_mask_index: Vec<i32> = raw_index
-        .chunks_exact(4)
-        .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap()))
-        .collect();
-    let compact_masks: Vec<i32> = raw_masks
-        .chunks_exact(4)
-        .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap()))
-        .collect();
-    Ok((fence, dma_rows, used_compact_rows, row_mask_index, compact_masks))
+    row_mask_index.clear();
+    row_mask_index.extend(
+        raw_index
+            .chunks_exact(4)
+            .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap())),
+    );
+    compact_masks.clear();
+    compact_masks.extend(
+        raw_masks
+            .chunks_exact(4)
+            .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap())),
+    );
+    Ok((fence, dma_rows, used_compact_rows))
 }
 
 pub(super) fn uploads(
@@ -1141,5 +1151,27 @@ fn end_without_outputs(reader: &mut Reader<'_>) -> Result<Vec<OutputDigest>> {
         Ok(Vec::new())
     } else {
         Err(invalid("rank completion size differs from its ABI"))
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn grammar_masks_packet_bounds_prevent_overflow_and_exceeding_max_packet() {
+        let index_bytes: usize = kani::any();
+        let masks_bytes: usize = kani::any();
+        match grammar_masks_packet_bytes(index_bytes, masks_bytes) {
+            Some(total) => {
+                assert!(total >= 24);
+                assert!(total <= MAX_PACKET);
+                assert_eq!(total - 24 - index_bytes, masks_bytes);
+            }
+            None => {
+                let exact = (24u128) + (index_bytes as u128) + (masks_bytes as u128);
+                assert!(exact > MAX_PACKET as u128);
+            }
+        }
     }
 }

@@ -5957,6 +5957,7 @@ mod handoff_perf_tests {
         let mut leases = crate::offload::PeerGraphLeases::default();
         let mut started = VecDeque::from([Instant::now()]);
         let mut comp_buf = Vec::new();
+        let mut grammar_scratch = PeerGrammarScratch::default();
         let wd = Arc::new(WatchdogState::new());
         drain_peer_outstanding_frames(
             &mut engine,
@@ -5964,6 +5965,7 @@ mod handoff_perf_tests {
             &mut leases,
             &mut started,
             &mut comp_buf,
+            &mut grammar_scratch,
             &wd,
             Duration::from_secs(2),
         )
@@ -5991,6 +5993,7 @@ mod handoff_perf_tests {
             &mut leases,
             &mut started2,
             &mut comp_buf,
+            &mut grammar_scratch,
             &wd,
             Duration::from_millis(50),
         );

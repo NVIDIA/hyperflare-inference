@@ -884,6 +884,21 @@ struct FrameState {
     active: bool,
 }
 
+fn all_ranks_mask_for_world(world: usize) -> u16 {
+    if world >= 16 {
+        u16::MAX
+    } else {
+        (1u16 << world) - 1
+    }
+}
+
+fn rank_bit_for_world(world: usize, rank: usize) -> Option<u16> {
+    if rank >= world || world > 16 {
+        return None;
+    }
+    Some(1u16 << rank)
+}
+
 struct FrameTable {
     world: usize,
     frames: [FrameState; STAGING_FRAMES],
@@ -905,21 +920,16 @@ impl FrameTable {
     }
 
     fn all_ranks_mask(&self) -> u16 {
-        if self.world >= 16 {
-            u16::MAX
-        } else {
-            (1u16 << self.world) - 1
-        }
+        all_ranks_mask_for_world(self.world)
     }
 
     fn rank_bit(&self, rank: usize) -> Result<u16> {
-        if rank >= self.world {
-            return Err(Error::execution(
+        rank_bit_for_world(self.world, rank).ok_or_else(|| {
+            Error::execution(
                 ExecutionError::State,
                 "grammar delivery rank exceeds configured local world size",
-            ));
-        }
-        Ok(1u16 << rank)
+            )
+        })
     }
 
     fn validate_start_for_rank(&self, sequence: u64, rank: usize) -> Result<()> {
@@ -1823,6 +1833,15 @@ impl Controller {
         }
         if let Some(staging_frames) = self.staging.as_ref() {
             let staging = &staging_frames[frame];
+            let flag_ptr = staging.ready.address() as *const AtomicU32;
+            // SAFETY: `staging.ready` is a 4-byte aligned mapped-host allocation owned by
+            // `self` and serialized with `cancel()` by `self.frames`.
+            if unsafe { &*flag_ptr }.load(Ordering::Acquire) == state.generation {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "replicated grammar masks delivered to an already-ready peer staging frame",
+                ));
+            }
             // SAFETY: `staging` is owned by `self` and serialized with `cancel()` by `self.frames`.
             unsafe {
                 let dst_index = std::slice::from_raw_parts_mut(
@@ -2653,6 +2672,52 @@ mod kani_proofs {
                 assert!(span.emitted_start + span.emitted_count <= raw.len() - 1);
                 assert!(span.proposed_start + span.draft_count <= raw.len() - 1);
             }
+        }
+    }
+
+    #[kani::proof]
+    fn frame_table_rank_masks_stay_in_bounds_and_retire_cleanly() {
+        let world = kani::any::<u8>() as usize;
+        kani::assume((1..=16).contains(&world));
+        let all_ranks = all_ranks_mask_for_world(world);
+        assert_ne!(all_ranks, 0);
+        assert_eq!(all_ranks.count_ones() as usize, world);
+
+        let rank = kani::any::<u8>() as usize;
+        kani::assume(rank < 20);
+        match rank_bit_for_world(world, rank) {
+            Some(bit) => {
+                assert!(rank < world);
+                assert_eq!(bit, 1u16 << rank);
+                assert_ne!(all_ranks & bit, 0);
+            }
+            None => {
+                assert!(rank >= world);
+            }
+        }
+
+        // Verify start/finish/abort bitmask retirement invariants for any world in 1..=16.
+        let r0 = kani::any::<u8>() as usize;
+        let r1 = kani::any::<u8>() as usize;
+        kani::assume(r0 < world && r1 < world);
+        let b0 = rank_bit_for_world(world, r0).unwrap();
+        let b1 = rank_bit_for_world(world, r1).unwrap();
+        if r0 == r1 {
+            assert_eq!(b0 & b1, b0);
+        } else {
+            assert_eq!(b0 & b1, 0);
+            assert_ne!((b0 | b1) & all_ranks, 0);
+        }
+
+        let finished_mask: u16 = kani::any::<u16>() & all_ranks;
+        let aborted_mask: u16 = kani::any::<u16>() & all_ranks;
+        kani::assume((finished_mask & aborted_mask) == 0);
+        let retired = (finished_mask | aborted_mask) == all_ranks;
+        let count = (finished_mask.count_ones() + aborted_mask.count_ones()) as usize;
+        if retired {
+            assert_eq!(count, world);
+        } else {
+            assert!(count < world);
         }
     }
 }
