@@ -1324,6 +1324,7 @@ struct Active<'a> {
     selected_images: Vec<crate::frontend::images::PreparedImageInput>,
     prepared_image: Option<crate::frontend::images::ProcessedImages>,
     stops: super::stops::TokenStops,
+    stop_scratch: Vec<u32>,
     text_stops: Option<super::stops::TextStops<'a>>,
     carried: Carried,
     checkpoint_accounting: crate::scheduler::CheckpointAccounting,
@@ -1411,6 +1412,7 @@ struct Parked<'a> {
     parked: Option<super::metrics::GaugeGuard<'a>>,
     last_token: Option<u32>,
     stops: super::stops::TokenStops,
+    stop_scratch: Vec<u32>,
     text_stops: Option<super::stops::TextStops<'a>>,
     carried: Carried,
     checkpoint_accounting: crate::scheduler::CheckpointAccounting,
@@ -1467,8 +1469,8 @@ impl Active<'_> {
             if self.incoming.prompt.logprobs {
                 self.held_logprobs.push_back(logprob);
             }
-            let (visible, matched) = self.stops.push(token);
-            for token in visible {
+            let matched = self.stops.push_into(token, &mut self.stop_scratch);
+            for token in self.stop_scratch.drain(..) {
                 let value = self.held_logprobs.pop_front().flatten();
                 self.incoming.emit(match value {
                     Some(value) => GenerationEvent::LogprobToken(value),
@@ -2955,8 +2957,8 @@ impl ModelRuntime {
                 .sampling
                 .validate()
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
-            super::stops::TokenStops::new(
-                prompt.stop_sequences.clone(),
+            super::stops::validate_token_sequences(
+                &prompt.stop_sequences,
                 self.config.contract.vocabulary,
             )?;
             super::stops::validate_strings(
@@ -5732,6 +5734,7 @@ impl<'a> Worker<'a> {
                     Parked {
                         parked: None,
                         stops,
+                        stop_scratch: Vec::new(),
                         text_stops,
                         last_token: None,
                         carried: Carried::default(),
@@ -5794,6 +5797,7 @@ impl<'a> Worker<'a> {
                 next_image: 0,
                 selected_images,
                 prepared_image: None,
+                stop_scratch: parked.stop_scratch,
                 carried: parked.carried,
                 checkpoint_accounting: request.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
@@ -7191,6 +7195,7 @@ impl<'a> Worker<'a> {
             checkpoint_accounting,
             last_token: active.last_token,
             stops: active.stops,
+            stop_scratch: active.stop_scratch,
             text_stops: active.text_stops,
             held_logprobs: active.held_logprobs,
             reasoning: active.reasoning,
@@ -8505,6 +8510,7 @@ impl<'a> Worker<'a> {
                 checkpoint_accounting: active.checkpoint_accounting,
                 last_token: active.last_token,
                 stops: active.stops,
+                stop_scratch: active.stop_scratch,
                 text_stops: active.text_stops,
                 carried: active.carried,
                 held_logprobs: active.held_logprobs,
@@ -10040,6 +10046,7 @@ mod tests {
             selected_images: vec![],
             prepared_image: None,
             stops: super::super::stops::TokenStops::new(vec![], 6).unwrap(),
+            stop_scratch: Vec::new(),
             text_stops: None,
             held_logprobs: VecDeque::new(),
             carried: Carried::default(),
@@ -10236,6 +10243,7 @@ mod tests {
             selected_images: vec![],
             prepared_image: None,
             stops: super::super::stops::TokenStops::new(vec![], 248320).unwrap(),
+            stop_scratch: Vec::new(),
             held_logprobs: VecDeque::new(),
             text_stops: Some(
                 super::super::stops::TextStops::new(&frontend, vec!["END".into()]).unwrap(),
@@ -10314,10 +10322,11 @@ mod tests {
         incoming.observation = Some(false);
         let mut stops =
             super::super::stops::TokenStops::new(vec![vec![10, 248046]], 248320).unwrap();
+        let mut visible = Vec::new();
         for token in [9, 10, 248046] {
             incoming.observe_token(token, 0);
-            let (visible, _) = stops.push(token);
-            for value in visible {
+            stops.push_into(token, &mut visible);
+            for value in visible.drain(..) {
                 incoming.emit_token(value);
             }
         }
