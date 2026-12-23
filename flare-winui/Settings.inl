@@ -197,9 +197,10 @@
             auto memory=runtime_original_[L"memory"];auto first=memory.find_first_not_of(L" \t\r\n\f\v");if(first==std::wstring::npos)memory.clear();else memory.erase(0,first);
             if(!memory.empty())memory.erase(memory.find_last_not_of(L" \t\r\n\f\v")+1);
             int mode=memory.empty()?0:memory==L"greedy"?4:memory.front()==L'-'?2:memory.find_first_of(L"KkMmGgTtBb")!=std::wstring::npos?1:3;
-            double displayed=mode==3?std::stod(memory)*100:mode==1||mode==2?runtime_size_gib(memory):2;
-            if(mode==3)runtime_memory_percent_=displayed;else runtime_memory_gib_=displayed;
-            control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex(mode);runtime_memory_slider(mode,displayed);
+            if(mode==3)runtime_memory_percent_=std::stod(memory)*100;
+            else if(mode==1||mode==2)runtime_memory_gib_=runtime_size_gib(memory);
+            control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex(mode);
+            runtime_memory_slider(mode,mode==3?runtime_memory_percent_:runtime_memory_gib_);
             auto kv=runtime_original_[L"kv"];
             int kvMode=kv==L"context"?1:kv==L"concurrency"?2:kv==L"memory"?0:3;
             control<ComboBox>(L"RuntimeKvLimit").SelectedIndex(kvMode);
