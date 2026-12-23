@@ -541,6 +541,12 @@ pub fn engram_encoding_has_scales(encoding: i32) -> Result<bool> {
     }
 }
 
+/// Row byte width (`2 + embedding_width / 2`) for a single-plane `EXL3_NGRAM_4BIT` table
+/// when `embedding_width` is nonzero and divisible by four.
+pub(crate) fn exl3_ngram_4bit_row_bytes(embedding_width: u32) -> Option<u32> {
+    (embedding_width > 0 && embedding_width % 4 == 0).then(|| 2 + embedding_width / 2)
+}
+
 /// Validate presence or absence of an optional scale plane against `encoding`.
 pub fn engram_scales<'a, T>(encoding: i32, scales: &'a Option<T>) -> Result<Option<&'a T>> {
     if engram_encoding_has_scales(encoding)? {
@@ -622,12 +628,10 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                 {
                     return Err(invalid("single-plane engram table cannot carry scale metadata"));
                 }
-                if table.embedding_width % 4 != 0 {
-                    return Err(invalid(
-                        "EXL3_NGRAM_4BIT engram table requires an embedding width divisible by four",
-                    ));
-                }
-                Some(2 + u64::from(table.embedding_width / 2))
+                let row_bytes = exl3_ngram_4bit_row_bytes(table.embedding_width).ok_or_else(|| {
+                    invalid("EXL3_NGRAM_4BIT engram table requires an embedding width divisible by four")
+                })?;
+                Some(u64::from(row_bytes))
             }
             wire::engram_table::Encoding::Unspecified => {
                 return Err(invalid("engram table has no encoding"));
@@ -2949,6 +2953,11 @@ mod tests {
 
     #[test]
     fn validates_single_plane_exl3_ngram_4bit_engram_table() {
+        assert_eq!(exl3_ngram_4bit_row_bytes(0), None);
+        assert_eq!(exl3_ngram_4bit_row_bytes(158), None);
+        assert_eq!(exl3_ngram_4bit_row_bytes(4), Some(4));
+        assert_eq!(exl3_ngram_4bit_row_bytes(160), Some(82));
+        assert_eq!(exl3_ngram_4bit_row_bytes(u32::MAX - 3), Some(2_147_483_648));
         let mut catalog = Catalog::new();
         let rows = 4u64;
         let width = 160u32;

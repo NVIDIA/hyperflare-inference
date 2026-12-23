@@ -175,10 +175,10 @@ pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u6
         wire::engram_table::Encoding::Fp8E4m3Global if embedding_width > 0 => {
             Ok((u64::from(embedding_width), None))
         }
-        wire::engram_table::Encoding::Exl3Ngram4bit
-            if embedding_width > 0 && embedding_width % 4 == 0 =>
-        {
-            Ok((2 + u64::from(embedding_width / 2), None))
+        wire::engram_table::Encoding::Exl3Ngram4bit => {
+            let row_bytes = crate::core::schema::exl3_ngram_4bit_row_bytes(embedding_width)
+                .ok_or_else(|| invalid("invalid n-gram encoding or embedding width"))?;
+            Ok((u64::from(row_bytes), None))
         }
         _ => Err(invalid("invalid n-gram encoding or embedding width")),
     }
@@ -254,12 +254,9 @@ pub(super) fn decode_with_locations(
             wire::engram_table::Encoding::Exl3Ngram4bit
                 if table.global_scale.to_bits() == 0 =>
             {
-                let (row_bytes, scale_bytes) =
-                    table_row_bytes(table.encoding, table.embedding_width)?;
-                let row_bytes = usize::try_from(row_bytes)
-                    .map_err(|_| invalid("EXL3_NGRAM_4BIT embedding row width overflow"))?;
-                debug_assert!(scale_bytes.is_none());
-                (table.embedding_width, 0, row_bytes, None)
+                let row_bytes = crate::core::schema::exl3_ngram_4bit_row_bytes(table.embedding_width)
+                    .ok_or_else(|| invalid("invalid n-gram encoding or embedding width"))?;
+                (table.embedding_width, 0, row_bytes as usize, None)
             }
             _ => return Err(invalid("invalid n-gram encoding or global scale")),
         };

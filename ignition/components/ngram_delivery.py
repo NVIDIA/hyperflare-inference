@@ -100,13 +100,19 @@ def _ple_lookup_planes(
     weight: torch.Tensor,
     scales: torch.Tensor | None,
     scale: torch.Tensor | None,
+    *,
+    heads: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Validate and reinterpret staged PLE lookup planes for `mode`.
 
     `scale` is the per-tensor global scale tensor for `fp8_e4m3_per_tensor` and
     `nvfp4_group16`. For `exl3_ngram_4bit`, it is the GPU-resident FP16/BF16
     `head_bias` tensor forwarded as `b12x.sequence.ple_embedding`'s
-    `weight_scale` argument while the wire `EngramTable.global_scale` remains 0.
+    `weight_scale` argument while the wire `EngramTable.global_scale` remains 0;
+    the weight must be a 2-D `uint8` tensor with rows of
+    `2 + embedding_width / 2` bytes and the `head_bias` shape must be
+    `(heads, embedding_width)` when `heads` is provided, or otherwise have a
+    positive head count and matching width.
     `bf16` requires `scale` to be `None`.
     """
     if mode == "bf16":
@@ -122,6 +128,18 @@ def _ple_lookup_planes(
     if mode == "exl3_ngram_4bit":
         if scales is not None:
             raise ValueError("exl3_ngram_4bit PLE lookup does not accept a scales plane")
+        if weight.ndim != 2 or weight.dtype != torch.uint8:
+            raise ValueError(
+                f"exl3_ngram_4bit PLE lookup requires a 2-D uint8 weight tensor, got shape "
+                f"{tuple(weight.shape)} and dtype {weight.dtype}"
+            )
+        row_bytes = weight.shape[1]
+        if row_bytes < 4 or (row_bytes - 2) % 2 != 0:
+            raise ValueError(
+                f"exl3_ngram_4bit PLE lookup requires an even row width >= 4 bytes "
+                f"(2 + embedding_width / 2 with embedding_width divisible by four), got {row_bytes}"
+            )
+        embedding_width = 2 * (row_bytes - 2)
         if scale is None:
             raise ValueError("exl3_ngram_4bit PLE lookup requires a head_bias tensor")
         if scale.dtype not in (torch.float16, torch.bfloat16):
@@ -131,6 +149,17 @@ def _ple_lookup_planes(
         if scale.ndim != 2:
             raise ValueError(
                 f"exl3_ngram_4bit PLE lookup requires a 2-D head_bias tensor, got shape {tuple(scale.shape)}"
+            )
+        if heads is not None:
+            if tuple(scale.shape) != (heads, embedding_width):
+                raise ValueError(
+                    f"exl3_ngram_4bit PLE lookup requires head_bias shape "
+                    f"({heads}, {embedding_width}), got {tuple(scale.shape)}"
+                )
+        elif scale.shape[0] <= 0 or scale.shape[1] != embedding_width:
+            raise ValueError(
+                f"exl3_ngram_4bit PLE lookup requires head_bias shape "
+                f"(heads, {embedding_width}) with heads > 0, got {tuple(scale.shape)}"
             )
         return weight.view(torch.int16), scale, None
     if mode == "nvfp4_group16":
@@ -150,7 +179,8 @@ def _lookup(source: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor | N
     wait_for_readiness(source, event, timings, frame, 0, barrier_input, barrier_output, barrier)
     state = require_prepared(plan_from_handle(plan), "sequence.ple_embedding", out.device)
     lookup_weight, lookup_scale, lookup_scale_2 = _ple_lookup_planes(
-        state.query.quant_mode, weight, scales, scale
+        state.query.quant_mode, weight, scales, scale,
+        heads=ids.shape[1] if ids.ndim == 2 else None,
     )
     state.run_lookup(lookup_weight, lookup_scale, lookup_scale_2, ids, count, out,
                      token_count=out.shape[0])
@@ -176,7 +206,7 @@ class PreparedPLELookup:
         self.wait = PreparedReadinessWait(table.timings, 0, barrier=barrier)
         geometry = table.geometry
         lookup_weight, lookup_scale, lookup_scale_2 = _ple_lookup_planes(
-            caps.quant_mode, self.weights, self.scales, table.scale
+            caps.quant_mode, self.weights, self.scales, table.scale, heads=heads
         )
         self.plan = ple_embedding.plan(caps, geometry=geometry.geometry,
             prime_sizes=geometry.prime_sizes, table_offsets=geometry.table_offsets,
