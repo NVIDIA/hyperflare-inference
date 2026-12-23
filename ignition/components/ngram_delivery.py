@@ -111,8 +111,8 @@ def _ple_lookup_planes(
     `weight_scale` argument while the wire `EngramTable.global_scale` remains 0;
     the weight must be a 2-D `uint8` tensor with rows of
     `2 + embedding_width / 2` bytes and the `head_bias` shape must be
-    `(heads, embedding_width)` when `heads` is provided, or otherwise have a
-    positive head count and matching width.
+    `(heads, embedding_width)` with positive `heads` when `heads` is provided,
+    or otherwise have a positive head count and matching width.
     `bf16` requires `scale` to be `None`.
     """
     if mode == "bf16":
@@ -151,6 +151,10 @@ def _ple_lookup_planes(
                 f"exl3_ngram_4bit PLE lookup requires a 2-D head_bias tensor, got shape {tuple(scale.shape)}"
             )
         if heads is not None:
+            if heads <= 0:
+                raise ValueError(
+                    f"exl3_ngram_4bit PLE lookup requires heads > 0, got {heads}"
+                )
             if tuple(scale.shape) != (heads, embedding_width):
                 raise ValueError(
                     f"exl3_ngram_4bit PLE lookup requires head_bias shape "
