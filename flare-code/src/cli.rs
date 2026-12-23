@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use crate::{
     AgentSession, AnswerFormat, AutoAllowApproval, AutoDenyApproval, HarnessConfig,
     client::{
-        AI_GATEWAY_SERVICE_TYPE, DEFAULT_LOOPBACK_URL, DEFAULT_MDNS_DISCOVERY_TIMEOUT,
+        AI_GATEWAY_SERVICE_TYPE, DEFAULT_MDNS_DISCOVERY_TIMEOUT,
         StartupServerSelection, discover_servers, select_startup_server,
     },
     theme::TuiPreferences,
@@ -33,7 +33,7 @@ use crate::{
     about = "Native Rust coding agent for Flare ContinuationService servers"
 )]
 struct Cli {
-    /// Explicit Flare server URL (skips loopback probe and mDNS discovery).
+    /// Explicit Flare server URL (skips mDNS discovery).
     #[arg(long, global = true)]
     url: Option<String>,
 
@@ -288,7 +288,7 @@ async fn run_interactive(cli: &Cli, defaults: &CliServerDefaults) -> ExitCode {
             }
             StartupServerSelection::NoneFound => {
                 eprintln!(
-                    "flare code: {DEFAULT_LOOPBACK_URL}/health was unreachable and no {AI_GATEWAY_SERVICE_TYPE} services were found; pass --url <URL>"
+                    "flare code: no {AI_GATEWAY_SERVICE_TYPE} services were found via mDNS; pass --url <URL>"
                 );
                 return ExitCode::from(1);
             }

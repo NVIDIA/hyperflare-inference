@@ -33,10 +33,6 @@ use crate::proto::{
 
 /// DNS-SD service type advertised by Flare HTTP/gRPC endpoints.
 pub const AI_GATEWAY_SERVICE_TYPE: &str = "_ai-gateway._tcp.local.";
-/// Default loopback endpoint probed before mDNS browsing.
-pub const DEFAULT_LOOPBACK_URL: &str = "http://127.0.0.1:8000";
-
-const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Default mDNS browse window when discovering all advertised `_ai-gateway._tcp.local.` servers.
 pub const DEFAULT_MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1200);
 const MDNS_BROWSE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -314,7 +310,7 @@ pub enum StartupServerSelection {
     Selected(DiscoveredServer),
     /// Multiple reachable Flare servers found and the saved `(server, model)` did not match any.
     Multiple(Vec<DiscoveredServer>),
-    /// No reachable Flare servers found on localhost or mDNS.
+    /// No reachable Flare servers found via mDNS.
     NoneFound,
 }
 
@@ -376,31 +372,17 @@ fn local_hostname_label() -> Option<String> {
     (!short.is_empty()).then(|| short.to_ascii_lowercase())
 }
 
-fn deduplicate_local_and_mdns(
+fn mark_local_and_sort(
     mut servers: Vec<DiscoveredServer>,
     local_host: Option<&str>,
 ) -> Vec<DiscoveredServer> {
-    if let Some(local_idx) = servers
-        .iter()
-        .position(|s| s.is_local && s.url == DEFAULT_LOOPBACK_URL)
-    {
-        let local_model = servers[local_idx].model_id.clone();
-        let host_prefix = local_host.map(|h| format!("{h}:8000"));
-        let dup_mdns_idx = servers.iter().enumerate().find_map(|(idx, s)| {
-            if idx == local_idx || s.is_local {
-                return None;
+    if let Some(host) = local_host {
+        let host_prefix = format!("{host}:");
+        for server in &mut servers {
+            let lower = server.name.to_ascii_lowercase();
+            if lower == host || lower.starts_with(&host_prefix) {
+                server.is_local = true;
             }
-            let same_model = !local_model.is_empty() && s.model_id == local_model;
-            let same_host_port = host_prefix
-                .as_deref()
-                .is_some_and(|p| s.name.to_ascii_lowercase().starts_with(p));
-            (same_model && same_host_port).then_some(idx)
-        });
-        if let Some(mdns_idx) = dup_mdns_idx {
-            // Keep the mDNS advertisement (friendly host name + LAN URL) and mark it local so
-            // the same `flare run --host 0.0.0.0` process never appears twice.
-            servers[mdns_idx].is_local = true;
-            servers.remove(local_idx);
         }
     }
 
@@ -437,22 +419,17 @@ async fn probe_server_capabilities(
     candidate
 }
 
-/// Discovers all reachable Flare servers on the local network (`_ai-gateway._tcp.local.` mDNS)
-/// and on `http://127.0.0.1:8000`, probing `GetCapabilities` concurrently for each endpoint.
+/// Discovers all reachable Flare servers advertised via `_ai-gateway._tcp.local.` mDNS,
+/// probing `GetCapabilities` concurrently for each endpoint.
 pub async fn discover_servers(
     api_key: Option<&str>,
     mdns_timeout: Duration,
 ) -> Vec<DiscoveredServer> {
-    let mdns_task = tokio::task::spawn_blocking(move || {
+    let mdns_services = tokio::task::spawn_blocking(move || {
         browse_all_mdns_gateways(mdns_timeout).unwrap_or_default()
-    });
-    let local_task = tokio::task::spawn_blocking(|| {
-        probe_health_sync(DEFAULT_LOOPBACK_URL, LOCAL_PROBE_TIMEOUT).is_ok()
-    });
-
-    let (mdns_res, local_res) = tokio::join!(mdns_task, local_task);
-    let mdns_services = mdns_res.unwrap_or_default();
-    let local_alive = local_res.unwrap_or(false);
+    })
+    .await
+    .unwrap_or_default();
 
     let mut raw_candidates: Vec<DiscoveredServer> = Vec::new();
     let mut seen_urls = std::collections::HashSet::new();
@@ -479,22 +456,6 @@ pub async fn discover_servers(
         });
     }
 
-    if local_alive && seen_urls.insert(DEFAULT_LOOPBACK_URL.to_owned()) {
-        raw_candidates.push(DiscoveredServer {
-            name: "localhost:8000".into(),
-            url: DEFAULT_LOOPBACK_URL.to_owned(),
-            model_id: String::new(),
-            server_id: String::new(),
-            product: "flare".into(),
-            supports_continuations_grpc: true,
-            supports_vision: false,
-            strict_tools_active: false,
-            max_model_len: 0,
-            is_local: true,
-            reachable: false,
-        });
-    }
-
     let key = api_key.map(str::to_owned);
     let mut handles = Vec::with_capacity(raw_candidates.len());
     for cand in raw_candidates {
@@ -511,27 +472,23 @@ pub async fn discover_servers(
     }
 
     let host = local_hostname_label();
-    deduplicate_local_and_mdns(probed, host.as_deref())
+    mark_local_and_sort(probed, host.as_deref())
 }
 
 /// Resolves the target Flare server URL.
 ///
-/// When `explicit_url` is provided, it is normalized and returned directly. Otherwise this probes
-/// `http://127.0.0.1:8000/health` with a 300 ms timeout before browsing `_ai-gateway._tcp.local.`
-/// via mDNS.
+/// When `explicit_url` is provided, it is normalized and returned directly. Otherwise this browses
+/// `_ai-gateway._tcp.local.` via mDNS.
 pub fn discover_server(explicit_url: Option<&str>) -> Result<String, ClientError> {
     if let Some(url) = explicit_url.map(str::trim).filter(|s| !s.is_empty()) {
         return normalize_base_url(url);
-    }
-    if probe_health_sync(DEFAULT_LOOPBACK_URL, LOCAL_PROBE_TIMEOUT).is_ok() {
-        return Ok(DEFAULT_LOOPBACK_URL.to_owned());
     }
     let discovered = browse_mdns_gateways(MDNS_BROWSE_TIMEOUT)?;
     if let Some(url) = select_discovered_endpoint(&discovered) {
         return Ok(url);
     }
     Err(ClientError::Discovery(format!(
-        "{DEFAULT_LOOPBACK_URL}/health was unreachable and no {AI_GATEWAY_SERVICE_TYPE} services were found; pass --url <URL>"
+        "no {AI_GATEWAY_SERVICE_TYPE} services were found via mDNS; pass --url <URL>"
     )))
 }
 
@@ -1022,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_server_selection_honors_sticky_server_and_model_and_deduplicates_local() {
+    fn startup_server_selection_honors_sticky_server_and_model_and_marks_local_mdns() {
         let s1 = DiscoveredServer {
             name: "pulsar:8000".into(),
             url: "http://192.168.1.10:8000".into(),
@@ -1049,28 +1006,12 @@ mod tests {
             is_local: false,
             reachable: true,
         };
-        let local_dup = DiscoveredServer {
-            name: "localhost:8000".into(),
-            url: DEFAULT_LOOPBACK_URL.into(),
-            model_id: "deepseek-v4".into(),
-            server_id: String::new(),
-            product: "flare".into(),
-            supports_continuations_grpc: true,
-            supports_vision: true,
-            strict_tools_active: true,
-            max_model_len: 1_048_576,
-            is_local: true,
-            reachable: true,
-        };
 
-        // Same-host mDNS advertisement merges with localhost:8000 when model matches.
-        let deduped = deduplicate_local_and_mdns(
-            vec![s1.clone(), s2.clone(), local_dup],
-            Some("pulsar"),
-        );
+        // Same-host mDNS advertisement is marked local and sorted ahead of remote peers.
+        let deduped = mark_local_and_sort(vec![s2.clone(), s1.clone()], Some("pulsar"));
         assert_eq!(deduped.len(), 2);
-        assert!(deduped.iter().any(|s| s.name == "pulsar:8000" && s.is_local));
-        assert!(!deduped.iter().any(|s| s.name == "localhost:8000"));
+        assert!(deduped[0].name == "pulsar:8000" && deduped[0].is_local);
+        assert!(deduped[1].name == "orion:8000" && !deduped[1].is_local);
 
         // Exact sticky `(server, model)` match auto-selects even when multiple servers exist.
         assert_eq!(

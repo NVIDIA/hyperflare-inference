@@ -55,7 +55,7 @@ pub use crate::{
 
 use crate::{
     client::{
-        AI_GATEWAY_SERVICE_TYPE, ClientError, DEFAULT_LOOPBACK_URL, DEFAULT_MDNS_DISCOVERY_TIMEOUT,
+        AI_GATEWAY_SERVICE_TYPE, ClientError, DEFAULT_MDNS_DISCOVERY_TIMEOUT,
         DiscoveredServer, FlareClient, ReceiverStream, StartupServerSelection, discover_servers,
         normalize_base_url, select_startup_server,
     },
@@ -1121,7 +1121,7 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
-    /// Connects to a Flare server (via explicit URL, loopback probe, or mDNS), negotiates
+    /// Connects to a Flare server (via explicit URL or mDNS), negotiates
     /// capabilities, and creates or resumes a turn-boundary continuation.
     pub async fn connect(config: HarnessConfig) -> Result<Self, HarnessError> {
         let url = if let Some(explicit) = config
@@ -1139,7 +1139,7 @@ impl AgentSession {
                 StartupServerSelection::Multiple(mut list) => list.remove(0).url,
                 StartupServerSelection::NoneFound => {
                     return Err(ClientError::Discovery(format!(
-                        "{DEFAULT_LOOPBACK_URL}/health was unreachable and no {AI_GATEWAY_SERVICE_TYPE} services were found; pass --url <URL>"
+                        "no {AI_GATEWAY_SERVICE_TYPE} services were found via mDNS; pass --url <URL>"
                     ))
                     .into());
                 }
@@ -1189,7 +1189,7 @@ impl AgentSession {
         Ok(capabilities)
     }
 
-    /// Discovers all reachable Flare servers on mDNS (`_ai-gateway._tcp.local.`) and localhost.
+    /// Discovers all reachable Flare servers on mDNS (`_ai-gateway._tcp.local.`).
     pub async fn discover_servers(&self) -> Vec<DiscoveredServer> {
         discover_servers(
             self.config.api_key.as_deref(),

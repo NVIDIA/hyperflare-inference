@@ -158,7 +158,7 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/servers",
         usage: "/servers",
-        description: "Browse discovered Flare servers (mDNS + localhost) & switch live",
+        description: "Browse discovered Flare servers (mDNS) & switch live",
     },
     SlashCommandSpec {
         name: "/resume",
@@ -571,7 +571,7 @@ impl SessionPickerState {
     }
 }
 
-/// Interactive server selector state opened by `/servers` (mDNS + localhost).
+/// Interactive server selector state opened by `/servers` (mDNS).
 #[derive(Clone, Debug, Default)]
 pub struct ServerPickerState {
     pub servers: Vec<DiscoveredServer>,
@@ -2795,7 +2795,7 @@ fn render_server_picker_widget(
             vec![
                 Span::styled(margin, Style::default().bg(p.surface)),
                 Span::styled(
-                    "  Scanning mDNS (_ai-gateway._tcp.local.) & localhost…",
+                    "  Scanning mDNS (_ai-gateway._tcp.local.)…",
                     Style::default().fg(p.muted).bg(p.surface),
                 ),
             ],
@@ -4293,7 +4293,7 @@ impl ApprovalHandler for ChannelApprovalHandler {
 }
 
 /// Interactive inline startup server picker shown when multiple Flare servers are discovered
-/// via mDNS/localhost and the user's saved `(server, model)` preference was not matched.
+/// via mDNS and the user's saved `(server, model)` preference was not matched.
 ///
 /// Returns `Ok(Some(server))` when the user picks a server, or `Ok(None)` when cancelled.
 pub async fn run_startup_server_picker(

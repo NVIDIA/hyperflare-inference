@@ -298,8 +298,8 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   of the session, shown beside the model name in the footer), interactive
   `/sessions` and bare `/resume` (with live substring
   filtering, relative timestamps, turn counts, and scrollback restoration),
-  interactive `/servers` (browsing all `_ai-gateway._tcp.local.` mDNS and
-  localhost Flare servers with live `GetCapabilities` probing, `Ctrl-R` rescan,
+  interactive `/servers` (browsing all `_ai-gateway._tcp.local.` mDNS Flare
+  servers with live `GetCapabilities` probing, `Ctrl-R` rescan,
   and live in-session server switching; startup auto-reconnects when the saved
   `(server, model)` pair is still advertised or opens an inline server picker
   when multiple servers are available), `/config` (toggling themes across 10 built-in dark, light, and

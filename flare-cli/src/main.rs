@@ -1435,19 +1435,14 @@ fn resolve_code_server_defaults(
     configuration: &config::Configuration,
     home: &std::path::Path,
 ) -> Result<(Option<String>, Option<String>), Box<dyn std::error::Error>> {
-    let server_url = configuration.server.port.map(|port| {
-        let host = match configuration.server.host {
-            Some(std::net::IpAddr::V4(v4)) if !v4.is_unspecified() => v4.to_string(),
-            Some(std::net::IpAddr::V6(v6)) if !v6.is_unspecified() => format!("[{v6}]"),
-            _ => "127.0.0.1".to_owned(),
-        };
-        format!("http://{host}:{port}")
-    });
+    // `[server]` configures `flare run`'s listen address, not a remote `flare code` target.
+    // Leaving `server_url` unset lets `flare code` discover servers via mDNS unless `--url` is
+    // passed explicitly.
     let raw_key = configuration
         .api_key_with_home(None, Some(home))
         .map_err(|error| error.to_string())?;
     let api_key = (!raw_key.trim().is_empty()).then_some(raw_key);
-    Ok((server_url, api_key))
+    Ok((None, api_key))
 }
 
 #[cfg(test)]
@@ -2002,7 +1997,7 @@ mod tests {
         ))
         .unwrap();
         let (url, key) = super::resolve_code_server_defaults(&cfg, home.path()).unwrap();
-        assert_eq!(url.as_deref(), Some("http://127.0.0.1:8123"));
+        assert_eq!(url, None);
         assert_eq!(key.as_deref(), Some("secret-from-file"));
 
         // Unreadable api_key_file must fail fast instead of silently returning None.
