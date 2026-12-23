@@ -466,9 +466,11 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   finishes VMM remap and channel startup) before restarting persistent workers,
   and resumes HTTP admission if sleep paused it (preserving any explicit
   `Server::pause_admission()`). If CUDA memory allocation fails with OOM during
-  wake, newly mapped ranges roll back cleanly and backups stay intact so
-  `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when already
-  awake.
+  wake and rollback drains and unmaps newly staged ranges cleanly, backups stay
+  intact so `POST /v1/wake_up` can be retried once VRAM is free; if rollback
+  drain or unmap fails, the rank is poisoned (with staged mappings retained on
+  an unconfirmed drain) and the server must be restarted. Idempotent when
+  already awake.
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
   notifies any attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
