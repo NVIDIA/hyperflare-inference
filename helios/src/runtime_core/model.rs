@@ -779,6 +779,10 @@ impl LoadCatalog {
             ),
             None => false,
         };
+        let dedicated_transcription = serving
+            .model_contract
+            .as_ref()
+            .is_some_and(crate::core::schema::is_dedicated_transcription_contract);
         let mut server_config = protobuf::serving_contract(
             serving,
             cores
@@ -798,6 +802,7 @@ impl LoadCatalog {
                 .take()
                 .ok_or_else(|| invalid("model core lacks frontend settings"))?,
             zero_kv,
+            dedicated_transcription,
         )?;
         let mut assets = serde_json::Map::new();
         for asset in descriptor.assets {
@@ -6275,6 +6280,7 @@ mod identity_tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             iteration_bounds: None,
             core_parameters: Vec::new(),

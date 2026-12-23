@@ -252,6 +252,29 @@ from the loaded manifest, greedily packs and micro-coalesces requests into the
 smallest matching `(packed_token_capacity, token_capacity, batch_capacity)`
 bucket, and scatters validated finite float32 readbacks in request order.
 
+### Audio transcription and translation
+
+Single-clip text-outputting cores with `ModelContract.audio_input` and an
+`AUDIO_ENCODE` graph (without `AUDIO_PCM_F32` speech outputs or
+`FrontendContract.speech` on the same `audio_input`) may declare
+`FrontendContract.transcription` (`TranscriptionFrontend`, field 14, tags
+`1..=6`) to serve `/v1/audio/transcriptions` (when `prompt_template` is
+non-empty) and/or `/v1/audio/translations` (when `translation_prompt_template`
+is non-empty; at least one must be non-empty). Both templates render per clip
+via Helios's sandboxed Jinja engine with `audio_samples`, `sample_rate`,
+`audio_channels`, `audio_duration_ms`, `language`, `prompt` (verified at request
+render time to ensure the template consumes `prompt` for the active request
+context, returning HTTP 400 `unsupported_feature` if ignored, and encoded as
+ordinary text so caller text cannot inject control tokens), and `task`
+(`"transcribe"` or `"translate"`), alongside optional `languages` allowlist
+(also compatible with `LANGUAGE_INDEX`), `default_language`, and optional
+`default_max_tokens_per_second` / `default_max_tokens_offset` bounds. Dedicated
+non-chat ASR cores (empty `assistant_marker`, no tools, reasoning,
+`reasoning_effort`, `encode`, or `prefix_boundary`) may use `PromptRawText` with
+tokenizer-only assets, skip grammar compilation, reject HTTP text/chat/completions
+routes with HTTP 400 `unsupported_feature`, and reject gRPC `ContinuationService`
+RPCs with `FAILED_PRECONDITION`.
+
 ### Iterative diffusion and omni graphs
 
 Iterative diffusion cores declare three graph operations—`DIFFUSION_ENCODE`

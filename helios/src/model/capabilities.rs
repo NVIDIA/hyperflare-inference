@@ -102,6 +102,16 @@ pub struct SpeechCapabilities {
     pub supports_ref_text: bool,
 }
 
+/// Structural audio transcription capabilities derived from `FrontendContract.transcription`
+/// and graph I/O bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranscriptionCapabilities {
+    pub has_transcription: bool,
+    pub has_translation: bool,
+    pub binds_language_index: bool,
+    pub dedicated: bool,
+}
+
 /// Structural input/output modalities and variant geometry derived from a loaded core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreCapabilities {
@@ -117,6 +127,7 @@ pub struct CoreCapabilities {
     pub embedding_dim: Option<usize>,
     pub score_dim: Option<usize>,
     pub speech: Option<SpeechCapabilities>,
+    pub transcription: Option<TranscriptionCapabilities>,
     pub iteration_bounds: Option<IterationBounds>,
 }
 
@@ -140,6 +151,7 @@ impl CoreCapabilities {
         let mut prompt_logprobs = false;
         let mut diffusion_encode_binds_image = false;
         let mut prefill_binds_audio_feature_slot = false;
+        let mut binds_language_index = false;
         let mut preview_images = false;
         let mut image_outputs = Vec::new();
         let mut video_outputs = Vec::new();
@@ -171,6 +183,9 @@ impl CoreCapabilities {
                     }
                     ValueSource::AudioFeatureSlot if is_prefill_or_mixed => {
                         prefill_binds_audio_feature_slot = true;
+                    }
+                    ValueSource::LanguageIndex => {
+                        binds_language_index = true;
                     }
                     _ => {}
                 }
@@ -437,7 +452,9 @@ impl CoreCapabilities {
         }
 
         let image_editing = contract.vision.enabled() && diffusion_encode_binds_image;
-        let voice_cloning = contract.audio_input.enabled() && prefill_binds_audio_feature_slot;
+        let voice_cloning = contract.audio_input.enabled()
+            && prefill_binds_audio_feature_slot
+            && contract.frontend.transcription.is_none();
         let speech = if !audio_outputs.is_empty() || contract.frontend.speech.is_some() {
             let sf = contract.frontend.speech.as_ref();
             Some(SpeechCapabilities {
@@ -456,6 +473,25 @@ impl CoreCapabilities {
             None
         };
 
+        let transcription = contract
+            .frontend
+            .transcription
+            .as_ref()
+            .filter(|tf| {
+                contract.audio_input.enabled()
+                    && has_text_output
+                    && !contract.has_audio_output()
+                    && contract.frontend.speech.is_none()
+                    && (!tf.prompt_template.trim().is_empty()
+                        || !tf.translation_prompt_template.trim().is_empty())
+            })
+            .map(|tf| TranscriptionCapabilities {
+                has_transcription: !tf.prompt_template.trim().is_empty(),
+                has_translation: !tf.translation_prompt_template.trim().is_empty(),
+                binds_language_index,
+                dedicated: contract.is_dedicated_transcription(),
+            });
+
         Ok(Self {
             input_modalities,
             output_modalities,
@@ -469,6 +505,7 @@ impl CoreCapabilities {
             embedding_dim,
             score_dim,
             speech,
+            transcription,
             iteration_bounds: contract.iteration_bounds,
         })
     }
@@ -500,6 +537,22 @@ impl CoreCapabilities {
     /// (`/v1/audio/speech`, `/v1/audio/voices`).
     pub fn serves_audio_speech(&self) -> bool {
         self.produces(Modality::Audio) && self.default_streaming_audio_output().is_some()
+    }
+
+    /// Whether this core declares a transcription prompt template (`/v1/audio/transcriptions`).
+    pub fn serves_audio_transcription(&self) -> bool {
+        self.transcription.is_some_and(|t| t.has_transcription)
+    }
+
+    /// Whether this core declares a translation prompt template (`/v1/audio/translations`).
+    pub fn serves_audio_translation(&self) -> bool {
+        self.transcription.is_some_and(|t| t.has_translation)
+    }
+
+    /// Whether this core is a dedicated non-chat ASR core (transcription declared with an empty
+    /// `assistant_marker`).
+    pub fn is_dedicated_audio_transcription(&self) -> bool {
+        self.transcription.is_some_and(|t| t.dedicated)
     }
 
     /// Default streaming autoregressive `AUDIO_PCM_F32` output variant, if any.
@@ -741,6 +794,7 @@ mod tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {

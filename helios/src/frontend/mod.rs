@@ -34,6 +34,26 @@ pub(crate) fn validate_chat_template(source: &str) -> Result<()> {
     })
 }
 
+/// Compiled model-provided Jinja template for `/v1/audio/transcriptions` and `/v1/audio/translations`.
+pub struct CompiledTranscriptionTemplate {
+    template: jinja::CompiledTemplate,
+}
+
+const PROMPT_PROBE_SENTINEL_A: &str = "__flare_transcription_prompt_probe_a__";
+const PROMPT_PROBE_SENTINEL_B: &str = "__flare_transcription_prompt_probe_b__";
+
+impl CompiledTranscriptionTemplate {
+    pub fn compile(source: &str) -> Result<Self> {
+        let template = templates::compile_unmarked(source).map_err(|error| {
+            Error::frontend(FrontendError::Template(Failure::caused_by(
+                error.to_string(),
+                error,
+            )))
+        })?;
+        Ok(Self { template })
+    }
+}
+
 pub struct Asset {
     pub path: PathBuf,
     pub sha256: String,
@@ -1142,6 +1162,8 @@ pub struct Frontend {
     template_encoding: TemplateEncoding,
     template: Option<jinja::CompiledTemplate>,
     template_source: String,
+    transcription_template: Option<CompiledTranscriptionTemplate>,
+    translation_template: Option<CompiledTranscriptionTemplate>,
     bos_token_id: Option<u32>,
     /// Accepted `reasoning_effort` values declared by the core, when it declares them.
     reasoning_effort: Option<crate::model::contract::EnumValues>,
@@ -1223,6 +1245,24 @@ impl Frontend {
     pub(crate) fn with_max_encode_threads(mut self, max_threads: usize) -> Self {
         self.encode_threads = EncodeThreadBudget::new(max_threads);
         self
+    }
+
+    pub fn with_transcription_templates(
+        mut self,
+        prompt_template: Option<&str>,
+        translation_prompt_template: Option<&str>,
+    ) -> Result<Self> {
+        let prompt_src = prompt_template.filter(|s| !s.is_empty());
+        let translate_src = translation_prompt_template.filter(|s| !s.is_empty());
+        self.transcription_template = match prompt_src {
+            Some(source) => Some(CompiledTranscriptionTemplate::compile(source)?),
+            None => None,
+        };
+        self.translation_template = match translate_src {
+            Some(source) => Some(CompiledTranscriptionTemplate::compile(source)?),
+            None => None,
+        };
+        Ok(self)
     }
     pub fn bos_token_id(&self) -> Option<u32> {
         self.bos_token_id
@@ -1924,6 +1964,8 @@ impl Frontend {
             template_encoding: TemplateEncoding::Text,
             template,
             template_source,
+            transcription_template: None,
+            translation_template: None,
             defaults,
             encode_threads: EncodeThreadBudget::new(default_parallel_encode_threads()),
         };
@@ -2038,6 +2080,111 @@ impl Frontend {
                     error,
                 )))
             })
+    }
+
+    /// Renders the compiled transcription or translation prompt template attached to this
+    /// frontend and tokenizes it while keeping any untrusted request fields (omitted from
+    /// `control_keys`) encoded with the ordinary tokenizer so user-supplied text such as
+    /// `prompt` cannot inject control tokens.
+    pub fn render_transcription_prompt(
+        &self,
+        translate: bool,
+        context: &Map<String, Json>,
+        control_keys: &[&str],
+    ) -> Result<Vec<u32>> {
+        let template = if translate {
+            self.translation_template.as_ref().ok_or_else(|| {
+                Error::frontend(FrontendError::Template(Failure::new(
+                    "audio translation prompt template is not configured",
+                )))
+            })?
+        } else {
+            self.transcription_template.as_ref().ok_or_else(|| {
+                Error::frontend(FrontendError::Template(Failure::new(
+                    "transcription prompt template is not configured",
+                )))
+            })?
+        };
+        self.render_transcription_prompt_with(template, context, control_keys)
+    }
+
+    fn render_transcription_prompt_with(
+        &self,
+        template: &CompiledTranscriptionTemplate,
+        context: &Map<String, Json>,
+        control_keys: &[&str],
+    ) -> Result<Vec<u32>> {
+        let rendered = template
+            .template
+            .render_with_defaults(context, &[], control_keys)
+            .map_err(|error| {
+                Error::frontend(FrontendError::Template(Failure::caused_by(
+                    error.to_string(),
+                    error,
+                )))
+            })?;
+        // Fail closed when a caller supplies `prompt` but this template branch ignores it for the
+        // active request context (language, audio duration, task). When `rendered.text` matches
+        // `prompt = null`, probe with a distinct sentinel so templates with a fallback literal
+        // (`{{ prompt or "default" }}`) still accept a caller passing that exact literal.
+        if let Some(prompt_value) = context.get("prompt").filter(|v| !v.is_null()) {
+            let mut without_ctx = context.clone();
+            without_ctx.insert("prompt".into(), Json::Null);
+            let without = template
+                .template
+                .render_with_defaults(&without_ctx, &[], control_keys)
+                .map_err(|error| {
+                    Error::frontend(FrontendError::Template(Failure::caused_by(
+                        error.to_string(),
+                        error,
+                    )))
+                })?;
+            if rendered.text == without.text {
+                let sentinel = match prompt_value.as_str() {
+                    Some(PROMPT_PROBE_SENTINEL_A) => PROMPT_PROBE_SENTINEL_B,
+                    _ => PROMPT_PROBE_SENTINEL_A,
+                };
+                let mut sentinel_ctx = without_ctx;
+                sentinel_ctx.insert("prompt".into(), Json::from(sentinel));
+                let with_sentinel = template
+                    .template
+                    .render_with_defaults(&sentinel_ctx, &[], control_keys)
+                    .map_err(|error| {
+                        Error::frontend(FrontendError::Template(Failure::caused_by(
+                            error.to_string(),
+                            error,
+                        )))
+                    })?;
+                if with_sentinel.text == without.text {
+                    return Err(Error::admission(
+                        crate::AdmissionError::Feature,
+                        "prompt is not supported by this model core",
+                    ));
+                }
+            }
+        }
+        let text = rendered.text;
+        let ordinary = rendered.ordinary;
+        let (ids, offsets) =
+            encode_with_budget(&self.tokenizer, &text, false, &self.encode_threads)?;
+        if ordinary.is_empty() {
+            return Ok(ids);
+        }
+        let mut out_ids = Vec::with_capacity(ids.len());
+        let mut out_offsets = Vec::with_capacity(offsets.len());
+        self.push_segment(
+            &text,
+            &ordinary,
+            &ids,
+            &offsets,
+            0,
+            true,
+            &mut out_ids,
+            &mut out_offsets,
+            None,
+            None,
+        )?;
+        Ok(out_ids)
     }
 
     pub fn render_chat(
@@ -2408,6 +2555,7 @@ impl Frontend {
                     &seg_ids,
                     &seg_offsets,
                     image_sources.len(),
+                    false,
                     &mut token_ids,
                     &mut offsets,
                     build_prefix.then_some(&mut text_cuts),
@@ -2521,6 +2669,7 @@ impl Frontend {
                 &seg_ids,
                 &seg_offsets,
                 images,
+                false,
                 &mut suffix_ids,
                 &mut suffix_offsets,
                 build_prefix.then_some(&mut suffix_cuts),
@@ -2744,6 +2893,7 @@ impl Frontend {
         ids: &[u32],
         offsets: &[(usize, usize)],
         images: usize,
+        all_added_are_controls: bool,
         ids_out: &mut Vec<u32>,
         offsets_out: &mut Vec<(usize, usize)>,
         mut cuts_out: Option<&mut Vec<prefix::TextCut>>,
@@ -2753,6 +2903,7 @@ impl Frontend {
             .tokenizer
             .get_added_vocabulary()
             .get_added_tokens_decoder();
+        let is_control = |id: u32| all_added_are_controls || self.controls.contains(&id);
         // An added token with lstrip or rstrip also covers adjacent whitespace, which may be
         // request text. Only the token's own bytes decide whether the request spelled it.
         let spelled = |at: usize| {
@@ -2775,7 +2926,7 @@ impl Frontend {
         // image placeholder that positions an attached image.
         let closes = |at: usize| {
             let id = ids[at];
-            (added.contains_key(&id) && !(self.controls.contains(&id) && spelled(at)))
+            (added.contains_key(&id) && !(is_control(id) && spelled(at)))
                 || positional == Some(id)
         };
         let (mut from, mut from_byte, mut dirty) = (0, 0, false);
@@ -2783,7 +2934,7 @@ impl Frontend {
         let mut first_region_dirty = false;
         for at in 0..=ids.len() {
             if at < ids.len() && !closes(at) {
-                dirty |= self.controls.contains(&ids[at]) && added.contains_key(&ids[at]);
+                dirty |= is_control(ids[at]) && added.contains_key(&ids[at]);
                 continue;
             }
             if first_region {
@@ -2799,7 +2950,7 @@ impl Frontend {
                     offsets,
                     from..at,
                     from_byte..end,
-                    |idx| self.controls.contains(&ids[idx]) && added.contains_key(&ids[idx]),
+                    |idx| is_control(ids[idx]) && added.contains_key(&ids[idx]),
                     ids_out,
                     offsets_out,
                 )?;
@@ -3343,6 +3494,8 @@ mod tests {
             straddle_half: 0,
             template,
             template_source: source,
+            transcription_template: None,
+            translation_template: None,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
             reasoning_effort: None,
@@ -3454,6 +3607,8 @@ mod tests {
                 straddle_half: 4,
                 template: Some(jinja::CompiledTemplate::compile(source).unwrap()),
                 template_source: source.to_owned(),
+                transcription_template: None,
+                translation_template: None,
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
                 reasoning_effort: None,
@@ -3616,6 +3771,8 @@ mod tests {
                 straddle_half: 0,
                 template,
                 template_source: source,
+                transcription_template: None,
+                translation_template: None,
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
                 reasoning_effort: None,
@@ -3856,6 +4013,8 @@ mod tests {
             straddle_half: 0,
             template,
             template_source: source.to_owned(),
+            transcription_template: None,
+            translation_template: None,
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         };

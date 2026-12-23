@@ -49,6 +49,10 @@ const AUDIO_SPEECH_PROTOCOL: &str = "audio-speech";
 const EMBEDDINGS_PROTOCOL: &str = "embeddings";
 /// The profile's token for the rerank route under `/v1`.
 const RERANK_PROTOCOL: &str = "rerank";
+/// The profile's token for the audio-transcriptions route under `/v1`.
+const AUDIO_TRANSCRIPTION_PROTOCOL: &str = "audio-transcriptions";
+/// The profile's token for the audio-translations route under `/v1`.
+const AUDIO_TRANSLATION_PROTOCOL: &str = "audio-translations";
 /// Longest wait for the mDNS thread to report its interfaces while registering.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest time withdrawing an advertisement and stopping the mDNS thread takes in total, so an
@@ -76,7 +80,7 @@ pub struct Endpoint {
 /// returning `None` if no supported HTTP serving modality is advertised.
 pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<String> {
     let mut tokens = Vec::new();
-    if capabilities.produces(Modality::Text) {
+    if capabilities.produces(Modality::Text) && !capabilities.is_dedicated_audio_transcription() {
         tokens.extend(TEXT_PROTOCOLS);
     }
     if capabilities.produces(Modality::Image) {
@@ -93,6 +97,12 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<Str
     }
     if capabilities.serves_rerank() {
         tokens.push(RERANK_PROTOCOL);
+    }
+    if capabilities.serves_audio_transcription() {
+        tokens.push(AUDIO_TRANSCRIPTION_PROTOCOL);
+    }
+    if capabilities.serves_audio_translation() {
+        tokens.push(AUDIO_TRANSLATION_PROTOCOL);
     }
     (!tokens.is_empty()).then(|| tokens.join(","))
 }
@@ -1211,6 +1221,7 @@ mod tests {
             embedding_dim: None,
             score_dim: None,
             speech: None,
+            transcription: None,
             iteration_bounds: None,
         };
         assert_eq!(
@@ -1559,6 +1570,7 @@ mod tests {
             embedding_dim: None,
             score_dim: None,
             speech: None,
+            transcription: None,
             iteration_bounds: None,
         };
         assert_eq!(protocols_for_capabilities(&rgb_only), None);
@@ -1578,6 +1590,49 @@ mod tests {
             audio: None,
         });
         assert_eq!(protocols_for_capabilities(&nv12).as_deref(), Some("videos"));
+
+        let mut asr = CoreCapabilities {
+            input_modalities: vec![Modality::Text, Modality::Audio],
+            output_modalities: vec![Modality::Text],
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: false,
+            preview_images: false,
+            image_outputs: Vec::new(),
+            video_outputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            speech: None,
+            transcription: Some(flare_helios::model::TranscriptionCapabilities {
+                has_transcription: true,
+                has_translation: false,
+                binds_language_index: false,
+                dedicated: false,
+            }),
+            iteration_bounds: None,
+            embedding_dim: None,
+            score_dim: None,
+        };
+        let tr_protocols = protocols_for_capabilities(&asr).unwrap();
+        assert!(tr_protocols.split(',').any(|p| p == "chat-completions"));
+        assert!(tr_protocols.split(',').any(|p| p == "audio-transcriptions"));
+        assert!(!tr_protocols.split(',').any(|p| p == "audio-translations"));
+
+        asr.transcription.as_mut().unwrap().has_translation = true;
+        let tr_and_tl = protocols_for_capabilities(&asr).unwrap();
+        assert!(tr_and_tl.split(',').any(|p| p == "audio-translations"));
+
+        asr.transcription.as_mut().unwrap().dedicated = true;
+        let dedicated_protocols = protocols_for_capabilities(&asr).unwrap();
+        assert_eq!(
+            dedicated_protocols,
+            "audio-transcriptions,audio-translations"
+        );
+
+        asr.transcription.as_mut().unwrap().has_transcription = false;
+        assert_eq!(
+            protocols_for_capabilities(&asr).as_deref(),
+            Some("audio-translations")
+        );
     }
 
     #[test]

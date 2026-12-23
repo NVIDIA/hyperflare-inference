@@ -4944,6 +4944,7 @@ mod tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             core_parameters: vec![],
         };

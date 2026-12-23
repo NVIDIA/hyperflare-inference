@@ -733,7 +733,9 @@ impl HttpState {
     fn text_runtime(
         &self,
     ) -> std::result::Result<(&Arc<ModelRuntime>, &Arc<crate::grammar::GrammarCompiler>), Error> {
-        if !self.capabilities.produces(crate::model::Modality::Text) {
+        if !self.capabilities.produces(crate::model::Modality::Text)
+            || self.capabilities.is_dedicated_audio_transcription()
+        {
             return Err(Error::admission(
                 AdmissionError::Feature,
                 "text generation is not supported by this model core",
@@ -1120,6 +1122,17 @@ impl Server {
         let max_encode_threads = config
             .frontend_workers
             .min(frontend.max_encode_threads());
+        let frontend = if capabilities.transcription.is_some()
+            && let Some(tf) = model.contract.frontend.transcription.as_ref()
+        {
+            frontend.with_transcription_templates(
+                (!tf.prompt_template.is_empty()).then_some(tf.prompt_template.as_str()),
+                (!tf.translation_prompt_template.is_empty())
+                    .then_some(tf.translation_prompt_template.as_str()),
+            )?
+        } else {
+            frontend
+        };
         let frontend = Arc::new(frontend.with_max_encode_threads(max_encode_threads));
         // SAFETY: The caller grants exclusive graph/storage access and retains
         // their owners until drain. This server propagates that obligation to the
@@ -1147,7 +1160,9 @@ impl Server {
                 )?
             }))
         } else {
-            let grammar = if capabilities.produces(crate::model::Modality::Text) {
+            let grammar = if capabilities.produces(crate::model::Modality::Text)
+                && !capabilities.is_dedicated_audio_transcription()
+            {
                 let delimiters =
                     crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
                 Some(Arc::new(crate::grammar::GrammarCompiler::new(
@@ -1595,6 +1610,18 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .route(
             "/v1/audio/speech",
             post(audio::create_speech)
+                .layer(Extension(model_catalog.clone()))
+                .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio::create_transcription)
+                .layer(Extension(model_catalog.clone()))
+                .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
+        )
+        .route(
+            "/v1/audio/translations",
+            post(audio::create_translation)
                 .layer(Extension(model_catalog))
                 .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
         )

@@ -1939,6 +1939,7 @@ mod tests {
             embedding_dim: None,
             score_dim: None,
             speech: None,
+            transcription: None,
             video_outputs: vec![
                 VideoOutputVariant {
                     graph_name: "decode_720p_5s".into(),

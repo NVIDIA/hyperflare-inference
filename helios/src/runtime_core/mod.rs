@@ -75,6 +75,9 @@ pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> cr
 pub fn validate_core_parameter_declarations(value: &wire::ModelContract) -> crate::Result<()> {
     protobuf::validate_core_parameter_declarations(value)
 }
+pub fn validate_eos_token_ids(ids: &[u32], allow_empty: bool) -> crate::Result<()> {
+    protobuf::validate_eos_token_ids(ids, allow_empty)
+}
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
 mod publishers;

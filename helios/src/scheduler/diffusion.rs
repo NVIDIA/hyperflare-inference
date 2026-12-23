@@ -3186,6 +3186,7 @@ mod tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -4478,6 +4479,7 @@ mod lifecycle_tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -5851,6 +5853,7 @@ mod omni_tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -6436,6 +6439,7 @@ mod omni_tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {

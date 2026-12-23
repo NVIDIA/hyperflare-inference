@@ -542,6 +542,81 @@ pub fn is_zero_kv_contract(model: &crate::runtime_core::wire::ModelContract) -> 
     )
 }
 
+/// Whether a protobuf `ModelContract` emits text tokens (matching `PreparedContract::has_text_output`).
+fn model_has_text_output(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    let has_text_forward = model.graphs.iter().any(|graph| {
+        matches!(
+            crate::runtime_core::wire::GraphOperation::try_from(graph.kind),
+            Ok(crate::runtime_core::wire::GraphOperation::Prefill
+                | crate::runtime_core::wire::GraphOperation::TerminalPrefill
+                | crate::runtime_core::wire::GraphOperation::ScoredPrefill
+                | crate::runtime_core::wire::GraphOperation::Resume
+                | crate::runtime_core::wire::GraphOperation::Decode
+                | crate::runtime_core::wire::GraphOperation::Speculative
+                | crate::runtime_core::wire::GraphOperation::Mixed)
+        )
+    });
+    if !has_text_forward {
+        return false;
+    }
+    let any_explicit = model.graphs.iter().any(|graph| !graph.outputs.is_empty());
+    if !any_explicit {
+        return model.vocabulary > 0;
+    }
+    model.graphs.iter().any(|graph| {
+        graph.outputs.iter().any(|output| {
+            output.kind == crate::runtime_core::wire::OutputKind::TextTokens as i32
+        })
+    })
+}
+
+/// Whether a protobuf `ModelContract` emits `AUDIO_PCM_F32` outputs.
+fn model_has_audio_output(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    model.graphs.iter().any(|graph| {
+        graph.outputs.iter().any(|output| {
+            output.kind == crate::runtime_core::wire::OutputKind::AudioPcmF32 as i32
+        })
+    })
+}
+
+/// Whether a protobuf `ModelContract` declares a dedicated non-chat audio transcription/translation
+/// core (`frontend.transcription` present with enabled `audio_input`, text outputs, empty
+/// `assistant_marker`, non-diffusion, no audio speech outputs, and no chat-only tools/reasoning/
+/// reasoning_effort/encode/prefix_boundary), allowing `PromptRawText` with tokenizer-only assets.
+///
+/// Must stay aligned with `crate::model::contract::PreparedContract::is_dedicated_transcription`.
+pub fn is_dedicated_transcription_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    if contract_mode(model) != ContractMode::Text
+        || !model_has_text_output(model)
+        || model_has_audio_output(model)
+    {
+        return false;
+    }
+    let audio_enabled = model
+        .audio_input
+        .as_ref()
+        .is_some_and(|a| a.sample_rate > 0 && a.channels > 0 && a.max_samples > 0);
+    if !audio_enabled {
+        return false;
+    }
+    let Some(frontend) = model.frontend.as_ref() else {
+        return false;
+    };
+    let Some(tf) = frontend.transcription.as_ref() else {
+        return false;
+    };
+    let has_template = !tf.prompt_template.trim().is_empty()
+        || !tf.translation_prompt_template.trim().is_empty();
+    has_template
+        && frontend.speech.is_none()
+        && frontend.assistant_marker.is_empty()
+        && frontend.tools.is_none()
+        && frontend.reasoning.is_none()
+        && frontend.reasoning_effort.is_none()
+        && frontend.encode.is_none()
+        && frontend.prefix_boundary.is_none()
+}
+
 /// Validate one deployment body against its owning core body and extend the catalog with its payloads.
 pub fn validate_deployment(
     core: &wire::CoreBody,
@@ -1938,6 +2013,112 @@ mod tests {
         assert!(catalog.check_slice(&slice(1, 1, 4096)).is_err());
         assert!(catalog.check_slice(&slice(1, 0, 0)).is_err());
         assert_eq!(catalog.check_slice(&slice(1, 4096 - 16, 16)).unwrap(), 4096);
+    }
+
+    #[test]
+    fn dedicated_transcription_contract_classification() {
+        let base_model = || runtime::ModelContract {
+            vocabulary: 32_000,
+            graphs: vec![runtime::GraphContract {
+                kind: runtime::GraphOperation::Prefill as i32,
+                ..Default::default()
+            }],
+            audio_input: Some(runtime::AudioInputCapacity {
+                feature_slots: 2,
+                sample_rate: 16_000,
+                channels: 1,
+                max_samples: 480_000,
+                supports_ref_text: false,
+            }),
+            frontend: Some(runtime::FrontendContract {
+                transcription: Some(runtime::TranscriptionFrontend {
+                    prompt_template: "transcribe:{{ audio_samples }}".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(is_dedicated_transcription_contract(&base_model()));
+
+        let mut default_feature_slots = base_model();
+        default_feature_slots.audio_input.as_mut().unwrap().feature_slots = 0;
+        assert!(is_dedicated_transcription_contract(&default_feature_slots));
+
+        let mut no_audio_input = base_model();
+        no_audio_input.audio_input = None;
+        assert!(!is_dedicated_transcription_contract(&no_audio_input));
+
+        let mut zero_vocab = base_model();
+        zero_vocab.vocabulary = 0;
+        assert!(!is_dedicated_transcription_contract(&zero_vocab));
+
+        let mut no_text_graphs = base_model();
+        no_text_graphs.graphs.clear();
+        assert!(!is_dedicated_transcription_contract(&no_text_graphs));
+
+        let mut audio_output = base_model();
+        audio_output.graphs[0].outputs.push(runtime::OutputBinding {
+            buffer: "pcm".into(),
+            kind: runtime::OutputKind::AudioPcmF32 as i32,
+            rate_hz: 24_000,
+            default_variant: true,
+        });
+        assert!(!is_dedicated_transcription_contract(&audio_output));
+
+        let mut with_reasoning_effort = base_model();
+        with_reasoning_effort.frontend.as_mut().unwrap().reasoning_effort =
+            Some(runtime::EnumValues::default());
+        assert!(!is_dedicated_transcription_contract(&with_reasoning_effort));
+
+        let mut translation_only = base_model();
+        let tf = translation_only
+            .frontend
+            .as_mut()
+            .unwrap()
+            .transcription
+            .as_mut()
+            .unwrap();
+        tf.prompt_template.clear();
+        tf.translation_prompt_template = "translate:{{ audio_samples }}".into();
+        assert!(is_dedicated_transcription_contract(&translation_only));
+
+        let mut empty_templates = base_model();
+        empty_templates
+            .frontend
+            .as_mut()
+            .unwrap()
+            .transcription
+            .as_mut()
+            .unwrap()
+            .prompt_template = "   ".into();
+        assert!(!is_dedicated_transcription_contract(&empty_templates));
+
+        let mut hybrid_chat = base_model();
+        hybrid_chat.frontend.as_mut().unwrap().assistant_marker = "<|im_start|>assistant\n".into();
+        assert!(!is_dedicated_transcription_contract(&hybrid_chat));
+
+        let mut with_tools = base_model();
+        with_tools.frontend.as_mut().unwrap().tools = Some(runtime::ToolParser::default());
+        assert!(!is_dedicated_transcription_contract(&with_tools));
+
+        let mut with_reasoning = base_model();
+        with_reasoning.frontend.as_mut().unwrap().reasoning =
+            Some(runtime::ReasoningParser::default());
+        assert!(!is_dedicated_transcription_contract(&with_reasoning));
+
+        let mut with_prefix_boundary = base_model();
+        with_prefix_boundary.frontend.as_mut().unwrap().prefix_boundary =
+            Some(runtime::PrefixBoundary::default());
+        assert!(!is_dedicated_transcription_contract(&with_prefix_boundary));
+
+        let mut diffusion_only = base_model();
+        diffusion_only.graphs.push(runtime::GraphContract {
+            kind: runtime::GraphOperation::DiffusionDenoise as i32,
+            ..Default::default()
+        });
+        assert!(!is_dedicated_transcription_contract(&diffusion_only));
     }
 
     #[test]

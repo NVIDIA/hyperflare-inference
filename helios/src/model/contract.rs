@@ -808,6 +808,8 @@ pub struct FrontendContract {
     pub reasoning_effort: Option<EnumValues>,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub encode: Option<EncodeFrontendContract>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub transcription: Option<TranscriptionFrontendContract>,
 }
 
 /// Recipe-owned token framing and input options for stateless `ENCODE` cores.
@@ -930,6 +932,104 @@ impl SpeechFrontendContract {
             && !seen_languages.contains(self.default_language.as_str())
         {
             return Err("speech frontend default_language must appear in languages".into());
+        }
+        Ok(())
+    }
+}
+
+/// Audio transcription/translation prompt templates, language table, and default output limits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct TranscriptionFrontendContract {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub prompt_template: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub translation_prompt_template: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub languages: Vec<String>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_language: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_per_second: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_offset: u32,
+}
+
+fn is_valid_transcription_language(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed == value
+        && trimmed.len() <= 32
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b' '))
+        && !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "auto" | "null" | "none"
+        )
+}
+
+impl TranscriptionFrontendContract {
+    pub fn validate(&self) -> Result<()> {
+        if !self.prompt_template.is_empty() && self.prompt_template.trim().is_empty() {
+            return Err("transcription frontend prompt_template must not be whitespace-only".into());
+        }
+        if !self.translation_prompt_template.is_empty()
+            && self.translation_prompt_template.trim().is_empty()
+        {
+            return Err(
+                "transcription frontend translation_prompt_template must not be whitespace-only"
+                    .into(),
+            );
+        }
+        if self.prompt_template.is_empty() && self.translation_prompt_template.is_empty() {
+            return Err(
+                "transcription frontend requires a nonempty prompt_template or translation_prompt_template"
+                    .into(),
+            );
+        }
+        let mut seen_languages = std::collections::HashSet::new();
+        for language in &self.languages {
+            if !is_valid_transcription_language(language) {
+                return Err("transcription frontend languages contains an invalid language".into());
+            }
+            let folded = language.to_ascii_lowercase();
+            if !seen_languages.insert(folded) {
+                return Err("transcription frontend languages must be nonempty and unique".into());
+            }
+        }
+        if !self.default_language.is_empty() {
+            if !is_valid_transcription_language(&self.default_language) {
+                return Err("transcription frontend default_language is invalid".into());
+            }
+            if !self.languages.is_empty()
+                && !self
+                    .languages
+                    .iter()
+                    .any(|lang| lang.eq_ignore_ascii_case(&self.default_language))
+            {
+                return Err(
+                    "transcription frontend default_language must appear in languages".into(),
+                );
+            }
+        }
+        #[cfg(feature = "frontend")]
+        {
+            if !self.prompt_template.is_empty() {
+                crate::frontend::CompiledTranscriptionTemplate::compile(&self.prompt_template)?;
+            }
+            if !self.translation_prompt_template.is_empty() {
+                crate::frontend::CompiledTranscriptionTemplate::compile(
+                    &self.translation_prompt_template,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1163,6 +1263,44 @@ impl PreparedContract {
             .any(|g| g.outputs.iter().any(|o| o.kind == OutputKind::TextTokens))
     }
 
+    /// True when any graph in the contract declares an `AUDIO_PCM_F32` output binding.
+    pub fn has_audio_output(&self) -> bool {
+        self.graphs.iter().any(|g| {
+            g.outputs
+                .iter()
+                .any(|o| o.kind == OutputKind::AudioPcmF32)
+        })
+    }
+
+    fn is_dedicated_transcription_shape(&self) -> bool {
+        !self.has_diffusion()
+            && !self.has_audio_output()
+            && self.frontend.transcription.is_some()
+            && self.frontend.speech.is_none()
+            && self.frontend.tools.is_none()
+            && self.frontend.reasoning.is_none()
+            && self.frontend.reasoning_effort.is_none()
+            && self.frontend.encode.is_none()
+            && self.frontend.prefix_boundary.is_none()
+    }
+
+    /// True when the core is a dedicated non-chat audio transcription/translation core
+    /// (non-diffusion, text-output core with `audio_input`, no `AUDIO_PCM_F32` outputs,
+    /// `frontend.transcription` declaring at least one template, empty `assistant_marker`, and
+    /// no speech or chat-only frontend sections).
+    ///
+    /// Must stay aligned with `crate::core::schema::is_dedicated_transcription_contract`.
+    pub fn is_dedicated_transcription(&self) -> bool {
+        self.is_dedicated_transcription_shape()
+            && self.has_text_output()
+            && self.audio_input.enabled()
+            && self.frontend.assistant_marker.is_empty()
+            && self.frontend.transcription.as_ref().is_some_and(|tf| {
+                !tf.prompt_template.trim().is_empty()
+                    || !tf.translation_prompt_template.trim().is_empty()
+            })
+    }
+
     pub fn graph(&self, name: &str) -> Result<&GraphContract> {
         self.graphs
             .iter()
@@ -1266,7 +1404,15 @@ impl PreparedContract {
         let mut saw_audio_encode = false;
         let mut bound_diffusion_parameters = std::collections::HashSet::new();
         let mut expected_encode_dims: Option<(Option<usize>, Option<usize>)> = None;
-        self.frontend.validate_for(!self.has_text_output())?;
+        if self.frontend.transcription.is_some() && self.frontend.speech.is_some() {
+            return Err(
+                "transcription frontend cannot be combined with audio speech outputs or speech frontend on a shared audio_input"
+                    .into(),
+            );
+        }
+        let allow_empty_assistant_marker =
+            !self.has_text_output() || self.is_dedicated_transcription_shape();
+        self.frontend.validate_for(allow_empty_assistant_marker)?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
         {
@@ -1607,14 +1753,19 @@ impl PreparedContract {
                     {
                         return Err("language_index belongs only to autoregressive graphs".into());
                     }
-                    if !self
+                    let has_languages = self
                         .frontend
                         .speech
                         .as_ref()
-                        .is_some_and(|speech| !speech.languages.is_empty())
-                    {
+                        .is_some_and(|s| !s.languages.is_empty())
+                        || self
+                            .frontend
+                            .transcription
+                            .as_ref()
+                            .is_some_and(|t| !t.languages.is_empty());
+                    if !has_languages {
                         return Err(
-                            "language_index requires non-empty frontend.speech.languages".into(),
+                            "language_index requires non-empty frontend.speech.languages or frontend.transcription.languages".into(),
                         );
                     }
                 }
@@ -1799,6 +1950,22 @@ impl PreparedContract {
         if self.audio_input.enabled() && !saw_audio_encode {
             return Err("enabled audio_input capacity requires an audio_encode graph".into());
         }
+        if self.frontend.transcription.is_some() {
+            if !self.audio_input.enabled() {
+                return Err("transcription frontend requires enabled audio_input capacity".into());
+            }
+            if !self.has_text_output() {
+                return Err(
+                    "transcription frontend requires text output and positive vocabulary".into(),
+                );
+            }
+            if self.has_audio_output() {
+                return Err(
+                    "transcription frontend cannot be combined with audio speech outputs or speech frontend on a shared audio_input"
+                        .into(),
+                );
+            }
+        }
         if !self.core_parameters.is_empty() {
             if encode_only {
                 if encode_graph_count == 0
@@ -1931,6 +2098,9 @@ impl FrontendContract {
         }
         if let Some(effort) = &self.reasoning_effort {
             effort.validate("reasoning_effort")?;
+        }
+        if let Some(transcription) = &self.transcription {
+            transcription.validate()?;
         }
         if let Some(tool) = &self.tools {
             let delimiters_ok = match tool.kind {
@@ -2727,6 +2897,7 @@ mod tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             core_parameters: vec![CoreParameter {
                 name: "guidance_scale".into(),
@@ -3785,5 +3956,323 @@ mod tests {
             err.to_string().contains("iteration_bounds"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn transcription_contract_narrows_assistant_marker_and_requires_text_output() {
+        let mut config = crate::model::tests::config();
+        config.contract.audio_input = AudioInputCapabilities {
+            sample_rate: 16_000,
+            channels: 1,
+            max_samples: 16_000,
+            feature_slots: 2,
+            supports_ref_text: false,
+        };
+        config.contract.frontend.transcription = Some(TranscriptionFrontendContract {
+            prompt_template: "audio:{{ audio_samples }}".into(),
+            translation_prompt_template: String::new(),
+            languages: vec![],
+            default_language: String::new(),
+            default_max_tokens_per_second: 7,
+            default_max_tokens_offset: 32,
+        });
+        let manifest = crate::model::testing::manifest(&config);
+
+        // Translation-only contract (empty prompt_template, nonempty translation_prompt_template) is valid.
+        let translate_only = TranscriptionFrontendContract {
+            prompt_template: String::new(),
+            translation_prompt_template: "translate:{{ audio_samples }}".into(),
+            languages: vec![],
+            default_language: String::new(),
+            default_max_tokens_per_second: 7,
+            default_max_tokens_offset: 32,
+        };
+        translate_only.validate().unwrap();
+        // Both templates empty must fail validation.
+        let both_empty = TranscriptionFrontendContract {
+            prompt_template: String::new(),
+            translation_prompt_template: String::new(),
+            ..translate_only
+        };
+        assert!(both_empty.validate().is_err());
+
+        // Hybrid chat+ASR core declaring tools/reasoning/prefix_boundary MUST still require a
+        // nonempty assistant_marker.
+        let mut hybrid = config.contract.clone();
+        hybrid.frontend.assistant_marker.clear();
+        hybrid.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let err = hybrid.validate(&manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("assistant_marker") || err.to_string().contains("assistant"),
+            "hybrid transcription+reasoning core must reject empty assistant_marker, got: {err}"
+        );
+
+        // Audio-only TTS core (explicit AudioPcmF32 output without TextTokens) must reject
+        // frontend.transcription even when vocabulary > 0 and text_forward_count > 0.
+        let mut tts_only = config.contract.clone();
+        let mut tts_manifest = manifest.clone();
+        let mut next_addr = 0x3000_0000usize;
+        let mut cursor = (tts_manifest.input_frame_bytes + 7) & !7;
+        let mut add_buf = |m: &mut ExecutionManifest,
+                           name: &str,
+                           dtype: crate::execution::Dtype,
+                           shape: Vec<usize>,
+                           is_input: bool|
+         -> Option<crate::execution::InputBinding> {
+            let elems: usize = shape.iter().product();
+            let nbytes = elems * dtype.size();
+            let mut strides = vec![1usize; shape.len()];
+            for i in (0..shape.len().saturating_sub(1)).rev() {
+                strides[i] = strides[i + 1] * shape[i + 1];
+            }
+            let addr = next_addr;
+            next_addr += (nbytes + 255) & !255;
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: name.into(),
+                dtype,
+                shape,
+                strides,
+                nbytes,
+                address: addr,
+            });
+            if is_input {
+                let a = dtype.size().max(1);
+                cursor = (cursor + a - 1) & !(a - 1);
+                let off = cursor;
+                cursor += nbytes;
+                Some(crate::execution::InputBinding {
+                    buffer_name: name.into(),
+                    host_offset: off,
+                    nbytes,
+                })
+            } else {
+                None
+            }
+        };
+        let reserved = tts_manifest.graphs[0].input_bindings[..2].to_vec();
+        let ae_bindings = vec![
+            reserved[0].clone(),
+            reserved[1].clone(),
+            add_buf(&mut tts_manifest, "ae_slot", crate::execution::Dtype::Int32, vec![1], true).unwrap(),
+            add_buf(&mut tts_manifest, "ae_gen", crate::execution::Dtype::Int64, vec![1], true).unwrap(),
+            add_buf(&mut tts_manifest, "ae_feature_slot", crate::execution::Dtype::Int32, vec![1], true).unwrap(),
+            add_buf(&mut tts_manifest, "ae_length", crate::execution::Dtype::Int32, vec![1], true).unwrap(),
+            add_buf(&mut tts_manifest, "ae_tensor", crate::execution::Dtype::Float32, vec![1, 16_000], true).unwrap(),
+        ];
+        let mut ae_graph = tts_manifest.graphs[0].clone();
+        ae_graph.name = "audio_encode".into();
+        ae_graph.kind = crate::execution::GraphKind::AudioEncode;
+        ae_graph.handle = 99;
+        ae_graph.batch_capacity = 1;
+        ae_graph.token_capacity = 1;
+        ae_graph.prefill_capacity = 0;
+        ae_graph.input_bindings = ae_bindings;
+        ae_graph.output_bindings.clear();
+        ae_graph.tuned_bindings.clear();
+        tts_manifest.graphs.push(ae_graph);
+        tts_only.graphs.push(GraphContract {
+            graph: "audio_encode".into(),
+            kind: GraphOperation::AudioEncode,
+            inputs: vec![
+                crate::model::testing::binding("ae_slot", ValueSource::RequestSlot, InputIndexing::Scalar, 0, -1),
+                crate::model::testing::binding("ae_gen", ValueSource::RequestGeneration, InputIndexing::Scalar, 0, 0),
+                crate::model::testing::binding("ae_feature_slot", ValueSource::AudioFeatureSlot, InputIndexing::Scalar, 0, -1),
+                crate::model::testing::binding("ae_length", ValueSource::AudioLength, InputIndexing::Scalar, 0, 0),
+                crate::model::testing::binding("ae_tensor", ValueSource::AudioTensor, InputIndexing::Scalar, 0, 0),
+            ],
+            state: vec![],
+            state_rows_per_request: 1,
+            draft_cursor: None,
+            embedding_tables: vec![],
+            pending_token: None,
+            tuned_bindings: vec![],
+            outputs: vec![],
+        });
+        let audio_batches: std::collections::BTreeSet<usize> = tts_manifest
+            .graphs
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.kind,
+                    crate::execution::GraphKind::Prefill | crate::execution::GraphKind::Decode
+                )
+            })
+            .map(|g| g.batch_capacity)
+            .collect();
+        for batch in audio_batches {
+            add_buf(&mut tts_manifest, &format!("audio_pcm_b{batch}"), crate::execution::Dtype::Float32, vec![batch, 1, 64], false);
+        }
+        tts_manifest.input_frame_bytes = (cursor + 7) & !7;
+        for g in &mut tts_manifest.graphs {
+            if matches!(
+                g.kind,
+                crate::execution::GraphKind::Prefill | crate::execution::GraphKind::Decode
+            ) {
+                g.output_bindings.push(crate::execution::OutputReadback {
+                    buffer_name: format!("audio_pcm_b{}", g.batch_capacity),
+                    rank_zero_only: true,
+                });
+            }
+        }
+        let batch_by_graph: std::collections::HashMap<String, usize> = tts_manifest
+            .graphs
+            .iter()
+            .map(|g| (g.name.clone(), g.batch_capacity))
+            .collect();
+        let mut marked_default = false;
+        for g in &mut tts_only.graphs {
+            if matches!(g.kind, GraphOperation::Prefill | GraphOperation::Decode) {
+                let batch = batch_by_graph[&g.graph];
+                g.outputs = vec![OutputBinding {
+                    buffer: format!("audio_pcm_b{batch}"),
+                    kind: OutputKind::AudioPcmF32,
+                    rate_hz: 24_000,
+                    default_variant: !marked_default,
+                }];
+                marked_default = true;
+            }
+        }
+        assert!(!tts_only.has_text_output());
+        let err = tts_only.validate(&tts_manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("text output"),
+            "non-text-output core must reject transcription frontend, got: {err}"
+        );
+
+        // Hybrid TTS + ASR core sharing a single audio_input must fail closed so transcription
+        // cannot force voice_cloning or conflate distinct audio-input geometries.
+        let mut hybrid_tts_asr = tts_only.clone();
+        hybrid_tts_asr.frontend.speech = Some(SpeechFrontendContract {
+            languages: vec!["en".into()],
+            default_language: "en".into(),
+            supports_instructions: false,
+            default_max_tokens_per_input_token: 0,
+            default_max_tokens_offset: 0,
+        });
+        for g in &mut hybrid_tts_asr.graphs {
+            if matches!(g.kind, GraphOperation::Prefill | GraphOperation::Decode) {
+                g.outputs.push(OutputBinding {
+                    buffer: "completion_records".into(),
+                    kind: OutputKind::TextTokens,
+                    rate_hz: 0,
+                    default_variant: false,
+                });
+            }
+        }
+        assert!(hybrid_tts_asr.has_text_output());
+        let err = hybrid_tts_asr.validate(&tts_manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("shared audio_input"),
+            "hybrid speech+transcription core must fail closed, got: {err}"
+        );
+
+        // Transcription core binding LANGUAGE_INDEX must require non-empty transcription.languages.
+        let mut lang_idx_manifest = manifest.clone();
+        lang_idx_manifest.buffers.push(BufferDescriptor {
+            name: "language_index".into(),
+            address: 0x20_000,
+            nbytes: 4,
+            dtype: Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        lang_idx_manifest.graphs[0].input_bindings.push(crate::execution::InputBinding {
+            buffer_name: "language_index".into(),
+            host_offset: 0,
+            nbytes: 4,
+        });
+        let mut lang_idx_contract = config.contract.clone();
+        let template_binding = lang_idx_contract.graphs[0].inputs[0].clone();
+        lang_idx_contract.graphs[0].inputs.push(ValueBinding {
+            buffer: "language_index".into(),
+            source: ValueSource::LanguageIndex,
+            parameter: String::new(),
+            ..template_binding
+        });
+        lang_idx_contract.frontend.transcription.as_mut().unwrap().languages.clear();
+        let lang_err = lang_idx_contract.validate(&lang_idx_manifest).unwrap_err();
+        assert!(
+            lang_err.to_string().contains("language_index"),
+            "empty transcription.languages with LANGUAGE_INDEX must fail validation, got: {lang_err}"
+        );
+        // Invalid or reserved language entries ("auto", non-ASCII, trailing space) fail validation.
+        for bad_lang in ["auto", "none", "null", "en ", "中文"] {
+            let mut bad_tf = lang_idx_contract.frontend.transcription.clone().unwrap();
+            bad_tf.languages = vec![bad_lang.into()];
+            assert!(
+                bad_tf.validate().is_err(),
+                "invalid transcription language {bad_lang:?} must be rejected"
+            );
+        }
+
+        let mut lang_cfg = config.clone();
+        lang_cfg.contract.frontend.position_dimensions = 0;
+        lang_cfg.contract.frontend.image_tokens = None;
+        lang_cfg.contract.vision = crate::model::VisionCapabilities::disabled();
+        lang_cfg.contract.frontend.transcription.as_mut().unwrap().languages =
+            vec!["en".into(), "zh".into(), "ja".into()];
+        let valid_data = crate::model::PromptData {
+            language_index: Some(2),
+            ..Default::default()
+        };
+        let prompt_tokens = [1u32, 2, 3, 4];
+        crate::model::validate_continuation_prompt_data(
+            &lang_cfg,
+            &prompt_tokens,
+            &valid_data,
+            prompt_tokens.len(),
+        )
+        .unwrap();
+        let oob_data = crate::model::PromptData {
+            language_index: Some(3),
+            ..Default::default()
+        };
+        assert!(
+            crate::model::validate_continuation_prompt_data(
+                &lang_cfg,
+                &prompt_tokens,
+                &oob_data,
+                prompt_tokens.len(),
+            )
+            .is_err()
+        );
+
+        // Omni core (text + diffusion + transcription) is never a dedicated ASR core and must
+        // reject an empty assistant_marker consistently across schema, contract, and capabilities.
+        let mut omni_asr = config.contract.clone();
+        omni_asr.frontend.assistant_marker.clear();
+        omni_asr.iteration_bounds = Some(IterationBounds {
+            default_steps: 1,
+            min_steps: 1,
+            max_steps: 4,
+        });
+        omni_asr.graphs.push(GraphContract {
+            graph: "diffusion_denoise".into(),
+            kind: GraphOperation::DiffusionDenoise,
+            inputs: Vec::new(),
+            state: Vec::new(),
+            state_rows_per_request: 0,
+            draft_cursor: None,
+            embedding_tables: Vec::new(),
+            pending_token: None,
+            tuned_bindings: Vec::new(),
+            outputs: Vec::new(),
+        });
+        assert!(omni_asr.has_diffusion());
+        assert!(!omni_asr.is_dedicated_transcription());
+        let omni_err = omni_asr.validate(&manifest).unwrap_err();
+        assert!(
+            omni_err.to_string().contains("nonempty delimiters"),
+            "omni core with transcription must reject empty assistant_marker, got: {omni_err}"
+        );
+        omni_asr.frontend.assistant_marker = "<|assistant|>".into();
+        let omni_caps = crate::model::CoreCapabilities::from_contract(&omni_asr, &manifest).unwrap();
+        assert!(!omni_caps.is_dedicated_audio_transcription());
     }
 }
