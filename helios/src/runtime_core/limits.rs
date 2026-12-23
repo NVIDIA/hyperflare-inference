@@ -130,6 +130,8 @@ impl fmt::Display for KvCacheExtend {
 /// A per-device serving budget, or the memory to leave available at startup.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MemoryLimit {
+    /// Use all available capacity after the core, driver and host reserves.
+    Greedy,
     Bytes(u64),
     Reserve(u64),
     Fraction(f64),
@@ -142,6 +144,7 @@ impl MemoryLimit {
 
     fn validate_with(self, allow_zero: bool) -> crate::Result<()> {
         match self {
+            Self::Greedy if allow_zero => Err("greedy applies only to the serving memory limit".into()),
             Self::Bytes(0) if !allow_zero => Err("occupied memory limit must be positive".into()),
             Self::Fraction(f)
                 if !f.is_finite()
@@ -166,7 +169,7 @@ impl MemoryLimit {
         match self {
             Self::Bytes(bytes) => Some(bytes),
             Self::Fraction(fraction) => Some((total as f64 * fraction).floor() as u64),
-            Self::Reserve(_) => None,
+            Self::Greedy | Self::Reserve(_) => None,
         }
     }
 
@@ -176,7 +179,7 @@ impl MemoryLimit {
             if allow_zero {
                 "pool memory limit must be a nonnegative size (0, 12G), a reserve (-8G), or a fraction in [0, 1] (0.25)"
             } else {
-                "memory limit must be a positive size (30G), a reserve (-30G), or a fraction greater than zero and at most one (0.8)"
+                "memory limit must be greedy, a positive size (30G), a reserve (-30G), or a fraction greater than zero and at most one (0.8)"
             }
             .to_owned()
         };
@@ -221,6 +224,9 @@ impl FromStr for MemoryLimit {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.trim() == "greedy" {
+            return Ok(Self::Greedy);
+        }
         Self::parse_with(value, false)
     }
 }
@@ -228,6 +234,7 @@ impl FromStr for MemoryLimit {
 impl fmt::Display for MemoryLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Greedy => f.write_str("greedy"),
             Self::Bytes(bytes) | Self::Reserve(bytes) => {
                 if matches!(self, Self::Reserve(_)) {
                     f.write_str("-")?;
@@ -259,8 +266,9 @@ impl PoolMemoryLimit {
     }
 
     /// Compute the upper byte cap given `available` and `total` memory for the tier.
-    pub(super) fn cap_bytes(self, available: u64, total: u64) -> u64 {
+    pub fn cap_bytes(self, available: u64, total: u64) -> u64 {
         match self.0 {
+            MemoryLimit::Greedy => 0, // Rejected by pool validation.
             MemoryLimit::Bytes(bytes) => bytes,
             MemoryLimit::Reserve(reserve) => available.saturating_sub(reserve),
             MemoryLimit::Fraction(fraction) => ((total as f64) * fraction).floor().max(0.0) as u64,
@@ -293,6 +301,7 @@ mod tests {
     #[test]
     fn memory_limits_parse_and_round_trip() {
         for (text, expected) in [
+            ("greedy", MemoryLimit::Greedy),
             ("30g", MemoryLimit::Bytes(30 << 30)),
             ("-30g", MemoryLimit::Reserve(30 << 30)),
             ("-0KiB", MemoryLimit::Reserve(0)),
@@ -343,6 +352,8 @@ mod tests {
         assert_eq!(PoolMemoryLimit(MemoryLimit::Reserve(150)).cap_bytes(100, 200), 0);
         assert_eq!(PoolMemoryLimit(MemoryLimit::Fraction(0.25)).cap_bytes(100, 200), 50);
         assert!("-0.5".parse::<PoolMemoryLimit>().is_err());
+        assert!("greedy".parse::<PoolMemoryLimit>().is_err());
+        assert!(PoolMemoryLimit(MemoryLimit::Greedy).validate().is_err());
         assert!("1.1".parse::<PoolMemoryLimit>().is_err());
     }
 

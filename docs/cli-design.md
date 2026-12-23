@@ -382,11 +382,35 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 
 ### Runtime memory limits
 
-`--kv-cache-limit auto` (default, `[memory] kv_cache_limit`) resolves to
-`memory` on discrete GPUs, to a `concurrency` ceiling (`active *
-max_sequence_tokens + draft pages`) with the `8,192`-token/request automatic
-concurrency floor (clamped if `max_sequence_tokens < 8192`) on unified-memory
-GPUs, and to a clean no-op on `zero_kv` cores. `--kv-cache-limit memory` uses
+Hardware discovery classifies each visible GPU into one of three device memory
+classes outside the serving policy engine:
+
+- `discrete`: dedicated accelerator VRAM with separate host system RAM. Automatic
+  serving budgets all free VRAM after the `64 MiB` driver margin and core
+  `reserve_bytes`, allows automatic concurrency up to the core's prepared
+  `max_active`, and resolves `--kv-cache-limit auto` to `memory`.
+- `unified_dedicated`: dedicated unified-DRAM inference hosts (such as Linux
+  DGX Spark or Jetson). Automatic serving budgets available unified DRAM after
+  the `64 MiB` driver margin, core `reserve_bytes`, and scaled host service
+  reserve (`min(2 GiB, total / 32) + 5%` above `16 GiB`), caps automatic
+  concurrency at `min(max_active, 8)` (matching unified-DRAM bandwidth
+  saturation while bounding continuation state, uploaded batch graphs, and
+  unified Engram KV priority reservation), and resolves `--kv-cache-limit auto`
+  to `memory`.
+- `unified_shared`: unified-DRAM workstations shared with an interactive
+  desktop (Windows integrated SM121, such as RTX Spark). When `--memory-limit`
+  is omitted, automatic serving caps combined GPU and host serving allocations
+  at `min(50% of CUDA-visible total memory, available unified DRAM after
+  reserves, obtainable Windows commit)`, caps automatic concurrency at
+  `min(max_active, 4)`, and resolves `--kv-cache-limit auto` to `shared`
+  (`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 32,768)`
+  tokens plus private draft pages) so small models do not pin the entire 50%
+  ceiling at startup. Passing `--memory-limit greedy` or a numeric
+  `--memory-limit` promotes concurrency and `--kv-cache-limit auto` resolution
+  to `unified_dedicated` (`min(max_active, 8)` and `memory`).
+
+`--kv-cache-limit auto` (default, `[memory] kv_cache_limit`) is a clean no-op
+on `zero_kv` cores. `--kv-cache-limit memory` uses
 remaining memory for KV; `context` caps useful
 KV history (prompt + generated tokens) at one prepared context; `concurrency`
 caps it at one context per selected active request (concurrency 3 uses three
@@ -394,7 +418,8 @@ contexts even on batch-4 graphs). Short requests share the pool in `context` mod
 to logical pages plus required private draft-page storage using the prepared
 ceiling before fitting physical memory, bounded by available memory and virtual
 extents. Minimum floors: one history page plus draft storage per active request
-in capped modes, and `8,192` tokens/request in `memory` mode; smaller pools
+in explicit capped modes, and `8,192` tokens/request (clamped to
+`max_sequence_tokens` in `shared` mode) in `memory` and `auto` modes; smaller pools
 fail startup. A positive integer, such as `--kv-cache-limit 262144`, targets
 that many total tokens across the shared physical KV pool, including private
 draft storage. It rounds down to complete logical pages and uses fewer pages
@@ -402,26 +427,51 @@ when memory or a prepared extent limits capacity. A value too small for the
 selected requests and their draft pages fails startup. A numeric limit below the
 prepared prefill chunk size is rejected before GPU allocation.
 
+When `--max-concurrency` is omitted, automatic concurrency fitting sheds
+concurrency from the device-class ceiling down to `min(2, ceiling)` before
+cutting sequence length: above concurrency 2, resident deployments require
+`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 8,192)` KV
+tokens (clamped to any active ceiling and virtual extent) and `DEVICE_POOL`
+deployments require `min(max_sequence_tokens, 131,072)` KV tokens (unless an
+explicit `--pool-vram` is set). At concurrency 2, Flare holds two slots while
+allowing KV capacity to shrink down to the `8,192`-token/slot floor (and
+engaging guarded `--kv-cache-extend auto` on discrete GPUs), dropping from 2 to
+1 only if two slots cannot fit their minimum state rows, pool minima, and KV
+floor. Multi-deployment selection likewise prefers a resident deployment that
+fits `min(max_sequence_tokens, 131,072)` KV tokens at concurrency `>= 2` over
+falling back to weight offloading (`DEVICE_POOL`, `AsyncTransfer`, or
+`MappedHost` weights), while ranking 1-slot survival retries behind multi-slot
+deployments.
+
 When sizing device pools automatically, Flare first budgets for 131,072 shared
-KV tokens (128K), up to the selected mode and prepared extent. Mandatory pool
+KV tokens (128 Ki), up to the selected mode and prepared extent. Mandatory pool
 staging and execution storage take precedence when VRAM is tight. Additional
 VRAM grows the device pools, and any remainder can grow KV up to its limit.
-An explicit token count replaces the 128K preference. With a numeric target,
+An explicit token count replaces the 128 Ki preference. With a numeric target,
 an explicit `--pool-vram` remains an upper bound on the device pool. With a
 named KV mode, an explicit `--pool-vram` retains its existing sizing policy.
-When the full expert pool and 128K KV fit together, both retain their
-usual allocation and remaining space can grow KV. For a resident-only
-deployment, automatic concurrency uses the selected KV mode's normal minimum.
-A numeric KV target applies to both resident and pooled deployments.
-With automatic expert pools, Flare keeps the highest request count that
-fits the preferred KV target. If even one request falls short, it uses the
-available cache. CLI and configuration values for `max_concurrency` fix the
-count. With automatic device pools on a single discrete GPU, Flare can estimate
-the starting count from the core's graph records and compiled kernels, then
-verify the fit on the GPU. It reuses resident weights as it adds graph variants.
-A graph set that exceeds the available budget can require a cold retry.
-Prefix checkpoints borrow shared KV backing under shared eviction
+When the full expert pool and 128 Ki KV fit together, both retain their
+usual allocation and remaining space can grow KV. CLI and configuration values
+for `max_concurrency` fix the request count. On a single discrete GPU, Flare can
+estimate the starting count from the core's graph records and compiled kernels,
+then verify the fit on the GPU while reusing resident weights as it adds graph
+variants. A graph set that exceeds the available budget can require a cold
+retry. Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
+
+On RTX Spark workstations running Windows (`unified_shared`, integrated SM121),
+Flare defaults to 50% of CUDA-visible unified memory. A GPU reporting 64 GiB
+gives Flare at most 32 GiB, whether other applications start before or after
+Flare. Available memory after the usual reserves and the Windows commit limit
+can reduce the budget further. The ceiling applies once across all integrated
+ranks on a host.
+
+`--memory-limit greedy` uses available memory after the usual reserves without
+the 50% shared-workstation ceiling and promotes automatic concurrency and KV
+policy to `unified_dedicated`. This is the default on discrete GPUs and
+dedicated Linux unified-memory hosts, including DGX Spark. Set
+`limit = "greedy"` under `[memory]` to persist that choice. The command line
+overrides both `[memory] limit` and `[memory] reserve`.
 
 `--memory-limit 30g` caps Flare at `30 GiB` per selected GPU (weights, graphs,
 scratch, state, caches); `-30g` leaves `30 GiB` free at startup; `0.8` budgets
@@ -431,9 +481,11 @@ and `GiB`); occupied/reserve forms require a suffix, bare fractions must lie in
 `(0, 1]`, and zero/negative-fraction/nonfinite/overflow values are rejected.
 Both `--memory-limit -30g` and `--memory-limit=-30g` work.
 
-An explicit `--memory-limit` or configured `[memory] reserve` replaces default
-serving reserve, `64 MiB` driver margin, and integrated-GPU reserves with no
-hidden reserve subtracted on top. Integrated GPUs charge resident host tables,
+A numeric `--memory-limit`, numeric `[memory] limit`, or configured `[memory]
+reserve` replaces the workstation ceiling, default serving reserve, `64 MiB`
+driver margin, and integrated-GPU reserves. An explicit `0.5` therefore allows
+more memory under pressure than the automatic RTX Spark budget on Windows.
+Integrated GPUs charge resident host tables,
 embedding row caches, and prefix-cache host pools once per host against the
 same physical budget. Occupied caps below fixed resources fail pre-load; the
 loader reconciles observed footprint post-graph-upload (NVML on discrete GPUs;
@@ -570,7 +622,7 @@ below; additional optional keys are accepted when added manually:
 | `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
-| `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
+| `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |

@@ -560,12 +560,27 @@ captured transport strides and completion-frame extent.
 pools reserve full virtual extents in the upper half of each rank's 1 TiB
 reservation (fixed resources occupy the lower half) and store no payload. For
 shared peer caches, Helios maps the owning rank's physical prefix and grants
-readers access; peer records allocate no storage. After fixed resources,
-kernels, and selected graphs load and upload, Helios leaves 64 MiB for driver
-overhead plus optional `reserve_bytes` (default `0`), taking the minimum
-remaining budget across ranks (Linux `MemAvailable` capped by CUDA device total
-on integrated GPUs; CUDA free device memory on discrete GPUs). Dedicated rows
-comprise null row `0` plus `selected_concurrency * execution_rows_per_request`.
+readers access. Peer records allocate no storage. After loading fixed resources,
+kernels and selected graphs, Helios sizes caches against the smallest remaining
+rank budget. Discrete GPUs use free CUDA device memory. Integrated GPUs share
+one host budget, bounded on Linux by `MemAvailable` and the CUDA device total.
+
+Automatic and greedy sizing retain the 64 MiB driver margin, the core reserve,
+and any unified-memory host reserves across three probed device memory classes
+(`discrete`, `unified_dedicated`, and `unified_shared`). On `unified_shared`
+hosts ([Windows RTX Spark](windows.md)), automatic sizing without
+`--memory-limit` caps combined host and device usage at half of CUDA-visible
+memory across the host's integrated ranks, caps automatic concurrency at 4
+(versus 8 on `unified_dedicated` and `max_active` on `discrete`), and bounds
+`--kv-cache-limit auto` to `max_sequence_tokens + (active - 1) *
+min(max_sequence_tokens, 32,768)` tokens plus draft pages. Automatic concurrency
+sheds down to 2 slots to preserve full sequence length (or 131,072 KV tokens on
+`DEVICE_POOL` deployments) before shrinking KV capacity toward the
+8,192-token/slot survival floor. Numeric `--memory-limit` values replace the
+shared ceiling and implicit reserves. See
+[runtime memory limits](cli-design.md#runtime-memory-limits).
+
+Dedicated rows comprise null row `0` plus `selected_concurrency * execution_rows_per_request`.
 When `row_bytes >= 2 * alignment`, Helios aliases the `floor(row_bytes /
 alignment)` leading full granules of null row `0` onto one shared zeroed
 physical granule while uniquely backing row `0`'s partial tail and all live

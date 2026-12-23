@@ -677,7 +677,7 @@ fn resolve_core_gpus(
 fn placement_min_per_gpu_bytes(
     caps: &flare_helios::runtime_core::DeploymentCapabilities,
     load_options: &flare_helios::runtime_core::LoadOptions,
-    integrated: bool,
+    memory_class: flare_helios::runtime_core::DeviceMemoryClass,
     host_snap: flare_helios::runtime_core::MemorySnapshot,
     fallback_fixed_bytes: u64,
 ) -> Result<u64, Box<dyn std::error::Error>> {
@@ -703,7 +703,7 @@ fn placement_min_per_gpu_bytes(
             caps.min_rank_device_bytes(
                 rank,
                 &placement_options,
-                integrated,
+                memory_class,
                 caps.ranks.len(),
                 total_fixed_mapped_host,
                 host_snap,
@@ -726,18 +726,23 @@ fn select_core_gpus(
         let fallback_fixed_bytes = needs.iter().map(|n| n.device_bytes).max().unwrap_or(0);
         let (resident, min_per_gpu_bytes) = match caps {
             Some(caps) => {
-                let integrated = probed_topology.is_some_and(|topo| {
-                    topo.gpus
-                        .iter()
-                        .filter(|g| g.architecture == caps.architecture)
-                        .any(|g| g.integrated)
-                });
+                let memory_class = probed_topology.map_or(
+                    flare_helios::runtime_core::DeviceMemoryClass::Discrete,
+                    |topo| {
+                        flare_helios::runtime_core::policy::most_conservative_memory_class(
+                            topo.gpus
+                                .iter()
+                                .filter(|g| g.architecture == caps.architecture)
+                                .map(|g| g.memory_class),
+                        )
+                    },
+                );
                 let host_snap =
                     flare_helios::runtime_core::host_ram_bytes().unwrap_or_default();
                 let min_bytes = placement_min_per_gpu_bytes(
                     caps,
                     &load_options,
-                    integrated,
+                    memory_class,
                     host_snap,
                     fallback_fixed_bytes,
                 )?;
@@ -1592,7 +1597,10 @@ mod tests {
 
     #[test]
     fn resolve_core_gpus_propagates_placement_errors_instead_of_falling_back_to_zero_range() {
-        use flare_helios::runtime_core::policy::{DeploymentCandidate, GpuTopology, VisibleGpu};
+        use flare_helios::runtime_core::{
+            DeviceMemoryClass,
+            policy::{DeploymentCandidate, GpuTopology, VisibleGpu},
+        };
 
         let gib = 1u64 << 30;
         let display_only = GpuTopology {
@@ -1600,7 +1608,7 @@ mod tests {
                 ordinal: 0,
                 architecture: [8, 6],
                 platform: None,
-                integrated: false,
+                memory_class: DeviceMemoryClass::Discrete,
                 total_bytes: 12 * gib,
                 free_bytes: 11 * gib,
             }],
@@ -1612,7 +1620,7 @@ mod tests {
                     ordinal: 0,
                     architecture: [8, 6],
                     platform: None,
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 12 * gib,
                     free_bytes: 11 * gib,
                 },
@@ -1620,7 +1628,7 @@ mod tests {
                     ordinal: 1,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 32 * gib,
                     free_bytes: 30 * gib,
                 },
@@ -1682,8 +1690,8 @@ mod tests {
     #[test]
     fn placement_allows_automatic_concurrency_step_down_on_tight_gpu_and_enforces_explicit() {
         use flare_helios::runtime_core::{
-            DeploymentCapabilities, EngramMemoryProfile, EngramRankBytes, KvPlaneBounds,
-            LoadOptions, MemorySnapshot, RankMemoryProfile,
+            DeploymentCapabilities, DeviceMemoryClass, EngramMemoryProfile, EngramRankBytes,
+            KvPlaneBounds, LoadOptions, MemoryLimit, MemorySnapshot, RankMemoryProfile,
             policy::{DeploymentCandidate, GpuTopology, VisibleGpu},
         };
 
@@ -1754,7 +1762,7 @@ mod tests {
                 ordinal: 0,
                 architecture: [12, 1],
                 platform: Some("gb10"),
-                integrated: true,
+                memory_class: DeviceMemoryClass::UnifiedDedicated,
                 total_bytes: 64 * gib,
                 free_bytes: 60 * gib,
             }],
@@ -1763,8 +1771,14 @@ mod tests {
 
         // Omitting `--max-concurrency` evaluates single-request minimum so loader step-down runs.
         let auto_opts = LoadOptions::default();
-        let auto_min =
-            super::placement_min_per_gpu_bytes(&caps, &auto_opts, true, host, 54 * gib).unwrap();
+        let auto_min = super::placement_min_per_gpu_bytes(
+            &caps,
+            &auto_opts,
+            DeviceMemoryClass::UnifiedDedicated,
+            host,
+            54 * gib,
+        )
+        .unwrap();
         assert!(auto_min < 60 * gib, "auto_min={auto_min}");
         let auto_cand = DeploymentCandidate {
             id: caps.deployment_id.clone(),
@@ -1777,15 +1791,28 @@ mod tests {
             super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1).unwrap().gpus,
             vec![0]
         );
+        // The same single-request floor exceeds the shared unified 50% ceiling.
+        let mut shared = topo.clone();
+        shared.gpus[0].memory_class = DeviceMemoryClass::UnifiedShared;
+        let select =
+            |limit| super::resolve_core_gpus(Some(&shared), Some(auto_cand.clone()), limit, 1);
+        let err = select(None).unwrap_err().to_string();
+        assert!(err.contains("--memory-limit greedy"), "{err}");
+        assert_eq!(select(Some(MemoryLimit::Greedy)).unwrap().gpus, vec![0]);
 
         // Explicit `--max-concurrency 16` requires the full 16-slot floor and fails closed.
         let explicit_opts = LoadOptions {
             max_concurrency: Some(16),
             ..LoadOptions::default()
         };
-        let explicit_min =
-            super::placement_min_per_gpu_bytes(&caps, &explicit_opts, true, host, 54 * gib)
-                .unwrap();
+        let explicit_min = super::placement_min_per_gpu_bytes(
+            &caps,
+            &explicit_opts,
+            DeviceMemoryClass::UnifiedDedicated,
+            host,
+            54 * gib,
+        )
+        .unwrap();
         assert!(explicit_min > 60 * gib, "explicit_min={explicit_min}");
         let explicit_cand = DeploymentCandidate {
             min_per_gpu_bytes: explicit_min,
@@ -1820,10 +1847,15 @@ mod tests {
             ),
             ..LoadOptions::default()
         };
-        let kv_err =
-            super::placement_min_per_gpu_bytes(&mtp_caps, &bad_tokens_opts, true, host, 54 * gib)
-                .unwrap_err()
-                .to_string();
+        let kv_err = super::placement_min_per_gpu_bytes(
+            &mtp_caps,
+            &bad_tokens_opts,
+            DeviceMemoryClass::UnifiedDedicated,
+            host,
+            54 * gib,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(kv_err.contains("KV cache limit"), "{kv_err}");
 
         let mut short_ctx_caps = caps;
@@ -1833,16 +1865,24 @@ mod tests {
             max_concurrency: Some(8),
             ..LoadOptions::default()
         };
-        let ctx_err =
-            super::placement_min_per_gpu_bytes(&short_ctx_caps, &bad_ctx_opts, true, host, 54 * gib)
-                .unwrap_err()
-                .to_string();
+        let ctx_err = super::placement_min_per_gpu_bytes(
+            &short_ctx_caps,
+            &bad_ctx_opts,
+            DeviceMemoryClass::UnifiedDedicated,
+            host,
+            54 * gib,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(ctx_err.contains("KV cache limit"), "{ctx_err}");
     }
 
     #[test]
     fn resolve_core_gpus_unknown_memory_fallback_filters_small_gpus_and_keeps_nvlink() {
-        use flare_helios::runtime_core::policy::{DeploymentCandidate, GpuTopology, VisibleGpu};
+        use flare_helios::runtime_core::{
+            DeviceMemoryClass,
+            policy::{DeploymentCandidate, GpuTopology, VisibleGpu},
+        };
 
         let gib = 1u64 << 30;
         let cand = DeploymentCandidate {
@@ -1860,7 +1900,7 @@ mod tests {
                     ordinal: 0,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 8 * gib,
                     free_bytes: 8 * gib,
                 },
@@ -1868,7 +1908,7 @@ mod tests {
                     ordinal: 1,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 0,
                     free_bytes: 0,
                 },
@@ -1876,7 +1916,7 @@ mod tests {
                     ordinal: 2,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 48 * gib,
                     free_bytes: 46 * gib,
                 },
@@ -1884,7 +1924,7 @@ mod tests {
                     ordinal: 3,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 0,
                     free_bytes: 0,
                 },

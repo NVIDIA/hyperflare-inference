@@ -110,7 +110,10 @@ fn build_visible_gpu_topology(
                 ordinal: vis_ord,
                 architecture: [major as i32, minor as i32],
                 platform: platform_slug,
-                integrated,
+                memory_class: flare_helios::runtime_core::probe_device_memory_class(
+                    integrated,
+                    [major as i32, minor as i32],
+                ),
                 total_bytes,
                 free_bytes,
             },

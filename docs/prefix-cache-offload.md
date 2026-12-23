@@ -798,10 +798,12 @@ owns pool identity, attachment, and registration-plan accounting; before any
 CUDA registration, the complete Hello registration plan (same-host manager arena
 plus staging, or remote private staging) must fit both host and GPU budgets:
 
-- Host supply is available physical memory minus future local host allocations
-  and—unless an explicit `--memory-limit` overrides implicit reserves on an
-  integrated GPU—a scaled service allowance (`64 MiB` at `<= 16 GiB` total RAM,
-  `min(2 GiB, total / 32)` above `16 GiB`) plus 5% of total RAM.
+- Host supply is available physical memory minus future local host allocations,
+  a scaled service allowance (`64 MiB` at `<= 16 GiB` total RAM,
+  `min(2 GiB, total / 32)` above `16 GiB`) and 5% of total RAM. On integrated
+  GPUs a numeric `--memory-limit` replaces both reserves. Automatic and
+  `greedy` sizing keep them. The [serving budget](cli-design.md#runtime-memory-limits)
+  also bounds the host pool on integrated GPUs.
 - Every GPU is charged 1/512 of each registered region (rounded up separately
   per region); integrated GPUs also share the host-byte charge once per host.
 - Exceeding either budget or failing to observe host supply registers nothing

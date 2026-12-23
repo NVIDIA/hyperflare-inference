@@ -578,7 +578,7 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
     let gpu = |free_gib: u64, total_gib: u64| runtime_core::RankCapability {
         device: Some(runtime_core::DeviceCapability {
             architecture: [12, 0],
-            integrated: false,
+            memory_class: runtime_core::DeviceMemoryClass::Discrete,
             memory: runtime_core::MemorySnapshot {
                 free: free_gib * GIB,
                 total: total_gib * GIB,

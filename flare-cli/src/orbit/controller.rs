@@ -3640,11 +3640,6 @@ fn async_transfer_host_reserve_for_channels(
         };
         acc.saturating_add(bounce)
     });
-    let cap_bytes = |limit: runtime_core::PoolMemoryLimit, avail: u64, total: u64| match limit.0 {
-        MemoryLimit::Bytes(bytes) => bytes,
-        MemoryLimit::Reserve(reserve) => avail.saturating_sub(reserve),
-        MemoryLimit::Fraction(fraction) => ((total as f64) * fraction).floor().max(0.0) as u64,
-    };
     let ranks = local_ranks.max(1) as u64;
     let cap = if integrated {
         match pool_ram_limit {
@@ -3655,7 +3650,7 @@ fn async_transfer_host_reserve_for_channels(
                     .saturating_add(ASYNC_TRANSFER_DEVICE_MARGIN_BYTES);
                 let max_host_dram = host_ram_available.saturating_sub(fixed_cost);
                 let max_host_pool = ((u128::from(max_host_dram) * 512) / 513) as u64;
-                cap_bytes(limit, host_ram_available, host_ram_total).min(max_host_pool)
+                limit.cap_bytes(host_ram_available, host_ram_total).min(max_host_pool)
             }
         }
     } else {
@@ -3667,7 +3662,7 @@ fn async_transfer_host_reserve_for_channels(
                     MemoryLimit::Reserve(reserve) => host_ram_available
                         .saturating_sub(host_bounce)
                         .saturating_sub(reserve),
-                    _ => cap_bytes(limit, host_ram_available, host_ram_total),
+                    _ => limit.cap_bytes(host_ram_available, host_ram_total),
                 };
                 (host_cap / ranks).min(max_host_pool)
             }
@@ -3746,7 +3741,7 @@ fn reserved_host_bytes_for_placement(
                             .min_rank_device_bytes(
                                 profile,
                                 options,
-                                true,
+                                runtime_core::DeviceMemoryClass::UnifiedDedicated,
                                 local_ranks,
                                 fixed_mapped_total,
                                 runtime_core::MemorySnapshot::default(),
@@ -4637,7 +4632,7 @@ fn apply_memory_limit_to_statuses(
     for status in &mut adjusted {
         for gpu in &mut status.gpus {
             match limit {
-                None if gpu.is_integrated() => {
+                None | Some(MemoryLimit::Greedy) if gpu.is_integrated() => {
                     let host_reserve =
                         runtime_core::integrated_host_reserve_bytes(gpu.memory_total);
                     gpu.memory_free = gpu.memory_free.saturating_sub(host_reserve);
@@ -4657,7 +4652,12 @@ fn apply_memory_limit_to_statuses(
 fn gpu_device_capability(gpu: &GpuStatus, architecture: [i32; 2]) -> runtime_core::DeviceCapability {
     runtime_core::DeviceCapability {
         architecture,
-        integrated: gpu.is_integrated(),
+        // Orbit agents run on dedicated Linux/Unix inference hosts.
+        memory_class: if gpu.is_integrated() {
+            runtime_core::DeviceMemoryClass::UnifiedDedicated
+        } else {
+            runtime_core::DeviceMemoryClass::Discrete
+        },
         memory: runtime_core::MemorySnapshot {
             free: gpu.memory_free,
             total: gpu.memory_total,
@@ -4853,7 +4853,11 @@ fn plan_deployment_on_pool(
             .min_rank_device_bytes(
                 r,
                 options,
-                integrated_pool,
+                if integrated_pool {
+                    runtime_core::DeviceMemoryClass::UnifiedDedicated
+                } else {
+                    runtime_core::DeviceMemoryClass::Discrete
+                },
                 local_ranks,
                 mapped,
                 runtime_core::MemorySnapshot::default(),
@@ -4862,7 +4866,7 @@ fn plan_deployment_on_pool(
         rank_bytes.push(need.saturating_add(engram_share));
     }
     let reserve_bytes = match options.memory_limit {
-        None => cand.serving_headroom_bytes(),
+        None | Some(MemoryLimit::Greedy) => cand.serving_headroom_bytes(),
         Some(MemoryLimit::Reserve(reserve)) => reserve,
         Some(_) => 0,
     };
@@ -4932,7 +4936,7 @@ fn plan_resolved_core(
         );
     }
     let reserve_bytes = match options.memory_limit {
-        None => resolved.needs.reserve_bytes,
+        None | Some(MemoryLimit::Greedy) => resolved.needs.reserve_bytes,
         Some(MemoryLimit::Reserve(reserve)) => reserve,
         Some(_) => 0,
     };
@@ -13102,7 +13106,7 @@ mod tests {
                     .min_rank_device_bytes(
                         &cand_tp2.ranks[r],
                         &runtime_core::LoadOptions::default(),
-                        true,
+                        runtime_core::DeviceMemoryClass::UnifiedDedicated,
                         2,
                         4 * GIB,
                         runtime_core::MemorySnapshot::default(),

@@ -25,7 +25,9 @@ pub use deployment_select::{
     SelectedDeployment, select_cluster_deployment,
 };
 mod device_memory;
-pub use device_memory::{DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order};
+pub use device_memory::{
+    DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order, probe_device_memory_class,
+};
 pub mod driver;
 mod engram;
 #[cfg(test)]
@@ -57,6 +59,7 @@ mod peer_access;
 mod persistent_worker;
 pub use persistent_worker::WorkerState;
 pub mod policy;
+pub use policy::DeviceMemoryClass;
 pub mod preparation;
 mod protection;
 mod protobuf;
@@ -378,6 +381,7 @@ pub struct NativeResources {
     execution: Option<protobuf::wire::Execution>,
     // An integrated GPU (GB10) registers host memory without pinning it.
     integrated: bool,
+    memory_class: policy::DeviceMemoryClass,
     // Windows WDDM and devices lacking identity-addressed host registration back MappedHost via CUDA VMM.
     host_vmm: bool,
     events: HashMap<String, Handle>,
@@ -1649,6 +1653,10 @@ impl NativeResources {
                 reservations: vec![],
                 execution: core.execution.clone(),
                 integrated: integrated != 0,
+                memory_class: device_memory::probe_device_memory_class(
+                    integrated != 0,
+                    core.architecture,
+                ),
                 host_vmm,
                 events: HashMap::new(),
                 cache: None,

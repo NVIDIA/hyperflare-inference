@@ -12,7 +12,7 @@ use flare_helios::{
     core::cache::Entry,
     engram::Storage,
     runtime_core::{
-        CapabilitySelection,
+        CapabilitySelection, DeviceMemoryClass,
         plan::{CacheEstimate, DeploymentDecision, MemoryEstimate, SpeculationPlan},
         policy::{self, GpuTopology, SettingSource},
     },
@@ -67,6 +67,7 @@ struct Rank {
     gpu: i32,
     architecture: [i32; 2],
     integrated: bool,
+    memory_class: DeviceMemoryClass,
     free_bytes: u64,
     total_bytes: u64,
     fixed_device_bytes: u64,
@@ -217,16 +218,20 @@ fn resolve(
         .map(|(i, d)| Rank {
             gpu: args.gpus[i],
             architecture: d.architecture,
-            integrated: d.integrated,
+            integrated: d.is_unified(),
+            memory_class: d.memory_class,
             free_bytes: d.memory.free,
             total_bytes: d.memory.total,
             fixed_device_bytes: cap.map_or(profile.ranks[i].device_bytes, |c| {
                 c.ranks[i].fixed_device_bytes
             }),
             fixed_mapped_host_bytes: cap.map(|c| c.ranks[i].fixed_mapped_host_bytes),
-            occupied_limit_bytes: options
-                .memory_limit
-                .and_then(|limit| limit.occupied_bytes(d.memory.total)),
+            occupied_limit_bytes: policy::ServingMemoryBudget::for_device(
+                options.memory_limit,
+                d.memory_class,
+                d.memory.total,
+            )
+            .occupied,
             estimated_cache_and_pool_bytes: estimate.as_ref().map(|e| e.cache_and_pool_bytes[i]),
         })
         .collect();
@@ -251,14 +256,16 @@ fn resolve(
             .map(|p| p.saturating_mul(c.logical_page_tokens)),
         effective_kv_extension: match e.host_kv_pages {
             _ if c.page_tokens == 0 => "no KV cache",
-            _ if devices.iter().any(|d| d.integrated) => "off (unified memory)",
+            _ if devices.iter().any(flare_helios::runtime_core::DeviceCapability::is_unified) => {
+                "off (unified memory)"
+            }
             0 => "off",
             _ => "host RAM if VMM is supported",
         },
         embedding_resident_scales: e.embedding.map(|p| p.resident_scales),
         embedding_prefetch: e.embedding.map(|p| p.prefetch_enabled),
         embedding_defer_row_cache: e.embedding.map(|p| p.defer_row_cache),
-        effective_kv_limit: e.kv_limit.map(|m| m.to_string()),
+        effective_kv_limit: e.kv_limit,
         host_kv_tokens: e.host_kv_pages.saturating_mul(c.logical_page_tokens),
         minimum_kv_tokens: e.minimum_kv_pages.saturating_mul(c.logical_page_tokens),
         device_kv_tokens: e.device_kv_pages.saturating_mul(c.logical_page_tokens),
@@ -287,7 +294,9 @@ fn resolve(
             .is_some_and(flare_helios::core::schema::is_diffusion_only_contract),
     )?;
     let default_level = flare_helios::execution::SleepLevel::for_memory_topology(
-        devices.iter().any(|d| d.integrated),
+        devices
+            .iter()
+            .any(flare_helios::runtime_core::DeviceCapability::is_unified),
     );
     let sleep_level = args.server.sleep_on_idle_level.unwrap_or_default();
     Ok(Plan {
@@ -415,7 +424,11 @@ mod tests {
     fn device(architecture: [i32; 2], integrated: bool) -> DeviceCapability {
         DeviceCapability {
             architecture,
-            integrated,
+            memory_class: if integrated {
+                DeviceMemoryClass::UnifiedDedicated
+            } else {
+                DeviceMemoryClass::Discrete
+            },
             memory: MemorySnapshot {
                 free: 12 << 30,
                 total: 16 << 30,
@@ -440,7 +453,7 @@ mod tests {
                 .map(|(i, d)| VisibleGpu {
                     ordinal: i as i32,
                     architecture: d.architecture,
-                    integrated: d.integrated,
+                    memory_class: d.memory_class,
                     platform: None,
                     free_bytes: d.memory.free,
                     total_bytes: d.memory.total,
@@ -768,9 +781,41 @@ mod tests {
         let memory = reserved.estimates.unwrap().memory;
         assert_eq!(memory.device_headroom_bytes, 1 << 30);
         assert_eq!(memory.host_reserve_bytes, 0);
+
+        let shared_dev = DeviceCapability {
+            memory_class: DeviceMemoryClass::UnifiedShared,
+            ..device([12, 0], true)
+        };
+        let shared_auto = plan(
+            arguments(dir, &core, &profile, &config, &[]),
+            &config,
+            vec![shared_dev],
+        )
+        .unwrap();
+        assert_eq!(shared_auto.ranks[0].occupied_limit_bytes, Some(8 << 30));
+        assert_eq!(shared_auto.ranks[0].memory_class, DeviceMemoryClass::UnifiedShared);
+        let shared_est = shared_auto.estimates.unwrap();
+        assert!(shared_est.memory.device_headroom_bytes > 0);
+        assert!(shared_est.memory.host_reserve_bytes > 0);
+        assert_eq!(shared_est.concurrency, 4);
+        assert_eq!(shared_est.effective_kv_limit.as_deref(), Some("shared"));
+        assert_eq!(shared_est.device_kv_tokens, 4 * 32768);
+        let greedy = plan(
+            arguments(dir, &core, &profile, &config, &["--memory-limit", "greedy"]),
+            &config,
+            vec![shared_dev],
+        )
+        .unwrap();
+        assert_eq!(greedy.memory_limit.as_deref(), Some("greedy"));
+        assert_eq!(greedy.ranks[0].occupied_limit_bytes, None);
+        let greedy_est = greedy.estimates.unwrap();
+        assert!(greedy_est.memory.device_headroom_bytes > 0);
+        assert!(greedy_est.memory.host_reserve_bytes > 0);
+        assert_eq!(greedy_est.effective_kv_limit.as_deref(), Some("memory"));
+        assert_eq!(greedy_est.device_kv_tokens, 8192 * 64);
         assert_eq!(estimates.effective_kv_extension, "off (unified memory)");
-        assert_eq!(estimates.effective_kv_limit.as_deref(), Some("concurrency"));
-        assert_eq!(estimates.device_kv_tokens, 4 * 32768);
+        assert_eq!(estimates.effective_kv_limit.as_deref(), Some("memory"));
+        assert_eq!(estimates.device_kv_tokens, 8192 * 64);
         let limited = preview(&["--kv-cache-limit", "128"])
             .unwrap()
             .estimates

@@ -1,6 +1,8 @@
 //! Terminal launcher hardware discovery.
 pub use flare::hardware::detect;
-use flare_helios::runtime_core::{DeviceCapability, MemorySnapshot, NativeResources, host_ram_bytes};
+use flare_helios::runtime_core::{
+    DeviceCapability, DeviceMemoryClass, MemorySnapshot, NativeResources, host_ram_bytes,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
@@ -20,7 +22,8 @@ pub struct ProbedVisibleGpu {
     pub architecture: [i32; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
-    pub integrated: bool,
+    #[serde(default)]
+    pub memory_class: DeviceMemoryClass,
     pub total_bytes: u64,
     pub free_bytes: u64,
 }
@@ -43,7 +46,7 @@ impl ProbedTopology {
                     ordinal: g.ordinal,
                     architecture: g.architecture,
                     platform: g.platform.map(str::to_owned),
-                    integrated: g.integrated,
+                    memory_class: g.memory_class,
                     total_bytes: g.total_bytes,
                     free_bytes: g.free_bytes,
                 })
@@ -67,7 +70,7 @@ impl ProbedTopology {
                             .copied()
                             .find(|&p| p == slug)
                     }),
-                    integrated: g.integrated,
+                    memory_class: g.memory_class,
                     total_bytes: g.total_bytes,
                     free_bytes: g.free_bytes,
                 })
@@ -97,7 +100,7 @@ pub struct ProbedCapabilities {
     pub topology: Option<ProbedTopology>,
 }
 
-/// Overlay CUDA driver-reported `integrated` and memory snapshots onto a CUDA-ordered topology.
+/// Overlay CUDA driver-reported memory class and memory snapshots onto a CUDA-ordered topology.
 fn overlay_device_capabilities(
     topo: &mut flare_helios::runtime_core::policy::GpuTopology,
     devices: &[DeviceCapability],
@@ -107,9 +110,9 @@ fn overlay_device_capabilities(
             && let Some(cap) = devices.get(idx)
             && cap.architecture == gpu.architecture
         {
-            let was_integrated = gpu.integrated;
-            gpu.integrated = cap.integrated;
-            if cap.integrated || was_integrated || gpu.total_bytes == 0 {
+            let was_unified = gpu.is_unified();
+            gpu.memory_class = cap.memory_class;
+            if cap.is_unified() || was_unified || gpu.total_bytes == 0 {
                 gpu.total_bytes = cap.memory.total;
                 gpu.free_bytes = cap.memory.free;
             }
@@ -284,7 +287,7 @@ mod tests {
         let sample = ProbedCapabilities {
             devices: vec![DeviceCapability {
                 architecture: [12, 1],
-                integrated: true,
+                memory_class: DeviceMemoryClass::UnifiedShared,
                 memory: MemorySnapshot {
                     free: 112 << 30,
                     total: 128 << 30,
@@ -303,6 +306,13 @@ mod tests {
         assert!(value.get("probe_error").is_none());
         let decoded: ProbedCapabilities = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, sample);
+        let mut legacy = value;
+        legacy["devices"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("memory_class");
+        let legacy: ProbedCapabilities = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.devices[0].memory_class, DeviceMemoryClass::Discrete);
 
         let with_err = ProbedCapabilities {
             devices: Vec::new(),
@@ -370,7 +380,7 @@ mod tests {
                     ordinal: 0,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 32 << 30,
                     free_bytes: 31 << 30,
                 },
@@ -378,7 +388,7 @@ mod tests {
                     ordinal: 1,
                     architecture: [12, 1],
                     platform: Some("gb10"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 0,
                     free_bytes: 0,
                 },
@@ -388,7 +398,7 @@ mod tests {
         let devices = vec![
             DeviceCapability {
                 architecture: [12, 0],
-                integrated: false,
+                memory_class: DeviceMemoryClass::Discrete,
                 memory: MemorySnapshot {
                     free: 31 << 30,
                     total: 32 << 30,
@@ -397,7 +407,7 @@ mod tests {
             },
             DeviceCapability {
                 architecture: [12, 1],
-                integrated: true,
+                memory_class: DeviceMemoryClass::UnifiedShared,
                 memory: MemorySnapshot {
                     free: 112 << 30,
                     total: 128 << 30,
@@ -406,32 +416,36 @@ mod tests {
             },
         ];
         overlay_device_capabilities(&mut topo, &devices);
-        assert!(!topo.gpus[0].integrated);
+        assert!(!topo.gpus[0].is_unified());
         assert_eq!(topo.gpus[0].total_bytes, 32 << 30);
-        assert!(topo.gpus[1].integrated);
+        assert!(topo.gpus[1].is_unified());
+        assert_eq!(topo.gpus[1].memory_class, DeviceMemoryClass::UnifiedShared);
+        let bytes = serde_json::to_vec(&ProbedTopology::from_policy(&topo)).unwrap();
+        let round_trip: ProbedTopology = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(round_trip.to_policy(), topo);
         assert_eq!(topo.gpus[1].total_bytes, 128 << 30);
         assert_eq!(topo.gpus[1].free_bytes, 112 << 30);
 
         // Even if a caller passes a mismatched device slice, architecture guard prevents stamping
-        // integrated/memory metadata onto the wrong GPU.
+        // unified/memory metadata onto the wrong GPU.
         let swapped = vec![devices[1], devices[0]];
         let mut mismatch = GpuTopology {
             gpus: vec![VisibleGpu {
                 ordinal: 0,
                 architecture: [8, 6],
                 platform: None,
-                integrated: false,
+                memory_class: DeviceMemoryClass::Discrete,
                 total_bytes: 12 << 30,
                 free_bytes: 10 << 30,
             }],
             nvlink_pairs: Vec::new(),
         };
         overlay_device_capabilities(&mut mismatch, &swapped);
-        assert!(!mismatch.gpus[0].integrated);
+        assert!(!mismatch.gpus[0].is_unified());
         assert_eq!(mismatch.gpus[0].total_bytes, 12 << 30);
 
         // When NVML memory query fails on a discrete GPU, `visible_gpu_topology` tentatively marks
-        // `integrated = true` with host RAM; overlaying a discrete `DeviceCapability` must replace
+        // unified memory with host RAM; overlaying a discrete `DeviceCapability` must replace
         // those host-RAM totals with the GPU's actual VRAM instead of leaving host RAM behind.
         let mut nvml_failed_discrete = GpuTopology {
             gpus: vec![
@@ -439,7 +453,7 @@ mod tests {
                     ordinal: 0,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: true,
+                    memory_class: DeviceMemoryClass::UnifiedDedicated,
                     total_bytes: 256 << 30,
                     free_bytes: 240 << 30,
                 },
@@ -447,7 +461,7 @@ mod tests {
                     ordinal: 1,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 0,
                     free_bytes: 0,
                 },
@@ -455,7 +469,7 @@ mod tests {
                     ordinal: 2,
                     architecture: [12, 0],
                     platform: Some("gb202"),
-                    integrated: false,
+                    memory_class: DeviceMemoryClass::Discrete,
                     total_bytes: 32 << 30,
                     free_bytes: 18 << 30,
                 },
@@ -465,7 +479,7 @@ mod tests {
         let discrete_caps = vec![
             DeviceCapability {
                 architecture: [12, 0],
-                integrated: false,
+                memory_class: DeviceMemoryClass::Discrete,
                 memory: MemorySnapshot {
                     free: 23 << 30,
                     total: 24 << 30,
@@ -474,7 +488,7 @@ mod tests {
             },
             DeviceCapability {
                 architecture: [12, 0],
-                integrated: false,
+                memory_class: DeviceMemoryClass::Discrete,
                 memory: MemorySnapshot {
                     free: 24 << 30,
                     total: 24 << 30,
@@ -483,7 +497,7 @@ mod tests {
             },
             DeviceCapability {
                 architecture: [12, 0],
-                integrated: false,
+                memory_class: DeviceMemoryClass::Discrete,
                 memory: MemorySnapshot {
                     free: 32 << 30,
                     total: 32 << 30,
@@ -492,10 +506,10 @@ mod tests {
             },
         ];
         overlay_device_capabilities(&mut nvml_failed_discrete, &discrete_caps);
-        assert!(!nvml_failed_discrete.gpus[0].integrated);
+        assert!(!nvml_failed_discrete.gpus[0].is_unified());
         assert_eq!(nvml_failed_discrete.gpus[0].total_bytes, 24 << 30);
         assert_eq!(nvml_failed_discrete.gpus[0].free_bytes, 23 << 30);
-        assert!(!nvml_failed_discrete.gpus[1].integrated);
+        assert!(!nvml_failed_discrete.gpus[1].is_unified());
         assert_eq!(nvml_failed_discrete.gpus[1].total_bytes, 24 << 30);
         assert_eq!(nvml_failed_discrete.gpus[1].free_bytes, 24 << 30);
         // Healthy discrete NVML entry retains its observed NVML `free_bytes` instead of adopting

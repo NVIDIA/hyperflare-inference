@@ -960,6 +960,23 @@ namespace = "publisher"
     }
 
     #[test]
+    fn greedy_overrides_config_and_can_be_overridden_by_a_numeric_limit() {
+        let config = "[memory]\nlimit = \"greedy\"\n";
+        let (_, inherited) = configured(config, &["flare", "run", "model"], &[]);
+        assert_eq!(inherited.load_options().memory_limit, Some(MemoryLimit::Greedy));
+        let (_, capped) = configured(config, &["flare", "run", "model", "--memory-limit=0.5"], &[]);
+        assert_eq!(capped.load_options().memory_limit, Some(MemoryLimit::Fraction(0.5)));
+        for value in ["reserve = \"8G\"", "limit = \"16G\""] {
+            let (_, run) = configured(
+                &format!("[memory]\n{value}"),
+                &["flare", "run", "model", "--memory-limit", "greedy"],
+                &[],
+            );
+            assert_eq!(run.load_options().memory_limit, Some(MemoryLimit::Greedy));
+        }
+    }
+
+    #[test]
     fn parity_keys_apply_and_cli_overrides_win() {
         let text = r#"
 [server]
