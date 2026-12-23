@@ -158,10 +158,17 @@ fn decode_request(
     encoding: &str,
     limit: usize,
     count: bool,
+    drop_hosted_tools: bool,
 ) -> std::result::Result<protocol::Decoded, PreparationError> {
     let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
         .map_err(|(status, message)| PreparationError::Http(status, message))?;
     let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+    if drop_hosted_tools {
+        decoded
+            .request
+            .tools
+            .retain(|tool| !tool.hosted);
+    }
     if decoded.request.tools.iter().any(|tool| tool.strict) {
         protocol::attach_raw_strict_tool_parameters(
             protocol,
@@ -424,7 +431,14 @@ pub(super) async fn start_generation(
         let _permit = permit;
         let _ingress = preparation_ingress;
         let mut decoded =
-            decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+            decode_request(
+                protocol,
+                &bytes,
+                &encoding,
+                prepare_state.max_body_bytes,
+                count,
+                prepare_state.drop_hosted_tools,
+            )?;
         decoded.request.options.cache_write_policy = cache_write_policy;
         if is_websocket {
             decoded.stream = true;
@@ -1520,7 +1534,7 @@ mod tests {
         let admit = |protocol: Protocol,
                      raw_body: &str|
          -> std::result::Result<_, PreparationError> {
-            let decoded = decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false)?;
+            let decoded = decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false, false)?;
             request::compile_strict_validators_requiring_raw(&compiler, &decoded.request)
                 .map_err(preparation_error)
         };
@@ -1640,6 +1654,7 @@ mod tests {
             chat_ok.as_bytes(),
             "identity",
             65_536,
+            false,
             false,
         )
         .ok()
@@ -1828,6 +1843,14 @@ fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::P
             for nested in content {
                 hash_part_for_prefix(hasher, nested);
             }
+        }
+        inference::Part::ToolReference { tool_name } => {
+            7u8.hash(hasher);
+            tool_name.hash(hasher);
+        }
+        inference::Part::ToolAddition { tool_name } => {
+            8u8.hash(hasher);
+            tool_name.hash(hasher);
         }
     }
 }
@@ -2028,6 +2051,7 @@ mod chat_prefix_cache_tests {
             declared_parameters: true,
             strict: false,
             custom: false,
+            hosted: false,
             grammar: None,
         });
         let mut tool_b = tool_a.clone();

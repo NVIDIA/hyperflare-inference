@@ -191,6 +191,15 @@ pub(super) fn prepare_inference_cached(
             compiler.compile_text(&tool_grammar.syntax, &tool_grammar.source)?;
         }
     }
+    // Fail-closed default (#1176 item 3): a request that declares only hosted tools
+    // (executed provider-side, not locally) is rejected unless the operator enabled
+    // `drop_hosted_tools`, in which case the HTTP layer already filtered them out.
+    if !request.tools.is_empty() && request.tools.iter().all(|tool| tool.hosted) {
+        return Err(crate::Error::admission(
+            crate::AdmissionError::Grammar,
+            "only client tools are supported; hosted tool types cannot execute locally",
+        ));
+    }
     prepare_validated_inference(frontend, processor, compiler, config, request, index, count_only, input_store)
 }
 
@@ -1202,6 +1211,7 @@ mod tests {
             declared_parameters: true,
             strict: true,
             custom: false,
+            hosted: false,
             grammar: None,
         };
         let selected = tool(

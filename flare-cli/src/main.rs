@@ -529,8 +529,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             config["wake_on_request_from_config"] = true.into();
         }
     }
-    if let Some(name) = args.server.served_model_name {
-        config["served_names"] = serde_json::json!([name]);
+    config["drop_hosted_tools"] = args.server.drop_hosted_tools.into();
+    let mut served_names: Vec<String> = args.server.served_model_name.clone().into_iter().collect();
+    served_names.extend(args.server.served_model_aliases.clone());
+    if !served_names.is_empty() {
+        config["served_names"] = serde_json::json!(served_names);
     }
     if !core_parameter_defaults.is_empty() {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);

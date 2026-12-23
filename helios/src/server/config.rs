@@ -632,6 +632,11 @@ impl Bootstrap {
             wake_from_config,
             model.contract.is_diffusion_only(),
         )?;
+        let drop_hosted_tools = object
+            .get("drop_hosted_tools")
+            .filter(|v| !v.is_null())
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -639,6 +644,7 @@ impl Bootstrap {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            drop_hosted_tools,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()

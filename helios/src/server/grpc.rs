@@ -277,6 +277,7 @@ fn convert_tools(defs: Vec<ToolDefinition>) -> std::result::Result<Vec<inference
             declared_parameters,
             strict: def.strict,
             custom: false,
+            hosted: false,
             grammar: None,
         });
     }
