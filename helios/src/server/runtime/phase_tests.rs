@@ -24,6 +24,8 @@ mod capture_pressure_tests;
 mod response_lifecycle_tests;
 #[path = "responses_websocket_tests.rs"]
 mod responses_websocket_tests;
+#[path = "forced_span_runtime_tests.rs"]
+mod forced_span_runtime_tests;
 
 #[path = "grpc_server_tests.rs"]
 mod grpc_server_tests;
@@ -303,6 +305,9 @@ impl Fixture {
                 fanout_leader: None,
                 handoff_reply: Mutex::new(None),
                 ephemeral_branch_salt: None,
+                forced_span_skip_until_generated: 0,
+                forced_span_divergences: 0,
+                forced_span_rollbacks: 0,
             },
             Generation {
                 events: receiver,
