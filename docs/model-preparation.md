@@ -109,8 +109,12 @@ per-host CPU compiler processes shared across local ranks; automatic sizing
 lives in `ignition/preparation/host_memory.py` (32 GiB/forward worker, 2 GiB
 single-worker floor; Linux `<= 16 GiB` integrated SoCs use a 128 MiB OS floor,
 2 GiB/forward worker with 256 MiB floor, and 1 GiB/tuning worker with 128 MiB
-growth reserve, bounded by cgroup-v2 limits). Integrated GPUs split kernel
-tuning into memory-bounded jobs. See
+growth reserve, bounded by cgroup-v2 limits). Recipes can scope the
+integrated-GPU OS-headroom reservation with
+`host_memory.integrated_headroom_bytes_override(nbytes)` and run forward
+compilation in-process with `compile_pool.in_process_compile_override(enabled)`;
+both hooks apply only inside their enclosing context. Integrated GPUs split
+kernel tuning into memory-bounded jobs. See
 [CLI flags](cli-design.md#31-ignition-command-line-flags) for
 `--autotune-effort`, `--lock-gpu-clocks`, `--tuning-gpus`, `--gpus`, and
 runtime memory or capacity flags.

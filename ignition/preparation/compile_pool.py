@@ -6,7 +6,9 @@
 
 import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor
+import queue
+import threading
+from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -25,6 +27,9 @@ _WORKER_DEVICE_BYTES = 2 << 30
 _DISCRETE_WORKER_DEVICE_BYTES = 1 << 30
 _WORKER_DEVICE_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
     "flare_worker_device_bytes_override", default=None
+)
+_IN_PROCESS_COMPILE_OVERRIDE: ContextVar[bool | None] = ContextVar(
+    "flare_in_process_compile_override", default=None
 )
 # Linux integrated SoCs with <= 16 GiB DRAM: measured 120 MiB CUDA context and 930 MiB MemAvailable
 # delta (1000 MiB VmHWM) for one spawned Inductor worker on 8 GiB Orin Nano. Concurrent workers
@@ -63,6 +68,21 @@ def worker_device_bytes_override(nbytes: int | None):
         _WORKER_DEVICE_BYTES_OVERRIDE.reset(token)
 
 
+@contextmanager
+def in_process_compile_override(enabled: bool | None):
+    """Temporarily run forward compilation in-process to avoid spawning a second CUDA context."""
+    if enabled is not None and type(enabled) is not bool:
+        raise ValueError("in_process_compile_override must be None or a boolean")
+    if enabled is None:
+        yield
+        return
+    token = _IN_PROCESS_COMPILE_OVERRIDE.set(enabled)
+    try:
+        yield
+    finally:
+        _IN_PROCESS_COMPILE_OVERRIDE.reset(token)
+
+
 @dataclass(frozen=True)
 class CompilerResources:
     capacity: int
@@ -96,27 +116,44 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     shared = torch.cuda.get_device_properties(device).is_integrated
     free, total = device_memory_info(device)
     small_integrated = shared and host_memory.is_small_integrated_memory(total)
+    headroom = (
+        max(host_memory._integrated_headroom_bytes(small=small_integrated), headroom_bytes)
+        if shared
+        else host_memory._HEADROOM_BYTES
+    )
+    available = host_memory.available_bytes()
+    if shared:
+        available = min(available, free)
+    reserve = headroom if shared else headroom_bytes
+    budget = available if shared else free
+    if _IN_PROCESS_COMPILE_OVERRIDE.get():
+        # In-process compilation reuses the parent's CUDA primary context and Python process.
+        in_process_bytes = _SMALL_INTEGRATED_WORKER_DEVICE_BYTES
+        if budget - reserve < in_process_bytes:
+            torch.cuda.empty_cache()
+            free = device_memory_info(device)[0]
+            available = host_memory.available_bytes()
+            if shared:
+                available = min(available, free)
+            budget = available if shared else free
+        capacity = 1 if budget - reserve >= in_process_bytes else 0
+        return CompilerResources(capacity, available, 1, in_process_bytes, headroom, in_process_bytes)
     if small_integrated:
         device_bytes = _SMALL_INTEGRATED_WORKER_DEVICE_BYTES
         worker_bytes = _SMALL_INTEGRATED_FORWARD_WORKER_BYTES
         min_worker_bytes = _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES
-        headroom = max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes)
     else:
         device_bytes = _default_worker_device_bytes(shared=shared)
         worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
         min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
-        headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
-    available = host_memory.available_bytes()
-    if shared:
-        available = min(available, free)
-    if (available - headroom < max_workers * worker_bytes if shared
-            else free - headroom_bytes < max_workers * device_bytes):
+    if budget - reserve < max_workers * (worker_bytes if shared else device_bytes):
         torch.cuda.empty_cache()
         free = device_memory_info(device)[0]
         if shared:
             available = min(host_memory.available_bytes(), free)
-    capacity = max(0, (free - headroom_bytes) // device_bytes)
+        budget = available if shared else free
+    capacity = max(0, (budget - reserve) // device_bytes)
     if compile_workers is None:
         capacity = min(_DEFAULT_MAX_WORKERS, capacity)
     return CompilerResources(capacity, available, limit, worker_bytes, headroom, min_worker_bytes)
@@ -194,6 +231,87 @@ def _compile_forward(
     _save_compiled_function(artifact, path)
 
 
+@contextmanager
+def _preserve_kernel_side_table():
+    """Keep Triton kernel_side_table entries intact while an in-process Dynamo reset runs."""
+    from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+    # Hold the table lock only for the reset window so add_kernel() stays serialized while
+    # lock-free get_kernel() lookups of live forwards keep resolving against the live tables.
+    with kernel_side_table.lock:
+        instance = kernel_side_table.__dict__
+        had_reset = "reset_table" in instance
+        previous_reset = instance.get("reset_table")
+        kernel_side_table.reset_table = lambda: None
+        try:
+            yield
+        finally:
+            if had_reset:
+                instance["reset_table"] = previous_reset
+            else:
+                del instance["reset_table"]
+
+
+def _compile_forward_in_process(payload, device, *rest):
+    try:
+        try:
+            _compile_forward(payload, device, *rest)
+        finally:
+            with _preserve_kernel_side_table():
+                torch._dynamo.reset()
+    finally:
+        host_memory.release_unused(generation=0)
+        if device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+class _DaemonCompileExecutor:
+    """Run serial compile work on a daemon thread so a stalled compile cannot pin process exit."""
+
+    def __init__(self):
+        self._tasks: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._closed = False
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = Future()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("cannot submit to a closed in-process compiler")
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name="flare-in-process-compiler", daemon=True
+                )
+                self._thread.start()
+            self._tasks.put((future, fn, args, kwargs))
+        return future
+
+    def _run(self):
+        while True:
+            task = self._tasks.get()
+            if task is None:
+                return
+            future, fn, args, kwargs = task
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as error:  # noqa: BLE001 - deliver compile failures through the Future.
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+
+    def shutdown(self, wait=True):
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._tasks.put(None)
+            thread = self._thread
+        if wait and thread is not None:
+            thread.join()
+
+
 class CompilePool:
     def __init__(self, device, *, headroom_bytes=0, options=None, compile_workers=None, workers=None):
         """Use admitted workers, or size one rank's pool from its host and device resources."""
@@ -206,7 +324,8 @@ class CompilePool:
             workers = allocate_workers([resources], [resources.limit], ["local"])[0]
         if type(workers) is not int or workers < 1:
             raise ValueError("forward compiler pool requires a positive admitted worker count")
-        self.workers = workers
+        self._in_process = bool(_IN_PROCESS_COMPILE_OVERRIDE.get())
+        self.workers = 1 if self._in_process else workers
         # Nested Inductor pools would escape the host's admitted process budget.
         self.options = dict(options, compile_threads=1)
 
@@ -232,21 +351,36 @@ class CompilePool:
 
     def submit_payload(self, payload, path):
         """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`."""
-        from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
         from .kv_codec import snapshot_active_sm_budget
         from .source_identity import current_source_roots
 
+        extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
+        sm_budget = snapshot_active_sm_budget(self.device)
+        args = (
+            payload,
+            self.device,
+            self.options,
+            str(path),
+            torch.get_num_threads(),
+            torch.is_grad_enabled(),
+            extra_roots,
+            sm_budget,
+        )
+        if self._in_process:
+            if self.pool is None:
+                # Run on a daemon background thread so the main thread keeps servicing
+                # _CompilationHeartbeat polls without spawning a second CUDA primary context.
+                self.pool = _DaemonCompileExecutor()
+            return self.pool.submit(_compile_forward_in_process, *args)
         if self.pool is None:
             runtime_patches.apply()
             if os.name == "nt":
                 self.pool = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context("spawn"))
             else:
+                from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
+
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
-        extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
-        sm_budget = snapshot_active_sm_budget(self.device)
-        return self.pool.submit(_compile_forward, payload, self.device, self.options, str(path),
-                                torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
-                                sm_budget)
+        return self.pool.submit(_compile_forward, *args)
 
     def __enter__(self):
         return self

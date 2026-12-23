@@ -336,6 +336,11 @@ For tight-VRAM exports where resident weights approach GPU capacity:
   for `retire_declaration_pools()`).
 - `worker_device_bytes_override(nbytes)` and `tuning_growth_bytes_override(nbytes)`
   scope tighter per-worker and tuning-growth estimates without changing defaults.
+  `integrated_headroom_bytes_override(nbytes)` scopes the OS-headroom reservation
+  on integrated GPUs while discrete GPUs ignore it, and
+  `in_process_compile_override(enabled)` runs `CompilePool` forwards in the preparing
+  process with a 256 MiB admission floor instead of spawning compiler workers. Each
+  hook applies only within its enclosing context and leaves defaults unchanged.
 - `RecordedPreparationSession.add_auxiliary_streams(streams)` registers extra
   side streams for cuBLAS workspace seeding outside transient pools,
   `RecordedPreparationSession.set_skip_arena_aux_cublas_seed(skip=True)` omits
