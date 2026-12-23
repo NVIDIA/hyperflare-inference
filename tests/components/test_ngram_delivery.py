@@ -250,6 +250,22 @@ def test_ple_lookup_planes_exl3_ngram_4bit_rejects_full_head_bias_for_compact_he
         )
 
 
+@pytest.mark.parametrize(
+    ("heads", "head_bias"),
+    [
+        (0, torch.zeros((0, 160), dtype=torch.float16)),
+        (0, torch.zeros((4, 160), dtype=torch.float16)),
+        (-1, torch.zeros((4, 160), dtype=torch.float16)),
+    ],
+)
+def test_ple_lookup_planes_exl3_ngram_4bit_rejects_non_positive_heads(heads, head_bias):
+    weight = torch.zeros((4, 82), dtype=torch.uint8)
+    with pytest.raises(ValueError, match=rf"requires heads > 0, got {heads}"):
+        ngram_delivery._ple_lookup_planes(
+            "exl3_ngram_4bit", weight, None, head_bias, heads=heads
+        )
+
+
 def _prepared_ple_table(head_count, scale, *, tokens=4, row_bytes=82):
     timings = SimpleNamespace(
         timestamps=torch.zeros((2, 3), dtype=torch.int64),
@@ -287,21 +303,30 @@ def _ple_lookup_metadata(tokens=4):
 
 
 @pytest.mark.parametrize(
-    ("scale", "match"),
+    ("head_count", "scale", "match"),
     [
         (
+            8,
             torch.zeros((16, 160), dtype=torch.float16),
             r"requires head_bias shape \(8, 160\), got \(16, 160\)",
         ),
         (
+            8,
             torch.zeros((8, 128), dtype=torch.float16),
             r"requires head_bias shape \(8, 160\), got \(8, 128\)",
         ),
+        (
+            0,
+            torch.zeros((0, 160), dtype=torch.float16),
+            r"requires heads > 0, got 0",
+        ),
     ],
 )
-def test_prepared_ple_lookup_rejects_head_bias_geometry_mismatch(monkeypatch, scale, match):
+def test_prepared_ple_lookup_rejects_head_bias_geometry_mismatch(
+    monkeypatch, head_count, scale, match
+):
     monkeypatch.setattr(ngram_delivery, "PreparedReadinessWait", _FakeWait)
-    table = _prepared_ple_table(8, scale)
+    table = _prepared_ple_table(head_count, scale)
     metadata = _ple_lookup_metadata()
     output = torch.empty((4, 128), dtype=torch.bfloat16)
     caps = SimpleNamespace(quant_mode="exl3_ngram_4bit")
@@ -311,7 +336,22 @@ def test_prepared_ple_lookup_rejects_head_bias_geometry_mismatch(monkeypatch, sc
         )
 
 
-def test_lookup_rejects_head_bias_geometry_mismatch(monkeypatch):
+@pytest.mark.parametrize(
+    ("ids_heads", "head_bias", "match"),
+    [
+        (
+            8,
+            torch.zeros((16, 160), dtype=torch.float16),
+            r"requires head_bias shape \(8, 160\), got \(16, 160\)",
+        ),
+        (
+            0,
+            torch.zeros((0, 160), dtype=torch.float16),
+            r"requires heads > 0, got 0",
+        ),
+    ],
+)
+def test_lookup_rejects_head_bias_geometry_mismatch(monkeypatch, ids_heads, head_bias, match):
     monkeypatch.setattr(ngram_delivery, "wait_for_readiness", lambda *args: None)
     monkeypatch.setattr(ngram_delivery, "plan_from_handle", lambda handle: handle)
     monkeypatch.setattr(
@@ -323,15 +363,14 @@ def test_lookup_rejects_head_bias_geometry_mismatch(monkeypatch):
     )
     source = torch.zeros((4, 128), dtype=torch.bfloat16)
     weight = torch.zeros((32, 82), dtype=torch.uint8)
-    head_bias = torch.zeros((16, 160), dtype=torch.float16)
-    ids = torch.zeros((4, 8), dtype=torch.int64)
+    ids = torch.zeros((4, ids_heads), dtype=torch.int64)
     count = torch.tensor([4], dtype=torch.int32)
     out = torch.empty((4, 128), dtype=torch.bfloat16)
     timings = torch.zeros((2, 3), dtype=torch.int64)
     frame = torch.zeros((1,), dtype=torch.int32)
     barrier_input = torch.zeros((1, 8), dtype=torch.bfloat16)
     barrier_output = torch.empty_like(barrier_input)
-    with pytest.raises(ValueError, match=r"requires head_bias shape \(8, 160\), got \(16, 160\)"):
+    with pytest.raises(ValueError, match=match):
         ngram_delivery._lookup(
             source,
             weight,
