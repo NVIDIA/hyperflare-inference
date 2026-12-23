@@ -281,3 +281,110 @@ def test_vision_state_validate_prefill_accepts_image_and_video_placeholders():
         image_slots=1,
     )
     assert shared.vision_tokens == (163605,)
+
+
+def test_transcription_frontend_contract_validates_and_roundtrips_protobuf():
+    from ignition.preparation import contract as c, runtime_core_pb2 as pb
+
+    tf = c.transcription_frontend(
+        prompt_template="audio:{{ 'P' * (audio_samples // 1280) }}{% if prompt %}{{ prompt }}{% endif %}",
+        translation_prompt_template="translate:{{ 'P' * (audio_samples // 1280) }}",
+        languages=("en", "zh"),
+        default_language="en",
+        default_max_tokens_per_second=12,
+        default_max_tokens_offset=32,
+    )
+    msg = pb.TranscriptionFrontend(**tf)
+    decoded = pb.TranscriptionFrontend()
+    decoded.ParseFromString(msg.SerializeToString())
+    assert decoded.prompt_template == tf["prompt_template"]
+    assert decoded.translation_prompt_template == tf["translation_prompt_template"]
+    assert list(decoded.languages) == ["en", "zh"]
+    assert decoded.default_language == "en"
+    assert decoded.default_max_tokens_per_second == 12
+    assert decoded.default_max_tokens_offset == 32
+
+    # Translation-only contract (empty prompt_template, nonempty translation_prompt_template) is valid.
+    tl_only = c.transcription_frontend(translation_prompt_template="translate:{{ audio_samples }}")
+    assert tl_only["prompt_template"] == ""
+    assert tl_only["translation_prompt_template"] == "translate:{{ audio_samples }}"
+
+    with pytest.raises(ValueError, match="prompt_template"):
+        c.transcription_frontend()
+    with pytest.raises(ValueError, match="prompt_template"):
+        c.transcription_frontend(prompt_template="   ")
+    with pytest.raises(ValueError, match="translation_prompt_template"):
+        c.transcription_frontend(prompt_template="ok", translation_prompt_template="   ")
+    with pytest.raises(ValueError, match="default_language"):
+        c.transcription_frontend(prompt_template="ok", languages=("en",), default_language="fr")
+    with pytest.raises(ValueError, match="default_language"):
+        c.transcription_frontend(prompt_template="ok", default_language="en/us")
+    with pytest.raises(ValueError, match="default_language"):
+        c.transcription_frontend(prompt_template="ok", default_language="a" * 33)
+    with pytest.raises(ValueError, match="uint32"):
+        c.transcription_frontend(prompt_template="ok", default_max_tokens_per_second=-1)
+
+
+def test_audio_input_prepared_body_limit_raises_small_context_cap():
+    from types import SimpleNamespace
+    from ignition.cli.config import Configuration
+    from ignition.cli.serve import (
+        _BODY_BYTES_PER_TOKEN,
+        _MAX_BODY_BYTES,
+        _apply_prepared_body_limit,
+        _audio_input_body_bytes,
+        _debug_serve_options,
+        _server_options,
+    )
+
+    cfg = Configuration.load(None)
+    model = SimpleNamespace(model_id="org/asr")
+    recipe = SimpleNamespace(served_name=lambda _ckpt: "org/asr", image_bytes=0)
+    checkpoint = SimpleNamespace(decode_weight_bytes=0)
+    small_plan = SimpleNamespace(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        reserve_bytes=0,
+        concurrency=2,
+        max_images=0,
+        declared_context=1024,
+    )
+    audio_prepared = SimpleNamespace(
+        server_config={
+            "model_contract": {
+                "audio_input": {"sample_rate": 16000, "channels": 1, "max_samples": 480000},
+                "frontend": {"transcription": {"prompt_template": "ok"}},
+            }
+        }
+    )
+    expected_small = 1024 * _BODY_BYTES_PER_TOKEN + (16 << 20)
+    assert _audio_input_body_bytes(audio_prepared) == 16 << 20
+    assert _server_options(cfg, model, small_plan)["max_body_bytes"] == 1024 * _BODY_BYTES_PER_TOKEN
+    assert _server_options(cfg, model, small_plan, prepared=audio_prepared)["max_body_bytes"] == expected_small
+    assert _debug_serve_options(cfg, model, small_plan, prepared=audio_prepared)["max_body_bytes"] == expected_small
+
+    # Large audio_input max_samples scales headroom linearly above the 16 MiB floor, capped at 256 MiB.
+    long_audio = SimpleNamespace(
+        server_config={
+            "model_contract": {
+                "audio_input": {"sample_rate": 16000, "channels": 2, "max_samples": 4_000_000},
+            }
+        }
+    )
+    assert _audio_input_body_bytes(long_audio) == 4_000_000 * 2 * 8
+    refreshed = _apply_prepared_body_limit(_server_options(cfg, model, small_plan), small_plan, long_audio)
+    assert refreshed["max_body_bytes"] == 1024 * _BODY_BYTES_PER_TOKEN + 4_000_000 * 2 * 8
+
+    huge_plan = SimpleNamespace(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        reserve_bytes=0,
+        concurrency=2,
+        max_images=0,
+        declared_context=_MAX_BODY_BYTES,
+    )
+    assert _server_options(cfg, model, huge_plan, prepared=audio_prepared)["max_body_bytes"] == _MAX_BODY_BYTES
+
+    plain_prepared = SimpleNamespace(server_config={"model_contract": {}})
+    assert _audio_input_body_bytes(plain_prepared) == 0
+    assert _server_options(cfg, model, small_plan, prepared=plain_prepared)["max_body_bytes"] == 1024 * _BODY_BYTES_PER_TOKEN

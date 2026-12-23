@@ -1937,6 +1937,7 @@ mod tests {
             image_outputs: Vec::new(),
             audio_outputs: Vec::new(),
             speech: None,
+            transcription: None,
             video_outputs: vec![
                 VideoOutputVariant {
                     graph_name: "decode_720p_5s".into(),

@@ -50,9 +50,15 @@ pub(super) struct ContinuationsGrpc {
     state: Arc<HttpState>,
 }
 
+impl ContinuationsGrpc {
+    pub(super) fn new(state: Arc<HttpState>) -> Self {
+        Self { state }
+    }
+}
+
 pub(super) fn service(state: Arc<HttpState>) -> ContinuationServiceServer<ContinuationsGrpc> {
     let limit = state.max_body_bytes.max(MIN_GRPC_MESSAGE_BYTES);
-    ContinuationServiceServer::new(ContinuationsGrpc { state })
+    ContinuationServiceServer::new(ContinuationsGrpc::new(state))
         .max_decoding_message_size(limit)
         .max_encoding_message_size(limit)
 }
@@ -799,6 +805,12 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         _request: Request<GetCapabilitiesRequest>,
     ) -> std::result::Result<Response<CapabilitiesResponse>, Status> {
+        if self.state.capabilities.is_dedicated_audio_transcription() {
+            return Err(map_error_to_status(&Error::admission(
+                AdmissionError::Feature,
+                "continuations are not supported by this model core",
+            )));
+        }
         let config = self.state.runtime.config();
         let (text_model, has_grammar) = match &self.state.runtime {
             ServingRuntime::Text { model, grammar } => (Some(model), grammar.is_some()),
@@ -968,6 +980,12 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<GetContinuationRequest>,
     ) -> std::result::Result<Response<proto::ContinuationInfo>, Status> {
+        if self.state.capabilities.is_dedicated_audio_transcription() {
+            return Err(map_error_to_status(&Error::admission(
+                AdmissionError::Feature,
+                "continuations are not supported by this model core",
+            )));
+        }
         let id = request.into_inner().continuation_id;
         let record = self
             .state
@@ -981,6 +999,12 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<DeleteContinuationRequest>,
     ) -> std::result::Result<Response<DeleteContinuationResponse>, Status> {
+        if self.state.capabilities.is_dedicated_audio_transcription() {
+            return Err(map_error_to_status(&Error::admission(
+                AdmissionError::Feature,
+                "continuations are not supported by this model core",
+            )));
+        }
         let req = request.into_inner();
         let Some(removed) = self.state.continuations.delete(&req.continuation_id) else {
             return Err(Status::not_found(format!(

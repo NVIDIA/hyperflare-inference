@@ -3710,6 +3710,7 @@ pub(crate) mod tests {
                     image_tokens: None,
                 speech: None,
                 reasoning_effort: None,
+                transcription: None,
                 },
                 core_parameters: core_params,
                 iteration_bounds: Some(iteration_bounds),

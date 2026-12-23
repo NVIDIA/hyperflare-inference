@@ -357,7 +357,8 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
              tag_separator="", tool_open="", tool_close="", args_marker="", call_id_marker="",
              reasoning_open="<think>", reasoning_close="</think>", terminal_markers=(),
              image_preparation=None, image_layout=None, position_dimensions=0, rejected_tokens=(),
-             image_tokens=None, speech=None, reasoning_effort=(), default_reasoning_effort=""):
+             image_tokens=None, speech=None, reasoning_effort=(), default_reasoning_effort="",
+             transcription=None):
     tools_kind = _tool_parser_kind(tools)
     if not reasoning_open or not reasoning_close or reasoning_open == reasoning_close:
         raise ValueError("reasoning_open and reasoning_close must be nonempty and distinct")
@@ -402,6 +403,8 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
     if reasoning_effort or default_reasoning_effort:
         result["reasoning_effort"] = enum_values(
             "reasoning_effort", reasoning_effort, default_reasoning_effort)
+    if transcription is not None:
+        result["transcription"] = transcription
     return result
 
 
@@ -472,6 +475,58 @@ def speech_frontend(*, languages=(), default_language="", supports_instructions=
         default_language=default_language,
         supports_instructions=bool(supports_instructions),
         default_max_tokens_per_input_token=int(default_max_tokens_per_input_token),
+        default_max_tokens_offset=int(default_max_tokens_offset),
+    )
+
+
+def transcription_frontend(*, prompt_template="", translation_prompt_template="", languages=(),
+                           default_language="", default_max_tokens_per_second=0,
+                           default_max_tokens_offset=0):
+    """Declare audio transcription/translation prompt templates, language table, and default output bounds."""
+    if not isinstance(prompt_template, str):
+        raise ValueError("prompt_template must be a string")
+    if prompt_template and not prompt_template.strip():
+        raise ValueError("prompt_template must not be whitespace-only")
+    if not isinstance(translation_prompt_template, str):
+        raise ValueError("translation_prompt_template must be a string")
+    if translation_prompt_template and not translation_prompt_template.strip():
+        raise ValueError("translation_prompt_template must not be whitespace-only")
+    if not prompt_template and not translation_prompt_template:
+        raise ValueError(
+            "transcription_frontend requires a nonempty prompt_template or translation_prompt_template"
+        )
+    lang_list = list(languages)
+    seen_langs = set()
+    for lang in lang_list:
+        if not isinstance(lang, str) or not lang:
+            raise ValueError("transcription_frontend languages must be nonempty strings")
+        folded = lang.lower()
+        if folded in seen_langs:
+            raise ValueError(f"duplicate language {lang!r} in transcription_frontend")
+        seen_langs.add(folded)
+    if not isinstance(default_language, str):
+        raise ValueError("default_language must be a string")
+    if default_language:
+        if default_language.strip() != default_language:
+            raise ValueError("default_language must not have leading or trailing whitespace")
+        if len(default_language.encode("utf-8")) > 32 or not all(
+            c.isascii() and (c.isalnum() or c in "-_ ") for c in default_language
+        ):
+            raise ValueError(
+                "default_language must be <= 32 ASCII bytes using letters, digits, '-', '_', or ' '"
+            )
+        if lang_list and default_language.lower() not in seen_langs:
+            raise ValueError(f"default_language {default_language!r} must appear in languages")
+    for label, value in (("default_max_tokens_per_second", default_max_tokens_per_second),
+                         ("default_max_tokens_offset", default_max_tokens_offset)):
+        if not _is_int(value) or not 0 <= int(value) < 1 << 32:
+            raise ValueError(f"{label} must be a uint32")
+    return dict(
+        prompt_template=prompt_template,
+        translation_prompt_template=translation_prompt_template,
+        languages=lang_list,
+        default_language=default_language,
+        default_max_tokens_per_second=int(default_max_tokens_per_second),
         default_max_tokens_offset=int(default_max_tokens_offset),
     )
 

@@ -25,7 +25,7 @@ use crate::{
 pub use admission::{Admission, AdmissionGrammar};
 pub use capabilities::{
     AudioOutputSpec, AudioOutputVariant, CoreCapabilities, ImageOutputVariant, Modality,
-    SpeechCapabilities, VideoOutputVariant,
+    SpeechCapabilities, TranscriptionCapabilities, VideoOutputVariant,
 };
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
@@ -573,15 +573,35 @@ pub fn validate_continuation_prompt_data(
         }
     }
     if let Some(language_index) = data.language_index {
-        let valid = language_index >= 0
-            && config
-                .contract
-                .frontend
-                .speech
-                .as_ref()
-                .is_some_and(|s| (language_index as usize) < s.languages.len());
+        let speech_len = config
+            .contract
+            .frontend
+            .speech
+            .as_ref()
+            .map(|s| s.languages.len())
+            .filter(|&n| n > 0);
+        let transcription_len = config
+            .contract
+            .frontend
+            .transcription
+            .as_ref()
+            .map(|t| t.languages.len())
+            .filter(|&n| n > 0);
+        let limit = match (speech_len, transcription_len) {
+            // When `ValueSource::LanguageIndex` is bound, `PreparedContract::validate` requires
+            // identical language tables (`s == t`). When unbound, `s.max(t)` avoids breaking
+            // valid `/v1/audio/speech` indices when `speech.languages` is longer than
+            // `transcription.languages`.
+            (Some(s), Some(t)) => Some(s.max(t)),
+            (Some(n), None) | (None, Some(n)) => Some(n),
+            (None, None) => None,
+        };
+        let valid = usize::try_from(language_index)
+            .ok()
+            .zip(limit)
+            .is_some_and(|(i, n)| i < n);
         if !valid {
-            return Err("prompt language_index violates prepared speech contract".into());
+            return Err("prompt language_index violates prepared speech/transcription contract".into());
         }
     }
     Ok(())

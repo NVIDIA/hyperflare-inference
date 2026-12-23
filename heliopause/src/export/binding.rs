@@ -1564,6 +1564,10 @@ pub(crate) fn serving_metadata(
             | helios_core::core::schema::ContractMode::Omni
     );
     let diffusion_only = mode == helios_core::core::schema::ContractMode::DiffusionOnly;
+    let dedicated_transcription = contract
+        .model_contract
+        .as_ref()
+        .is_some_and(helios_core::core::schema::is_dedicated_transcription_contract);
     if let Some(model_contract) = contract.model_contract.as_ref() {
         helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
         if let Some(bounds) = model_contract.iteration_bounds.as_ref() {
@@ -1680,10 +1684,28 @@ pub(crate) fn serving_metadata(
     let frontend: wire::FrontendSettings = message("FrontendSettings", &frontend)?;
     let prompt_encoder = super::wire::PromptEncoder::try_from(frontend.prompt_encoder)
         .map_err(|_| super::invalid("unsupported prompt encoder"))?;
-    if !diffusion_only && prompt_encoder == super::wire::PromptEncoder::PromptRawText {
+    if !diffusion_only
+        && !dedicated_transcription
+        && prompt_encoder == super::wire::PromptEncoder::PromptRawText
+    {
         return Err(super::invalid(
-            "raw text prompt encoding is only supported for diffusion models",
+            "raw text prompt encoding is only supported for diffusion or dedicated audio transcription models",
         ));
+    }
+    if (!diffusion_only && frontend.eos_token_ids.is_empty())
+        || frontend.eos_token_ids.len() > 8
+        || frontend
+            .eos_token_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != frontend.eos_token_ids.len()
+    {
+        return Err(super::invalid(if diffusion_only {
+            "EOS token IDs must be at most eight distinct values"
+        } else {
+            "EOS token IDs must be one through eight distinct values"
+        }));
     }
     let expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
         vec!["chat_template", "tokenizer"]
@@ -2809,9 +2831,45 @@ mod asset_tests {
         assert_eq!(text_outputs[1].kind, super::super::wire::OutputKind::Logprobs as i32);
         assert_eq!(text_outputs[2].kind, super::super::wire::OutputKind::PromptLogprobs as i32);
 
-        let mut text_raw = text_core;
+        let mut text_raw = text_core.clone();
         text_raw["frontend"]["prompt_encoder"] = serde_json::json!("PROMPT_RAW_TEXT");
         let err = super::serving_metadata(&mut Default::default(), &text_raw)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("raw text prompt encoding"), "{err}");
+
+        // Dedicated ASR core accepts PROMPT_RAW_TEXT with tokenizer-only assets and 1..=8 EOS IDs.
+        let mut asr_core = text_core;
+        asr_core["assets"] = serde_json::json!({"tokenizer": {"text": "{}"}});
+        asr_core["frontend"]["prompt_encoder"] = serde_json::json!("PROMPT_RAW_TEXT");
+        asr_core["frontend"]["eos_token_ids"] = serde_json::json!([151645]);
+        asr_core["model_contract"]["frontend"] = serde_json::json!({
+            "assistant_marker": "",
+            "transcription": {
+                "prompt_template": "audio:{{ audio_samples }}"
+            }
+        });
+        let mut asr_index = super::super::wire::ModelIndex::default();
+        let asr_assets = super::serving_metadata(&mut asr_index, &asr_core).unwrap();
+        assert_eq!(asr_assets.len(), 1);
+        assert!(asr_assets.contains_key("tokenizer"));
+        assert_eq!(
+            asr_index.frontend.as_ref().unwrap().prompt_encoder,
+            super::super::wire::PromptEncoder::PromptRawText as i32
+        );
+
+        let mut asr_empty_eos = asr_core.clone();
+        asr_empty_eos["frontend"]["eos_token_ids"] = serde_json::json!([]);
+        let err = super::serving_metadata(&mut Default::default(), &asr_empty_eos)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
+
+        // Hybrid chat+ASR core (nonempty assistant_marker) must still reject PROMPT_RAW_TEXT.
+        let mut hybrid_asr = asr_core;
+        hybrid_asr["model_contract"]["frontend"]["assistant_marker"] =
+            serde_json::json!("<|im_start|>assistant\n");
+        let err = super::serving_metadata(&mut Default::default(), &hybrid_asr)
             .unwrap_err()
             .to_string();
         assert!(err.contains("raw text prompt encoding"), "{err}");

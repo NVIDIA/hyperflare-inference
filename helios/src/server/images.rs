@@ -3051,6 +3051,7 @@ pub(crate) mod tests {
             video_outputs: Vec::new(),
             audio_outputs: Vec::new(),
             speech: None,
+            transcription: None,
             image_outputs: variants
                 .iter()
                 .enumerate()

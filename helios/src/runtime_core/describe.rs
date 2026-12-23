@@ -594,6 +594,7 @@ pub(super) fn frontend_json(
             "default_value": e.default_value,
         })),
         "speech": contract.and_then(|c| c.speech.as_ref()),
+        "transcription": contract.and_then(|c| c.transcription.as_ref()),
         "assistant_marker": contract.map(|c| c.assistant_marker.clone()),
         "message_end_markers": contract.map(|c| c.message_end_markers.clone()),
         "rejected_tokens": contract.map_or(0, |c| c.rejected_tokens.len()),

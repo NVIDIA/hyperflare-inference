@@ -81,6 +81,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
                 image_tokens: None,
                 speech: None,
                 reasoning_effort: None,
+                transcription: None,
             },
             core_parameters: Vec::new(),
             iteration_bounds: None,

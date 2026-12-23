@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! OpenAI & vLLM-Omni Speech HTTP API (`/v1/audio/speech`, `/v1/audio/voices`)
-//! backed by autoregressive `AUDIO_PCM_F32` streaming and a filesystem voice store.
+//! OpenAI & vLLM-Omni Audio HTTP API (`/v1/audio/speech`, `/v1/audio/voices`,
+//! `/v1/audio/transcriptions`, `/v1/audio/translations`) backed by autoregressive
+//! `AUDIO_PCM_F32` streaming, `AUDIO_ENCODE` input graphs, and a filesystem voice store.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -20,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::{
     Extension, Json,
     body::Body,
-    extract::{Multipart, Path as AxumPath, Request, State},
+    extract::{FromRequest, Multipart, Path as AxumPath, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -37,7 +38,8 @@ use crate::{
     AdmissionError, Error, ExecutionError, Result,
     model::{
         CoreParameters, PreparedAudioInput, PromptData, SamplingParameters, SamplingRange,
-        SpeechCapabilities,
+        SpeechCapabilities, TranscriptionCapabilities,
+        contract::{AudioInputCapabilities, TranscriptionFrontendContract},
     },
 };
 
@@ -1712,6 +1714,994 @@ async fn handle_speech(
     Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TranscriptionTask {
+    Transcribe,
+    Translate,
+}
+
+impl TranscriptionTask {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transcribe => "transcribe",
+            Self::Translate => "translate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TranscriptionResponseFormat {
+    Json,
+    Text,
+    VerboseJson,
+}
+
+impl TranscriptionResponseFormat {
+    fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("json") => Ok(Self::Json),
+            Some("text") => Ok(Self::Text),
+            Some("verbose_json") => Ok(Self::VerboseJson),
+            Some(other @ ("srt" | "vtt" | "diarized_json")) => Err(Error::admission(
+                AdmissionError::Feature,
+                format!("response_format {other:?} is not supported by this model core"),
+            )),
+            Some(other) => Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("unsupported response_format {other:?}; expected json, text, or verbose_json"),
+            )),
+        }
+    }
+}
+
+fn require_audio_transcription(
+    state: &HttpState,
+    task: TranscriptionTask,
+) -> Result<(&Arc<ModelRuntime>, TranscriptionCapabilities, &TranscriptionFrontendContract)> {
+    let Some(cap) = state.capabilities.transcription else {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "audio transcription is not supported by this model core",
+        ));
+    };
+    if task == TranscriptionTask::Transcribe && !cap.has_transcription {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "audio transcription is not supported by this model core",
+        ));
+    }
+    if task == TranscriptionTask::Translate && !cap.has_translation {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "audio translation is not supported by this model core",
+        ));
+    }
+    match &state.runtime {
+        ServingRuntime::Text { model, .. } => {
+            let Some(tf) = model.config().contract.frontend.transcription.as_ref() else {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "audio transcription is not supported by this model core",
+                ));
+            };
+            Ok((model, cap, tf))
+        }
+        ServingRuntime::Diffusion(_) => Err(Error::admission(
+            AdmissionError::Feature,
+            "audio transcription is not supported by this model core",
+        )),
+    }
+}
+
+fn prepare_transcription_audio(
+    audio_input: &AudioInputCapabilities,
+    wav_bytes: axum::body::Bytes,
+) -> Result<PreparedAudioInput> {
+    let decoded = tinymp4::decode_wav(&wav_bytes).map_err(|e| {
+        Error::admission(
+            AdmissionError::Invalid,
+            format!("invalid WAV audio: {e}"),
+        )
+    })?;
+    drop(wav_bytes);
+    let ch_usize = usize::from(decoded.channels);
+    if ch_usize == 0 || decoded.sample_rate == 0 || !decoded.planar.len().is_multiple_of(ch_usize) {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "invalid audio PCM geometry",
+        ));
+    }
+    let in_samples = decoded.planar.len() / ch_usize;
+    let max_samples = audio_input.max_samples;
+    let max_secs = max_samples as f64 / audio_input.sample_rate.max(1) as f64;
+    let resampled = if decoded.channels == audio_input.channels
+        && decoded.sample_rate == audio_input.sample_rate
+    {
+        if in_samples < 16 {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("audio too short ({in_samples} samples; minimum 16)"),
+            ));
+        }
+        if in_samples > max_samples {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("audio exceeds maximum supported duration of {max_secs:.1}s"),
+            ));
+        }
+        decoded.planar
+    } else {
+        if in_samples == 0 {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "audio too short (0 samples; minimum 16)",
+            ));
+        }
+        if (in_samples as u128).saturating_mul(u128::from(audio_input.sample_rate))
+            > (max_samples as u128)
+                .saturating_add(2)
+                .saturating_mul(u128::from(decoded.sample_rate))
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("audio exceeds maximum supported duration of {max_secs:.1}s"),
+            ));
+        }
+        let resampled = tinymp4::resample_planar_f32(
+            &decoded.planar,
+            decoded.channels,
+            decoded.sample_rate,
+            audio_input.channels,
+            audio_input.sample_rate,
+        )
+        .map_err(|e| {
+            Error::admission(
+                AdmissionError::Invalid,
+                format!("failed to resample audio: {e}"),
+            )
+        })?;
+        drop(decoded);
+        resampled
+    };
+    let out_ch = usize::from(audio_input.channels);
+    if out_ch == 0 || audio_input.sample_rate == 0 || !resampled.len().is_multiple_of(out_ch) {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "invalid resampled audio PCM geometry",
+        ));
+    }
+    let samples_per_channel = resampled.len() / out_ch;
+    if samples_per_channel < 16 {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("audio too short ({samples_per_channel} samples; minimum 16)"),
+        ));
+    }
+    if samples_per_channel > max_samples {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("audio exceeds maximum supported duration of {max_secs:.1}s"),
+        ));
+    }
+    Ok(PreparedAudioInput {
+        sample_rate: audio_input.sample_rate,
+        channels: audio_input.channels,
+        samples_per_channel,
+        planar: resampled,
+    })
+}
+
+fn resolve_transcription_language(
+    tf: &TranscriptionFrontendContract,
+    binds_language_index: bool,
+    raw_language: Option<&str>,
+) -> Result<(Option<String>, Option<i32>)> {
+    if binds_language_index && tf.languages.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "language_index requires a non-empty transcription language table",
+        ));
+    }
+    let cleaned = raw_language.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case("auto")
+            && !s.eq_ignore_ascii_case("null")
+            && !s.eq_ignore_ascii_case("none")
+    });
+    let target = match cleaned {
+        Some(lang) => {
+            if lang.len() > 32
+                || !lang
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b' '))
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("invalid language {lang:?}"),
+                ));
+            }
+            Some((lang, "unsupported language"))
+        }
+        None if !tf.default_language.is_empty() => {
+            Some((tf.default_language.as_str(), "unsupported default language"))
+        }
+        None if binds_language_index => {
+            if tf.languages.len() == 1 {
+                return Ok((Some(tf.languages[0].clone()), Some(0)));
+            }
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "language is required by this model core",
+            ));
+        }
+        None => None,
+    };
+    let Some((lang, err_prefix)) = target else {
+        return Ok((None, None));
+    };
+    if !tf.languages.is_empty() {
+        let idx = tf
+            .languages
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(lang))
+            .ok_or_else(|| {
+                Error::admission(AdmissionError::Invalid, format!("{err_prefix} {lang:?}"))
+            })?;
+        let lang_idx = binds_language_index.then_some(idx as i32);
+        Ok((Some(tf.languages[idx].clone()), lang_idx))
+    } else {
+        Ok((Some(lang.to_owned()), None))
+    }
+}
+
+fn default_transcription_max_tokens(
+    max_sequence_tokens: usize,
+    prompt_tokens: usize,
+    duration_s: f64,
+    per_second: u32,
+    offset: u32,
+) -> u32 {
+    let remaining = max_sequence_tokens.saturating_sub(prompt_tokens).clamp(1, 4096);
+    if per_second == 0 && offset == 0 {
+        return remaining as u32;
+    }
+    let scaled = (duration_s * f64::from(per_second)).ceil().max(0.0) as usize;
+    scaled.saturating_add(offset as usize).clamp(1, remaining) as u32
+}
+
+/// Trims leading and trailing whitespace incrementally for SSE transcription deltas so
+/// `concat(deltas) == transcript.text.done.text == buffered.text`.
+#[derive(Default)]
+struct SseTranscriptionFormatter {
+    full_text: String,
+    emitted: bool,
+    pending_ws: String,
+}
+
+impl SseTranscriptionFormatter {
+    fn push_delta(&mut self, delta: &str) -> Option<&str> {
+        let text = if !self.emitted {
+            delta.trim_start()
+        } else {
+            delta
+        };
+        if text.is_empty() {
+            return None;
+        }
+        let core = text.trim_end();
+        let trailing_ws = &text[core.len()..];
+        if core.is_empty() {
+            if self.emitted {
+                self.pending_ws.push_str(trailing_ws);
+            }
+            return None;
+        }
+        let start = self.full_text.len();
+        if self.emitted && !self.pending_ws.is_empty() {
+            self.full_text.push_str(&self.pending_ws);
+            self.pending_ws.clear();
+        }
+        self.full_text.push_str(core);
+        self.pending_ws.push_str(trailing_ws);
+        self.emitted = true;
+        Some(&self.full_text[start..])
+    }
+
+    fn finish(&mut self, tail: &str) -> Option<&str> {
+        let start = self.full_text.len();
+        let emitted = self.push_delta(tail).is_some();
+        self.pending_ws.clear();
+        emitted.then(|| &self.full_text[start..])
+    }
+
+    fn full_text(&self) -> &str {
+        self.full_text.as_str()
+    }
+}
+
+fn build_transcription_prompt(
+    state: &HttpState,
+    runtime: &ModelRuntime,
+    audio: PreparedAudioInput,
+    task: TranscriptionTask,
+    language: Option<&str>,
+    language_index: Option<i32>,
+    prompt_text: Option<&str>,
+    sampling: SamplingParameters,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+) -> Result<Prompt> {
+    build_transcription_prompt_for_config(
+        &state.frontend,
+        runtime.config(),
+        audio,
+        task,
+        language,
+        language_index,
+        prompt_text,
+        sampling,
+        cache_write_policy,
+    )
+}
+
+fn build_transcription_prompt_for_config(
+    frontend: &crate::frontend::Frontend,
+    config: &crate::model::ModelConfig,
+    audio: PreparedAudioInput,
+    task: TranscriptionTask,
+    language: Option<&str>,
+    language_index: Option<i32>,
+    prompt_text: Option<&str>,
+    sampling: SamplingParameters,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+) -> Result<Prompt> {
+    let Some(tf) = config.contract.frontend.transcription.as_ref() else {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "audio transcription is not supported by this model core",
+        ));
+    };
+    let duration_ms = ((audio.samples_per_channel as u128)
+        .saturating_mul(1000)
+        / u128::from(audio.sample_rate.max(1))) as u64;
+    let duration_s = audio.samples_per_channel as f64 / audio.sample_rate.max(1) as f64;
+
+    let mut ctx = serde_json::Map::new();
+    ctx.insert("audio_samples".into(), json!(audio.samples_per_channel));
+    ctx.insert("sample_rate".into(), json!(audio.sample_rate));
+    ctx.insert("audio_channels".into(), json!(audio.channels));
+    ctx.insert("audio_duration_ms".into(), json!(duration_ms));
+    ctx.insert("task".into(), json!(task.as_str()));
+    ctx.insert(
+        "language".into(),
+        match language {
+            Some(l) => json!(l),
+            None => serde_json::Value::Null,
+        },
+    );
+    ctx.insert(
+        "prompt".into(),
+        match prompt_text {
+            Some(p) => json!(p),
+            None => serde_json::Value::Null,
+        },
+    );
+
+    // `prompt` is intentionally omitted from control_keys so untrusted request text
+    // is encoded with the ordinary tokenizer and cannot inject control tokens.
+    const CONTROL_KEYS: &[&str] = &[
+        "audio_samples",
+        "sample_rate",
+        "audio_channels",
+        "audio_duration_ms",
+        "task",
+        "language",
+    ];
+    let tokens =
+        frontend.render_transcription_prompt(task == TranscriptionTask::Translate, &ctx, CONTROL_KEYS)?;
+    if tokens.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "transcription prompt template produced zero tokens",
+        ));
+    }
+    let contract = &config.contract;
+    if tokens
+        .iter()
+        .any(|token| contract.frontend.rejected_tokens.contains(token))
+    {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "transcription prompt contains a token rejected by the prepared frontend contract",
+        ));
+    }
+    let max_seq = config.limits.max_sequence_tokens;
+    if tokens.len() >= max_seq {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!(
+                "transcription prompt ({} tokens) reaches or exceeds max_sequence_tokens ({max_seq})",
+                tokens.len()
+            ),
+        ));
+    }
+    let positions = if contract.frontend.position_dimensions == 3 {
+        (0..tokens.len()).map(|p| [p as i64; 3]).collect()
+    } else {
+        Vec::new()
+    };
+    let vision_token_indices = if let Some(layout) = contract.frontend.image_tokens.as_ref() {
+        if tokens.iter().any(|&token| layout.is_feature_token(token)) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "transcription prompt contains an image or video feature token without vision inputs",
+            ));
+        }
+        if let Some(span) = layout.span.as_ref()
+            && tokens.iter().any(|token| {
+                let scoped = *token == span.start_token
+                    || *token == span.end_token
+                    || span.interior_tokens.contains(token);
+                scoped && !span.unscoped_tokens.contains(token)
+            })
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "transcription prompt contains a scoped image span token without image inputs",
+            ));
+        }
+        vec![-1; tokens.len()]
+    } else {
+        Vec::new()
+    };
+    let core_parameters = contract.resolve_core_parameters(&CoreParameters::default())?;
+    let max_new_tokens = default_transcription_max_tokens(
+        max_seq,
+        tokens.len(),
+        duration_s,
+        tf.default_max_tokens_per_second,
+        tf.default_max_tokens_offset,
+    );
+    Ok(Prompt {
+        tokens,
+        message_boundaries: Vec::new(),
+        data: PromptData {
+            positions,
+            vision_token_indices,
+            language_index,
+            audio_reference: Some(audio),
+            ..PromptData::default()
+        },
+        conditioned_inputs: Vec::new(),
+        conditioning: Vec::new(),
+        sampling,
+        core_parameters,
+        max_new_tokens,
+        reasoning_cut: None,
+        stop_sequences: Vec::new(),
+        stop_strings: Vec::new(),
+        grammar: None,
+        tml_guard: None,
+        ignore_eos: false,
+        cache_salt: None,
+        cache_write_policy,
+        logprobs: false,
+        logprob_token_ids: Vec::new(),
+        prompt_logprobs: false,
+        preserve_message_anchor: false,
+        defer_uneconomical_anchor: false,
+        prefill_only: false,
+    })
+}
+
+/// `POST /v1/audio/transcriptions`
+pub(super) async fn create_transcription(
+    State(state): State<Arc<HttpState>>,
+    Extension(model_catalog): Extension<Arc<super::models::ModelCatalog>>,
+    Extension(ingress): Extension<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    request: Request,
+) -> Response {
+    match handle_audio_text_with_timeout(
+        state,
+        &model_catalog,
+        ingress,
+        request,
+        TranscriptionTask::Transcribe,
+        BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => error_response(&error),
+    }
+}
+
+/// `POST /v1/audio/translations`
+pub(super) async fn create_translation(
+    State(state): State<Arc<HttpState>>,
+    Extension(model_catalog): Extension<Arc<super::models::ModelCatalog>>,
+    Extension(ingress): Extension<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    request: Request,
+) -> Response {
+    match handle_audio_text_with_timeout(
+        state,
+        &model_catalog,
+        ingress,
+        request,
+        TranscriptionTask::Translate,
+        BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => error_response(&error),
+    }
+}
+
+async fn handle_audio_text_with_timeout(
+    state: Arc<HttpState>,
+    model_catalog: &super::models::ModelCatalog,
+    ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
+    request: Request,
+    task: TranscriptionTask,
+    body_read_timeout: std::time::Duration,
+) -> Result<Response> {
+    let (runtime_ref, cap, tf_ref) = require_audio_transcription(&state, task)?;
+    let runtime = runtime_ref.clone();
+    let tf = tf_ref.clone();
+    let audio_input = runtime.config().contract.audio_input.clone();
+    let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
+
+    let mut multipart = Multipart::from_request(request, &state).await.map_err(|e| {
+        Error::admission(
+            AdmissionError::Invalid,
+            format!("multipart/form-data is required: {e}"),
+        )
+    })?;
+
+    let deadline = tokio::time::Instant::now() + body_read_timeout;
+    let parsed_fields = tokio::time::timeout_at(deadline, async {
+        let mut audio_bytes: Option<axum::body::Bytes> = None;
+        let mut model: Option<String> = None;
+        let mut language: Option<String> = None;
+        let mut prompt_text: Option<String> = None;
+        let mut response_format: Option<String> = None;
+        let mut temperature: Option<f32> = None;
+        let mut stream = false;
+        let mut total_bytes: usize = 0;
+
+        loop {
+            let field = match multipart.next_field().await {
+                Ok(Some(field)) => field,
+                Ok(None) => break,
+                Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                    return Ok(Err(super::http::error(
+                        Protocol::Chat,
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body exceeds maximum allowed size",
+                    )));
+                }
+                Err(e) => {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("invalid multipart form data: {e}"),
+                    ));
+                }
+            };
+            let Some(field_name) = field.name().map(str::to_owned) else {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "multipart field is missing a name",
+                ));
+            };
+            let bytes = match field.bytes().await {
+                Ok(bytes) => bytes,
+                Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                    return Ok(Err(super::http::error(
+                        Protocol::Chat,
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body exceeds maximum allowed size",
+                    )));
+                }
+                Err(e) => {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("failed reading multipart field {field_name:?}: {e}"),
+                    ));
+                }
+            };
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > state.max_body_bytes {
+                return Ok(Err(super::http::error(
+                    Protocol::Chat,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds maximum allowed size",
+                )));
+            }
+            match field_name.as_str() {
+                "file" | "audio" => {
+                    if audio_bytes.is_some() {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            "only one audio file field is supported",
+                        ));
+                    }
+                    audio_bytes = Some(bytes);
+                }
+                "model" => {
+                    let text = std::str::from_utf8(&bytes).map_err(|e| {
+                        Error::admission(AdmissionError::Invalid, format!("invalid model: {e}"))
+                    })?;
+                    model = Some(text.trim().to_owned());
+                }
+                "language" => {
+                    let text = std::str::from_utf8(&bytes).map_err(|e| {
+                        Error::admission(AdmissionError::Invalid, format!("invalid language: {e}"))
+                    })?;
+                    language = Some(text.trim().to_owned());
+                }
+                "prompt" => {
+                    let text = std::str::from_utf8(&bytes).map_err(|e| {
+                        Error::admission(AdmissionError::Invalid, format!("invalid prompt: {e}"))
+                    })?;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        prompt_text = Some(trimmed.to_owned());
+                    }
+                }
+                "response_format" => {
+                    let text = std::str::from_utf8(&bytes).map_err(|e| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid response_format: {e}"),
+                        )
+                    })?;
+                    response_format = Some(text.trim().to_owned());
+                }
+                "temperature" => {
+                    let text = std::str::from_utf8(&bytes).map_err(|e| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid temperature: {e}"),
+                        )
+                    })?;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        let parsed: f32 = trimmed.parse().map_err(|_| {
+                            Error::admission(
+                                AdmissionError::Invalid,
+                                format!("invalid temperature {trimmed:?}"),
+                            )
+                        })?;
+                        temperature = Some(parsed);
+                    }
+                }
+                "stream" => {
+                    let text = std::str::from_utf8(&bytes).map_err(|e| {
+                        Error::admission(AdmissionError::Invalid, format!("invalid stream: {e}"))
+                    })?;
+                    let trimmed = text.trim();
+                    if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+                        stream = true;
+                    } else if trimmed.eq_ignore_ascii_case("false")
+                        || trimmed == "0"
+                        || trimmed.is_empty()
+                    {
+                        stream = false;
+                    } else {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid stream boolean {trimmed:?}"),
+                        ));
+                    }
+                }
+                "timestamp_granularities" | "timestamp_granularities[]" => {
+                    let text = std::str::from_utf8(&bytes).map_err(|e| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid timestamp_granularities: {e}"),
+                        )
+                    })?;
+                    if !text.trim().is_empty() {
+                        return Err(Error::admission(
+                            AdmissionError::Feature,
+                            "timestamp_granularities is not supported by this model core",
+                        ));
+                    }
+                }
+                "chunking_strategy" => {
+                    let text = std::str::from_utf8(&bytes).map_err(|e| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid chunking_strategy: {e}"),
+                        )
+                    })?;
+                    if !text.trim().is_empty() {
+                        return Err(Error::admission(
+                            AdmissionError::Feature,
+                            "chunking_strategy is not supported by this model core",
+                        ));
+                    }
+                }
+                other => {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("unknown multipart field {other:?}"),
+                    ));
+                }
+            }
+        }
+        Ok(Ok((
+            audio_bytes,
+            model,
+            language,
+            prompt_text,
+            response_format,
+            temperature,
+            stream,
+        )))
+    })
+    .await;
+    let (audio_bytes, model, language, prompt_text, response_format, temperature, stream) =
+        match parsed_fields {
+            Ok(Ok(Ok(fields))) => fields,
+            Ok(Ok(Err(response))) => return Ok(response),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Ok(super::error(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body read timed out",
+                ));
+            }
+        };
+
+    if let Some(m) = model.as_deref().filter(|s| !s.is_empty())
+        && !model_catalog.accepts(m)
+    {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("unknown model {m:?}"),
+        ));
+    }
+    let format = TranscriptionResponseFormat::parse(response_format.as_deref())?;
+    if stream && format != TranscriptionResponseFormat::Json {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "stream=true is only supported with response_format=\"json\"",
+        ));
+    }
+    if prompt_text.is_some()
+        && !state
+            .frontend
+            .transcription_accepts_prompt(task == TranscriptionTask::Translate)
+    {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "prompt is not supported by this model core",
+        ));
+    }
+    let (resolved_language, language_index) =
+        resolve_transcription_language(&tf, cap.binds_language_index, language.as_deref())?;
+    let Some(wav_bytes) = audio_bytes.filter(|b| !b.is_empty()) else {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "audio file field is required",
+        ));
+    };
+
+    let mut sampling_obj = serde_json::Map::new();
+    if let Some(temp) = temperature {
+        if !temp.is_finite() || temp < 0.0 {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "temperature must be a non-negative finite number",
+            ));
+        }
+        sampling_obj.insert("temperature".into(), json!(temp));
+    }
+    let sampling = super::request::sampling_parameters(
+        &sampling_obj,
+        &runtime.config().sampling_defaults,
+        &runtime.config().sampling_ranges,
+    )?;
+    sampling.validate()?;
+
+    let prepared_audio = tokio::task::spawn_blocking(move || {
+        prepare_transcription_audio(&audio_input, wav_bytes)
+    })
+    .await
+    .map_err(|e| Error::from(format!("audio decode failed: {e}")))??;
+
+    let duration_s =
+        prepared_audio.samples_per_channel as f64 / prepared_audio.sample_rate.max(1) as f64;
+    let prompt = build_transcription_prompt(
+        &state,
+        &runtime,
+        prepared_audio,
+        task,
+        resolved_language.as_deref(),
+        language_index,
+        prompt_text.as_deref(),
+        sampling,
+        cache_write_policy,
+    )?;
+
+    if stream {
+        // Enqueue before returning HTTP 200 so capacity/admission errors map to proper HTTP status
+        // codes (matching `/v1/audio/speech` and `docs/api.md`), deferring completion accounting
+        // until incremental decoding finishes cleanly.
+        let mut generation = runtime.generate_for_output(vec![prompt], None)?.remove(0);
+
+        let stream_state = state.clone();
+        let stream_runtime = runtime.clone();
+        let stream_ingress = ingress;
+        let sse = async_stream::stream! {
+            let _ingress = stream_ingress;
+            let mut formatter = SseTranscriptionFormatter::default();
+            let mut decoder = stream_state.frontend.incremental_decoder(true);
+            let eos_ids = &stream_runtime.config().eos_token_ids;
+            let mut failed = false;
+            let mut finished = false;
+
+            while let Some(event) = generation.events.recv().await {
+                let tok = match event {
+                    GenerationEvent::Token(tok) => Some(tok),
+                    GenerationEvent::LogprobToken(lp) => Some(lp.token),
+                    GenerationEvent::Finished { .. } => {
+                        finished = true;
+                        break;
+                    }
+                    GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => {
+                        let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
+                        yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
+                        failed = true;
+                        break;
+                    }
+                    _ => None,
+                };
+                if let Some(tok) = tok {
+                    if eos_ids.contains(&tok) {
+                        continue;
+                    }
+                    match decoder.push(&[tok]) {
+                        Ok(Some(delta)) => {
+                            let frame = formatter.push_delta(&delta).map(|piece| {
+                                let ev =
+                                    json!({ "type": "transcript.text.delta", "delta": piece });
+                                format!("event: transcript.text.delta\ndata: {ev}\n\n")
+                            });
+                            if let Some(frame) = frame {
+                                yield Ok(frame);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            generation.fail_output();
+                            let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
+                            yield Ok(format!("event: error\ndata: {payload}\n\n"));
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if failed {
+                stream_state.touch_activity();
+                return;
+            }
+            if !finished {
+                generation.fail_output();
+                let e = Error::execution(
+                    ExecutionError::Completion,
+                    "transcription generation stream ended unexpectedly before completion",
+                );
+                let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
+                yield Ok(format!("event: error\ndata: {payload}\n\n"));
+                stream_state.touch_activity();
+                return;
+            }
+            match decoder.finish() {
+                Ok(tail) => {
+                    generation.complete_output();
+                    let frame = formatter.finish(&tail).map(|piece| {
+                        let ev = json!({ "type": "transcript.text.delta", "delta": piece });
+                        format!("event: transcript.text.delta\ndata: {ev}\n\n")
+                    });
+                    if let Some(frame) = frame {
+                        yield Ok(frame);
+                    }
+                }
+                Err(e) => {
+                    generation.fail_output();
+                    let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
+                    yield Ok(format!("event: error\ndata: {payload}\n\n"));
+                    stream_state.touch_activity();
+                    return;
+                }
+            }
+            stream_state.touch_activity();
+            let done = json!({ "type": "transcript.text.done", "text": formatter.full_text() });
+            yield Ok(format!("event: transcript.text.done\ndata: {done}\n\n"));
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "text/event-stream; charset=utf-8".parse().unwrap(),
+        );
+        headers.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+        return Ok((StatusCode::OK, headers, Body::from_stream(sse)).into_response());
+    }
+
+    let _ingress = ingress;
+    let eos_ids = &runtime.config().eos_token_ids;
+    let mut generation = runtime.generate_for_output(vec![prompt], None)?.remove(0);
+    let mut generated_ids: Vec<u32> = Vec::new();
+    let mut finished = false;
+    while let Some(event) = generation.events.recv().await {
+        match event {
+            GenerationEvent::Token(tok) => {
+                if !eos_ids.contains(&tok) {
+                    generated_ids.push(tok);
+                }
+            }
+            GenerationEvent::LogprobToken(lp) => {
+                if !eos_ids.contains(&lp.token) {
+                    generated_ids.push(lp.token);
+                }
+            }
+            GenerationEvent::Finished { .. } => {
+                finished = true;
+                break;
+            }
+            GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    if !finished {
+        generation.fail_output();
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "transcription generation stream ended unexpectedly before completion",
+        ));
+    }
+    let text = match state.frontend.decode(&generated_ids, true) {
+        Ok(decoded) => {
+            generation.complete_output();
+            decoded.trim().to_owned()
+        }
+        Err(e) => {
+            generation.fail_output();
+            return Err(e);
+        }
+    };
+    state.touch_activity();
+
+    let response_language = resolved_language.unwrap_or_else(|| "auto".to_owned());
+
+    Ok(match format {
+        TranscriptionResponseFormat::Text => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response(),
+        TranscriptionResponseFormat::VerboseJson => (
+            StatusCode::OK,
+            Json(json!({
+                "task": task.as_str(),
+                "language": response_language,
+                "duration": duration_s,
+                "text": text,
+            })),
+        )
+            .into_response(),
+        TranscriptionResponseFormat::Json => {
+            (StatusCode::OK, Json(json!({ "text": text }))).into_response()
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2016,6 +3006,8 @@ mod tests {
         hold_poll: Option<Arc<std::sync::atomic::AtomicBool>>,
         /// Optional gate that stalls `poll()` on a failing completion (`status == 3`) while `true`.
         hold_before_fail: Option<Arc<std::sync::atomic::AtomicBool>>,
+        /// Optional EOS token ID to emit on the final decode step (`st.decode_steps_done >= decode_steps`).
+        terminal_eos_token: Option<i64>,
     }
 
     impl Default for MockAudioConfig {
@@ -2025,6 +3017,7 @@ mod tests {
                 fail_on_decode_step: None,
                 hold_poll: None,
                 hold_before_fail: None,
+                terminal_eos_token: None,
             }
         }
     }
@@ -2195,6 +3188,7 @@ mod tests {
                 let cfg_snap = self.cfg.lock().unwrap();
                 let target_decode_steps = cfg_snap.decode_steps;
                 let fail_step = cfg_snap.fail_on_decode_step;
+                let terminal_eos = cfg_snap.terminal_eos_token;
                 drop(cfg_snap);
 
                 let mut audio_pcm = if has_audio_out {
@@ -2260,6 +3254,9 @@ mod tests {
                                 emitted_token = 66 + (st.decode_steps_done as i64 % 20);
                                 emitted_count = 1;
                                 if st.decode_steps_done >= target_decode_steps {
+                                    if let Some(eos) = terminal_eos {
+                                        emitted_token = eos;
+                                    }
                                     status = 2;
                                 }
                                 if has_audio_out {
@@ -2846,7 +3843,23 @@ mod tests {
         ) -> Self {
             let capabilities =
                 Arc::new(crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap());
-            let frontend = Arc::new(test_audio_frontend());
+            let frontend = if capabilities.transcription.is_some()
+                && let Some(tf) = config.contract.frontend.transcription.as_ref()
+            {
+                test_audio_frontend()
+                    .with_transcription_templates(
+                        (!tf.prompt_template.is_empty()).then_some(tf.prompt_template.as_str()),
+                        (!tf.translation_prompt_template.is_empty())
+                            .then_some(tf.translation_prompt_template.as_str()),
+                        &config.contract.audio_input,
+                        &tf.languages,
+                        &tf.default_language,
+                    )
+                    .unwrap()
+            } else {
+                test_audio_frontend()
+            };
+            let frontend = Arc::new(frontend);
             let recorded = Arc::new(Mutex::new(Vec::new()));
             let mock_cfg = Arc::new(Mutex::new(MockAudioConfig::default()));
             let rec_exec = recorded.clone();
@@ -3956,6 +4969,1052 @@ mod tests {
         );
     }
 
+    fn asr_manifest_and_config(
+        dedicated: bool,
+        max_samples: usize,
+        transcription: crate::model::contract::TranscriptionFrontendContract,
+    ) -> (crate::execution::ExecutionManifest, crate::model::ModelConfig) {
+        use crate::model::contract::{GraphOperation, OutputBinding, OutputKind};
+
+        let (mut manifest, mut config) =
+            audio_speech_manifest_and_config(true, vec!["english"], false, false);
+        manifest.audio_output_graphs.clear();
+        for g in &mut manifest.graphs {
+            g.output_bindings.clear();
+        }
+        config.contract.frontend.speech = None;
+        if dedicated {
+            config.contract.frontend.assistant_marker.clear();
+            config.contract.frontend.tools = None;
+            config.contract.frontend.reasoning = None;
+            config.contract.frontend.prefix_boundary = None;
+        }
+        for g in &mut config.contract.graphs {
+            if matches!(g.kind, GraphOperation::Prefill | GraphOperation::Decode) {
+                g.outputs = vec![OutputBinding {
+                    buffer: "completion_records".into(),
+                    kind: OutputKind::TextTokens,
+                    rate_hz: 0,
+                    default_variant: false,
+                }];
+            }
+        }
+        config.contract.audio_input.sample_rate = 16_000;
+        config.contract.audio_input.channels = 1;
+        config.contract.audio_input.max_samples = max_samples;
+        config.contract.frontend.transcription = Some(transcription);
+        (manifest, config)
+    }
+
+    #[test]
+    fn transcription_language_max_tokens_and_prompt_probe() {
+        let audio_input = AudioInputCapabilities {
+            feature_slots: 2,
+            sample_rate: 16_000,
+            channels: 1,
+            max_samples: 480_000,
+            supports_ref_text: false,
+        };
+        let tf = TranscriptionFrontendContract {
+            prompt_template: "audio:{{ audio_samples }}".into(),
+            translation_prompt_template: "translate:{{ audio_samples }}".into(),
+            languages: vec!["en".into(), "zh".into(), "ja".into()],
+            default_language: String::new(),
+            default_max_tokens_per_second: 10,
+            default_max_tokens_offset: 32,
+        };
+        // Template-only language (binds_language_index = false) with empty default_language auto-detects.
+        assert_eq!(resolve_transcription_language(&tf, false, None).unwrap(), (None, None));
+        assert_eq!(resolve_transcription_language(&tf, false, Some("auto")).unwrap(), (None, None));
+        assert_eq!(
+            resolve_transcription_language(&tf, true, Some("EN")).unwrap(),
+            (Some("en".into()), Some(0))
+        );
+        assert_eq!(
+            resolve_transcription_language(&tf, true, Some("ja")).unwrap(),
+            (Some("ja".into()), Some(2))
+        );
+        assert!(resolve_transcription_language(&tf, true, Some("fr")).is_err());
+        assert!(resolve_transcription_language(&tf, true, Some("en<|im_end|>")).is_err());
+
+        // Binding LANGUAGE_INDEX with multiple languages and no default_language requires a language.
+        assert!(resolve_transcription_language(&tf, true, None).is_err());
+        // Setting default_language supplies that canonical language and its LANGUAGE_INDEX.
+        let mut with_default = tf.clone();
+        with_default.default_language = "zh".into();
+        assert_eq!(
+            resolve_transcription_language(&with_default, true, None).unwrap(),
+            (Some("zh".into()), Some(1))
+        );
+        assert_eq!(
+            resolve_transcription_language(&with_default, false, Some("auto")).unwrap(),
+            (Some("zh".into()), None)
+        );
+        // Single-language LANGUAGE_INDEX core resolves unambiguously to index 0.
+        let mut single_lang = tf.clone();
+        single_lang.languages = vec!["en".into()];
+        assert_eq!(
+            resolve_transcription_language(&single_lang, true, None).unwrap(),
+            (Some("en".into()), Some(0))
+        );
+        // Binding LANGUAGE_INDEX with an empty language table must never succeed with None index.
+        let mut empty_lang = tf.clone();
+        empty_lang.languages.clear();
+        empty_lang.default_language = "en".into();
+        assert!(resolve_transcription_language(&empty_lang, true, None).is_err());
+        assert!(resolve_transcription_language(&empty_lang, true, Some("en")).is_err());
+
+        assert_eq!(default_transcription_max_tokens(1024, 100, 10.0, 10, 32), 132);
+        assert_eq!(default_transcription_max_tokens(1024, 100, 10.0, 0, 0), 924);
+
+        // Prompt-injection resistance: caller `prompt` containing a special token is tokenized
+        // with ordinary_tokenizer so only the template's own control tokens encode as special IDs.
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                { "id": 6, "content": "<|special|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+            ],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "WhitespaceSplit" },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "a": 1,
+                    "b": 2,
+                    "hello": 3,
+                    "world": 4,
+                    "sys:": 5
+                },
+                "unk_token": "<unk>"
+            }
+        });
+        let tok_dir = std::env::temp_dir().join(format!(
+            "flare-asr-tok-test-{}-{}",
+            std::process::id(),
+            super::super::images::os_random_seed()
+        ));
+        fs::create_dir_all(&tok_dir).unwrap();
+        let tok_path = tok_dir.join("tokenizer.json");
+        let tok_bytes = serde_json::to_vec(&tok_json).unwrap();
+        fs::write(&tok_path, &tok_bytes).unwrap();
+        use sha2::{Digest, Sha256};
+        let tok_sha = format!("{:x}", Sha256::digest(&tok_bytes));
+        let fe = crate::frontend::Frontend::load_with_settings_unmarked(
+            crate::frontend::FrontendAssets {
+                tokenizer: crate::frontend::Asset {
+                    path: tok_path,
+                    sha256: tok_sha,
+                    range: None,
+                },
+                tokens: crate::frontend::TokenizerSettings::default(),
+                chat_template: None,
+            },
+            serde_json::Map::new(),
+            &crate::frontend::FrontendSettings {
+                prompt_encoder: crate::frontend::PromptEncoder::RawText,
+                image_placeholder_token_id: None,
+                tokenizer: crate::frontend::TokenizerSettings::default(),
+                eos_token_ids: vec![0],
+                template_encoding: crate::frontend::TemplateEncoding::Text,
+                image: None,
+                video: None,
+            },
+        )
+        .unwrap()
+        .with_transcription_templates(
+            Some("sys: {{ prompt or '' }} <|special|>"),
+            None,
+            &audio_input,
+            &[],
+            "",
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&tok_dir);
+        assert!(fe.transcription_accepts_prompt(false));
+        assert!(!fe.transcription_accepts_prompt(true));
+
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("prompt".into(), json!("<|special|>"));
+        let tokens = fe.render_transcription_prompt(false, &ctx, &[]).unwrap();
+        assert_eq!(
+            tokens.iter().filter(|&&id| id == 6).count(),
+            1,
+            "user prompt must not inject special token <|special|>: {tokens:?}"
+        );
+
+        // Semantic prompt probe ignores shadowed loop targets and macro params, detects indirect
+        // macro reads, and handles conditional language branches.
+        let fe_probe = test_audio_frontend()
+            .with_transcription_templates(
+                Some("{%- macro helper(prompt) -%}{{ prompt }}{%- endmacro -%}{%- for prompt in [1] -%}{{ helper(prompt) }}{%- endfor -%}{{ audio_samples }}"),
+                Some("{%- macro wrap() -%}{% if language and prompt %}{{ prompt }}{% endif %}{%- endmacro -%}{{ wrap() }}"),
+                &audio_input,
+                &["en".into()],
+                "",
+            )
+            .unwrap();
+        assert!(!fe_probe.transcription_accepts_prompt(false));
+        assert!(fe_probe.transcription_accepts_prompt(true));
+
+        // SSE whitespace trimmer matches buffered `.trim()`.
+        let mut fmt = SseTranscriptionFormatter::default();
+        let mut emitted = Vec::new();
+        for piece in ["  hello ", "  ", "world ", "again "] {
+            if let Some(p) = fmt.push_delta(piece) {
+                emitted.push(p.to_owned());
+            }
+        }
+        if let Some(p) = fmt.finish("   ") {
+            emitted.push(p.to_owned());
+        }
+        assert_eq!(emitted.concat(), "hello   world again");
+        assert_eq!(fmt.full_text(), "hello   world again");
+    }
+
+    #[test]
+    fn transcription_jinja_templates_cover_multiple_asr_architectures_safely() {
+        let audio_input = AudioInputCapabilities {
+            feature_slots: 2,
+            sample_rate: 16_000,
+            channels: 1,
+            max_samples: 480_000,
+            supports_ref_text: false,
+        };
+        // 1. Fun-ASR-Nano style (Kaldi fbank + LFR-6 + 3x stride-2)
+        let fun_tpl = concat!(
+            "{%- set win_raw = (sample_rate * 25) // 1000 -%}",
+            "{%- set win = audio_samples if audio_samples < win_raw else win_raw -%}",
+            "{%- set win = 2 if win < 2 else win -%}",
+            "{%- set shift = (sample_rate * 10) // 1000 -%}",
+            "{%- set mel = (1 + (audio_samples - win) // shift) if audio_samples >= win else 1 -%}",
+            "{%- set n = (mel + 5) // 6 -%}",
+            "{%- set n = ((n + 1) // 2 + 1) // 2 -%}",
+            "{%- set n = (n + 1) // 2 -%}",
+            "audio:{{ 'A' * n }}|lang:{{ language or 'auto' }}"
+        );
+        let fe = test_audio_frontend()
+            .with_transcription_templates(Some(fun_tpl), None, &audio_input, &[], "")
+            .unwrap();
+        assert!(!fe.transcription_accepts_prompt(false));
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("audio_samples".into(), json!(480_000));
+        ctx.insert("sample_rate".into(), json!(16_000));
+        ctx.insert("language".into(), json!("en"));
+        let tokens = fe
+            .render_transcription_prompt(false, &ctx, &["audio_samples", "sample_rate", "language"])
+            .unwrap();
+        assert_eq!(
+            fe.decode(&tokens, false).unwrap().replace(' ', ""),
+            format!("audio:{}|lang:en", "A".repeat(63))
+        );
+
+        // 2. Whisper / Voxtral style (transcribe + translate templates with optional prompt)
+        let whisper_tpl = "{% if prompt %}prev:{{ prompt }}|{% endif %}sot|{{ language or 'auto' }}|{{ task }}";
+        let fe3 = test_audio_frontend()
+            .with_transcription_templates(
+                Some(whisper_tpl),
+                Some(whisper_tpl),
+                &audio_input,
+                &[],
+                "",
+            )
+            .unwrap();
+        assert!(fe3.transcription_accepts_prompt(false));
+        assert!(fe3.transcription_accepts_prompt(true));
+        let mut ctx3 = serde_json::Map::new();
+        ctx3.insert("prompt".into(), json!("hello"));
+        ctx3.insert("language".into(), serde_json::Value::Null);
+        ctx3.insert("task".into(), json!("translate"));
+        let tokens3 = fe3
+            .render_transcription_prompt(true, &ctx3, &["language", "task"])
+            .unwrap();
+        assert_eq!(
+            fe3.decode(&tokens3, false).unwrap().replace(' ', ""),
+            "prev:hello|sot|auto|translate"
+        );
+
+        // 3. Gemma 4 E2B / E4B hybrid omni style (USM Conformer 6.25 tok/s + thinking suppression
+        // via `<|turn>model\n<|channel>thought\n<channel|>` + optional prompt context).
+        let gemma4_tpl = concat!(
+            "{%- set n = (audio_samples + 2559) // 2560 -%}",
+            "{%- set n = 1 if n < 1 else n -%}",
+            "<bos><|turn>user\n",
+            "{% if task == 'translate' %}Translate to English.{% else %}Transcribe{% if language %} ({{ language }}){% endif %}.{% endif %}",
+            "{% if prompt %} Context: {{ prompt }}{% endif %}\n",
+            "<|audio>{{ 'A' * n }}<audio|><turn|>\n",
+            "<|turn>model\n<|channel>thought\n<channel|>"
+        );
+        let fe4 = test_audio_frontend()
+            .with_transcription_templates(
+                Some(gemma4_tpl),
+                Some(gemma4_tpl),
+                &audio_input,
+                &[],
+                "",
+            )
+            .unwrap();
+        assert!(fe4.transcription_accepts_prompt(false));
+        assert!(fe4.transcription_accepts_prompt(true));
+        let mut ctx4 = serde_json::Map::new();
+        ctx4.insert("audio_samples".into(), json!(16_000));
+        ctx4.insert("sample_rate".into(), json!(16_000));
+        ctx4.insert("language".into(), json!("en"));
+        ctx4.insert("prompt".into(), json!("Flare"));
+        ctx4.insert("task".into(), json!("transcribe"));
+        let tokens4 = fe4
+            .render_transcription_prompt(false, &ctx4, &["audio_samples", "sample_rate", "language", "task"])
+            .unwrap();
+        let decoded4 = fe4.decode(&tokens4, false).unwrap().replace(' ', "");
+        assert!(decoded4.contains("<|audio>AAAAAAA<audio|>"), "decoded4={decoded4}");
+        assert!(decoded4.contains("Context:Flare"), "decoded4={decoded4}");
+        assert!(decoded4.ends_with("<|channel>thought\n<channel|>"), "decoded4={decoded4}");
+
+        // Hybrid Gemma 4 E2B contract (chat + vision + tools + reasoning + transcription) stays
+        // non-dedicated (`dedicated == false`) so both chat/vision and audio routes remain active.
+        let (gemma_manifest, mut gemma_cfg) = asr_manifest_and_config(
+            false,
+            256,
+            TranscriptionFrontendContract {
+                prompt_template: gemma4_tpl.into(),
+                translation_prompt_template: gemma4_tpl.into(),
+                languages: Vec::new(),
+                default_language: String::new(),
+                default_max_tokens_per_second: 8,
+                default_max_tokens_offset: 32,
+            },
+        );
+        gemma_cfg.contract.frontend.assistant_marker = "<|turn>model\n".into();
+        gemma_cfg.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+            kind: crate::model::contract::ToolParserKind::GemmaCall,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        gemma_cfg.contract.frontend.reasoning = Some(crate::model::contract::ReasoningParser {
+            kind: crate::model::contract::ReasoningParserKind::ChannelThought,
+            open: "<|channel>thought".into(),
+            close: "<channel|>".into(),
+            wrapping_newlines: 1,
+            terminal_markers: vec!["<|tool_call>".into()],
+        });
+        let gemma_caps =
+            crate::model::CoreCapabilities::from_contract(&gemma_cfg.contract, &gemma_manifest)
+                .unwrap();
+        assert!(!gemma_caps.is_dedicated_audio_transcription());
+        assert!(gemma_caps.serves_audio_transcription());
+        assert!(gemma_caps.serves_audio_translation());
+        assert!(gemma_caps.produces(crate::model::Modality::Text));
+    }
+
+    #[tokio::test]
+    async fn audio_transcriptions_rejected_on_speech_and_voice_cloning_cores() {
+        // Both plain TTS and voice-cloning TTS (which has audio_input enabled!) must reject
+        // /v1/audio/transcriptions and /v1/audio/translations when frontend.transcription is absent.
+        for voice_cloning in [false, true] {
+            let srv =
+                AudioTestServer::start(voice_cloning, vec!["english"], false, false, 4, 1024 * 1024, 4)
+                    .await;
+            let boundary = "----FlareTest";
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\r\n--{boundary}--\r\n"
+            );
+            for path in ["/v1/audio/transcriptions", "/v1/audio/translations"] {
+                let (st, _, resp_body) = http_call(
+                    srv.addr,
+                    "POST",
+                    path,
+                    &[(
+                        "Content-Type",
+                        &format!("multipart/form-data; boundary={boundary}"),
+                    )],
+                    body.as_bytes(),
+                )
+                .await;
+                assert_eq!(st, 400, "path={path} voice_cloning={voice_cloning}");
+                let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+                assert_eq!(parsed["error"]["code"], "unsupported_feature");
+            }
+            srv.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_transcriptions_and_translations_end_to_end() {
+        use crate::model::contract::TranscriptionFrontendContract;
+
+        let (manifest, mut config) = asr_manifest_and_config(
+            false,
+            256,
+            TranscriptionFrontendContract {
+                prompt_template: "task={{ task }}|lang={{ language or 'auto' }}|prompt={{ prompt or '' }}|n={{ audio_samples // 16 }}".into(),
+                translation_prompt_template: "task={{ task }}|lang={{ language or 'auto' }}|n={{ audio_samples // 16 }}".into(),
+                languages: vec!["en".into(), "zh".into()],
+                default_language: "en".into(),
+                default_max_tokens_per_second: 16,
+                default_max_tokens_offset: 16,
+            },
+        );
+        // Set non-greedy model-card sampling defaults and temperature range to verify Principle 10:
+        // omitted temperature inherits sampling_defaults without forcing top_k=1.
+        config.sampling_defaults.temperature = 0.6;
+        config.sampling_defaults.top_k = 20;
+        config.sampling_ranges.temperature = Some(SamplingRange { min: 0.1, max: 1.5 });
+        config.sampling_ranges.top_k = Some(SamplingRange { min: 1, max: 50 });
+
+        let srv = AudioTestServer::start_with_config(manifest, config, 16, 1024 * 1024, 4).await;
+        {
+            let mut m = srv.mock_cfg.lock().unwrap();
+            m.decode_steps = 2;
+        }
+
+        let wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 16_000,
+            channels: 1,
+            planar: &[0.25f32; 240],
+        })
+        .unwrap();
+
+        // 1. Single-clip verbose_json transcription with prompt & language (no synthetic segments).
+        let boundary = "----FlareTrTest";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(&wav);
+        body.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhello\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n--{boundary}--\r\n"
+            )
+            .as_bytes(),
+        );
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &body,
+        )
+        .await;
+        assert_eq!(st, 200, "body: {}", String::from_utf8_lossy(&resp_body));
+        let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+        assert_eq!(parsed["task"], "transcribe");
+        assert_eq!(parsed["language"], "en");
+        assert!(parsed.get("segments").is_none(), "verbose_json must not fabricate synthetic segments");
+
+        // 1b. Clip exceeding audio_input.max_samples (320) returns HTTP 400 cleanly.
+        let too_long_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 16_000,
+            channels: 1,
+            planar: &[0.25f32; 400],
+        })
+        .unwrap();
+        let mut long_body = Vec::new();
+        long_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"long.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        long_body.extend_from_slice(&too_long_wav);
+        long_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &long_body,
+        )
+        .await;
+        assert_eq!(st, 400, "oversized duration must return 400: {}", String::from_utf8_lossy(&resp_body));
+
+        // 2. Streaming SSE transcription
+        let mut sse_body = Vec::new();
+        sse_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        sse_body.extend_from_slice(&wav);
+        sse_body.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--{boundary}--\r\n")
+                .as_bytes(),
+        );
+        let (st, headers, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &sse_body,
+        )
+        .await;
+        assert_eq!(st, 200, "sse body: {}", String::from_utf8_lossy(&resp_body));
+        assert!(headers
+            .get("content-type")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream")));
+        let sse_str = String::from_utf8_lossy(&resp_body);
+        assert!(sse_str.contains("event: transcript.text.done"));
+
+        // 3. Translation endpoint
+        let mut tr_body = Vec::new();
+        tr_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        tr_body.extend_from_slice(&wav);
+        tr_body.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n--{boundary}--\r\n")
+                .as_bytes(),
+        );
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/translations",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &tr_body,
+        )
+        .await;
+        assert_eq!(st, 200, "translation body: {}", String::from_utf8_lossy(&resp_body));
+        let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+        assert_eq!(parsed["task"], "translate");
+
+        // 3b. Translation template does not consume `prompt`, so passing `prompt` returns 400.
+        let mut tr_prompt_body = Vec::new();
+        tr_prompt_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        tr_prompt_body.extend_from_slice(&wav);
+        tr_prompt_body.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhint\r\n--{boundary}--\r\n")
+                .as_bytes(),
+        );
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/translations",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &tr_prompt_body,
+        )
+        .await;
+        assert_eq!(st, 400, "translation prompt rejection: {}", String::from_utf8_lossy(&resp_body));
+        let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+        assert_eq!(parsed["error"]["code"], "unsupported_feature");
+
+        // 4. Reject unsupported timestamp_granularities and chunking_strategy (both "auto" and "server_vad").
+        for (field, val) in [
+            ("timestamp_granularities[]", "word"),
+            ("chunking_strategy", "auto"),
+            ("chunking_strategy", "server_vad"),
+        ] {
+            let mut bad_body = Vec::new();
+            bad_body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\n")
+                    .as_bytes(),
+            );
+            bad_body.extend_from_slice(&wav);
+            bad_body.extend_from_slice(
+                format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{val}\r\n--{boundary}--\r\n")
+                    .as_bytes(),
+            );
+            let (st, _, resp_body) = http_call(
+                srv.addr,
+                "POST",
+                "/v1/audio/transcriptions",
+                &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+                &bad_body,
+            )
+            .await;
+            assert_eq!(st, 400, "{field}={val} must fail closed");
+            let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+            assert_eq!(parsed["error"]["code"], "unsupported_feature");
+        }
+
+        // 5. Loopback EOS filtering and explicit temperature clamping.
+        {
+            let mut m = srv.mock_cfg.lock().unwrap();
+            m.decode_steps = 2;
+            m.terminal_eos_token = Some(0);
+        }
+        let mut temp_body = Vec::new();
+        temp_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        temp_body.extend_from_slice(&wav);
+        temp_body.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n--{boundary}--\r\n")
+                .as_bytes(),
+        );
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &temp_body,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+        assert!(
+            !parsed["text"].as_str().unwrap_or("").contains("<eos>"),
+            "EOS token leaked into buffered transcript: {parsed}"
+        );
+
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &sse_body,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let sse_text = String::from_utf8_lossy(&resp_body);
+        assert!(sse_text.contains("transcript.text.done"));
+        assert!(
+            !sse_text.contains("<eos>"),
+            "EOS token leaked into SSE transcript: {sse_text}"
+        );
+
+        srv.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dedicated_asr_core_rejects_text_routes_and_supports_translation_only_cores() {
+        use crate::model::contract::TranscriptionFrontendContract;
+
+        // Translation-only dedicated ASR core (empty prompt_template, empty assistant_marker).
+        let (manifest, config) = asr_manifest_and_config(
+            true,
+            256,
+            TranscriptionFrontendContract {
+                prompt_template: String::new(),
+                translation_prompt_template: "translate:{{ audio_samples }}".into(),
+                languages: vec!["en".into()],
+                default_language: "en".into(),
+                default_max_tokens_per_second: 16,
+                default_max_tokens_offset: 16,
+            },
+        );
+        let srv = AudioTestServer::start_with_config(manifest, config, 16, 1024 * 1024, 4).await;
+        assert!(srv.state.capabilities.is_dedicated_audio_transcription());
+        assert!(!srv.state.capabilities.serves_audio_transcription());
+        assert!(srv.state.capabilities.serves_audio_translation());
+
+        // All text/chat/completions/responses/messages routes must fail closed with HTTP 400 unsupported_feature.
+        let chat_payload = br#"{"model":"tts-alias","messages":[{"role":"user","content":"hi"}]}"#;
+        let comp_payload = br#"{"model":"tts-alias","prompt":"hi"}"#;
+        let resp_payload = br#"{"model":"tts-alias","input":"hi"}"#;
+        let msg_payload = br#"{"model":"tts-alias","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+        for (path, payload, extra_headers) in [
+            ("/v1/completions", comp_payload.as_slice(), vec![]),
+            ("/v1/chat/completions", chat_payload.as_slice(), vec![]),
+            ("/v1/responses", resp_payload.as_slice(), vec![]),
+            ("/v1/messages", msg_payload.as_slice(), vec![("anthropic-version", "2023-06-01")]),
+        ] {
+            let mut hdrs = vec![("Content-Type", "application/json")];
+            hdrs.extend(extra_headers);
+            let (st, _, resp_body) = http_call(srv.addr, "POST", path, &hdrs, payload).await;
+            assert_eq!(st, 400, "dedicated ASR must reject {path}: {}", String::from_utf8_lossy(&resp_body));
+        }
+
+        // Native gRPC continuation RPCs must also fail closed on dedicated ASR cores.
+        {
+            use super::super::grpc::{
+                ContinuationsGrpc,
+                proto::{
+                    CreateContinuationRequest, DeleteContinuationRequest, GetCapabilitiesRequest,
+                    GetContinuationRequest, continuation_service_server::ContinuationService,
+                },
+            };
+            let grpc = ContinuationsGrpc::new(srv.state.clone());
+            assert_eq!(
+                grpc.get_capabilities(tonic::Request::new(GetCapabilitiesRequest {}))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::FailedPrecondition
+            );
+            assert_eq!(
+                grpc.create_continuation(tonic::Request::new(
+                    CreateContinuationRequest::default()
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+                tonic::Code::FailedPrecondition
+            );
+            assert_eq!(
+                grpc.get_continuation(tonic::Request::new(GetContinuationRequest {
+                    continuation_id: "c1".into(),
+                }))
+                .await
+                .unwrap_err()
+                .code(),
+                tonic::Code::FailedPrecondition
+            );
+            assert_eq!(
+                grpc.delete_continuation(tonic::Request::new(DeleteContinuationRequest {
+                    continuation_id: "c1".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err()
+                .code(),
+                tonic::Code::FailedPrecondition
+            );
+        }
+
+        // Translation-only core rejects /v1/audio/transcriptions with 400 unsupported_feature and
+        // serves /v1/audio/translations with 200.
+        let wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 16_000,
+            channels: 1,
+            planar: &[0.2f32; 64],
+        })
+        .unwrap();
+        let boundary = "----FlareDedAsr";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(&wav);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &body,
+        )
+        .await;
+        assert_eq!(st, 400);
+        let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+        assert_eq!(parsed["error"]["code"], "unsupported_feature");
+
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/translations",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &body,
+        )
+        .await;
+        assert_eq!(st, 200, "translation-only core must serve translations: {}", String::from_utf8_lossy(&resp_body));
+
+        srv.shutdown();
+    }
+
+    #[test]
+    fn transcription_prepare_audio_rejects_oversized_wav_before_resampling() {
+        let audio_input = AudioInputCapabilities {
+            feature_slots: 2,
+            sample_rate: 16_000,
+            channels: 1,
+            max_samples: 1_600, // 0.1 s max
+            supports_ref_text: false,
+        };
+        // Low-sample-rate 1 kHz WAV with 200 samples (0.2 s): tiny input payload, but would
+        // expand to 3,200 samples (> 1,600 max_samples) if resampled unconditionally.
+        let low_sr_pcm = vec![0.1f32; 200];
+        let low_sr_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 1_000,
+            channels: 1,
+            planar: &low_sr_pcm,
+        })
+        .unwrap();
+        let err =
+            prepare_transcription_audio(&audio_input, axum::body::Bytes::from(low_sr_wav)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum supported duration"),
+            "expected pre-resample duration rejection, got: {err}"
+        );
+
+        // Matching sample rate too short (<16) and too long (>max_samples) also rejected.
+        let short_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 16_000,
+            channels: 1,
+            planar: &[0.1f32; 8],
+        })
+        .unwrap();
+        let err_short =
+            prepare_transcription_audio(&audio_input, axum::body::Bytes::from(short_wav)).unwrap_err();
+        assert!(err_short.to_string().contains("too short"), "{err_short}");
+
+        let long_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 16_000,
+            channels: 1,
+            planar: &[0.1f32; 1_601],
+        })
+        .unwrap();
+        let err_long =
+            prepare_transcription_audio(&audio_input, axum::body::Bytes::from(long_wav)).unwrap_err();
+        assert!(err_long.to_string().contains("exceeds maximum supported duration"), "{err_long}");
+    }
+
+    #[test]
+    fn transcription_prompt_passes_admission_for_3d_positions_vision_and_core_params() {
+        use crate::model::contract::{
+            CoreParameter, ImageTokenLayout, TranscriptionFrontendContract,
+        };
+
+        let (_, mut config) = asr_manifest_and_config(
+            false,
+            1_600,
+            TranscriptionFrontendContract {
+                prompt_template: "audio:{{ audio_samples }}".into(),
+                translation_prompt_template: String::new(),
+                languages: vec!["en".into()],
+                default_language: String::new(),
+                default_max_tokens_per_second: 8,
+                default_max_tokens_offset: 16,
+            },
+        );
+        config.contract.frontend.position_dimensions = 3;
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: 99,
+            span: None,
+            video_feature_token: None,
+        });
+        config.contract.frontend.rejected_tokens = vec![98];
+        config.contract.core_parameters = vec![CoreParameter {
+            name: "steering_scale".into(),
+            default_value: 0.25,
+            range: None,
+        }];
+
+        let frontend = test_audio_frontend()
+            .with_transcription_templates(
+                Some("audio:{{ audio_samples }}"),
+                None,
+                &config.contract.audio_input,
+                &["en".into()],
+                "",
+            )
+            .unwrap();
+        let chunk = PreparedAudioInput {
+            sample_rate: 16_000,
+            channels: 1,
+            samples_per_channel: 320,
+            planar: vec![0.0f32; 320],
+        };
+        let prompt = build_transcription_prompt_for_config(
+            &frontend,
+            &config,
+            chunk.clone(),
+            TranscriptionTask::Transcribe,
+            Some("en"),
+            Some(0),
+            None,
+            config.sampling_defaults.clone(),
+            crate::cache::PrefixCacheWritePolicy::Default,
+        )
+        .unwrap();
+
+        assert_eq!(prompt.data.positions.len(), prompt.tokens.len());
+        assert_eq!(prompt.data.vision_token_indices, vec![-1; prompt.tokens.len()]);
+        assert_eq!(prompt.core_parameters.get("steering_scale"), Some(&0.25));
+        crate::model::admission::validate_prompt(&config, &prompt).unwrap();
+
+        // Rejected token inside rendered prompt must be refused before admission.
+        let mut rejected_cfg = config.clone();
+        rejected_cfg.contract.frontend.rejected_tokens = vec![prompt.tokens[0]];
+        assert!(build_transcription_prompt_for_config(
+            &frontend,
+            &rejected_cfg,
+            chunk.clone(),
+            TranscriptionTask::Transcribe,
+            Some("en"),
+            Some(0),
+            None,
+            config.sampling_defaults.clone(),
+            crate::cache::PrefixCacheWritePolicy::Default,
+        )
+        .is_err());
+
+        // Image feature token inside rendered prompt without vision inputs must be refused.
+        let mut feat_cfg = config.clone();
+        feat_cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: prompt.tokens[0],
+            span: None,
+            video_feature_token: None,
+        });
+        assert!(build_transcription_prompt_for_config(
+            &frontend,
+            &feat_cfg,
+            chunk.clone(),
+            TranscriptionTask::Transcribe,
+            Some("en"),
+            Some(0),
+            None,
+            config.sampling_defaults.clone(),
+            crate::cache::PrefixCacheWritePolicy::Default,
+        )
+        .is_err());
+
+        // Video feature token inside rendered prompt without vision inputs must also be refused.
+        let mut video_feat_cfg = config.clone();
+        video_feat_cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: 99,
+            span: None,
+            video_feature_token: Some(prompt.tokens[0]),
+        });
+        assert!(build_transcription_prompt_for_config(
+            &frontend,
+            &video_feat_cfg,
+            chunk.clone(),
+            TranscriptionTask::Transcribe,
+            Some("en"),
+            Some(0),
+            None,
+            config.sampling_defaults.clone(),
+            crate::cache::PrefixCacheWritePolicy::Default,
+        )
+        .is_err());
+
+        // Scoped image span token inside rendered prompt without image inputs must be refused.
+        let mut span_cfg = config.clone();
+        span_cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: 99,
+            span: Some(crate::model::contract::ImageSpan {
+                start_token: prompt.tokens[0],
+                end_token: 97,
+                max_tokens: 16,
+                interior_tokens: vec![],
+                unscoped_tokens: vec![],
+            }),
+            video_feature_token: None,
+        });
+        assert!(build_transcription_prompt_for_config(
+            &frontend,
+            &span_cfg,
+            chunk,
+            TranscriptionTask::Transcribe,
+            Some("en"),
+            Some(0),
+            None,
+            config.sampling_defaults.clone(),
+            crate::cache::PrefixCacheWritePolicy::Default,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn audio_transcriptions_returns_413_on_oversized_body_and_errors_on_midstream_abort() {
+        use crate::model::contract::TranscriptionFrontendContract;
+
+        let (manifest, config) = asr_manifest_and_config(
+            false,
+            160,
+            TranscriptionFrontendContract {
+                prompt_template: "audio:{{ audio_samples }}".into(),
+                translation_prompt_template: String::new(),
+                languages: vec!["en".into()],
+                default_language: String::new(),
+                default_max_tokens_per_second: 8,
+                default_max_tokens_offset: 16,
+            },
+        );
+        // Tiny max_body_bytes (1 KiB) to verify HTTP 413 Payload Too Large.
+        let srv = AudioTestServer::start_with_config(manifest.clone(), config.clone(), 16, 1024, 2).await;
+        let big_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 16_000,
+            channels: 1,
+            planar: &vec![0.1f32; 1_000], // ~2 KiB WAV > 1 KiB cap
+        })
+        .unwrap();
+        let boundary = "----FlareTr413";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(&big_wav);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &body,
+        )
+        .await;
+        assert_eq!(st, 413, "oversized upload must return 413: {}", String::from_utf8_lossy(&resp_body));
+
+        // Mid-stream device error: buffered returns 5xx error (not 200).
+        {
+            let mut m = srv.mock_cfg.lock().unwrap();
+            m.decode_steps = 3;
+            m.fail_on_decode_step = Some(1);
+        }
+        let small_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 16_000,
+            channels: 1,
+            planar: &[0.1f32; 64],
+        })
+        .unwrap();
+        let mut small_body = Vec::new();
+        small_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"s.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        small_body.extend_from_slice(&small_wav);
+        small_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let (st, _, _) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &small_body,
+        )
+        .await;
+        assert!(st >= 500, "mid-stream abort must fail buffered request, got HTTP {st}");
+        srv.shutdown();
+
+        // Fresh server for SSE mid-stream device error: must emit `event: error` without
+        // `transcript.text.done`.
+        let srv_sse = AudioTestServer::start_with_config(manifest, config, 16, 1024 * 1024, 2).await;
+        {
+            let mut m = srv_sse.mock_cfg.lock().unwrap();
+            m.decode_steps = 3;
+            m.fail_on_decode_step = Some(1);
+        }
+        let mut small_sse = Vec::new();
+        small_sse.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"s.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        small_sse.extend_from_slice(&small_wav);
+        small_sse.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--{boundary}--\r\n")
+                .as_bytes(),
+        );
+        let (st, _, resp_body) = http_call(
+            srv_sse.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &small_sse,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let sse_text = String::from_utf8_lossy(&resp_body);
+        assert!(sse_text.contains("event: error"), "SSE abort must emit event: error: {sse_text}");
+        assert!(
+            !sse_text.contains("transcript.text.done"),
+            "SSE abort must not emit transcript.text.done: {sse_text}"
+        );
+
+        srv_sse.shutdown();
+    }
+
     #[tokio::test]
     async fn audio_speech_idle_sleep_and_wake_on_request() {
         use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
@@ -4180,6 +6239,60 @@ mod tests {
             std::time::Duration::from_millis(40),
         )
         .await;
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stalled_transcription_body_returns_request_timeout() {
+        use axum::body::Body;
+        use crate::model::contract::TranscriptionFrontendContract;
+        use futures_util::stream;
+
+        let (manifest, config) = asr_manifest_and_config(
+            true,
+            160,
+            TranscriptionFrontendContract {
+                prompt_template: "audio:{{ audio_samples }}".into(),
+                translation_prompt_template: String::new(),
+                languages: vec!["en".into()],
+                default_language: "en".into(),
+                default_max_tokens_per_second: 8,
+                default_max_tokens_offset: 16,
+            },
+        );
+        let server = AudioTestServer::start_with_config(manifest, config, 16, 4096, 2).await;
+        let catalog = Arc::new(super::super::models::ModelCatalog::new(
+            server.runtime.config(),
+            &server.state.capabilities,
+            &["asr-alias".to_owned()],
+            None,
+        ));
+        let permit = server
+            .state
+            .ingress_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let stalled = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/transcriptions")
+            .header("content-type", "multipart/form-data; boundary=BOUNDARY")
+            .body(Body::from_stream(stream::pending::<
+                std::result::Result<axum::body::Bytes, std::io::Error>,
+            >()))
+            .unwrap();
+        let response = handle_audio_text_with_timeout(
+            server.state.clone(),
+            &catalog,
+            Arc::new(permit),
+            stalled,
+            TranscriptionTask::Transcribe,
+            std::time::Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         server.shutdown();
     }

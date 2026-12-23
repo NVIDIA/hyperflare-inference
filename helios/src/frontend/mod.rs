@@ -34,6 +34,129 @@ pub(crate) fn validate_chat_template(source: &str) -> Result<()> {
     })
 }
 
+/// Compiled model-provided Jinja template for `/v1/audio/transcriptions` and `/v1/audio/translations`.
+pub struct CompiledTranscriptionTemplate {
+    template: jinja::CompiledTemplate,
+    accepts_prompt: bool,
+}
+
+const PROMPT_PROBE_SENTINEL: &str = "__flare_transcription_prompt_probe__";
+
+impl CompiledTranscriptionTemplate {
+    pub fn compile(source: &str) -> Result<Self> {
+        let template = templates::compile_unmarked(source).map_err(|error| {
+            Error::frontend(FrontendError::Template(Failure::caused_by(
+                error.to_string(),
+                error,
+            )))
+        })?;
+        let accepts_prompt =
+            probe_transcription_prompt_consumption(&template, None, &[], "", "transcribe");
+        Ok(Self {
+            template,
+            accepts_prompt,
+        })
+    }
+
+    /// Compiles `source` and probes whether the template consumes `prompt` under the core's
+    /// declared `audio_input` geometry, language settings, and task.
+    pub fn compile_for(
+        source: &str,
+        audio_input: &crate::model::contract::AudioInputCapabilities,
+        languages: &[String],
+        default_language: &str,
+        task: &str,
+    ) -> Result<Self> {
+        let template = templates::compile_unmarked(source).map_err(|error| {
+            Error::frontend(FrontendError::Template(Failure::caused_by(
+                error.to_string(),
+                error,
+            )))
+        })?;
+        let accepts_prompt = probe_transcription_prompt_consumption(
+            &template,
+            Some(audio_input),
+            languages,
+            default_language,
+            task,
+        );
+        Ok(Self {
+            template,
+            accepts_prompt,
+        })
+    }
+
+    /// Returns `true` when probing the compiled template with a sentinel `prompt` changes its
+    /// rendered output compared to `prompt = null`.
+    pub fn accepts_prompt(&self) -> bool {
+        self.accepts_prompt
+    }
+}
+
+fn probe_transcription_prompt_consumption(
+    template: &jinja::CompiledTemplate,
+    audio_input: Option<&crate::model::contract::AudioInputCapabilities>,
+    languages: &[String],
+    default_language: &str,
+    task: &str,
+) -> bool {
+    const CONTROL_KEYS: &[&str] = &[
+        "audio_samples",
+        "sample_rate",
+        "audio_channels",
+        "audio_duration_ms",
+        "language",
+        "task",
+    ];
+    let sample_rate = audio_input
+        .map(|a| a.sample_rate)
+        .filter(|&sr| sr > 0)
+        .unwrap_or(16_000);
+    let channels = audio_input
+        .map(|a| a.channels)
+        .filter(|&ch| ch > 0)
+        .unwrap_or(1);
+    let audio_samples = audio_input
+        .map(|a| a.max_samples.min(sample_rate as usize).max(16))
+        .unwrap_or(sample_rate as usize);
+    let duration_ms = ((audio_samples as u64) * 1000) / u64::from(sample_rate.max(1));
+
+    let mut lang_probes: Vec<Option<&str>> = vec![None];
+    if !default_language.is_empty() {
+        lang_probes.push(Some(default_language));
+    } else if let Some(first) = languages.first() {
+        lang_probes.push(Some(first.as_str()));
+    } else {
+        lang_probes.push(Some("en"));
+    }
+
+    for lang in lang_probes {
+        let mut base_ctx = Map::new();
+        base_ctx.insert("audio_samples".into(), Json::from(audio_samples as u64));
+        base_ctx.insert("sample_rate".into(), Json::from(sample_rate));
+        base_ctx.insert("audio_channels".into(), Json::from(channels));
+        base_ctx.insert("audio_duration_ms".into(), Json::from(duration_ms));
+        base_ctx.insert("task".into(), Json::from(task));
+        base_ctx.insert(
+            "language".into(),
+            lang.map(Json::from).unwrap_or(Json::Null),
+        );
+        base_ctx.insert("prompt".into(), Json::Null);
+
+        let mut probe_ctx = base_ctx.clone();
+        probe_ctx.insert("prompt".into(), Json::from(PROMPT_PROBE_SENTINEL));
+
+        if let (Ok(without), Ok(with)) = (
+            template.render_with_defaults(&base_ctx, &[], CONTROL_KEYS),
+            template.render_with_defaults(&probe_ctx, &[], CONTROL_KEYS),
+        ) && without.text != with.text
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct Asset {
     pub path: PathBuf,
     pub sha256: String,
@@ -1142,6 +1265,8 @@ pub struct Frontend {
     template_encoding: TemplateEncoding,
     template: Option<jinja::CompiledTemplate>,
     template_source: String,
+    transcription_template: Option<CompiledTranscriptionTemplate>,
+    translation_template: Option<CompiledTranscriptionTemplate>,
     bos_token_id: Option<u32>,
     /// Accepted `reasoning_effort` values declared by the core, when it declares them.
     reasoning_effort: Option<crate::model::contract::EnumValues>,
@@ -1223,6 +1348,47 @@ impl Frontend {
     pub(crate) fn with_max_encode_threads(mut self, max_threads: usize) -> Self {
         self.encode_threads = EncodeThreadBudget::new(max_threads);
         self
+    }
+
+    pub fn with_transcription_templates(
+        mut self,
+        prompt_template: Option<&str>,
+        translation_prompt_template: Option<&str>,
+        audio_input: &crate::model::contract::AudioInputCapabilities,
+        languages: &[String],
+        default_language: &str,
+    ) -> Result<Self> {
+        self.transcription_template = match prompt_template.filter(|s| !s.is_empty()) {
+            Some(source) => Some(CompiledTranscriptionTemplate::compile_for(
+                source,
+                audio_input,
+                languages,
+                default_language,
+                "transcribe",
+            )?),
+            None => None,
+        };
+        self.translation_template = match translation_prompt_template.filter(|s| !s.is_empty()) {
+            Some(source) => Some(CompiledTranscriptionTemplate::compile_for(
+                source,
+                audio_input,
+                languages,
+                default_language,
+                "translate",
+            )?),
+            None => None,
+        };
+        Ok(self)
+    }
+
+    /// Returns `true` when the compiled transcription or translation template consumes `prompt`.
+    pub fn transcription_accepts_prompt(&self, translate: bool) -> bool {
+        let template = if translate {
+            self.translation_template.as_ref()
+        } else {
+            self.transcription_template.as_ref()
+        };
+        template.is_some_and(CompiledTranscriptionTemplate::accepts_prompt)
     }
     pub fn bos_token_id(&self) -> Option<u32> {
         self.bos_token_id
@@ -1924,6 +2090,8 @@ impl Frontend {
             template_encoding: TemplateEncoding::Text,
             template,
             template_source,
+            transcription_template: None,
+            translation_template: None,
             defaults,
             encode_threads: EncodeThreadBudget::new(default_parallel_encode_threads()),
         };
@@ -1973,6 +2141,87 @@ impl Frontend {
                     error,
                 )))
             })
+    }
+
+    /// Renders the compiled transcription or translation prompt template attached to this
+    /// frontend and tokenizes it while keeping any untrusted request fields (omitted from
+    /// `control_keys`) encoded with the ordinary tokenizer so user-supplied text such as
+    /// `prompt` cannot inject control tokens.
+    pub fn render_transcription_prompt(
+        &self,
+        translate: bool,
+        context: &Map<String, Json>,
+        control_keys: &[&str],
+    ) -> Result<Vec<u32>> {
+        let template = if translate {
+            self.translation_template.as_ref().ok_or_else(|| {
+                Error::frontend(FrontendError::Template(Failure::new(
+                    "audio translation prompt template is not configured",
+                )))
+            })?
+        } else {
+            self.transcription_template.as_ref().ok_or_else(|| {
+                Error::frontend(FrontendError::Template(Failure::new(
+                    "transcription prompt template is not configured",
+                )))
+            })?
+        };
+        self.render_transcription_prompt_with(template, context, control_keys)
+    }
+
+    fn render_transcription_prompt_with(
+        &self,
+        template: &CompiledTranscriptionTemplate,
+        context: &Map<String, Json>,
+        control_keys: &[&str],
+    ) -> Result<Vec<u32>> {
+        let rendered = template
+            .template
+            .render_with_defaults(context, &[], control_keys)
+            .map_err(|error| {
+                Error::frontend(FrontendError::Template(Failure::caused_by(
+                    error.to_string(),
+                    error,
+                )))
+            })?;
+        let text = rendered.text;
+        let ordinary = rendered.ordinary;
+        if ordinary.is_empty() {
+            let (tokens, _) =
+                encode_with_budget(&self.tokenizer, &text, false, &self.encode_threads)?;
+            return Ok(tokens);
+        }
+        let mut tokens = Vec::new();
+        let mut cursor = 0usize;
+        for range in &ordinary {
+            let start = range.start.max(cursor).min(text.len());
+            let end = range.end.max(start).min(text.len());
+            if start > cursor {
+                let (seg, _) = encode_with_budget(
+                    &self.tokenizer,
+                    &text[cursor..start],
+                    false,
+                    &self.encode_threads,
+                )?;
+                tokens.extend_from_slice(&seg);
+            }
+            if end > start {
+                let (seg, _) = encode_with_budget(
+                    &self.ordinary_tokenizer,
+                    &text[start..end],
+                    false,
+                    &self.encode_threads,
+                )?;
+                tokens.extend_from_slice(&seg);
+            }
+            cursor = end;
+        }
+        if cursor < text.len() {
+            let (seg, _) =
+                encode_with_budget(&self.tokenizer, &text[cursor..], false, &self.encode_threads)?;
+            tokens.extend_from_slice(&seg);
+        }
+        Ok(tokens)
     }
 
     pub fn render_chat(
@@ -3278,6 +3527,8 @@ mod tests {
             straddle_half: 0,
             template,
             template_source: source,
+            transcription_template: None,
+            translation_template: None,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
             reasoning_effort: None,
@@ -3389,6 +3640,8 @@ mod tests {
                 straddle_half: 4,
                 template: Some(jinja::CompiledTemplate::compile(source).unwrap()),
                 template_source: source.to_owned(),
+                transcription_template: None,
+                translation_template: None,
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
                 reasoning_effort: None,
@@ -3551,6 +3804,8 @@ mod tests {
                 straddle_half: 0,
                 template,
                 template_source: source,
+                transcription_template: None,
+                translation_template: None,
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
                 reasoning_effort: None,
@@ -3791,6 +4046,8 @@ mod tests {
             straddle_half: 0,
             template,
             template_source: source.to_owned(),
+            transcription_template: None,
+            translation_template: None,
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         };

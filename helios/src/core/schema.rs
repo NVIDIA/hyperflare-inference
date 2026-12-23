@@ -479,6 +479,28 @@ pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContra
     contract_mode(model) == ContractMode::DiffusionOnly
 }
 
+/// Whether a protobuf `ModelContract` declares a dedicated non-chat audio transcription/translation
+/// core (`frontend.transcription` present with an empty `assistant_marker`, non-diffusion, and no
+/// chat-only tools/reasoning/prefix_boundary), allowing `PromptRawText` with tokenizer-only assets.
+pub fn is_dedicated_transcription_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    if contract_mode(model) != ContractMode::Text {
+        return false;
+    }
+    let Some(frontend) = model.frontend.as_ref() else {
+        return false;
+    };
+    let Some(tf) = frontend.transcription.as_ref() else {
+        return false;
+    };
+    let has_template = !tf.prompt_template.trim().is_empty()
+        || !tf.translation_prompt_template.trim().is_empty();
+    has_template
+        && frontend.assistant_marker.is_empty()
+        && frontend.tools.is_none()
+        && frontend.reasoning.is_none()
+        && frontend.prefix_boundary.is_none()
+}
+
 /// Validate one deployment body against its owning core body and extend the catalog with its payloads.
 pub fn validate_deployment(
     core: &wire::CoreBody,
@@ -1868,6 +1890,70 @@ mod tests {
         assert!(catalog.check_slice(&slice(1, 1, 4096)).is_err());
         assert!(catalog.check_slice(&slice(1, 0, 0)).is_err());
         assert_eq!(catalog.check_slice(&slice(1, 4096 - 16, 16)).unwrap(), 4096);
+    }
+
+    #[test]
+    fn dedicated_transcription_contract_classification() {
+        let base_model = || runtime::ModelContract {
+            frontend: Some(runtime::FrontendContract {
+                transcription: Some(runtime::TranscriptionFrontend {
+                    prompt_template: "transcribe:{{ audio_samples }}".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(is_dedicated_transcription_contract(&base_model()));
+
+        let mut translation_only = base_model();
+        let tf = translation_only
+            .frontend
+            .as_mut()
+            .unwrap()
+            .transcription
+            .as_mut()
+            .unwrap();
+        tf.prompt_template.clear();
+        tf.translation_prompt_template = "translate:{{ audio_samples }}".into();
+        assert!(is_dedicated_transcription_contract(&translation_only));
+
+        let mut empty_templates = base_model();
+        empty_templates
+            .frontend
+            .as_mut()
+            .unwrap()
+            .transcription
+            .as_mut()
+            .unwrap()
+            .prompt_template = "   ".into();
+        assert!(!is_dedicated_transcription_contract(&empty_templates));
+
+        let mut hybrid_chat = base_model();
+        hybrid_chat.frontend.as_mut().unwrap().assistant_marker = "<|im_start|>assistant\n".into();
+        assert!(!is_dedicated_transcription_contract(&hybrid_chat));
+
+        let mut with_tools = base_model();
+        with_tools.frontend.as_mut().unwrap().tools = Some(runtime::ToolParser::default());
+        assert!(!is_dedicated_transcription_contract(&with_tools));
+
+        let mut with_reasoning = base_model();
+        with_reasoning.frontend.as_mut().unwrap().reasoning =
+            Some(runtime::ReasoningParser::default());
+        assert!(!is_dedicated_transcription_contract(&with_reasoning));
+
+        let mut with_prefix_boundary = base_model();
+        with_prefix_boundary.frontend.as_mut().unwrap().prefix_boundary =
+            Some(runtime::PrefixBoundary::default());
+        assert!(!is_dedicated_transcription_contract(&with_prefix_boundary));
+
+        let mut diffusion_only = base_model();
+        diffusion_only.graphs.push(runtime::GraphContract {
+            kind: runtime::GraphOperation::DiffusionDenoise as i32,
+            ..Default::default()
+        });
+        assert!(!is_dedicated_transcription_contract(&diffusion_only));
     }
 
     #[test]

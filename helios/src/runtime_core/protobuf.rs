@@ -176,18 +176,19 @@ fn sampling_ranges(value: wire::SamplingRanges) -> Result<crate::model::Sampling
 
 #[cfg(test)]
 pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_json::Value> {
-    frontend_settings_for(value, false)
+    frontend_settings_for(value, false, false)
 }
 
 pub(super) fn frontend_settings_for(
     value: wire::FrontendSettings,
     diffusion: bool,
+    dedicated_transcription: bool,
 ) -> Result<serde_json::Value> {
     let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
         .map_err(|_| invalid("unsupported prompt encoder"))?;
-    if !diffusion && encoder == wire::PromptEncoder::PromptRawText {
+    if !diffusion && !dedicated_transcription && encoder == wire::PromptEncoder::PromptRawText {
         return Err(invalid(
-            "raw text prompt encoding is only supported for diffusion models",
+            "raw text prompt encoding is only supported for diffusion or dedicated audio transcription models",
         ));
     }
     let tokens = required(value.tokenizer, "tokenizer settings")?;
@@ -918,6 +919,48 @@ mod tests {
                 default_value: "high".into(),
             }
         );
+    }
+
+    #[test]
+    fn transcription_frontend_survives_core_loading_and_validates() {
+        use crate::model::contract::TranscriptionFrontendContract;
+
+        let wire = wire::TranscriptionFrontend {
+            prompt_template: "audio:{{ 'P' * (audio_samples // 1280) }}{% if prompt %}{{ prompt }}{% endif %}".into(),
+            translation_prompt_template: "translate:{{ 'P' * (audio_samples // 1280) }}".into(),
+            languages: vec!["en".into(), "zh".into()],
+            default_language: "en".into(),
+            default_max_tokens_per_second: 12,
+            default_max_tokens_offset: 32,
+        };
+        let contract = wire::ServingContract {
+            model_contract: Some(wire::ModelContract {
+                version: 3,
+                frontend: Some(wire::FrontendContract {
+                    transcription: Some(wire.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let decoded =
+            wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+        let config = serving_contract(decoded, 1).unwrap();
+        let transcription: TranscriptionFrontendContract = serde_json::from_value(
+            config["model_contract"]["frontend"]["transcription"].clone(),
+        )
+        .unwrap();
+        transcription.validate().unwrap();
+        assert_eq!(transcription.prompt_template, wire.prompt_template);
+        assert_eq!(
+            transcription.translation_prompt_template,
+            wire.translation_prompt_template
+        );
+        assert_eq!(transcription.languages, vec!["en", "zh"]);
+        assert_eq!(transcription.default_language, "en");
+        assert_eq!(transcription.default_max_tokens_per_second, 12);
+        assert_eq!(transcription.default_max_tokens_offset, 32);
     }
 
     #[test]
@@ -2886,9 +2929,23 @@ mod payload_tests {
                 ..Default::default()
             },
             false,
+            false,
         ).is_err());
+        // Dedicated transcription cores accept PromptRawText, while still requiring non-empty eos_token_ids.
+        assert!(frontend_settings_for(raw_frontend.clone(), false, true).is_err());
+        let asr_decoded = frontend_settings_for(
+            wire::FrontendSettings {
+                eos_token_ids: vec![151645],
+                ..raw_frontend.clone()
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(asr_decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
+        assert_eq!(asr_decoded["eos_token_ids"], serde_json::json!([151645]));
         // Diffusion cores accept PromptRawText and empty eos_token_ids.
-        let decoded = frontend_settings_for(raw_frontend, true).unwrap();
+        let decoded = frontend_settings_for(raw_frontend, true, false).unwrap();
         assert_eq!(decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
         assert_eq!(decoded["eos_token_ids"], serde_json::json!([]));
 
