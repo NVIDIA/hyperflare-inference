@@ -313,6 +313,9 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
+/// Validates that all local ranks in a loaded single-host core agree on `grammar_delivery`
+/// descriptor geometry and per-graph flags. Multi-host cross-rank agreement is enforced at
+/// `HELLO` via `wire::layout` because each remote host loads only its local rank.
 fn validate_grammar_delivery_topology(cores: &[Core]) -> Result<()> {
     let Some(first) = cores.first() else {
         return Ok(());
@@ -1249,54 +1252,8 @@ impl NativeModel {
     }
 
     fn attach_grammar_delivery(&mut self, cores: &[Core]) -> Result<()> {
-        if self.ranks.is_empty() {
-            return Ok(());
-        }
-        // Release any controller bound during an earlier batch-sizing probe before rebinding.
-        for rank in self.ranks.iter_mut().rev() {
-            rank.release_grammar_delivery();
-        }
-        let Some((descriptor, req_cap, completion_cap, rank0_event)) =
-            self.ranks[0].resolve_grammar_delivery_event(&cores[0])?
-        else {
-            return Ok(());
-        };
         let is_remote_peer = self.cluster.as_ref().is_some_and(|c| c.rank > 0);
-        if is_remote_peer {
-            let controller = crate::grammar_delivery::Controller::new_peer(
-                descriptor,
-                req_cap,
-                completion_cap,
-                self.ranks[0].execution_context() as usize,
-                self.ranks[0].device,
-            )?;
-            self.ranks[0].bind_grammar_delivery(crate::grammar_delivery::Binding {
-                controller,
-                rank: 0,
-                event: rank0_event,
-            });
-            return Ok(());
-        }
-        let world = self.ranks.len();
-        let controller = crate::grammar_delivery::Controller::new_with_world(
-            descriptor,
-            req_cap,
-            completion_cap,
-            world,
-            self.ranks[0].execution_context() as usize,
-            self.ranks[0].device,
-        )?;
-        for (rank_idx, (rank, core)) in self.ranks.iter_mut().zip(cores.iter()).enumerate() {
-            let (_, _, _, event) = rank
-                .resolve_grammar_delivery_event(core)?
-                .ok_or_else(|| invalid("rank missing grammar_delivery descriptor"))?;
-            rank.bind_grammar_delivery(crate::grammar_delivery::Binding {
-                controller: std::sync::Arc::clone(&controller),
-                rank: rank_idx,
-                event,
-            });
-        }
-        Ok(())
+        super::attach_grammar_delivery_ranks(&mut self.ranks, cores, is_remote_peer)
     }
 
     /// The smallest graph set belongs to every candidate. Its measured CUDA footprint
@@ -5764,7 +5721,7 @@ mod identity_tests {
     }
 
     #[test]
-    fn grammar_delivery_topology_validates_multi_rank_and_cluster_agreement() {
+    fn grammar_delivery_topology_validates_local_multi_rank_agreement() {
         let make_core = |gd: Option<protobuf::wire::GrammarDelivery>| Core {
             resources: std::collections::HashMap::new(),
             events: vec![],

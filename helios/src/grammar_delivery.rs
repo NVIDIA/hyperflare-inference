@@ -1224,6 +1224,7 @@ pub struct Controller {
     slot_generations: Mutex<[u64; REQUEST_LANES]>,
     active_slots: AtomicU64,
     cancelled: Arc<AtomicBool>,
+    has_replication: Arc<AtomicBool>,
     replication: Arc<Mutex<Option<ReplicationSink>>>,
     sender: Mutex<Option<mpsc::Sender<Command>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -1322,12 +1323,14 @@ impl Controller {
         };
         let frames = Arc::new(Mutex::new(FrameTable::new(world)));
         let cancelled = Arc::new(AtomicBool::new(false));
+        let has_replication = Arc::new(AtomicBool::new(false));
         let replication = Arc::new(Mutex::new(None));
         let (sender, worker) = if let Some(name) = worker_name {
             let (tx, rx) = mpsc::channel();
             let worker_staging = staging.clone();
             let worker_frames = Arc::clone(&frames);
             let worker_cancelled = Arc::clone(&cancelled);
+            let worker_has_replication = Arc::clone(&has_replication);
             let worker_replication = Arc::clone(&replication);
             let worker_descriptor = descriptor.clone();
             let handle = thread::Builder::new()
@@ -1338,6 +1341,7 @@ impl Controller {
                         worker_staging,
                         worker_frames,
                         worker_cancelled,
+                        worker_has_replication,
                         worker_replication,
                         worker_descriptor,
                         request_capacity,
@@ -1365,6 +1369,7 @@ impl Controller {
             slot_generations: Mutex::new([0; REQUEST_LANES]),
             active_slots: AtomicU64::new(0),
             cancelled,
+            has_replication,
             replication,
             sender: Mutex::new(sender),
             worker: Mutex::new(worker),
@@ -1412,8 +1417,8 @@ impl Controller {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test(
+    #[cfg(any(test, feature = "test-tools"))]
+    pub fn new_for_test(
         descriptor: Descriptor,
         request_capacity: usize,
         completion_token_capacity: usize,
@@ -1421,8 +1426,8 @@ impl Controller {
         Self::new_for_test_with_world(descriptor, request_capacity, completion_token_capacity, 1)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test_with_world(
+    #[cfg(any(test, feature = "test-tools"))]
+    pub fn new_for_test_with_world(
         descriptor: Descriptor,
         request_capacity: usize,
         completion_token_capacity: usize,
@@ -1439,8 +1444,8 @@ impl Controller {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_peer_for_test(
+    #[cfg(any(test, feature = "test-tools"))]
+    pub fn new_peer_for_test(
         descriptor: Descriptor,
         request_capacity: usize,
         completion_token_capacity: usize,
@@ -1486,10 +1491,12 @@ impl Controller {
             sender,
             ready_count,
         });
+        self.has_replication.store(true, Ordering::Release);
     }
 
     pub(crate) fn clear_replication_sink(&self) {
         *self.replication.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.has_replication.store(false, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1932,11 +1939,13 @@ fn release_active_unready_frames(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_grammar_worker(
     receiver: mpsc::Receiver<Command>,
     staging: Option<Arc<[Staging; STAGING_FRAMES]>>,
     frames: Arc<Mutex<FrameTable>>,
     cancelled: Arc<AtomicBool>,
+    has_replication: Arc<AtomicBool>,
     replication: Arc<Mutex<Option<ReplicationSink>>>,
     descriptor: Descriptor,
     request_capacity: usize,
@@ -1995,10 +2004,14 @@ fn run_grammar_worker(
             }
             Command::ProcessFrame(job) => {
                 if let Some(staging_frames) = staging.as_ref() {
-                    let sink = replication
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
+                    let sink = if has_replication.load(Ordering::Acquire) {
+                        replication
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                    } else {
+                        None
+                    };
                     process_frame_job(
                         &job,
                         &mut slots,
@@ -2130,10 +2143,9 @@ fn process_frame_job(
     let target = job.sequence as i64;
     // SAFETY: `job.mailbox_host` remains mapped while `flare-grammar` is live and uncancelled.
     if !unsafe { wait_for_mailbox_flag(flag_ptr, target, cancelled) } {
-        // Always release staging on cancellation so `transfer.stream` drains cleanly,
-        // failing closed to zeroed row 0 whenever DMA rows are staged.
-        write_fail_closed_staging(staging, descriptor, job.dma_rows);
-        publish_staging_ready(staging, job.generation);
+        // Release staging only if `CancelRelease` has not already published this generation,
+        // avoiding concurrent staging mutation with live GPU DMA.
+        release_frame_if_unready(staging, descriptor, job.dma_rows, job.generation);
         if let Some(sink) = replication {
             let row_mask_index = unsafe {
                 std::slice::from_raw_parts(
@@ -2438,9 +2450,9 @@ impl Transfers {
             };
             if let Err(error) = self.binding.controller.send(Command::ProcessFrame(job)) {
                 // The worker channel is already disconnected; satisfy the queued stream wait with
-                // a fail-closed mask so `self.stream.synchronize()` cannot hang on teardown.
-                write_fail_closed_staging(staging, desc, dma_rows);
-                publish_staging_ready(staging, generation);
+                // a fail-closed mask if not already released so `self.stream.synchronize()` cannot
+                // hang on teardown or race with active GPU DMA.
+                release_frame_if_unready(staging, desc, dma_rows, generation);
                 self.binding
                     .controller
                     .abort_frame_rank(sequence, self.binding.rank);

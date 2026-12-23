@@ -182,6 +182,52 @@ fn validate_prepared_catalog(
 }
 
 pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<ExecutionManifest> {
+    execution_manifest_with_role(value, false)
+}
+
+pub(crate) fn execution_manifest_with_role(
+    value: &Bound<'_, PyAny>,
+    peer_grammar_delivery: bool,
+) -> PyResult<ExecutionManifest> {
+    execution_manifest_with_grammar_builder(
+        value,
+        peer_grammar_delivery,
+        |desc, request_capacity, completion_token_capacity, context, device, is_peer| {
+            if is_peer {
+                helios_core::grammar_delivery::Controller::new_peer(
+                    desc,
+                    request_capacity,
+                    completion_token_capacity,
+                    context,
+                    device,
+                )
+            } else {
+                helios_core::grammar_delivery::Controller::new(
+                    desc,
+                    request_capacity,
+                    completion_token_capacity,
+                    context,
+                    device,
+                )
+            }
+        },
+    )
+}
+
+fn execution_manifest_with_grammar_builder(
+    value: &Bound<'_, PyAny>,
+    peer_grammar_delivery: bool,
+    build_grammar_controller: impl FnOnce(
+        helios_core::grammar_delivery::Descriptor,
+        usize,
+        usize,
+        usize,
+        i32,
+        bool,
+    ) -> helios_core::Result<
+        std::sync::Arc<helios_core::grammar_delivery::Controller>,
+    >,
+) -> PyResult<ExecutionManifest> {
     macro_rules! field {
         ($value:expr, $name:literal, $kind:ty) => {
             $value.get_item($name)?.extract::<$kind>()?
@@ -407,12 +453,13 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                     "grammar_delivery ready_event_handle must be nonzero",
                 ));
             }
-            let controller = helios_core::grammar_delivery::Controller::new(
+            let controller = build_grammar_controller(
                 desc,
                 request_capacity,
                 completion_token_capacity,
                 context,
                 device,
+                peer_grammar_delivery,
             )
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
             Some(helios_core::grammar_delivery::Binding {
@@ -674,7 +721,7 @@ fn serve_tensor_parallel_rank(
             "owner must retain prepared rank resources",
         ));
     }
-    let mut manifest = execution_manifest(manifest)?;
+    let mut manifest = execution_manifest_with_role(manifest, true)?;
     bind_contract_outputs(&mut manifest, contract_json)?;
     manifest
         .validate()
@@ -1213,6 +1260,116 @@ mod binding_tests {
                     .to_string()
                     .contains("rank socket descriptor must be nonnegative"),
                 "expected socket validation after binding contract outputs, got: {sock_err}"
+            );
+        });
+    }
+
+    #[test]
+    fn execution_manifest_with_role_selects_peer_or_coordinator_grammar_delivery() {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = pyo3::types::PyDict::new(py);
+            let manifest = py
+                .eval(
+                    c"dict(
+                        abi_version=6,
+                        completion_token_capacity=8,
+                        context=0x1234,
+                        device=0,
+                        max_active=2,
+                        input_frame_bytes=16,
+                        buffers=[
+                            dict(name='frame_index', address=0x10000, nbytes=4, dtype='int32', shape=[1], strides=[1]),
+                            dict(name='submission_sequence', address=0x20000, nbytes=8, dtype='int64', shape=[1], strides=[1]),
+                            dict(name='completion_records', address=0x30000, nbytes=2*2*24*8, dtype='int64', shape=[2, 2, 24], strides=[48, 24, 1]),
+                            dict(name='grammar_mailbox', address=0x40000, nbytes=1024, dtype='int64', shape=[128], strides=[1]),
+                            dict(name='grammar_row_mask_index', address=0x50000, nbytes=32, dtype='int32', shape=[8], strides=[1]),
+                            dict(name='grammar_masks', address=0x60000, nbytes=128, dtype='int32', shape=[8, 4], strides=[4, 1]),
+                        ],
+                        graphs=[
+                            dict(
+                                name='decode',
+                                kind='decode',
+                                sampling_mode='general',
+                                handle=201,
+                                batch_capacity=2,
+                                token_capacity=1,
+                                prefill_capacity=0,
+                                confidence_width=0,
+                                estimated_duration_ns=0,
+                                grammar_delivery=True,
+                                input_bindings=[
+                                    dict(buffer_name='frame_index', host_offset=0, nbytes=4),
+                                    dict(buffer_name='submission_sequence', host_offset=8, nbytes=8),
+                                ],
+                                tuned_bindings=[],
+                            )
+                        ],
+                        tuning_graphs=[],
+                        grammar_delivery=dict(
+                            mailbox_buffer='grammar_mailbox',
+                            row_mask_index_buffer='grammar_row_mask_index',
+                            masks_buffer='grammar_masks',
+                            ready_event='grammar_ready',
+                            ready_event_handle=77,
+                            max_packed_rows=8,
+                            mask_words=4,
+                            commit_token_capacity=8,
+                        ),
+                    )",
+                    None,
+                    Some(&locals),
+                )
+                .unwrap();
+
+            let test_builder = |desc, req_cap, comp_cap, _ctx, _dev, is_peer| {
+                if is_peer {
+                    helios_core::grammar_delivery::Controller::new_peer_for_test(
+                        desc, req_cap, comp_cap,
+                    )
+                } else {
+                    helios_core::grammar_delivery::Controller::new_for_test(
+                        desc, req_cap, comp_cap,
+                    )
+                }
+            };
+
+            let coord =
+                execution_manifest_with_grammar_builder(&manifest, false, test_builder).unwrap();
+            let coord_gd = coord.grammar_delivery.as_ref().unwrap();
+            assert!(!coord_gd.controller.is_peer());
+            assert_eq!(coord_gd.rank, 0);
+            assert_eq!(coord_gd.event, 77);
+            coord.validate().unwrap();
+
+            let peer =
+                execution_manifest_with_grammar_builder(&manifest, true, test_builder).unwrap();
+            let peer_gd = peer.grammar_delivery.as_ref().unwrap();
+            assert!(peer_gd.controller.is_peer());
+            assert_eq!(peer_gd.rank, 0);
+            assert_eq!(peer_gd.event, 77);
+            peer.validate().unwrap();
+
+            // Zero ready_event_handle is rejected before controller creation for peer manifests.
+            let bad_manifest = manifest
+                .cast::<pyo3::types::PyDict>()
+                .unwrap()
+                .copy()
+                .unwrap();
+            let bad_gd = manifest
+                .get_item("grammar_delivery")
+                .unwrap()
+                .cast::<pyo3::types::PyDict>()
+                .unwrap()
+                .copy()
+                .unwrap();
+            bad_gd.set_item("ready_event_handle", 0usize).unwrap();
+            bad_manifest.set_item("grammar_delivery", bad_gd).unwrap();
+            let err = execution_manifest_with_role(bad_manifest.as_any(), true).unwrap_err();
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(
+                err.to_string().contains("ready_event_handle must be nonzero"),
+                "unexpected error: {err}"
             );
         });
     }

@@ -3172,24 +3172,11 @@ impl NativeResources {
         self.grammar_delivery = Some(binding);
     }
 
-    pub(in crate::runtime_core) fn init_single_rank_grammar_delivery(&mut self, core: &Core) -> Result<()> {
-        if let Some((descriptor, req_cap, completion_cap, event)) =
-            self.resolve_grammar_delivery_event(core)?
-        {
-            let controller = crate::grammar_delivery::Controller::new(
-                descriptor,
-                req_cap,
-                completion_cap,
-                self.execution_context() as usize,
-                self.device,
-            )?;
-            self.bind_grammar_delivery(crate::grammar_delivery::Binding {
-                controller,
-                rank: 0,
-                event,
-            });
-        }
-        Ok(())
+    pub(in crate::runtime_core) fn init_single_rank_grammar_delivery(
+        &mut self,
+        core: &Core,
+    ) -> Result<()> {
+        attach_grammar_delivery_ranks(std::slice::from_mut(self), std::slice::from_ref(core), false)
     }
 
     /// True when at least one graph contains a Copy Engine `Node::Copy` targeting `Memory::Peer`.
@@ -3981,6 +3968,63 @@ fn drain_rank_execution(
         return false;
     }
     sync_context()
+}
+
+pub(in crate::runtime_core) fn attach_grammar_delivery_ranks(
+    ranks: &mut [NativeResources],
+    cores: &[Core],
+    is_remote_peer: bool,
+) -> Result<()> {
+    if ranks.is_empty() {
+        return Ok(());
+    }
+    if ranks.len() != cores.len() {
+        return Err(invalid("grammar_delivery rank count differs from its cores"));
+    }
+    // Release any controller bound during an earlier batch-sizing probe before rebinding.
+    for rank in ranks.iter_mut().rev() {
+        rank.release_grammar_delivery();
+    }
+    let Some((descriptor, req_cap, completion_cap, rank0_event)) =
+        ranks[0].resolve_grammar_delivery_event(&cores[0])?
+    else {
+        return Ok(());
+    };
+    if is_remote_peer {
+        let controller = crate::grammar_delivery::Controller::new_peer(
+            descriptor,
+            req_cap,
+            completion_cap,
+            ranks[0].execution_context() as usize,
+            ranks[0].device,
+        )?;
+        ranks[0].bind_grammar_delivery(crate::grammar_delivery::Binding {
+            controller,
+            rank: 0,
+            event: rank0_event,
+        });
+        return Ok(());
+    }
+    let world = ranks.len();
+    let controller = crate::grammar_delivery::Controller::new_with_world(
+        descriptor,
+        req_cap,
+        completion_cap,
+        world,
+        ranks[0].execution_context() as usize,
+        ranks[0].device,
+    )?;
+    for (rank_idx, (rank, core)) in ranks.iter_mut().zip(cores.iter()).enumerate() {
+        let (_, _, _, event) = rank
+            .resolve_grammar_delivery_event(core)?
+            .ok_or_else(|| invalid("rank missing grammar_delivery descriptor"))?;
+        rank.bind_grammar_delivery(crate::grammar_delivery::Binding {
+            controller: std::sync::Arc::clone(&controller),
+            rank: rank_idx,
+            event,
+        });
+    }
+    Ok(())
 }
 
 impl NativeResources {
