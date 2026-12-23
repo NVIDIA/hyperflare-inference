@@ -8,8 +8,8 @@
 """CuTe DSL kernel for the 4-rank two-step neighbor-only split-buffer RoCE ring all-reduce.
 
 One launch performs a complete all-reduce across a 4-rank closed ring over the
-existing ABI-15 one-shot region layout (``send[2]``, ``recv[4][2]``,
-``flag[4][2][rails]``, ``ctrl``) without CPU mailbox relays:
+ABI-16 one-shot region layout (``send[2]``, ``recv[4][2]``,
+``flag[4][2][MAX_RAILS]``, ``ctrl``) without CPU mailbox relays:
 
 1. step 1 stage: copy ``input`` (or ``input + addend`` in FP32 rounded to
    ``dtype`` when ``has_addend != 0``) into ``send[slot1]`` where
@@ -63,25 +63,28 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
+    CTRL16_ACTIVE_RAILS,
     atomic_add_relaxed_gpu_u32,
     fence_sc_gpu,
     fence_sc_sys,
+    ld_global_u32,
     ld_global_v4_u32,
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_v4_u32,
     spin_until_eq_acquire_gpu_u64,
-    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
     st_release_gpu_u64,
     st_relaxed_sys_u32,
     st_relaxed_sys_u64,
 )
 from ._oneshot_cute import (
+    MAX_RAILS,
     PACK_BYTES,
     _DTYPE_NAMES,
     _RoceOneshotLaunch,
     _dummy,
     _process_key,
+    wait_flag_and_poison,
 )
 
 KIND_RING2_STEP1 = 5
@@ -98,7 +101,6 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
         threads: int,
         slots: int,
         flag_stride: int,
-        hca_count: int,
     ) -> None:
         """Bind one 4-rank closed-ring two-step specialization."""
         if int(world_size) != 4:
@@ -113,9 +115,7 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
             raise ValueError(
                 f"RoCE two-step ring all-reduce requires slots=2, got {slots}"
             )
-        super().__init__(
-            dtype_name, world_size, rank, threads, slots, flag_stride, hca_count
-        )
+        super().__init__(dtype_name, world_size, rank, threads, slots, flag_stride)
         even = (self._rank & 1) == 0
         self._cw = (self._rank + 1) & 3
         self._ccw = (self._rank + 3) & 3
@@ -184,26 +184,23 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
         tidx: Int32,
         gdim: Int32,
     ) -> None:
-        """Block 0 waits for ``cw`` and ``ccw`` flags in host memory, then wakes peer blocks in L2."""
+        """Block 0 waits for ``cw`` and ``ccw`` active flags in host memory, then wakes peer blocks in L2."""
         if bidx == Int32(0):
-            if tidx < Int32(2 * self._hca_count):
+            active_rails = ld_global_u32(ctrl_base + Int64(CTRL16_ACTIVE_RAILS))
+            if tidx < Int32(2 * MAX_RAILS):
                 peer = Int32(self._cw)
                 hca = tidx
-                if tidx >= Int32(self._hca_count):
+                if tidx >= Int32(MAX_RAILS):
                     peer = Int32(self._ccw)
-                    hca = tidx - Int32(self._hca_count)
-                flag_addr = flag_base + (
-                    (Int64(peer) * Int64(self._slots) + slot) * Int64(self._hca_count)
-                    + Int64(hca)
-                ) * Int64(self._flag_stride)
-                timed_out = spin_until_eq_acquire_sys_u64(flag_addr, seq, spin_limit)
-                if timed_out != Uint32(0):
-                    st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                    st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                    st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                    fence_sc_sys()
-                    st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                    st_release_gpu_u64(poison_ptr, seq)
+                    hca = tidx - Int32(MAX_RAILS)
+                if Int32(hca) < Int32(active_rails):
+                    flag_addr = flag_base + (
+                        (Int64(peer) * Int64(self._slots) + slot) * Int64(MAX_RAILS)
+                        + Int64(hca)
+                    ) * Int64(self._flag_stride)
+                    wait_flag_and_poison(
+                        flag_addr, seq, spin_limit, peer, hca, ctrl_base, poison_ptr
+                    )
             cute.arch.sync_threads()
             if gdim != Int32(1):
                 if tidx == Int32(0):
@@ -493,7 +490,6 @@ def get_launcher(
     threads: int,
     slots: int,
     flag_stride: int,
-    hca_count: int,
     device_index: int,
 ) -> Callable[..., None]:
     """Compile the two-step ring all-reduce launcher once and return it."""
@@ -511,12 +507,11 @@ def get_launcher(
         threads,
         slots,
         flag_stride,
-        hca_count,
         device_index,
     )
     del device_index
     launch = RoceRing2AllReduceLaunch(
-        dtype_name, world_size, rank, threads, slots, flag_stride, hca_count
+        dtype_name, world_size, rank, threads, slots, flag_stride
     )
     cache_key = (
         str(dtype_name),
@@ -525,7 +520,6 @@ def get_launcher(
         int(threads),
         int(slots),
         int(flag_stride),
-        int(hca_count),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -553,7 +547,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.ring2", 2, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.ring2", 3, cache_key),
     )
 
     def run(

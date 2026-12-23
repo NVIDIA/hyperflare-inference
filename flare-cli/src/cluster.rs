@@ -93,11 +93,28 @@ fn open(
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn connected(transport: &RoceTransport) -> String {
-    let topology = transport.topology();
+fn format_connected(
+    topology: &flare_helios::execution::roce_fabric::Topology,
+    rail_plan: flare_helios::runtime_core::policy::RoceRailPlan,
+) -> String {
+    let rails_desc = if rail_plan.folded_shared_hca || rail_plan.core_rails != rail_plan.physical_rails
+    {
+        format!(
+            "{} core rail{} over {} physical rail{}",
+            rail_plan.core_rails,
+            if rail_plan.core_rails == 1 { "" } else { "s" },
+            rail_plan.physical_rails,
+            if rail_plan.physical_rails == 1 { "" } else { "s" },
+        )
+    } else {
+        format!(
+            "{} rail{}",
+            rail_plan.physical_rails,
+            if rail_plan.physical_rails == 1 { "" } else { "s" },
+        )
+    };
     format!(
-        "{} rails per {}{}{}: {}",
-        topology.rails,
+        "{rails_desc} per {}{}{}: {}",
         match topology.shape {
             Shape::Mesh => "peer",
             Shape::Ring => "neighbor (experimental CPU relay ring)",
@@ -117,13 +134,18 @@ fn connected(transport: &RoceTransport) -> String {
     )
 }
 
-/// The transport shape a rank was started with, the links it may route over, and the traffic class
-/// its queue pairs use, as the ranks exchange them before planning routes: `mesh`, `ring`,
-/// `chain`, `hairpin-ring`, or `hairpin-chain`, followed by ` switch-only` when direct cables are
-/// excluded and by ` traffic-class N` when the class is not zero. A record without a nonzero class
-/// is the one builds without a traffic class setting send.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn shape_record(routing: &Routing) -> Vec<u8> {
+fn connected(transport: &RoceTransport) -> String {
+    format_connected(transport.topology(), transport.rail_plan())
+}
+
+/// The transport shape, link policy, traffic class, and optional detected legacy core rail count
+/// that ranks exchange before planning routes: `mesh`, `ring`, `chain`, `hairpin-ring`, or
+/// `hairpin-chain`, followed by ` switch-only` when direct cables are excluded, ` traffic-class N`
+/// when the class is not zero, and ` core-rails N` when a legacy ABI <= 15 core reported a
+/// detected rail count. ABI 16 cores always pass `None`, keeping wire records identical.
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+fn shape_record(routing: &Routing, detected_legacy_rails: Option<usize>) -> Vec<u8> {
     let links = match routing.links {
         Links::All => "",
         Links::Shared => " switch-only",
@@ -132,17 +154,20 @@ fn shape_record(routing: &Routing) -> Vec<u8> {
         0 => String::new(),
         class => format!(" traffic-class {class}"),
     };
-    format!("{}{links}{class}", routing.shape.name()).into_bytes()
+    let legacy_rails = detected_legacy_rails
+        .map_or(String::new(), |rails| format!(" core-rails {rails}"));
+    format!("{}{links}{class}{legacy_rails}", routing.shape.name()).into_bytes()
 }
 
-/// Every rank must select the same shape, links and traffic class: a chain rank plans no route to
-/// the far end that a ring rank would wait for, a switch-only rank routes a cabled partner over the
-/// switch while the partner would wait on the cable, and a queue pair's traffic class sets the
-/// switch priority of the packets it sends, so ranks with different classes would send one
-/// direction of each link losslessly and the other best effort.
+/// Every rank must select the same shape, links, traffic class, and (for legacy ABI <= 15 cores)
+/// detected core rail count so ranks never connect with disagreeing flag strides or routing rules.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn agree_shape(records: &[Vec<u8>], routing: &Routing) -> Result<(), Failure> {
-    let local = shape_record(routing);
+fn agree_shape(
+    records: &[Vec<u8>],
+    routing: &Routing,
+    detected_legacy_rails: Option<usize>,
+) -> Result<(), Failure> {
+    let local = shape_record(routing, detected_legacy_rails);
     if let Some(rank) = records.iter().position(|record| *record != local) {
         return Err(format!(
             "rank {rank} selected RoCE transport shape {} where this rank selected {}",
@@ -230,8 +255,10 @@ pub fn rank_zero(
         let phase = progress.phase("Connect RoCE transport", None);
         // Every rank learns every rank's devices and the shape, then plans the same routes from them.
         let fabric = roce_fabric::discover(&routing.roce)?;
-        let shapes = rendezvous::share_records(&mut streams, shape_record(&routing))?;
-        agree_shape(&shapes, &routing)?;
+        let detected_rails = owner.roce(0).and_then(|spec| spec.detected_rails);
+        let shapes =
+            rendezvous::share_records(&mut streams, shape_record(&routing, detected_rails))?;
+        agree_shape(&shapes, &routing, detected_rails)?;
         let endpoints =
             rendezvous::share_records(&mut streams, roce_fabric::encode(&fabric.endpoints))?;
         let mut transport = open(owner, &fabric, &endpoints, &routing)?;
@@ -272,9 +299,13 @@ pub fn peer(
 
         let phase = progress.phase("Connect RoCE transport", None);
         let fabric = roce_fabric::discover(&routing.roce)?;
-        let shapes =
-            rendezvous::exchange_record(&mut stream, &shape_record(&routing), cluster.world)?;
-        agree_shape(&shapes, &routing)?;
+        let detected_rails = owner.roce(0).and_then(|spec| spec.detected_rails);
+        let shapes = rendezvous::exchange_record(
+            &mut stream,
+            &shape_record(&routing, detected_rails),
+            cluster.world,
+        )?;
+        agree_shape(&shapes, &routing, detected_rails)?;
         let endpoints = rendezvous::exchange_record(
             &mut stream,
             &roce_fabric::encode(&fabric.endpoints),
@@ -402,19 +433,43 @@ mod routing_tests {
             links: Links::Shared,
             ..mesh.clone()
         };
-        assert_eq!(shape_record(&mesh), b"mesh");
-        assert_eq!(shape_record(&switched), b"mesh switch-only");
+        assert_eq!(shape_record(&mesh, None), b"mesh");
+        assert_eq!(shape_record(&switched, None), b"mesh switch-only");
+        assert_eq!(shape_record(&mesh, Some(2)), b"mesh core-rails 2");
+        assert!(agree_shape(
+            &[shape_record(&mesh, Some(2)), shape_record(&mesh, Some(2))],
+            &mesh,
+            Some(2),
+        )
+        .is_ok());
+        assert!(agree_shape(
+            &[shape_record(&mesh, Some(2)), shape_record(&mesh, None)],
+            &mesh,
+            Some(2),
+        )
+        .is_err());
         let hairpin = Routing {
             shape: Shape::HairpinRing,
             ..mesh.clone()
         };
-        assert_eq!(shape_record(&hairpin), b"hairpin-ring");
-        assert!(agree_shape(&vec![shape_record(&hairpin); 4], &hairpin).is_ok());
-        assert!(agree_shape(&[shape_record(&hairpin), shape_record(&mesh)], &hairpin).is_err());
-        assert!(agree_shape(&vec![shape_record(&switched); 2], &switched).is_ok());
-        let error = agree_shape(&[shape_record(&mesh), shape_record(&switched)], &mesh)
-            .unwrap_err()
-            .to_string();
+        assert_eq!(shape_record(&hairpin, None), b"hairpin-ring");
+        assert!(agree_shape(&vec![shape_record(&hairpin, None); 4], &hairpin, None).is_ok());
+        assert!(
+            agree_shape(
+                &[shape_record(&hairpin, None), shape_record(&mesh, None)],
+                &hairpin,
+                None,
+            )
+            .is_err()
+        );
+        assert!(agree_shape(&vec![shape_record(&switched, None); 2], &switched, None).is_ok());
+        let error = agree_shape(
+            &[shape_record(&mesh, None), shape_record(&switched, None)],
+            &mesh,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("rank 1 selected RoCE transport shape mesh switch-only where this rank selected mesh"),
             "{error}"
@@ -431,7 +486,7 @@ mod routing_tests {
                 traffic_class: 106,
             },
         };
-        assert_eq!(shape_record(&lossless), b"ring switch-only traffic-class 106");
+        assert_eq!(shape_record(&lossless, None), b"ring switch-only traffic-class 106");
         // Hosts name their devices differently; only the class must match.
         let other_host = Routing {
             roce: Selection {
@@ -440,18 +495,66 @@ mod routing_tests {
             },
             ..lossless.clone()
         };
-        assert!(agree_shape(&[shape_record(&other_host), shape_record(&lossless)], &lossless).is_ok());
+        assert!(
+            agree_shape(
+                &[shape_record(&other_host, None), shape_record(&lossless, None)],
+                &lossless,
+                None,
+            )
+            .is_ok()
+        );
         let best_effort = Routing {
             roce: Selection::default(),
             ..lossless.clone()
         };
-        assert_eq!(shape_record(&best_effort), b"ring switch-only");
-        let error = agree_shape(&[shape_record(&lossless), shape_record(&best_effort)], &lossless)
-            .unwrap_err()
-            .to_string();
+        assert_eq!(shape_record(&best_effort, None), b"ring switch-only");
+        let error = agree_shape(
+            &[shape_record(&lossless, None), shape_record(&best_effort, None)],
+            &lossless,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("rank 1 selected RoCE transport shape ring switch-only where this rank selected ring switch-only traffic-class 106"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn connected_log_distinguishes_logical_and_physical_rails_when_they_differ() {
+        let topology = flare_helios::execution::roce_fabric::Topology {
+            hcas: vec!["rocep1s0f0".into()],
+            gid_indices: vec![3],
+            traffic_class: 106,
+            rails: 1,
+            routes: vec![vec![], vec![(0, 0)]],
+            direct: vec![false, true],
+            hairpin_transit: vec![false, false],
+            shape: Shape::Mesh,
+            links: Links::All,
+        };
+        assert_eq!(
+            format_connected(
+                &topology,
+                flare_helios::runtime_core::policy::RoceRailPlan {
+                    core_rails: 1,
+                    physical_rails: 1,
+                    folded_shared_hca: false,
+                },
+            ),
+            "1 rail per peer, traffic class 106: rank 1 direct rocep1s0f0"
+        );
+        assert_eq!(
+            format_connected(
+                &topology,
+                flare_helios::runtime_core::policy::RoceRailPlan {
+                    core_rails: 2,
+                    physical_rails: 1,
+                    folded_shared_hca: true,
+                },
+            ),
+            "2 core rails over 1 physical rail per peer, traffic class 106: rank 1 direct rocep1s0f0"
         );
     }
 }

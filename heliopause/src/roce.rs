@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! PyO3 bindings exposing Helios's native Rust `RoceProxy` and ABI-15
+//! PyO3 bindings exposing Helios's native Rust `RoceProxy` and ABI-16
 //! layout helpers to `ignition.components.roce`.
 
 use pyo3::exceptions::PyValueError;
@@ -23,7 +23,7 @@ use helios_core::execution::roce_proxy::{
 #[cfg(target_os = "linux")]
 use helios_core::execution::roce_proxy::RoceProxy;
 
-/// RoCE proxy ABI version bound to `ignition.components.roce`'s CuTe kernels (`15`).
+/// RoCE proxy ABI version bound to `ignition.components.roce`'s CuTe kernels (`16`).
 #[pyfunction]
 pub fn roce_abi_version() -> u32 {
     ROCE_ABI_VERSION
@@ -35,7 +35,7 @@ pub fn roce_blob_bytes() -> usize {
     ROCE_BLOB_BYTES
 }
 
-/// Compute the 17-word pinned-region layout offsets for `ignition.components.roce` (ABI 15).
+/// Compute the 17-word pinned-region layout offsets for `ignition.components.roce` (ABI 16).
 #[pyfunction]
 pub fn roce_layout(
     world: usize,
@@ -43,7 +43,7 @@ pub fn roce_layout(
     pipe_bytes: u64,
     varlen_bytes: u64,
 ) -> PyResult<Vec<u64>> {
-    roce_layout_for_abi(RoceSeqAbi::V15U64, world, slot_bytes, pipe_bytes, varlen_bytes)
+    roce_layout_for_abi(RoceSeqAbi::V16U64, world, slot_bytes, pipe_bytes, varlen_bytes)
         .map(|l| l.to_array().to_vec())
         .ok_or_else(|| {
             PyValueError::new_err(format!(

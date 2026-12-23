@@ -202,6 +202,10 @@ pub struct RoceSpec {
     /// (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) that requires `Shape::Ring`
     /// (`--roce-ring --roce-proxy`).
     pub requires_closed_ring_proxy: bool,
+    /// Automatically detected baked rail count (`1` or `2`) for legacy ABI <= 15 cores, populated
+    /// by a single-CTA parity-timeout probe during model load. Always `None` for rail-agnostic
+    /// ABI 16 cores.
+    pub detected_rails: Option<usize>,
 }
 
 /// Returns true when a captured CUDA function symbol is a RoCEnante closed-ring 1-hop
@@ -250,6 +254,7 @@ fn roce_spec(
         varlen_bytes: wire.varlen_bytes,
         ctrl_offset: wire.ctrl_offset,
         requires_closed_ring_proxy: core_uses_closed_ring_collectives(core),
+        detected_rails: None,
     };
     let within = |address: u64, nbytes: u64, memory: super::format::Memory| {
         core.allocations.iter().any(|a| {
@@ -1218,6 +1223,11 @@ impl NativeModel {
             .map(|graph| graph.node_count as u64 + 1)
             .sum();
         let phase = progress.phase("Prepare execution", Some(nodes));
+        debug_assert_eq!(self.ranks.len(), self.roce.len());
+        for (rank, roce_opt) in self.ranks.iter_mut().zip(self.roce.iter()) {
+            rank.capture_legacy_roce_probe =
+                roce_opt.as_ref().is_some_and(|spec| spec.proxy_abi <= 15);
+        }
         self.parallel(cores, files, |rank, core, files| unsafe {
             rank.prepare_graphs(files, core, &phase)
         })?;
@@ -2466,7 +2476,24 @@ impl NativeModel {
                             )?;
                             prepare_embeddings(model, stage_progress)?;
                         }
-                        for rank in &mut model.ranks {
+                        debug_assert_eq!(model.ranks.len(), model.roce.len());
+                        for (rank, roce_opt) in model.ranks.iter_mut().zip(model.roce.iter_mut()) {
+                            if let Some(spec) = roce_opt {
+                                if spec.proxy_abi <= 15 && spec.detected_rails.is_none() {
+                                    // SAFETY: `prepare_graphs` loaded all modules/functions and
+                                    // every mapped-host/device allocation (including `spec.region_address`
+                                    // and `spec.counters_address`) is live before `functions.clear()`.
+                                    spec.detected_rails = rank.probe_legacy_roce_rails(spec);
+                                    if spec.detected_rails.is_none() {
+                                        eprintln!(
+                                            "warning: legacy RoCE ABI {} rank {} did not detect baked rail count; defaulting to discovered physical rails",
+                                            spec.proxy_abi, spec.rank
+                                        );
+                                    }
+                                }
+                            }
+                            rank.capture_legacy_roce_probe = false;
+                            rank.legacy_roce_probe = None;
                             rank.functions.clear();
                         }
                         let has_peer_copy_nodes = model
@@ -4794,19 +4821,21 @@ mod identity_tests {
         );
         assert!(!roce_spec(wire(), &unreferenced_core).unwrap().requires_closed_ring_proxy);
 
-        // ABI 15 requires an 8 KiB control page at ctrl_offset, while ABI 14 accepts 4 KiB.
+        // ABI 15 and ABI 16 require an 8 KiB control page at ctrl_offset, while ABI 14 accepts 4 KiB.
         let mut wire14_edge = wire();
         wire14_edge.ctrl_offset = wire14_edge.region_bytes - 4096;
         assert!(roce_spec(wire14_edge.clone(), &mesh_core).is_ok());
 
-        let mut wire15_too_small = wire14_edge;
-        wire15_too_small.proxy_abi = 15;
-        assert!(roce_spec(wire15_too_small, &mesh_core).is_err());
+        for abi in [15u32, 16u32] {
+            let mut too_small = wire14_edge.clone();
+            too_small.proxy_abi = abi;
+            assert!(roce_spec(too_small, &mesh_core).is_err(), "ABI {abi}");
 
-        let mut wire15_edge = wire();
-        wire15_edge.proxy_abi = 15;
-        wire15_edge.ctrl_offset = wire15_edge.region_bytes - 8192;
-        assert_eq!(roce_spec(wire15_edge, &mesh_core).unwrap().proxy_abi, 15);
+            let mut edge = wire();
+            edge.proxy_abi = abi;
+            edge.ctrl_offset = edge.region_bytes - 8192;
+            assert_eq!(roce_spec(edge, &mesh_core).unwrap().proxy_abi, abi);
+        }
     }
 
     #[cfg(feature = "server")]

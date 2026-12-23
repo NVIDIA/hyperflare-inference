@@ -114,8 +114,29 @@ is independent of the preparation fabric:
 - `--roce-switch-only` restricts routing to all-rank non-LLDP subnets (on 2 ranks, excluding
   cables only when LLDP identifies them); peers follow rank zero for distribution and abort
   on disagreement during transport connect.
-- `Connect RoCE transport` logs local rail devices and an inferred `direct` marker per peer
-  based on subnet/LLDP evidence, not verified reachability.
+- **Automatic rail adaptation (ABI 16) and legacy core detection (ABI <= 15):**
+  - Cores using proxy ABI 16 adapt automatically to the discovered physical rail count (`1` or
+    `2`) across mesh, ring, chain, and hairpin topologies with no flags. Every ABI 16 kernel
+    indexes flags with a fixed stride of `2` and reads the active rail count from the control
+    page word written by `RoceProxy::connect()` before launch.
+  - Legacy cores using proxy ABI <= 15 bake their preparation rail count into captured kernels.
+    For legacy cores containing an engine-owned two-slot collective kernel
+    (`RoceOneshotLaunch`, `RoceRing2AllReduceLaunch`, or an ungated `RoceAllGatherLaunch`),
+    Helios detects that rail count during model load via a best-effort single-CTA parity-timeout
+    probe (`spin_limit = 1`), verifies cross-rank agreement on the detected count during
+    rendezvous, and resolves serving rails through `helios/src/runtime_core/policy.rs` (synthetic
+    legacy cores lacking a compatible two-slot kernel log a warning and default to the discovered
+    physical rail count):
+    - A legacy two-rail mesh core running over one physical route automatically folds both
+      logical rails onto the shared queue pair, posting one unsplit payload RDMA write chained
+      with both rail flags and a single completion.
+    - A legacy one-rail core running over a two-port fabric automatically uses one rail and
+      leaves the second route unused.
+    - A legacy two-rail core on a single-rail ring, chain, or hairpin topology is rejected at
+      startup (re-export with ABI 16 for rail-agnostic ring, chain, and hairpin serving).
+- `Connect RoCE transport` logs discovered physical route devices and an inferred `direct`
+  marker per peer based on subnet/LLDP evidence, not verified reachability. A listed device
+  may remain unused when a legacy core uses fewer logical rails than physical routes.
 
 ### RoCE devices and traffic class
 
@@ -143,7 +164,9 @@ traffic_class = 106
   section; each rank's `flare run` reads its own host's file. Ranks exchange traffic classes
   during `Connect RoCE transport` and stop, naming the rank, when they differ, since mismatched
   ranks would carry each link's two directions in different switch priorities. The startup
-  line reports a nonzero class, e.g. `2 rails per peer, traffic class 106: rank 1 ...`.
+  line reports the active rail count (distinguishing logical and physical counts when they
+  differ) and any nonzero class, e.g. `2 rails per peer, traffic class 106: rank 1 ...` or
+  `2 core rails over 1 physical rail per peer, traffic class 106: rank 1 ...`.
 - **Distribution and preparation:** the same devices carry core distribution and Orbit
   prestaging (an agent reads the section at start; restart it after a change). Ignition
   preparation opens only the listed devices for RoCEnante collectives and checkpoint and export
@@ -307,7 +330,7 @@ mutually exclusive, and ranks reject shape mismatches before route planning:
 
 Routing covers RoCEnante one-shot reductions, two-shot reductions, and variable-length
 gathers: GPU programs own collective arithmetic while the native proxy owns routing,
-relay/pacing, and RDMA progress. Cores recording proxy ABI 9, 10, 11, 14, or 15 whose
+relay/pacing, and RDMA progress. Cores recording proxy ABI 9, 10, 11, 14, 15, or 16 whose
 captured graphs use mesh-compatible collectives (`KIND_ONESHOT`, `KIND_PIPE_*`,
 `KIND_VARLEN`) run on mesh, hardware hairpin, or `--roce-proxy` without re-export. Cores
 prepared with `ignition export --roce-ring` whose captured graphs emit closed-ring 1-hop ops
@@ -322,13 +345,13 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   (`5..=16` requires `--roce-proxy`). Startup marks non-neighbor peers lacking direct/switched
   end-to-end rails via `roce_set_hairpin_peers` (`hairpin_transit[peer] == true`; switched
   end-to-end peers stay unpaced). Inline start-of-op credits (4-byte on ABIs 9–14, 8-byte on
-  ABI 15) and small `KIND_ONESHOT` writes whose aggregate per-egress-HCA multi-hop footprint
+  ABIs 15–16) and small `KIND_ONESHOT` writes whose aggregate per-egress-HCA multi-hop footprint
   stays within the `128 KiB` budget run unpaced. Over-budget `KIND_ONESHOT` (`post_op`),
   pipelined (`run_pipe_op`), and variable-length (`run_varlen_op`) collectives post unpaced
   peers first, then interleave hairpin-transit writes across rails in `<= 64 KiB` signaled
   segments capped at `128 KiB` in flight per egress HCA across all multi-hop peers and lanes
   (with an inline `seq` flag on each rail's final segment: 4 bytes on ABIs 9–14, 8 bytes on
-  ABI 15), targeting intermediate ConnectX-7 hairpin RQ occupancy below the `512 KiB` hairpin RQ
+  ABIs 15–16), targeting intermediate ConnectX-7 hairpin RQ occupancy below the `512 KiB` hairpin RQ
   SRAM budget on `mode legacy` with Global Pause (see Qualification below for hardware
   coverage of over-budget `KIND_ONESHOT` and multi-peer per-HCA pacing).
 - **Ring diagonal and chain rails:** In `Shape::HairpinRing`, two-rail equal-length diagonals
@@ -370,19 +393,22 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   own sends to complete before publishing `pipe_done`; the GPU kernel awaits `pipe_done`
   before advancing the epoch that allows overwriting `pipe_send`. Receiving all peer outputs
   alone does not release `pipe_send`.
-- **Proxy ABI and single Rust implementation:** Helios implements both proxy ABI 15
-  (64-bit collective sequences over an 8 KiB control page with 8-byte inline RDMA flags and
-  credits) and proxy ABI 14 (32-bit collective sequences over a 4 KiB control page with
-  4-byte inline RDMA flags and credits) directly in Rust
-  ([`helios/src/execution/roce_proxy/`](../helios/src/execution/roce_proxy/)), dynamically
-  loading `libibverbs.so.1` via `dlopen`/`dlvsym` (`IBVERBS_1.1`) without a C build step.
-  Serving connects 4 queue-pair lanes per rail (`PROXY_LANES = 4`), disables all-gather
-  relay, tags queue-pair rendezvous records with the active wire ABI (`14` for cores
-  recording ABI 9, 10, 11, or 14; `15` for cores recording ABI 15) so every rank verifies
-  matching flag width before connecting, and rejects all other ABI versions (including 12,
-  13, and versions above 15) before replay. `flare_heliopause` exposes the same Rust
-  `RoceProxy` and ABI 15 layout constants directly to `ignition.components.roce` for
-  preparation (`tests/preparation/test_roce_proxy_parity.py`).
+- **Proxy ABI and single Rust implementation:** Helios implements proxy ABI 16
+  (rail-agnostic 64-bit collective sequences over an 8 KiB control page with fixed
+  `ROCE_MAX_RAILS = 2` flag stride and runtime `CTRL16_ACTIVE_RAILS` at byte `0x003C`),
+  legacy proxy ABI 15 (64-bit collective sequences over an 8 KiB control page with 8-byte
+  inline RDMA flags and credits and baked rail stride), and legacy proxy ABI 14 (32-bit
+  collective sequences over a 4 KiB control page with 4-byte inline RDMA flags and credits)
+  directly in Rust ([`helios/src/execution/roce_proxy/`](../helios/src/execution/roce_proxy/)),
+  dynamically loading `libibverbs.so.1` via `dlopen`/`dlvsym` (`IBVERBS_1.1`) without a C
+  build step. Serving connects 4 queue-pair lanes per rail (`PROXY_LANES = 4`), disables
+  all-gather relay, tags queue-pair rendezvous records with the active wire ABI (`14` for
+  cores recording ABI 9, 10, 11, or 14; `15` for cores recording ABI 15; `16` for cores
+  recording ABI 16) so every rank verifies matching flag layout before connecting, and
+  rejects all other ABI versions (including 12, 13, and versions above 16) before replay.
+  `flare_heliopause` exposes the same Rust `RoceProxy` and ABI 16 layout constants directly
+  to `ignition.components.roce` for preparation
+  (`tests/preparation/test_roce_proxy_parity.py`).
 
 ### Protocol model and runtime checks
 
@@ -407,11 +433,11 @@ Helios enforces three runtime safety boundaries around the proxy:
    proxy and destroys queue pairs before releasing memory registrations and core storage, and
    retains those owners until process exit when drain is unconfirmed.
 
-On cores with 64-bit collective sequence numbers (proxy ABI 15, 8 KiB control page), each
-collective sequence runs within `1..=2^63 - 1` (`9,223,372,036,854,775,807`; zero is reserved
-for uninitialized ready words and the healthy error sentinel). Between-frame rollover is
-disabled for ABI 15 cores; sequence exhaustion past `2^63 - 1` fails before posting with
-`RoCE sequence space exhausted`.
+On cores with 64-bit collective sequence numbers (proxy ABIs 15 and 16, 8 KiB control page),
+each collective sequence runs within `1..=2^63 - 1` (`9,223,372,036,854,775,807`; zero is
+reserved for uninitialized ready words and the healthy error sentinel). Between-frame rollover
+is disabled for ABI 15 and ABI 16 cores; sequence exhaustion past `2^63 - 1` fails before
+posting with `RoCE sequence space exhausted`.
 
 On cores with 32-bit collective sequence numbers (proxy ABIs 9, 10, 11, and 14, 4 KiB control
 page), each collective generation runs within `1..=2,147,483,647` across mesh, ring, and chain
@@ -486,7 +512,15 @@ pipelined two-shot BF16, and one-shot FP32 (bit-exact on every frame), plus
 `ignition.components.roce` ABI 15 over `flare_heliopause.RoceProxy` across all
 collective kinds in mesh and ring modes and 64-bit sequence boundary graph
 replay crossing `INT32_MAX`, `UINT32_MAX`, and failing cleanly at
-`INT64_MAX + 1`. Not qualified: other recipes, other rank counts, live physical
+`INT64_MAX + 1`; and on two to four DGX Sparks (GB10 + ConnectX-7 RoCEv2) for
+ABI 16 and legacy folding: zero-flag serving of a published legacy ABI 15
+`DeepSeek-V4.1-Flash-1214` TP3 core over 1 HCA (`roceP2p1s0f0`, auto-detected
+`2 core rails over 1 physical rail`, plus fail-closed rejection on 1-rail
+`--roce-ring --roce-proxy`), and ABI 16 cross-fabric zero-recompilation across
+2-Spark mesh (`2-rail -> 1-rail` and `1-rail -> 2-rail`, bit-exact across
+one-shot, two-shot, all-gather, reduce-scatter, gather-shards, and varlen) and
+4-Spark closed ring (`2-rail -> 1-rail` across `ring2`, `ring_rsag`, `ring_rs`,
+and `ring_ag`). Not qualified: other recipes, other rank counts, live physical
 `--roce-chain` (`Shape::HairpinChain` is covered by route-planning unit tests),
 3+/4-node hardware runs of per-egress-HCA multi-peer pacing, over-budget
 `KIND_ONESHOT` hairpin pacing, multi-hop ring/relay sequence rollover, and
@@ -501,7 +535,7 @@ unsupported; stop and restart all ranks together.
 
 | Symptom | Check |
 | --- | --- |
-| `core RoCE kernels use proxy ABI ...` | Align preparation build (`ignition/components/roce`) and serving build; runtime loads ABI 9, 10, 11, 14, or 15. |
+| `core RoCE kernels use proxy ABI ...` | Align preparation build (`ignition/components/roce`) and serving build; runtime loads ABI 9, 10, 11, 14, 15, or 16. |
 | `RoCE endpoint record has no PCIe link field` | Run matching builds with the same route planner on every rank. |
 | `selected RoCE device NAME ...` | The host's `[roce] devices` names a device that does not exist, whose port is not active, or that has no RoCEv2 IPv4 GID; compare with `flare doctor`. |
 | `rank R selected RoCE transport shape ... traffic-class N ...` | Set the same `[roce] traffic_class` on every host. |

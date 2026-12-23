@@ -8,7 +8,7 @@
 
 """CuTe DSL kernels for 1-hop dual-direction RoCE closed-ring collectives.
 
-Implements ABI-15 ``run_ring_bidir_op`` GPU kernels for closed rings
+Implements ABI-16 ``run_ring_bidir_op`` GPU kernels for closed rings
 (``ring=True, ring_open=False, world_size >= 3``):
 
 * ``ring_rs`` (ctrl kind 7): 1-hop bidirectional reduce-scatter;
@@ -24,7 +24,7 @@ packs is split into two equal halves of ``half_shard = shard_packs // 2`` packs:
 ``dir=0`` (CW) carries the lower half ``[0, half_shard)`` and ``dir=1`` (CCW)
 carries the upper half ``[half_shard, shard_packs)``.  The proxy operates on
 ``pipe_send`` and ``pipe_recv`` using ``ring_dir_shard_bounds`` over the
-existing ABI-15 layout while the GPU maps caller shards directly into
+ABI-16 layout while the GPU maps caller shards directly into
 contiguous output shards.
 """
 
@@ -47,9 +47,11 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
+    CTRL16_ACTIVE_RAILS,
     atomic_add_relaxed_gpu_u32,
     fence_sc_gpu,
     fence_sc_sys,
+    ld_global_u32,
     ld_global_v4_u32,
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_u64,
@@ -60,7 +62,7 @@ from ._cute_intrinsics import (
     st_relaxed_sys_u32,
     st_relaxed_sys_u64,
 )
-from ._oneshot_cute import _DTYPE_NAMES, PACK_BYTES
+from ._oneshot_cute import MAX_RAILS, PACK_BYTES, _DTYPE_NAMES, wait_flag_and_poison
 from ._twoshot_cute import (
     _CTRL_PIPE_DONE,
     _CTRL_READY_AG,
@@ -71,7 +73,7 @@ from ._twoshot_cute import (
     _RoceTwoshotLaunch,
 )
 
-# Control-record op kinds (see helios/src/execution/roce_proxy/abi.rs ABI 15; 5..6 are KIND_RING2_STEP1/2).
+# Control-record op kinds (see helios/src/execution/roce_proxy/abi.rs; 5..6 are KIND_RING2_STEP1/2).
 KIND_RING_RS = 7
 KIND_RING_AG = 8
 KIND_RING_RSAG = 9
@@ -88,7 +90,6 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
         rank: int,
         threads: int,
         flag_stride: int,
-        hca_count: int,
         max_chunks: int,
     ) -> None:
         """Bind one 1-hop closed-ring specialization."""
@@ -99,7 +100,7 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                 f"RoCE ring collective {operation!r} requires world_size >= 3, got {world_size}"
             )
         super().__init__(
-            dtype_name, world_size, rank, threads, flag_stride, hca_count, max_chunks
+            dtype_name, world_size, rank, threads, flag_stride, max_chunks
         )
         self._operation = operation
 
@@ -114,30 +115,27 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
         poison_ptr: Int64,
         spin_limit: Uint32,
     ) -> None:
-        """Wait for both CW (dir=0) and CCW (dir=1) stripe flags across all rails."""
+        """Wait for both CW (dir=0) and CCW (dir=1) stripe flags across all active rails."""
         tidx, _, _ = cute.arch.thread_idx()
-        if Int32(tidx) < Int32(2 * self._hca_count):
-            direction = Int32(tidx) // Int32(self._hca_count)
-            hca = Int32(tidx) - direction * Int32(self._hca_count)
-            flag_addr = flag_base + (
-                (
-                    (Int64(row_base) + Int64(direction)) * Int64(self._max_chunks)
-                    + Int64(slot_idx)
-                )
-                * Int64(self._hca_count)
-                + Int64(hca)
-            ) * Int64(self._flag_stride)
-            timed_out = spin_until_eq_acquire_sys_u64(flag_addr, seq, spin_limit)
-            if timed_out != Uint32(0):
+        active_rails = ld_global_u32(ctrl_base + Int64(CTRL16_ACTIVE_RAILS))
+        if Int32(tidx) < Int32(2 * MAX_RAILS):
+            direction = Int32(tidx) // Int32(MAX_RAILS)
+            hca = Int32(tidx) - direction * Int32(MAX_RAILS)
+            if Int32(hca) < Int32(active_rails):
+                flag_addr = flag_base + (
+                    (
+                        (Int64(row_base) + Int64(direction)) * Int64(self._max_chunks)
+                        + Int64(slot_idx)
+                    )
+                    * Int64(MAX_RAILS)
+                    + Int64(hca)
+                ) * Int64(self._flag_stride)
                 ccw_peer = (self._rank + self._world_size - 1) % self._world_size
                 cw_peer = (self._rank + 1) % self._world_size
                 peer = Int32(ccw_peer) if direction == Int32(0) else Int32(cw_peer)
-                st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                fence_sc_sys()
-                st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                st_release_gpu_u64(poison_ptr, seq)
+                wait_flag_and_poison(
+                    flag_addr, seq, spin_limit, peer, hca, ctrl_base, poison_ptr
+                )
 
     @cute.jit
     def _gather_dst_offset(
@@ -647,7 +645,6 @@ def get_launcher(
     rank: int,
     threads: int,
     flag_stride: int,
-    hca_count: int,
     max_chunks: int,
     device_index: int,
 ) -> Callable[..., None]:
@@ -666,7 +663,6 @@ def get_launcher(
         int(rank),
         int(threads),
         int(flag_stride),
-        int(hca_count),
         int(max_chunks),
         int(device_index),
     )
@@ -677,7 +673,6 @@ def get_launcher(
         rank,
         threads,
         flag_stride,
-        hca_count,
         max_chunks,
     )
     cache_key = process_key[:-1]
@@ -706,7 +701,7 @@ def get_launcher(
         4,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.roce.ring_scatter_gather", 4, cache_key
+            "comm.roce.ring_scatter_gather", 5, cache_key
         ),
     )
 
