@@ -102,6 +102,16 @@ impl Tool {
             None => self.name.clone(),
         }
     }
+
+    pub fn matches_native_name(&self, name: &str) -> bool {
+        match self.namespace.as_deref() {
+            None => self.name == name,
+            Some(namespace) => name
+                .strip_prefix(namespace)
+                .and_then(|rest| rest.strip_prefix("__"))
+                == Some(self.name.as_str()),
+        }
+    }
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Sampling {

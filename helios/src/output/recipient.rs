@@ -148,7 +148,7 @@ impl RecipientOutput {
                             return Err("recipient names an unavailable tool".into());
                         }
                         if recipient != "tool" {
-                            let Some(canonical) = resolve_tool_name(recipient, &self.tools) else {
+                            let Some((canonical, _)) = resolve_atem_tool(&self.tools, recipient) else {
                                 return Err("recipient names an unavailable tool".into());
                             };
                             self.recipient = Some(canonical.to_owned());
@@ -248,7 +248,7 @@ impl RecipientOutput {
             self.recipient
                 .as_ref()
                 .is_some_and(|recipient| recipient != name)
-                || registered_tool_name(&self.tools, name).is_none()
+                || crate::output::resolve_tool_name(&self.tools, name).is_none()
         }) {
             return Err("ATEM invocation does not match its registered tool recipient".into());
         }
@@ -290,26 +290,29 @@ impl RecipientOutput {
     }
 }
 
-fn registered_tool_name<'a>(tools: &'a [Value], candidate: &str) -> Option<&'a str> {
-    tools
-        .iter()
-        .filter_map(|tool| tool["function"]["name"].as_str())
-        .find(|&name| name == candidate)
-}
-
-/// Resolves an ATEM recipient or invocation name to its registered tool name.
+/// Resolves an ATEM recipient or invocation name to its registered tool name
+/// and function definition.
 ///
-/// Exact registered matches always win. Otherwise, an unregistered doubled
-/// `name.name` spelling collapses to registered bare tool `name` (for example
-/// `bash.bash` -> `bash`).
-fn resolve_tool_name<'a>(emitted: &str, tools: &'a [Value]) -> Option<&'a str> {
-    if let Some(exact) = registered_tool_name(tools, emitted) {
-        return Some(exact);
+/// Exact registered matches and unambiguous bare names for declared namespaced
+/// tools always win via `crate::output::resolve_tool_function`. Otherwise, an
+/// unregistered doubled `name.name` spelling collapses to `name` before
+/// applying the same resolution rule (for example `bash.bash` -> `bash`, or
+/// `lookup.lookup` -> `db__lookup` when `db__lookup` is the sole namespaced
+/// tool named `lookup`).
+fn resolve_atem_tool<'a>(tools: &'a [Value], emitted: &str) -> Option<(&'a str, &'a Value)> {
+    match crate::output::lookup_tool_function(tools, emitted) {
+        crate::output::ToolLookup::Found(function) => {
+            return Some((function.get("name")?.as_str()?, function));
+        }
+        crate::output::ToolLookup::Ambiguous => return None,
+        crate::output::ToolLookup::NotFound => {}
     }
     let (head, tail) = emitted.split_once('.')?;
-    (tail == head)
-        .then(|| registered_tool_name(tools, head))
-        .flatten()
+    if tail != head {
+        return None;
+    }
+    let function = crate::output::resolve_tool_function(tools, head)?;
+    Some((function.get("name")?.as_str()?, function))
 }
 
 fn attribute(value: &str) -> String {
@@ -345,14 +348,11 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         if name.is_empty() {
             return Err("ATEM function name is empty".into());
         }
-        let name = resolve_tool_name(&name, tools)
-            .map(str::to_owned)
-            .unwrap_or(name);
+        let (name, function) = match resolve_atem_tool(tools, &name) {
+            Some((canonical, function)) => (canonical.to_owned(), Some(function)),
+            None => (name, None),
+        };
         rest = tail;
-        let function = tools
-            .iter()
-            .filter_map(|t| t.get("function"))
-            .find(|f| f["name"] == name);
         let parameters = function.and_then(|f| f.get("parameters"));
         let properties = parameters.and_then(|p| p.get("properties"));
         let additional_properties = parameters
@@ -854,5 +854,34 @@ mod tests {
                 "expected error for recipient={recipient} invoke={invoke}"
             );
         }
+    }
+
+    #[test]
+    fn ambiguous_bare_namespaced_dotted_name_does_not_fall_through_to_doubled_collapse() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "a__lookup.lookup", "namespace": "a", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "b__lookup.lookup", "namespace": "b", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        // Emitting `lookup.lookup` matches two namespaced tools as a bare name and must
+        // reject as ambiguous rather than collapsing `lookup.lookup` -> `lookup`.
+        let mut p = parser_with_tools(tools.clone());
+        assert!(
+            try_feed(
+                &mut p,
+                r#" to=lookup.lookup<|message|><atem:function_calls><atem:invoke name="lookup.lookup"></atem:invoke></atem:function_calls>"#,
+                0
+            )
+            .is_err()
+        );
+        let mut p = parser_with_tools(tools);
+        assert!(
+            try_feed(
+                &mut p,
+                r#" to=tool<|message|><atem:function_calls><atem:invoke name="lookup.lookup"></atem:invoke></atem:function_calls>"#,
+                0
+            )
+            .is_err()
+        );
     }
 }
