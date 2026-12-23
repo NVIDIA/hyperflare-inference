@@ -633,14 +633,17 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   named calls during generation even for non-strict tools. Non-strict arguments
   still stream without schema validation. With DSML and `DELIMITED_ARGS_JSON`,
   optional reasoning and whitespace may precede a forced call, but prose and
-  EOS cannot. In `"auto"` mode, prose may introduce a call unless an answer
-  format is set. A forced choice alone does not add a grammar for assistant
-  continuations, custom token stops, `ignore_eos`, non-frame TMLv0 starts
-  (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML blocks
-  (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, and GLM, or
-  DSML selected tool names outside the wire identifier set (quotes, angle
-  brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
-  which fall back to unconstrained generation with post-completion validation.
+  EOS cannot. In `"auto"` mode, prose may introduce a call without an answer
+  constraint; with `DELIMITED_ARGS_JSON`, Lark-constrained prose may also
+  precede a call (as well as tool-only and answer-only turns), while JSON
+  answers (`json_object` or `json_schema`) remain terminal. A forced choice
+  alone does not add a grammar for assistant continuations, custom token stops,
+  `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content` or
+  `OutputStart::ToolBody`), pre-opened DSML blocks (`OutputStart::ToolBody`),
+  Lark answers on DSML, Qwen/ChatML, and GLM, or DSML selected tool names
+  outside the wire identifier set (quotes, angle brackets, `&`, `\`, `｜`,
+  whitespace, control characters, or >256 bytes), which fall back to
+  unconstrained generation with post-completion validation.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and

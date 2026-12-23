@@ -229,7 +229,7 @@ impl GrammarCompiler {
             ));
         }
         validate_schema_nodes(schema, "$", 0, &mut 0)?;
-        self.compile_envelope(schema::grammar(schema.clone()), envelope)
+        self.compile_envelope(schema::grammar(schema.clone()), envelope, false)
     }
 
     /// Compile the llguidance Lark dialect. Embedded JSON and compiler directives
@@ -244,19 +244,20 @@ impl GrammarCompiler {
         envelope: Option<&OutputEnvelope>,
     ) -> Result<RequestGrammar> {
         validate_lark(grammar)?;
-        self.compile_envelope(TopLevelGrammar::from_lark(grammar.to_owned()), envelope)
+        self.compile_envelope(TopLevelGrammar::from_lark(grammar.to_owned()), envelope, true)
     }
 
     fn compile_envelope(
         &self,
         mut grammar: TopLevelGrammar,
         envelope: Option<&OutputEnvelope>,
+        is_lark_answer: bool,
     ) -> Result<RequestGrammar> {
         let Some(envelope) = envelope else {
             return self.compile(grammar);
         };
         if let Some(delimited) = &envelope.delimited_args {
-            return self.compile_delimited_args(grammar, delimited);
+            return self.compile_delimited_args(grammar, delimited, is_lark_answer);
         }
         if let Some(recipient) = &envelope.recipient {
             return match recipient.syntax {
@@ -435,6 +436,7 @@ impl GrammarCompiler {
         &self,
         mut grammar: TopLevelGrammar,
         env: &DelimitedArgsEnvelope,
+        is_lark_answer: bool,
     ) -> Result<RequestGrammar> {
         use crate::output::tagged::OutputStart;
         let reasoning = env
@@ -483,7 +485,11 @@ impl GrammarCompiler {
                 "tool: {}\ntools: tool (ws tool)*\n",
                 tools.join(" | ")
             ));
-            "(@answer | tools)".to_owned()
+            if is_lark_answer {
+                "(@answer (ws tools)? | tools)".to_owned()
+            } else {
+                "(@answer | tools)".to_owned()
+            }
         };
         match env.start {
             OutputStart::Reasoning => {
@@ -1601,6 +1607,7 @@ pub(crate) mod tests {
                         structured: true,
                         tools,
                     },
+                    structured_allows_tools: false,
                 };
                 let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
                 let mut parser = OutputPipeline::new(config);
@@ -2711,6 +2718,48 @@ pub(crate) mod tests {
         custom_seq.push(custom_args);
         custom_seq.extend(bytes("{\"q\":\"ok\"}"));
         assert!(accepts(&custom_env, &custom_seq));
+
+        // 7. Lark answer grammar allows text-only, tool-only, and grammar-valid text followed by
+        // tool calls (with optional reasoning), while rejecting text that violates the Lark rule.
+        let accepts_lark = |lark: &str, env: &OutputEnvelope, tokens: &[u32]| {
+            let mut g = compiler.compile_lark_in(lark, Some(env)).unwrap();
+            tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+        };
+        let env_with_tool = envelope(OutputStart::Content, vec!["lookup".into()]);
+        let mut single_call = vec![tool_calls];
+        single_call.extend(bytes("lookup"));
+        single_call.push(args);
+        single_call.extend(bytes("{\"q\":\"rust\"}"));
+
+        let mut text_then_call = bytes("Checking the repo now.");
+        text_then_call.extend_from_slice(&single_call);
+
+        let mut think_text_then_call = vec![think_open];
+        think_text_then_call.extend(bytes("plan"));
+        think_text_then_call.push(think_close);
+        think_text_then_call.extend(bytes("Checking now."));
+        think_text_then_call.extend_from_slice(&single_call);
+
+        let mut bad_text_then_call = bytes("Forbidden 123.");
+        bad_text_then_call.extend_from_slice(&single_call);
+
+        // Arbitrary-text Lark grammar accepts message + call, call-only, and message-only.
+        assert!(accepts_lark("start: /(.|\\n)*/", &env_with_tool, &text_then_call));
+        assert!(accepts_lark("start: /(.|\\n)*/", &env_with_tool, &think_text_then_call));
+        assert!(accepts_lark("start: /(.|\\n)*/", &env_with_tool, &single_call));
+        assert!(accepts_lark("start: /(.|\\n)*/", &env_with_tool, &bytes("Done.")));
+
+        // Non-empty restricted Lark grammar accepts valid prose + call and call-only, and
+        // rejects prose containing disallowed digits before a call.
+        let alpha_lark = "start: /[A-Za-z .]+/";
+        assert!(accepts_lark(alpha_lark, &env_with_tool, &text_then_call));
+        assert!(accepts_lark(alpha_lark, &env_with_tool, &single_call));
+        assert!(!accepts_lark(alpha_lark, &env_with_tool, &bad_text_then_call));
+
+        // JSON schema answers remain terminal and still reject trailing tool calls.
+        let mut json_then_call = bytes("{\"ok\":true}");
+        json_then_call.extend_from_slice(&single_call);
+        assert!(!accepts(&env_with_tool, &json_then_call));
     }
 }
 

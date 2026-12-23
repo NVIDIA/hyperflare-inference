@@ -493,6 +493,7 @@ mod tests {
                 syntax: syntax.clone(),
                 control_tokens: vec![],
                 content: config(),
+                structured_allows_tools: false,
             });
             let mut output = Accumulator::new("implicit".into());
             for part in [&implicit[..split], &implicit[split..]] {
@@ -517,6 +518,7 @@ mod tests {
             syntax,
             control_tokens: vec![],
             content: config(),
+            structured_allows_tools: false,
         });
         parser
             .push(Input::Text("Need to run.<tool_call>run"))
