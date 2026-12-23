@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Native Rust RoCE RDMA proxy engine supporting both 32-bit sequence cores
-//! (proxy ABIs 9, 10, 11, and 14) and 64-bit sequence cores (proxy ABI 15).
+//! Native Rust RoCE RDMA proxy engine supporting legacy 32-bit sequence cores
+//! (proxy ABIs 9, 10, 11, and 14), legacy 64-bit sequence cores (proxy ABI 15),
+//! and rail-agnostic 64-bit sequence cores (proxy ABI 16).
 //!
 //! Drives all ten GPU-doorbell collective modes (one-shot, pipelined two-shot,
 //! reduce-scatter, shard-gather, variable-length all-gather, 4-rank two-step

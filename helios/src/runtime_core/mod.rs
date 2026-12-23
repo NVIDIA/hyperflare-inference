@@ -397,6 +397,9 @@ pub struct NativeResources {
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
+    /// Set by `NativeModel` before `prepare_graphs` strictly for legacy ABI <= 15 RoCE ranks so
+    /// ABI 16 and non-RoCE ranks perform zero probe scanning or argument binding.
+    capture_legacy_roce_probe: bool,
     /// First captured engine-owned two-slot RoCE collective kernel node retained during
     /// `prepare_graphs` so legacy ABI <= 15 multi-host cores can auto-detect their baked rail
     /// count before connect.
@@ -1677,6 +1680,7 @@ impl NativeResources {
                 shared_cache_plan: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
+                capture_legacy_roce_probe: false,
                 legacy_roce_probe: None,
             };
             if !primary_context {
@@ -2721,10 +2725,10 @@ impl NativeResources {
     /// core via a single-CTA parity-timeout probe (`spin_limit = 1`) before clearing loaded
     /// function handles.
     ///
-    /// Returns `Ok(None)` for ABI 16 cores, when no compatible two-slot RoCE kernel node was
+    /// Returns `None` for ABI 16 cores, when no compatible two-slot RoCE kernel node was
     /// captured, or if any probe driver call fails (never aborting `NativeModel::open`). Always
     /// restores `self.context` and zeroes `spec.region_address` and `spec.counters_address`.
-    unsafe fn probe_legacy_roce_rails(&mut self, spec: &model::RoceSpec) -> Result<Option<usize>> {
+    unsafe fn probe_legacy_roce_rails(&mut self, spec: &model::RoceSpec) -> Option<usize> {
         use crate::execution::roce_proxy::abi::{
             decode_legacy_rail_probe_result, probe_arguments_match_roce_layout,
             write_legacy_rail_probe_flags,
@@ -2744,24 +2748,18 @@ impl NativeResources {
             }
         }
 
-        let Some(mut probe) = self.legacy_roce_probe.take() else {
-            return Ok(None);
-        };
-        let Some(seq_abi) = RoceSeqAbi::from_core_abi(spec.proxy_abi) else {
-            return Ok(None);
-        };
+        let mut probe = self.legacy_roce_probe.take()?;
+        let seq_abi = RoceSeqAbi::from_core_abi(spec.proxy_abi)?;
         if seq_abi == RoceSeqAbi::V16U64 {
-            return Ok(None);
+            return None;
         }
-        let Some(layout) = roce_layout_for_abi(
+        let layout = roce_layout_for_abi(
             seq_abi,
             spec.world,
             spec.slot_bytes,
             spec.pipe_bytes,
             spec.varlen_bytes,
-        ) else {
-            return Ok(None);
-        };
+        )?;
         if layout.ctrl_off != spec.ctrl_offset
             || layout.total_bytes != spec.region_bytes
             || spec.region_address == 0
@@ -2774,7 +2772,7 @@ impl NativeResources {
                 &layout,
             )
         {
-            return Ok(None);
+            return None;
         }
 
         let driver = self.driver.clone();
@@ -2795,7 +2793,7 @@ impl NativeResources {
                 .check("cuCtxSetCurrent(roce_probe)", (driver.context_set)(probe_ctx))
                 .is_err()
             {
-                return Ok(None);
+                return None;
             }
             let init_ok = driver
                 .check(
@@ -2815,7 +2813,7 @@ impl NativeResources {
                 })
                 .is_ok();
             if !init_ok {
-                return Ok(None);
+                return None;
             }
 
             let region_slice = std::slice::from_raw_parts_mut(
@@ -2888,7 +2886,7 @@ impl NativeResources {
             );
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-            Ok(detected)
+            detected
         }
     }
 
@@ -3067,38 +3065,44 @@ impl NativeResources {
                                 "graph kernel is absent from its dependency index",
                             ));
                         }
-                        let symbol = function_symbols.get(function).copied().unwrap_or("");
-                        let priority =
-                            crate::execution::roce_proxy::abi::legacy_roce_2slot_probe_priority(
-                                symbol,
-                            );
-                        if priority > 0
-                            && self
-                                .legacy_roce_probe
-                                .as_ref()
-                                .is_none_or(|cur| priority > cur.priority)
-                            && arguments
-                                .last()
-                                .is_some_and(|a| a.data.len() == 4 && a.relocations.is_empty())
-                            && let Some(&function_handle) = self.functions.get(function)
-                        {
-                            let bound = arguments
-                                .iter()
-                                .map(|a| {
-                                    bind_blob_with_resolver(
-                                        &driver,
-                                        a,
-                                        &|reference: &Reference| Ok(self.address(reference)),
-                                    )
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            self.legacy_roce_probe = Some(LegacyRoceProbe {
-                                priority,
-                                function_handle,
-                                block: *block,
-                                shared: *shared,
-                                arguments: bound,
-                            });
+                        if self.capture_legacy_roce_probe {
+                            let symbol = function_symbols.get(function).copied().unwrap_or("");
+                            let priority =
+                                crate::execution::roce_proxy::abi::legacy_roce_2slot_probe_priority(
+                                    symbol,
+                                );
+                            if priority > 0
+                                && self
+                                    .legacy_roce_probe
+                                    .as_ref()
+                                    .is_none_or(|cur| priority > cur.priority)
+                                && arguments
+                                    .last()
+                                    .is_some_and(|a| a.data.len() == 4 && a.relocations.is_empty())
+                                && let Some(&function_handle) = self.functions.get(function)
+                            {
+                                let bound = arguments
+                                    .iter()
+                                    .map(|a| {
+                                        bind_blob_with_resolver(
+                                            &driver,
+                                            a,
+                                            &|reference: &Reference| Ok(self.address(reference)),
+                                        )
+                                    })
+                                    .collect::<Result<Vec<_>>>()?;
+                                let accept = priority >= 2
+                                    || crate::execution::roce_proxy::abi::is_ungated_allgather_probe_args(&bound);
+                                if accept {
+                                    self.legacy_roce_probe = Some(LegacyRoceProbe {
+                                        priority,
+                                        function_handle,
+                                        block: *block,
+                                        shared: *shared,
+                                        arguments: bound,
+                                    });
+                                }
+                            }
                         }
                     }
                     let (node_copy_peer, node_access_peer) = node_peer_usage(

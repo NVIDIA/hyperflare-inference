@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify native Rust RoCE proxy ABI-15 contract and Ignition RoCE runtime wiring."""
+"""Verify native Rust RoCE proxy ABI-16 contract and Ignition RoCE runtime wiring."""
 
 from __future__ import annotations
 

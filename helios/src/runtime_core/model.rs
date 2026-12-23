@@ -1171,6 +1171,11 @@ impl NativeModel {
             .map(|graph| graph.node_count as u64 + 1)
             .sum();
         let phase = progress.phase("Prepare execution", Some(nodes));
+        debug_assert_eq!(self.ranks.len(), self.roce.len());
+        for (rank, roce_opt) in self.ranks.iter_mut().zip(self.roce.iter()) {
+            rank.capture_legacy_roce_probe =
+                roce_opt.as_ref().is_some_and(|spec| spec.proxy_abi <= 15);
+        }
         self.parallel(cores, files, |rank, core, files| unsafe {
             rank.prepare_graphs(files, core, &phase)
         })?;
@@ -2451,15 +2456,23 @@ impl NativeModel {
                             )?;
                             prepare_embeddings(model, stage_progress)?;
                         }
+                        debug_assert_eq!(model.ranks.len(), model.roce.len());
                         for (rank, roce_opt) in model.ranks.iter_mut().zip(model.roce.iter_mut()) {
                             if let Some(spec) = roce_opt {
                                 if spec.proxy_abi <= 15 && spec.detected_rails.is_none() {
                                     // SAFETY: `prepare_graphs` loaded all modules/functions and
                                     // every mapped-host/device allocation (including `spec.region_address`
                                     // and `spec.counters_address`) is live before `functions.clear()`.
-                                    spec.detected_rails = rank.probe_legacy_roce_rails(spec)?;
+                                    spec.detected_rails = rank.probe_legacy_roce_rails(spec);
+                                    if spec.detected_rails.is_none() {
+                                        eprintln!(
+                                            "warning: legacy RoCE ABI {} rank {} did not detect baked rail count; defaulting to discovered physical rails",
+                                            spec.proxy_abi, spec.rank
+                                        );
+                                    }
                                 }
                             }
+                            rank.capture_legacy_roce_probe = false;
                             rank.legacy_roce_probe = None;
                             rank.functions.clear();
                         }

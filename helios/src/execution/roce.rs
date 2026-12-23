@@ -269,10 +269,6 @@ impl RoceTransport {
         self.rail_plan
     }
 
-    pub fn core_rails(&self) -> usize {
-        self.rail_plan.core_rails
-    }
-
     /// This rank's queue-pair record, sent to every peer.
     pub fn local_record(&self) -> Result<Vec<u8>> {
         let record = self
@@ -322,8 +318,8 @@ impl super::manifest::CollectiveTransport for RoceTransport {
 
     /// True when this legacy 32-bit sequence transport (proxy ABIs 9, 10, 11, and 14) has a
     /// nonzero device counters region and its CPU-tracked proxy sequence has reached the
-    /// between-frame rollover threshold. Always `false` for 64-bit ABI 15 transports. Reads only
-    /// CPU proxy state (never GPU-written control words).
+    /// between-frame rollover threshold. Always `false` for 64-bit ABI 15 and ABI 16 transports.
+    /// Reads only CPU proxy state (never GPU-written control words).
     fn needs_rollover(&self) -> bool {
         if !matches!(self.seq_abi, RoceSeqAbi::V14U32) || self.counters_region().is_none() {
             return false;

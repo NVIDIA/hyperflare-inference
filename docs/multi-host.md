@@ -120,9 +120,13 @@ is independent of the preparation fabric:
     indexes flags with a fixed stride of `2` and reads the active rail count from the control
     page word written by `RoceProxy::connect()` before launch.
   - Legacy cores using proxy ABI <= 15 bake their preparation rail count into captured kernels.
-    Helios detects that rail count automatically during model load via a single-CTA parity-timeout
-    probe on a captured two-slot collective kernel (`spin_limit = 1`) and resolves serving rails
-    through `helios/src/runtime_core/policy.rs`:
+    For legacy cores containing an engine-owned two-slot collective kernel
+    (`RoceOneshotLaunch`, `RoceRing2AllReduceLaunch`, or an ungated `RoceAllGatherLaunch`),
+    Helios detects that rail count during model load via a best-effort single-CTA parity-timeout
+    probe (`spin_limit = 1`), verifies cross-rank agreement on the detected count during
+    rendezvous, and resolves serving rails through `helios/src/runtime_core/policy.rs` (synthetic
+    legacy cores lacking a compatible two-slot kernel log a warning and default to the discovered
+    physical rail count):
     - A legacy two-rail mesh core running over one physical route automatically folds both
       logical rails onto the shared queue pair, posting one unsplit payload RDMA write chained
       with both rail flags and a single completion.
@@ -326,7 +330,7 @@ mutually exclusive, and ranks reject shape mismatches before route planning:
 
 Routing covers RoCEnante one-shot reductions, two-shot reductions, and variable-length
 gathers: GPU programs own collective arithmetic while the native proxy owns routing,
-relay/pacing, and RDMA progress. Cores recording proxy ABI 9, 10, 11, 14, or 15 whose
+relay/pacing, and RDMA progress. Cores recording proxy ABI 9, 10, 11, 14, 15, or 16 whose
 captured graphs use mesh-compatible collectives (`KIND_ONESHOT`, `KIND_PIPE_*`,
 `KIND_VARLEN`) run on mesh, hardware hairpin, or `--roce-proxy` without re-export. Cores
 prepared with `ignition export --roce-ring` whose captured graphs emit closed-ring 1-hop ops
@@ -341,13 +345,13 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   (`5..=16` requires `--roce-proxy`). Startup marks non-neighbor peers lacking direct/switched
   end-to-end rails via `roce_set_hairpin_peers` (`hairpin_transit[peer] == true`; switched
   end-to-end peers stay unpaced). Inline start-of-op credits (4-byte on ABIs 9–14, 8-byte on
-  ABI 15) and small `KIND_ONESHOT` writes whose aggregate per-egress-HCA multi-hop footprint
+  ABIs 15–16) and small `KIND_ONESHOT` writes whose aggregate per-egress-HCA multi-hop footprint
   stays within the `128 KiB` budget run unpaced. Over-budget `KIND_ONESHOT` (`post_op`),
   pipelined (`run_pipe_op`), and variable-length (`run_varlen_op`) collectives post unpaced
   peers first, then interleave hairpin-transit writes across rails in `<= 64 KiB` signaled
   segments capped at `128 KiB` in flight per egress HCA across all multi-hop peers and lanes
   (with an inline `seq` flag on each rail's final segment: 4 bytes on ABIs 9–14, 8 bytes on
-  ABI 15), targeting intermediate ConnectX-7 hairpin RQ occupancy below the `512 KiB` hairpin RQ
+  ABIs 15–16), targeting intermediate ConnectX-7 hairpin RQ occupancy below the `512 KiB` hairpin RQ
   SRAM budget on `mode legacy` with Global Pause (see Qualification below for hardware
   coverage of over-budget `KIND_ONESHOT` and multi-peer per-HCA pacing).
 - **Ring diagonal and chain rails:** In `Shape::HairpinRing`, two-rail equal-length diagonals
@@ -508,7 +512,15 @@ pipelined two-shot BF16, and one-shot FP32 (bit-exact on every frame), plus
 `ignition.components.roce` ABI 15 over `flare_heliopause.RoceProxy` across all
 collective kinds in mesh and ring modes and 64-bit sequence boundary graph
 replay crossing `INT32_MAX`, `UINT32_MAX`, and failing cleanly at
-`INT64_MAX + 1`. Not qualified: other recipes, other rank counts, live physical
+`INT64_MAX + 1`; and on two to four DGX Sparks (GB10 + ConnectX-7 RoCEv2) for
+ABI 16 and legacy folding: zero-flag serving of a published legacy ABI 15
+`DeepSeek-V4.1-Flash-1214` TP3 core over 1 HCA (`roceP2p1s0f0`, auto-detected
+`2 core rails over 1 physical rail`, plus fail-closed rejection on 1-rail
+`--roce-ring --roce-proxy`), and ABI 16 cross-fabric zero-recompilation across
+2-Spark mesh (`2-rail -> 1-rail` and `1-rail -> 2-rail`, bit-exact across
+one-shot, two-shot, all-gather, reduce-scatter, gather-shards, and varlen) and
+4-Spark closed ring (`2-rail -> 1-rail` across `ring2`, `ring_rsag`, `ring_rs`,
+and `ring_ag`). Not qualified: other recipes, other rank counts, live physical
 `--roce-chain` (`Shape::HairpinChain` is covered by route-planning unit tests),
 3+/4-node hardware runs of per-egress-HCA multi-peer pacing, over-budget
 `KIND_ONESHOT` hairpin pacing, multi-hop ring/relay sequence rollover, and

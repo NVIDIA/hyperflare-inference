@@ -8,8 +8,8 @@
 """CuTe DSL kernel for the 4-rank two-step neighbor-only split-buffer RoCE ring all-reduce.
 
 One launch performs a complete all-reduce across a 4-rank closed ring over the
-existing ABI-15 one-shot region layout (``send[2]``, ``recv[4][2]``,
-``flag[4][2][rails]``, ``ctrl``) without CPU mailbox relays:
+ABI-16 one-shot region layout (``send[2]``, ``recv[4][2]``,
+``flag[4][2][MAX_RAILS]``, ``ctrl``) without CPU mailbox relays:
 
 1. step 1 stage: copy ``input`` (or ``input + addend`` in FP32 rounded to
    ``dtype`` when ``has_addend != 0``) into ``send[slot1]`` where

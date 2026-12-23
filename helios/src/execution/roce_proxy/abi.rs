@@ -743,6 +743,13 @@ pub fn probe_arguments_match_roce_layout(
         && has_u64(counters_address)
 }
 
+/// For `RoceAllGatherLaunch` (priority 1), return true only when the penultimate `gate_ptr: i64`
+/// argument is null (`0`) so a runtime-gated all-gather node does not shadow an ungated node.
+pub fn is_ungated_allgather_probe_args(arguments: &[Vec<u8>]) -> bool {
+    arguments.len() >= 2
+        && arguments[arguments.len() - 2].as_slice() == 0u64.to_ne_bytes()
+}
+
 #[cfg(test)]
 mod abi_probe_tests {
     use super::*;
@@ -840,5 +847,13 @@ mod abi_probe_tests {
             decode_legacy_rail_probe_result(&vec![0u8; 8192], RoceSeqAbi::V16U64),
             None
         );
+        assert!(is_ungated_allgather_probe_args(&[
+            0u64.to_ne_bytes().to_vec(),
+            100u32.to_ne_bytes().to_vec(),
+        ]));
+        assert!(!is_ungated_allgather_probe_args(&[
+            0x1000u64.to_ne_bytes().to_vec(),
+            100u32.to_ne_bytes().to_vec(),
+        ]));
     }
 }
