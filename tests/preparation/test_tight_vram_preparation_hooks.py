@@ -1072,7 +1072,9 @@ def test_in_process_compile_override_validation_and_execution(monkeypatch, tmp_p
         assert compile_pool._IN_PROCESS_COMPILE_OVERRIDE.get() is True
     assert compile_pool._IN_PROCESS_COMPILE_OVERRIDE.get() is None
 
+    import threading
     import torch._inductor.compile_worker.subproc_pool as subproc_mod
+    from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 
     monkeypatch.setattr(
         subproc_mod,
@@ -1085,19 +1087,42 @@ def test_in_process_compile_override_validation_and_execution(monkeypatch, tmp_p
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ProcessPoolExecutor must not be created")),
     )
     calls = []
+    started = threading.Event()
+    release = threading.Event()
+    live_kernel = object()
+    temp_kernel = object()
 
     def fake_compile(payload, device, options, path, num_threads, grad_enabled, extra_roots, sm_budget):
+        started.set()
+        assert release.wait(timeout=5.0)
+        kernel_side_table.add_kernel(temp_kernel)
         calls.append((payload, device, options, path))
 
     monkeypatch.setattr(compile_pool, "_compile_forward", fake_compile)
     out = tmp_path / "artifact.pt"
-    with compile_pool.in_process_compile_override(True):
-        with compile_pool.CompilePool("cpu", workers=4) as pool:
-            assert pool.workers == 1
-            fut = pool.submit_payload(b"ok", out)
-            assert fut.done()
-            assert fut.result() is None
-            assert pool.pool is None
+    saved_tables = (
+        dict(kernel_side_table.id_to_kernel),
+        dict(kernel_side_table.kernel_to_id),
+        dict(kernel_side_table.constant_args),
+    )
+    try:
+        with compile_pool._preserve_kernel_side_table():
+            live_idx = kernel_side_table.add_kernel(live_kernel)
+            with compile_pool.in_process_compile_override(True):
+                with compile_pool.CompilePool("cpu", workers=4) as pool:
+                    assert pool.workers == 1
+                    fut = pool.submit_payload(b"ok", out)
+                    # Non-blocking contract: submit_payload returns before _compile_forward finishes.
+                    assert started.wait(timeout=5.0)
+                    assert not fut.done()
+                    release.set()
+                    assert fut.result(timeout=5.0) is None
+                    assert isinstance(pool.pool, compile_pool.ThreadPoolExecutor)
+            assert kernel_side_table.id_to_kernel[live_idx] is live_kernel
+            assert temp_kernel not in kernel_side_table.kernel_to_id
+    finally:
+        with kernel_side_table.lock:
+            kernel_side_table.id_to_kernel, kernel_side_table.kernel_to_id, kernel_side_table.constant_args = saved_tables
     assert calls == [(b"ok", torch.device("cpu"), calls[0][2], str(out))]
 
     def failing_compile(*args):
@@ -1107,17 +1132,32 @@ def test_in_process_compile_override_validation_and_execution(monkeypatch, tmp_p
     with compile_pool.in_process_compile_override(True):
         with compile_pool.CompilePool("cpu", workers=2) as pool:
             fut = pool.submit_payload(b"bad", out)
-            assert fut.done()
             with pytest.raises(RuntimeError, match="boom"):
-                fut.result()
+                fut.result(timeout=5.0)
 
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (3294 << 20, 123 << 30))
+    # Integrated GPU: triggers empty_cache() before failing when initially below 256 MiB.
+    free_state = [1100 << 20]
+    empty_cache_calls = []
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free_state[0], 123 << 30))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
-    monkeypatch.setattr(compile_pool.host_memory, "available_bytes", lambda: 3294 << 20)
+    monkeypatch.setattr(compile_pool.host_memory, "available_bytes", lambda: free_state[0])
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: (empty_cache_calls.append(1), free_state.__setitem__(0, 3294 << 20)))
     with (
         host_memory.integrated_headroom_bytes_override(1024 << 20),
         compile_pool.in_process_compile_override(True),
     ):
         res = compile_pool.compiler_resources(torch.device("cuda:0"), headroom_bytes=1024 << 20, compile_workers=1)
+        assert empty_cache_calls == [1]
         assert (res.capacity, res.limit, res.min_worker_bytes) == (1, 1, 256 << 20)
         assert compile_pool.allocate_workers([res], [8], ["spark0"]) == [1]
+
+    # Discrete GPU: enforces VRAM headroom and reports capacity=0 when free - headroom < 256 MiB.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1200 << 20, 96 << 30))
+    monkeypatch.setattr(compile_pool.host_memory, "available_bytes", lambda: 64 << 30)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    with compile_pool.in_process_compile_override(True):
+        res_disc = compile_pool.compiler_resources(torch.device("cuda:0"), headroom_bytes=1024 << 20, compile_workers=1)
+        assert res_disc.capacity == 0
+        with pytest.raises(MemoryError):
+            compile_pool.allocate_workers([res_disc], [1], ["gpu0"])
