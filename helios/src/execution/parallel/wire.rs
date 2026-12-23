@@ -586,7 +586,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
         .and_then(|n| n.checked_mul(8))
         .and_then(|n| manifest.request_capacity().checked_mul(manifest.completion_token_capacity - 1)
             .and_then(|sidecar| sidecar.checked_mul(4 * sidecars)).and_then(|sidecar| n.checked_add(sidecar)))
-        .and_then(|n| n.checked_add((9 + 2 * readiness) * 8));
+        .and_then(|n| n.checked_add((11 + 2 * readiness) * 8));
     let too_large = || invalid("prepared completion frame exceeds the tensor-parallel control packet capacity");
     let room = bytes.and_then(|n| MAX_PACKET.checked_sub(n)).ok_or_else(too_large)?;
     // Only the completing graph contributes a trailer: an 8-byte count word plus 40 bytes
@@ -729,31 +729,6 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
 
 /// Split validated uploads into bounded packets while preserving element alignment,
 /// reusing `packet` across steps.
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_into(
-    packet: &mut Vec<u8>,
-    manifest: &ExecutionManifest,
-    fence: Fence,
-    graph: usize,
-    requires_empty_queue: bool,
-    blocks_following: bool,
-    uploads: &[Upload<'_>],
-    send: impl FnMut(u8, &[u8]) -> Result<()>,
-) -> Result<()> {
-    prepare_with_grammar_into(
-        packet,
-        manifest,
-        fence,
-        graph,
-        requires_empty_queue,
-        blocks_following,
-        0,
-        uploads,
-        send,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_with_grammar_into(
     packet: &mut Vec<u8>,
@@ -824,18 +799,6 @@ pub(super) fn prepare_with_grammar_into(
         *packet = Vec::with_capacity(INITIAL_RX_CAPACITY);
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn receive_prepare(
-    channel: &mut Channel,
-    manifest: &ExecutionManifest,
-    tag: u8,
-    bytes: Vec<u8>,
-) -> Result<(Fence, usize, bool, bool, Vec<OwnedUpload>)> {
-    let (fence, graph, requires_empty_queue, blocks_following, _grammar_dma_rows, owned) =
-        receive_prepare_with_grammar(channel, manifest, tag, bytes)?;
-    Ok((fence, graph, requires_empty_queue, blocks_following, owned))
 }
 
 pub(super) fn receive_prepare_with_grammar(
@@ -1004,6 +967,8 @@ pub(super) fn completion_into(value: &FrameCompletion, bytes: &mut Vec<u8>) {
     number(bytes, value.timing.gpu_ns[0].unwrap_or(0) as usize);
     number(bytes, value.timing.wall_ns as usize);
     number(bytes, usize::from(value.timing.queued));
+    number(bytes, usize::from(value.timing.grammar_wait_ns.is_some()));
+    number(bytes, value.timing.grammar_wait_ns.unwrap_or(0) as usize);
     number(bytes, value.timing.readiness.map_or(0, |samples| samples.len));
     if let Some(samples) = value.timing.readiness {
         for pair in &samples.intervals[..samples.len] {
@@ -1063,7 +1028,14 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
     let gpu_ns = reader.number()? as u64;
     let wall_ns = reader.number()? as u64;
     let queued = reader.number()?;
-    if present > 1 || queued > 1 || (present == 0 && gpu_ns != 0) {
+    let grammar_wait_present = reader.number()?;
+    let grammar_wait_ns = reader.number()? as u64;
+    if present > 1
+        || queued > 1
+        || (present == 0 && gpu_ns != 0)
+        || grammar_wait_present > 1
+        || (grammar_wait_present == 0 && grammar_wait_ns != 0)
+    {
         return Err(invalid("invalid rank timing interval"));
     }
     let count = reader.number()?;
@@ -1082,7 +1054,7 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
     };
     Ok(super::super::ExecutionTiming {
         readiness,
-        grammar_wait_ns: None,
+        grammar_wait_ns: (grammar_wait_present == 1).then_some(grammar_wait_ns),
         gpu_ns: [
             (present == 1).then_some(gpu_ns),
             None,

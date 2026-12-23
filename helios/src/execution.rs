@@ -42,8 +42,6 @@ pub(crate) use transport::STARTUP_TUNING_TIMEOUT;
 pub(crate) use transport::validate_speculative_survival;
 mod worker;
 pub use parallel::{TensorParallelExecutor, serve_rank, serve_rank_with_sleep};
-#[cfg(test)]
-pub(crate) use threaded::ThreadedExecutor;
 pub(crate) use ranks::RankExecutor;
 pub use transport::{
     BufferReadback, CompletionRecord, EncodedVideoOutput, ExecutionTiming, FrameCompletion,

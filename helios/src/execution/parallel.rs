@@ -1025,6 +1025,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             },
         );
         if let Err(error) = result {
+            if graph_grammar_delivery
+                && let Some(gd) = &self.local.manifest().grammar_delivery
+            {
+                gd.controller.clear_step_hint(fence.0);
+            }
             self.poison = Some(error.clone());
             return Err(error);
         }
@@ -1957,7 +1962,12 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         };
         self.watchdog_state.record_progress();
         let shutdown = match result {
-            Err(error) => self.local.abandon(error),
+            Err(error) => {
+                if let Some(gd) = &self.local.manifest().grammar_delivery {
+                    gd.controller.cancel();
+                }
+                self.local.abandon(error)
+            }
             Ok(()) => {
                 let mut shutdown = self.local.close();
                 if shutdown.error.is_none() {
@@ -2119,20 +2129,67 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
     timeout: Duration,
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
+    let mut channel_closed = false;
     while executor.outstanding() != 0 {
+        let mut made_progress = false;
+        if !channel_closed {
+            #[cfg(not(unix))]
+            let _ = channel.nonblocking(true);
+            let message = channel.poll();
+            #[cfg(not(unix))]
+            let _ = channel.nonblocking(false);
+            match message {
+                Ok(Some((GRAMMAR_MASKS, bytes))) => {
+                    let delivered = wire::decode_grammar_masks(&bytes, executor.manifest())
+                        .and_then(|(fence, dma_rows, used_compact_rows, row_mask_index, compact_masks)| {
+                            executor.deliver_grammar_masks(
+                                fence,
+                                dma_rows,
+                                used_compact_rows,
+                                &row_mask_index,
+                                &compact_masks,
+                            )
+                        });
+                    if delivered.is_err() {
+                        channel_closed = true;
+                        if let Some(gd) = &executor.manifest().grammar_delivery {
+                            gd.controller.cancel();
+                        }
+                    }
+                    watchdog_state.record_progress();
+                    made_progress = true;
+                }
+                Ok(Some(_)) => {
+                    watchdog_state.record_progress();
+                    made_progress = true;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    channel_closed = true;
+                    if let Some(gd) = &executor.manifest().grammar_delivery {
+                        gd.controller.cancel();
+                    }
+                }
+            }
+        }
         if let Some(completed) = executor.poll()? {
             leases.release_through(completed.fence);
             started.pop_front();
-            wire::completion_into(&completed, completion_buf);
-            wire::append_output_digests(completion_buf, &completed.outputs);
-            let _ = channel.send(COMPLETE, completion_buf);
+            if !channel_closed {
+                wire::completion_into(&completed, completion_buf);
+                wire::append_output_digests(completion_buf, &completed.outputs);
+                let _ = channel.send(COMPLETE, completion_buf);
+            }
             watchdog_state.record_progress();
             continue;
         }
         if Instant::now() >= deadline {
+            if let Some(gd) = &executor.manifest().grammar_delivery {
+                gd.controller.cancel();
+            }
             return Err(invalid("rank graph completion deadline expired during drain"));
         }
-        if !executor.park() {
+        if !made_progress && !executor.park() {
             std::thread::sleep(Duration::from_micros(50));
         }
     }
@@ -2220,7 +2277,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                 watchdog_state.mark_busy();
                 watchdog_state.record_progress();
             }
-            if latched_undrained_error.is_some() && tag != COMMIT {
+            if latched_undrained_error.is_some() && tag != COMMIT && tag != GRAMMAR_MASKS {
                 // Once an undrained migration error is latched while awaiting a prepared frame's
                 // decision, `DRAIN` (or any unexpected command) proves `COMMIT` was never sent on
                 // this ordered control stream; drop the uncommitted frame, drain already-submitted

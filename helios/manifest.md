@@ -277,7 +277,7 @@ Each rank's `GrammarDelivery` descriptor names:
   `-1` when unconstrained.
 - `masks_buffer` (field 3): device `int32[max_packed_rows, mask_words]` storing
   packed 32-bit little-bit-order vocabulary masks. On single-host multi-rank
-  tensor-parallel cores, all local ranks share one `flare-grammar` worker and
+  tensor-parallel cores (up to 16 local ranks), all local ranks share one `flare-grammar` worker and
   portable mapped-host staging pair; on multi-host tensor-parallel cores, rank 0
   runs `flare-grammar` and replicates compact masks to peer ranks over the
   control channel while peer ranks bypass network waits on unconstrained steps.

@@ -1053,7 +1053,7 @@ fn pipelined_commit_services_the_socket_without_a_local_fence_wake() {
         channel.receive(STARTED).unwrap();
         for seq in 1..=2 {
             let fence = Fence(seq);
-            wire::prepare_into(&mut Vec::new(), &manifest, fence, 0, false, false, &[], |tag, bytes| channel.send(tag, bytes)).unwrap();
+            wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, fence, 0, false, false, 0, &[], |tag, bytes| channel.send(tag, bytes)).unwrap();
             assert_eq!(read_identity(&channel.receive(READY).unwrap()).unwrap(), (fence, 0));
             if seq == 2 {
                 // Two decisions after READY distinguish skipping the first fence-only park
@@ -1110,7 +1110,7 @@ fn assert_ready_withheld_for_offload((root_stream, peer_stream): (RankStream, Ra
     assert!(root_chan.receive(STARTED).unwrap().is_empty());
 
     // Prepare and commit frame 1 so the peer holds an active CopyEngineGate lease.
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1143,7 +1143,7 @@ fn assert_ready_withheld_for_offload((root_stream, peer_stream): (RankStream, Ra
     // Send PREPARE for frame 2: wait until the peer has validated frame 2, passed the
     // should_drain_for_offload() check, and parked in the active loop, then verify READY
     // was held rather than emitted while frame 1 remains active.
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, &[], |tag, bytes| {
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, 0, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1202,7 +1202,7 @@ fn peer_control_loop_rejects_protocol_violations() {
     assert_eq!(wait_channel_message(&mut root_chan).unwrap().0, HELLO);
     root_chan.send(READY, &[]).unwrap();
     assert!(root_chan.receive(STARTED).unwrap().is_empty());
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1224,7 +1224,7 @@ fn peer_control_loop_rejects_protocol_violations() {
         let _guard = gate.enter_peer_graph().unwrap();
     }
     assert!(gate.should_yield_to_offload());
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, &[], |tag, bytes| {
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, 0, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1261,7 +1261,7 @@ fn peer_control_loop_rejects_protocol_violations() {
         assert!(root_chan.receive(STARTED).unwrap().is_empty());
         let expected = match case {
             "bad-prepare-graph" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 99, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 99, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1272,7 +1272,7 @@ fn peer_control_loop_rejects_protocol_violations() {
                 "commit arrived without preparation"
             }
             "commit-mismatch" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1284,7 +1284,7 @@ fn peer_control_loop_rejects_protocol_violations() {
                 "commit identity differs"
             }
             "double-prepare" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1292,7 +1292,7 @@ fn peer_control_loop_rejects_protocol_violations() {
                     read_identity(&root_chan.receive(READY).unwrap()).unwrap(),
                     (Fence(1), 0)
                 );
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(2), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1776,7 +1776,7 @@ fn drain_and_release_invariants_across_normal_inflight_and_failure_shutdowns() {
         assert!(root_chan.receive(STARTED).unwrap().is_empty());
         match case {
             "drain-prepared" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1792,7 +1792,7 @@ fn drain_and_release_invariants_across_normal_inflight_and_failure_shutdowns() {
                 );
             }
             "drain-active" => {
-                wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
+                wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();

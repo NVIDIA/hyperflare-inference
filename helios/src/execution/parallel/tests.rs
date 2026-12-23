@@ -370,7 +370,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                             buffer: "tokens", offset: 8 + index * 80 * 1024 * 1024 / parts, bytes,
                         }).collect();
                     let mut packets = 0;
-                    wire::prepare_into(&mut Vec::new(), &manifest, Fence(7), 0, true, true, &uploads, |tag, data| {
+                    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(7), 0, true, true, 0, &uploads, |tag, data| {
                         assert!(data.len() <= 64 * 1024 * 1024);
                         assert_eq!(tag, if packets == 0 { PREPARE_MORE } else { PREPARE });
                         packets += 1;
@@ -380,8 +380,8 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                     sender.send(DRAIN, &[]).unwrap();
                 });
                 let (tag, packet) = receiver.wait(false).unwrap();
-                let (fence, graph, requires_empty_queue, blocks_following, owned) =
-                    receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
+                let (fence, graph, requires_empty_queue, blocks_following, _dma_rows, owned) =
+                    receive_prepare_with_grammar(&mut receiver, &manifest, tag, packet).unwrap();
                 assert_eq!(
                     (fence, graph, requires_empty_queue, blocks_following),
                     (Fence(7), 0, true, true)
@@ -415,13 +415,13 @@ fn small_prepare_preserves_one_packet_and_upload_extents() {
     let (sender, receiver) = crate::execution::rank_stream::test_pair().unwrap();
     let mut sender = Channel::new(sender).unwrap();
     let mut receiver = Channel::new(receiver).unwrap();
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(3), 0, false, false, &input, |tag, data| {
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(3), 0, false, false, 0, &input, |tag, data| {
         assert_eq!(tag, PREPARE);
         sender.send(tag, data)
     }).unwrap();
     let (tag, packet) = receiver.wait(false).unwrap();
-    let (fence, graph, requires_empty_queue, blocks_following, owned) =
-        receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
+    let (fence, graph, requires_empty_queue, blocks_following, _dma_rows, owned) =
+        receive_prepare_with_grammar(&mut receiver, &manifest, tag, packet).unwrap();
     assert_eq!(
         (fence, graph, requires_empty_queue, blocks_following),
         (Fence(3), 0, false, false)
@@ -448,14 +448,13 @@ fn prepare_step_flags_roundtrip_all_combinations() {
     .enumerate()
     {
         let fence = Fence(index as u64 + 1);
-        wire::prepare_into(
+        wire::prepare_with_grammar_into(
             &mut packet,
             &manifest,
             fence,
             0,
             req_empty,
-            blocks_following,
-            &[],
+            blocks_following, 0, &[],
             |tag, data| {
                 assert_eq!(tag, PREPARE);
                 sender.send(tag, data)
@@ -463,8 +462,8 @@ fn prepare_step_flags_roundtrip_all_combinations() {
         )
         .unwrap();
         let (tag, bytes) = receiver.wait(false).unwrap();
-        let (got_fence, got_graph, got_req_empty, got_blocks, owned) =
-            receive_prepare(&mut receiver, &manifest, tag, bytes).unwrap();
+        let (got_fence, got_graph, got_req_empty, got_blocks, _dma_rows, owned) =
+            receive_prepare_with_grammar(&mut receiver, &manifest, tag, bytes).unwrap();
         assert_eq!(
             (got_fence, got_graph, got_req_empty, got_blocks),
             (fence, 0, req_empty, blocks_following)
@@ -498,19 +497,19 @@ fn prepare_continuations_reject_identity_changes_wrong_tags_and_frame_overflow()
         let mut sender = Channel::new(sender).unwrap();
         let mut receiver = Channel::new(receiver).unwrap();
         sender.send(tag, &next).unwrap();
-        let error = receive_prepare(&mut receiver, &manifest, PREPARE_MORE, packet(7, 0, 0, 24))
+        let error = receive_prepare_with_grammar(&mut receiver, &manifest, PREPARE_MORE, packet(7, 0, 0, 24))
             .err().unwrap().to_string();
         assert!(error.contains(expected), "{error}");
     }
     let (sender, receiver) = crate::execution::rank_stream::test_pair().unwrap();
     let mut receiver = Channel::new(receiver).unwrap();
     drop(sender);
-    let error = receive_prepare(&mut receiver, &manifest, PREPARE_MORE, packet(7, 0, 0, 8))
+    let error = receive_prepare_with_grammar(&mut receiver, &manifest, PREPARE_MORE, packet(7, 0, 0, 8))
         .err().unwrap().to_string();
     assert!(error.contains("disconnected"), "{error}");
     let mut empty = Vec::new();
     for value in [7, 0, 0, 0] { number(&mut empty, value); }
-    let error = receive_prepare(&mut receiver, &manifest, PREPARE_MORE, empty).err().unwrap().to_string();
+    let error = receive_prepare_with_grammar(&mut receiver, &manifest, PREPARE_MORE, empty).err().unwrap().to_string();
     assert!(error.contains("empty rank prepare"), "{error}");
 }
 
@@ -727,7 +726,7 @@ fn logprob_uploads_budget_count_and_prefix_wire_bytes_separately() {
     let manifest = super::super::tests::with_logprobs(crate::execution::MAX_LOGPROB_TOKEN_IDS);
     let measure = |uploads: &[Upload<'_>]| {
         let mut size = 0;
-        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, uploads, |_, bytes| {
+        wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, uploads, |_, bytes| {
             size += bytes.len();
             Ok(())
         })
@@ -845,7 +844,7 @@ fn socket_completion_capacity_is_checked_before_rank_startup() {
     // With no peer outputs the legacy packet has no trailer, even at the exact limit.
     manifest.max_active = 1;
     let metadata = manifest.completion_fields() - manifest.completion_token_capacity;
-    manifest.completion_token_capacity = (64 << 20) / 8 - 9 - metadata;
+    manifest.completion_token_capacity = (64 << 20) / 8 - 11 - metadata;
     validate_completion_packet(&manifest).unwrap();
     manifest.completion_token_capacity += 1;
     assert!(validate_completion_packet(&manifest).is_err());
@@ -1019,7 +1018,7 @@ fn socket_parallel_execution_budgets_output_digest_trailer_and_allows_large_all_
     });
     let metadata = manifest.completion_fields() - manifest.completion_token_capacity;
     let req_cap = manifest.request_capacity();
-    let fields = ((64 << 20) - 9 * 8 - 48) / (req_cap * 8);
+    let fields = ((64 << 20) - 11 * 8 - 48) / (req_cap * 8);
     manifest.completion_token_capacity = fields - metadata;
     let comp = manifest
         .buffers
@@ -1136,10 +1135,10 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
     let rx_manifest = manifest.clone();
     let receiver = std::thread::spawn(move || {
         let (tag, bytes) = rx.wait(false).unwrap();
-        receive_prepare(&mut rx, &rx_manifest, tag, bytes).unwrap()
+        receive_prepare_with_grammar(&mut rx, &rx_manifest, tag, bytes).unwrap()
     });
     let mut packet_count = 0usize;
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, |tag, packet| {
+    wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &uploads, |tag, packet| {
         packet_count += 1;
         tx.send(tag, packet)
     })
@@ -1149,7 +1148,7 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
         "test must split uploads across multiple prepare packets"
     );
 
-    let (fence, graph, requires_empty_queue, blocks_following, received) = receiver.join().unwrap();
+    let (fence, graph, requires_empty_queue, blocks_following, _dma_rows, received) = receiver.join().unwrap();
     assert_eq!(
         (fence, graph, requires_empty_queue, blocks_following),
         (Fence(1), 0, false, false)
@@ -2736,7 +2735,7 @@ mod coordinator_tests {
 
         // 1. Send PREPARE(1) and wait for READY(1).
         let mut prepare_buf = Vec::new();
-        wire::prepare_into(&mut prepare_buf, &manifest, Fence(1), 0, false, false, &[], |t, b| {
+        wire::prepare_with_grammar_into(&mut prepare_buf, &manifest, Fence(1), 0, false, false, 0, &[], |t, b| {
             coord_chan.send(t, b)
         })
         .unwrap();
@@ -2810,14 +2809,14 @@ mod coordinator_tests {
 
             // Submit Frame 1 so it stays in flight on GPU, then PREPARE(2) -> READY(2).
             let mut prepare_buf = Vec::new();
-            wire::prepare_into(&mut prepare_buf, &manifest, Fence(1), 0, false, false, &[], |t, b| {
+            wire::prepare_with_grammar_into(&mut prepare_buf, &manifest, Fence(1), 0, false, false, 0, &[], |t, b| {
                 coord_chan.send(t, b)
             })
             .unwrap();
             assert_eq!(read_identity(&coord_chan.receive(READY).unwrap()).unwrap(), (Fence(1), 0));
             coord_chan.send(COMMIT, &identity(Fence(1), 0)).unwrap();
 
-            wire::prepare_into(&mut prepare_buf, &manifest, Fence(2), 0, false, false, &[], |t, b| {
+            wire::prepare_with_grammar_into(&mut prepare_buf, &manifest, Fence(2), 0, false, false, 0, &[], |t, b| {
                 coord_chan.send(t, b)
             })
             .unwrap();
@@ -2882,7 +2881,7 @@ mod coordinator_tests {
         std::thread::sleep(Duration::from_millis(50));
 
         let mut prepare_buf = Vec::new();
-        wire::prepare_into(&mut prepare_buf, &manifest, Fence(1), 0, false, false, &[], |t, b| {
+        wire::prepare_with_grammar_into(&mut prepare_buf, &manifest, Fence(1), 0, false, false, 0, &[], |t, b| {
             coord_chan.send(t, b)
         })
         .unwrap();
@@ -3471,7 +3470,7 @@ mod coordinator_tests {
             emit(&mut st, [11, 1, 0], &|s| s.peer_mig_state[1] = 1);
 
             let mut buf = Vec::new();
-            wire::prepare_into(&mut buf, &manifest, Fence(1), 0, false, false, &[], |t, b| {
+            wire::prepare_with_grammar_into(&mut buf, &manifest, Fence(1), 0, false, false, 0, &[], |t, b| {
                 ch0.send(t, b)
             })
             .unwrap();
@@ -5323,7 +5322,7 @@ mod handoff_perf_tests {
             offset: 0,
             bytes: &step_bytes,
         }];
-        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, |tag, data| {
+        wire::prepare_with_grammar_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, 0, &uploads, |tag, data| {
             chan.send(tag, data)
         })
         .unwrap();
@@ -5763,6 +5762,242 @@ mod handoff_perf_tests {
                 vec![0x1122_3344, 0x5566_7700],
             )
         );
+    }
+
+    #[test]
+    fn completion_wire_roundtrips_grammar_wait_ns() {
+        let mut completion = completed(1);
+        completion.fence = Fence(9);
+        completion.graph_index = 0;
+        completion.timing = crate::execution::ExecutionTiming {
+            readiness: None,
+            grammar_wait_ns: Some(42_500),
+            gpu_ns: [
+                Some(120_000),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            wall_ns: 150_000,
+            queued: true,
+        };
+        let encoded = wire::completion(&completion);
+        let mut reader = wire::Reader(&encoded);
+        assert_eq!(reader.number().unwrap(), 9);
+        assert_eq!(reader.number().unwrap(), 0);
+        let decoded = wire::timing(&mut reader).unwrap();
+        assert_eq!(decoded.grammar_wait_ns, Some(42_500));
+        assert_eq!(decoded.gpu_ns[0], Some(120_000));
+        assert_eq!(decoded.wall_ns, 150_000);
+        assert!(decoded.queued);
+
+        completion.timing.grammar_wait_ns = None;
+        let encoded_none = wire::completion(&completion);
+        let mut reader = wire::Reader(&encoded_none);
+        let _ = reader.number().unwrap();
+        let _ = reader.number().unwrap();
+        let decoded_none = wire::timing(&mut reader).unwrap();
+        assert_eq!(decoded_none.grammar_wait_ns, None);
+
+        // Corrupt (present = 0, grammar_wait_ns = 123) must be rejected.
+        let mut bad = encoded_none.clone();
+        // Fields: fence(0), graph(1), gpu_present(2), gpu_ns(3), wall_ns(4), queued(5), gw_present(6), gw_ns(7).
+        bad[7 * 8..8 * 8].copy_from_slice(&123u64.to_le_bytes());
+        let mut reader = wire::Reader(&bad);
+        let _ = reader.number().unwrap();
+        let _ = reader.number().unwrap();
+        assert!(wire::timing(&mut reader).is_err());
+    }
+
+    #[test]
+    fn drain_peer_outstanding_frames_delivers_grammar_masks_and_cancels_on_disconnect() {
+        use crate::grammar_delivery::{Binding, Controller, Descriptor};
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        let gd_desc = Descriptor {
+            mailbox_buffer: "gd_mailbox".into(),
+            row_mask_index_buffer: "gd_row_mask_index".into(),
+            masks_buffer: "gd_masks".into(),
+            ready_event: "gd_ready".into(),
+            max_packed_rows: 4,
+            mask_words: 2,
+            commit_token_capacity: 4,
+            readiness_interval: None,
+        };
+        let peer_controller = Controller::new_peer_for_test(gd_desc, 4, 4).unwrap();
+        let mut manifest = crate::execution::tests::manifest();
+        manifest.graphs[0].grammar_delivery = true;
+        manifest.grammar_delivery = Some(Binding {
+            controller: Arc::clone(&peer_controller),
+            rank: 0,
+            event: 0x2000,
+        });
+
+        struct WaitingPeerEngine {
+            manifest: ExecutionManifest,
+            in_flight: VecDeque<Fence>,
+            released: Arc<AtomicBool>,
+            delivered: Arc<Mutex<Vec<Fence>>>,
+        }
+        impl ParallelRankEngine for WaitingPeerEngine {
+            fn manifest(&self) -> &ExecutionManifest {
+                &self.manifest
+            }
+            fn outstanding(&self) -> usize {
+                self.in_flight.len()
+            }
+            fn park(&self) -> bool {
+                false
+            }
+            fn can_submit(&self, _grammar: bool) -> bool {
+                true
+            }
+            fn can_submit_step(&self, _g: usize, _r: bool, _b: bool) -> bool {
+                true
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                Ok(Fence(1))
+            }
+            fn validate_submission_step(
+                &mut self,
+                _g: usize,
+                _u: &[Upload<'_>],
+                _r: bool,
+                _b: bool,
+            ) -> Result<Option<Fence>> {
+                Ok(None)
+            }
+            fn submit_step(
+                &mut self,
+                _g: usize,
+                _u: &[Upload<'_>],
+                _r: bool,
+                _b: bool,
+            ) -> Result<Option<Fence>> {
+                Ok(None)
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                if !self.released.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let Some(fence) = self.in_flight.pop_front() else {
+                    return Ok(None);
+                };
+                let mut done = completed(1);
+                done.fence = fence;
+                Ok(Some(done))
+            }
+            fn deliver_grammar_masks(
+                &self,
+                fence: Fence,
+                _dma_rows: usize,
+                _used_compact_rows: usize,
+                _row_mask_index: &[i32],
+                _compact_masks: &[i32],
+            ) -> Result<()> {
+                self.delivered.lock().unwrap().push(fence);
+                self.released.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn close(&mut self) -> Shutdown {
+                Shutdown {
+                    drained: true,
+                    error: None,
+                }
+            }
+            fn abandon(&mut self, error: Error) -> Shutdown {
+                Shutdown {
+                    drained: false,
+                    error: Some(error),
+                }
+            }
+        }
+
+        // Case 1: GRAMMAR_MASKS arrives during drain_peer_outstanding_frames and unblocks frame 1.
+        let (coord_sock, peer_sock) = crate::execution::rank_stream::test_pair().unwrap();
+        let mut coord_ch = Channel::new(coord_sock).unwrap();
+        let mut peer_ch = Channel::new(peer_sock).unwrap();
+        #[cfg(unix)]
+        peer_ch.nonblocking(true).unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = WaitingPeerEngine {
+            manifest: manifest.clone(),
+            in_flight: VecDeque::from([Fence(1)]),
+            released: Arc::new(AtomicBool::new(false)),
+            delivered: Arc::clone(&delivered),
+        };
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut buf = Vec::new();
+            wire::encode_grammar_masks_into(
+                &mut buf,
+                &crate::grammar_delivery::ReplicatedFrame {
+                    sequence: 1,
+                    dma_rows: 2,
+                    used_compact_rows: 1,
+                    row_mask_index: vec![0, 0, -1, -1],
+                    compact_masks: vec![0x1111, 0x2222],
+                },
+            );
+            coord_ch.send(GRAMMAR_MASKS, &buf).unwrap();
+            let (tag, _) = coord_ch.wait(false).unwrap();
+            assert_eq!(tag, COMPLETE);
+        });
+        let mut leases = crate::offload::PeerGraphLeases::default();
+        let mut started = VecDeque::from([Instant::now()]);
+        let mut comp_buf = Vec::new();
+        let wd = Arc::new(WatchdogState::new());
+        drain_peer_outstanding_frames(
+            &mut engine,
+            &mut peer_ch,
+            &mut leases,
+            &mut started,
+            &mut comp_buf,
+            &wd,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        sender.join().unwrap();
+        assert_eq!(*delivered.lock().unwrap(), vec![Fence(1)]);
+
+        // Case 2: Channel disconnects during drain -> peer grammar_delivery controller is cancelled
+        // immediately instead of hanging until timeout.
+        let (coord_sock, peer_sock) = crate::execution::rank_stream::test_pair().unwrap();
+        drop(coord_sock);
+        let mut peer_ch = Channel::new(peer_sock).unwrap();
+        #[cfg(unix)]
+        peer_ch.nonblocking(true).unwrap();
+        let mut engine2 = WaitingPeerEngine {
+            manifest,
+            in_flight: VecDeque::from([Fence(2)]),
+            released: Arc::new(AtomicBool::new(false)),
+            delivered: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut started2 = VecDeque::from([Instant::now()]);
+        let _ = drain_peer_outstanding_frames(
+            &mut engine2,
+            &mut peer_ch,
+            &mut leases,
+            &mut started2,
+            &mut comp_buf,
+            &wd,
+            Duration::from_millis(50),
+        );
+        // Peer controller was cancelled when channel EOF was observed.
+        assert!(peer_controller.is_cancelled());
     }
 
 }

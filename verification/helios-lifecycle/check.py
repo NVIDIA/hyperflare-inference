@@ -48,6 +48,9 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("GrammarDelivery",
            "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
            "GRAMMAR_DELIVERY_EDGE ", 20),
+          ("MultiRankGrammarDelivery",
+           "grammar_delivery::lifecycle_tests::multi_rank_grammar_delivery_matches_tla_model",
+           "MULTI_RANK_GRAMMAR_DELIVERY_EDGE ", 28),
           ("ParallelProtocol",
            "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
            "PARALLEL_PROTOCOL_EDGE ", 31)]
@@ -681,6 +684,21 @@ def main():
                  "    /\\ seq <= before.submitted\n"
                  "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
                  "CommitSeqMonotonic"),
+                ("MultiRankGrammarDelivery",
+                 "BeginRank(before, after, seq, r, constrained) ==\n"
+                 "    /\\ r \\in Ranks\n"
+                 "    /\\ constrained \\in BOOLEAN\n"
+                 "    /\\ seq \\in 1..MaxSeq\n"
+                 "    /\\ ~before.cancelled",
+                 "BeginRank(before, after, seq, r, constrained) ==\n"
+                 "    /\\ r \\in Ranks\n"
+                 "    /\\ constrained \\in BOOLEAN\n"
+                 "    /\\ seq \\in 1..MaxSeq",
+                 "NoLateActivationAfterCancelRelease"),
+                ("MultiRankGrammarDelivery",
+                 "           retired == (before.frameFinished[p] + aborted) = AllRanksMask",
+                 "           retired == before.frameFinished[p] = AllRanksMask",
+                 "DisjointFinishAbort"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
