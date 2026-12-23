@@ -515,7 +515,7 @@ impl ImageProcessor {
         // are not yet implemented; keep the generic wire contract independent of this gate.
         let supported = matches!(
             (&self.profile, cfg.temporal_patch_size, cfg.chunk_frames),
-            (Profile::Qwen(_), 2, 2)
+            (Profile::Qwen(_) | Profile::Glm, 2, 2)
         );
         if !supported {
             return Err(format!(
@@ -605,8 +605,19 @@ impl ImageProcessor {
         hash.finalize().into()
     }
 
-    /// Geometry of one video chunk (one `VISION` graph execution unit).
-    pub fn video_chunk_geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {
+    /// Geometry of one video chunk (one `VISION` graph execution unit) within a clip of
+    /// `chunk_count` temporal chunks.
+    pub fn video_chunk_geometry(
+        &self,
+        width: usize,
+        height: usize,
+        chunk_count: usize,
+    ) -> Result<ImageGeometry> {
+        if chunk_count == 0 {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "video must contain at least one temporal chunk",
+            ))));
+        }
         let cfg = self.video.ok_or_else(|| {
             Error::frontend(FrontendError::Input(Failure::new(
                 "prepared model does not declare video settings",
@@ -617,6 +628,15 @@ impl ImageProcessor {
                 qwen.patches
                     .geometry_with_bounds(width, height, cfg.min_pixels, cfg.max_pixels)
             }
+            Profile::Glm => glm::video_geometry(
+                self.limits,
+                width,
+                height,
+                chunk_count,
+                cfg.temporal_patch_size,
+                cfg.min_pixels,
+                cfg.max_pixels,
+            ),
             _ => Err(Error::frontend(FrontendError::Input(Failure::new(
                 "prepared image profile does not support video inputs",
             )))),
@@ -630,12 +650,7 @@ impl ImageProcessor {
         height: usize,
         chunk_count: usize,
     ) -> Result<ImageGeometry> {
-        if chunk_count == 0 {
-            return Err(Error::frontend(FrontendError::Input(Failure::new(
-                "video must contain at least one temporal chunk",
-            ))));
-        }
-        let chunk = self.video_chunk_geometry(width, height)?;
+        let chunk = self.video_chunk_geometry(width, height, chunk_count)?;
         let patches = chunk.patches.checked_mul(chunk_count).ok_or_else(|| {
             Error::frontend(FrontendError::Input(Failure::new("patch count overflow")))
         })?;
@@ -649,6 +664,37 @@ impl ImageProcessor {
             patches,
             tokens,
         })
+    }
+
+    /// Target `(width, height)` passed to `VideoDecoder::decode_mp4_window` for each decoded
+    /// frame: full canvas for Qwen, or aspect-preserving pre-pad content dimensions for GLM.
+    pub(super) fn video_frame_target_size(
+        &self,
+        src_width: usize,
+        src_height: usize,
+        geometry: ImageGeometry,
+        chunk_count: usize,
+    ) -> Result<(usize, usize)> {
+        let cfg = self.video.ok_or_else(|| {
+            Error::frontend(FrontendError::Input(Failure::new(
+                "prepared model does not declare video settings",
+            )))
+        })?;
+        match &self.profile {
+            Profile::Glm => {
+                let aligned_frames = chunk_count.checked_mul(cfg.temporal_patch_size).ok_or_else(
+                    || Error::frontend(FrontendError::Input(Failure::new("video frame count overflow"))),
+                )?;
+                Ok(glm::video_content_size(
+                    src_width,
+                    src_height,
+                    geometry,
+                    aligned_frames,
+                    cfg.min_pixels,
+                ))
+            }
+            _ => Ok((geometry.width, geometry.height)),
+        }
     }
 
     /// Lazily decode a bounded sub-window of sampled video frames on demand.
@@ -695,10 +741,15 @@ impl ImageProcessor {
     }
 
     /// Pack one video chunk into the vision graph input format for the active profile.
+    ///
+    /// Pass `clip_chunks = Some(chunk_count)` for raw source frames so clip-wide spatiotemporal
+    /// pixel budgets match `video_clip_geometry`, or `None` when frames were already resized to
+    /// `video_frame_target_size` by `VideoDecoder::decode_mp4_window`.
     pub fn process_video_chunk(
         &self,
         frames: &[&RgbImage],
         geometry: ImageGeometry,
+        clip_chunks: Option<usize>,
     ) -> Result<ProcessedImages> {
         let cfg = self.video.ok_or_else(|| {
             Error::frontend(FrontendError::Input(Failure::new(
@@ -715,6 +766,33 @@ impl ImageProcessor {
                 let first = frames[0];
                 let second = frames.get(1).copied().unwrap_or(first);
                 qwen.process_frame_pair(first, second, geometry)?
+            }
+            (Profile::Glm, 2, 2) => {
+                if frames.len() > 2 {
+                    return Err(Error::frontend(FrontendError::Input(Failure::new(
+                        "GLM video chunk accepts at most two frames",
+                    ))));
+                }
+                let resize_budget = match clip_chunks {
+                    Some(0) => {
+                        return Err(Error::frontend(FrontendError::Input(Failure::new(
+                            "video must contain at least one temporal chunk",
+                        ))));
+                    }
+                    Some(chunks) => {
+                        let aligned_frames =
+                            chunks.checked_mul(cfg.temporal_patch_size).ok_or_else(|| {
+                                Error::frontend(FrontendError::Input(Failure::new(
+                                    "video frame count overflow",
+                                )))
+                            })?;
+                        Some((aligned_frames, cfg.min_pixels))
+                    }
+                    None => None,
+                };
+                let first = frames[0];
+                let second = frames.get(1).copied().unwrap_or(first);
+                glm::process_frame_pair(self.limits, first, second, geometry, resize_budget)?
             }
             _ => {
                 return Err(Error::frontend(FrontendError::Input(Failure::new(
