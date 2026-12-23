@@ -281,6 +281,7 @@ async fn spawn_grpc_http_server_with_admin(
         ids: Default::default(),
         api_key,
         allowed_origins: Vec::new(),
+        drop_hosted_tools: false,
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),

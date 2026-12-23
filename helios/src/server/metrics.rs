@@ -2733,6 +2733,7 @@ mod tests {
             declared_parameters: true,
             strict: false,
             custom: false,
+            hosted: false,
             grammar: None,
         };
         // One prompt with two choices and parallel tool calls disabled.

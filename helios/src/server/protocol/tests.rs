@@ -26,6 +26,7 @@ fn tools() -> Vec<inference::Tool> {
         declared_parameters: true,
         strict: false,
         custom: false,
+        hosted: false,
         grammar: None,
     }]
 }
@@ -1070,7 +1071,10 @@ fn unsupported_controls_are_rejected_before_generation() {
         json!({"tool_choice":{"type":"function","name":"lookup"}}),
         json!({"truncation":"auto"}),
         json!({"tools":[{"type":"custom","name":"f","strict":true}]}),
-        json!({"tools":[{"type":"web_search"}]}),
+        // Hosted tools now decode with `hosted: true` (#1176 item 3) so operators can
+        // drop them via `drop_hosted_tools`; the fail-closed default still rejects a
+        // request that only declares hosted tools, at prepare time (not decode time).
+        // json!({"tools":[{"type":"web_search"}]}),
         json!({"audio":{"voice":"alloy"}}),
     ] {
         let mut body = json!({"input":"x"});
@@ -2545,6 +2549,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
                 declared_parameters: true,
                 strict: true,
                 custom: false,
+                hosted: false,
                 grammar: None,
             }];
             let mut enc = Encoder::new(
@@ -2931,6 +2936,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                 declared_parameters: true,
                 strict: true,
                 custom: false,
+                hosted: false,
                 grammar: None,
             }];
             let mut encoder = Encoder::new(
@@ -3285,6 +3291,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                     declared_parameters: true,
                     strict: false,
                     custom: false,
+                    hosted: false,
                     grammar: None,
                 }],
                 ToolChoice::Auto,
@@ -3616,6 +3623,7 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
             declared_parameters: true,
             strict: true,
             custom: false,
+            hosted: false,
             grammar: None,
         }];
         let mut enc = Encoder::new(

@@ -54,6 +54,18 @@ pub enum Part {
         content: Vec<Part>,
         is_error: bool,
     },
+    /// Anthropic deferred-tool loading: a `tool_reference` block inside a
+    /// `tool_result` (the client ran its tool-search tool and is handing back
+    /// the tools it selected). Carries the referenced tool's name; rendered
+    /// back as the wire block so templates and encoders see an opaque,
+    /// protocol-shaped part instead of a decode-time rejection.
+    ToolReference {
+        tool_name: String,
+    },
+    /// Anthropic `tool_addition` block: tools made available mid-conversation.
+    ToolAddition {
+        tool_name: String,
+    },
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tool {
@@ -70,6 +82,10 @@ pub struct Tool {
     pub declared_parameters: bool,
     pub strict: bool,
     pub custom: bool,
+    /// Hosted tool type (`web_search_*`, …): executed server-side by the provider,
+    /// not locally. Never presented to the model; requests that only declare hosted
+    /// tools are rejected downstream unless the operator enabled `drop_hosted_tools`.
+    pub hosted: bool,
     pub grammar: Option<ToolGrammar>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -400,6 +416,44 @@ pub fn template_messages(
                         result["_checkpoint_hints"] = json!([0]);
                     }
                     out.push(result);
+                }
+                Part::ToolReference { tool_name } => {
+                    // Deferred-tool loading: keep the block protocol-shaped in the
+                    // normalized history so encoders and templates render it as an
+                    // opaque marker instead of rejecting the turn. It sits inside a
+                    // tool result, so attach it to the pending result when one is
+                    // open and otherwise emit a standalone tool message.
+                    let block = json!({"type":"tool_reference","tool_name":tool_name});
+                    if let Some(last) = out.last_mut()
+                        && last.get("role").and_then(Value::as_str) == Some("tool")
+                    {
+                        match &mut last["content"] {
+                            Value::Array(parts) => parts.push(block),
+                            Value::String(text) => {
+                                last["content"] = json!([
+                                    {"type":"text","text":text.clone()},
+                                    block,
+                                ]);
+                            }
+                            _ => last["content"] = json!([block]),
+                        }
+                    } else {
+                        flush(
+                            &mut current,
+                            &mut ordinary,
+                            &mut ordinary_hints,
+                            &mut out,
+                        )?;
+                        out.push(json!({"role":"tool","content":json!([block])}));
+                    }
+                }
+                Part::ToolAddition { tool_name } => {
+                    // Same treatment as tool_reference: an opaque protocol-shaped
+                    // marker announcing that a tool became available mid-turn.
+                    flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                    out.push(json!({"role":"tool","content":json!([
+                        {"type":"tool_addition","tool_name":tool_name},
+                    ])}));
                 }
             }
         }

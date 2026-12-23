@@ -109,6 +109,8 @@ fn estimate_part_bytes(part: &inference::Part) -> usize {
                 + name.as_ref().map_or(0, String::len)
                 + content.iter().map(estimate_part_bytes).sum::<usize>()
         }
+        inference::Part::ToolReference { tool_name } => base + tool_name.len(),
+        inference::Part::ToolAddition { tool_name } => base + tool_name.len(),
     }
 }
 

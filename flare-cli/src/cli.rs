@@ -899,6 +899,10 @@ pub struct OrbitRun {
     #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
     pub no_wake_on_request: bool,
 
+    /// Drop hosted tool declarations instead of rejecting the request (#1176).
+    #[arg(long, help_heading = "Serving options")]
+    pub drop_hosted_tools: bool,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -987,6 +991,9 @@ impl OrbitRun {
         } else if self.no_wake_on_request {
             options.push("--no-wake-on-request".into());
         }
+        if self.drop_hosted_tools {
+            options.push("--drop-hosted-tools".into());
+        }
         options.extend(self.scheduler.options());
         options
     }
@@ -1006,6 +1013,7 @@ impl OrbitRun {
                 sleep_on_idle_level: self.sleep_on_idle_level,
                 wake_on_request: self.wake_on_request,
                 no_wake_on_request: self.no_wake_on_request,
+                drop_hosted_tools: self.drop_hosted_tools,
                 sleep_on_idle_from_config: false,
                 wake_on_request_from_config: false,
                 config_memory_limit: self.config_memory_limit,
@@ -1127,6 +1135,11 @@ pub struct ServerOptions {
     /// Disable automatic wake-on-request, overriding --sleep-on-idle and [server] wake_on_request = true.
     #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
     pub no_wake_on_request: bool,
+
+    /// Drop hosted tool declarations (Anthropic `web_search_*`, Responses `web_search`, …)
+    /// instead of rejecting the request; only client-executable tools are presented (#1176).
+    #[arg(long, help_heading = "Serving options")]
+    pub drop_hosted_tools: bool,
 
     /// Whether `sleep_on_idle` originated from host `config.toml` rather than the CLI.
     #[arg(skip)]
@@ -1696,6 +1709,7 @@ impl Run {
                 scheduler_policy: "balanced".to_owned(),
                 wake_on_request: false,
                 no_wake_on_request: false,
+                drop_hosted_tools: false,
                 sleep_on_idle_from_config: false,
                 wake_on_request_from_config: false,
                 sleep_on_idle: None,

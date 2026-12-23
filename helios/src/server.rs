@@ -171,6 +171,10 @@ pub struct ServerConfig {
     pub sleep_on_idle_level: IdleSleepLevel,
     /// Automatically wake a sleeping server when an inference HTTP request arrives.
     pub wake_on_request: bool,
+    /// Drop hosted tool declarations (Anthropic `web_search_20250305`, Responses
+    /// `web_search`, …) instead of rejecting the request; only the client-executable
+    /// tools are presented to the model (#1176 item 3). Default stays fail-closed.
+    pub drop_hosted_tools: bool,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -194,6 +198,7 @@ impl Default for ServerConfig {
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
+            drop_hosted_tools: false,
         }
     }
 }
@@ -416,6 +421,7 @@ pub(crate) struct HttpState {
     sleep_on_idle: Option<Duration>,
     sleep_on_idle_level: IdleSleepLevel,
     wake_on_request: bool,
+    drop_hosted_tools: bool,
     /// Monotonic milliseconds since `started` of the most recent request activity or wake.
     last_activity_ms: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
@@ -1127,6 +1133,7 @@ impl Server {
             sleep_on_idle: config.sleep_on_idle,
             sleep_on_idle_level: config.sleep_on_idle_level,
             wake_on_request: config.wake_on_request,
+            drop_hosted_tools: config.drop_hosted_tools,
             last_activity_ms: AtomicU64::new(0),
             shutdown_tx: shutdown_watch_tx,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2530,6 +2537,7 @@ pub(crate) fn test_pure_diffusion_http_state(
         ids: AtomicU64::new(1),
         api_key: None,
         allowed_origins: Vec::new(),
+        drop_hosted_tools: false,
         videos: None,
         voice_store: None,
         responses: Arc::new(responses::ResponseStore::default()),

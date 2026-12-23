@@ -136,6 +136,16 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
                     field(source, "data")?
                 )))
             }
+            // Deferred-tool loading (Anthropic): these blocks ride inside a
+            // tool_result's content array. Keep them as opaque parts instead of
+            // rejecting the request; a rejection would poison the whole
+            // conversation, since the block stays in the client's history.
+            "tool_reference" if protocol == Protocol::Messages => Ok(Part::ToolReference {
+                tool_name: field(part, "tool_name")?.into(),
+            }),
+            "tool_addition" if protocol == Protocol::Messages => Ok(Part::ToolAddition {
+                tool_name: field(part, "tool_name")?.into(),
+            }),
             kind => Err(unsupported(if protocol == Protocol::Chat {
                 "Unexpected item type in content.".into()
             } else {
@@ -262,6 +272,19 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
                         name: None,
                         content: plain_parts(&block["content"], Protocol::Messages)?,
                         is_error: flag(block, "is_error", false)?,
+                    }],
+                    // Deferred-tool loading (Anthropic): tool_reference blocks ride
+                    // inside a tool_result payload (the client's tool-search tool ran
+                    // and is handing back the tools it selected); tool_addition
+                    // announces tools that became available mid-conversation. Keep
+                    // both as opaque protocol-shaped parts instead of rejecting the
+                    // whole request: the blocks stay in the history and every later
+                    // request in the conversation would otherwise fail the same way.
+                    "tool_reference" => vec![Part::ToolReference {
+                        tool_name: field(block, "tool_name")?.into(),
+                    }],
+                    "tool_addition" => vec![Part::ToolAddition {
+                        tool_name: field(block, "tool_name")?.into(),
                     }],
                     _ => plain_parts(&json!([block]), Protocol::Messages)?,
                 });
@@ -424,10 +447,36 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
     Ok((instructions, messages))
 }
 fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
-    if protocol == Protocol::Messages && present(v, "type") && v["type"] != "custom" {
-        return Err(unsupported(
-            "only client tools are supported; hosted tool types cannot execute locally",
-        ));
+    // Hosted tool types (Anthropic `web_search_20250305`, Responses `web_search`, …)
+    // are kept decoded as `hosted: true` instead of rejected: operators can opt into
+    // dropping them (`drop_hosted_tools`), and the fail-closed default still rejects
+    // requests that only declare hosted tools downstream.
+    let hosted = (protocol == Protocol::Messages || protocol == Protocol::Responses)
+        && present(v, "type")
+        && v["type"] != "custom"
+        && v["type"] != "namespace"
+        && v["type"] != "function"
+        && v["type"] != "freeform";
+    if hosted {
+        let kind = field(v, "type")?;
+        let name = v
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(kind)
+            .to_owned();
+        return Ok(Tool {
+            name,
+            namespace: namespace.map(str::to_owned),
+            namespace_description: None,
+            description: String::new(),
+            parameters: json!({"type":"object","properties":{}}),
+            raw_parameters: None,
+            declared_parameters: false,
+            strict: false,
+            custom: false,
+            grammar: None,
+            hosted: true,
+        });
     }
     let custom = protocol == Protocol::Responses && v["type"] == "custom";
     let definition = if protocol == Protocol::Chat {
@@ -461,6 +510,7 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
             "only client function and text custom tools are supported",
         ));
     }
+    let hosted = false;
     let declared = definition
         .get(if protocol == Protocol::Messages {
             "input_schema"
@@ -490,6 +540,7 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
         strict,
         custom,
         grammar,
+        hosted,
     })
 }
 fn thinking_budget(value: &Value) -> Result<u32> {
