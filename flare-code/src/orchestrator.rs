@@ -613,8 +613,9 @@ fn stored_message_weight(msg: &StoredMessage) -> usize {
 /// - Setting `keep_recent_ratio == 0.0` returns `messages.len()` (full-history compaction).
 /// - An assistant message with `tool_calls` is never separated from its following `tool` result
 ///   messages, and `retained` never starts with a `tool` message.
-/// - When partial splitting would evict nothing (or a single negligible message `< 10%` of total
-///   weight), returns `messages.len()` so compaction always reclaims context budget.
+/// - When partial splitting would evict nothing, evict less than 10% of total weight, or evict
+///   only a prior compaction handoff message, returns `messages.len()` so compaction always
+///   reclaims meaningful context budget.
 pub fn split_compaction_transcript(messages: &[StoredMessage], keep_recent_ratio: f64) -> usize {
     let ratio = clamp_compaction_keep_recent_ratio(keep_recent_ratio);
     if messages.is_empty() || ratio <= 0.0 {
@@ -677,14 +678,19 @@ pub fn split_compaction_transcript(messages: &[StoredMessage], keep_recent_ratio
     }
 
     // Prefer keeping a `user` turn paired with its immediate `assistant` response when doing so
-    // still leaves at least 15% of total weight in the evicted prefix.
+    // still leaves at least 15% of total weight in the evicted prefix and does not reduce the
+    // evicted prefix to only a prior compaction handoff.
     if split_group > 1
         && messages[groups[split_group].start].role == "assistant"
         && messages[groups[split_group - 1].start].role == "user"
     {
+        let stepped_split_idx = groups[split_group - 1].start;
+        let stepped_evicts_only_prior_handoff = is_prior_handoff_only(&messages[..stepped_split_idx]);
         let stepped_retained = retained_weight.saturating_add(group_weights[split_group - 1]);
         let stepped_evicted = total_weight.saturating_sub(stepped_retained);
-        if stepped_evicted.saturating_mul(100) >= total_weight.saturating_mul(15) {
+        if !stepped_evicts_only_prior_handoff
+            && stepped_evicted.saturating_mul(100) >= total_weight.saturating_mul(15)
+        {
             split_group -= 1;
             retained_weight = stepped_retained;
         }
@@ -695,10 +701,19 @@ pub fn split_compaction_transcript(messages: &[StoredMessage], keep_recent_ratio
         return messages.len();
     }
     let evicted_weight = total_weight.saturating_sub(retained_weight);
-    if split_idx == 1 && evicted_weight.saturating_mul(10) < total_weight {
+    if evicted_weight.saturating_mul(10) < total_weight
+        || is_prior_handoff_only(&messages[..split_idx])
+    {
         return messages.len();
     }
     split_idx
+}
+
+fn is_prior_handoff_only(slice: &[StoredMessage]) -> bool {
+    !slice.is_empty()
+        && slice.iter().all(|m| {
+            m.role == "user" && m.text.trim_start().starts_with(COMPACTION_HANDOFF_HEADER)
+        })
 }
 
 /// Mechanically extracts a zero-LLM [`RemovedStepLedger`] from the evicted transcript prefix.
@@ -745,31 +760,17 @@ pub fn extract_removed_step_ledger(
     };
 
     // Pass 1: index assistant tool calls so paired tool results can inspect their arguments.
+    // File edits and reads are only recorded in Pass 2 after confirming the tool succeeded.
     for msg in evicted {
         if msg.role == "assistant" {
             for tc in &msg.tool_calls {
                 if !tc.id.is_empty() {
                     call_lookup.insert(tc.id.as_str(), (tc.name.as_str(), tc.arguments_json.as_str()));
                 }
-                match tc.name.as_str() {
-                    "edit" | "write" => {
-                        if let Some(path) = extract_json_path(&tc.arguments_json) {
-                            modified_map
-                                .entry(path)
-                                .or_insert_with(|| tc.name.clone());
-                        }
-                    }
-                    "read" | "view_image" => {
-                        if let Some(path) = extract_json_path(&tc.arguments_json) {
-                            read_set.insert(path);
-                        }
-                    }
-                    "shell" => {
-                        if let Some(cmd) = extract_json_string_field(&tc.arguments_json, "command") {
-                            shell_calls_in_order.push((tc.id.as_str(), cmd));
-                        }
-                    }
-                    _ => {}
+                if tc.name == "shell"
+                    && let Some(cmd) = extract_json_string_field(&tc.arguments_json, "command")
+                {
+                    shell_calls_in_order.push((tc.id.as_str(), cmd));
                 }
             }
         }
@@ -793,30 +794,40 @@ pub fn extract_removed_step_ledger(
 
                 match tool_name {
                     "edit" | "write" => {
-                        let op = if msg.is_error {
-                            format!("{tool_name} (failed)")
-                        } else {
-                            tool_name.to_owned()
-                        };
-                        if let Some(path) = extract_json_path(args_json) {
-                            modified_map.insert(path, op);
+                        if msg.is_error {
+                            let target = extract_json_path(args_json)
+                                .unwrap_or_else(|| "file".into());
+                            let reason = extract_summary_or_failure(&msg.text)
+                                .or_else(|| {
+                                    first_meaningful_line(&msg.text)
+                                        .map(|l| sanitize_ledger_line(l, 80))
+                                })
+                                .unwrap_or_else(|| "failed".into());
+                            push_command(
+                                format!("{tool_name}: {target}"),
+                                format!("FAILED: {reason}"),
+                            );
+                        } else if let Some(path) = extract_json_path(args_json) {
+                            modified_map.insert(path, tool_name.to_owned());
                         } else {
                             for path in extract_diff_paths(&msg.text) {
-                                modified_map.insert(path, op.clone());
+                                modified_map.insert(path, tool_name.to_owned());
                             }
                         }
                     }
                     "modify" => {
-                        for (path, op) in extract_modify_changed_files(&msg.text) {
-                            modified_map.insert(path, op);
+                        let failed = msg.is_error || msg.text.starts_with("success: false");
+                        if !failed {
+                            for (path, op) in extract_modify_changed_files(&msg.text) {
+                                modified_map.insert(path, op);
+                            }
                         }
-                        for path in extract_diff_paths(&msg.text) {
-                            modified_map.entry(path).or_insert_with(|| "modify".into());
+                        if !msg.is_error {
+                            for path in extract_hydrated_pin_paths(&msg.text) {
+                                read_set.insert(path);
+                            }
                         }
-                        for path in extract_hydrated_pin_paths(&msg.text) {
-                            read_set.insert(path);
-                        }
-                        if msg.is_error || msg.text.starts_with("success: false") {
+                        if failed {
                             let task = extract_json_string_field(args_json, "task")
                                 .unwrap_or_else(|| "modify".into());
                             let reason = extract_summary_or_failure(&msg.text)
@@ -825,13 +836,17 @@ pub fn extract_removed_step_ledger(
                         }
                     }
                     "read" | "view_image" => {
-                        if let Some(path) = extract_json_path(args_json) {
+                        if !msg.is_error
+                            && let Some(path) = extract_json_path(args_json)
+                        {
                             read_set.insert(path);
                         }
                     }
                     "scout" | "audit" => {
-                        for path in extract_hydrated_pin_paths(&msg.text) {
-                            read_set.insert(path);
+                        if !msg.is_error {
+                            for path in extract_hydrated_pin_paths(&msg.text) {
+                                read_set.insert(path);
+                            }
                         }
                     }
                     "shell" => {
@@ -845,11 +860,13 @@ pub fn extract_removed_step_ledger(
                         push_command(cmd, status);
                     }
                     _ => {
-                        for path in extract_diff_paths(&msg.text) {
-                            modified_map.entry(path).or_insert_with(|| "patch".into());
-                        }
-                        for path in extract_hydrated_pin_paths(&msg.text) {
-                            read_set.insert(path);
+                        if !msg.is_error {
+                            for path in extract_diff_paths(&msg.text) {
+                                modified_map.entry(path).or_insert_with(|| "patch".into());
+                            }
+                            for path in extract_hydrated_pin_paths(&msg.text) {
+                                read_set.insert(path);
+                            }
                         }
                     }
                 }
@@ -870,11 +887,6 @@ pub fn extract_removed_step_ledger(
                 {
                     // Skip internal compaction meta-prompts if ever present in fallback history.
                 } else {
-                    extract_inline_tool_markers(
-                        &msg.text,
-                        &mut read_set,
-                        &mut push_command,
-                    );
                     let request_body = strip_steer_notice_prefix(trimmed);
                     if let Some(first) = first_meaningful_line(request_body) {
                         push_request(first);
@@ -892,16 +904,17 @@ pub fn extract_removed_step_ledger(
         }
     }
 
-    // Guarantee 100% recall of verified `touched_files` modified prior to the retained tail even
-    // when diff output was truncated or omitted.
+    // Backfill verified `touched_files` that are absent from both `modified_map` and structured
+    // successful edit/modify results in `retained` (for example after an interrupted turn or
+    // truncated diff).
+    let retained_modified_paths = extract_successful_modified_paths(retained);
     for path in touched_files {
         if modified_map.contains_key(path) {
             continue;
         }
-        let mentioned_in_retained = retained
-            .iter()
-            .any(|msg| stored_message_mentions_path(msg, path));
-        if retained.is_empty() || !mentioned_in_retained {
+        let in_retained = normalize_ledger_path(path)
+            .is_some_and(|norm| retained_modified_paths.contains(&norm));
+        if retained.is_empty() || !in_retained {
             modified_map.insert(path.clone(), "modified".into());
         }
     }
@@ -1121,6 +1134,8 @@ fn extract_hydrated_pin_paths(text: &str) -> Vec<String> {
 fn extract_exit_code(text: &str) -> Option<i32> {
     let lower = text.to_ascii_lowercase();
     for needle in [
+        "exit code:",
+        "exit status:",
         "exit code ",
         "exit status ",
         "exited with code ",
@@ -1128,7 +1143,7 @@ fn extract_exit_code(text: &str) -> Option<i32> {
         "exit=",
         "status=",
     ] {
-        if let Some(pos) = lower.find(needle) {
+        if let Some(pos) = lower.rfind(needle) {
             let rest = lower[pos + needle.len()..].trim_start();
             let digits: String = rest
                 .chars()
@@ -1205,35 +1220,6 @@ fn extract_summary_or_failure(text: &str) -> Option<String> {
     extract_failure_signal(text)
 }
 
-fn extract_inline_tool_markers<F>(
-    text: &str,
-    read_set: &mut BTreeSet<String>,
-    push_command: &mut F,
-) where
-    F: FnMut(String, String),
-{
-    let lines: Vec<&str> = text.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("[tool:read ")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            let path_part = rest.split(':').next().unwrap_or(rest);
-            if let Some(path) = normalize_ledger_path(path_part) {
-                read_set.insert(path);
-            }
-        } else if let Some(cmd) = trimmed
-            .strip_prefix("[tool:shell ")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            let tail: String = lines[idx + 1..].join("\n");
-            let status = summarize_command_outcome(&tail, false);
-            push_command(cmd.to_owned(), status);
-        }
-    }
-}
-
 fn strip_steer_notice_prefix(text: &str) -> &str {
     if text.starts_with("[Mid-transaction user steer")
         && let Some((_, rest)) = text.split_once("\n\n")
@@ -1247,7 +1233,6 @@ fn first_meaningful_line(text: &str) -> Option<&str> {
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty()
-            || trimmed.starts_with("[tool:")
             || trimmed.starts_with("L")
                 && trimmed
                     .strip_prefix('L')
@@ -1261,12 +1246,62 @@ fn first_meaningful_line(text: &str) -> Option<&str> {
     None
 }
 
-fn stored_message_mentions_path(msg: &StoredMessage, path: &str) -> bool {
-    msg.text.contains(path)
-        || msg
-            .tool_calls
-            .iter()
-            .any(|tc| tc.arguments_json.contains(path))
+/// Collects exact normalized paths that have a structured successful edit/write/modify result
+/// in `messages`, used to decide whether a verified `touched_files` path is already represented
+/// in the verbatim retained tail.
+fn extract_successful_modified_paths(messages: &[StoredMessage]) -> BTreeSet<String> {
+    let mut call_lookup: HashMap<&str, (&str, &str)> = HashMap::new();
+    for msg in messages {
+        if msg.role == "assistant" {
+            for tc in &msg.tool_calls {
+                if !tc.id.is_empty() {
+                    call_lookup.insert(
+                        tc.id.as_str(),
+                        (tc.name.as_str(), tc.arguments_json.as_str()),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut paths = BTreeSet::new();
+    for msg in messages {
+        if msg.role != "tool" || msg.is_error {
+            continue;
+        }
+        let paired = msg
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| call_lookup.get(id).copied());
+        let tool_name = msg
+            .tool_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| paired.map(|(n, _)| n))
+            .unwrap_or("");
+        let args_json = paired.map(|(_, a)| a).unwrap_or("");
+
+        match tool_name {
+            "edit" | "write" => {
+                if let Some(path) = extract_json_path(args_json) {
+                    paths.insert(path);
+                } else {
+                    for path in extract_diff_paths(&msg.text) {
+                        paths.insert(path);
+                    }
+                }
+            }
+            "modify" => {
+                if !msg.text.starts_with("success: false") {
+                    for (path, _) in extract_modify_changed_files(&msg.text) {
+                        paths.insert(path);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    paths
 }
 
 fn ingest_prior_handoff<Fc, Fr>(
@@ -1328,6 +1363,7 @@ fn ingest_prior_handoff<Fc, Fr>(
             Section::ModifiedFiles => {
                 if let Some((path_part, op_part)) = item.split_once(" (")
                     && let Some(op) = op_part.strip_suffix(')')
+                    && !op.ends_with("(failed)")
                     && let Some(path) = normalize_ledger_path(path_part)
                 {
                     modified_map.entry(path).or_insert_with(|| op.to_owned());
@@ -1349,7 +1385,11 @@ fn ingest_prior_handoff<Fc, Fr>(
                 }
             }
             Section::Commands => {
-                if let Some((cmd_part, status_part)) = item.split_once(" -> ")
+                let parsed = item
+                    .strip_prefix('`')
+                    .and_then(|rest| rest.rsplit_once("` -> "))
+                    .or_else(|| item.rsplit_once(" -> "));
+                if let Some((cmd_part, status_part)) = parsed
                     && status_part.starts_with("FAILED")
                 {
                     let cmd = cmd_part.trim().trim_matches('`');
@@ -1788,5 +1828,193 @@ mod tests {
             assert!(prev_handoff.contains("src/parser.rs (modify (+14 -3))"));
             assert!(prev_handoff.contains(&format!("{file} (modify (+5 -1))")));
         }
+    }
+
+    #[test]
+    fn split_compaction_transcript_falls_back_on_skewed_and_prior_handoff_only_evictions() {
+        // Skewed history: 3 tiny messages (<1% total weight) before a huge scout tool group.
+        // Regardless of split_idx > 1, evicting < 10% of total weight must fall back to full wipe.
+        let huge = "x".repeat(20_000);
+        let skewed = vec![
+            stored_user("hi"),
+            stored_assistant("hello", vec![]),
+            stored_user("inspect"),
+            stored_assistant("", vec![("s1", "scout", r#"{"question":"read all"}"#)]),
+            stored_tool("s1", "scout", &huge, false),
+            stored_assistant("done", vec![]),
+        ];
+        assert_eq!(split_compaction_transcript(&skewed, 0.60), skewed.len());
+
+        // Round 2+ where messages[0] is a prior compaction handoff weighing >= 10%, followed by
+        // one huge recent tool group: evicting ONLY the prior handoff would replace it with
+        // another handoff of similar size and thrash compaction. Must fall back to full wipe.
+        let prior_handoff = stored_user(&format!(
+            "{COMPACTION_HANDOFF_HEADER}\nGoal: big goal {}",
+            "g".repeat(2_000)
+        ));
+        let handoff_only = vec![
+            prior_handoff.clone(),
+            stored_assistant("", vec![("s2", "scout", r#"{"question":"inspect"}"#)]),
+            stored_tool("s2", "scout", &"y".repeat(6_000), false),
+            stored_assistant("summary", vec![]),
+        ];
+        assert_eq!(
+            split_compaction_transcript(&handoff_only, 0.60),
+            handoff_only.len()
+        );
+
+        // Round 2+ with a prior handoff, a user turn, and a following assistant+tool group where
+        // the reverse scan lands at group 2 (keeping group 2 + group 3 >= 60%), and the
+        // user+assistant step-back would otherwise step to group 1 and leave only the prior
+        // handoff in evicted. The splitter must NOT step back into a prior-handoff-only eviction.
+        let step_back_guard = vec![
+            prior_handoff,
+            stored_user(&format!("Real user turn {}", "u".repeat(1_500))),
+            stored_assistant("", vec![("m1", "modify", r#"{"task":"edit"}"#)]),
+            stored_tool("m1", "modify", &"z".repeat(4_500), false),
+            stored_assistant(&format!("Reply {}", "r".repeat(1_500)), vec![]),
+        ];
+        let idx = split_compaction_transcript(&step_back_guard, 0.60);
+        assert_eq!(
+            idx, 2,
+            "must keep user turn in evicted prefix instead of stepping back to handoff-only"
+        );
+        assert_valid_tool_split(&step_back_guard, idx);
+    }
+
+    #[test]
+    fn ledger_excludes_failed_edits_parses_colon_exit_codes_and_avoids_substring_backfill_bugs() {
+        let evicted = vec![
+            stored_assistant(
+                "",
+                vec![
+                    ("e-ok", "edit", r#"{"path":"src/real.rs","target":"a","replacement":"b"}"#),
+                    ("e-fail", "edit", r#"{"path":"src/real.rs","target":"x","replacement":"y"}"#),
+                    ("w-disallowed", "write", r#"{"path":"/etc/disallowed.txt","content":"nope"}"#),
+                    ("r-disallowed", "read", r#"{"path":"src/unreadable.rs"}"#),
+                    ("m-fail", "modify", r#"{"task":"Change A -> B"}"#),
+                    ("sh-fail", "shell", r#"{"command":"cargo test foo"}"#),
+                    ("sh-timeout", "shell", r#"{"command":"cargo test slow"}"#),
+                    ("sh-ok", "shell", r#"{"command":"cargo fmt --check"}"#),
+                ],
+            ),
+            stored_tool("e-ok", "edit", "updated src/real.rs", false),
+            stored_tool(
+                "e-fail",
+                "edit",
+                "Tool `edit` is not callable on the main thread",
+                true,
+            ),
+            stored_tool(
+                "w-disallowed",
+                "write",
+                "Tool `write` is not callable on the main thread",
+                true,
+            ),
+            stored_tool(
+                "r-disallowed",
+                "read",
+                "Tool `read` is not callable on the main thread",
+                true,
+            ),
+            stored_tool(
+                "m-fail",
+                "modify",
+                "success: false\nSummary: Tried patching +++ b/src/phantom.rs but failed -> abort\n\n[worker reported failure; 0 file changes were applied to the repository]",
+                false,
+            ),
+            stored_tool(
+                "sh-fail",
+                "shell",
+                "running 1 test\n[exit code: 1]",
+                false,
+            ),
+            stored_tool(
+                "sh-timeout",
+                "shell",
+                "still running\n[timed out after 30s; exit code: 124]",
+                true,
+            ),
+            stored_tool("sh-ok", "shell", "all formatted\n[exit code: 0]", false),
+        ];
+
+        // Retained mentions "data.rs" (substring of "a.rs") and reads "b.rs" (non-edit), plus
+        // has a genuine successful modify for "c.rs".
+        let retained = vec![
+            stored_user("Please check data.rs and b.rs"),
+            stored_assistant(
+                "",
+                vec![
+                    ("ret-r", "read", r#"{"path":"b.rs"}"#),
+                    ("ret-m", "modify", r#"{"task":"update c.rs"}"#),
+                ],
+            ),
+            stored_tool("ret-r", "read", "L1: fn b() {}", false),
+            stored_tool(
+                "ret-m",
+                "modify",
+                "success: true\nSummary: updated c.rs\n\nChanged files (1, +2 -1): c.rs (+2 -1)",
+                false,
+            ),
+        ];
+
+        let mut touched = BTreeSet::new();
+        touched.insert("src/real.rs".into());
+        touched.insert("a.rs".into());
+        touched.insert("b.rs".into());
+        touched.insert("c.rs".into());
+
+        let ledger = extract_removed_step_ledger(&evicted, &retained, &touched);
+        let mod_map: BTreeMap<&str, &str> = ledger
+            .modified_files
+            .iter()
+            .map(|e| (e.path.as_str(), e.op.as_str()))
+            .collect();
+
+        // Real successful edit is preserved and NOT overwritten by the subsequent failed edit.
+        assert_eq!(mod_map.get("src/real.rs"), Some(&"edit"));
+        // Disallowed/failed writes and failed modify Summary prose NEVER enter Modified files.
+        assert!(!mod_map.contains_key("/etc/disallowed.txt"));
+        assert!(!mod_map.contains_key("src/phantom.rs"));
+        // Disallowed read NEVER enters read_files.
+        assert!(!ledger.read_files.contains(&"src/unreadable.rs".to_owned()));
+
+        // Backfill: "a.rs" (substring in "data.rs") and "b.rs" (non-edit read) MUST be backfilled;
+        // "c.rs" (structured successful modify in retained) MUST NOT be duplicated in ledger.
+        assert_eq!(mod_map.get("a.rs"), Some(&"modified"));
+        assert_eq!(mod_map.get("b.rs"), Some(&"modified"));
+        assert!(!mod_map.contains_key("c.rs"));
+
+        // Failed edit/write/modify and `[exit code: N]` shell trailers recorded in commands.
+        assert!(ledger.commands.iter().any(|c| {
+            c.command == "cargo test foo" && c.status == "FAILED (exit 1)"
+        }));
+        assert!(ledger.commands.iter().any(|c| {
+            c.command == "cargo test slow" && c.status == "FAILED (exit 124)"
+        }));
+        assert!(ledger.commands.iter().any(|c| {
+            c.command == "cargo fmt --check" && c.status == "ok (exit 0)"
+        }));
+        assert!(ledger.commands.iter().any(|c| {
+            c.command == "write: /etc/disallowed.txt" && c.status.starts_with("FAILED:")
+        }));
+        assert!(ledger.commands.iter().any(|c| {
+            c.command == "modify: Change A -> B" && c.status.starts_with("FAILED:")
+        }));
+
+        // Multi-round carry-forward preserves commands containing " -> " in both command and status.
+        let handoff = format_compaction_handoff_with_ledger(
+            r#"{"goal":"g","completed_edits":[],"open_issues":[],"touched_files":[]}"#,
+            &touched,
+            Some(&ledger),
+        );
+        let round2 = extract_removed_step_ledger(&[stored_user(&handoff)], &[], &touched);
+        assert!(
+            round2.commands.iter().any(|c| {
+                c.command == "modify: Change A -> B" && c.status.starts_with("FAILED:")
+            }),
+            "expected failed command with ' -> ' to survive round 2 ingest: {:?}",
+            round2.commands
+        );
     }
 }

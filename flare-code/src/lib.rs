@@ -1421,27 +1421,6 @@ impl AgentSession {
         }
     }
 
-    /// Returns the fraction (`0.0..=0.85`) of recent transcript budget retained verbatim on
-    /// compaction (`0.0` performs full-history compaction).
-    pub fn compaction_keep_recent_ratio(&self) -> f64 {
-        clamp_compaction_keep_recent_ratio(self.config.compaction_keep_recent_ratio)
-    }
-
-    /// Updates the fraction of recent transcript budget retained verbatim on compaction.
-    pub fn set_compaction_keep_recent_ratio(&mut self, ratio: f64) {
-        self.config.compaction_keep_recent_ratio = clamp_compaction_keep_recent_ratio(ratio);
-    }
-
-    /// Returns the configured reasoning token cap for internal compaction summarization turns.
-    pub fn compaction_thinking_token_budget(&self) -> Option<u32> {
-        self.config.compaction_thinking_token_budget
-    }
-
-    /// Updates the reasoning token cap for internal compaction summarization turns.
-    pub fn set_compaction_thinking_token_budget(&mut self, budget: Option<u32>) {
-        self.config.compaction_thinking_token_budget = budget;
-    }
-
     /// Returns the reasoning effort requested for this session's turns, if any.
     pub fn reasoning_effort(&self) -> Option<&str> {
         self.config.reasoning_effort.as_deref()
@@ -3750,33 +3729,17 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         Ok(all_cards)
     }
 
-    async fn compact_if_needed<F>(
-        &mut self,
+    async fn execute_compaction_pass(
+        &self,
+        split_idx: usize,
         cancel_rx: &watch::Receiver<bool>,
-        on_event: &mut F,
-    ) -> Result<(), HarnessError>
-    where
-        F: FnMut(AgentEvent),
-    {
-        let max_len = self.capabilities.max_model_len as f64;
-        if max_len <= 0.0 || self.config.compaction_threshold <= 0.0 {
-            return Ok(());
-        }
-        let ratio = (self.last_prompt_tokens as f64) / max_len;
-        if ratio < self.config.compaction_threshold {
-            return Ok(());
-        }
-        let before_tokens = self.last_prompt_tokens;
-
-        let keep_ratio =
-            clamp_compaction_keep_recent_ratio(self.config.compaction_keep_recent_ratio);
-        let split_idx = split_compaction_transcript(&self.record.transcript_fallback, keep_ratio);
+    ) -> Result<CompactionPassOutcome, HarnessError> {
         let evicted = &self.record.transcript_fallback[..split_idx];
         let retained = &self.record.transcript_fallback[split_idx..];
         let is_partial = !evicted.is_empty() && !retained.is_empty();
 
-        // Extract deterministic evicted-step facts before summarizing so file edits, reads, and
-        // command failures cannot be lost if the language model omits them.
+        // Extract deterministic evicted-step facts before summarizing so verified file edits,
+        // reads, and command failures cannot be lost if the language model omits them.
         let ledger = extract_removed_step_ledger(evicted, retained, &self.touched_files);
         let mut effective_touched_files = self.touched_files.clone();
         for edit in &ledger.modified_files {
@@ -3796,57 +3759,64 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             )
         };
         let strict_tools_active = strict_tools_enabled(&self.capabilities);
-        let constraint = strict_tools_active
-            .then(|| build_compaction_answer_constraint(&effective_touched_files));
         let thinking_budget = clamp_compaction_thinking_budget(
             self.config.compaction_thinking_token_budget,
             self.capabilities.default_max_tokens,
         );
 
-        let (summary_parent_id, summary_delta_messages, base_overrides) = if is_partial {
-            let mut msgs = Vec::with_capacity(evicted.len() + 2);
-            msgs.push(text_message(
-                Role::System,
-                &Self::main_system_prompt_text(&self.config, &self.capabilities),
-            ));
-            for stored in evicted {
-                msgs.push(stored_to_proto_message(stored));
+        let build_turn_inputs = |budget: Option<u32>| {
+            let constraint = strict_tools_active
+                .then(|| build_compaction_answer_constraint(&effective_touched_files));
+            if is_partial {
+                let mut msgs = Vec::with_capacity(evicted.len() + 2);
+                msgs.push(text_message(
+                    Role::System,
+                    &Self::main_system_prompt_text(&self.config, &self.capabilities),
+                ));
+                for stored in evicted {
+                    msgs.push(stored_to_proto_message(stored));
+                }
+                msgs.push(text_message(Role::User, &compaction_prompt));
+                (
+                    String::new(),
+                    msgs,
+                    constraint,
+                    SingleTurnOverrides {
+                        tools: Self::session_tools(&self.capabilities),
+                        cache_salt: self.record.session_id.clone(),
+                        thinking_token_budget: budget,
+                        ephemeral_prefix_cache: true,
+                    },
+                )
+            } else {
+                (
+                    self.record.continuation_id.clone(),
+                    vec![text_message(Role::User, &compaction_prompt)],
+                    constraint,
+                    SingleTurnOverrides {
+                        tools: Vec::new(),
+                        cache_salt: String::new(),
+                        thinking_token_budget: budget,
+                        ephemeral_prefix_cache: true,
+                    },
+                )
             }
-            msgs.push(text_message(Role::User, &compaction_prompt));
-            (
-                String::new(),
-                msgs,
-                SingleTurnOverrides {
-                    tools: Self::session_tools(&self.capabilities),
-                    cache_salt: self.record.session_id.clone(),
-                    thinking_token_budget: thinking_budget,
-                    ephemeral_prefix_cache: true,
-                },
-            )
-        } else {
-            (
-                self.record.continuation_id.clone(),
-                vec![text_message(Role::User, &compaction_prompt)],
-                SingleTurnOverrides {
-                    tools: Vec::new(),
-                    cache_salt: String::new(),
-                    thinking_token_budget: thinking_budget,
-                    ephemeral_prefix_cache: true,
-                },
-            )
         };
+
+        let (summary_parent_id, summary_delta_messages, constraint, overrides) =
+            build_turn_inputs(thinking_budget);
 
         let outcome = match self
             .stream_single_turn(
                 &summary_parent_id,
-                summary_delta_messages.clone(),
+                summary_delta_messages,
                 strict_tools_active.then(|| allowed_tool_choice(&[], false)),
                 false,
-                constraint.clone(),
+                constraint,
                 None,
                 String::new(),
                 false,
-                base_overrides.clone(),
+                overrides,
                 cancel_rx,
                 None,
                 &mut |_| {},
@@ -3859,21 +3829,21 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 ref code,
                 ref message,
             }) if thinking_budget.is_some()
-                && code == "invalid_argument"
+                && matches!(code.as_str(), "invalid_argument" | "internal")
                 && message.contains("thinking_token_budget") =>
             {
-                let mut fallback_overrides = base_overrides;
-                fallback_overrides.thinking_token_budget = None;
+                let (retry_parent, retry_messages, retry_constraint, retry_overrides) =
+                    build_turn_inputs(None);
                 self.stream_single_turn(
-                    &summary_parent_id,
-                    summary_delta_messages,
+                    &retry_parent,
+                    retry_messages,
                     strict_tools_active.then(|| allowed_tool_choice(&[], false)),
                     false,
-                    constraint,
+                    retry_constraint,
                     None,
                     String::new(),
                     false,
-                    fallback_overrides,
+                    retry_overrides,
                     cancel_rx,
                     None,
                     &mut |_| {},
@@ -3885,7 +3855,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         };
 
         let SingleTurnOutcome::Completed(done) = outcome else {
-            return Ok(());
+            return Ok(CompactionPassOutcome::Cancelled);
         };
         let handoff = format_compaction_handoff_with_ledger(
             &done.text,
@@ -3893,21 +3863,26 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             (!ledger.is_empty()).then_some(&ledger),
         );
         if !done.continuation_id.is_empty() {
-            let _ = self.client.delete_continuation(done.continuation_id).await;
+            let _ = self
+                .client
+                .delete_continuation_evicting(
+                    done.continuation_id,
+                    self.record.continuation_id.clone(),
+                )
+                .await;
         }
 
-        let retained_owned: Vec<StoredMessage> = retained.to_vec();
-        let mut fresh_messages = Vec::with_capacity(2 + retained_owned.len());
+        let mut fresh_messages = Vec::with_capacity(2 + retained.len());
         fresh_messages.push(text_message(
             Role::System,
             &Self::main_system_prompt_text(&self.config, &self.capabilities),
         ));
         fresh_messages.push(text_message(Role::User, &handoff));
-        for stored in &retained_owned {
+        for stored in retained {
             fresh_messages.push(stored_to_proto_message(stored));
         }
 
-        let fresh = self
+        let fresh = match self
             .client
             .create_continuation(CreateContinuationRequest {
                 messages: fresh_messages,
@@ -3917,8 +3892,102 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 prefill: true,
                 reasoning_effort: self.config.reasoning_effort.clone(),
             })
-            .await?;
+            .await
+        {
+            Ok(fresh) => fresh,
+            Err(ClientError::Grpc(status))
+                if is_partial && status.code() == tonic::Code::InvalidArgument =>
+            {
+                return Ok(CompactionPassOutcome::ContextExceeded(
+                    HarnessError::Client(ClientError::Grpc(status)),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
 
+        Ok(CompactionPassOutcome::Created { handoff, fresh })
+    }
+
+    async fn compact_if_needed<F>(
+        &mut self,
+        cancel_rx: &watch::Receiver<bool>,
+        on_event: &mut F,
+    ) -> Result<(), HarnessError>
+    where
+        F: FnMut(AgentEvent),
+    {
+        let max_len = self.capabilities.max_model_len as f64;
+        if max_len <= 0.0 || self.config.compaction_threshold <= 0.0 {
+            return Ok(());
+        }
+        let ratio = (self.last_prompt_tokens as f64) / max_len;
+        if ratio < self.config.compaction_threshold {
+            return Ok(());
+        }
+        let before_tokens = self.last_prompt_tokens;
+
+        let initial_split_idx = split_compaction_transcript(
+            &self.record.transcript_fallback,
+            self.config.compaction_keep_recent_ratio,
+        );
+        let initial_is_partial =
+            initial_split_idx > 0 && initial_split_idx < self.record.transcript_fallback.len();
+
+        let (split_idx, handoff, fresh) = if initial_is_partial {
+            match self
+                .execute_compaction_pass(initial_split_idx, cancel_rx)
+                .await?
+            {
+                CompactionPassOutcome::Cancelled => return Ok(()),
+                CompactionPassOutcome::Created { handoff, fresh }
+                    if fresh.consumed_tokens < before_tokens
+                        && (fresh.consumed_tokens as f64) / max_len
+                            < self.config.compaction_threshold =>
+                {
+                    (initial_split_idx, handoff, fresh)
+                }
+                CompactionPassOutcome::Created { fresh, .. } => {
+                    // Partial compaction did not reclaim enough headroom below
+                    // `compaction_threshold` (or grew the continuation); evict the discarded
+                    // partial continuation and fall back to full-history compaction.
+                    let _ = self
+                        .client
+                        .delete_continuation_evicting(
+                            fresh.continuation_id,
+                            self.record.continuation_id.clone(),
+                        )
+                        .await;
+                    let full_split = self.record.transcript_fallback.len();
+                    match self.execute_compaction_pass(full_split, cancel_rx).await? {
+                        CompactionPassOutcome::Cancelled => return Ok(()),
+                        CompactionPassOutcome::Created { handoff, fresh } => {
+                            (full_split, handoff, fresh)
+                        }
+                        CompactionPassOutcome::ContextExceeded(err) => return Err(err),
+                    }
+                }
+                CompactionPassOutcome::ContextExceeded(_) => {
+                    let full_split = self.record.transcript_fallback.len();
+                    match self.execute_compaction_pass(full_split, cancel_rx).await? {
+                        CompactionPassOutcome::Cancelled => return Ok(()),
+                        CompactionPassOutcome::Created { handoff, fresh } => {
+                            (full_split, handoff, fresh)
+                        }
+                        CompactionPassOutcome::ContextExceeded(err) => return Err(err),
+                    }
+                }
+            }
+        } else {
+            let full_split = self.record.transcript_fallback.len();
+            match self.execute_compaction_pass(full_split, cancel_rx).await? {
+                CompactionPassOutcome::Cancelled => return Ok(()),
+                CompactionPassOutcome::Created { handoff, fresh } => (full_split, handoff, fresh),
+                CompactionPassOutcome::ContextExceeded(err) => return Err(err),
+            }
+        };
+
+        let retained_owned: Vec<StoredMessage> =
+            self.record.transcript_fallback[split_idx..].to_vec();
         self.record.continuation_id = fresh.continuation_id;
         self.record.model_id = self.capabilities.model_id.clone();
         self.record.prefix_fingerprint = Some(Self::prefix_fingerprint(
@@ -4203,12 +4272,21 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct SingleTurnOverrides {
     tools: Vec<ToolDefinition>,
     cache_salt: String,
     thinking_token_budget: Option<u32>,
     ephemeral_prefix_cache: bool,
+}
+
+enum CompactionPassOutcome {
+    Cancelled,
+    Created {
+        handoff: String,
+        fresh: proto::ContinuationInfo,
+    },
+    ContextExceeded(HarnessError),
 }
 
 struct SingleTurnCompleted {

@@ -10390,7 +10390,7 @@ async fn partial_compaction_retains_recent_tail_summarizes_evicted_prefix_only_a
         next_id: AtomicUsize,
         created_requests: Vec<CreateContinuationRequest>,
         compaction_starts: Vec<StartTurn>,
-        deleted_ids: Vec<String>,
+        deleted_requests: Vec<DeleteContinuationRequest>,
         trunk_turn_count: usize,
     }
     struct MockSvc(Arc<Mutex<State>>);
@@ -10403,7 +10403,7 @@ async fn partial_compaction_retains_recent_tail_summarizes_evicted_prefix_only_a
         ) -> Result<Response<CapabilitiesResponse>, Status> {
             Ok(Response::new(CapabilitiesResponse {
                 model_id: "mock-reasoning-model".into(),
-                max_model_len: 1000,
+                max_model_len: 4000,
                 default_max_tokens: 512,
                 max_concurrency: 4,
                 strict_tools: true,
@@ -10446,8 +10446,8 @@ async fn partial_compaction_retains_recent_tail_summarizes_evicted_prefix_only_a
             self.0
                 .lock()
                 .unwrap()
-                .deleted_ids
-                .push(req.into_inner().continuation_id);
+                .deleted_requests
+                .push(req.into_inner());
             Ok(Response::new(DeleteContinuationResponse {
                 deleted: true,
                 ..Default::default()
@@ -10637,12 +10637,12 @@ async fn partial_compaction_retains_recent_tail_summarizes_evicted_prefix_only_a
                             450,
                         );
                     } else if delta.contains("Turn 6:") {
-                        // Cross 85% threshold (900 / 1000) to trigger partial compaction.
+                        // Cross 85% threshold (3600 / 4000) to trigger partial compaction.
                         send_text_turn(
                             &tx,
                             &cont_id,
                             &format!("RECENT_TAIL_MARKER_TURN6 {pad}"),
-                            900,
+                            3600,
                         );
                     } else {
                         send_text_turn(
@@ -10694,13 +10694,29 @@ async fn partial_compaction_retains_recent_tail_summarizes_evicted_prefix_only_a
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AgentEvent::ContextCompacted { before_tokens: 900, .. })),
-        "expected ContextCompacted event at 900/1000: {events:?}"
+            .any(|e| matches!(e, AgentEvent::ContextCompacted { before_tokens: 3600, .. })),
+        "expected ContextCompacted event at 3600/4000: {events:?}"
     );
 
     let st = state.lock().unwrap();
     assert_eq!(st.compaction_starts.len(), 1);
     let comp_start = &st.compaction_starts[0];
+    // Ephemeral compaction continuation must be torn down with eager prefix-cache eviction anchored
+    // at the pre-compaction trunk continuation so `[System]` stays warm while dead suffix blocks
+    // are freed immediately.
+    let compact_del = st
+        .deleted_requests
+        .iter()
+        .find(|d| d.continuation_id == "compact-tmp")
+        .expect("expected ephemeral compaction continuation deletion");
+    assert!(
+        compact_del.evict_prefix_cache,
+        "compaction summary deletion must set evict_prefix_cache=true"
+    );
+    assert!(
+        !compact_del.evict_stop_continuation_id.is_empty(),
+        "compaction summary eviction must anchor stop_continuation_id at the pre-compaction trunk"
+    );
     // Partial compaction summarizes ONLY the evicted prefix (no parent_continuation_id,
     // session tools + cache_salt preserved for prefix cache reuse, ephemeral_prefix_cache=true).
     assert!(
@@ -10781,6 +10797,7 @@ async fn compaction_keep_recent_ratio_zero_restores_full_wipe_and_retries_withou
     struct State {
         next_id: AtomicUsize,
         created_requests: Vec<CreateContinuationRequest>,
+        deleted_requests: Vec<DeleteContinuationRequest>,
         compaction_budgets_seen: Vec<Option<u32>>,
         compaction_parents_seen: Vec<String>,
         trunk_turns: usize,
@@ -10826,8 +10843,13 @@ async fn compaction_keep_recent_ratio_zero_restores_full_wipe_and_retries_withou
 
         async fn delete_continuation(
             &self,
-            _: Request<DeleteContinuationRequest>,
+            req: Request<DeleteContinuationRequest>,
         ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            self.0
+                .lock()
+                .unwrap()
+                .deleted_requests
+                .push(req.into_inner());
             Ok(Response::new(DeleteContinuationResponse {
                 deleted: true,
                 ..Default::default()
@@ -10872,12 +10894,14 @@ async fn compaction_keep_recent_ratio_zero_restores_full_wipe_and_retries_withou
                             st.compaction_budgets_seen.len()
                         };
                         if attempt == 1 && start.thinking_token_budget.is_some() {
-                            // Simulate a non-reasoning model rejecting thinking_token_budget.
+                            // Simulate Helios gRPC emitting code "internal" for models whose
+                            // reasoning format lacks a single-token close (e.g. XtmlThink /
+                            // RecipientHeaders).
                             let _ = tx.try_send(Ok(SessionServerEvent {
                                 sequence: 1,
                                 event: Some(session_server_event::Event::Error(
                                     crate::proto::SessionError {
-                                        code: "invalid_argument".into(),
+                                        code: "internal".into(),
                                         message: "thinking_token_budget is not supported by this model's reasoning format".into(),
                                     },
                                 )),
@@ -10930,7 +10954,6 @@ async fn compaction_keep_recent_ratio_zero_restores_full_wipe_and_retries_withou
     cfg.compaction_keep_recent_ratio = 0.0;
 
     let mut session = AgentSession::connect_with_client(cfg, client).await.unwrap();
-    assert_eq!(session.compaction_keep_recent_ratio(), 0.0);
     let (_cancel_tx, cancel_rx) = watch::channel(false);
 
     let mut compacted = false;
@@ -10961,6 +10984,13 @@ async fn compaction_keep_recent_ratio_zero_restores_full_wipe_and_retries_withou
     let fresh = st.created_requests.last().unwrap();
     assert_eq!(fresh.messages.len(), 2);
     assert_eq!(session.session_record().transcript_fallback.len(), 1);
+    let compact_del = st
+        .deleted_requests
+        .iter()
+        .find(|d| d.continuation_id == "compact-ok")
+        .expect("expected compaction summary continuation deletion");
+    assert!(compact_del.evict_prefix_cache);
+    assert!(!compact_del.evict_stop_continuation_id.is_empty());
 
     drop(st);
     server_task.abort();
@@ -10977,6 +11007,7 @@ async fn multi_turn_18_turn_compaction_stress_test_verifies_tail_recall_zero_orp
     struct State {
         next_id: AtomicUsize,
         created_requests: Vec<CreateContinuationRequest>,
+        deleted_requests: Vec<DeleteContinuationRequest>,
         compaction_starts: Vec<StartTurn>,
         current_prompt_tokens: u64,
     }
@@ -10990,7 +11021,7 @@ async fn multi_turn_18_turn_compaction_stress_test_verifies_tail_recall_zero_orp
         ) -> Result<Response<CapabilitiesResponse>, Status> {
             Ok(Response::new(CapabilitiesResponse {
                 model_id: "mock-stress-model".into(),
-                max_model_len: 4000,
+                max_model_len: 4800,
                 default_max_tokens: 1024,
                 max_concurrency: 4,
                 strict_tools: true,
@@ -11027,8 +11058,13 @@ async fn multi_turn_18_turn_compaction_stress_test_verifies_tail_recall_zero_orp
 
         async fn delete_continuation(
             &self,
-            _: Request<DeleteContinuationRequest>,
+            req: Request<DeleteContinuationRequest>,
         ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            self.0
+                .lock()
+                .unwrap()
+                .deleted_requests
+                .push(req.into_inner());
             Ok(Response::new(DeleteContinuationResponse {
                 deleted: true,
                 ..Default::default()
@@ -11284,6 +11320,18 @@ async fn multi_turn_18_turn_compaction_stress_test_verifies_tail_recall_zero_orp
 
     let st = state.lock().unwrap();
     assert_eq!(st.compaction_starts.len(), compaction_events.len());
+    let compact_evictions: Vec<&DeleteContinuationRequest> = st
+        .deleted_requests
+        .iter()
+        .filter(|d| d.continuation_id == "compact-stress")
+        .collect();
+    assert_eq!(compact_evictions.len(), compaction_events.len());
+    assert!(
+        compact_evictions
+            .iter()
+            .all(|d| d.evict_prefix_cache && !d.evict_stop_continuation_id.is_empty()),
+        "every compaction round must tear down its summary continuation with evict_prefix_cache=true"
+    );
     for (idx, start) in st.compaction_starts.iter().enumerate() {
         assert!(
             start.parent_continuation_id.is_empty(),
@@ -11384,5 +11432,218 @@ async fn multi_turn_18_turn_compaction_stress_test_verifies_tail_recall_zero_orp
     );
 
     drop(st);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn partial_compaction_falls_back_to_full_wipe_when_tail_exceeds_headroom_and_clears_checkpoints()
+{
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        created_requests: Vec<CreateContinuationRequest>,
+        deleted_requests: Vec<DeleteContinuationRequest>,
+        compaction_parents: Vec<String>,
+        trunk_turns: usize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-headroom-fallback".into(),
+                max_model_len: 1000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: false,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let r = req.into_inner();
+            let msg_count = r.messages.len();
+            let mut st = self.0.lock().unwrap();
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            st.created_requests.push(r);
+            // Simulate partial continuation (`messages.len() > 2`) failing to drop below the
+            // 0.85 threshold (880 >= 850), while full-wipe (`messages.len() == 2`) reclaims to
+            // 180 tokens.
+            let tokens = if seq == 0 {
+                80
+            } else if msg_count > 2 {
+                880
+            } else {
+                180
+            };
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", tokens)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                120,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            self.0
+                .lock()
+                .unwrap()
+                .deleted_requests
+                .push(req.into_inner());
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    if delta.contains("Summarize our session so far") {
+                        let seq = {
+                            let mut st = state.lock().unwrap();
+                            st.compaction_parents
+                                .push(start.parent_continuation_id.clone());
+                            st.next_id.fetch_add(1, AtomicOrdering::Relaxed)
+                        };
+                        send_text_turn(
+                            &tx,
+                            &format!("compact-{seq}"),
+                            &json!({
+                                "goal": "Summary",
+                                "completed_edits": [],
+                                "open_issues": [],
+                                "touched_files": []
+                            })
+                            .to_string(),
+                            500,
+                        );
+                        continue;
+                    }
+
+                    let turn_num = {
+                        let mut st = state.lock().unwrap();
+                        st.trunk_turns += 1;
+                        st.trunk_turns
+                    };
+                    let tokens = if turn_num == 4 { 900 } else { 200 * turn_num as u64 };
+                    send_text_turn(
+                        &tx,
+                        &format!("t-{turn_num}"),
+                        &format!("Reply {turn_num} {}", "r".repeat(300)),
+                        tokens,
+                    );
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client).await.unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let mut compacted = Vec::new();
+    for t in 1..=4 {
+        session
+            .run_turn(
+                &format!("Turn {t} {}", "p".repeat(300)),
+                AnswerFormat::None,
+                cancel_rx.clone(),
+                |ev| {
+                    if let AgentEvent::ContextCompacted {
+                        before_tokens,
+                        after_tokens,
+                    } = ev
+                    {
+                        compacted.push((before_tokens, after_tokens));
+                    }
+                },
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Partial attempt returned 880 (>= 850 threshold) -> evicted and fell back to full wipe (180).
+    assert_eq!(compacted, vec![(900, 180)]);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.compaction_parents.len(), 2);
+        assert!(st.compaction_parents[0].is_empty(), "first pass was partial");
+        assert!(
+            !st.compaction_parents[1].is_empty(),
+            "second pass fell back to full-history compaction"
+        );
+        // The discarded partial continuation must have been evicted via delete_continuation_evicting.
+        assert!(
+            st.deleted_requests
+                .iter()
+                .any(|d| d.continuation_id.starts_with("c-") && d.evict_prefix_cache),
+            "discarded partial continuation must be evicted: {:?}",
+            st.deleted_requests
+        );
+    }
+
+    // Pre-compaction checkpoints reference the discarded transcript layout and are cleared on
+    // compaction so subsequent `/rewind` returns `NoCheckpoints`.
+    assert!(session.session_record().checkpoints.is_empty());
+    assert!(matches!(
+        session.rewind(None).await,
+        Err(HarnessError::NoCheckpoints)
+    ));
+
     server_task.abort();
 }
