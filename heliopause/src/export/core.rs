@@ -4433,11 +4433,15 @@ mod payload_export_tests {
             (true, wire::engram_table::Encoding::Bf16),
             (false, wire::engram_table::Encoding::Fp8E4m3Global),
             (true, wire::engram_table::Encoding::Fp8E4m3Global),
+            (false, wire::engram_table::Encoding::Exl3Ngram4bit),
+            (true, wire::engram_table::Encoding::Exl3Ngram4bit),
         ];
         for (partitioned, encoding) in cases {
             let single_plane = matches!(
                 encoding,
-                wire::engram_table::Encoding::Bf16 | wire::engram_table::Encoding::Fp8E4m3Global
+                wire::engram_table::Encoding::Bf16
+                    | wire::engram_table::Encoding::Fp8E4m3Global
+                    | wire::engram_table::Encoding::Exl3Ngram4bit
             );
             let directory = tempfile::tempdir()?;
             let stages = directory.path().join("stages");
@@ -4498,6 +4502,27 @@ mod payload_export_tests {
                         ..Default::default()
                     },
                     &[("weights", 16)],
+                ),
+                wire::engram_table::Encoding::Exl3Ngram4bit => (
+                    wire::EngramTable {
+                        layer: 0,
+                        rows: world as u64,
+                        embedding_width: 160,
+                        scale_block: 0,
+                        hash: Some(wire::EngramHash {
+                            method: wire::engram_hash::Method::Identity as i32,
+                            ..Default::default()
+                        }),
+                        weight_buffer: "weights".into(),
+                        scale_buffer: String::new(),
+                        hash_buffer: "hashes".into(),
+                        request_buffer: "requests".into(),
+                        ready_event: "ready".into(),
+                        encoding: encoding as i32,
+                        global_scale: 0.0,
+                        ..Default::default()
+                    },
+                    &[("weights", 82)],
                 ),
                 _ => (
                     wire::EngramTable {

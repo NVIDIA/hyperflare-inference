@@ -175,6 +175,11 @@ pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u6
         wire::engram_table::Encoding::Fp8E4m3Global if embedding_width > 0 => {
             Ok((u64::from(embedding_width), None))
         }
+        wire::engram_table::Encoding::Exl3Ngram4bit
+            if embedding_width > 0 && embedding_width % 4 == 0 =>
+        {
+            Ok((2 + u64::from(embedding_width / 2), None))
+        }
         _ => Err(invalid("invalid n-gram encoding or embedding width")),
     }
 }
@@ -245,6 +250,14 @@ pub(super) fn decode_with_locations(
                     && table.global_scale > 0.0 =>
             {
                 single_plane_geometry(table.embedding_width, 1, "FP8 global")?
+            }
+            wire::engram_table::Encoding::Exl3Ngram4bit
+                if table.embedding_width > 0
+                    && table.embedding_width % 4 == 0
+                    && table.global_scale.to_bits() == 0 =>
+            {
+                let width = table.embedding_width;
+                (width, 0, (2 + width / 2) as usize, None)
             }
             _ => return Err(invalid("invalid n-gram encoding or global scale")),
         };
@@ -1348,6 +1361,114 @@ mod tests {
 
         for bad_scale in [0.0f32, -0.5, f32::NAN, f32::INFINITY] {
             let (bad_cat, bad_core) = make(bad_scale, 128, false);
+            assert!(
+                decode(bad_cat, &archive, &[bad_core], 0, 1).is_err(),
+                "expected rejection for global_scale={bad_scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn exl3_ngram_4bit_single_plane_tables_decode_shared_and_partitioned() {
+        let archive = StubFiles::new();
+        let make = |global_scale: f32, width: u32, partitioned: bool| {
+            let (mut catalog, mut core) = decode_fixture(
+                if partitioned { 2 } else { 1 },
+                16,
+                partitioned,
+                true,
+            );
+            let total_rows = catalog.tables[0].rows;
+            let tokens = 128u64;
+            let heads = 16u64;
+            let row_bytes = 2 + u64::from(width / 2);
+            catalog.token_map.clear();
+            catalog.pad_token_id = 0;
+            catalog.compressed_vocabulary = 256;
+            let table = &mut catalog.tables[0];
+            table.encoding = wire::engram_table::Encoding::Exl3Ngram4bit as i32;
+            table.embedding_width = width;
+            table.scale_block = 0;
+            table.global_scale = global_scale;
+            table.scale_buffer.clear();
+            table.scales = None;
+            table.hash = Some(wire::EngramHash {
+                method: wire::engram_hash::Method::EosXorModulo as i32,
+                orders: (2..=3u32).flat_map(|n| [n; 8]).collect(),
+                multipliers: vec![1, 3, 5],
+                primes: vec![3; 16],
+                offsets: vec![0; 16],
+            });
+            if partitioned {
+                let half = total_rows / 2;
+                table.weights = None;
+                table.shards = vec![
+                    wire::EngramTableShard {
+                        rank: 0,
+                        first_row: 0,
+                        rows: half,
+                        weights: Some(wire::Span {
+                            offset: 0,
+                            nbytes: half * row_bytes,
+                            ..Default::default()
+                        }),
+                        scales: None,
+                    },
+                    wire::EngramTableShard {
+                        rank: 1,
+                        first_row: half,
+                        rows: total_rows - half,
+                        weights: Some(wire::Span {
+                            offset: half * row_bytes,
+                            nbytes: (total_rows - half) * row_bytes,
+                            ..Default::default()
+                        }),
+                        scales: None,
+                    },
+                ];
+            } else {
+                table.weights = Some(wire::Span {
+                    offset: 0,
+                    nbytes: total_rows * row_bytes,
+                    ..Default::default()
+                });
+            }
+            let buffers = &mut core.execution.as_mut().unwrap().buffers;
+            buffers.retain(|b| b.name != "engram_1_scales");
+            let w = buffers.iter_mut().find(|b| b.name == "engram_1_weights").unwrap();
+            w.shape = vec![tokens * heads, row_bytes];
+            w.strides = vec![row_bytes, 1];
+            w.nbytes = tokens * heads * row_bytes;
+            (catalog, core)
+        };
+
+        assert_eq!(
+            table_row_bytes(wire::engram_table::Encoding::Exl3Ngram4bit as i32, 160).unwrap(),
+            (82, None)
+        );
+        assert!(
+            table_row_bytes(wire::engram_table::Encoding::Exl3Ngram4bit as i32, 158).is_err()
+        );
+
+        let (catalog, core) = make(0.0, 160, false);
+        let decoded = decode(catalog, &archive, &[core], 0, 1).unwrap();
+        assert_eq!(decoded.tables[0].planes.weights.row_bytes, 82);
+        assert!(decoded.tables[0].planes.scales.is_none());
+
+        let (pcat, pcore) = make(0.0, 160, true);
+        let pdec = decode(pcat, &archive, &[pcore], 1, 2).unwrap();
+        assert_eq!(pdec.tables[0].planes.weights.row_bytes, 82);
+        assert!(pdec.tables[0].planes.scales.is_none());
+
+        for bad_width in [0u32, 158] {
+            let (bad_cat, bad_core) = make(0.0, bad_width, false);
+            assert!(
+                decode(bad_cat, &archive, &[bad_core], 0, 1).is_err(),
+                "expected rejection for bad_width={bad_width}"
+            );
+        }
+        for bad_scale in [0.5f32, -0.5, f32::NAN, f32::INFINITY, -0.0] {
+            let (bad_cat, bad_core) = make(bad_scale, 160, false);
             assert!(
                 decode(bad_cat, &archive, &[bad_core], 0, 1).is_err(),
                 "expected rejection for global_scale={bad_scale}"
