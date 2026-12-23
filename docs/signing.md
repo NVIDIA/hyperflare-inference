@@ -32,6 +32,45 @@ its model card front matter; export records the license name and link, Flare
 displays both before acceptance, and entering the exact namespace agrees to
 those terms.
 
+## Make a core discoverable on Hugging Face
+
+Add the following lowercase tags to the YAML front matter of the repository's
+`README.md` on `main`. Merge them into any existing
+[`tags` list](https://huggingface.co/docs/hub/model-cards#can-i-add-custom-tags-to-my-model)
+and preserve the license and other checkpoint metadata.
+
+```yaml
+---
+tags:
+  - hyperflare
+  - hyperflare-runtime-core
+---
+```
+
+The CLI and Windows app search for each tag independently. Any one of
+`hyperflare-runtime-core`, `hyperflare-runtime-package`, `flare-runtime-core`
+or `flare-runtime-package` identifies a prepared core for discovery, regardless
+of the repository name. Include `flare` and `flare-runtime-core` as well to
+reach clients that only search under the Flare name.
+
+The broader `hyperflare` or `flare` tag is sufficient when `main` contains a
+root `publisher.json`. Flare also accepts either broad tag when the repository
+name contains `-hyperflare` or `-flare` (ignoring case), the repository lists
+`model.safetensors` and a `.safetensors` file under `deployments/`, or the
+Hub reports one of the four runtime tags as the model type.
+
+For a repository that also distributes a checkpoint, keep the checkpoint and
+its original `config.json` on `main`. Publish signed cores on the
+[GPU platform revisions](cli-design.md#downloading-published-cores), such as
+`gb10` and `gb202`. Include `publisher.json` at the root of each core revision
+to allow interactive key import. Tags affect discovery only. The verification
+key on the official source's `main` branch still governs publisher identity.
+
+Check the listing with `flare models search ORG/NAME --platform gb10 --all`,
+substituting the repository ID and target platform. The
+[search results](cli-design.md#searching-for-published-cores) include the
+reason when Flare cannot identify a single-GPU build.
+
 ## Create and rotate a key
 
 Run key creation in an interactive terminal:

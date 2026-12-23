@@ -86,7 +86,7 @@ pub enum Command {
         #[command(subcommand)]
         command: TrustCommand,
     },
-    /// List, inspect, and manage locally prepared models.
+    /// Search Hugging Face for prepared cores and manage local models.
     Models(CacheArgs),
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
@@ -145,6 +145,14 @@ pub struct CacheArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CacheCommand {
+    /// Search Hugging Face for published Flare cores.
+    ///
+    /// Search up to 50 matching repositories ranked by downloads. By default,
+    /// show those listing a single-GPU build for the detected platform. If
+    /// detection cannot select one platform, show all matches. Hub metadata
+    /// cannot establish publisher trust or memory fit.
+    #[command(visible_alias = "discover")]
+    Search(ModelSearch),
     /// List local models, versions, and storage usage.
     List(CacheList),
     /// Show details for a local model, version, or core.
@@ -159,6 +167,26 @@ pub enum CacheCommand {
     Remove(CacheRemove),
     /// Free unused model storage.
     Gc(CacheGc),
+}
+
+#[derive(Debug, Args)]
+pub struct ModelSearch {
+    /// Match part of the repository ID, ignoring case. Omit to browse popular cores.
+    pub query: Option<String>,
+
+    /// Check builds for this GPU platform without probing local GPUs.
+    #[arg(long, ignore_case = true,
+        value_parser = PossibleValuesParser::new(flare_helios::core::naming::PLATFORMS)
+            .map(|value| value.to_ascii_lowercase()))]
+    pub platform: Option<String>,
+
+    /// Include repositories with unknown or unavailable single-GPU builds.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Print search results as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1951,6 +1979,39 @@ mod tests {
         assert!(!default_run.bypass_performance_check);
         let bypassed = run(&["flare", "run", "model.safetensors", "--bypass-performance-check"]);
         assert!(bypassed.bypass_performance_check);
+    }
+
+    #[test]
+    fn model_search_accepts_browsing_and_validates_the_target_platform() {
+        let parse = |args: &[&str]| {
+            let Command::Models(models) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected models");
+            };
+            let CacheCommand::Search(search) = models.command else {
+                panic!("expected search");
+            };
+            search
+        };
+        let browse = parse(&["flare", "models", "search"]);
+        assert!(browse.query.is_none() && browse.platform.is_none());
+        assert!(!browse.all && !browse.json);
+
+        let search = parse(&[
+            "flare",
+            "models",
+            "discover",
+            "Qwen",
+            "--platform",
+            "GB10",
+            "--all",
+            "--json",
+        ]);
+        assert_eq!(search.query.as_deref(), Some("Qwen"));
+        assert_eq!(search.platform.as_deref(), Some("gb10"));
+        assert!(search.all && search.json);
+        assert!(
+            Cli::try_parse_from(["flare", "models", "search", "--platform", "gb10-tp1"]).is_err()
+        );
     }
 
     #[test]

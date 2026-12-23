@@ -90,6 +90,14 @@ fn help_exits_successfully_before_accessing_files() {
         vec!["download", "--help"],
         vec!["download", "-h"],
         vec!["help", "download"],
+        vec!["models", "search", "--help"],
+        vec![
+            "models",
+            "discover",
+            "--config",
+            "/nonexistent/config.toml",
+            "--help",
+        ],
         vec![
             "download",
             "owner/model",

@@ -76,8 +76,9 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   configuration loader, stores interactive TUI preferences in
   `~/.config/flare-code/config.toml`, and persists per-repository session
   transcripts in `~/.local/share/flare-code/sessions/`.
-- Trust & model cache: `trust revoke`, `models` (`list`, `inspect`, `download`
-  aliasing `flare download`, `downloads`, `select`, `remove`, `gc`);
+- Use `trust revoke` to manage publisher trust. The `models` commands are
+  `search` (alias `discover`), `list`, `inspect`, `download` (alias for
+  `flare download`), `downloads`, `select`, `remove`, and `gc`.
   `--core-cache` accepts aliases `--model-cache` and `--package-cache`.
 - Multi-host (Unix only; Windows rejects them): `agent` (`install`, `pair`,
   `reset`; `--no-mdns` suppresses `_flare-agent._tcp.local.` broadcast), `orbit`
@@ -498,6 +499,44 @@ hosts running with a nonzero embedding row cache, startup also warns on stderr
 when `/proc/self/status` reports `VmSwap >= 1 MiB` after catalog load finishes.
 TP ranks agree on a shared backable capacity. Runtime memory flags are absent
 from `ignition export` and `debug-serve`.
+
+### Searching for published cores
+
+```sh
+flare models search
+flare models search qwen --platform gb10
+flare models search qwen --all --json
+```
+
+`flare models search [QUERY]` (alias `flare models discover`) searches the
+public Hugging Face catalog used by the Windows app. The catalog searches
+repository names for `flare` and `hyperflare` and queries each
+[model card tag](signing.md#make-a-core-discoverable-on-hugging-face)
+separately. Each search returns up to 500 repositories. Flare combines
+successful searches, removes duplicates and matches the query against any
+part of the repository ID, ignoring case. It keeps up to 50 matches ranked
+by downloads before filtering by GPU. Use `flare models list` for the local
+cache.
+
+By default, search uses the same GPU platform detection as `flare download`.
+Use `--platform gb10` to choose a target without probing the host. With a
+target, search shows repositories that list a single-GPU deployment on the
+platform revision or its `-tp1` fallback. Use `--all` to include other
+matches with the reason each build was excluded. If detection cannot select
+one platform, search shows all matches without a GPU filter.
+
+`--json` reports the target `platform` (null without a target), whether
+`single_gpu_only` is active, the number of matches `hidden` by the filter,
+and a `models` array. Each entry gives the repository `id`, its
+`published_build` status (`single_gpu`, `unavailable`, or `unknown`) and
+`reason`. A different platform's `revision` may supply display metadata.
+When the Hub reports an update time for the displayed revision, the terminal
+shows its UTC date as `Hub updated YYYY-MM-DD`. JSON preserves the full
+timestamp in `revision_updated_at` or an empty string if unavailable.
+`revision_bytes` sums the sizes of all files on that revision when available.
+Search reads unverified metadata only. It neither downloads core payloads
+nor grants publisher trust. Use [`flare plan`](#serving-plans) to estimate
+memory needs after downloading a core.
 
 ### Downloading published cores
 

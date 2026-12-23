@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Prepared-model cache commands: list, inspect, select, remove, and gc.
+//! Discover published cores and manage locally prepared models.
+
+mod search;
 
 use std::{
     collections::BTreeMap,
@@ -28,6 +30,7 @@ pub fn run(args: CacheArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
     let root = || -> Result<Root, Box<dyn std::error::Error>> { Ok(Root::open(model_root()?)?) };
     match args.command {
+        CacheCommand::Search(options) => search::run(options, args.plain),
         CacheCommand::List(list) => list_entries(&root()?, list, args.plain),
         CacheCommand::Inspect(mut inspect) => {
             inspect.plain |= args.plain;

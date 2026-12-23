@@ -61,6 +61,9 @@ revocation, and first-use consent follow [production signing](../docs/signing.md
 and [downloading published cores](../docs/cli-design.md#downloading-published-cores)
 (profiles stored in `desktop-state.json` remain readable).
 
+Discover uses the same [Hugging Face model card tags](../docs/signing.md#make-a-core-discoverable-on-hugging-face)
+as `flare models search`.
+
 **For this PC** defaults on in Discover and off in On this PC. Each tab keeps
 its own selection while the app is open. Discover checks the selected GPU's
 platform revision and the same `-tp1` fallback and primary-file rules used by

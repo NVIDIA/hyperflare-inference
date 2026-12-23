@@ -40,7 +40,10 @@ multi-host serving groups.
 Manage remembered publisher trust.
 .TP
 .B models
-List, inspect, and manage locally prepared models.
+Search Hugging Face for prepared cores and manage local models.
+Use \fBflare models search\fR [\fIQUERY\fR] to find single-GPU builds for
+the detected platform, or specify \fB\-\-platform\fR \fINAME\fR.
+Use \fB\-\-all\fR to include repositories with unknown or unavailable builds.
 .TP
 .B parallax
 Monitor live expert-movement and persistent-worker telemetry from a serving

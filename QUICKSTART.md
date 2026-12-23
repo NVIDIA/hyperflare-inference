@@ -44,6 +44,12 @@ them with your core and hosts. If you need to create a core, follow
 
 ## Single machine
 
+Run `flare models search` to browse published cores or `flare models search qwen`
+to match part of a Hugging Face repository ID. When Flare detects a GPU
+platform, it shows repositories listing a single-GPU build for that platform.
+Use `--all` to include repositories that list only multi-GPU builds or have
+incomplete metadata. See [searching for published cores](docs/cli-design.md#searching-for-published-cores).
+
 Run a core published on Hugging Face, such as Qwen3.8 Flash Next:
 
 ```sh

@@ -105,15 +105,21 @@ struct Branch {
     name: String,
 }
 
+const PROJECT_TAGS: [&str; 2] = ["flare", "hyperflare"];
+const RUNTIME_TAGS: [&str; 4] = [
+    "flare-runtime-core",
+    "flare-runtime-package",
+    "hyperflare-runtime-core",
+    "hyperflare-runtime-package",
+];
+
 fn explicit_core(item: &HubEntry) -> bool {
     item.entry
         .tags
         .iter()
-        .any(|tag| matches!(tag.as_str(), "flare-runtime-core" | "flare-runtime-package"))
-        || matches!(
-            item.config["model_type"].as_str(),
-            Some("flare-runtime-core" | "flare-runtime-package")
-        )
+        .map(String::as_str)
+        .chain(item.config["model_type"].as_str())
+        .any(|tag| RUNTIME_TAGS.contains(&tag))
 }
 fn prepared_layout(item: &HubEntry) -> bool {
     item.siblings
@@ -242,8 +248,13 @@ fn candidates(
             .siblings
             .iter()
             .any(|file| file.rfilename == "publisher.json");
-        let named_and_tagged = name.to_ascii_lowercase().contains("-flare")
-            && item.entry.tags.iter().any(|tag| tag == "flare");
+        let name = name.to_ascii_lowercase();
+        let named_and_tagged = (name.contains("-flare") || name.contains("-hyperflare"))
+            && item
+                .entry
+                .tags
+                .iter()
+                .any(|tag| PROJECT_TAGS.contains(&tag.as_str()));
         if !(explicit_core(&item) || prepared_layout(&item) || publisher || named_and_tagged)
             || item.entry.id.len() > 512
             || (recommended != Some(item.entry.id.as_str())
@@ -286,16 +297,57 @@ fn read<T: DeserializeOwned>(
         .read_to_string()?;
     Ok(serde_json::from_str(&text)?)
 }
-fn fetch(agent: &ureq::Agent, tag_search: bool) -> crate::settings::Result<Vec<HubEntry>> {
-    let mut url = url::Url::parse("https://huggingface.co/api/models")?;
-    url.query_pairs_mut()
-        .append_pair(if tag_search { "filter" } else { "search" }, "flare")
-        .append_pair("full", "true")
-        .append_pair("cardData", "true")
-        .append_pair("limit", "500")
-        .append_pair("sort", "downloads")
-        .append_pair("direction", "-1");
-    read(agent, url.as_str(), 4 * 1024 * 1024)
+fn fetch_candidates(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    query: &str,
+    recommended: Option<&str>,
+) -> crate::settings::Result<Vec<HubEntry>> {
+    // Hub filters intersect. Search each tag independently so publishers can
+    // use a single runtime tag on a repository named for its checkpoint.
+    let names = PROJECT_TAGS.into_iter().map(|name| ("search", name));
+    let tags = PROJECT_TAGS
+        .into_iter()
+        .chain(RUNTIME_TAGS)
+        .map(|tag| ("filter", tag));
+    let base = url::Url::parse(endpoint)?;
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for (key, value) in names.chain(tags) {
+            let mut url = base.clone();
+            url.query_pairs_mut()
+                .append_pair(key, value)
+                .append_pair("full", "true")
+                .append_pair("cardData", "true")
+                .append_pair("limit", "500")
+                .append_pair("sort", "downloads")
+                .append_pair("direction", "-1");
+            workers.push(
+                scope.spawn(move || read::<Vec<HubEntry>>(agent, url.as_str(), 4 * 1024 * 1024)),
+            );
+        }
+        let mut batches = Vec::new();
+        let mut error = None;
+        for worker in workers {
+            match worker
+                .join()
+                .map_err(|_| "Hugging Face discovery worker failed")?
+            {
+                Ok(entries) => batches.push(entries),
+                Err(failure) => error = Some(failure),
+            }
+        }
+        if batches.is_empty()
+            && let Some(error) = error
+        {
+            return Err(error);
+        }
+        Ok(candidates(
+            batches.into_iter().flatten(),
+            query,
+            recommended,
+        ))
+    })
 }
 struct MetadataClient<'a> {
     agent: ureq::Agent,
@@ -554,17 +606,12 @@ pub(crate) fn search_with_recommendation(
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
         .into();
-    let (named, tagged) = std::thread::scope(|scope| {
-        let named = scope.spawn(|| fetch(&agent, false));
-        let tagged = fetch(&agent, true);
-        (named.join(), tagged)
-    });
-    let named = named.map_err(|_| "Hugging Face discovery worker failed")?;
-    let entries = match (named, tagged) {
-        (Ok(named), Ok(tagged)) => candidates(named.into_iter().chain(tagged), query, recommended),
-        (Ok(entries), Err(_)) | (Err(_), Ok(entries)) => candidates(entries, query, recommended),
-        (Err(error), Err(_)) => return Err(error),
-    };
+    let entries = fetch_candidates(
+        &agent,
+        "https://huggingface.co/api/models",
+        query,
+        recommended,
+    )?;
     let slots: Vec<_> = entries
         .iter()
         .map(|item| Mutex::new(item.entry.clone()))
@@ -970,6 +1017,106 @@ mod tests {
         let entries = candidates([listed.clone(), listed], "display alias", Some(recommended));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].entry.license, "mit");
+    }
+
+    #[test]
+    fn project_tags_require_a_core_hint_and_runtime_tags_identify_cores() {
+        for project in ["flare", "hyperflare"] {
+            let found = candidates(
+                [
+                    item(json!({"id":"a/model-FLARE","tags":[project]})),
+                    item(json!({"id":"a/model-HyperFlare-tp1","tags":[project]})),
+                    item(json!({"id":"a/predictor","tags":[project]})),
+                    item(json!({"id":"a/model-HyperFlare","tags":["unrelated"]})),
+                ],
+                "",
+                None,
+            );
+            assert_eq!(
+                found
+                    .iter()
+                    .map(|item| item.entry.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["a/model-FLARE", "a/model-HyperFlare-tp1"]
+            );
+            for kind in ["core", "package"] {
+                let tag = format!("{project}-runtime-{kind}");
+                let found = candidates(
+                    [
+                        item(json!({"id":"a/checkpoint","tags":[tag]})),
+                        item(json!({"id":"a/config","config":{"model_type":tag}})),
+                        item(json!({"id":"a/other","tags":[format!("{tag}-tools")]})),
+                    ],
+                    "",
+                    None,
+                );
+                assert_eq!(found.len(), 2);
+                assert_eq!(found[0].entry.id, "a/checkpoint");
+                assert_eq!(found[1].entry.id, "a/config");
+            }
+        }
+    }
+
+    #[test]
+    fn independent_hub_searches_find_cores_with_checkpoint_names() {
+        use std::{
+            io::{ErrorKind, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/api/models", listener.local_addr().unwrap());
+        let agent = MetadataClient::new(Duration::from_secs(2), None).agent;
+        let mut requests = BTreeSet::new();
+        let found = thread::scope(|scope| {
+            let lookup = scope.spawn(|| fetch_candidates(&agent, &endpoint, "model", None));
+            while !lookup.is_finished() {
+                let mut socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(error) => panic!("expected a Hub search: {error}"),
+                };
+                let (path, _, _) = crate::hub::tests::read_http_request(&mut socket).unwrap();
+                let url = url::Url::parse(&endpoint).unwrap().join(&path).unwrap();
+                let filters: Vec<_> = url
+                    .query_pairs()
+                    .filter(|(key, _)| key == "filter" || key == "search")
+                    .collect();
+                assert_eq!(filters.len(), 1);
+                let (key, value) = &filters[0];
+                assert!(requests.insert(format!("{key}={value}")));
+                let body = match (key.as_ref(), value.as_ref()) {
+                    ("search", "flare") => {
+                        write!(socket, "HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    ("search", "hyperflare") => json!([{"id":"a/model-HYPERFLARE","tags":["hyperflare"]}]),
+                    ("filter", "hyperflare") => json!([
+                        {"id":"a/model-HYPERFLARE","tags":["hyperflare"]},
+                        {"id":"a/model","tags":["hyperflare"],"siblings":[{"rfilename":"publisher.json"}]},
+                    ]),
+                    ("filter", "flare") => json!([]),
+                    ("filter", tag) => json!([{"id":format!("a/model-{tag}"),"tags":[tag]}]),
+                    _ => panic!("unexpected search {path}"),
+                }.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            lookup.join().unwrap().unwrap()
+        });
+        assert_eq!(requests.len(), 8);
+        assert_eq!(found.len(), 6);
+        assert_eq!(found[0].entry.id, "a/model");
+        assert_eq!(found[1].entry.id, "a/model-HYPERFLARE");
     }
 
     #[test]
