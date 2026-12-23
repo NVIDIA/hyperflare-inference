@@ -11093,8 +11093,69 @@ pub(super) struct ReservedMappedHostVmas {
     mapped_spans: Vec<(u64, usize, u32)>,
 }
 
-/// Claim all fixed `Memory::MappedHost` virtual address ranges via `MAP_FIXED_NOREPLACE`
-/// and apply non-blocking THP advice without pre-faulting physical pages.
+/// Round recorded fixed `Memory::MappedHost` spans outward to the serving kernel's page size and
+/// merge spans that then overlap or touch, so fixed `mmap(MAP_FIXED_NOREPLACE)` calls receive
+/// page-aligned ranges even when the core was exported on a smaller-page host.
+///
+/// A core exported on a `4 KiB`-page host records `4 KiB`-rounded extents and guard gaps. On a
+/// `64 KiB`-page kernel, `mmap` rejects the unaligned start address with `EINVAL`; outward
+/// rounding keeps every recorded allocation address inside the resulting VMA. Same-flag spans
+/// that overlap or touch merge into one mapping and a single registration plan; spans that
+/// overlap after rounding with different registration flags cannot share a mapping and are
+/// rejected.
+#[cfg(any(unix, test))]
+fn page_rounded_mapped_host_spans(
+    mut spans: Vec<(u64, usize, u32)>,
+    page_size: u64,
+) -> Result<Vec<(u64, usize, u32)>> {
+    if !page_size.is_power_of_two() {
+        return Err(invalid(format!(
+            "mapped host page size {page_size:#x} is not a power of two"
+        )));
+    }
+    let mask = page_size - 1;
+    for (address, nbytes, _) in &mut spans {
+        let end = address
+            .checked_add(*nbytes as u64)
+            .ok_or_else(|| invalid("mapped host span exceeds address space"))?;
+        let start = *address & !mask;
+        let aligned_end = end
+            .checked_add(mask)
+            .ok_or_else(|| invalid("mapped host span exceeds address space"))?
+            & !mask;
+        *address = start;
+        *nbytes = usize::try_from(aligned_end - start)
+            .map_err(|_| invalid("mapped host span exceeds host address space"))?;
+    }
+    spans.sort_unstable_by_key(|&(address, _, _)| address);
+    let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(spans.len());
+    for (address, nbytes, flags) in spans {
+        let end = address
+            .checked_add(nbytes as u64)
+            .ok_or_else(|| invalid("mapped host span exceeds address space"))?;
+        if let Some(last) = merged.last_mut() {
+            let last_end = last.0 + last.1 as u64;
+            if last.2 == flags && address <= last_end {
+                let merged_end = end.max(last_end);
+                last.1 = usize::try_from(merged_end - last.0)
+                    .map_err(|_| invalid("coalesced mapped host size overflow"))?;
+                continue;
+            }
+            if address < last_end {
+                return Err(invalid(format!(
+                    "page-rounded mapped host spans {:#x}..{last_end:#x} and {address:#x}..{end:#x} overlap with different registration flags",
+                    last.0
+                )));
+            }
+        }
+        merged.push((address, nbytes, flags));
+    }
+    Ok(merged)
+}
+
+/// Claim all fixed `Memory::MappedHost` virtual address ranges via `MAP_FIXED_NOREPLACE`,
+/// rounding them outward to the running kernel's page size, and apply non-blocking THP advice
+/// without pre-faulting physical pages.
 #[cfg(unix)]
 unsafe fn reserve_mapped_host_vmas(
     peer_readers: &HashMap<u64, Vec<(usize, i32)>>,
@@ -11107,7 +11168,7 @@ unsafe fn reserve_mapped_host_vmas(
     unsafe {
         // Coalesce contiguous fixed MappedHost allocations into shared VMAs before pinning so
         // transparent huge pages can span layer boundaries without losing alignment edges.
-        let mut spans: Vec<(u64, usize, u32)> = core
+        let spans: Vec<(u64, usize, u32)> = core
             .allocations
             .iter()
             .filter(|a| {
@@ -11131,21 +11192,7 @@ unsafe fn reserve_mapped_host_vmas(
         if spans.is_empty() {
             return Ok(ReservedMappedHostVmas::default());
         }
-        spans.sort_unstable_by_key(|&(addr, _, _)| addr);
-        let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(spans.len());
-        for (addr, nbytes, flags) in spans {
-            if let Some(last) = merged.last_mut()
-                && last.2 == flags
-                && last.0.checked_add(last.1 as u64) == Some(addr)
-            {
-                last.1 = last
-                    .1
-                    .checked_add(nbytes)
-                    .ok_or_else(|| invalid("coalesced mapped host size overflow"))?;
-            } else {
-                merged.push((addr, nbytes, flags));
-            }
-        }
+        let merged = page_rounded_mapped_host_spans(spans, crate::os::page_size() as u64)?;
         let mut guard = MappedHostGuard::new();
         let mut mapped_spans: Vec<(u64, usize, u32)> = Vec::with_capacity(merged.len());
         for (span_addr, span_bytes, flags) in merged {
@@ -11162,8 +11209,13 @@ unsafe fn reserve_mapped_host_vmas(
             );
             if mapped != span_addr as Handle {
                 let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EEXIST) {
+                    return Err(invalid(format!(
+                        "host address collision at {span_addr:#x}: {error}"
+                    )));
+                }
                 return Err(invalid(format!(
-                    "host address collision at {span_addr:#x}: {error}"
+                    "cannot reserve mapped host range {span_addr:#x}+{span_bytes:#x}: {error}"
                 )));
             }
             guard.outcome.mappings.push((span_addr, span_bytes));
@@ -11715,6 +11767,67 @@ mod startup_overlap_tests {
             registration_chunks_preserving_allocations(top_band, 4096, &[], page),
             vec![(top_band, 4096)]
         );
+    }
+
+    #[test]
+    fn page_rounded_mapped_host_spans_merge_4k_layout_on_64k_kernel() {
+        let page = 65536u64;
+        // Single unaligned 4 KiB-page span rounds outward to a 64 KiB-page range.
+        assert_eq!(
+            page_rounded_mapped_host_spans(vec![(0x1000, 0x1000, 2)], page).unwrap(),
+            vec![(0x0, 0x10000, 2)]
+        );
+
+        // Geometry of a core exported on a 4 KiB-page host: 4 KiB-rounded regions separated by
+        // one 4 KiB guard page. On a 64 KiB-page kernel all regions round outward into one
+        // 64 KiB-aligned VMA containing every recorded allocation address.
+        let spans = vec![
+            (0x0, 0x91000, 2),
+            (0x92000, 0x91000, 2),
+            (0x124000, 0x91000, 2),
+            (0x1b6000, 0x91000, 2),
+            (0x248000, 0x17173000, 2),
+            (0x173bc000, 0x1000, 2),
+        ];
+        assert_eq!(
+            page_rounded_mapped_host_spans(spans, page).unwrap(),
+            vec![(0x0, 0x173c0000, 2)]
+        );
+    }
+
+    #[test]
+    fn page_rounded_mapped_host_spans_preserve_aligned_and_contiguous_spans() {
+        let page = 4096u64;
+        assert_eq!(
+            page_rounded_mapped_host_spans(
+                vec![
+                    (0x2000, 0x1000, 2),
+                    (0x1000, 0x1000, 2),
+                    (0x3000, 0x1000, 3)
+                ],
+                page,
+            )
+            .unwrap(),
+            vec![(0x1000, 0x2000, 2), (0x3000, 0x1000, 3)]
+        );
+    }
+
+    #[test]
+    fn page_rounded_mapped_host_spans_reject_overlapping_different_flags() {
+        let error =
+            page_rounded_mapped_host_spans(vec![(0x0, 0x1000, 2), (0x2000, 0x1000, 3)], 65536)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("different registration flags"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn page_rounded_mapped_host_spans_reject_invalid_page_size_and_overflow() {
+        assert!(page_rounded_mapped_host_spans(vec![(0x1000, 0x1000, 2)], 0).is_err());
+        assert!(page_rounded_mapped_host_spans(vec![(0x1000, 0x1000, 2)], 3).is_err());
+        assert!(page_rounded_mapped_host_spans(vec![(u64::MAX - 0x10, 0x1000, 2)], 65536).is_err());
     }
 
     #[test]
