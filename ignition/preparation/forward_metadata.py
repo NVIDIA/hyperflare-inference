@@ -220,6 +220,7 @@ class _ForwardPickler(pickle.Pickler):
         from .device_binding import restore_device, restore_prepared_device
         from .core_storage import CoreStorage
         from .peer_storage import PeerSlab, PeerSlabSlice, PeerStorage
+        from .storage_views import MappedHostAllocation
 
         if isinstance(value, _StageCompilePayload):
             encoded_args = None if value.example_args is None else tuple(
@@ -298,6 +299,23 @@ class _ForwardPickler(pickle.Pickler):
             # metadata; collective runtimes keep peer storage for teardown. CuTe runtime tensors describe
             # device pointers, and their __class__ is not their type, so default pickling rejects them.
             return _Unavailable, (f'{type(value).__module__}.{type(value).__qualname__}',)
+        if isinstance(value, MappedHostAllocation):
+            # Preserve traced host/device tensor aliases while disarming cudaFreeHost on worker GC.
+            return (
+                _object,
+                (type(value),),
+                {
+                    "device": value.device,
+                    "nbytes": value.nbytes,
+                    "host_view": value.host_view,
+                    "device_view": value.device_view,
+                    "_host_pointer": 0,
+                    "_closed": True,
+                },
+                None,
+                None,
+                _set_state,
+            )
         if not isinstance(value, type) and (hasattr(type(value), '__del__')
                 or type(value).__module__.startswith('cutlass._mlir.')):
             return _Unavailable, (f'{type(value).__module__}.{type(value).__qualname__}',)
