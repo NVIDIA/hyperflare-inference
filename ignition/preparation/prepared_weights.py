@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import threading
 from types import MappingProxyType
 from typing import Any
 
@@ -321,6 +322,7 @@ class RankWeightCatalog:
     views: Mapping[str, PreparedWeightViewSpec]
     unavailable: frozenset[str]
     external_extents: tuple[Mapping[str, Any], ...] = ()
+    tuning_graphs: frozenset[str] = frozenset()
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> RankWeightCatalog:
@@ -341,12 +343,14 @@ class RankWeightCatalog:
         if overlap:
             raise ValueError(f"PreparedWeightCatalog names appear in both views and unavailable: {sorted(overlap)}")
         extents = tuple(MappingProxyType(dict(ext)) for ext in raw.get("external_extents", ()))
+        tuning_graphs = frozenset(str(name) for name in raw.get("tuning_graphs", ()))
         return cls(
             rank=int(raw["rank"]),
             version=version,
             views=MappingProxyType(views),
             unavailable=unavailable,
             external_extents=extents,
+            tuning_graphs=tuning_graphs,
         )
 
     def get(self, name: str) -> PreparedWeightViewSpec | None:
@@ -529,6 +533,7 @@ class PreparedCoreSource:
         rank: int | None = None,
         load_payloads: bool = True,
         load_ranks: bool = True,
+        verify_payloads: bool | None = None,
     ) -> PreparedWeightImporter:
         return PreparedWeightImporter.open(
             self.source,
@@ -537,7 +542,7 @@ class PreparedCoreSource:
             deployment=self.deployment,
             tensor_parallel=self.tensor_parallel,
             rank=rank,
-            verify_payloads=self.verify_payloads,
+            verify_payloads=self.verify_payloads if verify_payloads is None else verify_payloads,
             allow_initial_state=self.allow_initial_state,
             load_payloads=load_payloads,
             load_ranks=load_ranks,
@@ -603,6 +608,10 @@ class PreparedWeightImporter:
         self._open_rank = open_rank
         self._load_payloads = bool(load_payloads)
         self._load_ranks = bool(load_ranks)
+        self._engram_manifest: Mapping[str, Any] | None = None
+        self._engram_manifest_loaded = False
+        self._asset_cache: dict[str, bytes] = {}
+        self._asset_cache_lock = threading.Lock()
         self._closed = False
         self._catalogs: dict[int, RankWeightCatalog] = {
             int(rank_entry["rank"]): RankWeightCatalog.from_dict(rank_entry)
@@ -775,6 +784,16 @@ class PreparedWeightImporter:
     def engram(self) -> Mapping[str, Any] | None:
         engram = self._metadata.get("engram")
         return None if engram is None else MappingProxyType(dict(engram))
+
+    def engram_manifest(self) -> Mapping[str, Any] | None:
+        """Return resolved on-disk Engram table spans for core-backed rebuilds, or None."""
+        self._ensure_open()
+        if not self._engram_manifest_loaded:
+            getter = getattr(self._native, "engram_manifest", None)
+            raw = None if getter is None else getter()
+            self._engram_manifest = None if raw is None else json.loads(raw)
+            self._engram_manifest_loaded = True
+        return self._engram_manifest
 
     @property
     def assets(self) -> Mapping[str, Mapping[str, Any]]:
@@ -1021,9 +1040,16 @@ class PreparedWeightImporter:
         return result
 
     def read_asset(self, name: str) -> bytes:
-        """Read and SHA-256 verify one signed frontend asset from the core."""
+        """Read and SHA-256 verify one signed frontend asset from the core (cached after first read)."""
         self._ensure_open()
-        return bytes(self._native.read_asset(name))
+        with self._asset_cache_lock:
+            cached = self._asset_cache.get(name)
+            if cached is not None:
+                return cached
+        raw = bytes(self._native.read_asset(name))
+        with self._asset_cache_lock:
+            self._asset_cache.setdefault(name, raw)
+            return self._asset_cache[name]
 
     def materialize_assets(self, directory: Path | str) -> dict[str, dict[str, Any]]:
         """Write signed frontend assets to `directory` and return `runtime_assets`-compatible metadata."""

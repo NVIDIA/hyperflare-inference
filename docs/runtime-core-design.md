@@ -249,10 +249,18 @@ and validates target `PreparationManifest` compatibility against the source
 deployment. `ignition rebuild CORE [options]` (`ignition/cli/rebuild.py`)
 hydrates baseline preparation parameters from the authenticated
 `PreparationManifest`, overlays explicit CLI serving-profile overrides, invokes
-`Recipe.rebuild(importer, plan, ...)` on a single host without reading the
-source checkpoint, preserves the source core's recorded license, and exports a
-signed runtime core. Multi-host core rebuild (`--ranks > 1`) and per-recipe
-`Recipe.rebuild` callbacks in external recipe packages are not yet implemented.
+`Recipe.rebuild(importer, plan, ...)` on a single host or across multi-host
+tensor-parallel ranks (`--ranks > 1`, streaming each peer's verified allocation
+spans and frontend assets from rank zero through `FabricSource(...,
+server_factory=PreparedSourceServer)` and `RemotePreparedWeightImporter` in
+`ignition/preparation/prepared_source.py`)
+without reading the source checkpoint, preserves the source core's recorded
+license, and exports a signed runtime core (including unified multi-TP LCM
+assembly via `--tp N[,N...]` and cached weight-hash reuse via `--reuse-weights`
+on single-deployment rebuilds). LCM atom assembly preserves each rank's
+`PreparedWeightCatalog` across plain and strided initializer rewriting so
+unified multi-TP cores remain valid rebuild inputs. Per-recipe
+`Recipe.rebuild` callbacks live in external recipe packages.
 `flare inspect` exposes `preparation` / `rebuild` (from the verified selected
 deployment or bounded `--unverified` primary metadata) and per-rank
 `rebuild_weights` (`version`, `tensors`, `unavailable`; `--all` includes full
