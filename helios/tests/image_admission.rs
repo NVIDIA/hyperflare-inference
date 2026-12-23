@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
 
 #[test]
-#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
+#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint and FLARE_TEST_TEMPLATE_DIR"]
 fn jpeg_and_oriented_png_use_actual_checkpoint_request_preparation() {
     let snapshot = PathBuf::from(
         std::env::var_os("FLARE_TEST_SNAPSHOT").expect("FLARE_TEST_SNAPSHOT is required"),
@@ -44,7 +44,14 @@ fn jpeg_and_oriented_png_use_actual_checkpoint_request_preparation() {
         FrontendAssets {
             tokenizer: asset("tokenizer.json"),
             tokens: support::tokens(&asset("tokenizer_config.json")).unwrap(),
-            chat_template: Some(asset("chat_template.jinja")),
+            chat_template: Some(
+                support::verified_annotated_template(
+                    &asset("chat_template.jinja"),
+                    include_str!("fixtures/templates/qwen38/chat_template.patch.json"),
+                    template_fixtures::path("qwen38", "chat_template"),
+                )
+                .unwrap(),
+            ),
         },
         Map::new(),
     )

@@ -10,6 +10,8 @@ use flare_helios::frontend;
 use flare_helios::{model, scheduler};
 #[path = "support/frontend.rs"]
 mod support;
+#[path = "support/templates.rs"]
+mod template_fixtures;
 
 use flare_helios::{
     frontend::{
@@ -23,6 +25,15 @@ use flare_helios::{
 };
 use serde_json::{Map, Value, json};
 use std::{fs, path::PathBuf};
+
+fn qwen38_chat_template(snapshot_asset: &Asset) -> Asset {
+    support::verified_annotated_template(
+        snapshot_asset,
+        include_str!("fixtures/templates/qwen38/chat_template.patch.json"),
+        template_fixtures::path("qwen38", "chat_template"),
+    )
+    .unwrap()
+}
 
 struct Fixture {
     frontend: Frontend,
@@ -53,7 +64,7 @@ impl Fixture {
             FrontendAssets {
                 tokenizer: asset("tokenizer.json"),
                 tokens: support::tokens(&asset("tokenizer_config.json")).unwrap(),
-                chat_template: Some(asset("chat_template.jinja")),
+                chat_template: Some(qwen38_chat_template(&asset("chat_template.jinja"))),
             },
             defaults,
         )
@@ -141,7 +152,7 @@ fn tool(name: &str) -> Value {
 }
 
 #[test]
-#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
+#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint and FLARE_TEST_TEMPLATE_DIR"]
 fn inline_system_messages_render_in_place_without_changing_the_prefix() {
     let snapshot = PathBuf::from(std::env::var_os("FLARE_TEST_SNAPSHOT").unwrap());
     let fixture: Value = serde_json::from_slice(
@@ -158,7 +169,7 @@ fn inline_system_messages_render_in_place_without_changing_the_prefix() {
         FrontendAssets {
             tokenizer: asset("tokenizer.json"),
             tokens: support::tokens(&asset("tokenizer_config.json")).unwrap(),
-            chat_template: Some(asset("chat_template.jinja")),
+            chat_template: Some(qwen38_chat_template(&asset("chat_template.jinja"))),
         },
         Map::new(),
     )
@@ -196,7 +207,7 @@ fn inline_system_messages_render_in_place_without_changing_the_prefix() {
 }
 
 #[test]
-#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
+#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint and FLARE_TEST_TEMPLATE_DIR"]
 fn omitted_output_limit_fills_context_after_chat_tokenization() {
     let mut fixture = Fixture::load(Map::new());
     fixture.config.max_new_tokens = fixture.config.limits.max_sequence_tokens as u32;
@@ -212,7 +223,7 @@ fn omitted_output_limit_fills_context_after_chat_tokenization() {
 }
 
 #[test]
-#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
+#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint and FLARE_TEST_TEMPLATE_DIR"]
 fn exact_short_instruction_boundary_survives_changed_user_content() {
     let fixture = Fixture::load(Map::new());
     let options = json!({"enable_thinking":false,"add_generation_prompt":true});
@@ -242,7 +253,7 @@ fn exact_short_instruction_boundary_survives_changed_user_content() {
 }
 
 #[test]
-#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
+#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint and FLARE_TEST_TEMPLATE_DIR"]
 fn tool_instructions_are_rendered_without_explicit_system_and_disable_with_none() {
     let fixture = Fixture::load(Map::new());
     let messages = json!([{"role":"user","content":"Weather in Oslo?"}]);
@@ -287,7 +298,7 @@ fn tool_instructions_are_rendered_without_explicit_system_and_disable_with_none(
 }
 
 #[test]
-#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
+#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint and FLARE_TEST_TEMPLATE_DIR"]
 fn reasoning_defaults_and_explicit_overrides_follow_actual_system_rendering() {
     let messages = json!([{"role":"user","content":"Compute two plus two."}]);
     let default = Fixture::load(Map::new());
@@ -317,7 +328,7 @@ fn reasoning_defaults_and_explicit_overrides_follow_actual_system_rendering() {
 }
 
 #[test]
-#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
+#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint and FLARE_TEST_TEMPLATE_DIR"]
 fn complete_user_and_empty_system_messages_have_checkpoints() {
     let fixture = Fixture::load(Map::new());
     for messages in [
@@ -330,7 +341,7 @@ fn complete_user_and_empty_system_messages_have_checkpoints() {
 }
 
 #[test]
-#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
+#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint and FLARE_TEST_TEMPLATE_DIR"]
 fn completed_prompt_and_invalid_messages_do_not_produce_reusable_final_cuts() {
     let fixture = Fixture::load(Map::new());
     let messages = json!([{"role":"system","content":"Be concise."},{"role":"user","content":"Explain the sky."}]);
@@ -342,7 +353,7 @@ fn completed_prompt_and_invalid_messages_do_not_produce_reusable_final_cuts() {
 }
 
 #[test]
-#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
+#[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint and FLARE_TEST_TEMPLATE_DIR"]
 fn tool_and_system_prefix_survives_assistant_continuation() {
     let fixture = Fixture::load(Map::new());
     let a = fixture.prepare(

@@ -190,11 +190,14 @@ inside `RenderedPrompt::ordinary`.
 
 `Frontend::encode`, `decode`, and `incremental_decoder` wrap Hugging Face's
 Rust `tokenizers` crate (preserving incomplete UTF-8 across chunks). Verify CPU
-parity and template throughput with:
+parity and template throughput (passing `--chat-template` with the annotated
+template under `FLARE_TEST_TEMPLATE_DIR` when the checkpoint snapshot's upstream
+template is unannotated) with:
 
 ```sh
 cargo run --manifest-path helios/Cargo.toml --features frontend,test-tools --bin test_frontend -- \
-  /absolute/path/to/model/snapshot tests/frontend/qwen38.json
+  /absolute/path/to/model/snapshot tests/frontend/qwen38.json \
+  --chat-template "$FLARE_TEST_TEMPLATE_DIR/qwen38/chat_template.jinja"
 cargo bench --manifest-path helios/Cargo.toml --features frontend --bench template -- \
   NAME=/absolute/path/to/chat_template.jinja
 ```
@@ -304,12 +307,15 @@ uint8 antialias implementation at `cf30153c4c131c8164ee7798e5022d810682e2cb`
 (license: [licenses/PyTorch.txt](licenses/PyTorch.txt)), preserving PyTorch's
 adaptive coefficient precision and intermediate uint8 rounding (`llm-multimodal`
 at `f0985ef65967615db2c79279aa07818499301bfd` uses Pillow precision and serves
-only as an interface reference). Qualify exact CPU image parity with:
+only as an interface reference). Qualify exact CPU image parity (passing
+`--chat-template` with the annotated template under `FLARE_TEST_TEMPLATE_DIR`
+when the checkpoint snapshot's upstream template is unannotated) with:
 
 ```sh
 cargo test --manifest-path helios/Cargo.toml --features images --offline
 cargo run --manifest-path helios/Cargo.toml --features images,test-tools --offline \
-  --bin test_images -- "$SNAPSHOT" tests/frontend/qwen38_images.json
+  --bin test_images -- "$SNAPSHOT" tests/frontend/qwen38_images.json \
+  --chat-template "$FLARE_TEST_TEMPLATE_DIR/qwen38/chat_template.jinja"
 ```
 Area-budget reference fixtures in `tests/frontend/gemma4_images.json` pin Transformers
 `5.23.0`, PyTorch `2.14.1+cu132`, Torchvision `0.29.1+cu132`, and

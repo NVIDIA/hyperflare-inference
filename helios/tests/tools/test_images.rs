@@ -51,15 +51,19 @@ fn main() -> Result<(), String> {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let arguments: Vec<_> = std::env::args_os().collect();
-    if !(3..=4).contains(&arguments.len()) {
+    let (arguments, chat_template_override) =
+        flare_helios::frontend::test_support::parse_chat_template_arg(
+            std::env::args_os().skip(1),
+        )?;
+    if !(2..=3).contains(&arguments.len()) {
         return Err(
-            "usage: test_images ABSOLUTE_SNAPSHOT FIXTURE_JSON [MISMATCH_BINARY_DIRECTORY]".into(),
+            "usage: test_images ABSOLUTE_SNAPSHOT FIXTURE_JSON [MISMATCH_BINARY_DIRECTORY] [--chat-template PATH]"
+                .into(),
         );
     }
-    let snapshot = PathBuf::from(&arguments[1]);
-    let fixture_path = PathBuf::from(&arguments[2]);
-    let diagnostics = arguments.get(3).map(PathBuf::from);
+    let snapshot = PathBuf::from(&arguments[0]);
+    let fixture_path = PathBuf::from(&arguments[1]);
+    let diagnostics = arguments.get(2).map(PathBuf::from);
     let fixture: Value =
         serde_json::from_slice(&fs::read(&fixture_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -76,12 +80,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap(),
         ImageLimits::default(),
     )?;
+    let chat_template = flare_helios::frontend::test_support::chat_template_asset(
+        asset("chat_template.jinja"),
+        chat_template_override.as_deref(),
+    )?;
     let frontend = Frontend::load(
         FrontendAssets {
             tokenizer: asset("tokenizer.json"),
             tokens: flare_helios::frontend::test_support::tokens(&asset("tokenizer_config.json"))
                 .unwrap(),
-            chat_template: Some(asset("chat_template.jinja")),
+            chat_template: Some(chat_template),
         },
         Map::new(),
     )?;

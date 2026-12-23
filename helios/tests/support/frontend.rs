@@ -12,7 +12,7 @@ use crate::frontend::{Asset, TokenizerSettings};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-fn read(asset: &Asset) -> Result<Value, String> {
+fn read_bytes(asset: &Asset) -> Result<Vec<u8>, String> {
     if asset.range.is_some() {
         return Err("reference fixture requires a source configuration file".into());
     }
@@ -20,7 +20,96 @@ fn read(asset: &Asset) -> Result<Value, String> {
     if format!("{:x}", Sha256::digest(&bytes)) != asset.sha256 {
         return Err("reference fixture asset SHA256 mismatch".into());
     }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    Ok(bytes)
+}
+
+fn read(asset: &Asset) -> Result<Value, String> {
+    serde_json::from_slice(&read_bytes(asset)?).map_err(|e| e.to_string())
+}
+
+pub fn verify_asset(asset: &Asset) -> Result<(), String> {
+    read_bytes(asset).map(|_| ())
+}
+
+pub fn parse_chat_template_arg(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<(Vec<std::ffi::OsString>, Option<std::path::PathBuf>), String> {
+    let mut positional = Vec::new();
+    let mut chat_template = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--chat-template" {
+            let path = iter
+                .next()
+                .ok_or_else(|| "--chat-template requires a path".to_owned())?;
+            if chat_template
+                .replace(std::path::PathBuf::from(path))
+                .is_some()
+            {
+                return Err("--chat-template may be specified at most once".into());
+            }
+        } else if let Some(value) = arg
+            .to_str()
+            .and_then(|value| value.strip_prefix("--chat-template="))
+        {
+            if value.is_empty() {
+                return Err("--chat-template requires a path".into());
+            }
+            if chat_template
+                .replace(std::path::PathBuf::from(value))
+                .is_some()
+            {
+                return Err("--chat-template may be specified at most once".into());
+            }
+        } else {
+            positional.push(arg);
+        }
+    }
+    Ok((positional, chat_template))
+}
+
+pub fn chat_template_asset(
+    snapshot: Asset,
+    override_path: Option<&std::path::Path>,
+) -> Result<Asset, String> {
+    let Some(path) = override_path else {
+        return Ok(snapshot);
+    };
+    verify_asset(&snapshot)?;
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    Ok(Asset {
+        range: None,
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        path,
+    })
+}
+
+pub fn verified_annotated_template(
+    snapshot: &Asset,
+    patch_json: &str,
+    annotated_path: std::path::PathBuf,
+) -> Result<Asset, String> {
+    verify_asset(snapshot)?;
+    let patch: Value = serde_json::from_str(patch_json).map_err(|e| e.to_string())?;
+    let source_sha256 = patch["source_sha256"]
+        .as_str()
+        .ok_or("template patch missing source_sha256")?;
+    if snapshot.sha256 != source_sha256 {
+        return Err(format!(
+            "snapshot chat template digest {} does not match patch source_sha256 {}",
+            snapshot.sha256, source_sha256
+        ));
+    }
+    let result_sha256 = patch["result_sha256"]
+        .as_str()
+        .ok_or("template patch missing result_sha256")?;
+    let path = std::path::absolute(&annotated_path).map_err(|e| e.to_string())?;
+    Ok(Asset {
+        range: None,
+        path,
+        sha256: result_sha256.into(),
+    })
 }
 
 pub fn tokens(asset: &Asset) -> Result<TokenizerSettings, String> {

@@ -23,14 +23,20 @@ fn main() -> Result<(), String> {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 4 {
-        return Err("usage: test_requests ABSOLUTE_SNAPSHOT TEXT_FIXTURES IMAGE_FIXTURES".into());
+    let (args, chat_template_override) =
+        flare_helios::frontend::test_support::parse_chat_template_arg(
+            std::env::args_os().skip(1),
+        )?;
+    if args.len() != 3 {
+        return Err(
+            "usage: test_requests ABSOLUTE_SNAPSHOT TEXT_FIXTURES IMAGE_FIXTURES [--chat-template PATH]"
+                .into(),
+        );
     }
-    let snapshot = PathBuf::from(&args[1]);
-    let text: Value = serde_json::from_slice(&fs::read(&args[2]).map_err(|e| e.to_string())?)
+    let snapshot = PathBuf::from(&args[0]);
+    let text: Value = serde_json::from_slice(&fs::read(&args[1]).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let image_path = PathBuf::from(&args[3]);
+    let image_path = PathBuf::from(&args[2]);
     let image: Value = serde_json::from_slice(&fs::read(&image_path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let asset = |name: &str| Asset {
@@ -38,12 +44,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         path: snapshot.join(name),
         sha256: image["assets"][name].as_str().unwrap().into(),
     };
+    let chat_template = || -> Result<Asset, String> {
+        flare_helios::frontend::test_support::chat_template_asset(
+            asset("chat_template.jinja"),
+            chat_template_override.as_deref(),
+        )
+    };
     let frontend = Frontend::load(
         FrontendAssets {
             tokenizer: asset("tokenizer.json"),
             tokens: flare_helios::frontend::test_support::tokens(&asset("tokenizer_config.json"))
                 .unwrap(),
-            chat_template: Some(asset("chat_template.jinja")),
+            chat_template: Some(chat_template()?),
         },
         Map::new(),
     )?;
@@ -309,7 +321,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             FrontendAssets {
                 tokenizer: asset("tokenizer.json"),
                 tokens: flare_helios::frontend::test_support::tokens(&asset("tokenizer_config.json")).unwrap(),
-                chat_template: Some(asset("chat_template.jinja")),
+                chat_template: Some(chat_template()?),
             },
             json!({"continue_final_message":continuation,"add_generation_prompt":false,"enable_thinking":false})
                 .as_object()
