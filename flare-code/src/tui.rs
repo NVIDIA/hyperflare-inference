@@ -414,6 +414,14 @@ impl Composer {
         }
     }
 
+    pub fn delete_to_line_end(&mut self) {
+        let end = self.line_end_offset();
+        if self.cursor < end {
+            self.text.drain(self.cursor..end);
+            self.history_idx = None;
+        }
+    }
+
     pub fn delete_prev_word(&mut self) {
         if self.cursor == 0 {
             return;
@@ -5034,6 +5042,10 @@ fn handle_key_event(
                 state.composer.delete_to_line_start();
                 return;
             }
+            KeyCode::Char('k') => {
+                state.composer.delete_to_line_end();
+                return;
+            }
             KeyCode::Char('w') => {
                 state.composer.delete_prev_word();
                 return;
@@ -5915,6 +5927,44 @@ mod tests {
         assert_eq!(c.text(), "first prompt");
         c.move_down_or_history();
         assert_eq!(c.text(), "hello \nline two");
+    }
+
+    #[test]
+    fn ctrl_k_deletes_from_cursor_to_end_of_line() {
+        let mut state = sample_state();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel: Option<watch::Sender<bool>> = None;
+        let mut should_quit = false;
+
+        state.composer.set_text("one two\nthree four".into());
+        state.composer.move_home();
+        state.composer.move_up_or_history();
+        for _ in 0..3 {
+            state.composer.move_right();
+        }
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert_eq!(state.composer.text(), "one\nthree four");
+        assert_eq!(state.composer.cursor_row_col(), (0, 3));
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert_eq!(state.composer.text(), "one\nthree four");
+        assert_eq!(state.composer.cursor_row_col(), (0, 3));
     }
 
     #[test]
