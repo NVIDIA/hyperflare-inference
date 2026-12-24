@@ -106,6 +106,9 @@ pub struct Hello {
     /// that an agent restarted into a new process across self-update (including `--force`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+    /// True when the sender binary was compiled with `--features roce`.
+    #[serde(default)]
+    pub roce_transport: bool,
 }
 
 impl Hello {
@@ -1138,6 +1141,8 @@ pub struct Agent {
     #[cfg(test)]
     pub(crate) instance_id_override: Option<Arc<Mutex<String>>>,
     #[cfg(test)]
+    pub(crate) roce_transport_override: Option<bool>,
+    #[cfg(test)]
     pub(crate) arch_override: Option<String>,
     #[cfg(test)]
     pub(crate) update_api_base: Option<String>,
@@ -1486,6 +1491,8 @@ impl Agent {
             cli_version_override: None,
             #[cfg(test)]
             instance_id_override: None,
+            #[cfg(test)]
+            roce_transport_override: None,
             #[cfg(test)]
             arch_override: None,
             #[cfg(test)]
@@ -2445,6 +2452,14 @@ impl Agent {
         self.instance_id.clone()
     }
 
+    pub(crate) fn roce_transport(&self) -> bool {
+        #[cfg(test)]
+        if let Some(roce) = self.roce_transport_override {
+            return roce;
+        }
+        cfg!(feature = "roce")
+    }
+
     pub fn hello(&self) -> Result<Hello, Failure> {
         Ok(Hello {
             version: PROTOCOL_VERSION,
@@ -2464,6 +2479,7 @@ impl Agent {
             os: Some(std::env::consts::OS.to_owned()),
             arch: Some(self.arch()),
             instance_id: Some(self.instance_id()),
+            roce_transport: self.roce_transport(),
         })
     }
 
@@ -6474,13 +6490,40 @@ fn probe_binary_version(binary: &Path) -> Result<String, Failure> {
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let drain_grace = Duration::from_millis(500);
-    let stdout_bytes = stdout_rx
-        .and_then(|rx| rx.recv_timeout(drain_grace).ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_rx
-        .and_then(|rx| rx.recv_timeout(drain_grace).ok())
-        .unwrap_or_default();
+    let stdout_timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(500));
+    let stdout_bytes = match stdout_rx {
+        Some(rx) => match rx.recv_timeout(stdout_timeout) {
+            Ok(bytes) => bytes,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "timed out draining stdout from downloaded binary {} --version",
+                    binary.display()
+                )
+                .into());
+            }
+        },
+        None => Vec::new(),
+    };
+    let stderr_timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(500));
+    let stderr_bytes = match stderr_rx {
+        Some(rx) => match rx.recv_timeout(stderr_timeout) {
+            Ok(bytes) => bytes,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "timed out draining stderr from downloaded binary {} --version",
+                    binary.display()
+                )
+                .into());
+            }
+        },
+        None => Vec::new(),
+    };
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !status.success() {
@@ -6555,11 +6598,15 @@ fn self_update(
     request: &Value,
 ) -> Result<(Vec<u8>, ExclusiveOpGuard), Failure> {
     let guard = agent.acquire_exclusive(ExclusiveKind::Update)?;
+    let os = std::env::consts::OS;
+    let arch = agent.arch();
+    super::update::check_release_transport_compat(os, &arch, agent.roce_transport())?;
     let tag = request
         .get("tag")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .ok_or("UPDATE request lacks a valid release tag")?;
 
     #[cfg(test)]
     let api_base = agent
@@ -6572,9 +6619,7 @@ fn self_update(
     // Agents pull strictly from the official NVIDIA/hyperflare-inference GitHub Releases origin
     // and never accept a controller-supplied repository, URL, or executable payload.
     let release =
-        super::update::fetch_release_from(api_base, crate::cli::DEFAULT_RELEASE_REPO, tag)?;
-    let os = std::env::consts::OS;
-    let arch = agent.arch();
+        super::update::fetch_release_from(api_base, crate::cli::DEFAULT_RELEASE_REPO, Some(tag))?;
     let asset = release.asset_for_platform(os, &arch)?;
     let bytes =
         super::update::download_and_extract_binary_for_base(api_base, asset, os, &arch)?;
@@ -7085,6 +7130,7 @@ pub mod tests {
             os: Some(std::env::consts::OS.to_owned()),
             arch: Some(std::env::consts::ARCH.to_owned()),
             instance_id: None,
+            roce_transport: cfg!(feature = "roce"),
         }
     }
 
@@ -14380,6 +14426,48 @@ exit 0
         assert!(
             leftover_temps.is_empty(),
             "temp file must be removed on version-mismatch rollback: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn self_update_rejects_missing_tag_and_linux_x86_64_roce_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_path = dir.path().join("flare");
+        fs::write(&exe_path, b"old-agent-binary").unwrap();
+        let mut agent = Agent::with_fakes(
+            AgentDir::new(dir.path().join("agent")),
+            dir.path().join("cache"),
+            Box::new(|_, _, _, _, _, _| Ok(None)),
+            Box::new(|| Ok(Vec::new())),
+        )
+        .unwrap();
+        agent.executable = exe_path;
+        agent.arch_override = Some("x86_64".into());
+        // Missing, blank, and non-string tags must fail before fetching metadata.
+        for bad in [
+            json!({}),
+            json!({"tag": ""}),
+            json!({"tag": "   "}),
+            json!({"tag": 42}),
+        ] {
+            let err = match self_update(&agent, &bad) {
+                Ok(_) => panic!("expected error for {bad}"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                err.contains("UPDATE request lacks a valid release tag"),
+                "for {bad}: got {err}"
+            );
+        }
+        // Linux x86_64 RoCE build must refuse self-update from stock flare-linux-amd64.tgz.
+        agent.roce_transport_override = Some(true);
+        let err = match self_update(&agent, &json!({"tag": "v0.2.0"})) {
+            Ok(_) => panic!("expected error for Linux x86_64 RoCE build"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("refusing self-update on Linux x86_64 RoCE build"),
+            "got: {err}"
         );
     }
 }

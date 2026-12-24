@@ -21,6 +21,7 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXPANDED_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -108,6 +109,22 @@ pub fn asset_name_for_platform(os: &str, arch: &str) -> Result<&'static str, Fai
         ("linux", "aarch64") => Ok("flare-linux-arm64.tgz"),
         _ => Err(format!("no published Linux agent archive for {os}/{arch}").into()),
     }
+}
+
+/// Reject self-updates that would replace a transport-capable Linux x86_64 RoCE build with the
+/// published `flare-linux-amd64.tgz` binary (which is built without `--features roce`).
+pub(crate) fn check_release_transport_compat(
+    os: &str,
+    arch: &str,
+    roce_transport: bool,
+) -> Result<(), Failure> {
+    if os == "linux" && arch == "x86_64" && roce_transport {
+        return Err(
+            "refusing self-update on Linux x86_64 RoCE build: published flare-linux-amd64.tgz does not include --features roce; update manually with a RoCE-enabled binary and `flare agent install`"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Parse `flare --version` output (`flare <VERSION>`).
@@ -305,7 +322,13 @@ pub fn extract_flare_binary_from_tgz(
     expected_os: &str,
     expected_arch: &str,
 ) -> Result<Vec<u8>, Failure> {
-    extract_flare_binary_from_tgz_with_limit(archive, expected_os, expected_arch, MAX_BINARY_BYTES)
+    extract_flare_binary_from_tgz_with_limits(
+        archive,
+        expected_os,
+        expected_arch,
+        MAX_BINARY_BYTES,
+        MAX_EXPANDED_ARCHIVE_BYTES,
+    )
 }
 
 fn extract_flare_binary_from_tgz_with_limit(
@@ -314,9 +337,99 @@ fn extract_flare_binary_from_tgz_with_limit(
     expected_arch: &str,
     max_binary_bytes: u64,
 ) -> Result<Vec<u8>, Failure> {
-    let mut decoder = GzDecoder::new(archive);
+    extract_flare_binary_from_tgz_with_limits(
+        archive,
+        expected_os,
+        expected_arch,
+        max_binary_bytes,
+        MAX_EXPANDED_ARCHIVE_BYTES,
+    )
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed release archive exceeds {}-byte limit",
+                    self.limit
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Parse POSIX.1-2001 PAX extended header records (`<length> <key>=<value>\n`), extracting
+/// `path` and `size` overrides when present.
+fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Failure> {
+    let mut path = None;
+    let mut size = None;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let rest = &data[offset..];
+        let Some(space) = rest.iter().position(|&b| b == b' ') else {
+            return Err("invalid PAX extended header record: missing length delimiter".into());
+        };
+        let len_str = std::str::from_utf8(&rest[..space])
+            .map_err(|e| format!("invalid PAX record length UTF-8: {e}"))?;
+        let record_len: usize = len_str
+            .parse()
+            .map_err(|e| format!("invalid PAX record length {len_str:?}: {e}"))?;
+        if record_len <= space + 1 || record_len > rest.len() {
+            return Err(format!("invalid PAX record length {record_len}").into());
+        }
+        let record = &rest[..record_len];
+        if record.last() != Some(&b'\n') {
+            return Err("invalid PAX extended header record: missing trailing newline".into());
+        }
+        let kv = &record[space + 1..record.len() - 1];
+        if let Some(eq) = kv.iter().position(|&b| b == b'=') {
+            let key = &kv[..eq];
+            let value = &kv[eq + 1..];
+            if key == b"path" {
+                let text = std::str::from_utf8(value)
+                    .map_err(|e| format!("invalid PAX path UTF-8: {e}"))?;
+                path = Some(text.to_owned());
+            } else if key == b"size" {
+                let text = std::str::from_utf8(value)
+                    .map_err(|e| format!("invalid PAX size UTF-8: {e}"))?;
+                let parsed: u64 = text
+                    .parse()
+                    .map_err(|e| format!("invalid PAX size {text:?}: {e}"))?;
+                size = Some(parsed);
+            }
+        }
+        offset += record_len;
+    }
+    Ok((path, size))
+}
+
+fn extract_flare_binary_from_tgz_with_limits(
+    archive: &[u8],
+    expected_os: &str,
+    expected_arch: &str,
+    max_binary_bytes: u64,
+    max_expanded_bytes: u64,
+) -> Result<Vec<u8>, Failure> {
+    let mut decoder = BoundedReader {
+        inner: GzDecoder::new(archive),
+        read: 0,
+        limit: max_expanded_bytes,
+    };
     let mut header = [0u8; 512];
     let mut gnu_long_name: Option<String> = None;
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
 
     loop {
         if !read_full_block(&mut decoder, &mut header)? {
@@ -326,8 +439,42 @@ fn extract_flare_binary_from_tgz_with_limit(
             break;
         }
         verify_tar_checksum(&header)?;
-        let size = parse_tar_octal(&header[124..136])?;
+        let header_size = parse_tar_octal(&header[124..136])?;
         let typeflag = header[156];
+
+        if typeflag == b'x' {
+            if header_size > 64 * 1024 {
+                return Err("tar PAX extended header exceeds 64 KiB".into());
+            }
+            let padded_size = header_size
+                .checked_add(511)
+                .ok_or("tar entry size overflow")?
+                / 512
+                * 512;
+            let mut raw = vec![0u8; header_size as usize];
+            decoder.read_exact(&mut raw)?;
+            discard_exact(&mut decoder, padded_size - header_size)?;
+            let (p, s) = parse_pax_records(&raw)?;
+            if p.is_some() {
+                pax_path = p;
+            }
+            if s.is_some() {
+                pax_size = s;
+            }
+            continue;
+        }
+
+        if typeflag == b'g' {
+            let padded_size = header_size
+                .checked_add(511)
+                .ok_or("tar entry size overflow")?
+                / 512
+                * 512;
+            discard_exact(&mut decoder, padded_size)?;
+            continue;
+        }
+
+        let size = pax_size.take().unwrap_or(header_size);
         let padded_size = size
             .checked_add(511)
             .ok_or("tar entry size overflow")?
@@ -346,7 +493,10 @@ fn extract_flare_binary_from_tgz_with_limit(
             continue;
         }
 
-        let entry_path = if let Some(long) = gnu_long_name.take() {
+        let gnu_name = gnu_long_name.take();
+        let entry_path = if let Some(path) = pax_path.take() {
+            path
+        } else if let Some(long) = gnu_name {
             long
         } else {
             let name = c_str_field(&header[0..100]);
@@ -1102,5 +1252,78 @@ pub(crate) mod tests {
         assert!(parse_flare_version_output("other 0.4.2").is_err());
         assert!(asset_name_for_platform("windows", "x86_64").is_err());
         assert!(asset_name_for_platform("linux", "riscv64").is_err());
+    }
+
+    #[test]
+    fn extract_flare_binary_handles_pax_path_and_size_overrides() {
+        let elf = fake_elf("x86_64", b"pax-override-payload");
+        let path_rec = "path=flare/flare\n";
+        let path_full = format!("{} {path_rec}", path_rec.len() + 3);
+        let size_rec = format!("size={}\n", elf.len());
+        let size_full = format!("{} {size_rec}", size_rec.len() + 3);
+        let mut pax_payload = Vec::new();
+        pax_payload.extend_from_slice(path_full.as_bytes());
+        pax_payload.extend_from_slice(size_full.as_bytes());
+
+        let mut tar = Vec::new();
+        let mut pax_header = [0u8; 512];
+        pax_header[..15].copy_from_slice(b"PaxHeader/entry");
+        pax_header[100..107].copy_from_slice(b"0000644");
+        pax_header[124..135].copy_from_slice(format!("{:011o}", pax_payload.len()).as_bytes());
+        pax_header[148..156].fill(b' ');
+        pax_header[156] = b'x';
+        pax_header[257..263].copy_from_slice(b"ustar\0");
+        pax_header[263..265].copy_from_slice(b"00");
+        let pax_sum: u32 = pax_header.iter().map(|&b| u32::from(b)).sum();
+        pax_header[148..156].copy_from_slice(format!("{pax_sum:06o}\0 ").as_bytes());
+        tar.extend_from_slice(&pax_header);
+        tar.extend_from_slice(&pax_payload);
+        let pax_pad = (512 - pax_payload.len() % 512) % 512;
+        tar.resize(tar.len() + pax_pad, 0);
+
+        // Fallback header name differs from flare/flare and header size is zero; PAX overrides both.
+        let mut file_header = [0u8; 512];
+        file_header[..19].copy_from_slice(b"ignored/placeholder");
+        file_header[100..107].copy_from_slice(b"0000755");
+        file_header[124..135].copy_from_slice(b"00000000000");
+        file_header[148..156].fill(b' ');
+        file_header[156] = b'0';
+        file_header[257..263].copy_from_slice(b"ustar\0");
+        file_header[263..265].copy_from_slice(b"00");
+        let file_sum: u32 = file_header.iter().map(|&b| u32::from(b)).sum();
+        file_header[148..156].copy_from_slice(format!("{file_sum:06o}\0 ").as_bytes());
+        tar.extend_from_slice(&file_header);
+        tar.extend_from_slice(&elf);
+        let file_pad = (512 - elf.len() % 512) % 512;
+        tar.resize(tar.len() + file_pad, 0);
+        tar.resize(tar.len() + 1024, 0);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar).unwrap();
+        let tgz = enc.finish().unwrap();
+
+        let extracted = extract_flare_binary_from_tgz(&tgz, "linux", "x86_64").unwrap();
+        assert_eq!(extracted, elf);
+    }
+
+    #[test]
+    fn extract_flare_binary_bounds_expanded_archive_size() {
+        let elf = fake_elf("x86_64", b"ok");
+        let filler = vec![0x41u8; 16 * 1024];
+        let tgz = build_tgz(&[("flare/filler", &filler), ("flare/flare", &elf)]);
+        let err = extract_flare_binary_from_tgz_with_limits(&tgz, "linux", "x86_64", 4096, 8192)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("decompressed release archive exceeds 8192-byte limit"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn check_release_transport_compat_rejects_linux_x86_64_roce() {
+        assert!(check_release_transport_compat("linux", "x86_64", true).is_err());
+        assert!(check_release_transport_compat("linux", "x86_64", false).is_ok());
+        assert!(check_release_transport_compat("linux", "aarch64", true).is_ok());
     }
 }

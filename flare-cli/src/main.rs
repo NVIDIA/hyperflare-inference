@@ -229,8 +229,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         #[cfg(unix)]
         cli::Command::Orbit(orbit_args) => {
-            orbit_command(orbit_args, matches.subcommand_matches("orbit").unwrap())
-                .map_err(|e| e.to_string())?;
+            let config_memory_limit = if matches!(orbit_args.command, cli::OrbitCommand::Update { .. }) {
+                configuration.memory_limit().map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            orbit_command(
+                orbit_args,
+                matches.subcommand_matches("orbit").unwrap(),
+                config_memory_limit,
+            )
+            .map_err(|e| e.to_string())?;
             return Ok(std::process::ExitCode::SUCCESS);
         }
         cli::Command::Trust {
@@ -1015,7 +1024,11 @@ fn load_core(
 
 /// Run one `flare orbit` command as the controller on this machine.
 #[cfg(unix)]
-fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(), orbit::Failure> {
+fn orbit_command(
+    args: cli::OrbitArgs,
+    matches: &clap::ArgMatches,
+    config_memory_limit: Option<flare_helios::runtime_core::MemoryLimit>,
+) -> Result<(), orbit::Failure> {
     let mut controller =
         orbit::controller::Controller::open(args.orbit_file.as_deref(), args.key_file.as_deref())?;
     match args.command {
@@ -1110,6 +1123,7 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
                     stop,
                     force,
                     dry_run,
+                    config_memory_limit,
                 },
                 &defaults,
             )

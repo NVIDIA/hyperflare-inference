@@ -2605,8 +2605,10 @@ impl Controller {
                             break;
                         }
                         Err(error) => {
-                            eprintln!("{error}");
-                            break;
+                            eprintln!(
+                                "could not confirm rank 0 on {} exited yet: {error}",
+                                zero.name
+                            );
                         }
                     }
                     if interrupted() {
@@ -2616,7 +2618,7 @@ impl Controller {
                     }
                     if Instant::now() >= deadline {
                         eprintln!(
-                            "rank 0 on {} did not exit within {}s; stopping peers now",
+                            "rank 0 on {} did not confirm exit within {}s; stopping peers now",
                             zero.name,
                             RANK_ZERO_STOP_TIMEOUT.as_secs()
                         );
@@ -2635,28 +2637,40 @@ impl Controller {
         let mut remaining = self.wait_for_exit(group, &running, peer_grace);
         if !rank_zero_exited
             && let Some((_, zero)) = members.iter().find(|(rank, _)| *rank == 0)
-            && self.group_running(zero, group).unwrap_or(false)
         {
-            remaining.insert(0, zero);
+            match self.group_running(zero, group) {
+                Ok(true) => remaining.insert(0, zero),
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!(
+                        "could not confirm rank 0 on {} exited: {error}",
+                        zero.name
+                    );
+                    remaining.insert(0, zero);
+                }
+            }
         }
         if remaining.is_empty() {
             Ok(())
         } else {
             let names: Vec<&str> = remaining.iter().map(|n| n.name.as_str()).collect();
-            Err(format!("group {group} still runs on {}", names.join(", ")).into())
+            Err(format!("group {group} still runs or could not be confirmed stopped on {}", names.join(", ")).into())
         }
     }
 
-    /// Poll `nodes` until none runs `group`, `limit` passes, or Ctrl-C; returns those still
-    /// running. A node that cannot be queried counts as not running.
+    /// Poll `nodes` until each is confirmed not running `group`, `limit` passes, or Ctrl-C;
+    /// returns nodes still running or whose status could not be queried.
     fn wait_for_exit<'a>(&self, group: &str, nodes: &[&'a Node], limit: Duration) -> Vec<&'a Node> {
         let deadline = Instant::now() + limit;
         let mut running = nodes.to_vec();
         loop {
             running.retain(|node| {
                 self.group_running(node, group).unwrap_or_else(|error| {
-                    eprintln!("{error}");
-                    false
+                    eprintln!(
+                        "could not confirm group {group} exited on {}: {error}",
+                        node.name
+                    );
+                    true
                 })
             });
             if running.is_empty() || Instant::now() >= deadline || interrupted() {
@@ -3660,8 +3674,9 @@ impl Controller {
             node: Node,
             os: String,
             arch: String,
+            roce_transport: bool,
             current_version: String,
-            pre_update_instance_id: Option<String>,
+            pre_update_instance_id: String,
             asset_name: String,
             status: NodeStatus,
             needs_update: bool,
@@ -3683,17 +3698,24 @@ impl Controller {
                 .arch
                 .clone()
                 .ok_or("agent did not report its CPU architecture")?;
+            let pre_update_instance_id = hello
+                .instance_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or("agent did not report its process instance_id")?;
+            let roce_transport = hello.roce_transport;
+            super::update::check_release_transport_compat(&os, &arch, roce_transport)?;
             let asset = release.asset_for_platform(&os, &arch)?;
             let current_version = hello
                 .cli_version
                 .clone()
                 .unwrap_or_else(|| "unknown".to_owned());
-            let pre_update_instance_id = hello.instance_id.clone();
             let needs_update = options.force || current_version != release.version;
             Ok(InspectedNode {
                 node: node.clone(),
                 os,
                 arch,
+                roce_transport,
                 current_version,
                 pre_update_instance_id,
                 asset_name: asset.name.clone(),
@@ -3769,7 +3791,10 @@ impl Controller {
                 .collect()
         };
 
-        if !unreachable_peers.is_empty() {
+        // Verify rank completeness for every affected running group before stopping any rank,
+        // even when every registered node answered (for example, after `orbit forget` dropped a
+        // node that is still running rank 0).
+        if !affected_running.is_empty() {
             let mut incomplete = Vec::new();
             for group in &affected_running {
                 let has_rank_zero = group.members.iter().any(|(rank, _, _)| *rank == 0);
@@ -3796,10 +3821,17 @@ impl Controller {
                 }
             }
             if !incomplete.is_empty() {
+                let unreachable = if unreachable_peers.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; unreachable peer node(s): {}",
+                        unreachable_peers.join("; ")
+                    )
+                };
                 return Err(format!(
-                    "cannot verify all ranks of affected running group(s) before stopping: {}; unreachable peer node(s): {}",
-                    incomplete.join("; "),
-                    unreachable_peers.join("; ")
+                    "cannot verify all ranks of affected running group(s) before stopping: {}{unreachable}",
+                    incomplete.join("; ")
                 )
                 .into());
             }
@@ -3817,6 +3849,8 @@ impl Controller {
             spec: GroupSpec,
             group_ids: Vec<String>,
             nodes: Vec<String>,
+            sleep_level: Option<u8>,
+            member_gpus: Vec<(String, Vec<String>)>,
         }
         struct AffectedEphemeral {
             name: String,
@@ -3832,9 +3866,24 @@ impl Controller {
         let mut affected_ephemeral: BTreeMap<String, AffectedEphemeral> = BTreeMap::new();
         for group in &affected_running {
             let mut group_nodes = Vec::new();
-            for (_, node, _) in &group.members {
+            let mut group_member_gpus = Vec::new();
+            let mut rank_zero_sleep = None;
+            for (rank, node, gpus) in &group.members {
                 if !group_nodes.contains(&node.name) {
                     group_nodes.push(node.name.clone());
+                }
+                group_member_gpus.push((node.name.clone(), gpus.clone()));
+                if *rank == 0 {
+                    rank_zero_sleep = queried_nodes
+                        .iter()
+                        .zip(&queried_statuses)
+                        .find(|(n, _)| n.name == node.name)
+                        .and_then(|(_, status)| {
+                            status
+                                .running()
+                                .find(|g| g.id == group.id)
+                                .and_then(|g| g.sleep_level)
+                        });
                 }
             }
             let matching_saved = saved_by_name.get(&group.name).filter(|spec| {
@@ -3852,10 +3901,16 @@ impl Controller {
                         spec: spec.clone(),
                         group_ids: Vec::new(),
                         nodes: Vec::new(),
+                        sleep_level: None,
+                        member_gpus: Vec::new(),
                     });
                 if !entry.group_ids.contains(&group.id) {
                     entry.group_ids.push(group.id.clone());
                 }
+                if entry.sleep_level.is_none() {
+                    entry.sleep_level = rank_zero_sleep;
+                }
+                entry.member_gpus.extend(group_member_gpus);
                 for node_name in group_nodes {
                     if !entry.nodes.contains(&node_name) {
                         entry.nodes.push(node_name);
@@ -3938,10 +3993,17 @@ impl Controller {
         }
 
         for (name, saved) in &affected_saved {
-            eprintln!(
-                "warning: saved group {name:?} is currently running on {}; it will be stopped for the agent update and relaunched afterwards",
-                saved.nodes.join(", ")
-            );
+            if let Some(level) = saved.sleep_level {
+                eprintln!(
+                    "warning: saved group {name:?} is currently sleeping (level {level}) on {}; it will be stopped for the agent update and relaunched awake",
+                    saved.nodes.join(", ")
+                );
+            } else {
+                eprintln!(
+                    "warning: saved group {name:?} is currently running on {}; it will be stopped for the agent update and relaunched afterwards",
+                    saved.nodes.join(", ")
+                );
+            }
         }
         for (id, eph) in &affected_ephemeral {
             eprintln!(
@@ -3960,6 +4022,40 @@ impl Controller {
         if to_update.is_empty() {
             println!("all target agents are already at flare {}", release.version);
             return Ok(());
+        }
+
+        // Refuse before stopping if a sleeping saved group shares a GPU on any node with another
+        // affected saved group: relaunching both awake would prevent the second from binding VRAM.
+        let mut sleeping_overlaps = Vec::new();
+        for (name, saved) in &affected_saved {
+            let Some(level) = saved.sleep_level else {
+                continue;
+            };
+            for (other_name, other) in &affected_saved {
+                if other_name == name {
+                    continue;
+                }
+                let overlaps = saved.member_gpus.iter().any(|(node, gpus)| {
+                    other.member_gpus.iter().any(|(other_node, other_gpus)| {
+                        node == other_node
+                            && (gpus.is_empty()
+                                || other_gpus.is_empty()
+                                || gpus.iter().any(|g| other_gpus.contains(g)))
+                    })
+                });
+                if overlaps {
+                    sleeping_overlaps.push(format!(
+                        "{name} (sleep level {level}) shares GPU(s) with {other_name}"
+                    ));
+                }
+            }
+        }
+        if !sleeping_overlaps.is_empty() {
+            return Err(format!(
+                "refusing to stop overlapping sleeping standby group(s) before update because relaunch cannot restore standby sleep before launching active workloads: {}; wake or stop the conflicting group(s) before running `flare orbit update`",
+                sleeping_overlaps.join("; ")
+            )
+            .into());
         }
 
         if !affected_ephemeral.is_empty() && !options.stop {
@@ -4035,82 +4131,196 @@ impl Controller {
 
         // Instruct each eligible remote agent to pull, verify, and install the release directly
         // from NVIDIA/hyperflare-inference GitHub Releases.
+        enum UpdateOutcome {
+            Updated(String),
+            Rejected(Failure),
+            Unreconciled(Failure),
+        }
         let target_tag = release.tag_name.clone();
         let target_version = release.version.clone();
-        let results = parallel(&eligible_to_update, |_, item| -> Result<String, Failure> {
-            let (mut session, _) = self.node_session(&item.node)?;
-            let reply_bytes = session.request(
-                frame::UPDATE,
-                &json!({
-                    "tag": target_tag,
-                }),
-            )?;
-            let reply: Value = serde_json::from_slice(&reply_bytes)?;
-            let reported = reply["version"]
-                .as_str()
-                .unwrap_or(&target_version)
-                .to_owned();
-            drop(session);
-
-            // Wait for the restarted agent to come back online and answer HELLO with both
-            // the target cli_version and a new per-process instance_id.
+        let force_update = options.force;
+        let wait_for_restart = |node: &Node, baseline_id: &str, reported: Option<&str>| -> Result<String, Failure> {
             let deadline = Instant::now() + timing.reconnect_timeout;
             if !timing.reconnect_initial_delay.is_zero() {
                 thread::sleep(timing.reconnect_initial_delay);
             }
-            let live_version = loop {
-                match self.node_session_readonly(&item.node) {
+            let label = reported.unwrap_or(target_version.as_str());
+            let mut last_err: Option<Failure> = None;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(last_err.unwrap_or_else(|| {
+                        format!(
+                            "update installed ({label}), but agent did not reconnect within {}s",
+                            timing.reconnect_timeout.as_secs()
+                        )
+                        .into()
+                    }));
+                }
+                match self.node_session_readonly_with_timeout(node, remaining) {
                     Ok((_, hello)) => {
-                        let instance_changed = match item.pre_update_instance_id.as_deref() {
-                            Some(old_id) => hello
-                                .instance_id
-                                .as_deref()
-                                .is_some_and(|new_id| new_id != old_id),
-                            None => true,
-                        };
+                        let instance_changed = hello
+                            .instance_id
+                            .as_deref()
+                            .is_some_and(|new_id| new_id != baseline_id);
                         let version_matches =
                             hello.cli_version.as_deref() == Some(target_version.as_str());
                         if instance_changed && version_matches {
-                            break target_version.clone();
+                            return Ok(target_version.clone());
                         }
-                        if Instant::now() >= deadline {
-                            if !instance_changed {
-                                return Err(format!(
-                                    "update installed ({reported}), but agent did not restart into a new process within {}s",
-                                    timing.reconnect_timeout.as_secs()
-                                )
-                                .into());
-                            }
-                            let seen = hello.cli_version.as_deref().unwrap_or("unknown");
-                            return Err(format!(
-                                "update installed ({reported}), but agent still reported flare {seen} after {}s",
+                        last_err = Some(if !instance_changed {
+                            format!(
+                                "update installed ({label}), but agent did not restart into a new process within {}s",
                                 timing.reconnect_timeout.as_secs()
                             )
-                            .into());
+                            .into()
+                        } else {
+                            let seen = hello.cli_version.as_deref().unwrap_or("unknown");
+                            format!(
+                                "update installed ({label}), but agent still reported flare {seen} after {}s",
+                                timing.reconnect_timeout.as_secs()
+                            )
+                            .into()
+                        });
+                        if Instant::now() >= deadline {
+                            return Err(last_err.unwrap());
                         }
                     }
-                    Err(_) if Instant::now() < deadline => {}
                     Err(error) => {
-                        return Err(format!(
-                            "update installed ({reported}), but agent did not reconnect within {}s: {error}",
-                            timing.reconnect_timeout.as_secs()
-                        )
-                        .into());
+                        last_err = Some(
+                            format!(
+                                "update installed ({label}), but agent did not reconnect within {}s: {error}",
+                                timing.reconnect_timeout.as_secs()
+                            )
+                            .into(),
+                        );
+                        if Instant::now() >= deadline {
+                            return Err(last_err.unwrap());
+                        }
                     }
                 }
                 thread::sleep(timing.reconnect_poll_interval);
+            }
+        };
+        let results = parallel(&eligible_to_update, |_, item| -> UpdateOutcome {
+            let (mut session, dispatch_hello) = match self.node_session(&item.node) {
+                Ok(pair) => pair,
+                Err(error) => return UpdateOutcome::Rejected(error),
             };
-            Ok(live_version)
+            if let Err(error) = dispatch_hello.require_self_update() {
+                return UpdateOutcome::Rejected(error);
+            }
+            let dispatch_os = dispatch_hello.os.as_deref().unwrap_or(&item.os);
+            let dispatch_arch = dispatch_hello.arch.as_deref().unwrap_or(&item.arch);
+            if let Err(error) = super::update::check_release_transport_compat(
+                dispatch_os,
+                dispatch_arch,
+                dispatch_hello.roce_transport,
+            ) {
+                return UpdateOutcome::Rejected(error);
+            }
+            let dispatch_instance_id = match dispatch_hello
+                .instance_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+            {
+                Some(id) => id,
+                None => {
+                    return UpdateOutcome::Rejected(
+                        "agent did not report its process instance_id on UPDATE session".into(),
+                    );
+                }
+            };
+            if dispatch_instance_id != item.pre_update_instance_id
+                && (!force_update
+                    || dispatch_os != item.os
+                    || dispatch_arch != item.arch
+                    || dispatch_hello.roce_transport != item.roce_transport)
+            {
+                return UpdateOutcome::Rejected(
+                    "agent restarted before UPDATE dispatch (instance_id changed); re-run `flare orbit update`"
+                        .into(),
+                );
+            }
+            if let Err(error) = session.set_io_timeout(Some(timing.update_rpc_timeout)) {
+                return UpdateOutcome::Rejected(error);
+            }
+            let payload = match serde_json::to_vec(&json!({ "tag": target_tag })) {
+                Ok(bytes) => bytes,
+                Err(error) => return UpdateOutcome::Rejected(error.into()),
+            };
+            if let Err(error) = session.write_frame(frame::UPDATE, &payload) {
+                return UpdateOutcome::Rejected(error);
+            }
+            let reported = match session.read_frame() {
+                Ok((frame::OK, reply_bytes)) => {
+                    let reply: Value = match serde_json::from_slice(&reply_bytes) {
+                        Ok(val) => val,
+                        Err(error) => {
+                            drop(session);
+                            return match wait_for_restart(&item.node, &dispatch_instance_id, None) {
+                                Ok(v) => UpdateOutcome::Updated(v),
+                                Err(_) => UpdateOutcome::Unreconciled(error.into()),
+                            };
+                        }
+                    };
+                    reply["version"]
+                        .as_str()
+                        .unwrap_or(&target_version)
+                        .to_owned()
+                }
+                Ok((frame::ERROR, body)) => {
+                    return UpdateOutcome::Rejected(
+                        String::from_utf8_lossy(&body).into_owned().into(),
+                    );
+                }
+                Ok((found, _)) => {
+                    drop(session);
+                    return UpdateOutcome::Unreconciled(
+                        format!("unexpected frame {found}, expected OK").into(),
+                    );
+                }
+                Err(transport_error) => {
+                    eprintln!(
+                        "{}: lost connection waiting for UPDATE reply ({transport_error}); checking whether the agent restarted",
+                        item.node.name
+                    );
+                    drop(session);
+                    return match wait_for_restart(&item.node, &dispatch_instance_id, None) {
+                        Ok(live_version) => UpdateOutcome::Updated(live_version),
+                        Err(reconnect_error) => UpdateOutcome::Unreconciled(
+                            format!("lost UPDATE reply ({transport_error}); {reconnect_error}")
+                                .into(),
+                        ),
+                    };
+                }
+            };
+            drop(session);
+
+            // Wait for the restarted agent to come back online and answer HELLO with both
+            // the target cli_version and a new per-process instance_id relative to the dispatch
+            // session that actually executed UPDATE.
+            match wait_for_restart(&item.node, &dispatch_instance_id, Some(&reported)) {
+                Ok(live_version) => UpdateOutcome::Updated(live_version),
+                Err(error) => UpdateOutcome::Unreconciled(error),
+            }
         });
 
         let mut failures = Vec::new();
+        let mut unreconciled_nodes: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for (item, result) in eligible_to_update.iter().zip(results) {
             match result {
-                Ok(live_version) => {
+                UpdateOutcome::Updated(live_version) => {
                     println!("{}: updated to flare {live_version}", item.node.name);
                 }
-                Err(error) => {
+                UpdateOutcome::Rejected(error) => {
                     eprintln!("{}: update failed: {error}", item.node.name);
+                    failures.push(format!("{}: {error}", item.node.name));
+                }
+                UpdateOutcome::Unreconciled(error) => {
+                    eprintln!("{}: update failed (unconfirmed restart): {error}", item.node.name);
+                    unreconciled_nodes.insert(item.node.name.clone());
                     failures.push(format!("{}: {error}", item.node.name));
                 }
             }
@@ -4129,6 +4339,16 @@ impl Controller {
                 eprintln!(
                     "group {name}: skipping relaunch because it did not stop cleanly"
                 );
+                continue;
+            }
+            if saved
+                .nodes
+                .iter()
+                .any(|node_name| unreconciled_nodes.contains(node_name))
+            {
+                let msg = "skipping relaunch because an agent on this group did not confirm restart after UPDATE";
+                eprintln!("group {name}: {msg}");
+                relaunch_failures.push(format!("{name}: {msg}"));
                 continue;
             }
             let checked = (|| -> Result<Orbit, Failure> {
@@ -4165,7 +4385,7 @@ impl Controller {
                     dry_run: false,
                     gpus: Vec::new(),
                     serving: Vec::new(),
-                    config_memory_limit: None,
+                    config_memory_limit: options.config_memory_limit,
                     rank_zero: Vec::new(),
                     roce_ring: false,
                     transfer_streams: None,
@@ -4256,6 +4476,7 @@ pub struct UpdateOptions {
     pub stop: bool,
     pub force: bool,
     pub dry_run: bool,
+    pub config_memory_limit: Option<MemoryLimit>,
 }
 
 #[derive(Clone, Copy)]
@@ -4264,6 +4485,7 @@ pub(crate) struct UpdateTiming {
     pub(crate) reconnect_initial_delay: Duration,
     pub(crate) reconnect_poll_interval: Duration,
     pub(crate) stop_peer_grace: Duration,
+    pub(crate) update_rpc_timeout: Duration,
 }
 
 impl Default for UpdateTiming {
@@ -4273,6 +4495,7 @@ impl Default for UpdateTiming {
             reconnect_initial_delay: Duration::from_millis(200),
             reconnect_poll_interval: Duration::from_millis(250),
             stop_peer_grace: PEER_GRACE,
+            update_rpc_timeout: Duration::from_secs(360),
         }
     }
 }
@@ -7649,6 +7872,7 @@ mod tests {
                         os: None,
                         arch: None,
                         instance_id: None,
+                        roce_transport: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;
@@ -9717,6 +9941,7 @@ mod tests {
                         os: None,
                         arch: None,
                         instance_id: None,
+                        roce_transport: false,
                     };
                     let _ = exchange_hello(&mut session, &hello);
                 }));
@@ -9881,6 +10106,7 @@ mod tests {
                             os: None,
                             arch: None,
                             instance_id: None,
+                            roce_transport: false,
                         };
                         if exchange_hello(&mut session, &hello).is_err() {
                             return;
@@ -11772,7 +11998,7 @@ mod tests {
         fs::write(
             &ign_bin,
             format!(
-                "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\nwait\n",
+                "#!/bin/sh\nsleep 60 &\necho $! > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\nwait\n",
                 marker_pid.display()
             ),
         )
@@ -12883,6 +13109,7 @@ mod tests {
                         os: None,
                         arch: None,
                         instance_id: None,
+                        roce_transport: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;
@@ -14286,6 +14513,7 @@ mod tests {
                             os: None,
                             arch: None,
                             instance_id: None,
+                            roce_transport: false,
                         };
                         if exchange_hello(&mut session, &hello).is_err() {
                             return;
@@ -14472,6 +14700,7 @@ mod tests {
                             os: None,
                             arch: None,
                             instance_id: None,
+                            roce_transport: false,
                         };
                         if exchange_hello(&mut session, &hello).is_err() {
                             return;
@@ -14984,6 +15213,7 @@ mod tests {
                     stop: false,
                     force: false,
                     dry_run: true,
+                    config_memory_limit: None,
                 },
                 &defaults,
             )
@@ -15004,6 +15234,7 @@ mod tests {
                     stop: false,
                     force: false,
                     dry_run: false,
+                    config_memory_limit: None,
                 },
                 &defaults,
             )
@@ -15025,6 +15256,7 @@ mod tests {
                     stop: false,
                     force: false,
                     dry_run: false,
+                    config_memory_limit: None,
                 },
                 &defaults,
             )
@@ -15204,6 +15436,7 @@ mod tests {
                         os: Some("linux".into()),
                         arch: Some("x86_64".into()),
                         instance_id: Some(s_inst.lock().unwrap().clone()),
+                        roce_transport: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         continue;
@@ -15374,6 +15607,7 @@ mod tests {
                     stop: false,
                     force: false,
                     dry_run: false,
+                    config_memory_limit: None,
                 },
                 &defaults,
             )
@@ -15425,6 +15659,7 @@ mod tests {
                         stop: false,
                         force: false,
                         dry_run: false,
+                        config_memory_limit: None,
                     },
                     &defaults,
                 )
@@ -15461,6 +15696,7 @@ mod tests {
             reconnect_initial_delay: Duration::from_millis(10),
             reconnect_poll_interval: Duration::from_millis(20),
             stop_peer_grace: Duration::from_millis(50),
+            update_rpc_timeout: Duration::from_secs(5),
         };
         controller
             .update_from_api_with_timing(
@@ -15472,6 +15708,7 @@ mod tests {
                     stop: false,
                     force: false,
                     dry_run: false,
+                    config_memory_limit: None,
                 },
                 &defaults,
                 fast,
@@ -15604,6 +15841,7 @@ mod tests {
                     os: Some("linux".into()),
                     arch: Some("x86_64".into()),
                     instance_id: Some(advertised_inst),
+                    roce_transport: false,
                 };
                 if exchange_hello(&mut session, &hello).is_err() {
                     continue;
@@ -15659,6 +15897,7 @@ mod tests {
             reconnect_initial_delay: Duration::from_millis(10),
             reconnect_poll_interval: Duration::from_millis(20),
             stop_peer_grace: Duration::from_millis(50),
+            update_rpc_timeout: Duration::from_secs(5),
         };
 
         // 1. --force on an already-current node must wait for the new instance_id rather than
@@ -15673,6 +15912,7 @@ mod tests {
                     stop: false,
                     force: true,
                     dry_run: false,
+                    config_memory_limit: None,
                 },
                 &defaults,
                 fast,
@@ -15692,6 +15932,7 @@ mod tests {
             reconnect_initial_delay: Duration::from_millis(10),
             reconnect_poll_interval: Duration::from_millis(20),
             stop_peer_grace: Duration::from_millis(50),
+            update_rpc_timeout: Duration::from_secs(5),
         };
         let err = controller
             .update_from_api_with_timing(
@@ -15703,6 +15944,7 @@ mod tests {
                     stop: false,
                     force: true,
                     dry_run: false,
+                    config_memory_limit: None,
                 },
                 &defaults,
                 short_timeout,
@@ -15949,6 +16191,7 @@ mod tests {
                         os: Some("linux".into()),
                         arch: Some("x86_64".into()),
                         instance_id: Some(s_inst.lock().unwrap().clone()),
+                        roce_transport: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         continue;
@@ -16112,6 +16355,7 @@ mod tests {
             reconnect_initial_delay: Duration::from_millis(10),
             reconnect_poll_interval: Duration::from_millis(20),
             stop_peer_grace: Duration::from_millis(50),
+            update_rpc_timeout: Duration::from_secs(5),
         };
         let err = ctrl_unreachable
             .update_from_api_with_timing(
@@ -16123,6 +16367,7 @@ mod tests {
                     stop: false,
                     force: false,
                     dry_run: false,
+                    config_memory_limit: None,
                 },
                 &defaults,
                 fast,
@@ -16155,6 +16400,7 @@ mod tests {
                     stop: false,
                     force: false,
                     dry_run: false,
+                    config_memory_limit: None,
                 },
                 &defaults,
                 fast,
@@ -16209,6 +16455,7 @@ mod tests {
                     stop: false,
                     force: true,
                     dry_run: false,
+                    config_memory_limit: None,
                 },
                 &defaults,
                 fast,
@@ -16226,6 +16473,652 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        http_handle.join().unwrap();
+    }
+
+    #[test]
+    fn orbit_update_rejects_roce_incomplete_ranks_and_sleeping_overlap_before_stop() {
+        use crate::orbit::{
+            PROTOCOL_VERSION,
+            agent::{self, Hello, exchange_hello},
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::tempdir().unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        http_listener.set_nonblocking(true).unwrap();
+        let stop_http = Arc::new(AtomicBool::new(false));
+        let stop_http_t = stop_http.clone();
+        let release_json = json!({
+            "tag_name": "v0.2.0",
+            "assets": [{
+                "name": "flare-linux-amd64.tgz",
+                "browser_download_url": format!("http://{http_addr}/dl/flare-linux-amd64.tgz"),
+                "size": 100
+            }]
+        })
+        .to_string();
+        let http_handle = thread::spawn(move || {
+            while !stop_http_t.load(Ordering::Relaxed) {
+                match http_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            release_json.len(),
+                            release_json
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let controller_key = Key::from_seed(&[111; 32]).unwrap();
+        let owner_hex = controller_key.public().to_hex();
+        let controllers_record = agent::tests::record(&controller_key);
+        let agent_key = Key::from_seed(&[112; 32]).unwrap();
+        let agent_pub = agent_key.public().to_hex();
+        let agent_fp = agent_key.public().fingerprint();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+
+        #[derive(Clone)]
+        struct Mode {
+            roce: bool,
+            groups: Vec<Value>,
+        }
+        let spec_a = GroupSpec {
+            name: "svc-a".into(),
+            core: "demo/a".into(),
+            nodes: vec!["node-1".into()],
+            gpus: Vec::new(),
+            serving: Vec::new(),
+            rank_zero: Vec::new(),
+            publisher_keys: Vec::new(),
+            trust_store: None,
+            roce_ring: false,
+            transfer_streams: None,
+            roce_chain: false,
+            roce_hairpin: false,
+            executable: None,
+        };
+        let spec_b = GroupSpec {
+            name: "svc-b".into(),
+            core: "demo/b".into(),
+            nodes: vec!["node-1".into()],
+            gpus: Vec::new(),
+            serving: Vec::new(),
+            rank_zero: Vec::new(),
+            publisher_keys: Vec::new(),
+            trust_store: None,
+            roce_ring: false,
+            transfer_streams: None,
+            roce_chain: false,
+            roce_hairpin: false,
+            executable: None,
+        };
+        let mode = Arc::new(Mutex::new(Mode {
+            roce: true,
+            groups: Vec::new(),
+        }));
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let stop_agent = Arc::new(AtomicBool::new(false));
+        let mode_t = mode.clone();
+        let stop_called_t = stop_called.clone();
+        let stop_agent_t = stop_agent.clone();
+        let agent_key_t = Key::from_seed(&[112; 32]).unwrap();
+        let agent_handle = thread::spawn(move || {
+            while !stop_agent_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let Ok(mut session) = Session::accept(stream, &agent_key_t) else {
+                            continue;
+                        };
+                        let _ = session.clear_timeouts();
+                        let cur = mode_t.lock().unwrap().clone();
+                        let hello = Hello {
+                            version: PROTOCOL_VERSION,
+                            kind: "node".into(),
+                            name: "node-1".into(),
+                            public_key: agent_key_t.public().to_hex(),
+                            controllers_revision: 1,
+                            free_bytes: 1 << 40,
+                            executable: Some("/usr/local/bin/flare".into()),
+                            download_progress: false,
+                            roce_hairpin: true,
+                            sleep: true,
+                            sparse_transfer: true,
+                            rendezvous_auth: true,
+                            self_update: true,
+                            cli_version: Some("0.1.0".into()),
+                            os: Some("linux".into()),
+                            arch: Some("x86_64".into()),
+                            instance_id: Some("inst-1".into()),
+                            roce_transport: cur.roce,
+                        };
+                        if exchange_hello(&mut session, &hello).is_err() {
+                            continue;
+                        }
+                        while let Ok((tag, len)) = session.read_header() {
+                            let Ok(_) = session.read_body(len, FRAME_LIMIT) else {
+                                break;
+                            };
+                            match tag {
+                                frame::STATUS => {
+                                    let body = json!({
+                                        "fingerprint": agent_key_t.public().fingerprint(),
+                                        "free_bytes": 1u64 << 40,
+                                        "controllers_revision": 1,
+                                        "group": cur.groups.first(),
+                                        "groups": cur.groups,
+                                        "gpus": [],
+                                        "cores": [],
+                                        "supports_spec_digest": true,
+                                    });
+                                    let _ = session.ok(&serde_json::to_vec(&body).unwrap());
+                                }
+                                frame::STOP => {
+                                    stop_called_t.store(true, Ordering::SeqCst);
+                                    let _ = session.ok(br#"{"stopped":true}"#);
+                                }
+                                _ => {
+                                    let _ = session.error("unexpected frame");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let node = Node {
+            name: "node-1".into(),
+            address: addr,
+            public_key: agent_pub,
+            fingerprint: agent_fp,
+        };
+        let orbit_path = temp.path().join("orbit.toml");
+        let orbit = Orbit {
+            controllers: Some(controllers_record),
+            node: vec![node],
+            cluster: BTreeMap::new(),
+            group: vec![spec_a.clone(), spec_b.clone()],
+        };
+        orbit.save(&orbit_path).unwrap();
+        let mut controller = Controller::new(controller_key, orbit, orbit_path);
+        let api_base = format!("http://{http_addr}");
+        let defaults = crate::cli::Run::orbit_defaults();
+        let fast = UpdateTiming {
+            reconnect_timeout: Duration::from_secs(1),
+            reconnect_initial_delay: Duration::from_millis(10),
+            reconnect_poll_interval: Duration::from_millis(20),
+            stop_peer_grace: Duration::from_millis(50),
+            update_rpc_timeout: Duration::from_secs(2),
+        };
+
+        // 1. Linux x86_64 RoCE build must be refused before STOP.
+        let err = controller
+            .update_from_api_with_timing(
+                &api_base,
+                UpdateOptions {
+                    cluster: None,
+                    nodes: Vec::new(),
+                    version: None,
+                    stop: false,
+                    force: false,
+                    dry_run: false,
+                    config_memory_limit: None,
+                },
+                &defaults,
+                fast,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Linux x86_64 RoCE build"), "got: {err}");
+        assert!(!stop_called.load(Ordering::SeqCst));
+
+        // 2. Incomplete rank set (missing rank 0) must be refused even with no unreachable peer.
+        {
+            let mut m = mode.lock().unwrap();
+            m.roce = false;
+            m.groups = vec![json!({
+                "id": "grp-incomplete",
+                "name": "svc-a",
+                "rank": 1,
+                "core": "demo/a",
+                "gpus": [],
+                "pid": 100,
+                "running": true,
+                "exit": null,
+                "uptime_seconds": 10,
+                "spec_digest": spec_a.digest(),
+                "owner": owner_hex,
+                "world_size": 2,
+            })];
+        }
+        let err = controller
+            .update_from_api_with_timing(
+                &api_base,
+                UpdateOptions {
+                    cluster: None,
+                    nodes: Vec::new(),
+                    version: None,
+                    stop: true,
+                    force: false,
+                    dry_run: false,
+                    config_memory_limit: None,
+                },
+                &defaults,
+                fast,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot verify all ranks of affected running group(s)"),
+            "got: {err}"
+        );
+        assert!(!stop_called.load(Ordering::SeqCst));
+
+        // 3. Overlapping sleeping standby saved group must be refused before STOP.
+        {
+            let mut m = mode.lock().unwrap();
+            m.groups = vec![
+                json!({
+                    "id": "grp-sleep",
+                    "name": "svc-a",
+                    "rank": 0,
+                    "core": "demo/a",
+                    "gpus": ["GPU-0"],
+                    "pid": 101,
+                    "running": true,
+                    "sleeping": true,
+                    "sleep_level": 2,
+                    "exit": null,
+                    "uptime_seconds": 10,
+                    "spec_digest": spec_a.digest(),
+                    "owner": owner_hex,
+                    "world_size": 1,
+                }),
+                json!({
+                    "id": "grp-active",
+                    "name": "svc-b",
+                    "rank": 0,
+                    "core": "demo/b",
+                    "gpus": ["GPU-0"],
+                    "pid": 102,
+                    "running": true,
+                    "sleeping": false,
+                    "sleep_level": null,
+                    "exit": null,
+                    "uptime_seconds": 10,
+                    "spec_digest": spec_b.digest(),
+                    "owner": owner_hex,
+                    "world_size": 1,
+                }),
+            ];
+        }
+        let err = controller
+            .update_from_api_with_timing(
+                &api_base,
+                UpdateOptions {
+                    cluster: None,
+                    nodes: Vec::new(),
+                    version: None,
+                    stop: false,
+                    force: false,
+                    dry_run: false,
+                    config_memory_limit: None,
+                },
+                &defaults,
+                fast,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("overlapping sleeping standby group"),
+            "got: {err}"
+        );
+        assert!(!stop_called.load(Ordering::SeqCst));
+
+        stop_agent.store(true, Ordering::Relaxed);
+        stop_http.store(true, Ordering::Relaxed);
+        agent_handle.join().unwrap();
+        http_handle.join().unwrap();
+    }
+
+    #[test]
+    fn stop_group_treats_lost_status_after_stop_as_unconfirmed_failure() {
+        use crate::orbit::{
+            PROTOCOL_VERSION,
+            agent::{self, Hello, exchange_hello},
+        };
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let controller_key = Key::from_seed(&[113; 32]).unwrap();
+        let controllers_record = agent::tests::record(&controller_key);
+        let seeds: [u8; 2] = [114, 115];
+        let mut nodes = Vec::new();
+        let mut handles = Vec::new();
+        let stop_agents = Arc::new(AtomicBool::new(false));
+        let rank_zero_stopped = Arc::new(AtomicBool::new(false));
+        let fail_status_after_stop = [
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        ];
+        for (idx, seed) in seeds.into_iter().enumerate() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            listener.set_nonblocking(true).unwrap();
+            let key_t = Key::from_seed(&[seed; 32]).unwrap();
+            let pub_hex = key_t.public().to_hex();
+            let fp = key_t.public().fingerprint();
+            let stop_flag = stop_agents.clone();
+            let fail_flag = fail_status_after_stop[idx].clone();
+            let stopped = rank_zero_stopped.clone();
+            let name = format!("stop-node-{idx}");
+            nodes.push(Node {
+                name: name.clone(),
+                address: addr,
+                public_key: pub_hex,
+                fingerprint: fp,
+            });
+            handles.push(thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let Ok(mut session) = Session::accept(stream, &key_t) else {
+                                continue;
+                            };
+                            let _ = session.clear_timeouts();
+                            let hello = Hello {
+                                version: PROTOCOL_VERSION,
+                                kind: "node".into(),
+                                name: name.clone(),
+                                public_key: key_t.public().to_hex(),
+                                controllers_revision: 1,
+                                free_bytes: 1 << 40,
+                                executable: Some("/usr/local/bin/flare".into()),
+                                download_progress: false,
+                                roce_hairpin: true,
+                                sleep: true,
+                                sparse_transfer: true,
+                                rendezvous_auth: true,
+                                self_update: true,
+                                cli_version: Some("0.1.0".into()),
+                                os: Some("linux".into()),
+                                arch: Some("x86_64".into()),
+                                instance_id: Some(format!("inst-{idx}")),
+                                roce_transport: false,
+                            };
+                            if exchange_hello(&mut session, &hello).is_err() {
+                                continue;
+                            }
+                            while let Ok((tag, len)) = session.read_header() {
+                                let Ok(_) = session.read_body(len, FRAME_LIMIT) else {
+                                    break;
+                                };
+                                match tag {
+                                    frame::STOP => {
+                                        stopped.store(true, Ordering::SeqCst);
+                                        let _ = session.ok(br#"{"stopped":true}"#);
+                                    }
+                                    frame::STATUS => {
+                                        if stopped.load(Ordering::SeqCst)
+                                            && fail_flag.load(Ordering::SeqCst)
+                                        {
+                                            let _ = session.error("status unavailable");
+                                        } else {
+                                            let body = json!({
+                                                "fingerprint": key_t.public().fingerprint(),
+                                                "free_bytes": 1u64 << 40,
+                                                "controllers_revision": 1,
+                                                "group": null,
+                                                "groups": [],
+                                                "gpus": [],
+                                                "cores": [],
+                                                "supports_spec_digest": true,
+                                            });
+                                            let _ = session.ok(&serde_json::to_vec(&body).unwrap());
+                                        }
+                                    }
+                                    _ => {
+                                        let _ = session.error("unexpected frame");
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let orbit = Orbit {
+            controllers: Some(controllers_record),
+            node: nodes.clone(),
+            cluster: BTreeMap::new(),
+            group: Vec::new(),
+        };
+        orbit.save(&orbit_path).unwrap();
+        let controller = Controller::new(controller_key, orbit, orbit_path);
+        let members = vec![(0, nodes[0].clone()), (1, nodes[1].clone())];
+
+        // Lost STATUS on a peer after STOP must fail stop_group.
+        fail_status_after_stop[0].store(false, Ordering::SeqCst);
+        fail_status_after_stop[1].store(true, Ordering::SeqCst);
+        let err = controller
+            .stop_group_with_peer_grace("grp-lost", &members, Duration::from_millis(120))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("could not be confirmed stopped") && err.contains("stop-node-1"),
+            "got: {err}"
+        );
+
+        stop_agents.store(true, Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn orbit_update_bounds_hanging_update_reply() {
+        use crate::orbit::{
+            PROTOCOL_VERSION,
+            agent::{self, Hello, exchange_hello},
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        http_listener.set_nonblocking(true).unwrap();
+        let stop_http = Arc::new(AtomicBool::new(false));
+        let stop_http_t = stop_http.clone();
+        let release_json = json!({
+            "tag_name": "v0.2.0",
+            "assets": [{
+                "name": "flare-linux-amd64.tgz",
+                "browser_download_url": format!("http://{http_addr}/dl/flare-linux-amd64.tgz"),
+                "size": 100
+            }]
+        })
+        .to_string();
+        let http_handle = thread::spawn(move || {
+            while !stop_http_t.load(Ordering::Relaxed) {
+                match http_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            release_json.len(),
+                            release_json
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let controller_key = Key::from_seed(&[116; 32]).unwrap();
+        let controllers_record = agent::tests::record(&controller_key);
+        let agent_key = Key::from_seed(&[117; 32]).unwrap();
+        let agent_pub = agent_key.public().to_hex();
+        let agent_fp = agent_key.public().fingerprint();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let stop_agent = Arc::new(AtomicBool::new(false));
+        let stop_agent_t = stop_agent.clone();
+        let agent_key_t = agent_key;
+        let agent_handle = thread::spawn(move || {
+            while !stop_agent_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let Ok(mut session) = Session::accept(stream, &agent_key_t) else {
+                            continue;
+                        };
+                        let _ = session.clear_timeouts();
+                        let hello = Hello {
+                            version: PROTOCOL_VERSION,
+                            kind: "node".into(),
+                            name: "hang-node".into(),
+                            public_key: agent_key_t.public().to_hex(),
+                            controllers_revision: 1,
+                            free_bytes: 1 << 40,
+                            executable: Some("/usr/local/bin/flare".into()),
+                            download_progress: false,
+                            roce_hairpin: true,
+                            sleep: true,
+                            sparse_transfer: true,
+                            rendezvous_auth: true,
+                            self_update: true,
+                            cli_version: Some("0.1.0".into()),
+                            os: Some("linux".into()),
+                            arch: Some("x86_64".into()),
+                            instance_id: Some("inst-hang".into()),
+                            roce_transport: false,
+                        };
+                        if exchange_hello(&mut session, &hello).is_err() {
+                            continue;
+                        }
+                        while let Ok((tag, len)) = session.read_header() {
+                            let Ok(_) = session.read_body(len, FRAME_LIMIT) else {
+                                break;
+                            };
+                            match tag {
+                                frame::STATUS => {
+                                    let body = json!({
+                                        "fingerprint": agent_key_t.public().fingerprint(),
+                                        "free_bytes": 1u64 << 40,
+                                        "controllers_revision": 1,
+                                        "group": null,
+                                        "groups": [],
+                                        "gpus": [],
+                                        "cores": [],
+                                        "supports_spec_digest": true,
+                                    });
+                                    let _ = session.ok(&serde_json::to_vec(&body).unwrap());
+                                }
+                                frame::UPDATE => {
+                                    // Keep the socket open without replying until the controller
+                                    // times out.
+                                    thread::sleep(Duration::from_millis(700));
+                                    break;
+                                }
+                                _ => {
+                                    let _ = session.error("unexpected frame");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let node = Node {
+            name: "hang-node".into(),
+            address: addr,
+            public_key: agent_pub,
+            fingerprint: agent_fp,
+        };
+        let orbit_path = temp.path().join("orbit.toml");
+        let orbit = Orbit {
+            controllers: Some(controllers_record),
+            node: vec![node],
+            cluster: BTreeMap::new(),
+            group: Vec::new(),
+        };
+        orbit.save(&orbit_path).unwrap();
+        let mut controller = Controller::new(controller_key, orbit, orbit_path);
+        let api_base = format!("http://{http_addr}");
+        let defaults = crate::cli::Run::orbit_defaults();
+        let started = Instant::now();
+        let err = controller
+            .update_from_api_with_timing(
+                &api_base,
+                UpdateOptions {
+                    cluster: None,
+                    nodes: Vec::new(),
+                    version: None,
+                    stop: false,
+                    force: false,
+                    dry_run: false,
+                    config_memory_limit: None,
+                },
+                &defaults,
+                UpdateTiming {
+                    reconnect_timeout: Duration::from_millis(150),
+                    reconnect_initial_delay: Duration::from_millis(10),
+                    reconnect_poll_interval: Duration::from_millis(20),
+                    stop_peer_grace: Duration::from_millis(50),
+                    update_rpc_timeout: Duration::from_millis(200),
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(err.contains("lost UPDATE reply"), "got: {err}");
+
+        stop_agent.store(true, Ordering::Relaxed);
+        stop_http.store(true, Ordering::Relaxed);
+        agent_handle.join().unwrap();
         http_handle.join().unwrap();
     }
 }

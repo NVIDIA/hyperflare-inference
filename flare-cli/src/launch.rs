@@ -433,6 +433,7 @@ mod tests {
                         os: None,
                         arch: None,
                         instance_id: None,
+                        roce_transport: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;

@@ -310,23 +310,47 @@ impl Session {
         Ok((self.stream.local_addr()?, self.stream.peer_addr()?))
     }
 
+    /// Set both read and write timeouts on the underlying TCP stream.
+    pub(crate) fn set_io_timeout(&self, timeout: Option<Duration>) -> Result<(), Failure> {
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)?;
+        Ok(())
+    }
+
     /// Open a session to `address` as the initiator.
     pub fn connect(address: &str, key: &Key) -> Result<Self, Failure> {
+        Self::connect_with_timeout(address, key, Duration::from_secs(10))
+    }
+
+    /// Open a session to `address` with an explicit connect and handshake timeout.
+    pub(crate) fn connect_with_timeout(
+        address: &str,
+        key: &Key,
+        timeout: Duration,
+    ) -> Result<Self, Failure> {
         let stream = TcpStream::connect_timeout(
             &address
                 .to_socket_addrs()
                 .map_err(|e| format!("cannot resolve {address}: {e}"))?
                 .next()
                 .ok_or_else(|| format!("cannot resolve {address}"))?,
-            Duration::from_secs(10),
+            timeout,
         )
         .map_err(|e| format!("cannot reach flare agent at {address}: {e}"))?;
-        Self::initiate(stream, key)
+        Self::initiate_with_timeout(stream, key, timeout)
     }
 
-    pub fn initiate(mut stream: TcpStream, key: &Key) -> Result<Self, Failure> {
+    pub fn initiate(stream: TcpStream, key: &Key) -> Result<Self, Failure> {
+        Self::initiate_with_timeout(stream, key, HANDSHAKE_TIMEOUT)
+    }
+
+    fn initiate_with_timeout(
+        mut stream: TcpStream,
+        key: &Key,
+        timeout: Duration,
+    ) -> Result<Self, Failure> {
         stream.set_nodelay(true)?;
-        let deadline = Some(Instant::now() + HANDSHAKE_TIMEOUT);
+        let deadline = Some(Instant::now() + timeout);
         let rng = ring::rand::SystemRandom::new();
         let ephemeral = EphemeralPrivateKey::generate(&X25519, &rng).map_err(|_| "no entropy")?;
         let mine = ephemeral
