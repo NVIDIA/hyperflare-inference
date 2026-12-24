@@ -144,11 +144,10 @@ impl Client {
             Session::connect(address, &self.key)?
         };
         if let Some(deadline) = deadline {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
+            if deadline.saturating_duration_since(std::time::Instant::now()).is_zero() {
                 return Err(format!("timed out waiting for HELLO from {address}").into());
             }
-            session.set_io_timeout(Some(remaining))?;
+            session.set_auth_deadline(Some(deadline));
         }
         let mine = Hello {
             version: PROTOCOL_VERSION,
@@ -171,6 +170,9 @@ impl Client {
             roce_transport: cfg!(feature = "roce"),
         };
         let hello = exchange_hello(&mut session, &mine)?;
+        if deadline.is_some() {
+            session.clear_timeouts()?;
+        }
         if hello.kind != "node" {
             return Err(format!("{address} is a flare {}, not an agent node", hello.kind).into());
         }

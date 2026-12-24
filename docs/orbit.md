@@ -267,8 +267,9 @@ frames up to hundreds of GiB, and one encryption thread per connection. Unknown 
 `PAIR`. Frame tags live in [`flare-cli/src/orbit/mod.rs`](../flare-cli/src/orbit/mod.rs).
 
 Controllers and agents must match exact protocol version `7`; `HELLO` negotiates optional
-`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, `rendezvous_auth`, and
-`self_update` flags within version 7.
+`executable`, `download_progress`, `roce_hairpin`, `sparse_transfer`, `rendezvous_auth`,
+`self_update`, and `roce_transport` flags, plus optional `cli_version`, `os`, `arch`, and
+per-process `instance_id` metadata fields within version 7.
 `rendezvous_auth` advertises that an agent reads `Grant.rendezvous_token`, writes an ephemeral
 mode-`0600` token file unlinked on group exit, and passes `--rendezvous-token-file` to
 `flare run`; when all participating agents advertise `rendezvous_auth`, `flare orbit run` and
@@ -382,8 +383,13 @@ fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
   relaunching each saved group. When serving groups are running on nodes scheduled for update,
   `orbit update` warns on stderr before making changes: saved `[[group]]` workloads matching
   controller ownership and `GroupSpec::digest()` across all ranks are stopped cleanly (rank
-  zero first) and relaunched detached once agents reconnect; ephemeral, unmanaged, drifted, or
+  zero first) and relaunched awake and detached once agents reconnect; if a sleeping saved group shares a GPU on any node
+  with another affected saved group, `orbit update` refuses before stopping any group so the
+  conflicting group can be woken or stopped first. Ephemeral, unmanaged, drifted, or
   foreign-owned groups cannot be relaunched automatically and are refused unless `--stop` is
-  passed. `--dry-run` prints the update plan and running-group warnings without modifying any
-  node, and `--force` reinstalls nodes already reporting the target version. Agents predating
-  `HELLO.self_update` must be updated once locally with `flare agent install`.
+  passed. Agents reporting `roce_transport` on Linux `x86_64` are also refused before stopping
+  any group because the published `flare-linux-amd64.tgz` archive does not include
+  `--features roce`; update those nodes manually with a RoCE-enabled binary and
+  `flare agent install`. `--dry-run` prints the update plan and running-group warnings without
+  modifying any node, and `--force` reinstalls nodes already reporting the target version.
+  Agents predating `HELLO.self_update` must be updated once locally with `flare agent install`.

@@ -4495,7 +4495,7 @@ impl Default for UpdateTiming {
             reconnect_initial_delay: Duration::from_millis(200),
             reconnect_poll_interval: Duration::from_millis(250),
             stop_peer_grace: PEER_GRACE,
-            update_rpc_timeout: Duration::from_secs(360),
+            update_rpc_timeout: Duration::from_secs(390),
         }
     }
 }
@@ -14938,6 +14938,12 @@ mod tests {
                             sleep: true,
                             sparse_transfer: true,
                             rendezvous_auth: true,
+                            self_update: false,
+                            cli_version: None,
+                            os: None,
+                            arch: None,
+                            instance_id: None,
+                            roce_transport: false,
                         };
                         if exchange_hello(&mut session, &hello).is_err() {
                             return;
