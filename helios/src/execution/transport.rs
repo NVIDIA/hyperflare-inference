@@ -88,7 +88,9 @@ pub(crate) mod host_wait {
     /// Minimum wait limit (microseconds) sampled by the Intel `UMWAIT` runtime circuit breaker so
     /// sub-5 us deadline tails do not trigger false positives.
     const MIN_CIRCUIT_BREAKER_LIMIT_US: u64 = 5;
-    /// Tumbling window and trip count for missed store wakes (`UMWAIT` `CF == 1` with `word != old`).
+    /// Tumbling window and trip count for missed store wakes (`UMWAIT` reached either the OS
+    /// `IA32_UMWAIT_CONTROL` limit with `CF == 1` or the caller's `EDX:EAX` deadline while the
+    /// post-wait reload observed `word != old`).
     const MISSED_WAKE_WINDOW: u32 = 16;
     const MISSED_WAKE_THRESHOLD: u32 = 4;
     /// Tumbling window and trip count for degenerate immediate exits (`UMWAIT` `CF == 0`,
@@ -214,10 +216,20 @@ pub(crate) mod host_wait {
     pub(super) enum UmwaitOutcome {
         /// Post-`UMONITOR` re-check observed a changed word before `UMWAIT` executed.
         ChangedBeforeWait,
-        /// `UMWAIT` executed and exited before its TSC deadline (`CF == 0`).
-        WokeEarly,
-        /// `UMWAIT` executed and exited at its TSC deadline or `IA32_UMWAIT_CONTROL` cap (`CF == 1`).
-        TimedOut,
+        /// `UMWAIT` executed and returned with `CF == 0` (store/interrupt wake or caller's
+        /// `EDX:EAX` TSC deadline reached).
+        Exited,
+        /// `UMWAIT` executed and returned with `CF == 1` (`IA32_UMWAIT_CONTROL` OS limit
+        /// reached).
+        OsLimitReached,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct UmwaitResult {
+        pub(super) outcome: UmwaitOutcome,
+        /// Elapsed TSC ticks between serialized `RDTSC` reads immediately before and after
+        /// `UMWAIT` (before the caller's post-wait reload). Zero when `ChangedBeforeWait`.
+        pub(super) elapsed_tsc: u64,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,9 +274,11 @@ pub(crate) mod host_wait {
     }
 
     /// Runtime circuit breaker for Intel `UMONITOR`/`UMWAIT`.
-    /// Disables `WaitMode::Waitpkg` if `UMWAIT` repeatedly misses store wakes (`CF == 1` while the
-    /// monitored word changed) or returns immediately without parking (`CF == 0`, unchanged word,
-    /// `< 500 ns`). AMD `MWAITX` never touches this breaker.
+    /// Disables `WaitMode::Waitpkg` if `UMWAIT` repeatedly runs to its OS time limit (`CF == 1`)
+    /// or the caller's `EDX:EAX` deadline while the post-wait reload observes a changed word
+    /// (treated as a heuristic because a store can race the reload), or returns immediately without
+    /// parking (`CF == 0`, unchanged word, `< 500 ns` measured strictly across `UMWAIT`).
+    /// AMD `MWAITX` never touches this breaker.
     pub(super) struct WaitpkgCircuitBreaker {
         tripped: AtomicBool,
         missed_wakes: WindowCounter,
@@ -293,21 +307,23 @@ pub(crate) mod host_wait {
             elapsed_tsc: u64,
             ticks_per_us: u64,
         ) -> Option<UmwaitTripReason> {
+            let delta_tsc = ticks_per_us.saturating_mul(limit_us);
             if outcome == UmwaitOutcome::ChangedBeforeWait
                 || limit_us < MIN_CIRCUIT_BREAKER_LIMIT_US
+                || delta_tsc == 0
                 || self.is_tripped()
             {
                 return None;
             }
             let reason = if changed {
-                let missed = outcome == UmwaitOutcome::TimedOut;
+                let missed = outcome == UmwaitOutcome::OsLimitReached || elapsed_tsc >= delta_tsc;
                 self.missed_wakes
                     .record(missed, MISSED_WAKE_WINDOW, MISSED_WAKE_THRESHOLD)
                     .map(|(missed, samples)| UmwaitTripReason::MissedStoreWake { missed, samples })
             } else {
                 let immediate_threshold_tsc = (ticks_per_us / 2).max(1);
-                let immediate = outcome == UmwaitOutcome::WokeEarly
-                    && elapsed_tsc < immediate_threshold_tsc;
+                let immediate =
+                    outcome == UmwaitOutcome::Exited && elapsed_tsc < immediate_threshold_tsc;
                 self.immediate_exits
                     .record(immediate, IMMEDIATE_EXIT_WINDOW, IMMEDIATE_EXIT_THRESHOLD)
                     .map(|(immediate, samples)| UmwaitTripReason::ImmediateSpuriousExit {
@@ -458,43 +474,68 @@ pub(crate) mod host_wait {
     macro_rules! define_umwait {
         ($name:ident, $ty:ty, $mov:literal, $cmp:literal) => {
             /// Arm UMONITOR on `word`, re-check its value against `old`, and execute UMWAIT
-            /// in C0.1 until a store touches the cache line or TSC reaches `deadline`.
+            /// in C0.1 until a store touches the cache line or TSC advances by `delta_tsc`.
             ///
-            /// Returns whether `word` changed before `UMWAIT`, or whether `UMWAIT` exited early
-            /// (`CF == 0`) versus on timeout (`CF == 1`).
+            /// Computes the `EDX:EAX` deadline from a serialized `RDTSC` captured immediately
+            /// before `UMWAIT` and captures a serialized exit `RDTSC` immediately after `UMWAIT`
+            /// (before the caller's post-wait reload). Returns whether `word` changed before
+            /// `UMWAIT`, or whether `UMWAIT` returned with `CF == 0` versus `CF == 1`
+            /// (`IA32_UMWAIT_CONTROL` limit reached), plus the instruction-bracketed elapsed TSC.
             ///
             /// # Safety
             /// `word` must point to a live, naturally aligned value and WAITPKG must be available.
-            unsafe fn $name(word: *const $ty, old: $ty, deadline: u64) -> UmwaitOutcome {
-                let lo = deadline as u32;
-                let hi = (deadline >> 32) as u32;
+            unsafe fn $name(word: *const $ty, old: $ty, delta_tsc: u64) -> UmwaitResult {
+                let wait_start: u64;
+                let wait_end: u64;
                 let status: u8;
                 unsafe {
                     std::arch::asm!(
                         "mov {status}, 0",
+                        "mov {wait_start}, 0",
+                        "mov {wait_end}, 0",
                         ".byte 0xf3, 0x0f, 0xae, 0xf0", // umonitor rax
                         $mov,
                         $cmp,
                         "jne 2f",
-                        "mov eax, {lo:e}",
+                        "lfence",
+                        "rdtsc",
+                        "lfence",
+                        "shl rdx, 32",
+                        "or rax, rdx",
+                        "mov {wait_start}, rax",
+                        "add rax, {delta}",
+                        "mov rdx, rax",
+                        "shr rdx, 32",
                         ".byte 0xf2, 0x0f, 0xae, 0xf1", // umwait ecx
                         "setc {status}",
                         "add {status}, 1",
+                        "lfence",
+                        "rdtsc",
+                        "lfence",
+                        "shl rdx, 32",
+                        "or rax, rdx",
+                        "mov {wait_end}, rax",
                         "2:",
                         inout("rax") word => _,
                         in("ecx") UMWAIT_C01,
-                        in("edx") hi,
-                        lo = in(reg) lo,
+                        out("rdx") _,
+                        delta = in(reg) delta_tsc,
                         old = in(reg) old,
                         tmp = out(reg) _,
+                        wait_start = out(reg) wait_start,
+                        wait_end = out(reg) wait_end,
                         status = out(reg_byte) status,
                         options(nostack),
                     );
                 }
-                match status {
+                let outcome = match status {
                     0 => UmwaitOutcome::ChangedBeforeWait,
-                    1 => UmwaitOutcome::WokeEarly,
-                    _ => UmwaitOutcome::TimedOut,
+                    1 => UmwaitOutcome::Exited,
+                    _ => UmwaitOutcome::OsLimitReached,
+                };
+                UmwaitResult {
+                    outcome,
+                    elapsed_tsc: wait_end.wrapping_sub(wait_start),
                 }
             }
         };
@@ -553,7 +594,7 @@ pub(crate) mod host_wait {
         load: impl Fn() -> T,
         old: T,
         limit_us: u64,
-        umwait: impl FnOnce(u64) -> UmwaitOutcome,
+        umwait: impl FnOnce(u64) -> UmwaitResult,
         mwaitx: impl FnOnce(u32),
     ) -> bool {
         if load() != old {
@@ -561,34 +602,32 @@ pub(crate) mod host_wait {
         }
         match active_mode() {
             WaitMode::Waitpkg => {
-                // Read/calibrate TSC rate before sampling RDTSC so the first cold call on CPUs
+                use std::io::Write;
+                // Read/calibrate TSC rate before entering UMWAIT so the first cold call on CPUs
                 // lacking CPUID leaf 0x15 does not expire immediately against a stale TSC.
                 let ticks_per_us = tsc_ticks_per_us();
-                let delta = ticks_per_us.saturating_mul(limit_us);
-                // SAFETY: RDTSC is always available on x86_64; WAITPKG checked via active_mode.
-                let start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-                let deadline = start_tsc.wrapping_add(delta);
-                let outcome = umwait(deadline);
+                let delta_tsc = ticks_per_us.saturating_mul(limit_us);
+                let result = umwait(delta_tsc);
                 let changed = load() != old;
-                let end_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-                let elapsed_tsc = end_tsc.wrapping_sub(start_tsc);
                 if let Some(reason) = WAITPKG_BREAKER.observe(
-                    outcome,
+                    result.outcome,
                     changed,
                     limit_us,
-                    elapsed_tsc,
+                    result.elapsed_tsc,
                     ticks_per_us,
                 ) {
                     match reason {
                         UmwaitTripReason::MissedStoreWake { missed, samples } => {
-                            eprintln!(
+                            let _ = writeln!(
+                                std::io::stderr(),
                                 "Disabling x86_64 UMONITOR/UMWAIT host wait after \
                                  {missed}/{samples} timed-out store wakes; falling back to \
                                  spin/yield."
                             );
                         }
                         UmwaitTripReason::ImmediateSpuriousExit { immediate, samples } => {
-                            eprintln!(
+                            let _ = writeln!(
+                                std::io::stderr(),
                                 "Disabling x86_64 UMONITOR/UMWAIT host wait after \
                                  {immediate}/{samples} immediate no-change exits; falling back \
                                  to spin/yield."
@@ -4263,41 +4302,63 @@ mod confidence_tests {
         let breaker = WaitpkgCircuitBreaker::new();
         assert!(!breaker.is_tripped());
 
-        // Healthy store wakes, idle timeouts, pre-wait changes, and sub-5 us waits never trip.
+        // Healthy early store wakes, idle timeouts, pre-wait changes, and sub-5 us waits never trip.
         // Run an exact multiple of MISSED_WAKE_WINDOW (16) so the next phase starts on a fresh window.
         for _ in 0..96 {
-            assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, true, 25, 2_000, 2_000), None);
-            assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, false, 25, 50_000, 2_000), None);
-            assert_eq!(breaker.observe(UmwaitOutcome::ChangedBeforeWait, true, 25, 100, 2_000), None);
-            assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, true, 4, 8_000, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::Exited, true, 25, 2_000, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, false, 25, 50_000, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::ChangedBeforeWait, true, 25, 0, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, true, 4, 8_000, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::Exited, true, 4, 8_000, 2_000), None);
         }
         assert!(!breaker.is_tripped());
 
         // Sparse races below threshold (3/16 across multiple windows) reset cleanly without tripping.
         for _ in 0..3 {
             for _ in 0..3 {
-                assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000), None);
+                assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000), None);
             }
             for _ in 0..13 {
-                assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, true, 25, 2_000, 2_000), None);
+                assert_eq!(breaker.observe(UmwaitOutcome::Exited, true, 25, 2_000, 2_000), None);
             }
         }
         assert!(!breaker.is_tripped());
 
-        // Four missed store wakes within one 16-sample window trip the breaker exactly once.
+        // Four OS-limit missed store wakes within one 16-sample window trip the breaker once.
         for _ in 0..3 {
-            assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000), None);
             assert!(!breaker.is_tripped());
         }
         assert_eq!(
-            breaker.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000),
+            breaker.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000),
             Some(UmwaitTripReason::MissedStoreWake {
                 missed: 4,
                 samples: 4,
             })
         );
         assert!(breaker.is_tripped());
-        assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000), None);
+        assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000), None);
+
+        // Caller EDX:EAX deadline expiry leaves CF == 0 (Exited) when the OS cap is longer than
+        // limit_us. Four 5 us waits reaching elapsed_tsc >= 10_000 with a changed word must trip,
+        // while a genuine early store wake (elapsed_tsc < 10_000) stays healthy.
+        let deadline_breaker = WaitpkgCircuitBreaker::new();
+        for _ in 0..16 {
+            assert_eq!(deadline_breaker.observe(UmwaitOutcome::Exited, true, 5, 2_000, 2_000), None);
+        }
+        assert!(!deadline_breaker.is_tripped());
+        for _ in 0..3 {
+            assert_eq!(deadline_breaker.observe(UmwaitOutcome::Exited, true, 5, 10_000, 2_000), None);
+            assert!(!deadline_breaker.is_tripped());
+        }
+        assert_eq!(
+            deadline_breaker.observe(UmwaitOutcome::Exited, true, 5, 10_000, 2_000),
+            Some(UmwaitTripReason::MissedStoreWake {
+                missed: 4,
+                samples: 4,
+            })
+        );
+        assert!(deadline_breaker.is_tripped());
 
         // Tripping disables Waitpkg while leaving Mwaitx and Pause untouched.
         assert_eq!(effective_mode(WaitMode::Waitpkg, false), WaitMode::Waitpkg);
@@ -4316,27 +4377,27 @@ mod confidence_tests {
         // Normal spurious wakes (>= 500 ns) and sub-5 us waits never trip.
         // Run an exact multiple of IMMEDIATE_EXIT_WINDOW (64) so the next phase starts on a fresh window.
         for _ in 0..128 {
-            assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, false, 25, 1_000, 2_000), None);
-            assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, false, 4, 100, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::Exited, false, 25, 1_000, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::Exited, false, 4, 100, 2_000), None);
         }
         // Below threshold (31/64 across two windows) resets cleanly.
         for _ in 0..2 {
             for _ in 0..31 {
-                assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, false, 25, 100, 2_000), None);
+                assert_eq!(breaker.observe(UmwaitOutcome::Exited, false, 25, 100, 2_000), None);
             }
             for _ in 0..33 {
-                assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, false, 25, 50_000, 2_000), None);
+                assert_eq!(breaker.observe(UmwaitOutcome::OsLimitReached, false, 25, 50_000, 2_000), None);
             }
         }
         assert!(!breaker.is_tripped());
 
         // 32 immediate (< 500 ns) no-change exits trip the breaker.
         for _ in 0..31 {
-            assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, false, 25, 100, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::Exited, false, 25, 100, 2_000), None);
             assert!(!breaker.is_tripped());
         }
         assert_eq!(
-            breaker.observe(UmwaitOutcome::WokeEarly, false, 25, 100, 2_000),
+            breaker.observe(UmwaitOutcome::Exited, false, 25, 100, 2_000),
             Some(UmwaitTripReason::ImmediateSpuriousExit {
                 immediate: 32,
                 samples: 32,
@@ -4355,7 +4416,7 @@ mod confidence_tests {
                 start.wait();
                 let mut trips = 0usize;
                 for _ in 0..16 {
-                    if b.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000).is_some() {
+                    if b.observe(UmwaitOutcome::OsLimitReached, true, 25, 50_000, 2_000).is_some() {
                         trips += 1;
                     }
                 }
