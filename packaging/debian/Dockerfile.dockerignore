@@ -15,6 +15,13 @@ flare-cli/**
 !flare-cli/Cargo.lock
 !flare-cli/src/
 !flare-cli/src/**
+!flare-code/
+flare-code/**
+!flare-code/Cargo.toml
+!flare-code/Cargo.lock
+!flare-code/build.rs
+!flare-code/src/
+!flare-code/src/**
 !selene/
 selene/**
 !selene/Cargo.toml

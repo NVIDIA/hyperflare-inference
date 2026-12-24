@@ -30,6 +30,18 @@ the `ignition` CLI live in
 directly while the listed PyPI and CUDA dependencies stay exact-pinned in
 `pyproject.toml`.
 
+`scripts/setup_preparation.py` requires [`uv`](https://docs.astral.sh/uv/).
+Ubuntu 24.04 and 26.04 do not package `uv`; install it from PyPI with Ubuntu's
+`pipx` package:
+
+```sh
+sudo apt install pipx
+pipx ensurepath
+pipx install uv
+```
+
+Open a new terminal if the shell cannot find `uv`.
+
 Build the native CLI and synchronize the preparation environment from the
 repository root (re-run after Rust changes in `heliopause/` or Helios code it
 links):
