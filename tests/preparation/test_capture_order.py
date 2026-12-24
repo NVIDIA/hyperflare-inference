@@ -162,6 +162,10 @@ def test_prepare_many_warms_compiled_forwards_by_largest_allocation_first(tmp_pa
     class Pool:
         workers = 2
 
+        @staticmethod
+        def plan_single_rank_batches(device, missing_items, **kwargs):
+            return [(list(missing_items), None, None)]
+
         def __init__(self, *args, **kwargs):
             pass
 

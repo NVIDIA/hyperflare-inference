@@ -16,6 +16,10 @@ from pathlib import Path
 _WORKER_BYTES = 2 << 30
 # Conservative concurrency estimate; complete-forward tracing can outgrow kernel tuning workers.
 FORWARD_WORKER_BYTES = 32 << 30
+# Staged compile payloads trace single-layer/boundary templates rather than complete models;
+# measured 1.26-1.38 GiB VmHWM (~1.15 GiB incremental RSS/worker, 7.73 GiB MemAvailable drop
+# across 8 workers) on GB10 Qwen4-35B stage templates.
+STAGED_FORWARD_WORKER_BYTES = 4 << 30
 _HEADROOM_BYTES = 8 << 30
 # Kernel modules and temporary compiler objects retained by each tuning rank.
 _TUNING_GROWTH_BYTES = 1 << 30
