@@ -7202,6 +7202,22 @@ async fn deferred_resume_reads_the_stored_record_before_resolving_the_continuati
         matches!(&err, HarnessError::Session { code, .. } if code == "CONTINUATION_PENDING"),
         "unexpected error: {err}"
     );
+    let (_btw_cancel_tx, btw_cancel_rx) = watch::channel(false);
+    let btw_err = session
+        .btw_handle()
+        .run_btw(
+            "What is here?",
+            btw_cancel_rx,
+            None,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .expect_err("/btw must not fork off an unresolved continuation");
+    assert!(
+        matches!(&btw_err, HarnessError::Session { code, .. } if code == "CONTINUATION_PENDING"),
+        "unexpected /btw error: {btw_err}"
+    );
 
     // Resolving the continuation rebuilds it from the stored transcript and makes the session
     // usable.

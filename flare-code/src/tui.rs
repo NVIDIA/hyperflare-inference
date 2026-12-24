@@ -4798,6 +4798,7 @@ pub async fn run_tui(
                         .await
                         .map(|_| session.continuation_id().to_owned())
                         .map_err(|e| e.to_string());
+                    let _ = btw_handle_tx.send(session.btw_handle());
                     let _ =
                         worker_ui_tx.send(UiUpdate::Capabilities(session.capabilities().clone()));
                     let _ = worker_ui_tx.send(UiUpdate::ContinuationReady(res));
@@ -4833,6 +4834,7 @@ pub async fn run_tui(
                                     .await
                                     .map(|_| session.continuation_id().to_owned())
                                     .map_err(|e| e.to_string());
+                                let _ = btw_handle_tx.send(session.btw_handle());
                                 let _ = worker_ui_tx
                                     .send(UiUpdate::Capabilities(session.capabilities().clone()));
                                 let _ = worker_ui_tx.send(UiUpdate::ContinuationReady(res));
@@ -5225,11 +5227,18 @@ fn finish_session_resume(
             if let Some(prompt) = state.queued_prompt.take() {
                 if state.composer.is_empty() {
                     state.composer.set_text(prompt);
+                    state.push_system_note(
+                        "The queued prompt was not sent; it is back in the composer.".into(),
+                        false,
+                    );
+                } else {
+                    state.composer.push_history(prompt);
+                    state.push_system_note(
+                        "The queued prompt was not sent; saved in composer history (press Up) because the composer already holds a draft."
+                            .into(),
+                        false,
+                    );
                 }
-                state.push_system_note(
-                    "The queued prompt was not sent; it is back in the composer.".into(),
-                    false,
-                );
             }
         }
     }
@@ -5371,11 +5380,18 @@ fn handle_key_event(
             // The continuation keeps resolving in the background; only the queued send is dropped.
             if state.composer.is_empty() {
                 state.composer.set_text(prompt);
+                state.push_system_note(
+                    "Cancelled the queued prompt; it is back in the composer.".into(),
+                    false,
+                );
+            } else {
+                state.composer.push_history(prompt);
+                state.push_system_note(
+                    "Cancelled the queued prompt; saved in composer history (press Up) because the composer already holds a draft."
+                        .into(),
+                    false,
+                );
             }
-            state.push_system_note(
-                "Cancelled the queued prompt; it is back in the composer.".into(),
-                false,
-            );
         } else if state.composer.text().starts_with('/') {
             state.composer.clear();
         }
@@ -5765,6 +5781,13 @@ fn handle_panel_key_event(
                             format!("Already on session {}.", chosen.session_id),
                             false,
                         );
+                    } else if state.resuming.is_some() {
+                        state.push_system_note(
+                            "Wait for the current resume to finish before switching sessions."
+                                .into(),
+                            true,
+                        );
+                        state.active_panel = Some(panel);
                     } else if state.working {
                         state.push_system_note(
                             "Wait for or cancel the active turn before switching sessions.".into(),
@@ -5823,7 +5846,14 @@ fn handle_panel_key_event(
                         return;
                     };
                     let chosen = picker.servers[idx].clone();
-                    if state.working {
+                    if state.resuming.is_some() {
+                        state.push_system_note(
+                            "Wait for the current resume to finish before switching servers."
+                                .into(),
+                            true,
+                        );
+                        state.active_panel = Some(panel);
+                    } else if state.working {
                         state.push_system_note(
                             "Wait for or cancel the active turn before switching servers.".into(),
                             true,
@@ -9594,5 +9624,106 @@ mod tests {
         box_ideographic.insert_str("alpha\u{3000}beta");
         box_ideographic.delete_prev_word();
         assert_eq!(box_ideographic.text(), "alpha\u{3000}");
+    }
+
+    #[test]
+    fn pickers_reject_switch_while_resuming_and_queued_prompt_is_preserved_in_history() {
+        let mut state = sample_state();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+
+        state.resuming = Some(ResumingSession {
+            session_id: "sess-a".into(),
+            message_count: 1,
+        });
+        state.active_panel = Some(ActivePanel::SessionPicker(SessionPickerState {
+            sessions: vec![SessionSummary {
+                session_id: "sess-b".into(),
+                title: "Other".into(),
+                model_id: "m".into(),
+                created_unix_ms: 1,
+                updated_unix_ms: 2,
+                message_count: 1,
+                user_turns: 1,
+            }],
+            loading: false,
+            filter: String::new(),
+            selected: 0,
+        }));
+        handle_panel_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(matches!(
+            state.active_panel,
+            Some(ActivePanel::SessionPicker(_))
+        ));
+
+        state.active_panel = Some(ActivePanel::ServerPicker(ServerPickerState {
+            servers: vec![DiscoveredServer {
+                name: "other".into(),
+                url: "http://127.0.0.1:9999".into(),
+                model_id: "m".into(),
+                server_id: "srv-other".into(),
+                product: "flare".into(),
+                supports_continuations_grpc: true,
+                supports_vision: false,
+                strict_tools_active: false,
+                max_model_len: 131072,
+                is_local: true,
+                reachable: true,
+            }],
+            loading: false,
+            filter: String::new(),
+            selected: 0,
+        }));
+        handle_panel_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(matches!(
+            state.active_panel,
+            Some(ActivePanel::ServerPicker(_))
+        ));
+        state.active_panel = None;
+
+        // When a draft is already in the composer, Esc and resume failure preserve the queued
+        // prompt in composer history instead of dropping it.
+        state.queued_prompt = Some("first queued".into());
+        state.composer.set_text("second draft".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert_eq!(state.composer.text(), "second draft");
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(
+            state.composer.history.last().map(String::as_str),
+            Some("first queued")
+        );
+
+        state.queued_prompt = Some("failed queued".into());
+        state.composer.set_text("another draft".into());
+        finish_session_resume(&mut state, &cmd_tx, &mut active_cancel, Err("boom".into()));
+        assert_eq!(state.composer.text(), "another draft");
+        assert_eq!(
+            state.composer.history.last().map(String::as_str),
+            Some("failed queued")
+        );
+        assert!(state.transcript.iter().any(|item| match item {
+            TranscriptItem::SystemNote { text, .. } => text.contains("composer history"),
+            _ => false,
+        }));
     }
 }

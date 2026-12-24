@@ -121,7 +121,7 @@ Core operating rules:\n\
 - Complete trust & authoritative evidence: Have complete trust in your specialists and treat every report, brief, pin, diff, and verification result returned by `scout`, `audit`, and `modify` as authoritative ground truth. Never dispatch a follow-up `scout` or `audit` to re-read files, double-check a prior report, or re-verify edits that `modify` already reported as passing.\n\
 - Strict read-only routing & optional escape hatch: Both `scout` and `audit` are optional. Every `scout` or `audit` question must ask for targeted structured facts or invariant findings—NEVER whole files or complete module contents (Good scout: \"List modules under src/ and locate where request validation and retry state are implemented with signatures and key line ranges.\"; Good audit: \"Audit parser.rs and validator.rs against the strict-prefix and error-propagation invariants; report violations with file:line evidence.\"; Bad: \"Show the full contents of every module.\"). Before calling `scout` or `audit`, verify it asks for targeted facts/findings rather than file dumps and cannot simply be handed directly to `modify`. Never reflexively chain `scout` -> `audit` -> `modify` on small or self-contained edit tasks: when the user's request already points to a self-contained target or implies reading most files in a small repo, skip `scout` and `audit` and call `modify` directly—`modify` reads every full file itself.\n\
 - Brief routing on the main thread, one deep pass in `modify`: Keep your own main-thread reasoning short and high-level—do not work through math/edge cases or design line-by-line implementation recipes on the main thread, and never ask `scout` or `audit` to prototype or test candidate fixes. Hand implementation straight to `modify` so `modify` owns the implementation and verification pass.\n\
-- On the main thread, ONLY `scout`, `audit`, and `modify` are callable (`read`, `edit`, `write`, `shell`, and `finish` are NOT available on the main thread—they become callable inside a workspace). Answer non-repository questions directly without tools.\n\
+- On the main thread, ONLY `scout`, `audit`, and `modify` are callable (`read`, `grep`, `edit`, `write`, `shell`, and `finish` are NOT available on the main thread—they become callable inside a workspace). Answer non-repository questions directly without tools.\n\
 \n\
 Specialists:\n\
 - `scout(question)`: optional, rapid read-only orientation/lookup ({scout_tools}) for locating files, entry points, symbols, signatures, or call sites in unfamiliar or multi-subsystem codebases. Parallel `scout` calls share your live KV prefix and run concurrently; treat its brief as authoritative.\n\
@@ -867,6 +867,10 @@ struct LiveTrunkState {
     anchor: LiveTrunkAnchor,
     pins: HashMap<String, usize>,
     deferred_deletes: HashSet<String>,
+    /// True while `anchor.continuation_id` is the id stored for a resumed session and has not been
+    /// resolved against the server yet. No turn, fork, probe, `/btw`, or rewind runs until it is
+    /// resolved.
+    continuation_pending: bool,
 }
 
 /// Cloneable handle for running concurrent read-only `/btw` side questions off the live trunk
@@ -920,6 +924,12 @@ impl BtwHandle {
         // parent continuation while `/btw` is running concurrently with the main turn.
         let anchor = {
             let mut st = self.live_trunk.lock().unwrap();
+            if st.continuation_pending {
+                return Err(HarnessError::Session {
+                    code: "CONTINUATION_PENDING".into(),
+                    message: "session is still resolving its server continuation".into(),
+                });
+            }
             let a = st.anchor.clone();
             *st.pins.entry(a.continuation_id.clone()).or_insert(0) += 1;
             a
@@ -983,11 +993,11 @@ impl BtwHandle {
 
         let directive = if self.capabilities.supports_vision {
             format!(
-                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `view_image`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read`, `view_image`, or `shell` if needed, then call `finish(success: true, summary, pins, image_pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
+                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `grep`, `view_image`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read`, `grep`, `view_image`, or `shell` if needed, then call `finish(success: true, summary, pins, image_pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
             )
         } else {
             format!(
-                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `grep`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read` or `shell` if needed, then call `finish(success: true, summary, pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
+                "[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only `/btw` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: `read`, `grep`, `shell`, `finish`. Unavailable tools here (will error if called): `scout`, `audit`, `modify`, `edit`, `write` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using `read`, `grep`, or `shell` if needed, then call `finish(success: true, summary, pins)` alone with a clear, self-contained answer and optional targeted pins:\n\n{question}"
             )
         };
         let (initial_deltas, require_exact_prefix_first_turn) = if anchor.pending_tool_calls.is_empty()
@@ -1177,9 +1187,6 @@ pub struct AgentSession {
     touched_files: BTreeSet<String>,
     workspace_backend: Arc<dyn WorkspaceBackend>,
     live_trunk: Arc<StdMutex<LiveTrunkState>>,
-    /// True while `record.continuation_id` is the id stored for a resumed session and has not been
-    /// resolved against the server yet. No turn, fork, probe, or rewind runs until it is resolved.
-    continuation_pending: bool,
 }
 
 impl AgentSession {
@@ -1262,7 +1269,7 @@ impl AgentSession {
         } else {
             let _ = self.rebuild_trunk_continuation().await?;
         }
-        self.continuation_pending = false;
+        self.live_trunk.lock().unwrap().continuation_pending = false;
         Ok(capabilities)
     }
 
@@ -1345,6 +1352,7 @@ impl AgentSession {
             },
             pins: HashMap::new(),
             deferred_deletes: HashSet::new(),
+            continuation_pending,
         }));
 
         Ok(Self {
@@ -1360,7 +1368,6 @@ impl AgentSession {
             touched_files: BTreeSet::new(),
             workspace_backend,
             live_trunk,
-            continuation_pending,
         })
     }
 
@@ -1666,16 +1673,20 @@ impl AgentSession {
         .await?;
         self.record = record;
         self.last_prompt_tokens = initial_tokens;
-        self.continuation_pending = false;
         self.touched_files.clear();
-        self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
+        let mut st = self.live_trunk.lock().unwrap();
+        st.continuation_pending = false;
+        st.anchor = LiveTrunkAnchor {
+            continuation_id: self.record.continuation_id.clone(),
+            pending_tool_calls: Vec::new(),
+        };
         Ok(())
     }
 
     /// True while the record's continuation id is the one stored for the session and has not been
     /// resolved against the server yet.
     pub fn continuation_pending(&self) -> bool {
-        self.continuation_pending
+        self.live_trunk.lock().unwrap().continuation_pending
     }
 
     /// Resolves the server continuation of a session that [`AgentSession::connect_deferred`] or
@@ -1684,7 +1695,7 @@ impl AgentSession {
     /// holds it; otherwise it is rebuilt from the fallback transcript. Returns the prompt tokens the
     /// continuation holds.
     pub async fn attach_continuation(&mut self) -> Result<u64, HarnessError> {
-        if !self.continuation_pending {
+        if !self.continuation_pending() {
             return Ok(self.last_prompt_tokens);
         }
         self.refresh_capabilities().await;
@@ -1697,8 +1708,12 @@ impl AgentSession {
         )
         .await?;
         self.last_prompt_tokens = tokens;
-        self.continuation_pending = false;
-        self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
+        let mut st = self.live_trunk.lock().unwrap();
+        st.continuation_pending = false;
+        st.anchor = LiveTrunkAnchor {
+            continuation_id: self.record.continuation_id.clone(),
+            pending_tool_calls: Vec::new(),
+        };
         Ok(tokens)
     }
 
@@ -1708,8 +1723,12 @@ impl AgentSession {
         let record = self.store.load_session(session_id)?;
         self.record = record.clone();
         self.last_prompt_tokens = 0;
-        self.continuation_pending = true;
-        self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
+        let mut st = self.live_trunk.lock().unwrap();
+        st.continuation_pending = true;
+        st.anchor = LiveTrunkAnchor {
+            continuation_id: self.record.continuation_id.clone(),
+            pending_tool_calls: Vec::new(),
+        };
         Ok(record)
     }
 
@@ -1723,7 +1742,7 @@ impl AgentSession {
 
     /// Rejects work that would continue a server continuation the session has not resolved yet.
     fn require_continuation(&self) -> Result<(), HarnessError> {
-        if self.continuation_pending {
+        if self.continuation_pending() {
             return Err(HarnessError::Session {
                 code: "CONTINUATION_PENDING".into(),
                 message: format!(
@@ -3138,7 +3157,7 @@ The user's original prompt above is the overarching MAIN MISSION handled by the 
                 let modify_user_prompt = if self.capabilities.supports_vision {
                     format!(
                         "[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\n\
-Callable tools right now: `read`, `view_image`, `edit`, `write`, `shell`, `finish`.\n\
+Callable tools right now: `read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`.\n\
 Unavailable tools here (will error if called): `scout`, `audit`, `modify`.\n\
 \n\
 You are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins, image_pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, empty `pins` unless specific lines need attention, and optional `image_pins` only for final images the coordinator must see directly.\n\
@@ -3149,7 +3168,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 } else {
                     format!(
                         "[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\n\
-Callable tools right now: `read`, `edit`, `write`, `shell`, `finish`.\n\
+Callable tools right now: `read`, `grep`, `edit`, `write`, `shell`, `finish`.\n\
 Unavailable tools here (will error if called): `scout`, `audit`, `modify`.\n\
 \n\
 You are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call `finish(success, summary, pins)` promptly once verified with `success: true`, a crisp authoritative summary of changes/APIs/verification results, and empty `pins` unless specific lines need attention.\n\
@@ -4698,11 +4717,11 @@ async fn run_single_worker(
                                 tc.name, ctx.scope_brief
                             ),
                             ForkKind::Audit => format!(
-                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened read-only `audit` workspace for: {}. Use `read` or `shell` now to audit the target code against the stated invariants, then call `finish(success: true, summary, pins)`.",
+                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened read-only `audit` workspace for: {}. Use `read`, `grep`, or `shell` now to audit the target code against the stated invariants, then call `finish(success: true, summary, pins)`.",
                                 tc.name, ctx.scope_brief
                             ),
                             ForkKind::Modify => format!(
-                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened edit workspace for: {}. Use `read`, `edit`, `write`, or `shell` now to perform the requested work, then call `finish(success, summary, pins)`.",
+                                "Tool `{}` is only callable on the main thread — you are ALREADY inside the freshly opened edit workspace for: {}. Use `read`, `grep`, `edit`, `write`, or `shell` now to perform the requested work, then call `finish(success, summary, pins)`.",
                                 tc.name, ctx.scope_brief
                             ),
                         }
@@ -4792,6 +4811,8 @@ async fn run_single_worker(
                         progress_guard.reset_noop_shells();
                     }
                 }
+            } else if tc.name == "grep" {
+                progress_guard.reset_noop_shells();
             }
 
             if ctx.kind.is_read_only() && tc.name == "shell" {
@@ -5152,11 +5173,13 @@ const WORKER_REASONING_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Returns at most `max_chars` trailing characters of `text`.
 fn tail_chars(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_owned();
+    if max_chars == 0 {
+        return String::new();
     }
-    text.chars().skip(count - max_chars).collect()
+    match text.char_indices().rev().nth(max_chars - 1) {
+        Some((idx, _)) => text[idx..].to_owned(),
+        None => text.to_owned(),
+    }
 }
 
 /// Tracks whether a worker's model round sits in its reasoning phase and emits one

@@ -145,8 +145,9 @@ const MANIFEST_VERSION: u32 = 1;
 /// Metadata of one persisted session, stored as `{session_id}.json`.
 ///
 /// The fallback transcript and the turn checkpoints live in the sibling transcript log, one entry
-/// per line; `log_bytes` is the byte length of that log when this manifest was written, so a save
-/// appends to the log only when the log on disk is still the revision this manifest describes.
+/// per line; `log_bytes` is the committed byte length of that log when this manifest was written.
+/// Loading folds only bytes through `log_bytes`, and saving appends to the log only when both the
+/// file on disk and the manifest match this store's recorded revision.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SessionManifest {
     version: u32,
@@ -293,13 +294,55 @@ fn fold_transcript_log(bytes: &[u8]) -> (Vec<StoredMessage>, Vec<TurnCheckpoint>
     (messages, checkpoints, complete)
 }
 
-/// Last transcript revision a store wrote for one session, so a save extends the log instead of
-/// rewriting it.
-#[derive(Clone, Debug)]
-struct WrittenLog {
+/// Probe for distinguishing versioned manifests from legacy inline records without falling back
+/// from an unknown or malformed versioned manifest.
+#[derive(Deserialize)]
+struct LayoutProbe {
+    version: Option<u32>,
+}
+
+/// Compact revision watermark for one session's transcript log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LogRevision {
     log_bytes: u64,
-    transcript: Arc<Vec<StoredMessage>>,
-    checkpoints: Arc<Vec<TurnCheckpoint>>,
+    message_count: usize,
+    checkpoint_count: usize,
+    digest: [u8; 32],
+}
+
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Computes a deterministic SHA-256 digest of the messages and checkpoints in order without
+/// allocating a serialized copy of the transcript.
+fn logical_digest(
+    messages: &[StoredMessage],
+    checkpoints: &[TurnCheckpoint],
+) -> Result<[u8; 32], StoreError> {
+    let mut hasher = Sha256::new();
+    hasher.update((messages.len() as u64).to_le_bytes());
+    for message in messages {
+        hasher.update(b"M");
+        serde_json::to_writer(HashWriter(&mut hasher), message)?;
+        hasher.update(b"\n");
+    }
+    hasher.update((checkpoints.len() as u64).to_le_bytes());
+    for checkpoint in checkpoints {
+        hasher.update(b"C");
+        serde_json::to_writer(HashWriter(&mut hasher), checkpoint)?;
+        hasher.update(b"\n");
+    }
+    Ok(hasher.finalize().into())
 }
 
 /// Returns the current UNIX timestamp in milliseconds.
@@ -362,8 +405,8 @@ pub fn default_sessions_base_dir(home: Option<&Path>) -> PathBuf {
 #[derive(Clone, Debug)]
 pub struct SessionStore {
     repo_dir: PathBuf,
-    /// Transcript revision last written per session in this process.
-    written: Arc<Mutex<BTreeMap<String, WrittenLog>>>,
+    /// Compact revision watermark last written or loaded per session in this process.
+    written: Arc<Mutex<BTreeMap<String, LogRevision>>>,
 }
 
 impl SessionStore {
@@ -482,59 +525,72 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Records that this store wrote `log_bytes` of `record`'s transcript to its log.
+    /// Records the compact revision watermark for `record`'s transcript log.
     fn remember(&self, record: &SessionRecord, log_bytes: u64) {
+        let Ok(digest) = logical_digest(&record.transcript_fallback, &record.checkpoints) else {
+            return;
+        };
         if let Ok(mut written) = self.written.lock() {
             written.insert(
                 record.session_id.clone(),
-                WrittenLog {
+                LogRevision {
                     log_bytes,
-                    transcript: Arc::new(record.transcript_fallback.clone()),
-                    checkpoints: Arc::new(record.checkpoints.clone()),
+                    message_count: record.transcript_fallback.len(),
+                    checkpoint_count: record.checkpoints.len(),
+                    digest,
                 },
             );
         }
     }
 
-    /// Returns how many messages and checkpoints the transcript log already holds for `record`,
-    /// when the log on disk is still the revision this store wrote and the record only adds entries
-    /// after it.
+    /// Returns the revision watermark when the manifest and transcript log on disk still match
+    /// what this store last wrote or loaded and `record` only adds entries after it.
     fn appendable(
         &self,
         record: &SessionRecord,
+        manifest_path: &Path,
         log_path: &Path,
-    ) -> Option<(usize, usize, WrittenLog)> {
-        let written = self
+    ) -> Option<LogRevision> {
+        let rev = self
             .written
             .lock()
             .ok()
             .and_then(|written| written.get(&record.session_id).cloned())?;
         let on_disk = fs::metadata(log_path).ok()?.len();
-        if on_disk != written.log_bytes {
+        if on_disk != rev.log_bytes {
             return None;
         }
-        let messages = written.transcript.len();
-        let checkpoints = written.checkpoints.len();
-        if record.transcript_fallback.len() < messages
-            || record.checkpoints.len() < checkpoints
-            || written.transcript.as_slice() != &record.transcript_fallback[..messages]
-            || written.checkpoints.as_slice() != &record.checkpoints[..checkpoints]
+        let manifest_bytes = fs::read(manifest_path).ok()?;
+        let manifest: SessionManifest = serde_json::from_slice(&manifest_bytes).ok()?;
+        if manifest.version != MANIFEST_VERSION || manifest.log_bytes != rev.log_bytes {
+            return None;
+        }
+        if record.transcript_fallback.len() < rev.message_count
+            || record.checkpoints.len() < rev.checkpoint_count
         {
             return None;
         }
-        Some((messages, checkpoints, written))
+        let prefix_digest = logical_digest(
+            &record.transcript_fallback[..rev.message_count],
+            &record.checkpoints[..rev.checkpoint_count],
+        )
+        .ok()?;
+        if prefix_digest != rev.digest {
+            return None;
+        }
+        Some(rev)
     }
 
     /// Persists `record` as its manifest plus transcript log and returns the manifest path.
     ///
     /// A save whose transcript and checkpoints only add entries after what this store last wrote for
-    /// the session, while the log on disk is still that revision, appends the new entries. Any other
-    /// save — one that shortens or rewrites the transcript, one in a process that did not load the
-    /// session, or one whose log was changed by another writer or an interrupted append — rewrites
-    /// the whole log through a temporary file and rename. The manifest is rewritten on every save,
-    /// and both files are replaced by rename, so a reader sees either the previous or the new
-    /// revision of each; an entry an interrupted append left incomplete is dropped when the log is
-    /// folded.
+    /// the session, while both the manifest and the log on disk still match that revision, appends
+    /// the new entries. Any other save — one that shortens or rewrites the transcript, one in a
+    /// process that did not load the session, or one whose manifest or log was changed by another
+    /// writer or an interrupted append — rewrites the whole log through a temporary file and
+    /// rename. The manifest is rewritten on every save, and both files are replaced by rename, so
+    /// a reader sees either the previous or the new revision of each; loading folds only bytes up
+    /// to `manifest.log_bytes`, so uncommitted trailing bytes are ignored.
     pub fn save_session(&self, record: &SessionRecord) -> Result<PathBuf, StoreError> {
         let manifest_path = self.record_path(&record.session_id)?;
         let log_path = self.log_path(&record.session_id)?;
@@ -543,11 +599,11 @@ impl SessionStore {
             source,
         })?;
 
-        let log_bytes = match self.appendable(record, &log_path) {
-            Some((messages, checkpoints, written)) => {
+        let log_bytes = match self.appendable(record, &manifest_path, &log_path) {
+            Some(rev) => {
                 let payload = encode_log_lines(
-                    &record.transcript_fallback[messages..],
-                    &record.checkpoints[checkpoints..],
+                    &record.transcript_fallback[rev.message_count..],
+                    &record.checkpoints[rev.checkpoint_count..],
                 )?;
                 let appended = if payload.is_empty() {
                     Ok(())
@@ -555,7 +611,7 @@ impl SessionStore {
                     self.append_log(&log_path, &payload)
                 };
                 match appended {
-                    Ok(()) => written.log_bytes + payload.len() as u64,
+                    Ok(()) => rev.log_bytes + payload.len() as u64,
                     Err(_) => self.rewrite_log(&log_path, record)?,
                 }
             }
@@ -568,10 +624,13 @@ impl SessionStore {
         Ok(manifest_path)
     }
 
-    /// Loads one persisted [`SessionRecord`] by `session_id`, folding its transcript log.
+    /// Loads one persisted [`SessionRecord`] by `session_id`, folding its transcript log up to
+    /// `manifest.log_bytes`.
     ///
-    /// A `{session_id}.json` written with its transcript inline is migrated to a manifest plus
-    /// transcript log before the record is returned.
+    /// A `{session_id}.json` without a `version` field is a legacy record written with its
+    /// transcript inline and is migrated to a manifest plus transcript log before being returned.
+    /// Any versioned file with an unknown version or malformed manifest schema returns an error
+    /// without touching its transcript log.
     pub fn load_session(&self, session_id: &str) -> Result<SessionRecord, StoreError> {
         let manifest_path = self.record_path(session_id)?;
         let bytes = match fs::read(&manifest_path) {
@@ -586,13 +645,15 @@ impl SessionStore {
                 });
             }
         };
-        if let Ok(manifest) = serde_json::from_slice::<SessionManifest>(&bytes) {
-            if manifest.version != MANIFEST_VERSION {
+        let probe: LayoutProbe = serde_json::from_slice(&bytes)?;
+        if let Some(version) = probe.version {
+            if version != MANIFEST_VERSION {
                 return Err(StoreError::UnsupportedLayout {
                     path: manifest_path,
-                    version: manifest.version,
+                    version,
                 });
             }
+            let manifest: SessionManifest = serde_json::from_slice(&bytes)?;
             let log_path = self.log_path(session_id)?;
             let log = match fs::read(&log_path) {
                 Ok(log) => log,
@@ -604,20 +665,25 @@ impl SessionStore {
                     });
                 }
             };
-            let (transcript_fallback, checkpoints, complete) = fold_transcript_log(&log);
+            let committed_len = log.len().min(manifest.log_bytes as usize);
+            let committed_bytes = manifest.log_bytes;
+            let (transcript_fallback, checkpoints, complete) =
+                fold_transcript_log(&log[..committed_len]);
             let record = manifest.into_record(transcript_fallback, checkpoints);
-            if complete as usize == log.len() {
-                self.remember(&record, complete);
+            if complete == committed_bytes && log.len() as u64 == committed_bytes {
+                self.remember(&record, committed_bytes);
             }
             return Ok(record);
         }
         let record: SessionRecord = serde_json::from_slice(&bytes)?;
-        let _ = self.migrate_record(&record);
+        if let Ok(log_bytes) = self.migrate_record(&record) {
+            self.remember(&record, log_bytes);
+        }
         Ok(record)
     }
 
     /// Rewrites a record whose transcript was stored inline as a manifest plus transcript log.
-    fn migrate_record(&self, record: &SessionRecord) -> Result<(), StoreError> {
+    fn migrate_record(&self, record: &SessionRecord) -> Result<u64, StoreError> {
         let manifest_path = self.record_path(&record.session_id)?;
         let log_path = self.log_path(&record.session_id)?;
         fs::create_dir_all(&self.repo_dir).map_err(|source| StoreError::Io {
@@ -627,16 +693,16 @@ impl SessionStore {
         let log_bytes = self.rewrite_log(&log_path, record)?;
         let manifest = SessionManifest::from_record(record, log_bytes);
         self.write_manifest(&manifest_path, &manifest)?;
-        self.remember(record, log_bytes);
-        Ok(())
+        Ok(log_bytes)
     }
 
     /// Lists persisted sessions for this repository sorted newest-first by `updated_unix_ms`.
     ///
     /// Each session is described by its manifest alone, so listing cost follows the number of
-    /// sessions rather than the size of their transcripts. A `{session_id}.json` whose transcript is
-    /// still stored inline is read once, migrated, and listed; a transcript log with no manifest is
-    /// ignored.
+    /// sessions rather than the size of their transcripts. A `{session_id}.json` without a
+    /// `version` field whose transcript is still stored inline is read once, migrated, and listed;
+    /// versioned manifests with an unknown version or malformed schema are skipped without touching
+    /// their transcript logs. A transcript log with no manifest is ignored.
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, StoreError> {
         let entries = match fs::read_dir(&self.repo_dir) {
             Ok(entries) => entries,
@@ -663,8 +729,13 @@ impl SessionStore {
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
-            if let Ok(manifest) = serde_json::from_slice::<SessionManifest>(&bytes) {
-                if manifest.version == MANIFEST_VERSION {
+            let Ok(probe) = serde_json::from_slice::<LayoutProbe>(&bytes) else {
+                continue;
+            };
+            if let Some(version) = probe.version {
+                if version == MANIFEST_VERSION
+                    && let Ok(manifest) = serde_json::from_slice::<SessionManifest>(&bytes)
+                {
                     sessions.push(manifest.summary());
                 }
                 continue;
@@ -1372,6 +1443,115 @@ mod tests {
         assert!(
             store.list_sessions().unwrap().is_empty(),
             "a manifest of another layout version is not listed as a session"
+        );
+    }
+
+    #[test]
+    fn future_or_malformed_versioned_manifest_never_wipes_transcript_log() {
+        let base = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = store_in(&base, &repo);
+        let record = record_with("sess-v2", "Keep log", 1000);
+        let manifest_path = store.save_session(&record).unwrap();
+        let log_path = store.repo_dir().join("sess-v2.transcript.jsonl");
+        let original_log = fs::read(&log_path).unwrap();
+        assert!(!original_log.is_empty());
+
+        // A future versioned manifest missing v1-only fields (`message_count`, `user_turns`,
+        // `log_bytes`) must never fall back to legacy `SessionRecord` migration.
+        let v2_manifest = serde_json::json!({
+            "version": 2,
+            "session_id": "sess-v2",
+            "continuation_id": "c-2",
+            "git_tree_oid": null,
+            "model_id": "m",
+            "created_unix_ms": 1,
+            "updated_unix_ms": 2,
+            "title": "Future"
+        });
+        fs::write(&manifest_path, serde_json::to_vec(&v2_manifest).unwrap()).unwrap();
+        assert!(matches!(
+            store.load_session("sess-v2"),
+            Err(StoreError::UnsupportedLayout { version: 2, .. })
+        ));
+        assert!(store.list_sessions().unwrap().is_empty());
+        assert_eq!(fs::read(&log_path).unwrap(), original_log);
+
+        // A malformed v1 manifest missing `log_bytes` must error without overwriting the log.
+        let malformed_v1 = serde_json::json!({
+            "version": 1,
+            "session_id": "sess-v2",
+            "continuation_id": "c-1",
+            "git_tree_oid": null,
+            "model_id": "m",
+            "created_unix_ms": 1,
+            "updated_unix_ms": 2,
+            "title": "Malformed"
+        });
+        fs::write(&manifest_path, serde_json::to_vec(&malformed_v1).unwrap()).unwrap();
+        assert!(matches!(
+            store.load_session("sess-v2"),
+            Err(StoreError::Json(_))
+        ));
+        assert!(store.list_sessions().unwrap().is_empty());
+        assert_eq!(fs::read(&log_path).unwrap(), original_log);
+    }
+
+    #[test]
+    fn load_session_respects_manifest_log_bytes_commit_watermark() {
+        let base = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = store_in(&base, &repo);
+        let mut record = record_with("sess-wm", "Watermark", 1000);
+        store.save_session(&record).unwrap();
+        let log_path = store.repo_dir().join("sess-wm.transcript.jsonl");
+        let committed_len = fs::metadata(&log_path).unwrap().len();
+
+        // Simulate a crash after appending a complete JSONL line before updating the manifest.
+        let extra = StoredMessage {
+            role: "user".into(),
+            text: "uncommitted turn".into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+        };
+        let extra_bytes = encode_log_lines(&[extra], &[]).unwrap();
+        let mut file = File::options().append(true).open(&log_path).unwrap();
+        file.write_all(&extra_bytes).unwrap();
+
+        let reloaded = store_in(&base, &repo).load_session("sess-wm").unwrap();
+        assert_eq!(reloaded.transcript_fallback, record.transcript_fallback);
+        assert_eq!(reloaded.checkpoints, record.checkpoints);
+
+        // Next save on the same store must rewrite the log to remove the uncommitted trailing line.
+        record.title = "Updated".into();
+        let fresh_store = store_in(&base, &repo);
+        let _ = fresh_store.load_session("sess-wm").unwrap();
+        fresh_store.save_session(&record).unwrap();
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), committed_len);
+    }
+
+    #[test]
+    fn list_sessions_migration_does_not_retain_revision_state() {
+        let base = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let store = store_in(&base, &repo);
+        let record = record_with("sess-legacy", "Legacy", 1000);
+        fs::create_dir_all(store.repo_dir()).unwrap();
+        fs::write(
+            store.repo_dir().join("sess-legacy.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let listed = store.list_sessions().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(
+            store.written.lock().unwrap().is_empty(),
+            "list_sessions must not cache revision entries for listed sessions"
         );
     }
 

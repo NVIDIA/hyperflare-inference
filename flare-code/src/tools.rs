@@ -7,7 +7,7 @@
 //! streaming, and disk-backed verbatim code pin hydration.
 
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     fs::{self, File},
     future::Future,
@@ -2267,14 +2267,13 @@ fn grep_overrides(
         .map_err(|err| format!("invalid glob set: {err}"))
 }
 
-/// Collects the repository-relative paths of the files under `root` that the ignore files,
+/// Streams repository-relative paths of the files under `root` that the ignore files,
 /// hidden-file rules, and `glob` filters leave visible.
-fn collect_grep_candidates(
+fn build_grep_lower_walker(
     root: &Path,
     rel_base: &Path,
     globs: Option<&[String]>,
-    out: &mut BTreeSet<PathBuf>,
-) -> Result<(), String> {
+) -> Result<impl Iterator<Item = PathBuf>, String> {
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(true)
@@ -2284,36 +2283,36 @@ fn collect_grep_candidates(
         .git_exclude(true)
         .ignore(true)
         .follow_links(false)
+        .sort_by_file_path(|a, b| a.cmp(b))
         .threads(1);
     if let Some(overrides) = grep_overrides(root, globs)? {
         builder.overrides(overrides);
     }
-    for entry in builder.build().flatten() {
+    let root = root.to_path_buf();
+    let rel_base = rel_base.to_path_buf();
+    Ok(builder.build().filter_map(move |entry| {
+        let entry = entry.ok()?;
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
+            return None;
         }
-        let Ok(rel) = entry.path().strip_prefix(root) else {
-            continue;
-        };
+        let rel = entry.path().strip_prefix(&root).ok()?;
         if rel.as_os_str().is_empty() {
-            continue;
+            return None;
         }
-        out.insert(rel_base.join(rel));
-    }
-    Ok(())
+        Some(rel_base.join(rel))
+    }))
 }
 
-/// Collects the repository-relative paths of the files that exist in an `overlayfs` upper
-/// directory. The upper layer carries no ignore files, so the repository's root ignore files are
-/// applied to each entry's repository-relative path; that keeps build output written in the upper
-/// layer (such as `target/`) out of the candidate set and prunes it from the walk.
-fn collect_grep_upper_candidates(
+/// Streams repository-relative paths of the files that exist in an `overlayfs` upper directory.
+/// The upper layer carries no ignore files, so the repository's root ignore files are applied to
+/// each entry's repository-relative path; that keeps build output written in the upper layer (such
+/// as `target/`) out of the candidate set and prunes it from the walk.
+fn build_grep_upper_walker(
     repo_root: &Path,
     upper_root: &Path,
     rel_base: &Path,
     globs: Option<&[String]>,
-    out: &mut BTreeSet<PathBuf>,
-) -> Result<(), String> {
+) -> Result<impl Iterator<Item = PathBuf>, String> {
     let ignore = repo_root_ignore(repo_root);
     let filter_root = upper_root.to_path_buf();
     let filter_base = rel_base.to_path_buf();
@@ -2326,6 +2325,7 @@ fn collect_grep_upper_candidates(
         .git_exclude(false)
         .ignore(false)
         .follow_links(false)
+        .sort_by_file_path(|a, b| a.cmp(b))
         .threads(1)
         .filter_entry(move |entry| {
             let Ok(rel) = entry.path().strip_prefix(&filter_root) else {
@@ -2344,19 +2344,19 @@ fn collect_grep_upper_candidates(
     if let Some(overrides) = grep_overrides(upper_root, globs)? {
         builder.overrides(overrides);
     }
-    for entry in builder.build().flatten() {
+    let upper_root = upper_root.to_path_buf();
+    let rel_base = rel_base.to_path_buf();
+    Ok(builder.build().filter_map(move |entry| {
+        let entry = entry.ok()?;
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
+            return None;
         }
-        let Ok(rel) = entry.path().strip_prefix(upper_root) else {
-            continue;
-        };
+        let rel = entry.path().strip_prefix(&upper_root).ok()?;
         if rel.as_os_str().is_empty() {
-            continue;
+            return None;
         }
-        out.insert(rel_base.join(rel));
-    }
-    Ok(())
+        Some(rel_base.join(rel))
+    }))
 }
 
 /// Why a `grep` search stopped before it ran out of matches.
@@ -2478,31 +2478,13 @@ fn run_grep(
 
     let lower_path = canon_root.join(&rel_root);
     let upper_path = overlay.map(|ov| ov.upper_dir.join(&rel_root));
-    let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
-    if lower_path.is_file() || upper_path.as_ref().is_some_and(|p| p.is_file()) {
-        candidates.insert(rel_root.clone());
-    } else {
-        let mut walked = false;
-        if lower_path.is_dir() {
-            collect_grep_candidates(&lower_path, &rel_root, globs, &mut candidates)?;
-            walked = true;
-        }
-        // A read-only overlay holds only its discarded build overlay, so no source file can exist
-        // there that the lower layer does not also hold.
-        if let Some(ov) = overlay
-            && !ov.read_only
-            && let Some(upper) = upper_path.as_ref()
-            && upper.is_dir()
-        {
-            collect_grep_upper_candidates(repo_root, upper, &rel_root, globs, &mut candidates)?;
-            walked = true;
-        }
-        if !walked {
-            return Err(format!(
-                "path {raw_path:?} does not exist inside the repository workspace"
-            ));
-        }
-    }
+    // A read-only overlay holds only its discarded build overlay, so no source file can exist
+    // there that the lower layer does not also hold.
+    let writable_upper = overlay
+        .filter(|ov| !ov.read_only)
+        .and(upper_path.as_ref());
+    let upper_is_dir = writable_upper.is_some_and(|p| p.is_dir());
+    let upper_is_file = writable_upper.is_some_and(|p| p.is_file());
 
     let mut accumulator = GrepAccumulator {
         offset_remaining: offset,
@@ -2519,24 +2501,72 @@ fn run_grep(
         .line_number(true)
         .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
         .build();
-    for rel in &candidates {
+    let search_one = |rel: &Path,
+                      accumulator: &mut GrepAccumulator,
+                      searcher: &mut grep_searcher::Searcher| {
         if accumulator.stop {
-            break;
+            return;
         }
         // A path the overlay deleted resolves to nothing, and an unreadable file or directory is
         // skipped: one bad entry does not fail the search.
         let Ok(read_path) = grep_read_path(repo_root, overlay, &canon_root.join(rel)) else {
-            continue;
+            return;
         };
         if !read_path.is_file() {
-            continue;
+            return;
         }
         let sink = GrepSink {
-            accumulator: &mut accumulator,
+            accumulator,
             display_path: grep_display_path(rel),
             counted_file: false,
         };
         let _ = searcher.search_path(&matcher, &read_path, sink);
+    };
+
+    if upper_is_file || (!upper_is_dir && lower_path.is_file()) {
+        search_one(&rel_root, &mut accumulator, &mut searcher);
+    } else {
+        let mut lower_iter = if lower_path.is_dir() {
+            Some(build_grep_lower_walker(&lower_path, &rel_root, globs)?.peekable())
+        } else {
+            None
+        };
+        let mut upper_iter = if upper_is_dir {
+            let upper = writable_upper.unwrap();
+            Some(build_grep_upper_walker(repo_root, upper, &rel_root, globs)?.peekable())
+        } else {
+            None
+        };
+        if lower_iter.is_none() && upper_iter.is_none() {
+            return Err(format!(
+                "path {raw_path:?} does not exist inside the repository workspace"
+            ));
+        }
+        loop {
+            if accumulator.stop {
+                break;
+            }
+            let next_rel = match (
+                lower_iter.as_mut().and_then(|it| it.peek()),
+                upper_iter.as_mut().and_then(|it| it.peek()),
+            ) {
+                (Some(l), Some(u)) => match l.cmp(u) {
+                    std::cmp::Ordering::Less => lower_iter.as_mut().unwrap().next(),
+                    std::cmp::Ordering::Greater => upper_iter.as_mut().unwrap().next(),
+                    std::cmp::Ordering::Equal => {
+                        let _ = upper_iter.as_mut().unwrap().next();
+                        lower_iter.as_mut().unwrap().next()
+                    }
+                },
+                (Some(_), None) => lower_iter.as_mut().unwrap().next(),
+                (None, Some(_)) => upper_iter.as_mut().unwrap().next(),
+                (None, None) => break,
+            };
+            let Some(rel) = next_rel else {
+                break;
+            };
+            search_one(&rel, &mut accumulator, &mut searcher);
+        }
     }
 
     let clipped_pattern = clip_chars(pattern, 40);
@@ -3414,11 +3444,12 @@ mod tests {
         let logs = TempDir::new().unwrap();
         fs::create_dir_all(repo.path().join(".git")).unwrap();
         fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::create_dir_all(repo.path().join("deleted_dir")).unwrap();
         fs::write(repo.path().join(".gitignore"), "target\n").unwrap();
         fs::write(repo.path().join("src/keep.rs"), "fn keep() {}\n").unwrap();
         fs::write(
-            repo.path().join("src/gone.rs"),
-            "needle in the deleted file\n",
+            repo.path().join("deleted_dir/gone.rs"),
+            "needle in the deleted directory\n",
         )
         .unwrap();
 
@@ -3426,12 +3457,15 @@ mod tests {
         let work_dir = ov_root.path().join("work");
         let merged_dir = ov_root.path().join("merged");
         fs::create_dir_all(upper_dir.join("src")).unwrap();
+        fs::create_dir_all(upper_dir.join("deleted_dir")).unwrap();
         fs::create_dir_all(upper_dir.join("target")).unwrap();
         fs::create_dir_all(&work_dir).unwrap();
         fs::create_dir_all(&merged_dir).unwrap();
-        // A file the worker created, one it rewrote, and ignored build output in the upper layer.
+        // A file the worker created, one it rewrote, an opaque directory hiding a deleted file,
+        // and ignored build output in the upper layer.
         fs::write(upper_dir.join("src/added.rs"), "needle created\n").unwrap();
         fs::write(upper_dir.join("src/keep.rs"), "needle rewritten\n").unwrap();
+        mark_overlay_opaque_directory(&upper_dir.join("deleted_dir")).unwrap();
         fs::write(upper_dir.join("target/build.rs"), "needle build output\n").unwrap();
 
         let mut exec = ToolExecutor::new_overlay(
@@ -3450,12 +3484,58 @@ mod tests {
         assert!(!found.is_error, "{}", found.content);
         assert_eq!(
             found.content,
-            "src/added.rs:1:needle created\nsrc/gone.rs:1:needle in the deleted file\nsrc/keep.rs:1:needle rewritten"
+            "src/added.rs:1:needle created\nsrc/keep.rs:1:needle rewritten"
+        );
+        assert!(
+            !found.content.contains("needle in the deleted directory"),
+            "deleted opaque directory must not be searched: {}",
+            found.content
         );
         assert!(
             !found.content.contains("needle build output"),
             "ignored build output in the upper layer must not be searched: {}",
             found.content
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_walks_upper_directory_when_overlay_replaces_lower_file_with_dir() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join("src/item"), "old file content\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src/item")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        fs::write(
+            upper_dir.join("src/item/child.rs"),
+            "needle in replacement dir\n",
+        )
+        .unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let found = exec.grep("needle", Some("src/item"), None, None, None).await;
+        assert!(!found.is_error, "{}", found.content);
+        assert_eq!(
+            found.content,
+            "src/item/child.rs:1:needle in replacement dir"
         );
     }
 
