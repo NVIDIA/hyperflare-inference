@@ -2472,20 +2472,22 @@ fn is_ignored_in_overlay_repo(
         ignore::Match::None => {}
     }
     let mut cur_rel = PathBuf::new();
-    let components: Vec<_> = repo_rel.components().collect();
-    for (idx, comp) in components.iter().enumerate() {
-        if idx + 1 >= components.len() {
+    let mut components = repo_rel.components().peekable();
+    while let Some(comp) = components.next() {
+        if components.peek().is_none() {
             break;
         }
         cur_rel.push(comp);
-        let (lower_dir_ignore, upper_dir_ignore) = dir_cache
-            .entry(cur_rel.clone())
-            .or_insert_with(|| {
-                (
-                    dir_ignore_rules(&repo_root.join(&cur_rel)),
-                    dir_ignore_rules(&upper_repo_root.join(&cur_rel)),
-                )
-            });
+        if !dir_cache.contains_key(&cur_rel) {
+            let rules = (
+                dir_ignore_rules(&repo_root.join(&cur_rel)),
+                dir_ignore_rules(&upper_repo_root.join(&cur_rel)),
+            );
+            dir_cache.insert(cur_rel.clone(), rules);
+        }
+        let Some((lower_dir_ignore, upper_dir_ignore)) = dir_cache.get(&cur_rel) else {
+            unreachable!();
+        };
         let sub_rel = repo_rel.strip_prefix(&cur_rel).unwrap_or(repo_rel);
         for rules in [lower_dir_ignore, upper_dir_ignore] {
             match rules.matched_path_or_any_parents(sub_rel, is_dir) {

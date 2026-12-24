@@ -2262,6 +2262,7 @@ impl AgentSession {
                             current_continuation_id = rebuilt_id.clone();
                             if let Some(cp) = self.record.checkpoints.last_mut() {
                                 cp.continuation_id = rebuilt_id.clone();
+                                cp.prefix_fingerprint = self.record.prefix_fingerprint.clone();
                             }
                             on_event(AgentEvent::Warning {
                                 message: format!(

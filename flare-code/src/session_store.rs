@@ -177,18 +177,11 @@ struct SessionManifest {
     created_unix_ms: u64,
     updated_unix_ms: u64,
     title: String,
-    /// Monotonically increasing revision published with every manifest write.
-    revision: u64,
-    /// Generation suffix identifying `{session_id}.transcript.{log_generation}.jsonl`.
-    log_generation: u64,
-    /// Fallback transcript messages the session carries.
-    message_count: usize,
-    /// Turn checkpoints the session carries.
-    checkpoint_count: usize,
     /// User messages in the fallback transcript.
     user_turns: usize,
-    /// Committed byte length of the active generation's transcript log.
-    log_bytes: u64,
+    /// Revision, active generation, counts, and committed log byte length.
+    #[serde(flatten)]
+    rev: SessionRevision,
 }
 
 impl SessionManifest {
@@ -223,23 +216,19 @@ impl SessionManifest {
             created_unix_ms: record.created_unix_ms,
             updated_unix_ms: record.updated_unix_ms,
             title: record.title.clone(),
-            revision,
-            log_generation,
-            message_count: record.transcript_fallback.len(),
-            checkpoint_count: record.checkpoints.len(),
             user_turns,
-            log_bytes,
+            rev: SessionRevision {
+                revision,
+                log_generation,
+                log_bytes,
+                message_count: record.transcript_fallback.len(),
+                checkpoint_count: record.checkpoints.len(),
+            },
         }
     }
 
     fn revision_token(&self) -> SessionRevision {
-        SessionRevision {
-            revision: self.revision,
-            log_generation: self.log_generation,
-            log_bytes: self.log_bytes,
-            message_count: self.message_count,
-            checkpoint_count: self.checkpoint_count,
-        }
+        self.rev.clone()
     }
 
     fn matches_delta_base(
@@ -248,9 +237,9 @@ impl SessionManifest {
         msg_base: usize,
         cp_base: usize,
     ) -> bool {
-        self.revision_token() == *expected
-            && self.message_count == msg_base
-            && self.checkpoint_count == cp_base
+        self.rev == *expected
+            && self.rev.message_count == msg_base
+            && self.rev.checkpoint_count == cp_base
     }
 
     fn summary(&self) -> SessionSummary {
@@ -260,7 +249,7 @@ impl SessionManifest {
             model_id: self.model_id.clone(),
             created_unix_ms: self.created_unix_ms,
             updated_unix_ms: self.updated_unix_ms,
-            message_count: self.message_count,
+            message_count: self.rev.message_count,
             user_turns: self.user_turns,
         }
     }
@@ -491,12 +480,17 @@ fn classify_layout(path: &Path, bytes: &[u8]) -> Result<LayoutKind, StoreError> 
 }
 
 /// Compact persisted revision identity for one session's manifest and transcript log.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRevision {
+    /// Monotonically increasing revision published with every manifest write.
     revision: u64,
+    /// Generation suffix identifying `{session_id}.transcript.{log_generation}.jsonl`.
     log_generation: u64,
+    /// Committed byte length of the active generation's transcript log.
     log_bytes: u64,
+    /// Fallback transcript messages the session carries.
     message_count: usize,
+    /// Turn checkpoints the session carries.
     checkpoint_count: usize,
 }
 
@@ -864,7 +858,7 @@ impl SessionStore {
         let current = self.read_current_manifest(&manifest_path, &record.session_id)?;
         let next_revision = current
             .as_ref()
-            .map_or(1, |m| m.revision.saturating_add(1));
+            .map_or(1, |m| m.rev.revision.saturating_add(1));
 
         let try_append = delta.and_then(|(expected, msg_base, cp_base)| {
             let cur = current.as_ref()?;
@@ -875,14 +869,14 @@ impl SessionStore {
             {
                 return None;
             }
-            let log_path = self.log_path(&record.session_id, cur.log_generation).ok()?;
+            let log_path = self.log_path(&record.session_id, cur.rev.log_generation).ok()?;
             let on_disk = fs::metadata(&log_path).ok()?.len();
-            if on_disk != cur.log_bytes {
+            if on_disk != cur.rev.log_bytes {
                 return None;
             }
             Some((
-                cur.log_generation,
-                cur.log_bytes,
+                cur.rev.log_generation,
+                cur.rev.log_bytes,
                 cur.user_turns,
                 log_path,
                 msg_base,
@@ -924,7 +918,7 @@ impl SessionStore {
                 }
             }
         } else {
-            let prev_gen = current.as_ref().map(|m| m.log_generation);
+            let prev_gen = current.as_ref().map(|m| m.rev.log_generation);
             let new_gen = prev_gen.map_or(1, |g| g.saturating_add(1));
             let (new_path, bytes) =
                 self.write_generation_log(&record.session_id, new_gen, record)?;
@@ -1064,20 +1058,20 @@ impl SessionStore {
                             ),
                         });
                     }
-                    let log_path = self.log_path(session_id, manifest.log_generation)?;
+                    let log_path = self.log_path(session_id, manifest.rev.log_generation)?;
                     let log = match fs::read(&log_path) {
                         Ok(log) => log,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            if manifest.log_bytes == 0
-                                && manifest.message_count == 0
-                                && manifest.checkpoint_count == 0
+                            if manifest.rev.log_bytes == 0
+                                && manifest.rev.message_count == 0
+                                && manifest.rev.checkpoint_count == 0
                             {
                                 Vec::new()
                             } else {
                                 let identity = (
-                                    manifest.revision,
-                                    manifest.log_generation,
-                                    manifest.log_bytes,
+                                    manifest.rev.revision,
+                                    manifest.rev.log_generation,
+                                    manifest.rev.log_bytes,
                                 );
                                 // If a writer replaced the manifest and retired the old generation
                                 // between reading the manifest and opening its log, retry against
@@ -1088,9 +1082,9 @@ impl SessionStore {
                                     && let Ok(Some(current)) =
                                         self.read_current_manifest(&manifest_path, session_id)
                                     && (
-                                        current.revision,
-                                        current.log_generation,
-                                        current.log_bytes,
+                                        current.rev.revision,
+                                        current.rev.log_generation,
+                                        current.rev.log_bytes,
                                     ) != identity
                                 {
                                     last_missing_generation = Some(identity);
@@ -1100,7 +1094,7 @@ impl SessionStore {
                                     path: log_path,
                                     reason: format!(
                                         "missing transcript log for committed span of {} bytes",
-                                        manifest.log_bytes
+                                        manifest.rev.log_bytes
                                     ),
                                 });
                             }
@@ -1112,35 +1106,35 @@ impl SessionStore {
                             });
                         }
                     };
-                    if (log.len() as u64) < manifest.log_bytes {
+                    if (log.len() as u64) < manifest.rev.log_bytes {
                         return Err(StoreError::CorruptSession {
                             path: log_path,
                             reason: format!(
                                 "transcript log is {} bytes, shorter than committed {} bytes",
                                 log.len(),
-                                manifest.log_bytes
+                                manifest.rev.log_bytes
                             ),
                         });
                     }
-                    let committed_len = manifest.log_bytes as usize;
+                    let committed_len = manifest.rev.log_bytes as usize;
                     let (transcript_fallback, checkpoints) =
                         fold_committed_transcript_log(&log_path, &log[..committed_len])?;
-                    if transcript_fallback.len() != manifest.message_count {
+                    if transcript_fallback.len() != manifest.rev.message_count {
                         return Err(StoreError::CorruptSession {
                             path: log_path,
                             reason: format!(
                                 "manifest expects {} messages, transcript log contains {}",
-                                manifest.message_count,
+                                manifest.rev.message_count,
                                 transcript_fallback.len()
                             ),
                         });
                     }
-                    if checkpoints.len() != manifest.checkpoint_count {
+                    if checkpoints.len() != manifest.rev.checkpoint_count {
                         return Err(StoreError::CorruptSession {
                             path: log_path,
                             reason: format!(
                                 "manifest expects {} checkpoints, transcript log contains {}",
-                                manifest.checkpoint_count,
+                                manifest.rev.checkpoint_count,
                                 checkpoints.len()
                             ),
                         });
@@ -1714,7 +1708,7 @@ mod tests {
     fn active_log_path(store: &SessionStore, session_id: &str) -> PathBuf {
         let envelope = read_envelope(store, session_id);
         store
-            .log_path(session_id, envelope.manifest.log_generation)
+            .log_path(session_id, envelope.manifest.rev.log_generation)
             .unwrap()
     }
 
@@ -1832,7 +1826,7 @@ mod tests {
         let store = store_in(&base, &repo);
         let original = record_with("sess-atomic", "Original", 1000);
         store.save_session(&original).unwrap();
-        let old_gen = read_envelope(&store, "sess-atomic").manifest.log_generation;
+        let old_gen = read_envelope(&store, "sess-atomic").manifest.rev.log_generation;
         let old_log_path = store.log_path("sess-atomic", old_gen).unwrap();
         let old_log_bytes = fs::read(&old_log_path).unwrap();
 
@@ -2060,13 +2054,13 @@ mod tests {
 
         let envelope = read_envelope(&store, "legacy");
         assert_eq!(envelope.version, MANIFEST_VERSION);
-        assert_eq!(envelope.manifest.message_count, 2);
-        assert_eq!(envelope.manifest.checkpoint_count, 1);
+        assert_eq!(envelope.manifest.rev.message_count, 2);
+        assert_eq!(envelope.manifest.rev.checkpoint_count, 1);
         let log_path = store
-            .log_path("legacy", envelope.manifest.log_generation)
+            .log_path("legacy", envelope.manifest.rev.log_generation)
             .unwrap();
         assert_eq!(
-            envelope.manifest.log_bytes,
+            envelope.manifest.rev.log_bytes,
             fs::read(&log_path).unwrap().len() as u64
         );
         assert!(
