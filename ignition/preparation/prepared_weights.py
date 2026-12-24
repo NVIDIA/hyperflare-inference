@@ -521,6 +521,7 @@ class PreparedCoreSource:
     tensor_parallel: int | None = None
     verify_payloads: bool = True
     allow_initial_state: bool = False
+    expected_envelope_digest: str | None = None
 
     def open(
         self,
@@ -540,6 +541,7 @@ class PreparedCoreSource:
             allow_initial_state=self.allow_initial_state,
             load_payloads=load_payloads,
             load_ranks=load_ranks,
+            expected_envelope_digest=self.expected_envelope_digest,
         )
 
 
@@ -625,6 +627,7 @@ class PreparedWeightImporter:
         allow_initial_state: bool = False,
         load_payloads: bool = True,
         load_ranks: bool = True,
+        expected_envelope_digest: str | None = None,
     ) -> PreparedWeightImporter:
         import flare_heliopause
 
@@ -652,16 +655,27 @@ class PreparedWeightImporter:
             allow_initial_state=bool(allow_initial_state),
             load_payloads=bool(load_payloads),
             load_ranks=bool(load_ranks),
+            expected_envelope_digest=expected_envelope_digest,
         )
         metadata = json.loads(native.metadata())
+        envelope_digest = str(metadata["envelope_digest"])
+        if expected_envelope_digest is not None and envelope_digest != expected_envelope_digest:
+            native.close()
+            raise ValueError(
+                f"reopened core envelope digest {envelope_digest} does not match expected "
+                f"{expected_envelope_digest}"
+            )
+        anchored_source = str(Path(metadata["source_path"]).resolve())
+        anchored_cache = None if cache_path is None else cache_path.resolve()
         spec = PreparedCoreSource(
-            source=metadata["source_path"],
+            source=anchored_source,
             profiles=normalized_profiles,
-            cache=cache_path,
+            cache=anchored_cache,
             deployment=metadata["deployment_id"],
             tensor_parallel=int(metadata["tensor_parallel"]),
             verify_payloads=bool(verify_payloads),
             allow_initial_state=bool(allow_initial_state),
+            expected_envelope_digest=envelope_digest,
         )
         return cls(
             native,
@@ -707,6 +721,10 @@ class PreparedWeightImporter:
     @property
     def core_id(self) -> str:
         return str(self._metadata["core_id"])
+
+    @property
+    def envelope_digest(self) -> str:
+        return str(self._metadata["envelope_digest"])
 
     @property
     def model_identity(self) -> str:
@@ -861,8 +879,6 @@ class PreparedWeightImporter:
                     staging[:count], non_blocking=False,
                 )
                 done += count
-        if total_bytes > 0:
-            record_numeric_tensor(dst)
         return dst
 
     def _view_from_span(

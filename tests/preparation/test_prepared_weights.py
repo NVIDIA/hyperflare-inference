@@ -32,11 +32,87 @@ from ignition.parameters import (
 )
 from ignition.preparation.prepared_weights import (
     PackingSpec,
+    PreparedCoreSource,
     PreparedWeightImporter,
     PreparedWeightViewSpec,
     RankWeightCatalog,
     WeightExpectation,
 )
+
+
+@dataclass(frozen=True)
+class _RecordingPreparedCoreSource(PreparedCoreSource):
+    """Picklable PreparedCoreSource stub that records open() arguments in spawned peers."""
+
+    def open(
+        self,
+        *,
+        rank: int | None = None,
+        load_payloads: bool = True,
+        load_ranks: bool = True,
+    ):
+        return _RecordingPeerImporter(
+            source=self.source,
+            expected_envelope_digest=self.expected_envelope_digest,
+            rank=rank,
+            load_payloads=load_payloads,
+            load_ranks=load_ranks,
+        )
+
+
+class _RecordingPeerImporter:
+    def __init__(self, *, source, expected_envelope_digest, rank, load_payloads, load_ranks):
+        self.source = source
+        self.expected_envelope_digest = expected_envelope_digest
+        self.rank = rank
+        self.load_payloads = load_payloads
+        self.load_ranks = load_ranks
+        self.entered = False
+        self.exited = False
+
+    def __enter__(self):
+        self.entered = True
+        return self
+
+    def __exit__(self, *_exc):
+        self.exited = True
+
+
+class _StubPreparedGroupModel:
+    embedding_catalog = None
+
+    def __init__(self, report):
+        self.memory_report = report
+
+    def manifest(self):
+        return {}
+
+    def close(self):
+        pass
+
+
+def _record_peer_open_prepare(snapshot, config, *, rank, group, progress=None):
+    if isinstance(snapshot, _RecordingPeerImporter):
+        return _StubPreparedGroupModel(
+            {
+                "rank": rank,
+                "kind": "reopened",
+                "entered": snapshot.entered,
+                "source": snapshot.source,
+                "expected_envelope_digest": snapshot.expected_envelope_digest,
+                "open_rank": snapshot.rank,
+                "load_payloads": snapshot.load_payloads,
+                "load_ranks": snapshot.load_ranks,
+            }
+        )
+    return _StubPreparedGroupModel(
+        {
+            "rank": rank,
+            "kind": "parent",
+            "source": snapshot.source.source,
+            "expected_envelope_digest": snapshot.source.expected_envelope_digest,
+        }
+    )
 
 
 def _sample_catalog() -> RankWeightCatalog:
@@ -484,8 +560,6 @@ def test_materialize_span_tensor_chunks_non_cpu_staging(monkeypatch):
 
 
 def test_prepared_weight_importer_pickle_roundtrip_and_closed_rejection(monkeypatch, tmp_path):
-    from ignition.preparation.prepared_weights import PreparedCoreSource
-
     source_spec = PreparedCoreSource(
         source=str(tmp_path / "core"),
         profiles=({"publisher": "test-pub", "public_key": "00" * 32},),
@@ -494,10 +568,12 @@ def test_prepared_weight_importer_pickle_roundtrip_and_closed_rejection(monkeypa
         tensor_parallel=2,
         verify_payloads=True,
         allow_initial_state=True,
+        expected_envelope_digest="ab" * 32,
     )
     metadata = {
         "source_path": source_spec.source,
         "core_id": "core-1",
+        "envelope_digest": "ab" * 32,
         "model_identity": "org/model",
         "hardware_identity": "sm120",
         "deployment_id": "sm120-tp2",
@@ -539,6 +615,7 @@ def test_prepared_weight_importer_pickle_roundtrip_and_closed_rejection(monkeypa
                 "allow_initial_state": True,
                 "load_payloads": False,
                 "load_ranks": True,
+                "expected_envelope_digest": "ab" * 32,
             },
         )
     ]
@@ -553,11 +630,85 @@ def test_prepared_weight_importer_pickle_roundtrip_and_closed_rejection(monkeypa
         pickle.dumps(closed_importer, protocol=5)
 
 
+def test_prepared_weight_importer_open_anchors_path_and_checks_envelope_digest(monkeypatch, tmp_path):
+    import flare_heliopause
+
+    core_dir = tmp_path / "rel-core"
+    cache_dir = tmp_path / "rel-cache"
+    other_dir = tmp_path / "other-cwd"
+    core_dir.mkdir()
+    cache_dir.mkdir()
+    other_dir.mkdir()
+
+    expected_digest = "11" * 32
+    other_digest = "22" * 32
+    native_calls: list[dict] = []
+    closed_flags: list[bool] = []
+    current_digest = expected_digest
+
+    class _FakeNative:
+        def __init__(self, source_path: str, digest: str):
+            self._source_path = source_path
+            self._digest = digest
+            self._closed = False
+
+        def metadata(self):
+            return json.dumps(
+                {
+                    "source_path": self._source_path,
+                    "core_id": "core-1",
+                    "envelope_digest": self._digest,
+                    "model_identity": "org/model",
+                    "hardware_identity": "sm120",
+                    "deployment_id": "sm120-tp1",
+                    "tensor_parallel": 1,
+                    "architecture": [12, 0],
+                    "ranks": [],
+                    "assets": [],
+                }
+            )
+
+        def close(self):
+            self._closed = True
+            closed_flags.append(True)
+
+    def fake_open_native(source, profiles, **kwargs):
+        native_calls.append({"source": source, **kwargs})
+        return _FakeNative(source, current_digest)
+
+    monkeypatch.setattr(flare_heliopause, "export_open_prepared_core", fake_open_native)
+    monkeypatch.chdir(tmp_path)
+
+    importer = PreparedWeightImporter.open(
+        "rel-core",
+        profiles=({"publisher": "test-pub", "public_key": "00" * 32},),
+        cache="rel-cache",
+    )
+    assert importer.source.source == str(core_dir.resolve())
+    assert importer.source.cache == cache_dir.resolve()
+    assert importer.source.expected_envelope_digest == expected_digest
+    assert importer.envelope_digest == expected_digest
+
+    # Changing working directory still passes anchored absolute paths and expected digest.
+    monkeypatch.chdir(other_dir)
+    with importer.source.open(rank=0, load_payloads=False, load_ranks=True) as reopened:
+        assert reopened.envelope_digest == expected_digest
+    assert native_calls[-1]["source"] == str(core_dir.resolve())
+    assert native_calls[-1]["cache"] == str(cache_dir.resolve())
+    assert native_calls[-1]["expected_envelope_digest"] == expected_digest
+
+    # A substituted signed core with a different envelope digest fails closed and closes its handle.
+    current_digest = other_digest
+    closed_flags.clear()
+    with pytest.raises(ValueError, match="envelope digest"):
+        importer.source.open(rank=0, load_payloads=False, load_ranks=True)
+    assert closed_flags == [True]
+
+
 def test_rank_group_converts_importer_to_prepared_core_source_for_peers(monkeypatch, tmp_path):
     import contextlib
     import flare_heliopause
     from ignition.preparation import rank_group
-    from ignition.preparation.prepared_weights import PreparedCoreSource
 
     source_spec = PreparedCoreSource(
         source=str(tmp_path / "core"),
@@ -565,10 +716,12 @@ def test_rank_group_converts_importer_to_prepared_core_source_for_peers(monkeypa
         cache=tmp_path / "cache",
         deployment="sm120-tp2",
         tensor_parallel=2,
+        expected_envelope_digest="cd" * 32,
     )
     metadata = {
         "source_path": source_spec.source,
         "core_id": "core-1",
+        "envelope_digest": "cd" * 32,
         "model_identity": "org/model",
         "hardware_identity": "sm120",
         "deployment_id": "sm120-tp2",
@@ -580,6 +733,7 @@ def test_rank_group_converts_importer_to_prepared_core_source_for_peers(monkeypa
     importer = PreparedWeightImporter(object(), source_spec, metadata)
 
     events: list[str] = []
+    open_kwargs: list[dict] = []
 
     class _FakePeerImporter:
         def __enter__(self):
@@ -589,7 +743,11 @@ def test_rank_group_converts_importer_to_prepared_core_source_for_peers(monkeypa
         def __exit__(self, *_exc):
             events.append("exit")
 
-    monkeypatch.setattr(PreparedCoreSource, "open", lambda self, **kw: _FakePeerImporter())
+    def fake_source_open(self, **kw):
+        open_kwargs.append(kw)
+        return _FakePeerImporter()
+
+    monkeypatch.setattr(PreparedCoreSource, "open", fake_source_open)
 
     class _FakeConfig:
         devices = (0, 1)
@@ -661,8 +819,115 @@ def test_rank_group_converts_importer_to_prepared_core_source_for_peers(monkeypa
     assert exc_info.value.code == 0
     assert exited == [0]
     assert events == ["enter", "prepare_rank", "exit", "model_close"]
+    assert open_kwargs == [{"rank": 1}]
     assert control.sent == [{"pages": 1, "free_device_bytes": 1024}]
     assert control.closed and conn.closed
+
+
+@pytest.mark.parametrize(
+    ("open_rank", "load_ranks", "load_payloads", "expected_peer_rank"),
+    [
+        (None, True, True, 1),
+        (None, True, False, 1),
+        (None, False, False, None),
+        (0, True, False, 0),
+    ],
+)
+def test_prepare_group_hands_off_prepared_core_source_and_load_options(
+    tmp_path,
+    open_rank,
+    load_ranks,
+    load_payloads,
+    expected_peer_rank,
+):
+    from ignition.preparation import rank_group
+
+    core_path = str((tmp_path / "core").resolve())
+    expected_digest = "ef" * 32
+    source_spec = _RecordingPreparedCoreSource(
+        source=core_path,
+        profiles=({"publisher": "test-pub", "public_key": "00" * 32},),
+        cache=tmp_path / "cache",
+        deployment="sm120-tp2",
+        tensor_parallel=2,
+        expected_envelope_digest=expected_digest,
+    )
+    metadata = {
+        "source_path": core_path,
+        "core_id": "core-1",
+        "envelope_digest": expected_digest,
+        "model_identity": "org/model",
+        "hardware_identity": "sm120",
+        "deployment_id": "sm120-tp2",
+        "tensor_parallel": 2,
+        "architecture": [12, 0],
+        "ranks": [],
+        "assets": [],
+    }
+    importer = PreparedWeightImporter(
+        object(),
+        source_spec,
+        metadata,
+        open_rank=open_rank,
+        load_payloads=load_payloads,
+        load_ranks=load_ranks,
+    )
+
+    with rank_group.prepare_group(
+        importer,
+        SimpleNamespace(devices=("cuda:0", "cuda:1")),
+        _record_peer_open_prepare,
+    ) as group:
+        rank0, rank1 = group.memory_report["ranks"]
+        assert rank0 == {
+            "rank": 0,
+            "kind": "parent",
+            "source": core_path,
+            "expected_envelope_digest": expected_digest,
+        }
+        assert rank1 == {
+            "rank": 1,
+            "kind": "reopened",
+            "entered": True,
+            "source": core_path,
+            "expected_envelope_digest": expected_digest,
+            "open_rank": expected_peer_rank,
+            "load_payloads": load_payloads,
+            "load_ranks": load_ranks,
+        }
+
+
+def test_prepare_group_rejects_closed_importer(tmp_path):
+    from ignition.preparation import rank_group
+
+    class _ClosableNative:
+        def close(self):
+            pass
+
+    source_spec = _RecordingPreparedCoreSource(
+        source=str((tmp_path / "core").resolve()),
+        profiles=({"publisher": "test-pub", "public_key": "00" * 32},),
+    )
+    metadata = {
+        "source_path": source_spec.source,
+        "core_id": "core-1",
+        "envelope_digest": "ef" * 32,
+        "model_identity": "org/model",
+        "hardware_identity": "sm120",
+        "deployment_id": "sm120-tp2",
+        "tensor_parallel": 2,
+        "architecture": [12, 0],
+        "ranks": [],
+        "assets": [],
+    }
+    importer = PreparedWeightImporter(_ClosableNative(), source_spec, metadata)
+    importer.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        rank_group.prepare_group(
+            importer,
+            SimpleNamespace(devices=("cuda:0", "cuda:1")),
+            _record_peer_open_prepare,
+        )
 
 
 
@@ -677,10 +942,14 @@ def test_cuda_materialized_views_register_numeric_storage():
     raw_u8 = torch.arange(16, dtype=torch.uint8)
     raw_i32 = torch.arange(4, dtype=torch.int32) * 1024
     raw_f32 = torch.linspace(1.0, 4.0, steps=4, dtype=torch.float32)
+    # Strided float32 view with shape (2, 2), stride (4, 1):
+    # row 0 occupies [0, 8), hole occupies [8, 16), row 1 occupies [16, 24).
+    raw_strided_backing = torch.tensor([1.0, 2.0, 99.0, 100.0, 3.0, 4.0], dtype=torch.float32)
     backing = (
         bytes(raw_u8.numpy().tobytes())
         + bytes(raw_i32.numpy().tobytes())
         + bytes(raw_f32.numpy().tobytes())
+        + bytes(raw_strided_backing.numpy().tobytes())
     )
     views = [
         {
@@ -740,34 +1009,72 @@ def test_cuda_materialized_views_register_numeric_storage():
             "padding": [],
             "statistics_domain": "",
         },
+        {
+            "name": "w_strided",
+            "group": "layer-000",
+            "dtype": "float32",
+            "element_bytes": 4,
+            "shape": [2, 2],
+            "stride": [4, 1],
+            "layout_type": "",
+            "allocation": 0,
+            "allocation_name": "arena-0",
+            "memory": "device",
+            "offset": 48,
+            "nbytes": 24,
+            "storage_class": "weights",
+            "packing": None,
+            "sources": [],
+            "padding": [],
+            "statistics_domain": "",
+        },
     ]
     importer, _ = _make_fake_importer({0: backing}, views)
 
     with NumericStorage() as numeric_storage:
         loaded = importer.load_views(rank=0, device="cuda:0", preserve_aliases=True)
         single = importer.load_tensor("w_i32", rank=0, device="cuda:0")
+        strided_single = importer.load_tensor("w_strided", rank=0, device="cuda:0")
         assert torch.equal(loaded["w_u8"].cpu(), raw_u8)
         assert torch.equal(loaded["w_i32"].cpu(), raw_i32)
         assert torch.equal(loaded["w_f32"].cpu(), raw_f32)
         assert torch.equal(single.cpu(), raw_i32)
+        expected_strided = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        assert loaded["w_strided"].stride() == (4, 1)
+        assert torch.equal(loaded["w_strided"].cpu(), expected_strided)
+        assert strided_single.stride() == (4, 1)
+        assert torch.equal(strided_single.cpu(), expected_strided)
 
         ranges = numeric_storage.ranges()
-        for tensor in (*loaded.values(), single):
+        for tensor in (loaded["w_u8"], loaded["w_i32"], loaded["w_f32"], single):
             ptr = tensor.data_ptr()
             end = ptr + tensor.nbytes
             assert any(lo <= ptr and end <= hi for lo, hi in ranges), (ptr, end, ranges)
 
         allocs = [
-            Allocation(f"t-{idx}", t.data_ptr(), t.nbytes)
-            for idx, t in enumerate((*loaded.values(), single))
+            Allocation("shared", loaded["w_u8"].data_ptr(), 72),
+            Allocation("single", single.data_ptr(), single.nbytes),
+            Allocation("strided-single", strided_single.data_ptr(), 24),
         ]
         live_numeric, _ = live_metadata(allocs, numeric_storage, {})
-        for tensor in (*loaded.values(), single):
+        for tensor in (loaded["w_u8"], loaded["w_i32"], loaded["w_f32"], single):
             ptr = tensor.data_ptr()
             end = ptr + tensor.nbytes
             assert any(lo <= ptr and end <= hi for lo, hi in live_numeric), (ptr, end, live_numeric)
 
-        del loaded, single, tensor, allocs
+        # Strided view registers only its occupied rows; the 8-byte hole stays outside numeric ranges.
+        for strided in (loaded["w_strided"], strided_single):
+            base = strided.data_ptr()
+            row0 = (base, base + 8)
+            hole = (base + 8, base + 16)
+            row1 = (base + 16, base + 24)
+            for span_lo, span_hi in (row0, row1):
+                assert any(lo <= span_lo and span_hi <= hi for lo, hi in ranges), (span_lo, span_hi, ranges)
+                assert any(lo <= span_lo and span_hi <= hi for lo, hi in live_numeric), (span_lo, span_hi, live_numeric)
+            assert not any(lo < hole[1] and hole[0] < hi for lo, hi in ranges), (hole, ranges)
+            assert not any(lo < hole[1] and hole[0] < hi for lo, hi in live_numeric), (hole, live_numeric)
+
+        del loaded, single, strided_single, strided, tensor, allocs
         gc.collect()
         assert numeric_storage.ranges() == []
 
@@ -1275,6 +1582,27 @@ def test_gpu_roundtrip_core_rebuild_parity(tmp_path):
         assert imp2.serving_contract["prefill_chunk_size"] == 512
         assert torch.equal(imp2.load_tensor("main", rank=0, device="cpu"), raw_main)
         assert torch.equal(imp2.load_tensor("strided", rank=0, device="cpu"), raw_backing[:, :4])
+
+    # Pickle anchored relative path survives chdir and rejects a swapped signed core.
+    swap_dir = tmp_path / "swap-core"
+    shutil.copytree(rebuilt_core, swap_dir)
+    other_cwd = tmp_path / "other-cwd"
+    other_cwd.mkdir()
+    prev_cwd = Path.cwd()
+    try:
+        os.chdir(tmp_path)
+        with PreparedWeightImporter.open("swap-core", profiles=dev_profile) as rel_imp:
+            assert rel_imp.source.source == str(swap_dir.resolve())
+            saved_pickle = pickle.dumps(rel_imp, protocol=5)
+        os.chdir(other_cwd)
+        with pickle.loads(saved_pickle) as reopened_after_chdir:
+            assert reopened_after_chdir.envelope_digest == rel_imp.envelope_digest
+        shutil.rmtree(swap_dir)
+        shutil.copytree(rebuilt_v2, swap_dir)
+        with pytest.raises(ValueError, match="envelope digest"):
+            pickle.loads(saved_pickle)
+    finally:
+        os.chdir(prev_cwd)
 
     # 8. Verify native `flare inspect --json --all` authenticates the rebuilt core when built.
     flare_bin = Path(__file__).resolve().parents[2] / "flare-cli" / "target" / "release" / "flare"
