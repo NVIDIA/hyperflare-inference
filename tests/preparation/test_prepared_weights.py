@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pickle
 import shutil
 import subprocess
 import sys
@@ -482,6 +483,295 @@ def test_materialize_span_tensor_chunks_non_cpu_staging(monkeypatch):
     assert [(s, e) for s, e, _ in copied_slices] == [(2, 7), (7, 12), (12, 14)]
 
 
+def test_prepared_weight_importer_pickle_roundtrip_and_closed_rejection(monkeypatch, tmp_path):
+    from ignition.preparation.prepared_weights import PreparedCoreSource
+
+    source_spec = PreparedCoreSource(
+        source=str(tmp_path / "core"),
+        profiles=({"publisher": "test-pub", "public_key": "00" * 32},),
+        cache=tmp_path / "cache",
+        deployment="sm120-tp2",
+        tensor_parallel=2,
+        verify_payloads=True,
+        allow_initial_state=True,
+    )
+    metadata = {
+        "source_path": source_spec.source,
+        "core_id": "core-1",
+        "model_identity": "org/model",
+        "hardware_identity": "sm120",
+        "deployment_id": "sm120-tp2",
+        "tensor_parallel": 2,
+        "architecture": [12, 0],
+        "ranks": [],
+        "assets": [],
+    }
+    importer = PreparedWeightImporter(
+        object(),
+        source_spec,
+        metadata,
+        open_rank=1,
+        load_payloads=False,
+        load_ranks=True,
+    )
+    opened_calls: list[tuple[tuple, dict]] = []
+    reopened_sentinel = PreparedWeightImporter(object(), source_spec, metadata)
+
+    @classmethod
+    def fake_open(cls, *args, **kwargs):
+        opened_calls.append((args, kwargs))
+        return reopened_sentinel
+
+    monkeypatch.setattr(PreparedWeightImporter, "open", fake_open)
+    payload = pickle.dumps(importer, protocol=5)
+    restored = pickle.loads(payload)
+    assert restored is reopened_sentinel
+    assert opened_calls == [
+        (
+            (source_spec.source,),
+            {
+                "profiles": source_spec.profiles,
+                "cache": source_spec.cache,
+                "deployment": "sm120-tp2",
+                "tensor_parallel": 2,
+                "rank": 1,
+                "verify_payloads": True,
+                "allow_initial_state": True,
+                "load_payloads": False,
+                "load_ranks": True,
+            },
+        )
+    ]
+
+    class _ClosableNative:
+        def close(self):
+            pass
+
+    closed_importer = PreparedWeightImporter(_ClosableNative(), source_spec, metadata)
+    closed_importer.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        pickle.dumps(closed_importer, protocol=5)
+
+
+def test_rank_group_converts_importer_to_prepared_core_source_for_peers(monkeypatch, tmp_path):
+    import contextlib
+    import flare_heliopause
+    from ignition.preparation import rank_group
+    from ignition.preparation.prepared_weights import PreparedCoreSource
+
+    source_spec = PreparedCoreSource(
+        source=str(tmp_path / "core"),
+        profiles=({"publisher": "test-pub", "public_key": "00" * 32},),
+        cache=tmp_path / "cache",
+        deployment="sm120-tp2",
+        tensor_parallel=2,
+    )
+    metadata = {
+        "source_path": source_spec.source,
+        "core_id": "core-1",
+        "model_identity": "org/model",
+        "hardware_identity": "sm120",
+        "deployment_id": "sm120-tp2",
+        "tensor_parallel": 2,
+        "architecture": [12, 0],
+        "ranks": [],
+        "assets": [],
+    }
+    importer = PreparedWeightImporter(object(), source_spec, metadata)
+
+    events: list[str] = []
+
+    class _FakePeerImporter:
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def __exit__(self, *_exc):
+            events.append("exit")
+
+    monkeypatch.setattr(PreparedCoreSource, "open", lambda self, **kw: _FakePeerImporter())
+
+    class _FakeConfig:
+        devices = (0, 1)
+        hosts = None
+
+    class _FakeModel:
+        device = 1
+        embedding_catalog = None
+        core_data = None
+        memory_report = {"pages": 1, "free_device_bytes": 1024}
+
+        def manifest(self):
+            return {}
+
+        def close(self):
+            events.append("model_close")
+
+    def fake_prepare_rank(snapshot, config, *, rank, group, core_storage=None):
+        assert isinstance(snapshot, _FakePeerImporter)
+        assert rank == 1
+        events.append("prepare_rank")
+        return _FakeModel()
+
+    class _FakeConn:
+        def __init__(self, incoming):
+            self.sent = []
+            self._incoming = list(incoming)
+            self.closed = False
+
+        def send(self, value):
+            self.sent.append(value)
+
+        def recv(self):
+            return self._incoming.pop(0)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(flare_heliopause, "bind_parent_lifetime", lambda _pid: None)
+    monkeypatch.setattr(rank_group.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(rank_group, "_use_loopback", lambda: None)
+    monkeypatch.setattr(rank_group, "local_progress_pair", lambda *_a, **_k: contextlib.nullcontext())
+    monkeypatch.setattr(rank_group.dist, "init_process_group", lambda *a, **k: None)
+    monkeypatch.setattr(rank_group.dist, "destroy_process_group", lambda *a, **k: None)
+
+    exited: list[int] = []
+
+    def fake_exit(code):
+        exited.append(code)
+        raise SystemExit(code)
+
+    monkeypatch.setattr(rank_group.os, "_exit", fake_exit)
+
+    conn = _FakeConn([])
+    control = _FakeConn(["close"])
+    with pytest.raises(SystemExit) as exc_info:
+        rank_group._peer(
+            parent=os.getpid(),
+            snapshot=importer.source,
+            config=_FakeConfig(),
+            rank=1,
+            rendezvous="file:///tmp/unused",
+            connection=conn,
+            control=control,
+            prepare=fake_prepare_rank,
+            exporting=False,
+            recording=False,
+        )
+    assert exc_info.value.code == 0
+    assert exited == [0]
+    assert events == ["enter", "prepare_rank", "exit", "model_close"]
+    assert control.sent == [{"pages": 1, "free_device_bytes": 1024}]
+    assert control.closed and conn.closed
+
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires explicit CUDA test opt-in")
+def test_cuda_materialized_views_register_numeric_storage():
+    import gc
+    from ignition.preparation.runtime_core import Allocation
+    from ignition.preparation.tensor_metadata import NumericStorage, live_metadata
+
+    assert os.environ.get("CUDA_VISIBLE_DEVICES"), "assign CUDA_VISIBLE_DEVICES before running GPU tests"
+
+    raw_u8 = torch.arange(16, dtype=torch.uint8)
+    raw_i32 = torch.arange(4, dtype=torch.int32) * 1024
+    raw_f32 = torch.linspace(1.0, 4.0, steps=4, dtype=torch.float32)
+    backing = (
+        bytes(raw_u8.numpy().tobytes())
+        + bytes(raw_i32.numpy().tobytes())
+        + bytes(raw_f32.numpy().tobytes())
+    )
+    views = [
+        {
+            "name": "w_u8",
+            "group": "layer-000",
+            "dtype": "uint8",
+            "element_bytes": 1,
+            "shape": [16],
+            "stride": [1],
+            "layout_type": "",
+            "allocation": 0,
+            "allocation_name": "arena-0",
+            "memory": "device",
+            "offset": 0,
+            "nbytes": 16,
+            "storage_class": "weights",
+            "packing": None,
+            "sources": [],
+            "padding": [],
+            "statistics_domain": "",
+        },
+        {
+            "name": "w_i32",
+            "group": "layer-000",
+            "dtype": "int32",
+            "element_bytes": 4,
+            "shape": [4],
+            "stride": [1],
+            "layout_type": "",
+            "allocation": 0,
+            "allocation_name": "arena-0",
+            "memory": "device",
+            "offset": 16,
+            "nbytes": 16,
+            "storage_class": "weights",
+            "packing": None,
+            "sources": [],
+            "padding": [],
+            "statistics_domain": "",
+        },
+        {
+            "name": "w_f32",
+            "group": "layer-000",
+            "dtype": "float32",
+            "element_bytes": 4,
+            "shape": [4],
+            "stride": [1],
+            "layout_type": "",
+            "allocation": 0,
+            "allocation_name": "arena-0",
+            "memory": "device",
+            "offset": 32,
+            "nbytes": 16,
+            "storage_class": "weights",
+            "packing": None,
+            "sources": [],
+            "padding": [],
+            "statistics_domain": "",
+        },
+    ]
+    importer, _ = _make_fake_importer({0: backing}, views)
+
+    with NumericStorage() as numeric_storage:
+        loaded = importer.load_views(rank=0, device="cuda:0", preserve_aliases=True)
+        single = importer.load_tensor("w_i32", rank=0, device="cuda:0")
+        assert torch.equal(loaded["w_u8"].cpu(), raw_u8)
+        assert torch.equal(loaded["w_i32"].cpu(), raw_i32)
+        assert torch.equal(loaded["w_f32"].cpu(), raw_f32)
+        assert torch.equal(single.cpu(), raw_i32)
+
+        ranges = numeric_storage.ranges()
+        for tensor in (*loaded.values(), single):
+            ptr = tensor.data_ptr()
+            end = ptr + tensor.nbytes
+            assert any(lo <= ptr and end <= hi for lo, hi in ranges), (ptr, end, ranges)
+
+        allocs = [
+            Allocation(f"t-{idx}", t.data_ptr(), t.nbytes)
+            for idx, t in enumerate((*loaded.values(), single))
+        ]
+        live_numeric, _ = live_metadata(allocs, numeric_storage, {})
+        for tensor in (*loaded.values(), single):
+            ptr = tensor.data_ptr()
+            end = ptr + tensor.nbytes
+            assert any(lo <= ptr and end <= hi for lo, hi in live_numeric), (ptr, end, live_numeric)
+
+        del loaded, single, tensor, allocs
+        gc.collect()
+        assert numeric_storage.ranges() == []
+
+
 # ---------------------------------------------------------------------------
 # End-to-end GPU signed core export -> delete checkpoint -> ignition rebuild
 # ---------------------------------------------------------------------------
@@ -611,6 +901,7 @@ def _build_toy_prepared_model(
     w_alias: torch.Tensor,
     w_strided: torch.Tensor,
     w_zero: torch.Tensor,
+    w_quant: torch.Tensor,
     plan,
     core_storage,
     asset_dir: Path,
@@ -636,7 +927,7 @@ def _build_toy_prepared_model(
     pages = torch.zeros((16, 16), dtype=torch.uint8, device="cuda:0")
 
     def forward():
-        out.copy_(x @ w_main + w_alias + w_strided + w_zero)
+        out.copy_(x @ w_main + w_alias + w_strided + w_zero + w_quant.to(torch.float32))
 
     stream = torch.cuda.Stream(device=device)
     graphs, _ = capture_forwards(
@@ -660,6 +951,7 @@ def _build_toy_prepared_model(
         "alias": w_alias,
         "strided": w_strided,
         "zero": w_zero,
+        "quant": w_quant,
         "dropped": meta_dropped,
     }
     server_config = _toy_server_config(
@@ -689,7 +981,7 @@ def _build_toy_prepared_model(
         session=SimpleNamespace(close=lambda: None),
         rebuild_weights=declare_weights(
             weights,
-            components=("main", "alias", "strided", "zero", "dropped"),
+            components=("main", "alias", "strided", "zero", "quant", "dropped"),
             aliases=(("alias", "main"),),
         ),
     )
@@ -710,12 +1002,14 @@ def _make_toy_recipe(tmp_path: Path, ckpt_dir: Path):
         backing = loaded["backing"].to("cuda:0")
         w_strided = backing[:, :4]  # Non-contiguous strided view: shape=(4,4), stride=(8,1)
         w_zero = loaded["zero"].to("cuda:0")
+        w_quant = loaded["quant"].to("cuda:0")
         provenance.record(w_main, tensor_name="main", ranges=((0, 4), (0, 4)), packing="plain")
         return _build_toy_prepared_model(
             w_main=w_main,
             w_alias=w_alias,
             w_strided=w_strided,
             w_zero=w_zero,
+            w_quant=w_quant,
             plan=plan,
             core_storage=core_storage,
             asset_dir=tmp_path / "initial-assets",
@@ -735,6 +1029,7 @@ def _make_toy_recipe(tmp_path: Path, ckpt_dir: Path):
             WeightExpectation(name="alias", dtype=torch.float32, shape=(4, 4), contiguous=True),
             WeightExpectation(name="strided", dtype=torch.float32, shape=(4, 4), stride=(8, 1), contiguous=False),
             WeightExpectation(name="zero", dtype=torch.float32, shape=(4, 4), contiguous=True),
+            WeightExpectation(name="quant", dtype=torch.uint8, shape=(4, 4), contiguous=True),
         ]
         catalog = importer.validate_catalog(expectations, rank=0, allow_extra=False)
         assert catalog.is_unavailable("dropped")
@@ -751,6 +1046,7 @@ def _make_toy_recipe(tmp_path: Path, ckpt_dir: Path):
             w_alias=tensors["alias"],
             w_strided=tensors["strided"],
             w_zero=tensors["zero"],
+            w_quant=tensors["quant"],
             plan=plan,
             core_storage=core_storage,
             asset_dir=asset_staging,
@@ -821,7 +1117,11 @@ def test_gpu_roundtrip_core_rebuild_parity(tmp_path):
     raw_main = torch.randn(4, 4, dtype=torch.float32)
     raw_backing = torch.arange(32, dtype=torch.float32).view(4, 8)
     raw_zero = torch.zeros(4, 4, dtype=torch.float32)
-    save_file({"main": raw_main, "backing": raw_backing, "zero": raw_zero}, ckpt_dir / "model.safetensors")
+    raw_quant = torch.arange(16, dtype=torch.uint8).view(4, 4)
+    save_file(
+        {"main": raw_main, "backing": raw_backing, "zero": raw_zero, "quant": raw_quant},
+        ckpt_dir / "model.safetensors",
+    )
     (ckpt_dir / "config.json").write_text(json.dumps({"architectures": ["ToyRebuildModel"]}))
     (ckpt_dir / "README.md").write_text("---\nlicense: apache-2.0\n---\n")
 
@@ -928,8 +1228,11 @@ def test_gpu_roundtrip_core_rebuild_parity(tmp_path):
         assert loaded["strided"].stride() == (8, 1)
         assert torch.equal(loaded["strided"], raw_backing[:, :4])
         assert torch.equal(loaded["zero"], raw_zero)
+        assert torch.equal(loaded["quant"], raw_quant)
         assert imp.rank_catalog(0).is_unavailable("dropped")
         assert json.loads(imp.read_asset("tokenizer"))["version"] == "1.0"
+        with pickle.loads(pickle.dumps(imp, protocol=5)) as imp_reopened:
+            assert torch.equal(imp_reopened.load_tensor("quant", rank=0, device="cpu"), raw_quant)
         # Exercise native PyBuffer read paths directly, including a 0-byte empty buffer.
         empty_buf = bytearray()
         assert imp._native.read_allocation_span_into(0, 0, 0, empty_buf) == 0
@@ -996,5 +1299,5 @@ def test_gpu_roundtrip_core_rebuild_parity(tmp_path):
         assert param_map["max_concurrency"] == 16
         assert param_map["prefill_chunk"] == 512
         views = {v["name"]: v for v in payload["ranks"][0]["rebuild_weights"]["views"]}
-        assert set(views) == {"main", "alias", "strided", "zero"}
+        assert set(views) == {"main", "alias", "strided", "zero", "quant"}
         assert payload["ranks"][0]["rebuild_weights"]["unavailable"] == ["dropped"]

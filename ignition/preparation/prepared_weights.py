@@ -22,6 +22,7 @@ from types import MappingProxyType
 from typing import Any
 
 from . import provenance
+from .tensor_metadata import record_numeric_tensor
 
 _CUDA_STAGING_CHUNK_BYTES = 32 << 20
 
@@ -521,7 +522,13 @@ class PreparedCoreSource:
     verify_payloads: bool = True
     allow_initial_state: bool = False
 
-    def open(self, *, rank: int | None = None, load_payloads: bool = True) -> PreparedWeightImporter:
+    def open(
+        self,
+        *,
+        rank: int | None = None,
+        load_payloads: bool = True,
+        load_ranks: bool = True,
+    ) -> PreparedWeightImporter:
         return PreparedWeightImporter.open(
             self.source,
             profiles=self.profiles,
@@ -532,7 +539,17 @@ class PreparedCoreSource:
             verify_payloads=self.verify_payloads,
             allow_initial_state=self.allow_initial_state,
             load_payloads=load_payloads,
+            load_ranks=load_ranks,
         )
+
+
+def _reopen_prepared_weight_importer(
+    source: PreparedCoreSource,
+    rank: int | None,
+    load_payloads: bool,
+    load_ranks: bool,
+) -> PreparedWeightImporter:
+    return source.open(rank=rank, load_payloads=load_payloads, load_ranks=load_ranks)
 
 
 def _restore_view_provenance(tensor, view: PreparedWeightViewSpec) -> None:
@@ -568,10 +585,22 @@ def _merge_overlapping_views(views: Sequence[PreparedWeightViewSpec]) -> list[tu
 class PreparedWeightImporter:
     """Authenticated consumer of a signed runtime core's `PreparedWeightCatalog`."""
 
-    def __init__(self, native, source_spec: PreparedCoreSource, metadata: Mapping[str, Any]):
+    def __init__(
+        self,
+        native,
+        source_spec: PreparedCoreSource,
+        metadata: Mapping[str, Any],
+        *,
+        open_rank: int | None = None,
+        load_payloads: bool = True,
+        load_ranks: bool = True,
+    ):
         self._native = native
         self._source = source_spec
         self._metadata = dict(metadata)
+        self._open_rank = open_rank
+        self._load_payloads = bool(load_payloads)
+        self._load_ranks = bool(load_ranks)
         self._closed = False
         self._catalogs: dict[int, RankWeightCatalog] = {
             int(rank_entry["rank"]): RankWeightCatalog.from_dict(rank_entry)
@@ -634,7 +663,21 @@ class PreparedWeightImporter:
             verify_payloads=bool(verify_payloads),
             allow_initial_state=bool(allow_initial_state),
         )
-        return cls(native, spec, metadata)
+        return cls(
+            native,
+            spec,
+            metadata,
+            open_rank=rank,
+            load_payloads=load_payloads,
+            load_ranks=load_ranks,
+        )
+
+    def __reduce__(self):
+        self._ensure_open()
+        return (
+            _reopen_prepared_weight_importer,
+            (self._source, self._open_rank, self._load_payloads, self._load_ranks),
+        )
 
     def _ensure_open(self) -> None:
         if self._closed or self._native is None:
@@ -818,6 +861,8 @@ class PreparedWeightImporter:
                     staging[:count], non_blocking=False,
                 )
                 done += count
+        if total_bytes > 0:
+            record_numeric_tensor(dst)
         return dst
 
     def _view_from_span(
@@ -844,6 +889,8 @@ class PreparedWeightImporter:
         dtype = view.torch_dtype()
         tensor = torch.empty(0, dtype=dtype, device=span_tensor.device)
         tensor.set_(span_tensor.untyped_storage(), elem_offset, view.shape, view.stride)
+        if tensor.device.type == "cuda" and tensor.numel() > 0:
+            record_numeric_tensor(tensor)
         if restore_provenance:
             _restore_view_provenance(tensor, view)
         return tensor
