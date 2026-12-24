@@ -1668,8 +1668,16 @@ def main():
                 "server::runtime::phase_tests::source_released_unpins_outbound_checkpoint_before_stored_without_double_unpin",
                 [
                     ("OutboundPins::finish double-unpins an early release",
-                     "        let needs_unpin = if entry.released > 0 {",
-                     "        let needs_unpin = if false {",
+                     "        let needs_unpin = if entry.released > 0 {\n"
+                     "            entry.released -= 1;\n"
+                     "            false\n"
+                     "        } else if entry.pinned > 0 {\n"
+                     "            entry.pinned -= 1;\n"
+                     "            true\n"
+                     "        } else {\n"
+                     "            false\n"
+                     "        };",
+                     "        let needs_unpin = true;",
                      "early SourceReleased must suppress double unpin before Stored"),
                 ],
             )
@@ -1685,6 +1693,40 @@ def main():
                      "        entry.pinned -= 1;",
                      "        entry.pinned = entry.pinned.saturating_sub(1);",
                      "duplicate SourceReleased must not steal an unrelated checkpoint pin"),
+                    ("OutboundPins::finish fails open on duplicate terminal event",
+                     "    fn finish(&mut self, checkpoint: crate::cache::CheckpointId) -> bool {\n"
+                     "        let Some(entry) = self.0.get_mut(&checkpoint) else {\n"
+                     "            return false;\n"
+                     "        };",
+                     "    fn finish(&mut self, checkpoint: crate::cache::CheckpointId) -> bool {\n"
+                     "        let Some(entry) = self.0.get_mut(&checkpoint) else {\n"
+                     "            return true;\n"
+                     "        };",
+                     "duplicate Stored must not steal an unrelated checkpoint pin"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "server::runtime::phase_tests::non_quiescent_unpinned_vram_with_free_host_pages_still_waits_for_outbound_pins",
+                [
+                    ("unpinned_device_vram_covers_tail counts non-quiescent VRAM when free host pages cover tail",
+                     "        if self.free_writable_page_count() >= tail_pages {\n"
+                     "            return false;\n"
+                     "        }",
+                     "        let _ = self.free_writable_page_count();",
+                     "non-quiescent unpinned VRAM with free host pages must not suppress DevicePinWait into a host-VMM spill"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::source_released_demotes_offload_gate_urgency_during_host_only_compression",
+                [
+                    ("update_offload_gate_urgency sustains urgency across host-only async compression",
+                     "        let sustain = self.offload_background_urgent && self.store_outbound_pins.has_active();",
+                     "        let sustain = self.offload_background_urgent && self.store_in_flight;",
+                     "CopyEngineGate urgency must demote after SourceReleased even during host-only async compression"),
                 ],
             )
             check_mutations(

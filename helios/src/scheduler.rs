@@ -3006,8 +3006,10 @@ impl RequestScheduler {
             exclude_leaf,
         )
     }
-    /// Returns true when free device-VRAM pages plus unpinned, directly evictable checkpoints
-    /// outside `exclude_leaf` and its ancestor chain already cover `tail_pages`.
+    /// Returns true when free device-VRAM pages already cover `tail_pages`, or when
+    /// `ensure_resources` will directly evict unpinned VRAM checkpoints outside `exclude_leaf`
+    /// and its ancestor chain to cover `tail_pages` (when free writable pages do not already
+    /// satisfy `tail_pages`).
     pub fn unpinned_device_vram_covers_tail(
         &self,
         exclude_leaf: Option<CheckpointId>,
@@ -3017,6 +3019,9 @@ impl RequestScheduler {
         let mut available = self.free_device_page_count();
         if available >= tail_pages {
             return true;
+        }
+        if self.free_writable_page_count() >= tail_pages {
+            return false;
         }
         let walk = self.cache.walk_reclaimable(exclude_leaf, |step| {
             if let crate::cache::ReclaimStep::Pages(pages) = step {

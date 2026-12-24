@@ -9105,7 +9105,7 @@ fn offload_gate_urgency_promotes_on_queue_slabs_and_pool_exports_only() {
     worker.service_store().unwrap();
     fake_store(&mut worker).outbound_in_flight = 1;
     assert_eq!(pins(&worker, in_flight), 1);
-    assert_eq!(worker.store_outbound_in_flight, 1);
+    assert!(worker.store_outbound_pins.has_active());
     worker.update_offload_gate_urgency(&exec);
     assert!(!worker.offload_background_urgent);
     assert!(exec.transitions.borrow().is_empty());
@@ -9119,16 +9119,14 @@ fn offload_gate_urgency_promotes_on_queue_slabs_and_pool_exports_only() {
     assert_eq!(*exec.transitions.borrow(), vec![true]);
 
     // 3. Hysteresis: once promoted by queue saturation, urgency stays active while
-    //    saturated outbound captures drain (store_outbound_in_flight > 0) and demotes
-    //    cleanly once in-flight outbound captures finish draining (0), even if only
-    //    Budget deferrals remain.
-    worker.store_outbound_in_flight = 4;
+    //    outbound GPU pins remain active and demotes cleanly once `SourceReleased`
+    //    drops GPU pins (even if host-only compression keeps `outbound_in_flight > 0`
+    //    and Budget deferrals remain).
     worker.deferred_stores.clear();
     worker.update_offload_gate_urgency(&exec);
     assert!(worker.offload_background_urgent);
     assert_eq!(*exec.transitions.borrow(), vec![true]);
 
-    worker.store_outbound_in_flight = 1;
     let budget_retry = unpinned_checkpoint(&mut worker, 2, 64);
     worker.service_store().unwrap();
     assert_eq!(worker.deferred_stores, [(budget_retry, StoreReason::Budget)]);
@@ -9136,14 +9134,24 @@ fn offload_gate_urgency_promotes_on_queue_slabs_and_pool_exports_only() {
     assert!(worker.offload_background_urgent);
     assert_eq!(*exec.transitions.borrow(), vec![true]);
 
-    worker.store_outbound_in_flight = 0;
+    worker.scheduler.pin_checkpoint(in_flight).unwrap();
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::SourceReleased {
+            checkpoint: in_flight,
+        });
+    worker.service_store().unwrap();
+    assert!(!worker.store_outbound_pins.has_active());
     worker.update_offload_gate_urgency(&exec);
     assert!(!worker.offload_background_urgent);
     assert_eq!(*exec.transitions.borrow(), vec![true, false]);
 
-    // 4. Budget-only deferral while outbound_in_flight > 0 never promotes urgency,
+    // 4. Budget-only deferral while an outbound GPU pin is active never promotes urgency,
     //    whereas StoreReason::Slabs while GPU D2H is actively pinned promotes urgency.
-    worker.store_outbound_in_flight = 1;
+    fake_store(&mut worker).store_outcomes.push_back(Queued);
+    worker.scheduler.reoffer_publication(in_flight);
+    worker.service_store().unwrap();
+    assert!(worker.store_outbound_pins.has_active());
     worker.update_offload_gate_urgency(&exec);
     assert!(!worker.offload_background_urgent);
     worker.deferred_stores = vec![(budget_retry, StoreReason::Slabs)];
@@ -9151,10 +9159,16 @@ fn offload_gate_urgency_promotes_on_queue_slabs_and_pool_exports_only() {
     assert!(worker.offload_background_urgent);
     assert_eq!(*exec.transitions.borrow(), vec![true, false, true]);
 
-    // 5. Draining in-flight outbound captures demotes; an active remote pool export
-    //    promotes urgency even when store_outbound_in_flight == 0.
+    // 5. Releasing outbound GPU pins demotes; an active remote pool export
+    //    promotes urgency even when no outbound store GPU pins remain.
     worker.deferred_stores.clear();
-    worker.store_outbound_in_flight = 0;
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::SourceReleased {
+            checkpoint: in_flight,
+        });
+    worker.service_store().unwrap();
+    assert!(!worker.store_outbound_pins.has_active());
     worker.update_offload_gate_urgency(&exec);
     assert!(!worker.offload_background_urgent);
     worker.exports.insert(ExportId(1), in_flight);
@@ -9162,10 +9176,9 @@ fn offload_gate_urgency_promotes_on_queue_slabs_and_pool_exports_only() {
     assert!(worker.offload_background_urgent);
     assert_eq!(*exec.transitions.borrow(), vec![true, false, true, false, true]);
 
-    // 6. Once the export ends and the pinned copy finishes, urgency demotes cleanly.
+    // 6. Once the export ends and the remaining checkpoint pin clears, urgency demotes cleanly.
     worker.exports.clear();
     worker.scheduler.unpin_checkpoint(in_flight).unwrap();
-    worker.store_outbound_in_flight = 0;
     worker.update_offload_gate_urgency(&exec);
     assert!(!worker.offload_background_urgent);
     assert_eq!(
@@ -17582,8 +17595,8 @@ fn sleep_drain_does_not_resubmit_deferred_stores_or_publications() {
     worker.draining_for_sleep = true;
 
     let _ = worker.service_store().unwrap();
-    assert_eq!(
-        worker.store_outbound_in_flight, 0,
+    assert!(
+        !worker.store_outbound_pins.has_active(),
         "service_store() must not submit deferred stores or copyouts while draining_for_sleep"
     );
 }
@@ -23231,6 +23244,18 @@ fn duplicate_source_released_does_not_steal_unrelated_checkpoint_pin() {
         "Stored after an early SourceReleased must not unpin twice"
     );
 
+    fake_store(&mut worker).events.push_back(StoreEvent::Stored {
+        checkpoint: id,
+        key,
+        result: Ok(4096),
+    });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        pins(&worker, id),
+        1,
+        "duplicate Stored must not steal an unrelated checkpoint pin"
+    );
+
     fake_store(&mut worker)
         .events
         .push_back(StoreEvent::ExportEnded { export });
@@ -23254,7 +23279,6 @@ fn cache_reset_drains_outbound_offload_pins_and_reclaims_vram() {
     worker.service_store().unwrap();
     assert_eq!(pins(&worker, id), 1);
     assert!(worker.has_outbound_gpu_pins());
-    assert_eq!(worker.store_outbound_in_flight, 1);
     assert_eq!(worker.scheduler.free_device_page_count(), 3);
 
     let key = worker.scheduler.cache().checkpoint(id).unwrap().prefix();
@@ -23456,13 +23480,11 @@ fn attach_store_clears_outbound_pin_bookkeeping() {
     worker.service_store().unwrap();
     assert_eq!(pins(&worker, id), 1);
     assert!(worker.has_outbound_gpu_pins());
-    assert_eq!(worker.store_outbound_in_flight, 1);
     assert!(!worker.store_outbound_pins.is_empty());
 
     worker.attach_store(None);
     assert!(!worker.has_outbound_gpu_pins());
     assert!(worker.store_outbound_pins.is_empty());
-    assert_eq!(worker.store_outbound_in_flight, 0);
 }
 
 #[test]
@@ -23867,7 +23889,6 @@ fn device_pin_wait_raises_offload_urgency_through_worker_run_loop() {
             assert_eq!(pins(&worker, cp1), 1);
             assert!(worker.has_outbound_gpu_pins());
             fake_store(&mut worker).outbound_in_flight = 1;
-            assert_eq!(worker.store_outbound_in_flight, 1);
             let mut exec = VmmStubExecutor::new(&fixture.config, true);
             exec.urgent_transitions = Arc::clone(&transitions);
             let _ = ready_tx.send(());
@@ -24139,7 +24160,6 @@ fn device_pin_wait_ignores_host_only_outbound_in_flight_without_gpu_pins() {
     worker.service_store().unwrap();
     assert_eq!(pins(&worker, cp1), 1);
     assert!(worker.has_outbound_gpu_pins());
-    assert_eq!(worker.store_outbound_in_flight, 1);
 
     fake_store(&mut worker).outbound_in_flight = 1;
     fake_store(&mut worker)
@@ -24148,16 +24168,17 @@ fn device_pin_wait_ignores_host_only_outbound_in_flight_without_gpu_pins() {
     assert!(worker.service_store().unwrap());
     assert_eq!(pins(&worker, cp1), 0);
     assert!(!worker.has_outbound_gpu_pins());
-    assert_eq!(worker.store_outbound_in_flight, 1);
+    assert!(worker.store_in_flight);
+    assert_eq!(fake_store(&mut worker).outbound_in_flight, 1);
 
     // Even if another non-outbound pin remains in the scheduler while host-only
     // outbound work (such as async CPU compression) is still in flight, neither
-    // cache reset nor admission may treat `store_outbound_in_flight` as an
+    // cache reset nor admission may treat host-only `outbound_in_flight` as an
     // active outbound GPU pin.
     worker.scheduler.pin_checkpoint(cp1).unwrap();
     assert!(worker.scheduler.has_pinned_checkpoints());
     assert!(!worker.has_outbound_gpu_pins());
-    assert_eq!(worker.store_outbound_in_flight, 1);
+    assert!(worker.store_in_flight);
 
     fake_store(&mut worker).poll_delay = 100;
     fake_store(&mut worker).poll_calls = 0;
@@ -24589,4 +24610,163 @@ fn requeue_clears_device_pin_wait_deadline() {
         worker.parked[0].0.device_pin_wait_deadline.is_none(),
         "Worker::requeue must clear device_pin_wait_deadline"
     );
+}
+
+#[test]
+fn non_quiescent_unpinned_vram_with_free_host_pages_still_waits_for_outbound_pins() {
+    use flare_selene::{StoreEvent, StoreOutcome};
+    let mut fixture = Fixture::new();
+    // 16 total pages: [0..8) device VRAM, [8..16) host VMM (8 free host pages).
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Create two 4-page device-VRAM checkpoints filling all 8 device pages.
+    let cp_outbound = unpinned_checkpoint(&mut worker, 1, 256);
+    let _ = worker.scheduler.take_publications();
+    let cp_non_quiescent = unpinned_checkpoint(&mut worker, 2, 256);
+    let _ = worker.scheduler.take_publications();
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+
+    // Read `cp_non_quiescent` with a request whose GPU frame has not yet retired
+    // (`last_use > completed`), and cancel that reader so `cp_non_quiescent` is unpinned
+    // (`pins == 0`) yet non-quiescent (cannot be demoted yet).
+    let mut reader_prompt = vec![2; 256];
+    reader_prompt.extend(std::iter::repeat_n(4, 64));
+    let (reader_inc, _reader_gen) = fixture.incoming(reader_prompt, 4);
+    worker.pending.push_back(reader_inc);
+    assert!(worker.admit_waiting::<VmmStubExecutor>(None).unwrap());
+    let reader_handle = worker.active.iter().flatten().next().unwrap().request;
+    let step = worker.plan().unwrap().0.expect("reader must plan restore");
+    let inflight_fence = Fence(worker.scheduler.completed().0 + 10);
+    worker.reserve_and_pack(&step, inflight_fence).unwrap();
+    let retiring_frame = completion(&worker, &step, inflight_fence.0, None);
+    // Cancel before `inflight_fence` retires: `cp_non_quiescent` drops to 0 pins with
+    // `last_use == inflight_fence > completed`.
+    worker.scheduler.cancel(reader_handle).unwrap();
+    worker.active[reader_handle.slot as usize] = None;
+    assert_eq!(pins(&worker, cp_non_quiescent), 0);
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+    assert!(
+        worker.scheduler.free_writable_page_count() >= 4,
+        "free host VMM pages must cover tail_pages so ensure_resources would skip eviction"
+    );
+
+    // Now pin `cp_outbound` via outbound store copy-out.
+    worker.scheduler.reoffer_publication(cp_outbound);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, cp_outbound), 1);
+
+    // A VRAM-fitting 4-page request (192 prompt + 4 gen = 196 tokens -> 4 pages, covered by
+    // `cp_non_quiescent`'s 4 VRAM pages) must park in `DevicePinWait` rather than spilling into
+    // host-RAM VMM just because `cp_non_quiescent` is unpinned.
+    let (incoming, _generation) = fixture.incoming(vec![9; 192], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(
+        worker.pending.len(),
+        1,
+        "non-quiescent unpinned VRAM with free host pages must not suppress DevicePinWait into a host-VMM spill"
+    );
+    assert!(
+        matches!(worker.pending[0].blocked, Some(AdmissionBlock::DevicePinWait(..))),
+        "non-quiescent unpinned VRAM with free host pages must not suppress DevicePinWait into a host-VMM spill"
+    );
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+
+    // Once `cp_outbound`'s GPU pin releases, admission demotes `cp_outbound` to host VMM and
+    // allocates the arriving request entirely in device VRAM (before `inflight_fence` retires).
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased {
+            checkpoint: cp_outbound,
+        });
+    assert!(worker.service_store().unwrap());
+    assert_eq!(pins(&worker, cp_outbound), 0);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    let admitted = worker.active.iter().flatten().next().unwrap().request;
+    worker.complete(step.kind, retiring_frame).unwrap();
+    advance(&mut worker, GraphKind::Init, inflight_fence.0 + 1, None);
+    advance(
+        &mut worker,
+        GraphKind::Prefill,
+        inflight_fence.0 + 2,
+        Some(1),
+    );
+    let allocated: Vec<_> = worker.scheduler.request(admitted).unwrap().pages().collect();
+    assert!(!allocated.is_empty());
+    assert!(
+        allocated.iter().all(|page| page.0 < 8),
+        "admitted request must allocate device-VRAM pages after outbound pin release: {allocated:?}"
+    );
+}
+
+#[test]
+fn source_released_demotes_offload_gate_urgency_during_host_only_compression() {
+    use flare_selene::{StoreEvent, StoreOutcome, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(8);
+    let transitions = Arc::new(Mutex::new(Vec::new()));
+    let mut exec = VmmStubExecutor::new(&fixture.config, true);
+    exec.urgent_transitions = Arc::clone(&transitions);
+    let mut store = FakeStore::new(None);
+    store
+        .store_outcomes
+        .extend([StoreOutcome::Queued, StoreOutcome::Retry(StoreReason::Queue)]);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Queue `cp1` and latch urgency via `StoreReason::Queue`.
+    let cp1 = unpinned_checkpoint(&mut worker, 1, 256);
+    worker.service_store().unwrap();
+    assert!(worker.store_outbound_pins.has_active());
+    let _cp2 = unpinned_checkpoint(&mut worker, 2, 128);
+    worker.service_store().unwrap();
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*transitions.lock().unwrap(), vec![true]);
+
+    // Clear the queue backlog and keep an active reader pin plus a background KV demotion while
+    // host-only async CPU compression continues (`outbound_in_flight == 1`) after `SourceReleased`.
+    worker.deferred_stores.clear();
+    worker.scheduler.pin_checkpoint(cp1).unwrap();
+    fake_store(&mut worker).outbound_in_flight = 1;
+    fake_store(&mut worker)
+        .events
+        .push_back(StoreEvent::SourceReleased { checkpoint: cp1 });
+    worker.service_store().unwrap();
+    assert!(!worker.store_outbound_pins.has_active());
+    assert!(worker.store_in_flight);
+    assert!(worker.scheduler.has_pinned_checkpoints());
+
+    // Even with a background KV demotion active (`outbound_active == true`), host-only
+    // compression must not sustain `offload_background_urgent` once GPU pins release.
+    let batch = worker
+        .scheduler
+        .begin_device_demotion_batch_excluding(2, Some(cp1))
+        .unwrap()
+        .expect("cp2 must be demotable in background");
+    worker.kv_migration = Some(InFlightKvMigration::Demotion {
+        batch,
+        priority: crate::offload::OffloadPriority::Background,
+    });
+    worker.update_offload_gate_urgency(&exec);
+    assert!(
+        !worker.offload_background_urgent,
+        "CopyEngineGate urgency must demote after SourceReleased even during host-only async compression"
+    );
+    assert_eq!(*transitions.lock().unwrap(), vec![true, false]);
 }

@@ -3066,14 +3066,16 @@ impl OutboundPins {
 
     fn finish(&mut self, checkpoint: crate::cache::CheckpointId) -> bool {
         let Some(entry) = self.0.get_mut(&checkpoint) else {
-            return true;
+            return false;
         };
         let needs_unpin = if entry.released > 0 {
             entry.released -= 1;
             false
-        } else {
-            entry.pinned = entry.pinned.saturating_sub(1);
+        } else if entry.pinned > 0 {
+            entry.pinned -= 1;
             true
+        } else {
+            false
         };
         if entry.pinned == 0 && entry.released == 0 {
             self.0.remove(&checkpoint);
@@ -3151,7 +3153,6 @@ struct Worker<'a> {
     grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
     async_grammar_covers_standard: bool,
     async_grammar_covers_scored: bool,
-    store_outbound_in_flight: usize,
     store_outbound_pins: OutboundPins,
     offload_background_urgent: bool,
     device_pin_wait_timeout: std::time::Duration,
@@ -3328,7 +3329,6 @@ impl<'a> Worker<'a> {
             grammar_delivery: None,
             async_grammar_covers_standard: false,
             async_grammar_covers_scored: false,
-            store_outbound_in_flight: 0,
             store_outbound_pins: OutboundPins::default(),
             offload_background_urgent: false,
             device_pin_wait_timeout: DEVICE_PIN_WAIT_TIMEOUT,
@@ -3372,8 +3372,7 @@ impl<'a> Worker<'a> {
                 ..
             })
         );
-        let outbound_active =
-            self.store_outbound_in_flight > 0 || !self.exports.is_empty() || bg_kv_mig_active;
+        let outbound_active = self.has_outbound_gpu_pins() || bg_kv_mig_active;
         let store_backpressure = self.deferred_stores.iter().any(|(_, reason)| {
             matches!(
                 reason,
@@ -3390,7 +3389,7 @@ impl<'a> Worker<'a> {
             || self.parked.iter().any(|(r, _)| {
                 r.blocked.is_some_and(AdmissionBlock::is_resource_pressure)
             });
-        let sustain = self.offload_background_urgent && self.store_outbound_in_flight > 0;
+        let sustain = self.offload_background_urgent && self.store_outbound_pins.has_active();
         let urgent =
             outbound_active && self.scheduler.has_pinned_checkpoints() && (trigger || sustain);
         if urgent != self.offload_background_urgent {
@@ -4286,7 +4285,6 @@ impl<'a> Worker<'a> {
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
         self.store_pooled = store.as_ref().is_some_and(|store| store.pooled());
         self.store_in_flight = false;
-        self.store_outbound_in_flight = 0;
         self.store_outbound_pins.clear();
         if store.is_some() {
             self.scheduler.enable_publications();
@@ -7064,6 +7062,9 @@ impl<'a> Worker<'a> {
     /// Copy newly ready checkpoints out and apply finished host transfers.
     /// Re-admit the waiters of a failed restore without the host store.
     fn service_store(&mut self) -> Result<bool> {
+        if self.store.is_none() {
+            return Ok(false);
+        }
         let had_device_pin_waiter = self.has_device_pin_waiter();
         let Some(store) = self.store.as_mut() else {
             return Ok(false);
@@ -7284,7 +7285,6 @@ impl<'a> Worker<'a> {
 
         let store_stats = store.stats();
         let current_progress = store_stats.progress;
-        self.store_outbound_in_flight = store_stats.outbound_in_flight;
         if self.draining_for_sleep || self.draining_for_cache_reset {
             self.store_progress = current_progress;
             let _ = self.scheduler.take_publications();
@@ -7593,7 +7593,6 @@ impl<'a> Worker<'a> {
                         // so the latch can never stick true.
                         self.yield_capture_priority = promoted == Some(publication.id);
                         self.store_outbound_pins.record(publication.id);
-                        self.store_outbound_in_flight += 1;
                         progress = true;
                     }
                     StoreOutcome::Present => {
