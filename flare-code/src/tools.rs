@@ -2690,11 +2690,12 @@ fn run_grep_with_cancel(
     // lower-layer, and upper-layer searches all evaluate the same repository-relative patterns.
     let overrides = grep_overrides(&canon_root, globs)?;
 
+    let active_overlay = overlay.filter(|ov| !ov.read_only);
     let lower_path = canon_root.join(&rel_root);
-    let canon_upper_root = overlay.and_then(|ov| fs::canonicalize(&ov.upper_dir).ok());
+    let canon_upper_root = active_overlay.and_then(|ov| fs::canonicalize(&ov.upper_dir).ok());
     let upper_for_resolve = canon_upper_root
         .as_deref()
-        .or_else(|| overlay.map(|ov| ov.upper_dir.as_path()));
+        .or_else(|| active_overlay.map(|ov| ov.upper_dir.as_path()));
 
     let mut resolved_overlay: Option<ResolvedOverlayRead> = None;
     if !rel_root.as_os_str().is_empty()
@@ -2794,6 +2795,14 @@ fn run_grep_with_cancel(
             search_one(&rel_root, &mut accumulator, &mut searcher);
         }
     } else {
+        if resolved_overlay
+            .as_ref()
+            .is_some_and(|info| info.followed_symlink && !info.path.exists())
+        {
+            return Err(format!(
+                "path {raw_path:?} does not exist inside the repository workspace"
+            ));
+        }
         // When an overlay symlink resolves to a directory, derive its canonical
         // repository-relative path so both layers are walked under the same target directory while
         // keeping `rel_root` as the display prefix.
@@ -2822,9 +2831,7 @@ fn run_grep_with_cancel(
         } else {
             None
         };
-        let writable_upper_root = overlay
-            .filter(|ov| !ov.read_only)
-            .map(|ov| ov.upper_dir.as_path());
+        let writable_upper_root = active_overlay.map(|ov| ov.upper_dir.as_path());
         let upper_walk_dir = writable_upper_root.and_then(|upper_repo_root| {
             let candidate = upper_repo_root.join(&walk_rel);
             candidate.is_dir().then_some((upper_repo_root, candidate))
@@ -4363,6 +4370,124 @@ mod tests {
                 && !item_res.content.contains("needle_shadowed"),
             "expected shadowed dir .gitignore not to suppress target matches, got: {}",
             item_res.content
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_read_only_overlay_ignores_upper_dir() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::create_dir_all(repo.path().join("target/sub")).unwrap();
+        fs::write(repo.path().join("src/lib.rs"), "fn needle_lower() {}\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("cargo-target")).unwrap();
+        fs::create_dir_all(upper_dir.join("target/sub")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        fs::write(
+            upper_dir.join("cargo-target/out.txt"),
+            "needle_upper_cargo\n",
+        )
+        .unwrap();
+        fs::write(
+            upper_dir.join("target/sub/out.txt"),
+            "needle_upper_target\n",
+        )
+        .unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: true,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let cargo_file = exec
+            .grep("needle_", Some("cargo-target/out.txt"), None, None, None)
+            .await;
+        assert!(
+            cargo_file.is_error && cargo_file.content.contains("does not exist"),
+            "expected read_only grep to ignore unmounted upper cargo-target file, got: {:?}",
+            cargo_file
+        );
+
+        let target_file = exec
+            .grep("needle_", Some("target/sub/out.txt"), None, None, None)
+            .await;
+        assert!(
+            target_file.is_error && target_file.content.contains("does not exist"),
+            "expected read_only grep to ignore upper target file consistently with dir walk, got: {:?}",
+            target_file
+        );
+
+        let target_dir = exec
+            .grep("needle_", Some("target/sub"), None, None, None)
+            .await;
+        assert!(
+            !target_dir.is_error && target_dir.content == "no matches",
+            "expected read_only grep on lower target/sub dir to report no matches, got: {:?}",
+            target_dir
+        );
+
+        let lower_res = exec
+            .grep("needle_", Some("src"), None, None, None)
+            .await;
+        assert!(
+            !lower_res.is_error
+                && lower_res
+                    .content
+                    .contains("src/lib.rs:1:fn needle_lower() {}"),
+            "expected read_only grep to still read lower repo tree, got: {:?}",
+            lower_res
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_dangling_overlay_dir_symlink_reports_missing() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src/item")).unwrap();
+        fs::write(repo.path().join("src/item/old.rs"), "fn needle_shadowed() {}\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        std::os::unix::fs::symlink("missing", upper_dir.join("src/item")).unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let res = exec.grep("needle_", Some("src/item"), None, None, None).await;
+        assert!(
+            res.is_error && res.content.contains("does not exist"),
+            "expected dangling overlay dir symlink to report missing path, got: {:?}",
+            res
         );
     }
 

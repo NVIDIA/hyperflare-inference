@@ -783,6 +783,19 @@ impl SessionStore {
         Ok(())
     }
 
+    fn rollback_pending_write(
+        new_generation_path: Option<&Path>,
+        append_rollback: Option<&(PathBuf, u64)>,
+    ) {
+        if let Some(new_path) = new_generation_path {
+            let _ = fs::remove_file(new_path);
+        } else if let Some((log_path, base_bytes)) = append_rollback
+            && let Ok(file) = File::options().write(true).open(log_path)
+        {
+            let _ = file.set_len(*base_bytes);
+        }
+    }
+
     /// Reads the current on-disk v1 manifest envelope, if one exists and is valid.
     fn read_current_manifest(
         &self,
@@ -920,13 +933,7 @@ impl SessionStore {
         if let Some(hook) = before_manifest_commit
             && let Err(err) = hook(&manifest_path)
         {
-            if let Some(new_path) = new_generation_path {
-                let _ = fs::remove_file(new_path);
-            } else if let Some((log_path, base_bytes)) = append_rollback
-                && let Ok(file) = File::options().write(true).open(log_path)
-            {
-                let _ = file.set_len(base_bytes);
-            }
+            Self::rollback_pending_write(new_generation_path.as_deref(), append_rollback.as_ref());
             return Err(err);
         }
 
@@ -941,13 +948,7 @@ impl SessionStore {
             None => SessionManifest::from_record(record, next_revision, log_generation, log_bytes),
         };
         if let Err(err) = self.write_manifest(&manifest_path, &manifest) {
-            if let Some(new_path) = new_generation_path {
-                let _ = fs::remove_file(new_path);
-            } else if let Some((log_path, base_bytes)) = append_rollback
-                && let Ok(file) = File::options().write(true).open(log_path)
-            {
-                let _ = file.set_len(base_bytes);
-            }
+            Self::rollback_pending_write(new_generation_path.as_deref(), append_rollback.as_ref());
             return Err(err);
         }
         let revision = manifest.revision_token();
