@@ -529,30 +529,30 @@ impl Composer {
         (row, col)
     }
 
-    /// Visual row and column of the cursor when the composer renders at `width` text columns.
-    /// Every logical line breaks every `width` characters, and a cursor that ends a full visual
-    /// row sits at column 0 of the following row.
+    /// Visual row and column (in terminal display cells) of the cursor when the composer renders
+    /// at `width` text columns. A cursor immediately after a full visual row sits at column 0 of
+    /// the following row.
     pub fn visual_cursor(&self, width: usize) -> (usize, usize) {
         let width = width.max(1);
         let prefix = &self.text[..self.cursor];
-        let mut lines = prefix.split('\n');
-        let tail = lines.next_back().unwrap_or("");
-        let row = lines
-            .map(|line| line.chars().count().div_ceil(width).max(1))
-            .sum::<usize>();
-        let col_chars = tail.chars().count();
-        (row + col_chars / width, col_chars % width)
+        let mut row = 0usize;
+        let mut col = 0usize;
+        for (idx, slice) in composer_visual_row_slices(prefix, width).enumerate() {
+            row = idx;
+            col = unicode_width::UnicodeWidthStr::width(slice);
+        }
+        if col >= width && !prefix.ends_with('\n') {
+            (row + 1, 0)
+        } else {
+            (row, col)
+        }
     }
 
     /// Visual rows the composer occupies at `width` text columns, including the blank row the
     /// cursor takes when it sits just past a full visual row.
     pub fn display_rows(&self, width: usize) -> usize {
         let width = width.max(1);
-        let text_rows: usize = self
-            .text
-            .split('\n')
-            .map(|line| line.chars().count().div_ceil(width).max(1))
-            .sum();
+        let text_rows = composer_visual_row_slices(&self.text, width).count();
         let (cursor_row, _) = self.visual_cursor(width);
         text_rows.max(cursor_row + 1)
     }
@@ -1453,6 +1453,12 @@ impl TuiState {
     fn active_lane_body_rows(&self) -> usize {
         let start = self.committed_items.min(self.transcript.len());
         let mut active_lanes = 0usize;
+        let mut thinking_extra_rows = 0usize;
+        let per_thinking_lane = 1 + if self.thinking_expanded {
+            MAX_FORK_SHELL_TAIL_LINES
+        } else {
+            0
+        };
         for item in &self.transcript[start..] {
             match item {
                 TranscriptItem::Tool(tool)
@@ -1462,6 +1468,12 @@ impl TuiState {
                 }
                 TranscriptItem::Fork(fork) if fork.running => {
                     active_lanes += fork.workers.len().max(1);
+                    thinking_extra_rows += fork
+                        .workers
+                        .iter()
+                        .filter(|w| w.thinking)
+                        .count()
+                        * per_thinking_lane;
                 }
                 _ => {}
             }
@@ -1470,7 +1482,8 @@ impl TuiState {
             LIVE_VIEWPORT_ROWS.saturating_sub(4) as usize
         } else {
             self.transcript_window_rows
-        };
+        }
+        .saturating_sub(thinking_extra_rows);
         let target = self.worker_pane_rows.clamp(3, 12);
         if active_lanes <= 1 {
             target.min(window.saturating_sub(2).max(3))
@@ -2590,7 +2603,6 @@ impl TuiState {
         let hairline = "─".repeat(area.width as usize);
         let border_color = if has_pending_steers { p.gold } else { p.track };
 
-        let rows = composer_visual_rows(self.composer.text(), text_width);
         let (cursor_row, cursor_col) = self.composer.visual_cursor(text_width);
         let visible_rows = area.height.saturating_sub(2).max(1) as usize;
         let first_visible = if cursor_row >= visible_rows {
@@ -2627,13 +2639,14 @@ impl TuiState {
                 Span::styled(placeholder, Style::default().fg(p.muted)),
             ]));
         } else {
-            // The row a cursor occupies just past a full visual row carries no text of its own,
-            // but rendering it keeps the caret inside the block.
-            let displayed = rows.len().max(cursor_row + 1);
-            let end = (first_visible + visible_rows).min(displayed);
-            for index in first_visible..end {
+            // Stream only the visible slice range without materializing all wrapped rows.
+            let mut rendered_count = 0usize;
+            for (index, content) in composer_visual_row_slices(self.composer.text(), text_width)
+                .enumerate()
+                .skip(first_visible)
+                .take(visible_rows)
+            {
                 let prefix = if index == 0 { "› " } else { "  " };
-                let content = rows.get(index).cloned().unwrap_or_default();
                 lines.push(Line::from(vec![
                     Span::raw(margin.clone()),
                     Span::styled(
@@ -2642,7 +2655,23 @@ impl TuiState {
                             .fg(prompt_color)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(content, Style::default().fg(p.text)),
+                    Span::styled(content.to_owned(), Style::default().fg(p.text)),
+                ]));
+                rendered_count += 1;
+            }
+            // The row a cursor occupies just past a full visual row carries no text of its own,
+            // but rendering it keeps the caret inside the block.
+            let cursor_offset = cursor_row.saturating_sub(first_visible);
+            if cursor_offset < visible_rows && cursor_offset >= rendered_count {
+                let prefix = if cursor_row == 0 { "› " } else { "  " };
+                lines.push(Line::from(vec![
+                    Span::raw(margin.clone()),
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(prompt_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                 ]));
             }
         }
@@ -3658,22 +3687,38 @@ fn composer_text_width(area_width: u16) -> usize {
         .max(1)
 }
 
-/// Visual rows `text` occupies at `width` text columns: each logical line breaks every `width`
-/// characters and an empty logical line keeps one empty row.
-fn composer_visual_rows(text: &str, width: usize) -> Vec<String> {
+/// Yields borrowed visual-row slices of `text` wrapped to at most `width` terminal display cells.
+/// Double-width characters count as two cells and combining marks as zero, matching `ratatui`.
+fn composer_visual_row_slices(text: &str, width: usize) -> impl Iterator<Item = &str> {
     let width = width.max(1);
-    let mut rows = Vec::new();
-    for line in text.split('\n') {
-        let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() {
-            rows.push(String::new());
-            continue;
+    let mut lines = text.split('\n');
+    let mut current_line = lines.next().unwrap_or("");
+    let mut pos = 0usize;
+    let mut line_done = false;
+
+    std::iter::from_fn(move || {
+        if line_done {
+            current_line = lines.next()?;
+            pos = 0;
+            line_done = false;
         }
-        for chunk in chars.chunks(width) {
-            rows.push(chunk.iter().collect());
+        if current_line.is_empty() {
+            line_done = true;
+            return Some("");
         }
-    }
-    rows
+        let start = pos;
+        let mut col = 0usize;
+        for (rel_idx, ch) in current_line[start..].char_indices() {
+            let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if col + ch_width > width && rel_idx > 0 {
+                pos = start + rel_idx;
+                return Some(&current_line[start..pos]);
+            }
+            col += ch_width;
+        }
+        line_done = true;
+        Some(&current_line[start..])
+    })
 }
 
 fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
@@ -5008,7 +5053,7 @@ pub async fn run_tui(
                     state.push_system_note("Started fresh session continuation.".into(), false);
                 }
                 UiUpdate::ResumeFailed(err) => {
-                    state.push_system_note(format!("Resume failed: {err}"), true);
+                    fail_session_resume(&mut state, err);
                 }
                 UiUpdate::ResumeStarted(record) => {
                     begin_session_resume(&mut state, &record, resume_pending_note(&record));
@@ -5205,6 +5250,43 @@ fn begin_session_resume(state: &mut TuiState, record: &SessionRecord, note: Stri
     state.push_system_note(note, false);
 }
 
+/// Returns any queued prompt to the composer (or history if a draft exists) and clears the pending
+/// resume state when either local loading or continuation attachment fails.
+fn fail_session_resume(state: &mut TuiState, err: String) {
+    state.resuming = None;
+    state.push_system_note(format!("Resume failed: {err}"), true);
+    if let Some(prompt) = state.queued_prompt.take() {
+        if state.composer.is_empty() {
+            state.composer.set_text(prompt);
+            state.push_system_note(
+                "The queued prompt was not sent; it is back in the composer.".into(),
+                false,
+            );
+        } else {
+            state.composer.push_history(prompt);
+            state.push_system_note(
+                "The queued prompt was not sent; saved in composer history (press Up) because the composer already holds a draft."
+                    .into(),
+                false,
+            );
+        }
+    }
+}
+
+/// Marks a resume target pending synchronously before sending the worker command so prompts
+/// submitted while the stored session loads are queued instead of dispatched to the old session.
+fn dispatch_session_resume(
+    state: &mut TuiState,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    session_id: String,
+) {
+    state.resuming = Some(ResumingSession {
+        session_id: session_id.clone(),
+        message_count: 0,
+    });
+    let _ = cmd_tx.send(WorkerCommand::Resume(Some(session_id)));
+}
+
 /// Applies the outcome of resolving a resumed session's continuation. A prompt submitted while the
 /// continuation was unresolved is sent on success and returned to the composer on failure, so it is
 /// never dropped.
@@ -5214,32 +5296,16 @@ fn finish_session_resume(
     active_cancel: &mut Option<watch::Sender<bool>>,
     result: Result<String, String>,
 ) {
-    state.resuming = None;
     match result {
         Ok(continuation_id) => {
+            state.resuming = None;
             state.continuation_id = continuation_id;
             if let Some(prompt) = state.queued_prompt.take() {
                 start_turn(state, cmd_tx, active_cancel, prompt);
             }
         }
         Err(err) => {
-            state.push_system_note(format!("Resume failed: {err}"), true);
-            if let Some(prompt) = state.queued_prompt.take() {
-                if state.composer.is_empty() {
-                    state.composer.set_text(prompt);
-                    state.push_system_note(
-                        "The queued prompt was not sent; it is back in the composer.".into(),
-                        false,
-                    );
-                } else {
-                    state.composer.push_history(prompt);
-                    state.push_system_note(
-                        "The queued prompt was not sent; saved in composer history (press Up) because the composer already holds a draft."
-                            .into(),
-                        false,
-                    );
-                }
-            }
+            fail_session_resume(state, err);
         }
     }
 }
@@ -5710,13 +5776,18 @@ fn execute_slash_command(
         }
         "/resume" => {
             if let Some(id) = parts.next().map(str::to_owned) {
-                if state.working {
+                if state.resuming.is_some() {
+                    state.push_system_note(
+                        "Wait for the current resume to finish before switching sessions.".into(),
+                        true,
+                    );
+                } else if state.working {
                     state.push_system_note(
                         "Wait for or cancel the active turn before /resume.".into(),
                         true,
                     );
                 } else {
-                    let _ = cmd_tx.send(WorkerCommand::Resume(Some(id)));
+                    dispatch_session_resume(state, cmd_tx, id);
                 }
             } else {
                 state.active_panel = Some(ActivePanel::SessionPicker(SessionPickerState {
@@ -5795,7 +5866,7 @@ fn handle_panel_key_event(
                         );
                         state.active_panel = Some(panel);
                     } else {
-                        let _ = cmd_tx.send(WorkerCommand::Resume(Some(chosen.session_id)));
+                        dispatch_session_resume(state, cmd_tx, chosen.session_id);
                     }
                 }
                 KeyCode::Backspace => {
@@ -9725,5 +9796,76 @@ mod tests {
             TranscriptItem::SystemNote { text, .. } => text.contains("composer history"),
             _ => false,
         }));
+    }
+
+    #[test]
+    fn resume_dispatch_queues_prompt_and_restores_it_on_local_load_failure() {
+        let mut state = sample_state();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel = None;
+        let mut should_quit = false;
+
+        // Dispatch /resume <id>: pending state must be set synchronously before the worker loads.
+        state.composer.set_text("/resume missing-session".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCommand::Resume(Some(ref id))) if id == "missing-session"
+        ));
+        assert_eq!(
+            state.resuming.as_ref().map(|r| r.session_id.as_str()),
+            Some("missing-session")
+        );
+
+        // Submitting a prompt before ResumeStarted must queue it, not send a turn to the old session.
+        state.composer.set_text("prompt for missing session".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "prompt submitted during pending local load must not dispatch a turn"
+        );
+        assert_eq!(
+            state.queued_prompt.as_deref(),
+            Some("prompt for missing session")
+        );
+
+        // When the local load fails, clear pending state and restore the queued prompt.
+        fail_session_resume(&mut state, "session not found".into());
+        assert!(state.resuming.is_none());
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.text(), "prompt for missing session");
+    }
+
+    #[test]
+    fn composer_wraps_and_places_cursor_using_terminal_display_width() {
+        let mut composer = Composer::default();
+        // Three double-width CJK characters need 6 cells; on a 4-cell row the third wraps.
+        composer.set_text("你好世".into());
+        let rows: Vec<&str> = composer_visual_row_slices(composer.text(), 4).collect();
+        assert_eq!(rows, vec!["你好", "世"]);
+        assert_eq!(composer.visual_cursor(4), (1, 2));
+        assert_eq!(composer.display_rows(4), 2);
+
+        // Combining acute accent adds zero terminal display cells.
+        composer.set_text("ae\u{0301}bc".into());
+        let combining_rows: Vec<&str> = composer_visual_row_slices(composer.text(), 3).collect();
+        assert_eq!(combining_rows, vec!["ae\u{0301}b", "c"]);
+        assert_eq!(composer.visual_cursor(3), (1, 1));
     }
 }

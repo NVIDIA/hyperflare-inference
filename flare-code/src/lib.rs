@@ -1609,11 +1609,15 @@ impl AgentSession {
                 reasoning_effort: config.reasoning_effort.clone(),
             })
             .await?;
-        record.continuation_id = rebuilt.continuation_id;
-        record.model_id = capabilities.model_id.clone();
-        record.prefix_fingerprint = Some(expected_fp);
-        record.updated_unix_ms = now_unix_ms();
-        store.save_session(record)?;
+        // Stage and persist the rebuilt metadata before mutating the live record so a failed save
+        // leaves the caller able to retry without mistaking the unsaved ID for a persisted session.
+        let mut candidate = record.clone();
+        candidate.continuation_id = rebuilt.continuation_id.clone();
+        candidate.model_id = capabilities.model_id.clone();
+        candidate.prefix_fingerprint = Some(expected_fp);
+        candidate.updated_unix_ms = now_unix_ms();
+        store.save_session(&candidate)?;
+        *record = candidate;
         if !stale_continuation_id.is_empty() && stale_continuation_id != record.continuation_id {
             let _ = client.delete_continuation(stale_continuation_id).await;
         }
@@ -1734,10 +1738,36 @@ impl AgentSession {
 
     /// Switches this session to an existing saved session ID, rebuilding its continuation if
     /// evicted from server memory.
+    ///
+    /// Stages the loaded record and attaches/persists it before replacing the active session so a
+    /// failed prefill or save leaves the previous session unchanged. Callers that want to display
+    /// the stored transcript before contacting the server should use [`AgentSession::resume_local`]
+    /// followed by [`AgentSession::attach_continuation`].
     pub async fn resume(&mut self, session_id: &str) -> Result<SessionRecord, HarnessError> {
-        self.resume_local(session_id).await?;
-        self.attach_continuation().await?;
-        Ok(self.record.clone())
+        let mut candidate = self.store.load_session(session_id)?;
+        let latest_caps = self
+            .client
+            .get_capabilities()
+            .await
+            .unwrap_or_else(|_| self.capabilities.clone());
+        let tokens = Self::attach_record(
+            &self.client,
+            &latest_caps,
+            &self.store,
+            &self.config,
+            &mut candidate,
+        )
+        .await?;
+        self.capabilities = latest_caps;
+        self.record = candidate.clone();
+        self.last_prompt_tokens = tokens;
+        let mut st = self.live_trunk.lock().unwrap();
+        st.continuation_pending = false;
+        st.anchor = LiveTrunkAnchor {
+            continuation_id: self.record.continuation_id.clone(),
+            pending_tool_calls: Vec::new(),
+        };
+        Ok(candidate)
     }
 
     /// Rejects work that would continue a server continuation the session has not resolved yet.
@@ -1780,8 +1810,9 @@ impl AgentSession {
         self.record.checkpoints.truncate(target_pos);
 
         let expected_fp = Self::prefix_fingerprint(&self.config, &self.capabilities);
-        let prefix_matches = self.record.prefix_fingerprint.as_deref() == Some(expected_fp.as_str())
-            && self.record.model_id == self.capabilities.model_id;
+        let prefix_matches =
+            checkpoint.prefix_fingerprint.as_deref() == Some(expected_fp.as_str())
+                && self.record.model_id == self.capabilities.model_id;
         let restored_cont = if prefix_matches
             && let Ok(info) = self
                 .client
@@ -2018,6 +2049,7 @@ impl AgentSession {
         let mut pre_turn_continuation = self.record.continuation_id.clone();
         let pre_turn_tree = capture_git_tree_oid(&self.config.repo_root);
         let pre_turn_transcript_len = self.record.transcript_fallback.len();
+        let pre_turn_checkpoint_len = self.record.checkpoints.len();
 
         let checkpoint_summary: String = user_prompt.trim().chars().take(80).collect();
         if self.record.title.is_empty() && !checkpoint_summary.is_empty() {
@@ -2030,6 +2062,7 @@ impl AgentSession {
             summary: checkpoint_summary,
             created_unix_ms: now_unix_ms(),
             transcript_len: pre_turn_transcript_len,
+            prefix_fingerprint: self.record.prefix_fingerprint.clone(),
         });
 
         let defer_lark_answer =
@@ -2777,7 +2810,11 @@ impl AgentSession {
                 let _ = self.record.checkpoints.pop();
             } else {
                 self.record.updated_unix_ms = now_unix_ms();
-                let _ = self.store.save_session(&self.record);
+                let _ = self.store.save_session_delta(
+                    &self.record,
+                    pre_turn_transcript_len,
+                    pre_turn_checkpoint_len,
+                );
             }
             return Err(err);
         }
@@ -2795,7 +2832,11 @@ impl AgentSession {
                 let _ = self.record.checkpoints.pop();
             } else {
                 self.record.updated_unix_ms = now_unix_ms();
-                self.store.save_session(&self.record)?;
+                self.store.save_session_delta(
+                    &self.record,
+                    pre_turn_transcript_len,
+                    pre_turn_checkpoint_len,
+                )?;
             }
         } else {
             self.record.continuation_id = current_continuation_id.clone();
@@ -2803,7 +2844,11 @@ impl AgentSession {
             self.record.git_tree_oid = capture_git_tree_oid(&self.config.repo_root);
             self.record.updated_unix_ms = now_unix_ms();
             self.last_prompt_tokens = last_prompt_tokens;
-            self.store.save_session(&self.record)?;
+            self.store.save_session_delta(
+                &self.record,
+                pre_turn_transcript_len,
+                pre_turn_checkpoint_len,
+            )?;
             self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
 
             self.compact_if_needed(&cancel_rx, &mut on_event).await?;

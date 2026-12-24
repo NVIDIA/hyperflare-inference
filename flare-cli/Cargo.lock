@@ -1065,6 +1065,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "libc",
  "mdns-sd",
  "portable-pty",
  "prost",
@@ -1080,7 +1081,9 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "unicode-width 0.2.0",
  "ureq",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

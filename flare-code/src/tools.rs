@@ -2303,19 +2303,67 @@ fn build_grep_lower_walker(
     }))
 }
 
+/// Ignore files loaded from a single directory in the lower repository layer.
+fn dir_ignore_rules(dir: &Path) -> ignore::gitignore::Gitignore {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+    for name in [".gitignore", ".ignore"] {
+        let path = dir.join(name);
+        if path.is_file() {
+            let _ = builder.add(path);
+        }
+    }
+    builder
+        .build()
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+}
+
+/// Evaluates whether `repo_rel` is ignored by the lower repository's root ignore files or any
+/// nested `.gitignore`/`.ignore` in an ancestor directory along `repo_rel`.
+fn is_ignored_in_lower_repo(
+    repo_root: &Path,
+    root_ignore: &ignore::gitignore::Gitignore,
+    dir_cache: &mut std::collections::HashMap<PathBuf, ignore::gitignore::Gitignore>,
+    repo_rel: &Path,
+    is_dir: bool,
+) -> bool {
+    let mut ignored = matches!(
+        root_ignore.matched_path_or_any_parents(repo_rel, is_dir),
+        ignore::Match::Ignore(_)
+    );
+    let mut cur_rel = PathBuf::new();
+    let components: Vec<_> = repo_rel.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        if idx + 1 >= components.len() {
+            break;
+        }
+        cur_rel.push(comp);
+        let dir_ignore = dir_cache
+            .entry(cur_rel.clone())
+            .or_insert_with(|| dir_ignore_rules(&repo_root.join(&cur_rel)));
+        let sub_rel = repo_rel.strip_prefix(&cur_rel).unwrap_or(repo_rel);
+        match dir_ignore.matched_path_or_any_parents(sub_rel, is_dir) {
+            ignore::Match::Ignore(_) => ignored = true,
+            ignore::Match::Whitelist(_) => ignored = false,
+            ignore::Match::None => {}
+        }
+    }
+    ignored
+}
+
 /// Streams repository-relative paths of the files that exist in an `overlayfs` upper directory.
-/// The upper layer carries no ignore files, so the repository's root ignore files are applied to
-/// each entry's repository-relative path; that keeps build output written in the upper layer (such
-/// as `target/`) out of the candidate set and prunes it from the walk.
+/// The upper layer may not carry the lower repository's ignore files, so root and nested ignore
+/// files from `repo_root` are applied to each entry's repository-relative path.
 fn build_grep_upper_walker(
     repo_root: &Path,
     upper_root: &Path,
     rel_base: &Path,
     globs: Option<&[String]>,
 ) -> Result<impl Iterator<Item = PathBuf>, String> {
-    let ignore = repo_root_ignore(repo_root);
+    let root_ignore = repo_root_ignore(repo_root);
+    let filter_repo_root = repo_root.to_path_buf();
     let filter_root = upper_root.to_path_buf();
     let filter_base = rel_base.to_path_buf();
+    let dir_cache = std::sync::Mutex::new(std::collections::HashMap::new());
     let mut builder = ignore::WalkBuilder::new(upper_root);
     builder
         .hidden(true)
@@ -2336,10 +2384,8 @@ fn build_grep_upper_walker(
             }
             let repo_rel = filter_base.join(rel);
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-            !matches!(
-                ignore.matched_path_or_any_parents(&repo_rel, is_dir),
-                ignore::Match::Ignore(_)
-            )
+            let mut cache = dir_cache.lock().unwrap();
+            !is_ignored_in_lower_repo(&filter_repo_root, &root_ignore, &mut cache, &repo_rel, is_dir)
         });
     if let Some(overrides) = grep_overrides(upper_root, globs)? {
         builder.overrides(overrides);
@@ -2419,7 +2465,10 @@ impl grep_searcher::Sink for GrepSink<'_> {
             line_number,
             grep_line_text(mat.bytes())
         );
-        if self.accumulator.bytes + line.len() + 1 > GREP_MAX_OUTPUT_BYTES {
+        // Reserve space for the truncation footer so the complete result stays within
+        // GREP_MAX_OUTPUT_BYTES.
+        let line_limit = GREP_MAX_OUTPUT_BYTES.saturating_sub(grep_marker_reserve(self.accumulator.max_matches));
+        if self.accumulator.bytes + line.len() + 1 > line_limit {
             self.accumulator.truncated = Some(GrepTruncation::Bytes);
             self.accumulator.stop = true;
             return Ok(false);
@@ -2433,6 +2482,17 @@ impl grep_searcher::Sink for GrepSink<'_> {
         }
         Ok(true)
     }
+}
+
+/// Byte length reserved inside [`GREP_MAX_OUTPUT_BYTES`] for the truncation footer.
+fn grep_marker_reserve(max_matches: usize) -> usize {
+    let matches_footer = format!(
+        "\n… stopped at {max_matches} matches; narrow path/glob, raise max_matches, or set offset"
+    );
+    let bytes_footer = format!(
+        "\n… stopped at {GREP_MAX_OUTPUT_BYTES} bytes of output; narrow path/glob or set offset"
+    );
+    matches_footer.len().max(bytes_footer.len())
 }
 
 /// Runs one `grep` search and returns the formatted result body and the tool card summary.
@@ -2475,6 +2535,10 @@ fn run_grep(
         .strip_prefix(&canon_root)
         .map_err(|_| format!("path {raw_path:?} is outside the repository workspace"))?
         .to_path_buf();
+
+    // Compile and validate globs before branching so direct-file and directory searches share the
+    // same glob validation and filtering rules.
+    let direct_overrides = grep_overrides(&canon_root, globs)?;
 
     let lower_path = canon_root.join(&rel_root);
     let upper_path = overlay.map(|ov| ov.upper_dir.join(&rel_root));
@@ -2524,7 +2588,16 @@ fn run_grep(
     };
 
     if upper_is_file || (!upper_is_dir && lower_path.is_file()) {
-        search_one(&rel_root, &mut accumulator, &mut searcher);
+        let allowed = match direct_overrides.as_ref() {
+            Some(overrides) => !matches!(
+                overrides.matched(&rel_root, false),
+                ignore::Match::Ignore(_)
+            ),
+            None => true,
+        };
+        if allowed {
+            search_one(&rel_root, &mut accumulator, &mut searcher);
+        }
     } else {
         let mut lower_iter = if lower_path.is_dir() {
             Some(build_grep_lower_walker(&lower_path, &rel_root, globs)?.peekable())
@@ -3296,7 +3369,7 @@ mod tests {
             "{}",
             budgeted.content
         );
-        assert!(budgeted.content.len() <= GREP_MAX_OUTPUT_BYTES + 128);
+        assert!(budgeted.content.len() <= GREP_MAX_OUTPUT_BYTES);
     }
 
     #[tokio::test]
@@ -3334,6 +3407,72 @@ mod tests {
             bad_glob.content.contains("invalid glob"),
             "{}",
             bad_glob.content
+        );
+
+        // Direct-file searches must enforce the same glob validation and exclusion rules.
+        let excluded_file = exec
+            .grep(
+                "needle",
+                Some("notes.md"),
+                Some(&["*.rs".to_owned()]),
+                None,
+                None,
+            )
+            .await;
+        assert!(!excluded_file.is_error, "{}", excluded_file.content);
+        assert_eq!(excluded_file.content, "no matches");
+
+        let bad_glob_file = exec
+            .grep("needle", Some("notes.md"), Some(&["[".to_owned()]), None, None)
+            .await;
+        assert!(bad_glob_file.is_error);
+        assert!(
+            bad_glob_file.content.contains("invalid glob"),
+            "{}",
+            bad_glob_file.content
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_overlay_upper_respects_lower_nested_gitignore() {
+        let lower = TempDir::new().unwrap();
+        let upper = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(lower.path().join("sub")).unwrap();
+        fs::write(lower.path().join("sub/.gitignore"), "generated.tmp\n").unwrap();
+        fs::write(lower.path().join("sub/kept.rs"), "needle\n").unwrap();
+        fs::create_dir_all(upper.path().join("sub")).unwrap();
+        fs::write(upper.path().join("sub/generated.tmp"), "needle\n").unwrap();
+        fs::write(upper.path().join("sub/new.rs"), "needle\n").unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            lower.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: lower.path().to_path_buf(),
+                upper_dir: upper.path().to_path_buf(),
+                work_dir: upper.path().to_path_buf(),
+                merged_dir: upper.path().to_path_buf(),
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let result = exec.grep("needle", None, None, None, None).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("sub/kept.rs:1:needle"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("sub/new.rs:1:needle"),
+            "{}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("generated.tmp"),
+            "overlay-created file excluded by nested .gitignore must be omitted: {}",
+            result.content
         );
     }
 

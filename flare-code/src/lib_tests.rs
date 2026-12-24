@@ -6971,6 +6971,7 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
     // `prefix_fingerprint` saved on disk.
     let mut mock_store = BoundedMockStore::new(16);
     let legacy_cont_id = mock_store.put("legacy-live");
+    let legacy_cp_cont_id = mock_store.put("legacy-cp-live");
     let store = SessionStore::with_base_dir(store_dir.path().to_path_buf(), repo.path());
     store
         .save_session(&SessionRecord {
@@ -6992,7 +6993,15 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
                 is_error: false,
                 image_urls: Vec::new(),
             }],
-            checkpoints: Vec::new(),
+            checkpoints: vec![TurnCheckpoint {
+                turn_index: 1,
+                continuation_id: legacy_cp_cont_id.clone(),
+                git_tree_oid: None,
+                summary: "old cp".into(),
+                created_unix_ms: 1000,
+                transcript_len: 0,
+                prefix_fingerprint: None,
+            }],
         })
         .unwrap();
 
@@ -7004,7 +7013,7 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
     cfg.resume_session_id = Some("s-legacy".into());
     cfg.allow_unsafe = true;
 
-    let session = AgentSession::connect_with_client(cfg.clone(), client.clone())
+    let mut session = AgentSession::connect_with_client(cfg.clone(), client.clone())
         .await
         .unwrap();
     assert_ne!(
@@ -7032,6 +7041,16 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
         );
     }
 
+    // Rewinding to a checkpoint captured before the catalog upgrade must rebuild instead of
+    // reusing its live old-schema continuation ID.
+    session.rewind(Some(1)).await.unwrap();
+    assert_ne!(
+        session.session_record().continuation_id,
+        legacy_cp_cont_id,
+        "rewinding to a checkpoint with no matching prefix_fingerprint must rebuild"
+    );
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 2);
+
     // Resuming a second time with the matching fingerprint must reuse the live continuation with
     // zero extra CreateContinuation calls.
     let second_id = session.session_record().continuation_id.clone();
@@ -7039,7 +7058,7 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
         .await
         .unwrap();
     assert_eq!(resumed_again.session_record().continuation_id, second_id);
-    assert_eq!(state.lock().unwrap().store.created_requests.len(), 1);
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 2);
 
     server_task.abort();
 }
