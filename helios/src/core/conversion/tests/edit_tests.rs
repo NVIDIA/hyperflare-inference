@@ -105,7 +105,152 @@ fn refit_distinct_companions_across_two_ranks() {
     check_refit(Some(b"efgh1234"));
 }
 
-fn check_refit(peer: Option<&[u8; 8]>) {
+#[test]
+fn refit_rejects_equal_bytes_from_different_checkpoint_ranges() {
+    for peer in [b"abcd1234", b"efgh1234"] {
+        let case = refit_case(Some(peer), |_, ranks| {
+            let view = &mut ranks[1].prepared_weights.as_mut().unwrap().views[0];
+            view.sources[0].ranges[0] = wire::TensorRange { begin: 2, end: 4 };
+        });
+        case.rejects("different checkpoint sources");
+        let case = refit_case(Some(peer), |_, ranks| {
+            for rank in ranks {
+                rank.prepared_weights.as_mut().unwrap().views[0]
+                    .sources
+                    .clear();
+            }
+        });
+        case.rejects("different checkpoint sources");
+    }
+}
+
+#[test]
+fn refit_rejects_relocated_weights_and_unsupported_catalogs() {
+    let case = refit_case(None, |_, ranks| {
+        ranks[0].allocations[0]
+            .relocations
+            .push(runtime::Relocation {
+                offset: 0,
+                target: Some(runtime::Reference {
+                    allocation: "weights".into(),
+                    offset: 0,
+                }),
+                kind: runtime::RelocationKind::Pointer as i32,
+            });
+    });
+    case.rejects("overlaps a driver relocation");
+    let case = refit_case(None, |_, ranks| {
+        ranks[0].prepared_weights.as_mut().unwrap().version = 2;
+    });
+    case.rejects("unsupported prepared weight catalog version");
+}
+
+#[test]
+fn refit_validates_preparation_before_and_after_the_edit() {
+    let case = refit_case(None, |dep, _| {
+        dep.preparation.as_mut().unwrap().version += 1;
+    });
+    case.rejects("unsupported preparation manifest version");
+    // The edit replaces the source path, so only the first check sees this one.
+    let case = refit_case(None, |dep, _| {
+        dep.preparation.as_mut().unwrap().checkpoint_repository = "/tab\there/fixture".into();
+    });
+    let error = case
+        .apply_with(
+            Path::new("/tab\there/fixture"),
+            b"1234",
+            b"5678",
+            &[2],
+            &case.signing,
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("checkpoint_repository"),
+        "{error}"
+    );
+    let mut case = refit_case(None, |_, _| {});
+    case.checkpoint = case.scratch.join("tab\there").join("retrained");
+    case.rejects("invalid preparation checkpoint_repository");
+}
+
+#[test]
+fn refit_checks_stored_payloads_without_consumers() {
+    let case = refit_case(None, |_, _| {});
+    let primary = case.directory.join("model.safetensors");
+    let mut bytes = fs::read(&primary).unwrap();
+    let tokenizer = b"tokenizer-json";
+    let at = bytes
+        .windows(tokenizer.len())
+        .position(|window| window == tokenizer)
+        .unwrap();
+    bytes[at] ^= 1;
+    fs::write(&primary, bytes).unwrap();
+    assert!(case.apply(b"1234", b"5678", &[2]).is_err());
+    assert!(!case.output.exists());
+}
+
+struct RefitCase {
+    scratch: Scratch,
+    signing: signature::Ed25519KeyPair,
+    publishers: [Publisher; 1],
+    directory: PathBuf,
+    output: PathBuf,
+    checkpoint: PathBuf,
+    graphs: Vec<u8>,
+}
+
+impl RefitCase {
+    fn apply_with(
+        &self,
+        base_path: &Path,
+        old: &[u8],
+        new: &[u8],
+        shape: &[u64],
+        signer: &signature::Ed25519KeyPair,
+    ) -> Result<()> {
+        refit_replicated(&RefitRequest {
+            source: &self.directory,
+            output: &self.output,
+            publishers: &self.publishers,
+            key: signer,
+            source_checkpoint: base_path,
+            checkpoint: &self.checkpoint,
+            updates: &[Bf16Update {
+                name: "layer-000".into(),
+                shape: shape.to_vec(),
+                expected: old.to_vec(),
+                replacement: new.to_vec(),
+            }],
+        })
+    }
+
+    fn apply(&self, old: &[u8], new: &[u8], shape: &[u64]) -> Result<()> {
+        let base = self.scratch.join("fixture");
+        self.apply_with(&base, old, new, shape, &self.signing)
+    }
+
+    fn rejects(&self, reason: &str) {
+        let error = self.apply(b"1234", b"5678", &[2]).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(!self.output.exists());
+    }
+
+    fn contract(&self, directory: &Path) -> runtime::ServingContract {
+        let meta = Metadata::open(directory).unwrap();
+        let env = protect::envelope(&meta.envelope).unwrap();
+        wire::DeploymentBody::decode(env.deployments[0].body.as_slice())
+            .unwrap()
+            .contract
+            .unwrap()
+    }
+}
+
+/// Sign a local development core whose BF16 weight is the last four payload
+/// bytes. `alter` changes the deployment and rank bodies before signing.
+fn refit_case(
+    peer: Option<&[u8; 8]>,
+    alter: impl FnOnce(&mut wire::DeploymentBody, &mut [wire::RankBody]),
+) -> RefitCase {
     let scratch = Scratch::new("refit");
     let signing = key();
     let public_key = signing.public_key().as_ref().try_into().unwrap();
@@ -126,12 +271,11 @@ fn check_refit(peer: Option<&[u8; 8]>) {
     if peer.is_some() {
         dep.payloads.append(&mut rank.payloads);
     }
-    let rank_bytes = rank.encode_to_vec();
-    dep.ranks[0].body_digest = protect::sha256(&rank_bytes).to_vec();
     let mut locations = meta.locations.clone();
-    let peer_bytes = peer.map(|bytes| {
+    let mut ranks = vec![rank];
+    if let Some(bytes) = peer {
         dep.tensor_parallel = 2;
-        let mut second = rank.clone();
+        let mut second = ranks[0].clone();
         second.rank = 1;
         second.resources[0].resource_id += 1;
         if bytes != b"abcd1234" {
@@ -147,12 +291,17 @@ fn check_refit(peer: Option<&[u8; 8]>) {
                 external_repository_id: 0,
             });
         }
-        let encoded = second.encode_to_vec();
-        dep.ranks.push(wire::RankCommitment {
-            rank: 1,
-            body_digest: protect::sha256(&encoded).to_vec(),
-        });
-        encoded
+        ranks.push(second);
+    }
+    dep.contract = Some(runtime::ServingContract {
+        model_id: "fixture".into(),
+        identity: "01".repeat(32),
+        served_names: vec!["alias".into()],
+        model_contract: Some(runtime::ModelContract {
+            version: 3,
+            ..Default::default()
+        }),
+        ..Default::default()
     });
     dep.preparation = Some(runtime::PreparationManifest {
         version: crate::runtime_core::PREPARATION_MANIFEST_VERSION,
@@ -163,6 +312,18 @@ fn check_refit(peer: Option<&[u8; 8]>) {
         reproduction_args: vec!["ignition".into(), "export".into(), "fixture".into()],
         ..Default::default()
     });
+    alter(&mut dep, &mut ranks);
+    let ranks: Vec<_> = ranks
+        .iter()
+        .map(|rank| (rank.rank, rank.encode_to_vec()))
+        .collect();
+    dep.ranks = ranks
+        .iter()
+        .map(|(rank, bytes)| wire::RankCommitment {
+            rank: *rank,
+            body_digest: protect::sha256(bytes).to_vec(),
+        })
+        .collect();
     let dep_bytes = dep.encode_to_vec();
     core.deployments[0].body_digest = protect::sha256(&dep_bytes).to_vec();
     let publisher = core.publisher.as_mut().unwrap();
@@ -176,9 +337,8 @@ fn check_refit(peer: Option<&[u8; 8]>) {
     )
     .unwrap();
     builder.deployment(0, dep_bytes).unwrap();
-    builder.rank(0, 0, rank_bytes).unwrap();
-    if let Some(bytes) = peer_bytes {
-        builder.rank(0, 1, bytes).unwrap();
+    for (rank, bytes) in ranks {
+        builder.rank(0, rank, bytes).unwrap();
     }
     let temp = base.directory.join("model-refit");
     let mut writer = Writer::new(File::create(&temp).unwrap(), container::PAYLOAD_FORMAT).unwrap();
@@ -197,51 +357,44 @@ fn check_refit(peer: Option<&[u8; 8]>) {
     writer.finish().unwrap();
     drop(meta);
     fs::rename(temp, base.directory.join("model.safetensors")).unwrap();
-    let publishers = [Publisher {
-        name: "Development".into(),
-        namespace: "local-development".into(),
-        public_key,
-        development: true,
-    }];
-    let output = scratch.join("refitted");
-    let checkpoint = scratch.join("retrained");
-    let apply = |base_path: &Path,
-                 old: &[u8],
-                 new: &[u8],
-                 shape: &[u64],
-                 signer: &signature::Ed25519KeyPair| {
-        refit_replicated(&RefitRequest {
-            source: &base.directory,
-            output: &output,
-            publishers: &publishers,
-            key: signer,
-            source_checkpoint: base_path,
-            checkpoint: &checkpoint,
-            updates: &[Bf16Update {
-                name: "layer-000".into(),
-                shape: shape.to_vec(),
-                expected: old.to_vec(),
-                replacement: new.to_vec(),
-            }],
-        })
-    };
-    let wrong = scratch.join("unrelated").join("fixture");
-    let err = apply(&wrong, b"1234", b"5678", &[2], &signing).unwrap_err();
+    RefitCase {
+        publishers: [Publisher {
+            name: "Development".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        }],
+        output: scratch.join("refitted"),
+        checkpoint: scratch.join("retrained"),
+        directory: base.directory,
+        graphs: base.stored,
+        scratch,
+        signing,
+    }
+}
+
+fn check_refit(peer: Option<&[u8; 8]>) {
+    let case = refit_case(peer, |_, _| {});
+    let (base, output) = (&case.directory, &case.output);
+    let wrong = case.scratch.join("unrelated").join("fixture");
+    let err = case
+        .apply_with(&wrong, b"1234", b"5678", &[2], &case.signing)
+        .unwrap_err();
     assert!(err.to_string().contains("base checkpoint differs"), "{err}");
+    let path = case.scratch.join("fixture");
+    assert!(
+        case.apply_with(&path, b"1234", b"5678", &[2], &key())
+            .is_err()
+    );
+    assert!(case.apply(b"abcd", b"5678", &[2]).is_err());
+    assert!(case.apply(b"1234", b"1234", &[2]).is_err());
+    assert!(case.apply(b"1234", b"5678", &[1, 2]).is_err());
+    assert!(case.apply(b"1234", &[0x80, 0x7f, 0, 0], &[2]).is_err());
     assert!(!output.exists());
-    let attempt = |old: &[u8], new: &[u8], shape: &[u64], signer: &signature::Ed25519KeyPair| {
-        apply(&scratch.join("fixture"), old, new, shape, signer)
-    };
-    assert!(attempt(b"1234", b"5678", &[2], &key()).is_err());
-    assert!(attempt(b"abcd", b"5678", &[2], &signing).is_err());
-    assert!(attempt(b"1234", b"1234", &[2], &signing).is_err());
-    assert!(attempt(b"1234", b"5678", &[1, 2], &signing).is_err());
-    assert!(attempt(b"1234", &[0x80, 0x7f, 0, 0], &[2], &signing).is_err());
-    assert!(!output.exists());
-    attempt(b"1234", b"5678", &[2], &signing).unwrap();
-    assert!(attempt(b"1234", b"5678", &[2], &signing).is_err());
-    for (dir, content) in [(&base.directory, b"abcd1234"), (&output, b"abcd5678")] {
-        let ranks = authenticated_prepared_ranks(dir, 0, &publishers).unwrap();
+    case.apply(b"1234", b"5678", &[2]).unwrap();
+    assert!(case.apply(b"1234", b"5678", &[2]).is_err());
+    for (dir, content) in [(base, b"abcd1234"), (output, b"abcd5678")] {
+        let ranks = authenticated_prepared_ranks(dir, 0, &case.publishers).unwrap();
         let payload = ranks[0].owners[0].source.unwrap().payload;
         assert_eq!(payload, PayloadId::of(content));
         if let Some(bytes) = peer {
@@ -260,9 +413,19 @@ fn check_refit(peer: Option<&[u8; 8]>) {
         let path = dir.join("deployments/sm120-tp1/rank-0/graphs.safetensors");
         assert_eq!(
             tensor_bytes(&Container::open(&path).unwrap(), COMPANION_TENSOR),
-            base.stored
+            case.graphs
         );
     }
+    for (dir, name) in [(base, "fixture"), (output, "retrained")] {
+        assert_eq!(
+            crate::runtime_core::VerifiedCore::catalog_model_names(dir, &case.publishers).unwrap(),
+            [name, "alias"]
+        );
+    }
+    // Prefix records of the base model must not be found by the refitted one.
+    let identity =
+        |dir: &Path| crate::runtime_core::contract_offload_identity(case.contract(dir)).unwrap();
+    assert_ne!(identity(base), identity(output));
 }
 
 #[test]

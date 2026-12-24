@@ -75,6 +75,11 @@ pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> cr
 pub fn validate_core_parameter_declarations(value: &wire::ModelContract) -> crate::Result<()> {
     protobuf::validate_core_parameter_declarations(value)
 }
+/// Prefix-cache identity that a load of this contract would use.
+#[cfg(test)]
+pub(crate) fn contract_offload_identity(value: wire::ServingContract) -> crate::Result<[u8; 32]> {
+    model::offload_identity(&protobuf::serving_contract(value, 1)?)
+}
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
 mod publishers;

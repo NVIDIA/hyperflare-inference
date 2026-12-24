@@ -32,7 +32,6 @@ use serde_json::{Value, json};
 
 use super::{Result, invalid, weight_payload};
 
-const PREPARED_CATALOG_VERSION: u32 = 1;
 const BUFFER_COPY_CHUNK: usize = 16 << 20;
 
 fn dtype_width(dtype: &str) -> Option<u32> {
@@ -53,14 +52,6 @@ fn memory_name(memory: i32) -> Result<&'static str> {
         Ok(rwire::Memory::MappedHost) => Ok("mapped_host"),
         Ok(rwire::Memory::Peer) => Ok("peer"),
         Err(_) => Err(invalid(format!("unknown allocation memory kind {memory}"))),
-    }
-}
-
-fn relocation_width(kind: i32) -> Result<u64> {
-    match rwire::RelocationKind::try_from(kind) {
-        Ok(rwire::RelocationKind::Pointer) => Ok(8),
-        Ok(rwire::RelocationKind::TensorMap) => Ok(128),
-        Err(_) => Err(invalid(format!("unknown relocation kind {kind}"))),
     }
 }
 
@@ -405,7 +396,7 @@ fn validate_rank_catalog(
             rank_body.rank
         ))
     })?;
-    if catalog.version != PREPARED_CATALOG_VERSION {
+    if catalog.version != prepared_weights::CATALOG_VERSION {
         return Err(invalid(format!(
             "unsupported prepared weight catalog version {} on rank {}",
             catalog.version, rank_body.rank
@@ -580,7 +571,7 @@ fn validate_rank_catalog(
                 .ok_or_else(|| invalid("prepared weight view run offset overflow"))?;
         }
         for reloc in &alloc.relocations {
-            let width = relocation_width(reloc.kind)?;
+            let width = prepared_weights::relocation_width(reloc.kind)?;
             let reloc_end = reloc
                 .offset
                 .checked_add(width)

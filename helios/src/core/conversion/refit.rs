@@ -4,6 +4,12 @@
 //! Replace replicated BF16 owners in a local development core without a GPU.
 
 use super::*;
+use crate::{
+    core::prepared_weights::{
+        CATALOG_VERSION, catalog, occupied_runs, relocation_width, sorted_ranges_overlap,
+    },
+    runtime_core::validate_preparation_manifest,
+};
 use ring::{rand::SecureRandom, signature::KeyPair};
 
 #[derive(PartialEq, Eq)]
@@ -27,7 +33,8 @@ pub struct RefitRequest<'a> {
 fn validate_view(view: &wire::PreparedWeightView, update: &Bf16Update) -> Result<()> {
     let mut stride = 1u64;
     for (&dim, &step) in view.shape.iter().zip(&view.stride).rev() {
-        if dim == 0 || step != stride {
+        // The stride of a one-element axis does not affect the layout.
+        if dim == 0 || (dim > 1 && step != stride) {
             return Err(invalid("refit requires contiguous weight rows"));
         }
         stride = stride
@@ -56,6 +63,78 @@ fn validate_view(view: &wire::PreparedWeightView, update: &Bf16Update) -> Result
     Ok(())
 }
 
+/// The loader rewrites relocated bytes after it fills an allocation, so a
+/// replacement there would not reach the model.
+fn reject_relocations(body: &wire::RankBody, view: &wire::PreparedWeightView) -> Result<()> {
+    let allocation = usize::try_from(view.allocation)
+        .ok()
+        .and_then(|index| body.allocations.get(index))
+        .ok_or_else(|| invalid("prepared weight allocation is out of range"))?;
+    let view_end = add_bytes(view.offset, view.nbytes)?;
+    for relocation in &allocation.relocations {
+        let end = add_bytes(relocation.offset, relocation_width(relocation.kind)?)?;
+        if relocation.offset < view_end && end > view.offset {
+            return Err(invalid(format!(
+                "refit weight {} overlaps a driver relocation",
+                view.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an owner reads any of `[start, end)` in a payload. A strided owner
+/// does not own the holes between its runs.
+fn occupies(owner: &PreparedOwner, payload: PayloadId, start: u64, end: u64) -> Result<bool> {
+    let mut runs = None;
+    for segment in owner.segments.iter().filter(|s| s.payload == payload) {
+        let begin = segment.offset.max(start);
+        let stop = add_bytes(segment.offset, segment.nbytes)?.min(end);
+        if begin >= stop {
+            continue;
+        }
+        if runs.is_none() {
+            runs = Some(occupied_runs(
+                &owner.name,
+                u64::from(owner.element_bytes),
+                &owner.shape,
+                &owner.stride,
+            )?);
+        }
+        let first = add_bytes(segment.owner_offset, begin - segment.offset)?;
+        let last = add_bytes(first, stop - begin)?;
+        if sorted_ranges_overlap(runs.as_deref().unwrap_or_default(), 0, first, last) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Equal bytes do not prove that ranks hold the same weight: two shards can
+/// match by value. Compare the signed checkpoint sources of every rank.
+fn validate_replicas(ranks: &[PreparedRank], updates: &[Bf16Update]) -> Result<()> {
+    if ranks.len() < 2 {
+        return Ok(());
+    }
+    for update in updates {
+        let mut sources = ranks.iter().map(|rank| {
+            rank.owners
+                .iter()
+                .find(|owner| owner.name == update.name)
+                .map(|owner| owner.sources.as_slice())
+                .filter(|sources| !sources.is_empty())
+        });
+        let first = sources.next().flatten();
+        if first.is_none() || sources.any(|other| other != first) {
+            return Err(invalid(format!(
+                "refit weight {} has different checkpoint sources across ranks",
+                update.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(PartialEq, Eq)]
 struct Patch<'a> {
     start: u64,
@@ -68,8 +147,11 @@ fn plan<'a>(
     rank: &PreparedRank,
     updates: &'a [Bf16Update],
 ) -> Result<(PayloadId, Vec<Patch<'a>>)> {
-    let catalog = super::super::prepared_weights::catalog(body)?
-        .ok_or_else(|| invalid("refit requires a prepared weight catalog"))?;
+    let catalog =
+        catalog(body)?.ok_or_else(|| invalid("refit requires a prepared weight catalog"))?;
+    if catalog.version != CATALOG_VERSION {
+        return Err(invalid("unsupported prepared weight catalog version"));
+    }
     let mut patches = Vec::new();
     let mut payload = None;
     for update in updates {
@@ -85,6 +167,7 @@ fn plan<'a>(
             return Err(invalid("ambiguous weight name"));
         }
         validate_view(view, update)?;
+        reject_relocations(body, view)?;
         let owner = rank
             .owners
             .get(i)
@@ -103,13 +186,7 @@ fn plan<'a>(
         }
         let end = add_bytes(src.offset, src.nbytes)?;
         for (j, other) in rank.owners.iter().enumerate() {
-            if i != j
-                && other.segments.iter().any(|s| {
-                    s.payload == src.payload
-                        && s.offset < end
-                        && s.offset.saturating_add(s.nbytes) > src.offset
-                })
-            {
+            if i != j && occupies(other, src.payload, src.offset, end)? {
                 return Err(invalid("refit would alter an aliased weight"));
             }
         }
@@ -314,6 +391,7 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
         .as_mut()
         .filter(|p| p.local_checkpoint)
         .ok_or_else(|| invalid("refit requires local checkpoint provenance"))?;
+    validate_preparation_manifest(prep)?;
     // The same replicated tensors can appear in cores with different backbones.
     // Bind the recipe's base checkpoint to the authenticated preparation record.
     if !request.source_checkpoint.is_absolute()
@@ -346,10 +424,21 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
         .ok_or_else(|| invalid("invalid checkpoint path"))?
         .into();
     prep.reproduction_args[2] = identity.into();
+    validate_preparation_manifest(prep)?;
     core.model_identity = identity.into();
-    let files = verified.payload_files()?;
-    verify_stored_data(&files, &StartupProgress::stderr_rows())?;
-    let owners = prepared_rank_owners(auth.ranks(), files)?;
+    let mut id = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut id)
+        .map_err(|_| invalid("generate core identity"))?;
+    let contract = deployment
+        .contract
+        .as_mut()
+        .ok_or_else(|| invalid("refit requires a serving contract"))?;
+    contract.model_id = identity.into();
+    // Prefix records are stored under this identity. State computed with the
+    // old weights must not be restored into the refitted model.
+    contract.identity = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    let owners = prepared_rank_owners(auth.ranks(), verified.payload_files()?)?;
     let mut locations = metadata.locations.clone();
     let mut planned = BTreeMap::new();
     let mut rank_payloads = Vec::new();
@@ -364,6 +453,7 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
         }
         rank_payloads.push(old);
     }
+    validate_replicas(&owners, request.updates)?;
     for (rank, &own) in auth.ranks().iter().zip(&rank_payloads) {
         validate_consumers(rank, own, &planned)?;
     }
@@ -449,10 +539,6 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
         bodies.push((rank.rank, encoded));
     }
     schema::validate_locations(&locations)?;
-    let mut id = [0u8; 32];
-    ring::rand::SystemRandom::new()
-        .fill(&mut id)
-        .map_err(|_| invalid("generate core identity"))?;
     core.core_id = id.to_vec();
     let encoded = deployment.encode_to_vec();
     core.deployments[0].body_digest = protection::sha256(&encoded).to_vec();
@@ -466,7 +552,9 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
     {
         let staged = Verified::open(&staging, None)?;
         protection::verify_metadata(&staged.metadata, request.publishers, selection)?;
-        verify_stored_data(&staged.payload_files()?, &StartupProgress::stderr_rows())?;
+        // The output keeps every source location, including payloads that no
+        // consumer names, so check them all.
+        verify_stored_data(&staged.located_files()?, &StartupProgress::stderr_rows())?;
     }
     crate::core::cache::synchronize(&staging)?;
     crate::core::cache::rename_noreplace(&staging, request.output)
@@ -545,10 +633,16 @@ mod tests {
             ..Default::default()
         };
         let mut body = wire::RankBody::default();
-        body.prepared_weights
-            .get_or_insert_default()
-            .views
-            .push(view);
+        body.allocations.push(wire::Allocation {
+            name: "table".into(),
+            nbytes: 16,
+            ..Default::default()
+        });
+        body.prepared_weights = Some(wire::PreparedWeightCatalog {
+            version: CATALOG_VERSION,
+            views: vec![view],
+            ..Default::default()
+        });
         let mut init = wire::Initializer::default();
         init.source = Some(wire::PayloadUse {
             role: wire::PayloadRole::Weights as i32,
@@ -609,10 +703,104 @@ mod tests {
             ..Default::default()
         });
         assert!(validate_consumers(&shared, id, &planned).is_err());
+
+        let mut unsupported = body.clone();
+        unsupported.prepared_weights.as_mut().unwrap().version = CATALOG_VERSION + 1;
+        assert!(plan(&unsupported, &rank, &[update("projection")]).is_err());
+        // A pointer relocation covers eight bytes from its offset. The weight is at [8, 12).
+        for (offset, rejected) in [(0, false), (4, true), (11, true), (12, false)] {
+            let mut relocated = body.clone();
+            relocated.prepared_weights.as_mut().unwrap().views[0].offset = 8;
+            relocated.allocations[0]
+                .relocations
+                .push(runtime::Relocation {
+                    offset,
+                    target: None,
+                    kind: runtime::RelocationKind::Pointer as i32,
+                });
+            assert_eq!(
+                plan(&relocated, &rank, &[update("projection")]).is_err(),
+                rejected,
+                "relocation at {offset}"
+            );
+        }
+
         rank.owners.push(PreparedOwner {
             name: "alias".into(),
             ..owner
         });
         assert!(plan(&body, &rank, &[update("projection")]).is_err());
+    }
+
+    #[test]
+    fn layouts_use_the_bytes_that_elements_occupy() {
+        let view = |shape: &[u64], stride: &[u64]| wire::PreparedWeightView {
+            dtype: "bfloat16".into(),
+            element_bytes: 2,
+            shape: shape.to_vec(),
+            stride: stride.to_vec(),
+            nbytes: 8,
+            packing: Some(wire::PackingParameters {
+                format: "bfloat16".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (shape, stride, contiguous) in [
+            (&[1, 4][..], &[8, 1][..], true),
+            (&[2, 2], &[2, 1], true),
+            (&[2, 2], &[1, 2], false),
+            (&[2, 2], &[4, 1], false),
+        ] {
+            let update = Bf16Update {
+                name: String::new(),
+                shape: shape.to_vec(),
+                expected: vec![0; 8],
+                replacement: vec![0; 8],
+            };
+            assert_eq!(
+                validate_view(&view(shape, stride), &update).is_ok(),
+                contiguous,
+                "{shape:?} {stride:?}"
+            );
+        }
+
+        // Two BF16 values at stride two occupy [0, 2) and [4, 6), stored at offset 16.
+        let id = PayloadId::of(b"payload");
+        let strided = PreparedOwner {
+            name: "strided".into(),
+            group: String::new(),
+            allocation: "table".into(),
+            allocation_offset: 0,
+            nbytes: 6,
+            element_bytes: 2,
+            shape: vec![2],
+            stride: vec![2],
+            packing: None,
+            statistics_domain: String::new(),
+            padding: vec![],
+            sources: vec![],
+            source: None,
+            segments: vec![OwnerSegment {
+                owner_offset: 0,
+                payload: id,
+                offset: 16,
+                nbytes: 6,
+            }],
+        };
+        for (start, end, expected) in [
+            (18, 20, false),
+            (16, 18, true),
+            (18, 21, true),
+            (14, 16, false),
+            (22, 24, false),
+        ] {
+            assert_eq!(
+                occupies(&strided, id, start, end).unwrap(),
+                expected,
+                "[{start}, {end})"
+            );
+        }
+        assert!(!occupies(&strided, PayloadId::of(b"other"), 16, 18).unwrap());
     }
 }

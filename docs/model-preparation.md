@@ -147,17 +147,24 @@ checkpoint files and any ordering constraints. Use a full export for changes to
 geometry, packing, executable code or any value that affected graph construction.
 
 Each rank must have a contiguous, unaliased mapping for every requested owner
-in one standalone weight payload. Ranks sharing a companion must request the
-same edits at the same offsets. The converter writes that file once. It rejects
-non-weight consumers, companion files that hold any other tensor, and output
-digests that collide with another payload. The third recorded reproduction
-argument must name the base model; the output records the replacement
-checkpoint there.
-The converter authenticates all ranks, checks
-the stored payloads and compares the supplied original bytes on every rank.
-It streams each affected companion to a fresh file, preserves the captured
-executables, updates checkpoint metadata and signs a fresh core identity.
-It verifies the staged directory before installing it. This path uses no GPU.
+in one standalone weight payload. In a deployment with several ranks, each
+requested owner must record the same checkpoint sources on every rank. Equal
+bytes are not enough, because two different shards can hold the same values.
+Ranks sharing a companion must request the same edits at the same offsets. The
+converter writes that file once. It rejects weights that overlap a driver
+relocation, non-weight consumers, companion files that hold any other tensor,
+and output digests that collide with another payload. The third recorded
+reproduction argument must name the base model; the output records the
+replacement checkpoint there.
+
+The converter authenticates all ranks and compares the supplied original bytes
+on every rank. It streams each affected companion to a fresh file, preserves the
+captured executables and updates checkpoint metadata. The output is signed with
+a fresh core identity. Its serving contract takes the replacement checkpoint's
+name as the model ID, keeps the serving aliases and gets a new prefix-cache
+identity, so prefix state stored for the base model is not reused. The converter
+verifies every stored payload in the staged directory before installing it. This
+path uses no GPU.
 
 ## Official model recipes
 
