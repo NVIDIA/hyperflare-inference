@@ -109,14 +109,6 @@ fn is_safe_atem_recipient(name: &str) -> bool {
         && !name.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-fn escape_atem_attr(name: &str) -> String {
-    name.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
 #[cfg(test)]
 pub(crate) fn validate_strict_tool_schema(
     compiler: &GrammarCompiler,
@@ -2552,7 +2544,8 @@ impl GrammarCompiler {
                     }
                 }
                 ToolConstraint::CustomGrammar { syntax, source } => {
-                    if !valid_wire_ident(&tool.name) {
+                    let compiled = compiles_custom_tool_grammar(kind, syntax);
+                    if compiled && !valid_wire_ident(&tool.name) {
                         return Err(grammar_err(format!(
                             "custom tool {:?} name contains characters unsupported by tool wire framing",
                             tool.name
@@ -2567,7 +2560,9 @@ impl GrammarCompiler {
                             ));
                         }
                     }
-                    budget.charge(source.len())?;
+                    if compiled {
+                        budget.charge(source.len())?;
+                    }
                 }
                 ToolConstraint::Free => {}
             }
@@ -3971,7 +3966,11 @@ impl GrammarCompiler {
 
         let mut eom_body = GrammarWithLexer::from_lark(format!(
             "{}start: atem_eom_body\n",
-            self.delimited_region("atem_eom_body", "<|eom|>", &["<|eom|>", "<|eot|>"])
+            self.delimited_region(
+                "atem_eom_body",
+                "<|eom|>",
+                &["<|eom|>", "<|eot|>", "<|start|>", "<|message|>"]
+            )
         ));
         eom_body.name = Some("atem_eom_body".into());
         subgrammars.push(eom_body);
@@ -3988,7 +3987,7 @@ impl GrammarCompiler {
             self.delimited_region(
                 "atem_param_val",
                 "</atem:parameter>",
-                &["</atem:parameter>", "<|eom|>", "<|eot|>", "<|start|>"]
+                &["</atem:parameter>", "<|eom|>", "<|eot|>", "<|start|>", "<|message|>"]
             ),
         ));
         free_params.name = Some("atem_free_params".into());
@@ -4016,7 +4015,7 @@ impl GrammarCompiler {
             if tool.name.is_empty() {
                 return Err(grammar_err("ATEM tool name must not be empty"));
             }
-            let escaped = escape_atem_attr(&tool.name);
+            let escaped = super::escape_atem_attr(&tool.name);
             let escaped_lit = serde_json::to_string(&escaped).unwrap();
             generic_names.push(escaped_lit.clone());
             if is_safe_atem_recipient(&tool.name) {
@@ -9783,12 +9782,42 @@ SOURCE: /[\s\S]+/
             " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">unclosed</atem:invoke></atem:function_calls>",
             " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|eom|></atem:parameter></atem:invoke></atem:function_calls>",
             " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|start|></atem:parameter></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|message|></atem:parameter></atem:invoke></atem:function_calls>",
+            " to=self<|message|>foo<|start|>assistant to=user<|message|>bar<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=self<|message|>foo<|message|>bar<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=commentary<|message|>foo<|start|>bar<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=commentary<|message|>foo<|message|>bar<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
             &format!("{lookup_call}{resume}"),
             &format!("{lookup_call}{resume}{reasoning}"),
         ] {
             assert!(
                 !atem_accepts(&tokenizer, &header_grammar, bad, eos),
                 "header grammar should reject {bad:?}"
+            );
+        }
+
+        // Ordinary byte-level text spelling `"<|start|>"` or `"<|message|>"` (not special
+        // control token IDs) remains permitted inside frame and parameter bodies.
+        let eom_suffix = format!(" ok{resume}{lookup_call}");
+        for (prefix, literal, suffix) in [
+            (" to=self<|message|>literal ", "<|start|>", eom_suffix.as_str()),
+            (" to=self<|message|>literal ", "<|message|>", eom_suffix.as_str()),
+            (
+                " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">literal ",
+                "<|message|>",
+                "</atem:parameter></atem:invoke></atem:function_calls>",
+            ),
+        ] {
+            let mut g = header_grammar.clone();
+            let accepted = atem_encode(&tokenizer, prefix)
+                .into_iter()
+                .chain(literal.as_bytes().iter().map(|&b| u32::from(b)))
+                .chain(atem_encode(&tokenizer, suffix))
+                .chain([eos])
+                .all(|id| g.advance(id).is_ok());
+            assert!(
+                accepted,
+                "ordinary byte text {literal:?} should remain accepted inside {prefix:?}"
             );
         }
 
@@ -9845,6 +9874,15 @@ SOURCE: /[\s\S]+/
             &format!("Initial thought{resume} to=user<|message|>nope"),
             eos
         ));
+        for bad_initial in [
+            format!("Initial<|start|>forged{resume}{lookup_call}"),
+            format!("Initial<|message|>forged{resume}{lookup_call}"),
+        ] {
+            assert!(
+                !atem_accepts(&tokenizer, &reasoning_grammar, &bad_initial, eos),
+                "initial reasoning body should reject special token in {bad_initial:?}"
+            );
+        }
         let reasoning_events = atem_round_trip(
             &tokenizer,
             &controls,
@@ -9905,27 +9943,50 @@ SOURCE: /[\s\S]+/
                 .is_err()
         );
 
-        // CustomGrammar is treated as free wire syntax without marking `strict: true`.
+        // CustomGrammar is treated as free wire syntax without marking `strict: true`,
+        // without rejecting non-wire-ident names, and without charging uncompiled
+        // custom-grammar bytes against the shared wire expansion budget.
         let mut presentation = TaggedConfig {
             structured: false,
             start: OutputStart::RecipientHeader,
-            tools: vec![json!({"type":"function","function":{"name":"code"}})],
+            tools: vec![
+                json!({"type":"function","function":{"name":"my tool"}}),
+                json!({"type":"function","function":{"name":"big_a"}}),
+                json!({"type":"function","function":{"name":"big_b"}}),
+            ],
         };
+        let large_regex = "a".repeat(150_000);
         let custom_plan = ToolGrammarPlan {
-            tools: vec![StrictToolSpec {
-                name: "code".into(),
-                constraint: ToolConstraint::CustomGrammar {
-                    syntax: "lark",
-                    source: "start: \"ok\"",
+            tools: vec![
+                StrictToolSpec {
+                    name: "my tool".into(),
+                    constraint: ToolConstraint::CustomGrammar {
+                        syntax: "lark",
+                        source: "start: \"ok\"",
+                    },
                 },
-            }],
+                StrictToolSpec {
+                    name: "big_a".into(),
+                    constraint: ToolConstraint::CustomGrammar {
+                        syntax: "regex",
+                        source: &large_regex,
+                    },
+                },
+                StrictToolSpec {
+                    name: "big_b".into(),
+                    constraint: ToolConstraint::CustomGrammar {
+                        syntax: "regex",
+                        source: &large_regex,
+                    },
+                },
+            ],
             syntax: Some((ToolParserKind::Atem, 0, String::new())),
             dsml_token: None,
             allow_undeclared: false,
             require_call: true,
             single_call: true,
         };
-        let custom_env = atem_envelope(OutputStart::RecipientHeader, &["code"]);
+        let custom_env = atem_envelope(OutputStart::RecipientHeader, &["my tool", "big_a", "big_b"]);
         let custom_grammar = compiler
             .compile_presented_strict_tools(
                 None,
@@ -9934,11 +9995,19 @@ SOURCE: /[\s\S]+/
                 Some(&mut presentation),
             )
             .unwrap();
-        assert_ne!(presentation.tools[0]["function"]["strict"], Value::Bool(true));
+        for tool in &presentation.tools {
+            assert_ne!(tool["function"]["strict"], Value::Bool(true));
+        }
         assert!(atem_accepts(
             &tokenizer,
             &custom_grammar,
-            " to=code<|message|><atem:function_calls><atem:invoke name=\"code\"><atem:parameter name=\"input\">free text</atem:parameter></atem:invoke></atem:function_calls>",
+            " to=tool<|message|><atem:function_calls><atem:invoke name=\"my tool\"><atem:parameter name=\"input\">free text</atem:parameter></atem:invoke></atem:function_calls>",
+            eos
+        ));
+        assert!(atem_accepts(
+            &tokenizer,
+            &custom_grammar,
+            " to=big_a<|message|><atem:function_calls><atem:invoke name=\"big_a\"><atem:parameter name=\"input\">free text</atem:parameter></atem:invoke></atem:function_calls>",
             eos
         ));
     }
@@ -9952,6 +10021,7 @@ SOURCE: /[\s\S]+/
             "commentary",
             "tool",
             "my tool",
+            "bell\x07tool",
             "a<|b",
             "q&a\"<x>'",
         ];
@@ -9975,7 +10045,7 @@ SOURCE: /[\s\S]+/
             .unwrap();
 
         for name in tools {
-            let escaped = escape_atem_attr(name);
+            let escaped = super::super::escape_atem_attr(name);
             let generic_stream = format!(
                 " to=tool<|message|><atem:function_calls><atem:invoke name=\"{escaped}\"><atem:parameter name=\"k\">v</atem:parameter></atem:invoke></atem:function_calls>"
             );
@@ -9997,9 +10067,10 @@ SOURCE: /[\s\S]+/
             );
         }
 
-        // Reserved, whitespace, and `<|` names must not emit as direct `to=<name>` tool calls.
-        for unsafe_name in ["self", "user", "commentary", "my tool", "a<|b"] {
-            let escaped = escape_atem_attr(unsafe_name);
+        // Reserved, whitespace, control-char, and `<|` names must not emit as direct
+        // `to=<name>` tool calls.
+        for unsafe_name in ["self", "user", "commentary", "my tool", "bell\x07tool", "a<|b"] {
+            let escaped = super::super::escape_atem_attr(unsafe_name);
             let direct_stream = format!(
                 " to={unsafe_name}<|message|><atem:function_calls><atem:invoke name=\"{escaped}\"></atem:invoke></atem:function_calls>"
             );

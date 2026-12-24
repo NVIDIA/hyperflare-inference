@@ -5008,6 +5008,66 @@ SOURCE: /[\s\S]+/
             round_trip_calls(big_prepared.output.unwrap(), big_stream),
             vec![("tool_31".into(), json!({"x": "ok"}))]
         );
+
+        // Forced Responses `type: "custom"` grammar tools with non-wire-ident names
+        // remain admissible on ATEM (where custom grammars are post-validated, not
+        // compiled into wire framing) and route via `to=tool` with XML escaping.
+        let custom_tools = json!([
+            {
+                "type": "custom",
+                "name": "my tool",
+                "description": "Custom Lark tool with whitespace in its name.",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": r#"start: "ok""#
+                }
+            },
+            {
+                "type": "custom",
+                "name": "a&b",
+                "description": "Custom regex tool with XML special character in its name.",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "regex",
+                    "definition": "[0-9]+"
+                }
+            }
+        ]);
+        let my_tool_call = " to=tool<|message|><atem:function_calls><atem:invoke name=\"my tool\"><atem:parameter name=\"input\">ok</atem:parameter></atem:invoke></atem:function_calls>";
+        let amp_tool_call = " to=tool<|message|><atem:function_calls><atem:invoke name=\"a&amp;b\"><atem:parameter name=\"input\">42</atem:parameter></atem:invoke></atem:function_calls>";
+        for (choice, allow_amp) in [
+            (json!("required"), true),
+            (json!({"type": "custom", "name": "my tool"}), false),
+        ] {
+            let prepared = prepare(
+                Protocol::Responses,
+                json!({
+                    "input": "Run the custom tool",
+                    "tools": custom_tools,
+                    "tool_choice": choice,
+                }),
+            )
+            .unwrap();
+            let output = prepared.output.unwrap();
+            assert!(output.content.tools.iter().all(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("strict"))
+                    != Some(&json!(true))
+            }));
+            let grammar = prepared.prompt.grammar.unwrap();
+            assert!(accepts(&grammar, my_tool_call));
+            assert_eq!(accepts(&grammar, amp_tool_call), allow_amp);
+            assert!(!accepts(
+                &grammar,
+                " to=my tool<|message|><atem:function_calls><atem:invoke name=\"my tool\"></atem:invoke></atem:function_calls>"
+            ));
+            assert!(!accepts(&grammar, " to=user<|message|>no"));
+            assert_eq!(
+                round_trip_calls(output, my_tool_call),
+                vec![("my tool".into(), json!({"input": "ok"}))]
+            );
+        }
     }
 
     #[test]
