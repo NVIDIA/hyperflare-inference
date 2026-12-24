@@ -234,12 +234,6 @@ pub fn chunk_timestamps_ms_for_mode(
     out
 }
 
-/// Compute midpoint millisecond timestamps per `chunk_frames` video chunk (padding trailing
-/// partial chunks with the final frame's timestamp, matching Qwen3VL `_calculate_timestamps`).
-pub fn chunk_timestamps_ms(frame_pts_secs: &[f64], chunk_frames: usize) -> Vec<u64> {
-    chunk_timestamps_ms_for_mode(frame_pts_secs, chunk_frames, ChunkTimestampMode::Midpoint)
-}
-
 /// Supported ITU-T H.264 Table E-5 YCbCr-to-RGB color matrices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorMatrix {
@@ -922,9 +916,18 @@ mod tests {
     #[test]
     fn chunk_timestamps_match_midpoints_across_chunk_sizes() {
         let pts = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5];
-        assert_eq!(chunk_timestamps_ms(&pts, 2), vec![250, 1250, 2250]);
-        assert_eq!(chunk_timestamps_ms(&pts, 1), vec![0, 500, 1000, 1500, 2000, 2500]);
-        assert_eq!(chunk_timestamps_ms(&[0.0, 0.5, 1.0], 2), vec![250, 1000]);
+        assert_eq!(
+            chunk_timestamps_ms_for_mode(&pts, 2, ChunkTimestampMode::Midpoint),
+            vec![250, 1250, 2250]
+        );
+        assert_eq!(
+            chunk_timestamps_ms_for_mode(&pts, 1, ChunkTimestampMode::Midpoint),
+            vec![0, 500, 1000, 1500, 2000, 2500]
+        );
+        assert_eq!(
+            chunk_timestamps_ms_for_mode(&[0.0, 0.5, 1.0], 2, ChunkTimestampMode::Midpoint),
+            vec![250, 1000]
+        );
         // ChunkStart mode selects each chunk's leading frame PTS (matching Glm5NextProcessor timestamps[::2]).
         assert_eq!(
             chunk_timestamps_ms_for_mode(&pts, 2, ChunkTimestampMode::ChunkStart),

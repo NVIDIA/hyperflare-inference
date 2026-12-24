@@ -529,6 +529,19 @@ impl PreparedImageInput {
             };
             let frame_refs: Vec<&RgbImage> =
                 retained_chunk.iter().map(|r| r.image.as_ref()).collect();
+            if let Some(frame) = frame_refs
+                .iter()
+                .find(|frame| (frame.width(), frame.height()) != (clip.target_width, clip.target_height))
+            {
+                return Err(format!(
+                    "decoded video frame dimensions {}x{} differ from expected {}x{}",
+                    frame.width(),
+                    frame.height(),
+                    clip.target_width,
+                    clip.target_height
+                )
+                .into());
+            }
             let result = self
                 .processor
                 .process_video_chunk(&frame_refs, self.geometry, None)?;
@@ -1664,5 +1677,146 @@ mod tests {
         assert_eq!(*decoder.requested_target.lock().unwrap(), Some((640, 360)));
         assert_eq!(processed.pixel_values.len(), chunk_geo.patches * 1176);
         assert_eq!(processed.cu_seqlens, vec![0, chunk_geo.patches as i32]);
+    }
+
+    #[test]
+    fn glm_video_chunk_materialize_rejects_mismatched_decoded_frame_dimensions() {
+        use crate::frontend::images::video::{
+            ChunkTimestampMode, VideoConfig, VideoDecoder, VideoFramingKind, VideoInputSettings,
+            VideoSeekPlan, VideoTrackProbe, chunk_timestamps_ms_for_mode,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct UndersizedFrameDecoder {
+            decode_calls: AtomicUsize,
+        }
+        impl VideoDecoder for UndersizedFrameDecoder {
+            fn probe_mp4(
+                &self,
+                _mp4_bytes: &[u8],
+                cfg: &VideoConfig,
+                _limits: ImageLimits,
+                timestamp_mode: ChunkTimestampMode,
+            ) -> Result<VideoTrackProbe> {
+                Ok(VideoTrackProbe {
+                    width: 640,
+                    height: 360,
+                    seek_plan: VideoSeekPlan {
+                        sample_count: 2,
+                        keep_indices: vec![0, 1],
+                        closed_gop_keyframes: vec![0],
+                    },
+                    chunk_timestamps_ms: chunk_timestamps_ms_for_mode(
+                        &[0.0, 0.5],
+                        cfg.chunk_frames,
+                        timestamp_mode,
+                    ),
+                })
+            }
+
+            fn decode_mp4_window(
+                &self,
+                _mp4_bytes: &[u8],
+                _cfg: &VideoConfig,
+                _limits: ImageLimits,
+                _seek_plan: &VideoSeekPlan,
+                _expected_src_width: usize,
+                _expected_src_height: usize,
+                _target_width: usize,
+                _target_height: usize,
+                _start_frame: usize,
+                _min_needed: usize,
+                _max_keep: usize,
+            ) -> Result<Vec<Arc<RgbImage>>> {
+                self.decode_calls.fetch_add(1, Ordering::Relaxed);
+                // Return undersized 320x180 frames (< 640x360 target and < 644x364 canvas).
+                let frame = Arc::new(RgbImage::new(320, 180, vec![42; 320 * 180 * 3]).unwrap());
+                Ok(vec![frame.clone(), frame])
+            }
+        }
+
+        let decoder = Arc::new(UndersizedFrameDecoder {
+            decode_calls: AtomicUsize::new(0),
+        });
+        let video_settings = VideoInputSettings {
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            fps: 2.0,
+            min_frames: 2,
+            max_frames: 2048,
+            min_pixels: 16 * 2 * 28 * 28,
+            max_pixels: 240_000 * 2 * 28 * 28,
+            framing: VideoFramingKind::TimestampedBracketed,
+        };
+        let proc = Arc::new(
+            ImageProcessor::load(
+                ImageSettings::Glm {},
+                ImageLimits {
+                    max_patches_per_image: 32_768,
+                    max_total_patches: 65_536,
+                    patches_per_feature: 4,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .with_video_settings(Some(video_settings))
+            .unwrap()
+            .with_video_decoder(decoder.clone()),
+        );
+
+        let admitted = proc.describe_video_mp4(Arc::from(&b"glm-bad-dims"[..])).unwrap();
+        let chunk_geo = ImageGeometry {
+            height: 364,
+            width: 644,
+            grid_thw: [1, 26, 46],
+            patches: 26 * 46,
+            tokens: 13 * 23,
+        };
+        let ImageSource::VideoClip(clip) = admitted.source else {
+            panic!("expected VideoClip");
+        };
+        let chunk0 = PreparedImageInput::new(
+            ImageInput {
+                description: ImageDescription {
+                    identity: admitted.description.video_chunk_identities[0],
+                    width: 640,
+                    height: 360,
+                    geometry: chunk_geo,
+                    video_chunk_timestamps_ms: vec![],
+                    video_chunk_identities: vec![],
+                },
+                source: ImageSource::VideoChunk {
+                    clip,
+                    frame_range: 0..2,
+                },
+            },
+            0..chunk_geo.tokens,
+            0..chunk_geo.tokens,
+            proc,
+        );
+
+        let err = chunk0.materialize().unwrap_err().to_string();
+        assert!(
+            err.contains("decoded video frame dimensions 320x180 differ from expected 640x360"),
+            "{err}"
+        );
+        assert_eq!(decoder.decode_calls.load(Ordering::Relaxed), 1);
+
+        #[cfg(feature = "server")]
+        {
+            let store = flare_selene::input::InputStore::start(
+                64 << 20,
+                None,
+                flare_selene::input::DiskBudget::new(0, 0),
+            )
+            .unwrap();
+            let err = chunk0.materialize_cached(Some(&store)).unwrap_err().to_string();
+            assert!(
+                err.contains("decoded video frame dimensions 320x180 differ from expected 640x360"),
+                "{err}"
+            );
+            assert_eq!(store.stats().hits, 0);
+            assert_eq!(decoder.decode_calls.load(Ordering::Relaxed), 2);
+        }
     }
 }

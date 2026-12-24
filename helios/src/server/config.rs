@@ -1018,14 +1018,21 @@ pub(crate) fn validate_loaded_image_processor(
             );
         }
         if !matches!(
-            model.contract.frontend.image_layout,
-            Some(
-                crate::model::contract::ImageLayoutKind::Qwen
-                    | crate::model::contract::ImageLayoutKind::Glm
+            (
+                processor.preparation_kind(),
+                model.contract.frontend.image_layout,
+            ),
+            (
+                crate::model::contract::ImagePreparationKind::Qwen,
+                Some(crate::model::contract::ImageLayoutKind::Qwen),
+            ) | (
+                crate::model::contract::ImagePreparationKind::Glm,
+                Some(crate::model::contract::ImageLayoutKind::Glm),
             )
         ) {
             return Err(format!(
-                "image layout {:?} does not support prepared frontend video inputs",
+                "image preparation {:?} with layout {:?} does not support prepared frontend video inputs",
+                processor.preparation_kind(),
                 model.contract.frontend.image_layout
             )
             .into());
@@ -2831,6 +2838,46 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("must differ from feature_token"), "{err}");
+
+        // Cross-paired (Qwen, Glm) and (Glm, Qwen) video preparation/layout combinations fail closed.
+        let mut qwen_proc = ImageProcessor::load(
+            ImageSettings::Qwen(crate::frontend::images::QwenImageSettings {
+                min_pixels: 4096,
+                max_pixels: 65_536,
+                position_side: 48,
+                image_token_id: image_id,
+                video_token_id: video_id,
+            }),
+            limits,
+        )
+        .unwrap()
+        .with_video_settings(Some(video_settings))
+        .unwrap();
+        let mut qwen_prep_glm_layout = model.clone();
+        qwen_prep_glm_layout.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+        qwen_prep_glm_layout.contract.frontend.image_layout = Some(ImageLayoutKind::Glm);
+        for fe in [Some(&frontend), None] {
+            let err = validate_loaded_image_processor(&qwen_prep_glm_layout, &mut qwen_proc, fe)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("does not support prepared frontend video inputs"),
+                "{err}"
+            );
+        }
+
+        let mut glm_prep_qwen_layout = model.clone();
+        glm_prep_qwen_layout.contract.frontend.image_preparation = Some(ImagePreparationKind::Glm);
+        glm_prep_qwen_layout.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        for fe in [Some(&frontend), None] {
+            let err = validate_loaded_image_processor(&glm_prep_qwen_layout, &mut proc, fe)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("does not support prepared frontend video inputs"),
+                "{err}"
+            );
+        }
 
         // Missing video_feature_token rejects GLM video settings.
         let mut image_only_model = model.clone();

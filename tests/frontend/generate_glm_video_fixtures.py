@@ -10,7 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import PIL
 import torch
+import transformers
 from PIL import Image
 from transformers import AutoTokenizer
 from transformers.models.glm4v.modeling_glm4v import Glm4vModel
@@ -37,7 +39,51 @@ def sha256_tensor(tensor: torch.Tensor) -> str:
     return hashlib.sha256(tensor.contiguous().cpu().numpy().tobytes()).hexdigest()
 
 
-def generate(snapshot: Path, output: Path) -> None:
+def detect_snapshot_revision(snapshot: Path) -> str | None:
+    meta = snapshot / ".cache" / "huggingface" / "download" / "config.json.metadata"
+    if not meta.exists():
+        return None
+    first = meta.read_text(encoding="utf-8").splitlines()[0].strip()
+    if len(first) == 40 and all(ch in "0123456789abcdef" for ch in first.lower()):
+        return first.lower()
+    return None
+
+
+def collect_versions() -> dict[str, str]:
+    versions: dict[str, str] = {"torch": torch.__version__}
+    try:
+        import torchvision
+
+        versions["torchvision"] = torchvision.__version__
+    except ImportError:
+        pass
+    versions["Pillow"] = PIL.__version__
+    versions["transformers"] = transformers.__version__
+    versions["numpy"] = np.__version__
+    return versions
+
+
+def collect_assets(snapshot: Path) -> dict[str, str]:
+    assets: dict[str, str] = {}
+    for name in (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+        "processor_config.json",
+        "config.json",
+    ):
+        asset_path = snapshot / name
+        if asset_path.exists():
+            assets[name] = hashlib.sha256(asset_path.read_bytes()).hexdigest()
+    return assets
+
+
+def generate(
+    snapshot: Path,
+    output: Path,
+    model_id: str | None = None,
+    revision: str | None = None,
+) -> None:
     raw_proc = json.loads((snapshot / "processor_config.json").read_text(encoding="utf-8"))
     model_cfg = json.loads((snapshot / "config.json").read_text(encoding="utf-8"))
 
@@ -285,14 +331,24 @@ def generate(snapshot: Path, output: Path) -> None:
                     pieces = [tokenizer.decode([tid], skip_special_tokens=False) for tid in ids]
                     label_tokens[label] = {"ids": ids, "pieces": pieces}
 
-    payload = {
-        "processor": raw_proc,
-        "special_tokens": special_tokens,
-        "timestamp_labels": label_tokens,
-        "geometry_cases": geometry_cases,
-        "video_cases": video_cases,
-        "prompt_cases": prompt_cases,
-    }
+    payload: dict[str, object] = {}
+    if model_id:
+        payload["model_id"] = model_id
+    resolved_revision = revision or detect_snapshot_revision(snapshot)
+    if resolved_revision:
+        payload["revision"] = resolved_revision
+    payload["versions"] = collect_versions()
+    payload["assets"] = collect_assets(snapshot)
+    payload.update(
+        {
+            "processor": raw_proc,
+            "special_tokens": special_tokens,
+            "timestamp_labels": label_tokens,
+            "geometry_cases": geometry_cases,
+            "video_cases": video_cases,
+            "prompt_cases": prompt_cases,
+        }
+    )
     output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {output} ({output.stat().st_size} bytes)")
 
@@ -301,5 +357,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--model-id", default=None, help="Canonical model repository ID recorded in fixture metadata")
+    parser.add_argument("--revision", default=None, help="Checkpoint commit revision recorded in fixture metadata")
     args = parser.parse_args()
-    generate(args.snapshot, args.output)
+    generate(args.snapshot, args.output, model_id=args.model_id, revision=args.revision)

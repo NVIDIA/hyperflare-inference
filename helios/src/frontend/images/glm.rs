@@ -78,7 +78,6 @@ impl Markers {
     }
 
     pub(super) fn bind_frontend(&mut self, frontend: &Frontend) -> Result<ResolvedMarkers> {
-        self.resolved = None;
         let resolved = resolve_markers(frontend)?;
         self.resolved = Some(resolved);
         Ok(resolved)
@@ -339,11 +338,6 @@ pub(super) fn process_frame_pair(
         ))));
     }
     validate_chunk_geometry(limits, geometry)?;
-    if let Some((0, _)) = resize_budget {
-        return Err(Error::frontend(FrontendError::Input(Failure::new(
-            "invalid GLM video geometry parameters",
-        ))));
-    }
     if resize_budget.is_none() && (first.width > geometry.width || first.height > geometry.height) {
         return Err(Error::frontend(FrontendError::Input(Failure::new(
             "decoded GLM video frame exceeds aligned canvas geometry",

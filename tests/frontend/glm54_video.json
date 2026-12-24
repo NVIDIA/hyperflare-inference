@@ -1,4 +1,20 @@
 {
+  "model_id": "RadixArk/GLM-5.4-NVFP4",
+  "revision": "846b0582a7c70ddbfc435c6f4a974833139c2c97",
+  "versions": {
+    "torch": "2.14.1+cu132",
+    "torchvision": "0.29.1+cu132",
+    "Pillow": "12.3.0",
+    "transformers": "5.23.0",
+    "numpy": "2.5.5"
+  },
+  "assets": {
+    "tokenizer.json": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+    "tokenizer_config.json": "1bcaf12d1c8d92dbeda0c41c93de2907f2f4053a0e3029fc2ceffd09dee8dd81",
+    "chat_template.jinja": "46b2e2137e2759355b3e0e3e90cf4bd172b568437a75588af5c457cc8c095b2e",
+    "processor_config.json": "aae38374c94b08cc9b0547c6e64f05b951bd9735cea571c6988f5ed552bed3ed",
+    "config.json": "a86936c4ca67e78fa5a053268393b1a3459182c50aa44439f741d799bf683d8b"
+  },
   "processor": {
     "image_processor": {
       "do_rescale": true,
