@@ -510,10 +510,15 @@ impl SessionFileLock {
 #[cfg(unix)]
 fn lock_exclusive(file: &File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error());
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -532,7 +537,10 @@ fn lock_exclusive(file: &File) -> std::io::Result<()> {
 
 #[cfg(not(any(unix, windows)))]
 fn lock_exclusive(_file: &File) -> std::io::Result<()> {
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "exclusive advisory file locking is unsupported on this platform",
+    ))
 }
 
 /// Returns the current UNIX timestamp in milliseconds.
@@ -831,7 +839,7 @@ impl SessionStore {
             ))
         });
 
-        let (old_generation_to_remove, log_generation, log_bytes, appended_user_turns) =
+        let (old_generation_to_remove, new_generation_path, log_generation, log_bytes, appended_user_turns) =
             if let Some((generation, base_bytes, base_user_turns, log_path, msg_base, cp_base)) =
                 try_append
             {
@@ -845,26 +853,33 @@ impl SessionStore {
                 match appended {
                     Ok(()) => (
                         None,
+                        None,
                         generation,
                         base_bytes + payload.len() as u64,
                         Some(base_user_turns + user_turn_count(new_messages)),
                     ),
                     Err(_) => {
                         let new_gen = generation.saturating_add(1);
-                        let (_, bytes) =
+                        let (new_path, bytes) =
                             self.write_generation_log(&record.session_id, new_gen, record)?;
-                        (Some(generation), new_gen, bytes, None)
+                        (Some(generation), Some(new_path), new_gen, bytes, None)
                     }
                 }
             } else {
                 let prev_gen = current.as_ref().map(|m| m.log_generation);
                 let new_gen = prev_gen.map_or(1, |g| g.saturating_add(1));
-                let (_, bytes) = self.write_generation_log(&record.session_id, new_gen, record)?;
-                (prev_gen, new_gen, bytes, None)
+                let (new_path, bytes) =
+                    self.write_generation_log(&record.session_id, new_gen, record)?;
+                (prev_gen, Some(new_path), new_gen, bytes, None)
             };
 
-        if let Some(hook) = before_manifest_commit {
-            hook(&manifest_path)?;
+        if let Some(hook) = before_manifest_commit
+            && let Err(err) = hook(&manifest_path)
+        {
+            if let Some(new_path) = new_generation_path {
+                let _ = fs::remove_file(new_path);
+            }
+            return Err(err);
         }
 
         let manifest = match appended_user_turns {
@@ -877,7 +892,12 @@ impl SessionStore {
             ),
             None => SessionManifest::from_record(record, next_revision, log_generation, log_bytes),
         };
-        self.write_manifest(&manifest_path, &manifest)?;
+        if let Err(err) = self.write_manifest(&manifest_path, &manifest) {
+            if let Some(new_path) = new_generation_path {
+                let _ = fs::remove_file(new_path);
+            }
+            return Err(err);
+        }
         let revision = manifest.revision_token();
 
         if let Some(old_gen) = old_generation_to_remove

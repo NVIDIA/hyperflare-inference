@@ -9508,3 +9508,149 @@ async fn worker_thinking_events_track_each_reasoning_phase_transition() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn rewind_rejects_unreplayable_checkpoints_on_both_paths_and_clears_on_compaction() {
+    struct MockSvc {
+        created: Arc<Mutex<usize>>,
+    }
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut n = self.created.lock().unwrap();
+            *n += 1;
+            Ok(Response::new(cont_info(&format!("cont-{n}"), "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    if matches!(msg.event, Some(session_client_event::Event::Start(_))) {
+                        send_text_turn(&tx, "cont-summary", "handoff summary", 900);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc {
+        created: Arc::new(Mutex::new(0)),
+    })
+    .await;
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.compaction_threshold = 0.8;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let fp = AgentSession::prefix_fingerprint(&session.config, &session.capabilities);
+    session.record.transcript_fallback = vec![StoredMessage {
+        role: "user".into(),
+        text: "hello".into(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+        image_urls: Vec::new(),
+    }];
+
+    // Fast path: matching prefix_fingerprint and live continuation in mock server.
+    session.record.checkpoints = vec![TurnCheckpoint {
+        turn_index: 1,
+        continuation_id: "cont-live".into(),
+        transcript_len: 5,
+        git_tree_oid: None,
+        summary: "hello".into(),
+        created_unix_ms: 1,
+        prefix_fingerprint: Some(fp),
+    }];
+    let err = session.rewind(Some(1)).await.unwrap_err();
+    assert!(
+        matches!(err, HarnessError::Session { ref code, .. } if code == "CHECKPOINT_UNREPLAYABLE"),
+        "expected fast-path CHECKPOINT_UNREPLAYABLE, got {err:?}"
+    );
+    assert_eq!(session.record.transcript_fallback.len(), 1);
+    assert_eq!(session.record.checkpoints.len(), 1);
+
+    // Rebuild path: mismatched prefix_fingerprint.
+    session.record.checkpoints[0].prefix_fingerprint = Some("stale-fp".into());
+    let err = session.rewind(Some(1)).await.unwrap_err();
+    assert!(
+        matches!(err, HarnessError::Session { ref code, .. } if code == "CHECKPOINT_UNREPLAYABLE"),
+        "expected rebuild-path CHECKPOINT_UNREPLAYABLE, got {err:?}"
+    );
+
+    // Compaction clears pre-compaction checkpoints so subsequent rewind returns NoCheckpoints.
+    session.last_prompt_tokens = 900;
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let mut events = Vec::new();
+    session
+        .compact_if_needed(&cancel_rx, &mut |ev| events.push(ev))
+        .await
+        .unwrap();
+    assert!(session.record.checkpoints.is_empty());
+    assert!(matches!(
+        session.rewind(None).await,
+        Err(HarnessError::NoCheckpoints)
+    ));
+
+    server_task.abort();
+}

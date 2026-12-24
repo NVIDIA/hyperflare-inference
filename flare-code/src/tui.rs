@@ -544,17 +544,25 @@ impl Composer {
     /// the following row.
     pub fn visual_cursor(&self, width: usize) -> (usize, usize) {
         let width = width.max(1);
-        let prefix = &self.text[..self.cursor];
-        let mut row = 0usize;
-        let mut col = 0usize;
-        for (idx, slice) in composer_visual_row_slices(prefix, width).enumerate() {
-            row = idx;
-            col = unicode_width::UnicodeWidthStr::width(slice);
+        let mut last_row = 0usize;
+        let mut last_end = 0usize;
+        let mut last_row_width = 0usize;
+        for (idx, (start, end)) in composer_visual_row_ranges(&self.text, width).enumerate() {
+            last_row = idx;
+            last_end = end;
+            last_row_width = unicode_width::UnicodeWidthStr::width(&self.text[start..end]);
+            if self.cursor < end {
+                let col = unicode_width::UnicodeWidthStr::width(&self.text[start..self.cursor]);
+                return (idx, col);
+            }
+            if self.cursor == end && self.text.as_bytes().get(end) == Some(&b'\n') {
+                return (idx, last_row_width);
+            }
         }
-        if col >= width && !prefix.ends_with('\n') {
-            (row + 1, 0)
+        if self.cursor == last_end && last_row_width >= width && !self.text.ends_with('\n') {
+            (last_row + 1, 0)
         } else {
-            (row, col)
+            (last_row, last_row_width)
         }
     }
 
@@ -9982,5 +9990,51 @@ mod tests {
         let combining_rows: Vec<&str> = composer_visual_row_slices(composer.text(), 3).collect();
         assert_eq!(combining_rows, vec!["ae\u{0301}b", "c"]);
         assert_eq!(composer.visual_cursor(3), (1, 1));
+    }
+
+    #[test]
+    fn composer_visual_cursor_and_up_down_match_early_wrap_for_cjk_and_zwj() {
+        // "a界b" at width 2 early-wraps before the 2-cell CJK character:
+        // Row 0: "a" (0..1), Row 1: "界" (1..4), Row 2: "b" (4..5).
+        let mut c = Composer {
+            history: vec!["older".into()],
+            ..Default::default()
+        };
+        c.set_text("a界b".into());
+        assert_eq!(c.visual_cursor(2), (2, 1));
+
+        c.cursor = 1;
+        assert_eq!(c.visual_cursor(2), (1, 0));
+
+        c.cursor = 4;
+        assert_eq!(c.visual_cursor(2), (2, 0));
+        c.move_up_or_history_at(2);
+        assert_eq!(c.cursor, 1);
+        assert_eq!(c.visual_cursor(2), (1, 0));
+        assert_eq!(c.text(), "a界b");
+
+        c.move_up_or_history_at(2);
+        assert_eq!(c.cursor, 0);
+        assert_eq!(c.visual_cursor(2), (0, 0));
+        assert_eq!(c.text(), "a界b");
+
+        c.move_down_or_history_at(2);
+        assert_eq!(c.cursor, 1);
+        assert_eq!(c.visual_cursor(2), (1, 0));
+
+        // Same early-wrap boundary with a 2-cell ZWJ emoji sequence at width 3.
+        let zwj = "👩\u{200d}💻";
+        let text = format!("ab{zwj}cd");
+        c.set_text(text.clone());
+        let rows: Vec<&str> = composer_visual_row_slices(&text, 3).collect();
+        assert_eq!(rows, vec!["ab", &format!("{zwj}c"), "d"]);
+        c.cursor = 2;
+        assert_eq!(c.visual_cursor(3), (1, 0));
+        c.move_up_or_history_at(3);
+        assert_eq!(c.visual_cursor(3), (0, 0));
+        assert_eq!(c.text(), text);
+        c.move_down_or_history_at(3);
+        assert_eq!(c.cursor, 2);
+        assert_eq!(c.visual_cursor(3), (1, 0));
     }
 }

@@ -2395,11 +2395,14 @@ fn dir_ignore_rules(dir: &Path) -> ignore::gitignore::Gitignore {
         .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
 }
 
-/// Evaluates whether `repo_rel` is ignored by the lower repository's root ignore files, nested
-/// `.gitignore`/`.ignore` files in ancestor directories, or matching upper-layer ignore files.
+/// Evaluates whether `repo_rel` is ignored by the global gitignore (`core.excludesFile`), the
+/// lower repository's root ignore files, nested `.gitignore`/`.ignore` files in ancestor
+/// directories, or matching upper-layer ignore files.
+#[allow(clippy::too_many_arguments)]
 fn is_ignored_in_overlay_repo(
     repo_root: &Path,
     upper_repo_root: &Path,
+    global_ignore: &ignore::gitignore::Gitignore,
     root_ignore: &ignore::gitignore::Gitignore,
     upper_root_ignore: &ignore::gitignore::Gitignore,
     dir_cache: &mut std::collections::HashMap<PathBuf, (ignore::gitignore::Gitignore, ignore::gitignore::Gitignore)>,
@@ -2407,9 +2410,14 @@ fn is_ignored_in_overlay_repo(
     is_dir: bool,
 ) -> bool {
     let mut ignored = matches!(
-        root_ignore.matched_path_or_any_parents(repo_rel, is_dir),
+        global_ignore.matched_path_or_any_parents(repo_rel, is_dir),
         ignore::Match::Ignore(_)
     );
+    match root_ignore.matched_path_or_any_parents(repo_rel, is_dir) {
+        ignore::Match::Ignore(_) => ignored = true,
+        ignore::Match::Whitelist(_) => ignored = false,
+        ignore::Match::None => {}
+    }
     match upper_root_ignore.matched_path_or_any_parents(repo_rel, is_dir) {
         ignore::Match::Ignore(_) => ignored = true,
         ignore::Match::Whitelist(_) => ignored = false,
@@ -2452,6 +2460,7 @@ fn build_grep_upper_walker(
     rel_base: &Path,
     overrides: Option<ignore::overrides::Override>,
 ) -> impl Iterator<Item = PathBuf> {
+    let (global_ignore, _) = ignore::gitignore::Gitignore::global();
     let root_ignore = repo_root_ignore(repo_root);
     let upper_root_ignore = dir_ignore_rules(upper_repo_root);
     let filter_repo_root = repo_root.to_path_buf();
@@ -2493,6 +2502,7 @@ fn build_grep_upper_walker(
             !is_ignored_in_overlay_repo(
                 &filter_repo_root,
                 &filter_upper_repo_root,
+                &global_ignore,
                 &root_ignore,
                 &upper_root_ignore,
                 &mut cache,
@@ -3871,6 +3881,77 @@ mod tests {
         assert!(
             !found.content.contains("needle build output"),
             "ignored build output in the upper layer must not be searched: {}",
+            found.content
+        );
+    }
+
+    #[test]
+    fn overlay_grep_respects_global_gitignore_rules() {
+        let repo = TempDir::new().unwrap();
+        let upper = TempDir::new().unwrap();
+        let mut global_builder = ignore::gitignore::GitignoreBuilder::new(repo.path());
+        global_builder.add_line(None, "*.log").unwrap();
+        let global_ignore = global_builder.build().unwrap();
+        let root_ignore = ignore::gitignore::Gitignore::empty();
+        let upper_root_ignore = ignore::gitignore::Gitignore::empty();
+        let mut cache = std::collections::HashMap::new();
+
+        assert!(is_ignored_in_overlay_repo(
+            repo.path(),
+            upper.path(),
+            &global_ignore,
+            &root_ignore,
+            &upper_root_ignore,
+            &mut cache,
+            Path::new("src/debug.log"),
+            false,
+        ));
+        assert!(!is_ignored_in_overlay_repo(
+            repo.path(),
+            upper.path(),
+            &global_ignore,
+            &root_ignore,
+            &upper_root_ignore,
+            &mut cache,
+            Path::new("src/keep.rs"),
+            false,
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn grep_skips_overlayfs_leaf_whiteout() {
+        let repo = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join("src/keep.rs"), "needle keep\n").unwrap();
+        fs::write(repo.path().join("src/gone.rs"), "needle deleted\n").unwrap();
+        if crate::workspace::OverlayfsBackend::is_available_for(repo.path()).is_err() {
+            return;
+        }
+        use crate::workspace::WorkspaceBackend as _;
+        let backend = crate::workspace::OverlayfsBackend;
+        let ws = backend.create_branch(repo.path(), 78).unwrap();
+        let mut exec = ws.tool_executor(logs.path().to_path_buf());
+        let rm_out = exec
+            .shell(
+                "rm-leaf",
+                "rm src/gone.rs",
+                None,
+                Some(30),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!rm_out.is_error, "rm src/gone.rs failed: {}", rm_out.content);
+
+        let found = exec.grep("needle", None, None, None, None).await;
+        assert!(!found.is_error, "{}", found.content);
+        assert!(found.content.contains("src/keep.rs:1:needle keep"));
+        assert!(
+            !found.content.contains("needle deleted"),
+            "leaf whiteout must hide deleted lower file from grep: {}",
             found.content
         );
     }

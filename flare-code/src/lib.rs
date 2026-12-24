@@ -1830,6 +1830,17 @@ impl AgentSession {
             None => self.record.checkpoints.len() - 1,
         };
         let checkpoint = self.record.checkpoints[target_pos].clone();
+        if checkpoint.transcript_len > self.record.transcript_fallback.len() {
+            return Err(HarnessError::Session {
+                code: "CHECKPOINT_UNREPLAYABLE".into(),
+                message: format!(
+                    "checkpoint {} requires {} fallback messages, but the session holds {}",
+                    checkpoint.turn_index,
+                    checkpoint.transcript_len,
+                    self.record.transcript_fallback.len()
+                ),
+            });
+        }
 
         let expected_fp = Self::prefix_fingerprint(&self.config, &self.capabilities);
         let prefix_matches =
@@ -1851,17 +1862,6 @@ impl AgentSession {
                     self.record.prefix_fingerprint.clone(),
                 )
             } else {
-                if checkpoint.transcript_len > self.record.transcript_fallback.len() {
-                    return Err(HarnessError::Session {
-                        code: "CHECKPOINT_UNREPLAYABLE".into(),
-                        message: format!(
-                            "checkpoint {} requires {} fallback messages, but the session holds {}",
-                            checkpoint.turn_index,
-                            checkpoint.transcript_len,
-                            self.record.transcript_fallback.len()
-                        ),
-                    });
-                }
                 let latest_caps = self
                     .client
                     .get_capabilities()
