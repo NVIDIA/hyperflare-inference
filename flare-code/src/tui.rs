@@ -342,14 +342,25 @@ pub enum TranscriptItem {
     },
 }
 
+/// Cached wrapped visual row boundaries for a fixed `(text_revision, width)` pair.
+#[derive(Clone, Debug)]
+struct ComposerLayoutCache {
+    revision: u64,
+    width: usize,
+    rows: Vec<(usize, usize)>,
+    last_row_width: usize,
+}
+
 /// Multi-line text composer with full cursor movement and prompt history.
 #[derive(Clone, Debug, Default)]
 pub struct Composer {
     text: String,
+    text_revision: u64,
     cursor: usize,
     history: Vec<String>,
     history_idx: Option<usize>,
     draft_before_history: String,
+    layout_cache: std::cell::RefCell<Option<ComposerLayoutCache>>,
 }
 
 impl Composer {
@@ -361,16 +372,22 @@ impl Composer {
         self.text.is_empty()
     }
 
+    fn bump_revision(&mut self) {
+        self.text_revision = self.text_revision.wrapping_add(1);
+    }
+
     pub fn set_text(&mut self, value: String) {
         self.cursor = value.len();
         self.text = value;
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn push_history(&mut self, entry: String) {
@@ -384,12 +401,14 @@ impl Composer {
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn insert_str(&mut self, s: &str) {
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn backspace(&mut self) {
@@ -400,6 +419,7 @@ impl Composer {
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn delete(&mut self) {
@@ -409,6 +429,7 @@ impl Composer {
         let next = next_char_boundary(&self.text, self.cursor);
         self.text.drain(self.cursor..next);
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn delete_to_line_start(&mut self) {
@@ -417,6 +438,7 @@ impl Composer {
             self.text.drain(start..self.cursor);
             self.cursor = start;
             self.history_idx = None;
+            self.bump_revision();
         }
     }
 
@@ -435,6 +457,7 @@ impl Composer {
         self.text.drain(word_start..self.cursor);
         self.cursor = word_start;
         self.history_idx = None;
+        self.bump_revision();
     }
 
     pub fn move_left(&mut self) {
@@ -478,12 +501,14 @@ impl Composer {
                 self.history_idx = Some(idx);
                 self.text = self.history[idx].clone();
                 self.cursor = self.text.len();
+                self.bump_revision();
             }
             Some(idx) if idx > 0 => {
                 let next = idx - 1;
                 self.history_idx = Some(next);
                 self.text = self.history[next].clone();
                 self.cursor = self.text.len();
+                self.bump_revision();
             }
             Some(_) => {}
         }
@@ -495,7 +520,7 @@ impl Composer {
 
     pub fn move_down_or_history_at(&mut self, width: usize) {
         let width = width.max(1);
-        let total_rows = self.display_rows(width);
+        let total_rows = self.navigation_rows(width);
         let (row, col) = self.visual_cursor(width);
         if row + 1 < total_rows {
             self.set_cursor_visual_row_col(row + 1, col, width);
@@ -507,11 +532,13 @@ impl Composer {
                 self.history_idx = Some(next);
                 self.text = self.history[next].clone();
                 self.cursor = self.text.len();
+                self.bump_revision();
             }
             Some(_) => {
                 self.history_idx = None;
                 self.text = std::mem::take(&mut self.draft_before_history);
                 self.cursor = self.text.len();
+                self.bump_revision();
             }
             None => {}
         }
@@ -539,38 +566,82 @@ impl Composer {
         (row, col)
     }
 
+    fn with_layout<R>(&self, width: usize, f: impl FnOnce(&ComposerLayoutCache) -> R) -> R {
+        let width = width.max(1);
+        let needs_rebuild = self
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|c| c.revision != self.text_revision || c.width != width);
+        if needs_rebuild {
+            let rows: Vec<(usize, usize)> =
+                composer_visual_row_ranges(&self.text, width).collect();
+            let last_row_width = rows
+                .last()
+                .map(|&(start, end)| unicode_width::UnicodeWidthStr::width(&self.text[start..end]))
+                .unwrap_or(0);
+            *self.layout_cache.borrow_mut() = Some(ComposerLayoutCache {
+                revision: self.text_revision,
+                width,
+                rows,
+                last_row_width,
+            });
+        }
+        let guard = self.layout_cache.borrow();
+        f(guard.as_ref().expect("layout cache populated"))
+    }
+
     /// Visual row and column (in terminal display cells) of the cursor when the composer renders
     /// at `width` text columns. A cursor immediately after a full visual row sits at column 0 of
     /// the following row.
     pub fn visual_cursor(&self, width: usize) -> (usize, usize) {
         let width = width.max(1);
-        let mut last_row = 0usize;
-        let mut last_end = 0usize;
-        let mut last_row_width = 0usize;
-        for (idx, (start, end)) in composer_visual_row_ranges(&self.text, width).enumerate() {
-            last_row = idx;
-            last_end = end;
-            last_row_width = unicode_width::UnicodeWidthStr::width(&self.text[start..end]);
-            if self.cursor < end {
-                let col = unicode_width::UnicodeWidthStr::width(&self.text[start..self.cursor]);
-                return (idx, col);
+        self.with_layout(width, |layout| {
+            let mut last_row = 0usize;
+            let mut last_end = 0usize;
+            let mut last_row_width = 0usize;
+            for (idx, &(start, end)) in layout.rows.iter().enumerate() {
+                last_row = idx;
+                last_end = end;
+                last_row_width = if idx + 1 == layout.rows.len() {
+                    layout.last_row_width
+                } else {
+                    unicode_width::UnicodeWidthStr::width(&self.text[start..end])
+                };
+                if self.cursor < end {
+                    let col =
+                        unicode_width::UnicodeWidthStr::width(&self.text[start..self.cursor]);
+                    return (idx, col);
+                }
+                if self.cursor == end && self.text.as_bytes().get(end) == Some(&b'\n') {
+                    return (idx, last_row_width);
+                }
             }
-            if self.cursor == end && self.text.as_bytes().get(end) == Some(&b'\n') {
-                return (idx, last_row_width);
+            if self.cursor == last_end && last_row_width >= width && !self.text.ends_with('\n') {
+                (last_row + 1, 0)
+            } else {
+                (last_row, last_row_width)
             }
-        }
-        if self.cursor == last_end && last_row_width >= width && !self.text.ends_with('\n') {
-            (last_row + 1, 0)
-        } else {
-            (last_row, last_row_width)
-        }
+        })
+    }
+
+    /// Visual rows available for vertical navigation, including the blank insertion row just past
+    /// an exact-width final row even while the caret is on an earlier row.
+    fn navigation_rows(&self, width: usize) -> usize {
+        let width = width.max(1);
+        self.with_layout(width, |layout| {
+            let trailing_caret_row = !self.text.is_empty()
+                && layout.last_row_width >= width
+                && !self.text.ends_with('\n');
+            layout.rows.len() + usize::from(trailing_caret_row)
+        })
     }
 
     /// Visual rows the composer occupies at `width` text columns, including the blank row the
     /// cursor takes when it sits just past a full visual row.
     pub fn display_rows(&self, width: usize) -> usize {
         let width = width.max(1);
-        let text_rows = composer_visual_row_slices(&self.text, width).count();
+        let text_rows = self.with_layout(width, |layout| layout.rows.len());
         let (cursor_row, _) = self.visual_cursor(width);
         text_rows.max(cursor_row + 1)
     }
@@ -578,38 +649,37 @@ impl Composer {
     fn set_cursor_visual_row_col(&mut self, target_row: usize, target_col: usize, width: usize) {
         use unicode_segmentation::UnicodeSegmentation;
         let width = width.max(1);
-        for (idx, (start, end)) in composer_visual_row_ranges(&self.text, width).enumerate() {
-            if idx == target_row {
-                let row_slice = &self.text[start..end];
-                // Keep the cursor strictly inside `target_row` when `end` belongs to the next
-                // visual row (soft-wrap or full final row without a trailing newline).
-                let end_belongs_to_next_row = (end < self.text.len()
-                    && self.text.as_bytes().get(end) != Some(&b'\n'))
-                    || (end == self.text.len()
-                        && unicode_width::UnicodeWidthStr::width(row_slice) >= width
-                        && !self.text.ends_with('\n'));
-                let mut col = 0usize;
-                let mut offset = 0usize;
-                if target_col > 0 {
-                    for (g_idx, g) in row_slice.grapheme_indices(true) {
-                        let g_width = unicode_width::UnicodeWidthStr::width(g);
-                        if col + g_width > target_col {
-                            break;
-                        }
-                        if end_belongs_to_next_row && g_idx + g.len() == row_slice.len() {
-                            offset = g_idx;
-                            break;
-                        }
-                        offset = g_idx + g.len();
-                        col += g_width;
-                        if col >= target_col {
-                            break;
-                        }
+        let range = self.with_layout(width, |layout| layout.rows.get(target_row).copied());
+        if let Some((start, end)) = range {
+            let row_slice = &self.text[start..end];
+            // Keep the cursor strictly inside `target_row` when `end` belongs to the next
+            // visual row (soft-wrap or full final row without a trailing newline).
+            let end_belongs_to_next_row = (end < self.text.len()
+                && self.text.as_bytes().get(end) != Some(&b'\n'))
+                || (end == self.text.len()
+                    && unicode_width::UnicodeWidthStr::width(row_slice) >= width
+                    && !self.text.ends_with('\n'));
+            let mut col = 0usize;
+            let mut offset = 0usize;
+            if target_col > 0 {
+                for (g_idx, g) in row_slice.grapheme_indices(true) {
+                    let g_width = unicode_width::UnicodeWidthStr::width(g);
+                    if col + g_width > target_col {
+                        break;
+                    }
+                    if end_belongs_to_next_row && g_idx + g.len() == row_slice.len() {
+                        offset = g_idx;
+                        break;
+                    }
+                    offset = g_idx + g.len();
+                    col += g_width;
+                    if col >= target_col {
+                        break;
                     }
                 }
-                self.cursor = start + offset;
-                return;
             }
+            self.cursor = start + offset;
+            return;
         }
         self.cursor = self.text.len();
     }
@@ -2692,26 +2762,31 @@ impl TuiState {
                 Span::styled(placeholder, Style::default().fg(p.muted)),
             ]));
         } else {
-            // Stream only the visible slice range without materializing all wrapped rows.
+            // Slice only the visible rows from the cached wrapped row ranges.
             let mut rendered_count = 0usize;
-            for (index, content) in composer_visual_row_slices(self.composer.text(), text_width)
-                .enumerate()
-                .skip(first_visible)
-                .take(visible_rows)
-            {
-                let prefix = if index == 0 { "› " } else { "  " };
-                lines.push(Line::from(vec![
-                    Span::raw(margin.clone()),
-                    Span::styled(
-                        prefix,
-                        Style::default()
-                            .fg(prompt_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(content.to_owned(), Style::default().fg(p.text)),
-                ]));
-                rendered_count += 1;
-            }
+            let text = self.composer.text();
+            self.composer.with_layout(text_width, |layout| {
+                for (index, &(start, end)) in layout
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .skip(first_visible)
+                    .take(visible_rows)
+                {
+                    let prefix = if index == 0 { "› " } else { "  " };
+                    lines.push(Line::from(vec![
+                        Span::raw(margin.clone()),
+                        Span::styled(
+                            prefix,
+                            Style::default()
+                                .fg(prompt_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(text[start..end].to_owned(), Style::default().fg(p.text)),
+                    ]));
+                    rendered_count += 1;
+                }
+            });
             // The row a cursor occupies just past a full visual row carries no text of its own,
             // but rendering it keeps the caret inside the block.
             let cursor_offset = cursor_row.saturating_sub(first_visible);
@@ -6576,6 +6651,12 @@ mod tests {
         c.move_up_or_history_at(width);
         assert_eq!(c.history_idx, None, "Up from wrapped row > 0 must not enter history");
         assert_eq!(c.visual_cursor(width).0, 2);
+        // Down from row 2 returns to the trailing insertion row (3, 0) instead of entering history.
+        c.move_down_or_history_at(width);
+        assert_eq!(c.history_idx, None, "Down must return to the trailing caret row");
+        assert_eq!(c.visual_cursor(width), (3, 0));
+        c.move_up_or_history_at(width);
+        assert_eq!(c.visual_cursor(width).0, 2);
         c.move_up_or_history_at(width);
         assert_eq!(c.history_idx, None);
         assert_eq!(c.visual_cursor(width).0, 1);
@@ -8384,6 +8465,7 @@ mod tests {
             title: "Past work".into(),
             transcript_fallback: messages,
             checkpoints: Vec::new(),
+            pending_rewind: None,
         }
     }
 

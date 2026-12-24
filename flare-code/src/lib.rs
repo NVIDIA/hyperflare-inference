@@ -1341,7 +1341,8 @@ impl AgentSession {
                         (record, rev, tokens, false)
                     }
                     ResumeAttach::Deferred => {
-                        let (record, rev) = store.load_session_with_revision(resume_id)?;
+                        let (mut record, mut rev) = store.load_session_with_revision(resume_id)?;
+                        Self::recover_pending_rewind(&store, &config.repo_root, &mut record, &mut rev)?;
                         (record, rev, 0, true)
                     }
                 }
@@ -1475,6 +1476,14 @@ impl AgentSession {
         config: &HarnessConfig,
         capabilities: &CapabilitiesResponse,
     ) -> String {
+        Self::main_system_prompt_text_for_git_tree(config, capabilities, None)
+    }
+
+    fn main_system_prompt_text_for_git_tree(
+        config: &HarnessConfig,
+        capabilities: &CapabilitiesResponse,
+        target_git_tree_oid: Option<&str>,
+    ) -> String {
         let base = match config
             .system_prompt
             .as_deref()
@@ -1486,7 +1495,7 @@ impl AgentSession {
         if !config.load_agents_md {
             return base;
         }
-        agents_md::compose_system_prompt(&base, &config.repo_root)
+        agents_md::compose_system_prompt_for_git_tree(&base, &config.repo_root, target_git_tree_oid)
     }
 
     fn session_tools(capabilities: &CapabilitiesResponse) -> Vec<ToolDefinition> {
@@ -1504,6 +1513,13 @@ impl AgentSession {
         capabilities: &CapabilitiesResponse,
     ) -> String {
         let system_prompt = Self::main_system_prompt_text(config, capabilities);
+        Self::prefix_fingerprint_with_prompt(&system_prompt, capabilities)
+    }
+
+    fn prefix_fingerprint_with_prompt(
+        system_prompt: &str,
+        capabilities: &CapabilitiesResponse,
+    ) -> String {
         let tools = Self::session_tools(capabilities);
         let mut hasher = Sha256::new();
         hasher.update((system_prompt.len() as u64).to_le_bytes());
@@ -1562,8 +1578,31 @@ impl AgentSession {
             title: String::new(),
             checkpoints: Vec::new(),
             transcript_fallback: Vec::new(),
+            pending_rewind: None,
         };
         Ok((record, created.consumed_tokens))
+    }
+
+    fn is_compacted_transcript(messages: &[StoredMessage]) -> bool {
+        messages
+            .first()
+            .is_some_and(|m| m.role == "user" && m.text.starts_with("Compacted session context:\n"))
+    }
+
+    fn recover_pending_rewind(
+        store: &SessionStore,
+        repo_root: &Path,
+        record: &mut SessionRecord,
+        revision: &mut Option<SessionRevision>,
+    ) -> Result<(), HarnessError> {
+        let Some(pending) = record.pending_rewind.clone() else {
+            return Ok(());
+        };
+        restore_git_tree_oid(repo_root, &pending.git_tree_oid)?;
+        record.pending_rewind = None;
+        let (_, rev) = store.commit_staged_rewind(record, Some(pending.previous_log_generation))?;
+        *revision = Some(rev);
+        Ok(())
     }
 
     async fn load_or_rebuild_session(
@@ -1574,6 +1613,7 @@ impl AgentSession {
         session_id: &str,
     ) -> Result<(SessionRecord, Option<SessionRevision>, u64), HarnessError> {
         let (mut record, mut revision) = store.load_session_with_revision(session_id)?;
+        Self::recover_pending_rewind(store, &config.repo_root, &mut record, &mut revision)?;
         let tokens = Self::attach_record(
             client,
             capabilities,
@@ -1750,7 +1790,8 @@ impl AgentSession {
     /// Switches this session to a saved session's stored record, leaving its server continuation
     /// for [`AgentSession::attach_continuation`].
     pub async fn resume_local(&mut self, session_id: &str) -> Result<SessionRecord, HarnessError> {
-        let (record, rev) = self.store.load_session_with_revision(session_id)?;
+        let (mut record, mut rev) = self.store.load_session_with_revision(session_id)?;
+        Self::recover_pending_rewind(&self.store, &self.config.repo_root, &mut record, &mut rev)?;
         self.record = record.clone();
         self.persisted_revision = rev;
         self.last_prompt_tokens = 0;
@@ -1773,6 +1814,12 @@ impl AgentSession {
     pub async fn resume(&mut self, session_id: &str) -> Result<SessionRecord, HarnessError> {
         let (mut candidate, mut candidate_rev) =
             self.store.load_session_with_revision(session_id)?;
+        Self::recover_pending_rewind(
+            &self.store,
+            &self.config.repo_root,
+            &mut candidate,
+            &mut candidate_rev,
+        )?;
         let latest_caps = self
             .client
             .get_capabilities()
@@ -1842,8 +1889,27 @@ impl AgentSession {
                 ),
             });
         }
+        // Legacy checkpoints carry no prefix fingerprint; against a compacted transcript whose
+        // prefix starts with the handoff summary, an in-range numeric offset can no longer be
+        // tied to the pre-compaction message layout or git tree.
+        if checkpoint.prefix_fingerprint.is_none()
+            && Self::is_compacted_transcript(&self.record.transcript_fallback)
+        {
+            return Err(HarnessError::Session {
+                code: "CHECKPOINT_UNREPLAYABLE".into(),
+                message: format!(
+                    "legacy checkpoint {} has no prefix fingerprint and cannot be replayed against a compacted transcript",
+                    checkpoint.turn_index
+                ),
+            });
+        }
 
-        let expected_fp = Self::prefix_fingerprint(&self.config, &self.capabilities);
+        let target_prompt = Self::main_system_prompt_text_for_git_tree(
+            &self.config,
+            &self.capabilities,
+            checkpoint.git_tree_oid.as_deref(),
+        );
+        let expected_fp = Self::prefix_fingerprint_with_prompt(&target_prompt, &self.capabilities);
         let prefix_matches =
             checkpoint.prefix_fingerprint.as_deref() == Some(expected_fp.as_str())
                 && self.record.model_id == self.capabilities.model_id;
@@ -1868,11 +1934,20 @@ impl AgentSession {
                     .get_capabilities()
                     .await
                     .unwrap_or_else(|_| self.capabilities.clone());
-                let rebuilt_fp = Self::prefix_fingerprint(&self.config, &latest_caps);
-                let mut messages = vec![text_message(
-                    Role::System,
-                    &Self::main_system_prompt_text(&self.config, &latest_caps),
-                )];
+                let rebuilt_prompt = if latest_caps.supports_vision
+                    == self.capabilities.supports_vision
+                {
+                    target_prompt
+                } else {
+                    Self::main_system_prompt_text_for_git_tree(
+                        &self.config,
+                        &latest_caps,
+                        checkpoint.git_tree_oid.as_deref(),
+                    )
+                };
+                let rebuilt_fp =
+                    Self::prefix_fingerprint_with_prompt(&rebuilt_prompt, &latest_caps);
+                let mut messages = vec![text_message(Role::System, &rebuilt_prompt)];
                 for stored in &self.record.transcript_fallback[..checkpoint.transcript_len] {
                     messages.push(stored_to_proto_message(stored));
                 }
@@ -1904,30 +1979,50 @@ impl AgentSession {
         candidate.model_id = next_model_id;
         candidate.prefix_fingerprint = next_fp;
         candidate.git_tree_oid = checkpoint.git_tree_oid.clone();
+        candidate.pending_rewind = None;
         candidate.updated_unix_ms = now_unix_ms();
 
-        let (_, new_revision) = match self.store.save_session_with_revision(&candidate) {
-            Ok(saved) => saved,
-            Err(err) => {
+        let new_revision = if let Some(oid) = checkpoint.git_tree_oid.as_deref() {
+            let (_, _staged_rev, prev_gen) =
+                match self.store.save_session_staged_rewind(&candidate, oid) {
+                    Ok(saved) => saved,
+                    Err(err) => {
+                        if let Some(cont_id) = newly_created_cont {
+                            let _ = self.client.delete_continuation(cont_id).await;
+                        }
+                        return Err(err.into());
+                    }
+                };
+            if let Err(err) = restore_git_tree_oid(&self.config.repo_root, oid) {
+                match self.store.save_session_with_revision(&self.record) {
+                    Ok((_, restored_rev)) => self.persisted_revision = Some(restored_rev),
+                    Err(_) => self.persisted_revision = None,
+                }
                 if let Some(cont_id) = newly_created_cont {
                     let _ = self.client.delete_continuation(cont_id).await;
                 }
                 return Err(err.into());
             }
+            match self.store.commit_staged_rewind(&candidate, prev_gen) {
+                Ok((_, rev)) => rev,
+                Err(err) => {
+                    if let Some(cont_id) = newly_created_cont {
+                        let _ = self.client.delete_continuation(cont_id).await;
+                    }
+                    return Err(err.into());
+                }
+            }
+        } else {
+            match self.store.save_session_with_revision(&candidate) {
+                Ok((_, rev)) => rev,
+                Err(err) => {
+                    if let Some(cont_id) = newly_created_cont {
+                        let _ = self.client.delete_continuation(cont_id).await;
+                    }
+                    return Err(err.into());
+                }
+            }
         };
-
-        if let Some(oid) = checkpoint.git_tree_oid.as_deref()
-            && let Err(err) = restore_git_tree_oid(&self.config.repo_root, oid)
-        {
-            match self.store.save_session_with_revision(&self.record) {
-                Ok((_, restored_rev)) => self.persisted_revision = Some(restored_rev),
-                Err(_) => self.persisted_revision = None,
-            }
-            if let Some(cont_id) = newly_created_cont {
-                let _ = self.client.delete_continuation(cont_id).await;
-            }
-            return Err(err.into());
-        }
 
         self.capabilities = next_caps;
         self.record = candidate;
@@ -1963,6 +2058,7 @@ impl AgentSession {
             title,
             checkpoints: self.record.checkpoints.clone(),
             transcript_fallback: self.record.transcript_fallback.clone(),
+            pending_rewind: None,
         };
         self.store.save_session(&forked)?;
         Ok(forked)

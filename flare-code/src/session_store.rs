@@ -94,6 +94,15 @@ pub struct StoredMessage {
     pub image_urls: Vec<String>,
 }
 
+/// Recoverable intent recorded when a rewind publishes a shortened session before finishing the
+/// matching git working-tree restore. The previous transcript log generation remains on disk until
+/// the restore completes and the final manifest clears this field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRewind {
+    pub git_tree_oid: String,
+    pub previous_log_generation: u64,
+}
+
 /// Persistent client session record stored outside the workspace under XDG data storage.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -114,6 +123,8 @@ pub struct SessionRecord {
     pub transcript_fallback: Vec<StoredMessage>,
     #[serde(default)]
     pub checkpoints: Vec<TurnCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rewind: Option<PendingRewind>,
 }
 
 impl SessionRecord {
@@ -179,6 +190,9 @@ struct SessionManifest {
     title: String,
     /// User messages in the fallback transcript.
     user_turns: usize,
+    /// Recoverable rewind intent when a git restore has not yet finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_rewind: Option<PendingRewind>,
     /// Revision, active generation, counts, and committed log byte length.
     #[serde(flatten)]
     rev: SessionRevision,
@@ -217,6 +231,7 @@ impl SessionManifest {
             updated_unix_ms: record.updated_unix_ms,
             title: record.title.clone(),
             user_turns,
+            pending_rewind: record.pending_rewind.clone(),
             rev: SessionRevision {
                 revision,
                 log_generation,
@@ -270,6 +285,7 @@ impl SessionManifest {
             title: self.title,
             transcript_fallback,
             checkpoints,
+            pending_rewind: self.pending_rewind,
         }
     }
 }
@@ -976,12 +992,77 @@ impl SessionStore {
         &self,
         record: &SessionRecord,
     ) -> Result<(PathBuf, SessionRevision), StoreError> {
-        self.save_locked(
+        let (path, revision) = self.save_locked(
             record,
             None,
             #[cfg(test)]
             None,
-        )
+        )?;
+        Ok((path, revision))
+    }
+
+    /// Writes `record` to a new log generation and commits the manifest with a `pending_rewind`
+    /// intent while retaining the previous generation log on disk.
+    ///
+    /// Call [`SessionStore::commit_staged_rewind`] after `restore_git_tree_oid` succeeds to clear
+    /// `pending_rewind` and remove the previous generation log. If the process exits between these
+    /// two steps, reopening observes `pending_rewind` and can finish restoring the working tree.
+    pub fn save_session_staged_rewind(
+        &self,
+        record: &SessionRecord,
+        target_git_tree_oid: &str,
+    ) -> Result<(PathBuf, SessionRevision, Option<u64>), StoreError> {
+        let manifest_path = self.record_path(&record.session_id)?;
+        let lock_path = self.lock_path(&record.session_id)?;
+        fs::create_dir_all(&self.repo_dir).map_err(|source| StoreError::Io {
+            path: self.repo_dir.clone(),
+            source,
+        })?;
+        let _lock = SessionFileLock::acquire(&lock_path)?;
+
+        let current = self.read_current_manifest(&manifest_path, &record.session_id)?;
+        let next_revision = current
+            .as_ref()
+            .map_or(1, |m| m.rev.revision.saturating_add(1));
+        let prev_gen = current.as_ref().map(|m| m.rev.log_generation);
+        let new_gen = prev_gen.map_or(1, |g| g.saturating_add(1));
+        let (new_path, bytes) =
+            self.write_generation_log(&record.session_id, new_gen, record)?;
+
+        let mut staged = record.clone();
+        staged.pending_rewind = prev_gen.map(|previous_log_generation| PendingRewind {
+            git_tree_oid: target_git_tree_oid.to_owned(),
+            previous_log_generation,
+        });
+        let manifest = SessionManifest::from_record(&staged, next_revision, new_gen, bytes);
+        if let Err(err) = self.write_manifest(&manifest_path, &manifest) {
+            Self::rollback_pending_write(Some(&new_path), None);
+            return Err(err);
+        }
+        Ok((manifest_path, manifest.revision_token(), prev_gen))
+    }
+
+    /// Clears `pending_rewind` after a staged git restore completes and removes the retained
+    /// previous generation log best-effort.
+    pub fn commit_staged_rewind(
+        &self,
+        record: &SessionRecord,
+        previous_log_generation: Option<u64>,
+    ) -> Result<(PathBuf, SessionRevision), StoreError> {
+        let mut finalized = record.clone();
+        finalized.pending_rewind = None;
+        let saved = self.save_locked(
+            &finalized,
+            None,
+            #[cfg(test)]
+            None,
+        )?;
+        if let Some(old_gen) = previous_log_generation
+            && let Ok(old_path) = self.log_path(&record.session_id, old_gen)
+        {
+            let _ = fs::remove_file(old_path);
+        }
+        Ok(saved)
     }
 
     /// Appends only entries at or after `(message_base, checkpoint_base)` when the on-disk manifest
@@ -1314,7 +1395,9 @@ fn is_read_only_store_error(err: &StoreError) -> bool {
         StoreError::Io { source, .. }
             if matches!(
                 source.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+                    | std::io::ErrorKind::Unsupported
             )
     )
 }
@@ -1637,6 +1720,7 @@ mod tests {
                 transcript_len: 0,
                 prefix_fingerprint: None,
             }],
+            pending_rewind: None,
         };
         let second = SessionRecord {
             session_id: "sess-2".into(),
@@ -1649,6 +1733,7 @@ mod tests {
             title: "Second task".into(),
             transcript_fallback: Vec::new(),
             checkpoints: Vec::new(),
+            pending_rewind: None,
         };
 
         store.save_session(&first).unwrap();
@@ -1693,6 +1778,7 @@ mod tests {
             title: title.into(),
             transcript_fallback: vec![message("user", "hi"), message("assistant", "hello")],
             checkpoints: Vec::new(),
+            pending_rewind: None,
         }
     }
 

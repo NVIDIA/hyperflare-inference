@@ -1326,6 +1326,18 @@ struct PtyRunOutput {
     spill_log_path: Option<String>,
 }
 
+fn is_overlay_whiteout_metadata(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::workspace::is_overlay_whiteout_meta(meta)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 fn is_overlay_whiteout_file(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1517,7 +1529,7 @@ fn resolve_overlay_read_path_canonical_inner(
         let upper_cur = canonical_upper.join(&current_rel).join(&comp);
         match fs::symlink_metadata(&upper_cur) {
             Ok(meta) => {
-                if is_overlay_whiteout_file(&upper_cur) {
+                if is_overlay_whiteout_metadata(&meta) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         "file deleted in worker workspace",
@@ -2300,25 +2312,6 @@ fn grep_display_path(rel: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
-/// Root ignore files of the repository, applied to candidate paths that the ignore-aware walk of
-/// the lower layer cannot see (files that exist only in an `overlayfs` upper directory).
-fn repo_root_ignore(repo_root: &Path) -> ignore::gitignore::Gitignore {
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(repo_root);
-    for name in [".gitignore", ".ignore"] {
-        let path = repo_root.join(name);
-        if path.is_file() {
-            let _ = builder.add(path);
-        }
-    }
-    let exclude = repo_root.join(".git").join("info").join("exclude");
-    if exclude.is_file() {
-        let _ = builder.add(exclude);
-    }
-    builder
-        .build()
-        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
-}
-
 /// Builds the `glob` parameter's include/exclude filter rooted at `root`, or `None` when the
 /// call specified no globs.
 fn grep_overrides(
@@ -2372,24 +2365,60 @@ fn glob_allows_file(overrides: Option<&ignore::overrides::Override>, repo_rel: &
     }
 }
 
+/// Reader wrapper that polls `GrepCancel` before each underlying read so long scans with no
+/// matching lines stop promptly after cancellation.
+struct CancellableReader<'a, R> {
+    inner: R,
+    cancel: &'a GrepCancel,
+}
+
+impl<R: std::io::Read> std::io::Read for CancellableReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "grep search cancelled",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// Streams repository-relative paths of the files under `root` that the ignore files,
 /// hidden-file rules, Git metadata restriction, and repository-relative `overrides` leave visible.
+/// When `overlay_ignore` is supplied, ignore files are loaded from the visible merged overlay view
+/// (upper file overriding or deleting the lower file) rather than from the physical lower tree.
 fn build_grep_lower_walker(
     root: &Path,
+    ignore_base: &Path,
     rel_base: &Path,
     overrides: Option<ignore::overrides::Override>,
+    overlay_ignore: Option<(&Path, &Path)>,
 ) -> impl Iterator<Item = PathBuf> {
     let filter_root = root.to_path_buf();
+    let filter_ignore_base = ignore_base.to_path_buf();
     let filter_base = rel_base.to_path_buf();
     let filter_overrides = overrides.clone();
     let mut builder = ignore::WalkBuilder::new(root);
+    let overlay_ctx = overlay_ignore.map(|(repo_root, upper_repo_root)| {
+        let (global_ignore, _) = ignore::gitignore::Gitignore::global();
+        let root_ignore = effective_root_ignore(repo_root, upper_repo_root);
+        (
+            repo_root.to_path_buf(),
+            upper_repo_root.to_path_buf(),
+            global_ignore,
+            root_ignore,
+            std::sync::Mutex::new(std::collections::HashMap::new()),
+        )
+    });
+    let use_physical_ignore = overlay_ctx.is_none();
     builder
         .hidden(true)
-        .parents(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .ignore(true)
+        .parents(use_physical_ignore)
+        .git_ignore(use_physical_ignore)
+        .git_global(use_physical_ignore)
+        .git_exclude(use_physical_ignore)
+        .ignore(use_physical_ignore)
         .follow_links(false)
         .sort_by_file_path(|a, b| a.cmp(b))
         .threads(1)
@@ -2401,7 +2430,8 @@ fn build_grep_lower_walker(
                 return true;
             }
             let repo_rel = filter_base.join(rel);
-            if path_has_git_segment(&repo_rel) {
+            let ignore_rel = filter_ignore_base.join(rel);
+            if path_has_git_segment(&repo_rel) || path_has_git_segment(&ignore_rel) {
                 return false;
             }
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
@@ -2410,6 +2440,20 @@ fn build_grep_lower_walker(
                 && matches!(ov.matched(&repo_rel, true), ignore::Match::Ignore(_))
             {
                 return false;
+            }
+            if let Some((repo_root, upper_repo_root, global_ignore, root_ignore, dir_cache)) =
+                overlay_ctx.as_ref()
+            {
+                let mut cache = dir_cache.lock().unwrap();
+                return !is_ignored_in_overlay_repo(
+                    repo_root,
+                    upper_repo_root,
+                    global_ignore,
+                    root_ignore,
+                    &mut cache,
+                    &ignore_rel,
+                    is_dir,
+                );
             }
             true
         });
@@ -2432,13 +2476,67 @@ fn build_grep_lower_walker(
     })
 }
 
-/// Ignore files loaded from a single directory in the lower or upper repository layer.
-fn dir_ignore_rules(dir: &Path) -> ignore::gitignore::Gitignore {
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+fn add_ignore_file_lines(builder: &mut ignore::gitignore::GitignoreBuilder, path: &Path) {
+    if let Ok(contents) = fs::read_to_string(path) {
+        for line in contents.lines() {
+            let _ = builder.add_line(None, line);
+        }
+    }
+}
+
+/// Loads the visible `.gitignore` and `.ignore` rules for `dir`, consulting the overlay upper
+/// directory first so upper replacements and whiteouts take precedence over lower ignore files.
+fn effective_dir_ignore_rules(lower_dir: &Path, upper_dir: &Path) -> ignore::gitignore::Gitignore {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(lower_dir);
+    let opaque_upper = is_overlay_opaque_directory(upper_dir);
     for name in [".gitignore", ".ignore"] {
-        let path = dir.join(name);
-        if path.is_file() {
-            let _ = builder.add(path);
+        let upper_file = upper_dir.join(name);
+        match fs::symlink_metadata(&upper_file) {
+            Ok(meta) => {
+                if !is_overlay_whiteout_metadata(&meta) && meta.is_file() {
+                    add_ignore_file_lines(&mut builder, &upper_file);
+                }
+            }
+            Err(_) => {
+                if !opaque_upper {
+                    let lower_file = lower_dir.join(name);
+                    if lower_file.is_file() {
+                        add_ignore_file_lines(&mut builder, &lower_file);
+                    }
+                }
+            }
+        }
+    }
+    builder
+        .build()
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+}
+
+/// Loads the visible root ignore rules (`.git/info/exclude`, plus effective `.gitignore` and
+/// `.ignore`) for an overlay-mounted repository.
+fn effective_root_ignore(repo_root: &Path, upper_repo_root: &Path) -> ignore::gitignore::Gitignore {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(repo_root);
+    let exclude = repo_root.join(".git").join("info").join("exclude");
+    if exclude.is_file() {
+        add_ignore_file_lines(&mut builder, &exclude);
+    }
+    let opaque_upper = is_overlay_opaque_directory(upper_repo_root);
+    for name in [".gitignore", ".ignore"] {
+        let upper_file = upper_repo_root.join(name);
+        match fs::symlink_metadata(&upper_file) {
+            Ok(meta) => {
+                if !is_overlay_whiteout_metadata(&meta) && meta.is_file() {
+                    add_ignore_file_lines(&mut builder, &upper_file);
+                }
+            }
+            Err(_) => {
+                if !opaque_upper {
+                    let lower_file = repo_root.join(name);
+                    if lower_file.is_file() {
+                        add_ignore_file_lines(&mut builder, &lower_file);
+                    }
+                }
+            }
         }
     }
     builder
@@ -2447,16 +2545,15 @@ fn dir_ignore_rules(dir: &Path) -> ignore::gitignore::Gitignore {
 }
 
 /// Evaluates whether `repo_rel` is ignored by the global gitignore (`core.excludesFile`), the
-/// lower repository's root ignore files, nested `.gitignore`/`.ignore` files in ancestor
-/// directories, or matching upper-layer ignore files.
+/// visible root ignore files, or the visible nested `.gitignore`/`.ignore` files in ancestor
+/// directories of the merged overlay view.
 #[allow(clippy::too_many_arguments)]
 fn is_ignored_in_overlay_repo(
     repo_root: &Path,
     upper_repo_root: &Path,
     global_ignore: &ignore::gitignore::Gitignore,
     root_ignore: &ignore::gitignore::Gitignore,
-    upper_root_ignore: &ignore::gitignore::Gitignore,
-    dir_cache: &mut std::collections::HashMap<PathBuf, (ignore::gitignore::Gitignore, ignore::gitignore::Gitignore)>,
+    dir_cache: &mut std::collections::HashMap<PathBuf, ignore::gitignore::Gitignore>,
     repo_rel: &Path,
     is_dir: bool,
 ) -> bool {
@@ -2469,11 +2566,6 @@ fn is_ignored_in_overlay_repo(
         ignore::Match::Whitelist(_) => ignored = false,
         ignore::Match::None => {}
     }
-    match upper_root_ignore.matched_path_or_any_parents(repo_rel, is_dir) {
-        ignore::Match::Ignore(_) => ignored = true,
-        ignore::Match::Whitelist(_) => ignored = false,
-        ignore::Match::None => {}
-    }
     let mut cur_rel = PathBuf::new();
     let mut components = repo_rel.components().peekable();
     while let Some(comp) = components.next() {
@@ -2482,30 +2574,28 @@ fn is_ignored_in_overlay_repo(
         }
         cur_rel.push(comp);
         if !dir_cache.contains_key(&cur_rel) {
-            let rules = (
-                dir_ignore_rules(&repo_root.join(&cur_rel)),
-                dir_ignore_rules(&upper_repo_root.join(&cur_rel)),
+            let rules = effective_dir_ignore_rules(
+                &repo_root.join(&cur_rel),
+                &upper_repo_root.join(&cur_rel),
             );
             dir_cache.insert(cur_rel.clone(), rules);
         }
-        let Some((lower_dir_ignore, upper_dir_ignore)) = dir_cache.get(&cur_rel) else {
+        let Some(dir_ignore) = dir_cache.get(&cur_rel) else {
             unreachable!();
         };
         let sub_rel = repo_rel.strip_prefix(&cur_rel).unwrap_or(repo_rel);
-        for rules in [lower_dir_ignore, upper_dir_ignore] {
-            match rules.matched_path_or_any_parents(sub_rel, is_dir) {
-                ignore::Match::Ignore(_) => ignored = true,
-                ignore::Match::Whitelist(_) => ignored = false,
-                ignore::Match::None => {}
-            }
+        match dir_ignore.matched_path_or_any_parents(sub_rel, is_dir) {
+            ignore::Match::Ignore(_) => ignored = true,
+            ignore::Match::Whitelist(_) => ignored = false,
+            ignore::Match::None => {}
         }
     }
     ignored
 }
 
 /// Streams repository-relative paths of the files that exist in an `overlayfs` upper directory.
-/// Evaluates both the lower repository's ignore files and any ignore files written inside the
-/// upper overlay layer, and prunes `.git/` independent of glob rules.
+/// Evaluates the visible merged ignore files across both layers and prunes `.git/` independent
+/// of glob rules.
 fn build_grep_upper_walker(
     repo_root: &Path,
     upper_repo_root: &Path,
@@ -2515,8 +2605,7 @@ fn build_grep_upper_walker(
     overrides: Option<ignore::overrides::Override>,
 ) -> impl Iterator<Item = PathBuf> {
     let (global_ignore, _) = ignore::gitignore::Gitignore::global();
-    let root_ignore = repo_root_ignore(repo_root);
-    let upper_root_ignore = dir_ignore_rules(upper_repo_root);
+    let root_ignore = effective_root_ignore(repo_root, upper_repo_root);
     let filter_repo_root = repo_root.to_path_buf();
     let filter_upper_repo_root = upper_repo_root.to_path_buf();
     let filter_root = upper_root.to_path_buf();
@@ -2560,7 +2649,6 @@ fn build_grep_upper_walker(
                 &filter_upper_repo_root,
                 &global_ignore,
                 &root_ignore,
-                &upper_root_ignore,
                 &mut cache,
                 &ignore_rel,
                 is_dir,
@@ -2708,24 +2796,9 @@ fn run_grep_with_cancel(
 
     let raw_path = path.map(str::trim).filter(|p| !p.is_empty()).unwrap_or(".");
     let target = Path::new(raw_path);
-    let (canon_root, resolved) = resolve_target_path(repo_root, target)
-        .map_err(|err| format!("failed to resolve {raw_path}: {err}"))?;
-    if !is_within_repo(repo_root, target).unwrap_or(false) {
-        return Err(format!(
-            "path {raw_path:?} is outside the repository workspace or inside .git/; grep searches only repository files"
-        ));
-    }
-    let rel_root = resolved
-        .strip_prefix(&canon_root)
-        .map_err(|_| format!("path {raw_path:?} is outside the repository workspace"))?
-        .to_path_buf();
-
-    // Compile and validate globs against the canonical repository root once so direct-file,
-    // lower-layer, and upper-layer searches all evaluate the same repository-relative patterns.
-    let overrides = grep_overrides(&canon_root, globs)?;
-
     let active_overlay = overlay.filter(|ov| !ov.read_only);
-    let lower_path = canon_root.join(&rel_root);
+    let canon_root = fs::canonicalize(repo_root)
+        .map_err(|err| format!("failed to resolve repository root: {err}"))?;
     let canon_upper_root = active_overlay.and_then(|ov| fs::canonicalize(&ov.upper_dir).ok());
     let upper_for_resolve = canon_upper_root
         .as_deref()
@@ -2733,29 +2806,102 @@ fn run_grep_with_cancel(
     let root_is_opaque = upper_for_resolve.is_some_and(is_overlay_opaque_directory);
 
     let mut resolved_overlay: Option<ResolvedOverlayRead> = None;
-    if !rel_root.as_os_str().is_empty()
-        && let Some(upper_dir) = upper_for_resolve
-    {
-        match resolve_overlay_read_path_canonical_inner(
-            &canon_root,
-            upper_dir,
-            &rel_root,
-            root_is_opaque,
-            false,
-        ) {
-            Ok(resolved_info) => {
-                resolved_overlay = Some(resolved_info);
-            }
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::NotFound {
+    let rel_root = if let Some(upper_dir) = upper_for_resolve {
+        // Preserve the requested repository-relative path before overlay lookup so a lower symlink
+        // replaced by a regular upper file resolves to the upper file rather than the symlink's
+        // lower target.
+        let lexical_target = if target.is_absolute() {
+            target
+                .strip_prefix(&canon_root)
+                .or_else(|_| target.strip_prefix(repo_root))
+                .map_err(|_| {
+                    format!(
+                        "path {raw_path:?} is outside the repository workspace or inside .git/; grep searches only repository files"
+                    )
+                })?
+                .to_path_buf()
+        } else {
+            target.to_path_buf()
+        };
+        let mut normalized = PathBuf::new();
+        for comp in lexical_target.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => normalized.push(seg),
+                std::path::Component::ParentDir => {
+                    if !normalized.pop() {
+                        return Err(format!(
+                            "path {raw_path:?} is outside the repository workspace or inside .git/; grep searches only repository files"
+                        ));
+                    }
+                }
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
                     return Err(format!(
-                        "path {raw_path:?} does not exist inside the repository workspace"
+                        "path {raw_path:?} is outside the repository workspace or inside .git/; grep searches only repository files"
                     ));
                 }
-                return Err(format!("path {raw_path:?} cannot be searched: {err}"));
             }
         }
-    }
+        if path_has_git_segment(&normalized) {
+            return Err(format!(
+                "path {raw_path:?} is outside the repository workspace or inside .git/; grep searches only repository files"
+            ));
+        }
+        if !normalized.as_os_str().is_empty() {
+            match resolve_overlay_read_path_canonical_inner(
+                &canon_root,
+                upper_dir,
+                &normalized,
+                root_is_opaque,
+                false,
+            ) {
+                Ok(resolved_info) => {
+                    let canon_info = fs::canonicalize(&resolved_info.path)
+                        .unwrap_or_else(|_| resolved_info.path.clone());
+                    let within_lower = canon_info
+                        .strip_prefix(&canon_root)
+                        .is_ok_and(|sub| !path_has_git_segment(sub));
+                    let within_upper = canon_upper_root.as_deref().is_some_and(|upper_root| {
+                        canon_info
+                            .strip_prefix(upper_root)
+                            .is_ok_and(|sub| !path_has_git_segment(sub))
+                    });
+                    if !within_lower && !within_upper {
+                        return Err(format!(
+                            "path {raw_path:?} is outside the repository workspace or inside .git/; grep searches only repository files"
+                        ));
+                    }
+                    resolved_overlay = Some(resolved_info);
+                }
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        return Err(format!(
+                            "path {raw_path:?} does not exist inside the repository workspace"
+                        ));
+                    }
+                    return Err(format!("path {raw_path:?} cannot be searched: {err}"));
+                }
+            }
+        }
+        normalized
+    } else {
+        let (_, resolved) = resolve_target_path(repo_root, target)
+            .map_err(|err| format!("failed to resolve {raw_path}: {err}"))?;
+        if !is_within_repo(repo_root, target).unwrap_or(false) {
+            return Err(format!(
+                "path {raw_path:?} is outside the repository workspace or inside .git/; grep searches only repository files"
+            ));
+        }
+        resolved
+            .strip_prefix(&canon_root)
+            .map_err(|_| format!("path {raw_path:?} is outside the repository workspace"))?
+            .to_path_buf()
+    };
+
+    // Compile and validate globs against the canonical repository root once so direct-file,
+    // lower-layer, and upper-layer searches all evaluate the same repository-relative patterns.
+    let overrides = grep_overrides(&canon_root, globs)?;
+    let lower_path = canon_root.join(&rel_root);
 
     // Reserve space for the truncation footer once so the complete result stays within
     // GREP_MAX_OUTPUT_BYTES without reallocating footer strings on every match.
@@ -2779,31 +2925,39 @@ fn run_grep_with_cancel(
     let search_one = |rel: &Path,
                       lower_is_canonical_no_symlinks: bool,
                       accumulator: &mut GrepAccumulator,
-                      searcher: &mut grep_searcher::Searcher| {
-        if accumulator.stop || cancel.is_cancelled() || path_has_git_segment(rel) {
-            return;
+                      searcher: &mut grep_searcher::Searcher|
+     -> Result<(), String> {
+        if accumulator.stop || path_has_git_segment(rel) {
+            return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err("grep search cancelled".into());
         }
         // A path the overlay deleted resolves to nothing, and an unreadable file or directory is
-        // skipped: one bad entry does not fail the search.
+        // skipped during walks: one bad entry does not fail the search. Direct-file callers surface
+        // the returned error.
         let (read_path, followed_symlink) = match upper_for_resolve {
-            Some(upper_dir) => {
-                let Ok(info) = resolve_overlay_read_path_canonical_inner(
-                    &canon_root,
-                    upper_dir,
-                    rel,
-                    root_is_opaque,
-                    lower_is_canonical_no_symlinks,
-                ) else {
-                    return;
-                };
-                (info.path, info.followed_symlink)
-            }
+            Some(upper_dir) => match resolve_overlay_read_path_canonical_inner(
+                &canon_root,
+                upper_dir,
+                rel,
+                root_is_opaque,
+                lower_is_canonical_no_symlinks,
+            ) {
+                Ok(info) => (info.path, info.followed_symlink),
+                Err(err) => {
+                    return Err(format!(
+                        "failed to resolve {}: {err}",
+                        grep_display_path(rel)
+                    ));
+                }
+            },
             None => (canon_root.join(rel), false),
         };
         let canon_read = if followed_symlink {
-            let Ok(canon) = fs::canonicalize(&read_path) else {
-                return;
-            };
+            let canon = fs::canonicalize(&read_path).map_err(|err| {
+                format!("failed to read {}: {err}", grep_display_path(rel))
+            })?;
             // Enforce containment and the .git metadata boundary on the resolved candidate path
             // whenever a symlink was followed during resolution.
             let within_lower = canon
@@ -2815,22 +2969,39 @@ fn run_grep_with_cancel(
                     .is_ok_and(|sub| !path_has_git_segment(sub))
             });
             if !within_lower && !within_upper {
-                return;
+                return Err(format!(
+                    "path {:?} resolves outside the repository workspace",
+                    grep_display_path(rel)
+                ));
             }
             canon
         } else {
             read_path
         };
         if !canon_read.is_file() {
-            return;
+            return Ok(());
         }
+        let file = fs::File::open(&canon_read)
+            .map_err(|err| format!("failed to read {}: {err}", grep_display_path(rel)))?;
         let sink = GrepSink {
             accumulator,
             cancel,
             display_path: grep_display_path(rel),
             counted_file: false,
         };
-        let _ = searcher.search_path(&matcher, &canon_read, sink);
+        match searcher.search_reader(&matcher, CancellableReader { inner: file, cancel }, sink) {
+            Ok(()) => {
+                if cancel.is_cancelled() {
+                    Err("grep search cancelled".into())
+                } else {
+                    Ok(())
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && cancel.is_cancelled() => {
+                Err("grep search cancelled".into())
+            }
+            Err(err) => Err(format!("failed to read {}: {err}", grep_display_path(rel))),
+        }
     };
 
     let target_is_file = match resolved_overlay.as_ref() {
@@ -2839,7 +3010,7 @@ fn run_grep_with_cancel(
     };
     if target_is_file {
         if glob_allows_file(overrides.as_ref(), &rel_root) {
-            search_one(&rel_root, false, &mut accumulator, &mut searcher);
+            search_one(&rel_root, false, &mut accumulator, &mut searcher)?;
         }
     } else {
         if resolved_overlay
@@ -2883,12 +3054,15 @@ fn run_grep_with_cancel(
             let candidate = upper_repo_root.join(&walk_rel);
             candidate.is_dir().then_some((upper_repo_root, candidate))
         });
-        let mut lower_iter = lower_walk_dir
-            .as_deref()
-            .map(|dir| build_grep_lower_walker(dir, &rel_root, overrides.clone()).peekable());
+        let overlay_ignore =
+            writable_upper_root.map(|upper_repo_root| (canon_root.as_path(), upper_repo_root));
+        let mut lower_iter = lower_walk_dir.as_deref().map(|dir| {
+            build_grep_lower_walker(dir, &walk_rel, &rel_root, overrides.clone(), overlay_ignore)
+                .peekable()
+        });
         let mut upper_iter = upper_walk_dir.as_ref().map(|(upper_repo_root, upper)| {
             build_grep_upper_walker(
-                repo_root,
+                &canon_root,
                 upper_repo_root,
                 upper,
                 &walk_rel,
@@ -2928,7 +3102,11 @@ fn run_grep_with_cancel(
             let Some(rel) = next_rel else {
                 break;
             };
-            search_one(&rel, from_lower_only, &mut accumulator, &mut searcher);
+            if let Err(err) = search_one(&rel, from_lower_only, &mut accumulator, &mut searcher)
+                && cancel.is_cancelled()
+            {
+                return Err(err);
+            }
         }
     }
     if cancel.is_cancelled() {
@@ -4043,7 +4221,6 @@ mod tests {
         global_builder.add_line(None, "*.log").unwrap();
         let global_ignore = global_builder.build().unwrap();
         let root_ignore = ignore::gitignore::Gitignore::empty();
-        let upper_root_ignore = ignore::gitignore::Gitignore::empty();
         let mut cache = std::collections::HashMap::new();
 
         assert!(is_ignored_in_overlay_repo(
@@ -4051,7 +4228,6 @@ mod tests {
             upper.path(),
             &global_ignore,
             &root_ignore,
-            &upper_root_ignore,
             &mut cache,
             Path::new("src/debug.log"),
             false,
@@ -4061,11 +4237,164 @@ mod tests {
             upper.path(),
             &global_ignore,
             &root_ignore,
-            &upper_root_ignore,
             &mut cache,
             Path::new("src/keep.rs"),
             false,
         ));
+    }
+
+    #[tokio::test]
+    async fn grep_honors_upper_ignore_rules_for_lower_files() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::write(repo.path().join("masked.rs"), "needle hidden\n").unwrap();
+        fs::write(repo.path().join("revealed.rs"), "needle visible\n").unwrap();
+        fs::write(repo.path().join(".ignore"), "revealed.rs\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(&upper_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        // Replacing `.ignore` in the upper layer hides `masked.rs` and un-hides `revealed.rs`.
+        fs::write(upper_dir.join(".ignore"), "masked.rs\n").unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+        let found = exec.grep("needle", None, None, None, None).await;
+        assert!(!found.is_error, "{}", found.content);
+        assert!(
+            found.content.contains("revealed.rs:1:needle visible"),
+            "expected upper .ignore override to reveal lower file: {}",
+            found.content
+        );
+        assert!(
+            !found.content.contains("masked.rs"),
+            "expected upper .ignore rule to hide lower file: {}",
+            found.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_explicit_path_resolves_overlay_before_lower_symlink() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::write(repo.path().join("original.txt"), "needle from lower target\n").unwrap();
+        std::os::unix::fs::symlink(
+            repo.path().join("original.txt"),
+            repo.path().join("alias.txt"),
+        )
+        .unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(&upper_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        fs::write(upper_dir.join("alias.txt"), "needle from upper file\n").unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+        let found = exec.grep("needle", Some("alias.txt"), None, None, None).await;
+        assert!(!found.is_error, "{}", found.content);
+        assert!(
+            found.content.contains("alias.txt:1:needle from upper file"),
+            "expected upper regular file to shadow lower symlink: {}",
+            found.content
+        );
+        assert!(
+            !found.content.contains("lower target"),
+            "must not follow lower symlink shadowed by upper file: {}",
+            found.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_surfaces_read_error_for_explicit_file() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores mode 000 read checks, so skip when running as euid 0.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let repo = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let unreadable = repo.path().join("secret.txt");
+        fs::write(&unreadable, "needle\n").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let mut exec = ToolExecutor::new(repo.path().to_path_buf(), logs.path().to_path_buf());
+        let res = exec.grep("needle", Some("secret.txt"), None, None, None).await;
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+        assert!(
+            res.is_error,
+            "expected read error for unreadable direct file, got: {}",
+            res.content
+        );
+    }
+
+    #[test]
+    fn cancellable_reader_stops_unmatched_scan_after_start() {
+        use std::io::Read;
+        struct DelayedCancelReader {
+            reads: usize,
+            cancel_tx: tokio::sync::watch::Sender<bool>,
+        }
+        impl Read for DelayedCancelReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 2 {
+                    let _ = self.cancel_tx.send(true);
+                }
+                let fill = b"no matching content here\n".repeat(64);
+                let n = fill.len().min(buf.len());
+                buf[..n].copy_from_slice(&fill[..n]);
+                Ok(n)
+            }
+        }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let cancel = GrepCancel {
+            cancel_rx: Some(rx),
+            worker_terminate: None,
+        };
+        let mut reader = CancellableReader {
+            inner: DelayedCancelReader {
+                reads: 0,
+                cancel_tx: tx,
+            },
+            cancel: &cancel,
+        };
+        let mut buf = [0u8; 256];
+        assert!(reader.read(&mut buf).is_ok());
+        assert!(reader.read(&mut buf).is_ok());
+        let err = reader.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
     }
 
     #[cfg(target_os = "linux")]
