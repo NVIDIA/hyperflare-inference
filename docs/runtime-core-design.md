@@ -56,8 +56,9 @@ tensor shapes/strides/numeric roles, compiler parameter signatures, frontend
 metadata, checkpoint embedding ranges, generated tokenizer/template assets, and
 resource owners, refusing export if any input is incomplete. Heliopause owns
 CUPTI callbacks, graph introspection, pointer reachability, D2H transfers,
-graph/core serialization, asset materialization, cubin debug stripping and
-kernel pruning, hashing, compression, signing, conversion, rank payload
+graph/core serialization, asset materialization, cubin debug stripping,
+kernel pruning, stateless module deduplication, and offline fat-cubin linking
+([core format](core-format-design.md)), hashing, compression, signing, conversion, rank payload
 channels, and publication. Ordinary export retains each captured CUDA template,
 an instantiated executable, and its external pool and kernel owners until
 native CUDA work drains (retaining them on failed drain). The Python executable

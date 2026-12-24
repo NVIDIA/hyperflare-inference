@@ -454,3 +454,13 @@
     deployments require scaling Decode horizontally alongside multiple Prefill
     groups. Close when multi-Decode routing and Orbit group supervision are
     implemented and tested.
+
+[ ] Qualify export-time fat-cubin linking (docs/core-format-design.md) across
+    full-model SM120 TP1 export and `flare run` serving under CAPMERC parity
+    validation and graph-set bucketing, multi-rank exports, SM103 and SM121
+    exports, and Windows `libnvJitLink` discovery. Only the SM120 CAPMERC
+    linker and device-execution parity tests with `libnvJitLink` 13.5.79 (and
+    an earlier gemma-4-e2b SM120 TP1 export that predated CAPMERC validation
+    and graph-set bucketing) have run. Close when each configuration exports a
+    core whose fat cubins load and serve through `flare run`, or when the
+    configuration is excluded from linking.
