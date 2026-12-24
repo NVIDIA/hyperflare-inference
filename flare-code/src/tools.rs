@@ -714,9 +714,10 @@ impl ToolExecutor {
                     )
                     .await
                 }
-                Err(err) => err_outcome(
+                Err(err) => search_code_err_outcome(
                     "search_code",
                     format!("invalid search_code arguments: {err}"),
+                    SEARCH_CODE_MAX_TOTAL_BYTES,
                 ),
             },
             "view_image" => match serde_json::from_str::<ViewImageArgs>(arguments_json) {
@@ -1048,10 +1049,33 @@ impl ToolExecutor {
         cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
         worker_terminate: Option<(tokio::sync::watch::Receiver<u64>, u64)>,
     ) -> ToolOutcome {
-        let query_trimmed = args.query.trim();
-        if query_trimmed.is_empty() {
-            return err_outcome("Search", "query must not be empty");
-        }
+        let dispatch_at = Instant::now();
+        let hard_deadline = dispatch_at + limits.deadline;
+        let cooperative_headroom = Duration::from_millis(10).min(limits.deadline / 10);
+        let cooperative_deadline =
+            dispatch_at + limits.deadline.saturating_sub(cooperative_headroom);
+
+        let use_regex = args.regex.unwrap_or(false);
+        let query_owned = if use_regex {
+            if args.query.is_empty() {
+                return search_code_err_outcome(
+                    "Search",
+                    "query must not be empty",
+                    limits.max_total_bytes,
+                );
+            }
+            args.query.clone()
+        } else {
+            let trimmed = args.query.trim();
+            if trimmed.is_empty() {
+                return search_code_err_outcome(
+                    "Search",
+                    "query must not be empty",
+                    limits.max_total_bytes,
+                );
+            }
+            trimmed.to_owned()
+        };
         let path_trimmed = args
             .path
             .as_deref()
@@ -1072,17 +1096,28 @@ impl ToolExecutor {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let use_regex = args.regex.unwrap_or(false);
-        let query_owned = query_trimmed.to_owned();
         let path_owned = path_trimmed.to_owned();
+        let summary_label = format!("Search {}", clamp_chars(&query_owned, 48));
         let repo_root = self.repo_root.clone();
         let overlay = self.overlay.clone();
         let cancel = GrepCancel {
             cancel_rx,
             worker_terminate,
         };
+        if cancel.is_cancelled() {
+            return search_code_err_outcome(
+                &summary_label,
+                "search_code cancelled",
+                limits.max_total_bytes,
+            );
+        }
+        let caller_timed_out = Arc::new(AtomicBool::new(false));
+        let query_for_timeout = query_owned.clone();
+        let path_for_timeout = path_owned.clone();
+        let cancel_for_timeout = cancel.clone();
+        let task_timed_out = Arc::clone(&caller_timed_out);
 
-        let task = tokio::task::spawn_blocking(move || {
+        let mut task = tokio::task::spawn_blocking(move || {
             run_search_code(SearchCodeRequest {
                 repo_root,
                 overlay,
@@ -1093,18 +1128,47 @@ impl ToolExecutor {
                 max_hunks: clamped_hunks,
                 context_lines: clamped_context,
                 limits,
+                deadline_at: cooperative_deadline,
+                caller_timed_out: task_timed_out,
                 cancel,
             })
-        })
+        });
+
+        let awaited = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(hard_deadline),
+            &mut task,
+        )
         .await;
 
-        match task {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(msg)) => err_outcome(&format!("Search {}", clamp_chars(query_trimmed, 48)), msg),
-            Err(join_err) => err_outcome(
-                &format!("Search {}", clamp_chars(query_trimmed, 48)),
+        match awaited {
+            Ok(Ok(Ok(outcome))) => outcome,
+            Ok(Ok(Err(msg))) => {
+                search_code_err_outcome(&summary_label, msg, limits.max_total_bytes)
+            }
+            Ok(Err(join_err)) => search_code_err_outcome(
+                &summary_label,
                 format!("search_code task failed: {join_err}"),
+                limits.max_total_bytes,
             ),
+            Err(_elapsed) => {
+                caller_timed_out.store(true, Ordering::Relaxed);
+                if cancel_for_timeout.is_cancelled() {
+                    return search_code_err_outcome(
+                        &summary_label,
+                        "search_code cancelled",
+                        limits.max_total_bytes,
+                    );
+                }
+                let display_query =
+                    clamp_chars(&query_for_timeout, SEARCH_MAX_HEADER_QUERY_CHARS);
+                format_no_matches_outcome(
+                    &query_for_timeout,
+                    &display_query,
+                    &path_for_timeout,
+                    true,
+                    limits,
+                )
+            }
         }
     }
 
@@ -1552,11 +1616,13 @@ fn path_has_git_segment(rel: &Path) -> bool {
 }
 
 /// Resolves a symlink target found at `current_rel/link_name` strictly inside `canonical_upper`.
-/// Rejects targets that escape `canonical_upper` or reference `.git/` internals.
+/// Rejects targets that escape `canonical_upper` or (unless `allow_git_internals` is set for
+/// `.git/info/exclude`) reference `.git/` internals.
 fn resolve_overlay_symlink_target(
     canonical_upper: &Path,
     current_rel: &Path,
     target: &Path,
+    allow_git_internals: bool,
 ) -> std::io::Result<PathBuf> {
     let mut resolved = if target.is_absolute() {
         let stripped = target.strip_prefix(canonical_upper).map_err(|_| {
@@ -1617,7 +1683,7 @@ fn resolve_overlay_symlink_target(
     if resolved.as_os_str().is_empty() {
         resolved = PathBuf::new();
     }
-    if path_has_git_segment(&resolved) {
+    if !allow_git_internals && path_has_git_segment(&resolved) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "refusing to follow overlay symlink into .git/ internals",
@@ -1670,6 +1736,7 @@ fn resolve_overlay_read_path_canonical(
         rel,
         root_is_opaque,
         false,
+        false,
     )
 }
 
@@ -1679,6 +1746,7 @@ fn resolve_overlay_read_path_canonical_inner(
     rel: &Path,
     root_is_opaque: bool,
     lower_is_canonical_no_symlinks: bool,
+    allow_git_internals: bool,
 ) -> std::io::Result<ResolvedOverlayRead> {
     let mut queue = VecDeque::new();
     push_rel_components_front(&mut queue, rel)?;
@@ -1714,8 +1782,12 @@ fn resolve_overlay_read_path_canonical_inner(
                         ));
                     }
                     let target = fs::read_link(&upper_cur)?;
-                    let resolved_rel =
-                        resolve_overlay_symlink_target(canonical_upper, &current_rel, &target)?;
+                    let resolved_rel = resolve_overlay_symlink_target(
+                        canonical_upper,
+                        &current_rel,
+                        &target,
+                        allow_git_internals,
+                    )?;
                     push_rel_components_front(&mut queue, &resolved_rel)?;
                     current_rel.clear();
                     opaque_ancestor = root_is_opaque;
@@ -1756,10 +1828,10 @@ fn resolve_overlay_read_path_canonical_inner(
                     ));
                 }
                 let mut full_rel = current_rel.join(&comp);
-                for rest in queue {
+                for rest in queue.drain(..) {
                     full_rel.push(rest);
                 }
-                if followed_symlink && path_has_git_segment(&full_rel) {
+                if !allow_git_internals && followed_symlink && path_has_git_segment(&full_rel) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "refusing to follow overlay symlink into .git/ internals",
@@ -1776,21 +1848,34 @@ fn resolve_overlay_read_path_canonical_inner(
                     resolve_target_path(canonical_root, &full_rel).map_err(|e| {
                         std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
                     })?;
-                if !lower_resolved.starts_with(canonical_root) {
-                    return Err(std::io::Error::new(
+                let lower_rel = lower_resolved.strip_prefix(canonical_root).map_err(|_| {
+                    std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "resolved lower path escapes repository workspace",
-                    ));
-                }
-                if followed_symlink
-                    && lower_resolved
-                        .strip_prefix(canonical_root)
-                        .is_ok_and(path_has_git_segment)
-                {
+                    )
+                })?;
+                if !allow_git_internals && path_has_git_segment(lower_rel) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "refusing to follow overlay symlink into .git/ internals",
                     ));
+                }
+                // A lower-layer symlink resolved to a different in-repository path: re-evaluate
+                // that target against the merged overlay view so upper edits, whiteouts, and
+                // opaque directories on the target take effect.
+                if lower_rel != full_rel {
+                    symlink_hops += 1;
+                    if symlink_hops > MAX_OVERLAY_SYMLINK_HOPS {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "too many symlink levels in worker workspace",
+                        ));
+                    }
+                    push_rel_components_front(&mut queue, lower_rel)?;
+                    current_rel.clear();
+                    opaque_ancestor = root_is_opaque;
+                    followed_symlink = true;
+                    continue;
                 }
                 return Ok(ResolvedOverlayRead {
                     path: lower_resolved,
@@ -1865,8 +1950,12 @@ fn resolve_overlay_write_path(upper_dir: &Path, rel: &Path) -> std::io::Result<P
                         ));
                     }
                     let target = fs::read_link(&upper_cur)?;
-                    let resolved_rel =
-                        resolve_overlay_symlink_target(&canonical_upper, &current_rel, &target)?;
+                    let resolved_rel = resolve_overlay_symlink_target(
+                        &canonical_upper,
+                        &current_rel,
+                        &target,
+                        false,
+                    )?;
                     if resolved_rel.as_os_str().is_empty() {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
@@ -2557,32 +2646,36 @@ impl<R: std::io::Read> std::io::Read for CancellableReader<'_, R> {
 
 /// Streams repository-relative paths of the files under `root` that the ignore files,
 /// hidden-file rules, Git metadata restriction, and repository-relative `overrides` leave visible.
-/// When `overlay_ignore` is supplied, ignore files are loaded from the visible merged overlay view
-/// (upper file overriding or deleting the lower file) rather than from the physical lower tree.
+/// Always evaluates repository ignore files through the shared workspace-confined
+/// `OverlayIgnoreEvaluator` so symlinks outside the workspace are never read and overlay edits
+/// (upper replacements, whiteouts, opaque directories, and `.git/info/exclude`) apply consistently.
 fn build_grep_lower_walker(
     root: &Path,
     ignore_base: &Path,
     rel_base: &Path,
     overrides: Option<ignore::overrides::Override>,
-    overlay_ignore: Option<Arc<OverlayIgnoreEvaluator>>,
+    overlay_ignore: Arc<OverlayIgnoreEvaluator>,
+    cancel: GrepCancel,
 ) -> impl Iterator<Item = PathBuf> {
     let filter_root = root.to_path_buf();
     let filter_ignore_base = ignore_base.to_path_buf();
     let filter_base = rel_base.to_path_buf();
     let filter_overrides = overrides.clone();
     let mut builder = ignore::WalkBuilder::new(root);
-    let use_physical_ignore = overlay_ignore.is_none();
     builder
         .hidden(true)
-        .parents(use_physical_ignore)
-        .git_ignore(use_physical_ignore)
-        .git_global(use_physical_ignore)
-        .git_exclude(use_physical_ignore)
-        .ignore(use_physical_ignore)
+        .parents(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
         .follow_links(false)
         .sort_by_file_path(|a, b| a.cmp(b))
         .threads(1)
         .filter_entry(move |entry| {
+            if cancel.is_cancelled() {
+                return false;
+            }
             let Ok(rel) = entry.path().strip_prefix(&filter_root) else {
                 return true;
             };
@@ -2601,10 +2694,17 @@ fn build_grep_lower_walker(
             {
                 return false;
             }
-            if let Some(eval) = overlay_ignore.as_deref() {
-                return !eval.is_ignored(&ignore_rel, is_dir);
+            if is_dir && overlay_ignore.lower_dir_hidden_by_upper(&ignore_rel) {
+                return false;
             }
-            true
+            match overlay_ignore.is_ignored_checked(
+                &ignore_rel,
+                is_dir,
+                IgnoreLoadBudget::cancel_only(&cancel),
+            ) {
+                Ok(ignored) => !ignored,
+                Err(_) => false,
+            }
         });
     let root = root.to_path_buf();
     let rel_base = rel_base.to_path_buf();
@@ -2625,84 +2725,286 @@ fn build_grep_lower_walker(
     })
 }
 
-fn add_ignore_file_lines(builder: &mut ignore::gitignore::GitignoreBuilder, path: &Path) {
-    if let Ok(contents) = fs::read_to_string(path) {
-        for (idx, raw_line) in contents.lines().enumerate() {
-            let line = if idx == 0 {
-                raw_line.trim_start_matches('\u{feff}')
-            } else {
-                raw_line
-            };
-            let _ = builder.add_line(None, line);
+/// Cooperative deadline and cancellation budget passed through ignore-file loading and parsing.
+#[derive(Clone, Copy)]
+struct IgnoreLoadBudget<'a> {
+    deadline_at: Option<Instant>,
+    cancel: Option<&'a GrepCancel>,
+    caller_timed_out: Option<&'a AtomicBool>,
+}
+
+impl<'a> IgnoreLoadBudget<'a> {
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            deadline_at: None,
+            cancel: None,
+            caller_timed_out: None,
         }
+    }
+
+    fn cancel_only(cancel: &'a GrepCancel) -> Self {
+        Self {
+            deadline_at: None,
+            cancel: Some(cancel),
+            caller_timed_out: None,
+        }
+    }
+
+    fn search(
+        deadline_at: Instant,
+        cancel: &'a GrepCancel,
+        caller_timed_out: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            deadline_at: Some(deadline_at),
+            cancel: Some(cancel),
+            caller_timed_out: Some(caller_timed_out),
+        }
+    }
+
+    fn check(&self) -> Result<(), ScanAbort> {
+        if self.cancel.is_some_and(GrepCancel::is_cancelled) {
+            return Err(ScanAbort::Cancelled);
+        }
+        if self
+            .caller_timed_out
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self.deadline_at.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return Err(ScanAbort::TimedOut);
+        }
+        Ok(())
     }
 }
 
-/// Loads the visible `.gitignore` and `.ignore` rules for `lower_dir` / `upper_dir`, consulting
-/// the overlay upper directory first so upper replacements, whiteouts, and opaque directories
-/// (`opaque_dir`) take precedence over lower ignore files.
-fn effective_dir_ignore_rules(
-    lower_dir: &Path,
-    upper_dir: &Path,
-    opaque_dir: bool,
-) -> ignore::gitignore::Gitignore {
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(lower_dir);
-    for name in [".gitignore", ".ignore"] {
-        let upper_file = upper_dir.join(name);
-        match fs::symlink_metadata(&upper_file) {
-            Ok(meta) => {
-                if !is_overlay_whiteout_metadata(&meta) && meta.is_file() {
-                    add_ignore_file_lines(&mut builder, &upper_file);
+/// Maximum byte length of a single pattern line read from a repository ignore file.
+const MAX_IGNORE_FILE_LINE_BYTES: usize = 64 * 1024;
+
+/// Resolves a repository-supplied ignore file (`rel_path`, such as `.gitignore`, `sub/.ignore`,
+/// or `.git/info/exclude`) strictly within the workspace boundary (`canon_root` and optional
+/// `canon_upper`), honoring overlay replacements, whiteouts, opaque directories, and symlink
+/// confinement so ignore files can never read outside the workspace.
+fn resolve_confined_ignore_file(
+    canon_root: &Path,
+    canon_upper: Option<&Path>,
+    root_is_opaque: bool,
+    dir_opaque: bool,
+    rel_path: &Path,
+    allow_git_internals: bool,
+) -> Option<PathBuf> {
+    if let Some(upper) = canon_upper {
+        if !allow_git_internals
+            && fs::symlink_metadata(upper.join(rel_path)).is_err()
+            && (dir_opaque || fs::symlink_metadata(canon_root.join(rel_path)).is_err())
+        {
+            return None;
+        }
+        let info = resolve_overlay_read_path_canonical_inner(
+            canon_root,
+            upper,
+            rel_path,
+            root_is_opaque,
+            false,
+            allow_git_internals,
+        )
+        .ok()?;
+        let canon = fs::canonicalize(&info.path).ok()?;
+        if !canon.is_file() {
+            return None;
+        }
+        let within_lower = canon
+            .strip_prefix(canon_root)
+            .is_ok_and(|sub| allow_git_internals || !path_has_git_segment(sub));
+        let within_upper = canon
+            .strip_prefix(upper)
+            .is_ok_and(|sub| allow_git_internals || !path_has_git_segment(sub));
+        return (within_lower || within_upper).then_some(canon);
+    }
+
+    let lower_path = canon_root.join(rel_path);
+    fs::symlink_metadata(&lower_path).ok()?;
+    let (_, resolved) = resolve_target_path(canon_root, rel_path).ok()?;
+    let canon = fs::canonicalize(&resolved).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    let within_lower = canon
+        .strip_prefix(canon_root)
+        .is_ok_and(|sub| allow_git_internals || !path_has_git_segment(sub));
+    within_lower.then_some(canon)
+}
+
+/// Streams a workspace-confined ignore file into `builder` in bounded chunks while polling
+/// `budget` between chunks and during line parsing so large ignore files stop cooperatively.
+fn add_ignore_file_lines_budgeted(
+    builder: &mut ignore::gitignore::GitignoreBuilder,
+    path: &Path,
+    budget: IgnoreLoadBudget<'_>,
+) -> Result<(), ScanAbort> {
+    budget.check()?;
+    let Ok(mut file) = File::open(path) else {
+        return Ok(());
+    };
+    let Ok(meta) = file.metadata() else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+
+    let mut chunk = [0u8; 64 * 1024];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut skip_oversized_line = false;
+    let mut line_idx = 0usize;
+
+    let mut feed_line = |raw_bytes: &[u8], line_idx: &mut usize| -> Result<(), ScanAbort> {
+        if (*line_idx & 63) == 0 {
+            budget.check()?;
+        }
+        let trimmed = raw_bytes.strip_suffix(b"\r").unwrap_or(raw_bytes);
+        let text = String::from_utf8_lossy(trimmed);
+        let line = if *line_idx == 0 {
+            text.trim_start_matches('\u{feff}')
+        } else {
+            text.as_ref()
+        };
+        let _ = builder.add_line(None, line);
+        *line_idx += 1;
+        Ok(())
+    };
+
+    loop {
+        budget.check()?;
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Ok(()),
+        };
+        let mut start = 0usize;
+        while let Some(rel_nl) = chunk[start..n].iter().position(|&b| b == b'\n') {
+            let nl_pos = start + rel_nl;
+            if skip_oversized_line {
+                skip_oversized_line = false;
+                pending.clear();
+                line_idx += 1;
+            } else if pending.is_empty() {
+                feed_line(&chunk[start..nl_pos], &mut line_idx)?;
+            } else {
+                let seg = &chunk[start..nl_pos];
+                if pending.len().saturating_add(seg.len()) <= MAX_IGNORE_FILE_LINE_BYTES {
+                    pending.extend_from_slice(seg);
+                    feed_line(&pending, &mut line_idx)?;
+                } else {
+                    line_idx += 1;
                 }
+                pending.clear();
             }
-            Err(_) => {
-                if !opaque_dir {
-                    let lower_file = lower_dir.join(name);
-                    if lower_file.is_file() {
-                        add_ignore_file_lines(&mut builder, &lower_file);
-                    }
-                }
+            start = nl_pos + 1;
+        }
+        if start < n && !skip_oversized_line {
+            let tail = &chunk[start..n];
+            if pending.len().saturating_add(tail.len()) > MAX_IGNORE_FILE_LINE_BYTES {
+                pending.clear();
+                skip_oversized_line = true;
+            } else {
+                pending.extend_from_slice(tail);
             }
         }
     }
-    builder
+    if !skip_oversized_line && !pending.is_empty() {
+        feed_line(&pending, &mut line_idx)?;
+    }
+    budget.check()
+}
+
+/// Loads the visible `.gitignore` and `.ignore` rules for `rel_dir` within the workspace boundary,
+/// consulting the overlay upper directory first when present so upper replacements, whiteouts,
+/// and opaque directories (`dir_opaque`) take precedence over lower ignore files.
+fn effective_dir_ignore_rules(
+    canon_root: &Path,
+    canon_upper: Option<&Path>,
+    root_is_opaque: bool,
+    rel_dir: &Path,
+    dir_opaque: bool,
+    budget: IgnoreLoadBudget<'_>,
+) -> Result<ignore::gitignore::Gitignore, ScanAbort> {
+    budget.check()?;
+    let lower_dir = canon_root.join(rel_dir);
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(&lower_dir);
+    let mut loaded_any = false;
+    for name in [".gitignore", ".ignore"] {
+        budget.check()?;
+        let rel_file = rel_dir.join(name);
+        if let Some(path) = resolve_confined_ignore_file(
+            canon_root,
+            canon_upper,
+            root_is_opaque,
+            dir_opaque,
+            &rel_file,
+            false,
+        ) {
+            add_ignore_file_lines_budgeted(&mut builder, &path, budget)?;
+            loaded_any = true;
+        }
+    }
+    if !loaded_any {
+        return Ok(ignore::gitignore::Gitignore::empty());
+    }
+    budget.check()?;
+    let built = builder
         .build()
-        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty());
+    budget.check()?;
+    Ok(built)
 }
 
 /// Loads the visible root ignore rules (`.git/info/exclude`, plus effective `.gitignore` and
-/// `.ignore`) for an overlay-mounted repository.
+/// `.ignore`) strictly within the workspace boundary, honoring overlay edits, whiteouts, and
+/// opaque directories on `.git/info/exclude` as well as root `.gitignore`/`.ignore`.
 fn effective_root_ignore(
-    repo_root: &Path,
-    upper_repo_root: &Path,
+    canon_root: &Path,
+    canon_upper: Option<&Path>,
     root_is_opaque: bool,
-) -> ignore::gitignore::Gitignore {
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(repo_root);
-    let exclude = repo_root.join(".git").join("info").join("exclude");
-    if exclude.is_file() {
-        add_ignore_file_lines(&mut builder, &exclude);
+    budget: IgnoreLoadBudget<'_>,
+) -> Result<ignore::gitignore::Gitignore, ScanAbort> {
+    budget.check()?;
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(canon_root);
+    let mut loaded_any = false;
+    if let Some(exclude_path) = resolve_confined_ignore_file(
+        canon_root,
+        canon_upper,
+        root_is_opaque,
+        root_is_opaque,
+        Path::new(".git/info/exclude"),
+        true,
+    ) {
+        add_ignore_file_lines_budgeted(&mut builder, &exclude_path, budget)?;
+        loaded_any = true;
     }
     for name in [".gitignore", ".ignore"] {
-        let upper_file = upper_repo_root.join(name);
-        match fs::symlink_metadata(&upper_file) {
-            Ok(meta) => {
-                if !is_overlay_whiteout_metadata(&meta) && meta.is_file() {
-                    add_ignore_file_lines(&mut builder, &upper_file);
-                }
-            }
-            Err(_) => {
-                if !root_is_opaque {
-                    let lower_file = repo_root.join(name);
-                    if lower_file.is_file() {
-                        add_ignore_file_lines(&mut builder, &lower_file);
-                    }
-                }
-            }
+        budget.check()?;
+        if let Some(path) = resolve_confined_ignore_file(
+            canon_root,
+            canon_upper,
+            root_is_opaque,
+            root_is_opaque,
+            Path::new(name),
+            false,
+        ) {
+            add_ignore_file_lines_budgeted(&mut builder, &path, budget)?;
+            loaded_any = true;
         }
     }
-    builder
+    if !loaded_any {
+        return Ok(ignore::gitignore::Gitignore::empty());
+    }
+    budget.check()?;
+    let built = builder
         .build()
-        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty());
+    budget.check()?;
+    Ok(built)
 }
 
 /// Cached per-directory ignore rules plus effective overlay opacity (propagated from root and
@@ -2713,43 +3015,59 @@ struct CachedDirIgnore {
     opaque: bool,
 }
 
-/// Shared merged-overlay ignore evaluator reused across lower and upper workspace walks so both
-/// `grep` and `search_code` agree on visible `.gitignore`, `.ignore`, `.git/info/exclude`, and
-/// global ignore rules.
+/// Shared workspace-confined ignore evaluator reused across lower and upper workspace walks so
+/// both `grep` and `search_code` agree on visible `.gitignore`, `.ignore`, `.git/info/exclude`,
+/// and global ignore rules without reading outside the workspace or blocking past deadlines.
 struct OverlayIgnoreEvaluator {
     repo_root: PathBuf,
-    upper_repo_root: PathBuf,
+    upper_repo_root: Option<PathBuf>,
     root_is_opaque: bool,
     global_ignore: ignore::gitignore::Gitignore,
     root_ignore: ignore::gitignore::Gitignore,
-    dir_cache: Mutex<HashMap<PathBuf, CachedDirIgnore>>,
+    dir_cache: Mutex<HashMap<PathBuf, Arc<CachedDirIgnore>>>,
 }
 
 impl OverlayIgnoreEvaluator {
-    fn new(repo_root: &Path, upper_repo_root: &Path, root_is_opaque: bool) -> Self {
+    fn new(
+        repo_root: &Path,
+        upper_repo_root: Option<&Path>,
+        root_is_opaque: bool,
+        budget: IgnoreLoadBudget<'_>,
+    ) -> Result<Self, ScanAbort> {
+        budget.check()?;
+        let canon_root =
+            fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canon_upper = upper_repo_root
+            .map(|u| fs::canonicalize(u).unwrap_or_else(|_| u.to_path_buf()));
         let (global_ignore, _) = ignore::gitignore::Gitignore::global();
-        let root_ignore = effective_root_ignore(repo_root, upper_repo_root, root_is_opaque);
-        Self {
-            repo_root: repo_root.to_path_buf(),
-            upper_repo_root: upper_repo_root.to_path_buf(),
+        budget.check()?;
+        let root_ignore =
+            effective_root_ignore(&canon_root, canon_upper.as_deref(), root_is_opaque, budget)?;
+        Ok(Self {
+            repo_root: canon_root,
+            upper_repo_root: canon_upper,
             root_is_opaque,
             global_ignore,
             root_ignore,
             dir_cache: Mutex::new(HashMap::new()),
-        }
+        })
     }
 
     #[cfg(test)]
     fn with_ignores(
         repo_root: &Path,
-        upper_repo_root: &Path,
+        upper_repo_root: Option<&Path>,
         root_is_opaque: bool,
         global_ignore: ignore::gitignore::Gitignore,
         root_ignore: ignore::gitignore::Gitignore,
     ) -> Self {
+        let canon_root =
+            fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canon_upper = upper_repo_root
+            .map(|u| fs::canonicalize(u).unwrap_or_else(|_| u.to_path_buf()));
         Self {
-            repo_root: repo_root.to_path_buf(),
-            upper_repo_root: upper_repo_root.to_path_buf(),
+            repo_root: canon_root,
+            upper_repo_root: canon_upper,
             root_is_opaque,
             global_ignore,
             root_ignore,
@@ -2759,8 +3077,14 @@ impl OverlayIgnoreEvaluator {
 
     /// Evaluates whether `repo_rel` is ignored by the global gitignore (`core.excludesFile`),
     /// visible root ignore files, or visible nested `.gitignore`/`.ignore` files in ancestor
-    /// directories of the merged overlay view.
-    fn is_ignored(&self, repo_rel: &Path, is_dir: bool) -> bool {
+    /// directories, polling `budget` cooperatively without holding `dir_cache` during I/O.
+    fn is_ignored_checked(
+        &self,
+        repo_rel: &Path,
+        is_dir: bool,
+        budget: IgnoreLoadBudget<'_>,
+    ) -> Result<bool, ScanAbort> {
+        budget.check()?;
         let mut ignored = matches!(
             self.global_ignore
                 .matched_path_or_any_parents(repo_rel, is_dir),
@@ -2776,30 +3100,39 @@ impl OverlayIgnoreEvaluator {
         }
         let mut cur_rel = PathBuf::new();
         let mut opaque = self.root_is_opaque;
-        let mut cache_guard: Option<
-            std::sync::MutexGuard<'_, HashMap<PathBuf, CachedDirIgnore>>,
-        > = None;
         let mut components = repo_rel.components().peekable();
         while let Some(comp) = components.next() {
             if components.peek().is_none() {
                 break;
             }
             cur_rel.push(comp);
-            let cache = cache_guard.get_or_insert_with(|| self.dir_cache.lock().unwrap());
-            let cached = if let Some(entry) = cache.get(&cur_rel) {
-                entry
-            } else {
-                let upper_dir = self.upper_repo_root.join(&cur_rel);
-                let dir_opaque = opaque || is_overlay_opaque_directory(&upper_dir);
-                let rules = effective_dir_ignore_rules(
-                    &self.repo_root.join(&cur_rel),
-                    &upper_dir,
-                    dir_opaque,
-                );
-                cache.entry(cur_rel.clone()).or_insert(CachedDirIgnore {
-                    rules,
-                    opaque: dir_opaque,
-                })
+            let cached = {
+                let cache = self.dir_cache.lock().unwrap();
+                cache.get(&cur_rel).cloned()
+            };
+            let cached = match cached {
+                Some(entry) => entry,
+                None => {
+                    let dir_opaque = opaque
+                        || self
+                            .upper_repo_root
+                            .as_deref()
+                            .is_some_and(|u| is_overlay_opaque_directory(&u.join(&cur_rel)));
+                    let rules = effective_dir_ignore_rules(
+                        &self.repo_root,
+                        self.upper_repo_root.as_deref(),
+                        self.root_is_opaque,
+                        &cur_rel,
+                        dir_opaque,
+                        budget,
+                    )?;
+                    let built = Arc::new(CachedDirIgnore {
+                        rules,
+                        opaque: dir_opaque,
+                    });
+                    let mut cache = self.dir_cache.lock().unwrap();
+                    Arc::clone(cache.entry(cur_rel.clone()).or_insert(built))
+                }
             };
             opaque = cached.opaque;
             let sub_rel = repo_rel.strip_prefix(&cur_rel).unwrap_or(repo_rel);
@@ -2809,13 +3142,22 @@ impl OverlayIgnoreEvaluator {
                 ignore::Match::None => {}
             }
         }
-        ignored
+        Ok(ignored)
+    }
+
+    #[cfg(test)]
+    fn is_ignored(&self, repo_rel: &Path, is_dir: bool) -> bool {
+        self.is_ignored_checked(repo_rel, is_dir, IgnoreLoadBudget::none())
+            .unwrap_or(false)
     }
 
     /// Returns `true` when an upper-layer whiteout, opaque directory, or non-directory completely
     /// hides the lower-layer directory at `repo_rel` and its entire subtree.
     fn lower_dir_hidden_by_upper(&self, repo_rel: &Path) -> bool {
-        let upper_path = self.upper_repo_root.join(repo_rel);
+        let Some(upper_root) = self.upper_repo_root.as_deref() else {
+            return false;
+        };
+        let upper_path = upper_root.join(repo_rel);
         match fs::symlink_metadata(&upper_path) {
             Ok(meta) => {
                 is_overlay_whiteout_metadata(&meta)
@@ -2921,6 +3263,7 @@ fn resolve_workspace_search_target(
             upper_dir,
             &normalized,
             root_is_opaque,
+            false,
             false,
         ) {
             Ok(info) => {
@@ -3064,6 +3407,7 @@ fn resolve_candidate_file_for_search(
             walk_file_rel,
             root_is_opaque,
             lower_is_canonical_no_symlinks,
+            false,
         ) {
             Ok(info) => (info.path, info.followed_symlink),
             Err(err) => {
@@ -3111,6 +3455,7 @@ fn build_grep_upper_walker(
     rel_base: &Path,
     overrides: Option<ignore::overrides::Override>,
     overlay_ignore: Arc<OverlayIgnoreEvaluator>,
+    cancel: GrepCancel,
 ) -> impl Iterator<Item = PathBuf> {
     let filter_root = upper_root.to_path_buf();
     let filter_ignore_base = ignore_base.to_path_buf();
@@ -3128,6 +3473,9 @@ fn build_grep_upper_walker(
         .sort_by_file_path(|a, b| a.cmp(b))
         .threads(1)
         .filter_entry(move |entry| {
+            if cancel.is_cancelled() {
+                return false;
+            }
             let Ok(rel) = entry.path().strip_prefix(&filter_root) else {
                 return true;
             };
@@ -3146,7 +3494,14 @@ fn build_grep_upper_walker(
             {
                 return false;
             }
-            !overlay_ignore.is_ignored(&ignore_rel, is_dir)
+            match overlay_ignore.is_ignored_checked(
+                &ignore_rel,
+                is_dir,
+                IgnoreLoadBudget::cancel_only(&cancel),
+            ) {
+                Ok(ignored) => !ignored,
+                Err(_) => false,
+            }
         });
     let upper_root = upper_root.to_path_buf();
     let rel_base = rel_base.to_path_buf();
@@ -3378,36 +3733,37 @@ fn run_grep_with_cancel(
             let candidate = upper_repo_root.join(&target.walk_rel);
             candidate.is_dir().then_some(candidate)
         });
-        let overlay_ignore = writable_upper_root.map(|upper_repo_root| {
-            Arc::new(OverlayIgnoreEvaluator::new(
+        let overlay_ignore = Arc::new(
+            OverlayIgnoreEvaluator::new(
                 &target.canon_root,
-                upper_repo_root,
+                writable_upper_root,
                 target.root_is_opaque,
-            ))
-        });
+                IgnoreLoadBudget::cancel_only(cancel),
+            )
+            .map_err(|_| "grep search cancelled".to_string())?,
+        );
         let mut lower_iter = lower_walk_dir.as_deref().map(|dir| {
             build_grep_lower_walker(
                 dir,
                 &target.walk_rel,
                 &target.rel_root,
                 overrides.clone(),
-                overlay_ignore.clone(),
+                Arc::clone(&overlay_ignore),
+                cancel.clone(),
             )
             .peekable()
         });
-        let mut upper_iter = upper_walk_dir
-            .as_deref()
-            .zip(overlay_ignore.as_ref())
-            .map(|(upper, eval)| {
-                build_grep_upper_walker(
-                    upper,
-                    &target.walk_rel,
-                    &target.rel_root,
-                    overrides,
-                    Arc::clone(eval),
-                )
-                .peekable()
-            });
+        let mut upper_iter = upper_walk_dir.as_deref().map(|upper| {
+            build_grep_upper_walker(
+                upper,
+                &target.walk_rel,
+                &target.rel_root,
+                overrides,
+                Arc::clone(&overlay_ignore),
+                cancel.clone(),
+            )
+            .peekable()
+        });
         if lower_iter.is_none() && upper_iter.is_none() {
             return Err(format!(
                 "path {raw_path:?} does not exist inside the repository workspace"
@@ -3813,6 +4169,34 @@ fn err_outcome(summary: &str, message: impl Into<String>) -> ToolOutcome {
     }
 }
 
+fn bound_search_error_message(mut message: String, max_total_bytes: usize) -> String {
+    if message.len() <= max_total_bytes {
+        return message;
+    }
+    const SUFFIX: &str = "… [truncated]";
+    if max_total_bytes >= SUFFIX.len() {
+        let cut = floor_char_boundary(&message, max_total_bytes - SUFFIX.len());
+        message.truncate(cut);
+        message.push_str(SUFFIX);
+    } else {
+        let cut = floor_char_boundary(&message, max_total_bytes);
+        message.truncate(cut);
+    }
+    debug_assert!(message.len() <= max_total_bytes);
+    message
+}
+
+fn search_code_err_outcome(
+    summary: &str,
+    message: impl Into<String>,
+    max_total_bytes: usize,
+) -> ToolOutcome {
+    err_outcome(
+        summary,
+        bound_search_error_message(message.into(), max_total_bytes),
+    )
+}
+
 fn load_hydrated_image(
     display_path: &str,
     disk_path: &Path,
@@ -4055,6 +4439,8 @@ struct SearchCodeRequest {
     max_hunks: usize,
     context_lines: usize,
     limits: SearchLimits,
+    deadline_at: Instant,
+    caller_timed_out: Arc<AtomicBool>,
     cancel: GrepCancel,
 }
 
@@ -4082,11 +4468,17 @@ enum ScanAbort {
     Cancelled,
 }
 
-fn check_scan_abort(deadline_at: Instant, cancel: &GrepCancel) -> Result<(), ScanAbort> {
+fn check_scan_abort(
+    deadline_at: Instant,
+    caller_timed_out: Option<&AtomicBool>,
+    cancel: &GrepCancel,
+) -> Result<(), ScanAbort> {
     if cancel.is_cancelled() {
         return Err(ScanAbort::Cancelled);
     }
-    if Instant::now() >= deadline_at {
+    if caller_timed_out.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        || Instant::now() >= deadline_at
+    {
         return Err(ScanAbort::TimedOut);
     }
     Ok(())
@@ -4097,6 +4489,7 @@ enum FileScanResult {
     NoMatches,
     TooLarge(u64),
     Binary,
+    InvalidUtf8,
     IoError(std::io::Error),
     TimedOut,
     Cancelled,
@@ -4214,13 +4607,14 @@ fn compile_search_query(query: &str, use_regex: bool) -> Result<CompiledSearchQu
     let want_doc = SEARCH_WANT_DOC_RE.is_match(query);
 
     if use_regex {
+        let display_query = clamp_chars(query, SEARCH_MAX_HEADER_QUERY_CHARS);
         let re = RegexBuilder::new(query)
             .size_limit(1 << 20)
             .build()
-            .map_err(|err| format!("invalid search_code regex {query:?}: {err}"))?;
+            .map_err(|err| format!("invalid search_code regex {display_query:?}: {err}"))?;
         if re.is_match("") {
             return Err(format!(
-                "search_code regex {query:?} matches empty lines; narrow the pattern"
+                "search_code regex {display_query:?} matches empty lines; narrow the pattern"
             ));
         }
         let cleaned = strip_regex_escapes(query);
@@ -4421,11 +4815,16 @@ struct RustBraceLexState {
     in_raw_string: Option<usize>,
 }
 
-/// Scans `slice` of a Rust source line in one pass, updating string, comment, and brace nesting
-/// state while ignoring braces inside comments, strings, raw strings, and character literals (and
-/// treating Rust lifetimes such as `'a` as non-quotes). Returns `true` as soon as
+/// Scans `slice` of a Rust source line in one pass, updating string, comment, and (when
+/// `stop_at_zero_brace` is set) brace nesting state while ignoring braces inside comments,
+/// strings, raw strings, and character literals (and treating Rust lifetimes such as `'a` as
+/// non-quotes). When `stop_at_zero_brace` is `true`, returns `Some(next_byte_idx)` as soon as
 /// `state.brace_depth` returns to `0`.
-fn advance_rust_braces(slice: &str, state: &mut RustBraceLexState) -> bool {
+fn advance_rust_braces(
+    slice: &str,
+    state: &mut RustBraceLexState,
+    stop_at_zero_brace: bool,
+) -> Option<usize> {
     let bytes = slice.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -4528,17 +4927,19 @@ fn advance_rust_braces(slice: &str, state: &mut RustBraceLexState) -> bool {
             i += 1;
             continue;
         }
-        if bytes[i] == b'{' {
-            state.brace_depth += 1;
-        } else if bytes[i] == b'}' && state.brace_depth > 0 {
-            state.brace_depth -= 1;
-            if state.brace_depth == 0 {
-                return true;
+        if stop_at_zero_brace {
+            if bytes[i] == b'{' {
+                state.brace_depth += 1;
+            } else if bytes[i] == b'}' && state.brace_depth > 0 {
+                state.brace_depth -= 1;
+                if state.brace_depth == 0 {
+                    return Some(i + 1);
+                }
             }
         }
         i += 1;
     }
-    false
+    None
 }
 
 /// Strips any open or leading nested `/* ... */` block comments (and surrounding leading
@@ -4582,40 +4983,61 @@ fn strip_leading_block_comments<'a>(mut slice: &'a str, depth: &mut usize) -> &'
 }
 
 /// Returns sorted, disjoint inclusive 1-indexed `(start_line, end_line)` spans for every inline
-/// `#[cfg(test)] mod <name> { ... }` block in a Rust file in a single linear pass. Standalone
-/// `#[cfg(test)]` imports/fields/functions, indented string literals, external `mod foo;`
-/// declarations, and production code after each module's closing `}` stay unpenalized.
+/// `#[cfg(test)] mod <name> { ... }` block in a Rust file (both top-level and nested inside other
+/// modules) in a single linear pass. Standalone `#[cfg(test)]` imports/fields/functions, string
+/// and raw-string literals, comments, external `mod foo;` declarations, and production code after
+/// each module's closing `}` stay unpenalized.
 fn find_cfg_test_mod_ranges(
     lines: &[&str],
     deadline_at: Instant,
+    caller_timed_out: Option<&AtomicBool>,
     cancel: &GrepCancel,
 ) -> Result<Vec<(usize, usize)>, ScanAbort> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut pending_cfg_test: Option<usize> = None;
     let mut awaiting_mod_brace = false;
-    let mut pending_block_comment_depth = 0usize;
     let mut active_block: Option<(usize, RustBraceLexState)> = None;
+    let mut outer_lex = RustBraceLexState {
+        brace_depth: 0,
+        block_comment_depth: 0,
+        in_string: false,
+        in_raw_string: None,
+    };
 
     for (idx, &raw_line) in lines.iter().enumerate() {
         if (idx & 255) == 0 {
-            check_scan_abort(deadline_at, cancel)?;
+            check_scan_abort(deadline_at, caller_timed_out, cancel)?;
         }
         let line_no = idx + 1;
 
         if let Some((start_line, mut lex)) = active_block.take() {
-            if advance_rust_braces(raw_line, &mut lex) {
+            if let Some(after_close) = advance_rust_braces(raw_line, &mut lex, true) {
                 ranges.push((start_line, line_no));
+                outer_lex = RustBraceLexState {
+                    brace_depth: 0,
+                    block_comment_depth: 0,
+                    in_string: false,
+                    in_raw_string: None,
+                };
+                advance_rust_braces(&raw_line[after_close..], &mut outer_lex, false);
             } else {
                 active_block = Some((start_line, lex));
             }
             continue;
         }
 
+        // Ignore lines starting inside an open multiline string or raw string literal.
+        if outer_lex.in_string || outer_lex.in_raw_string.is_some() {
+            advance_rust_braces(raw_line, &mut outer_lex, false);
+            continue;
+        }
+
+        let rest = strip_leading_block_comments(raw_line, &mut outer_lex.block_comment_depth);
+        if outer_lex.block_comment_depth > 0 || rest.is_empty() || rest.starts_with("//") {
+            continue;
+        }
+
         if let Some(start_line) = pending_cfg_test {
-            let rest = strip_leading_block_comments(raw_line, &mut pending_block_comment_depth);
-            if pending_block_comment_depth > 0 || rest.is_empty() || rest.starts_with("//") {
-                continue;
-            }
             if awaiting_mod_brace {
                 if rest.starts_with('{') {
                     pending_cfg_test = None;
@@ -4627,8 +5049,15 @@ fn find_cfg_test_mod_ranges(
                         in_string: false,
                         in_raw_string: None,
                     };
-                    if advance_rust_braces(&raw_line[brace_pos..], &mut lex) {
+                    if let Some(after_close) =
+                        advance_rust_braces(&raw_line[brace_pos..], &mut lex, true)
+                    {
                         ranges.push((start_line, line_no));
+                        advance_rust_braces(
+                            &raw_line[brace_pos + after_close..],
+                            &mut outer_lex,
+                            false,
+                        );
                     } else {
                         active_block = Some((start_line, lex));
                     }
@@ -4638,7 +5067,9 @@ fn find_cfg_test_mod_ranges(
                 awaiting_mod_brace = false;
                 // Fall through so a fresh `#[cfg(test)]` on this line is still recognized.
             } else if rest.starts_with("#[") {
-                // Stay in pending state in O(1) without rescanning subsequent attributes.
+                // Stay in pending state in O(1) while advancing outer lex state across the
+                // attribute in case it opens a multiline string or block comment.
+                advance_rust_braces(rest, &mut outer_lex, false);
                 continue;
             } else if SEARCH_CFG_TEST_MOD_RE.is_match(rest) {
                 let before_comment = rest.split("//").next().unwrap_or(rest).trim_end();
@@ -4653,8 +5084,15 @@ fn find_cfg_test_mod_ranges(
                         in_string: false,
                         in_raw_string: None,
                     };
-                    if advance_rust_braces(&raw_line[brace_pos..], &mut lex) {
+                    if let Some(after_close) =
+                        advance_rust_braces(&raw_line[brace_pos..], &mut lex, true)
+                    {
                         ranges.push((start_line, line_no));
+                        advance_rust_braces(
+                            &raw_line[brace_pos + after_close..],
+                            &mut outer_lex,
+                            false,
+                        );
                     } else {
                         active_block = Some((start_line, lex));
                     }
@@ -4662,31 +5100,34 @@ fn find_cfg_test_mod_ranges(
                 }
                 if !before_comment.contains(';') {
                     awaiting_mod_brace = true;
+                    advance_rust_braces(rest, &mut outer_lex, false);
                     continue;
                 }
                 pending_cfg_test = None;
+                advance_rust_braces(rest, &mut outer_lex, false);
                 continue;
             } else {
                 pending_cfg_test = None;
-                // Fall through in case this non-matching line starts nothing new.
+                // Fall through in case this non-matching line starts a new `#[cfg(test)]` or
+                // opens a multiline string/comment.
             }
         }
 
-        if raw_line.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let Some(rest) = raw_line.strip_prefix("#[cfg(test)]") else {
+        let Some(after_attr) = rest.strip_prefix("#[cfg(test)]") else {
+            advance_rust_braces(rest, &mut outer_lex, false);
             continue;
         };
-        pending_block_comment_depth = 0;
-        let after = strip_leading_block_comments(rest, &mut pending_block_comment_depth);
-        if pending_block_comment_depth > 0
+        let after = strip_leading_block_comments(after_attr, &mut outer_lex.block_comment_depth);
+        if outer_lex.block_comment_depth > 0
             || after.is_empty()
             || after.starts_with("//")
             || after.starts_with("#[")
         {
             pending_cfg_test = Some(line_no);
             awaiting_mod_brace = false;
+            if after.starts_with("#[") {
+                advance_rust_braces(after, &mut outer_lex, false);
+            }
         } else if SEARCH_CFG_TEST_MOD_RE.is_match(after) {
             let before_comment = after.split("//").next().unwrap_or(after).trim_end();
             if let Some(brace_in_after) = before_comment.find('{')
@@ -4699,15 +5140,27 @@ fn find_cfg_test_mod_ranges(
                     in_string: false,
                     in_raw_string: None,
                 };
-                if advance_rust_braces(&raw_line[brace_pos..], &mut lex) {
+                if let Some(after_close) =
+                    advance_rust_braces(&raw_line[brace_pos..], &mut lex, true)
+                {
                     ranges.push((line_no, line_no));
+                    advance_rust_braces(
+                        &raw_line[brace_pos + after_close..],
+                        &mut outer_lex,
+                        false,
+                    );
                 } else {
                     active_block = Some((line_no, lex));
                 }
             } else if !before_comment.contains(';') {
                 pending_cfg_test = Some(line_no);
                 awaiting_mod_brace = true;
+                advance_rust_braces(after, &mut outer_lex, false);
+            } else {
+                advance_rust_braces(after, &mut outer_lex, false);
             }
+        } else {
+            advance_rust_braces(after, &mut outer_lex, false);
         }
     }
 
@@ -4759,7 +5212,7 @@ fn score_match_line_base(
     compiled: &CompiledSearchQuery,
 ) -> (f64, u64) {
     let mut score = 0.0_f64;
-    let line_lower = line_text.to_ascii_lowercase();
+    let mut line_lower: Option<String> = None;
     let mut same_line_hits = 0usize;
     let mut term_mask = 0u64;
 
@@ -4774,11 +5227,14 @@ fn score_match_line_base(
             if idx < 64 {
                 term_mask |= 1u64 << idx;
             }
-        } else if !term.word_only && line_lower.contains(&term.lower) {
-            score += term.weight;
-            same_line_hits += 1;
-            if idx < 64 {
-                term_mask |= 1u64 << idx;
+        } else if !term.word_only {
+            let lower = line_lower.get_or_insert_with(|| line_text.to_ascii_lowercase());
+            if lower.contains(&term.lower) {
+                score += term.weight;
+                same_line_hits += 1;
+                if idx < 64 {
+                    term_mask |= 1u64 << idx;
+                }
             }
         }
     }
@@ -4789,12 +5245,11 @@ fn score_match_line_base(
     if same_line_hits >= 2 {
         score += (same_line_hits as f64) * 14.0;
     }
-    if compiled
-        .exact_phrase_lower
-        .as_deref()
-        .is_some_and(|phrase| line_lower.contains(phrase))
-    {
-        score += 24.0;
+    if let Some(phrase) = compiled.exact_phrase_lower.as_deref() {
+        let lower = line_lower.get_or_insert_with(|| line_text.to_ascii_lowercase());
+        if lower.contains(phrase) {
+            score += 24.0;
+        }
     }
 
     let trimmed_line = line_text.trim_start();
@@ -4807,15 +5262,19 @@ fn score_match_line_base(
     }
 
     if let Some(caps) = SEARCH_PRIMARY_DEF_RE.captures(line_text) {
-        let defined_lower = caps[1].to_ascii_lowercase();
-        let defines_query_term = compiled
-            .terms
-            .iter()
-            .any(|t| defined_lower == t.lower || (!t.word_only && defined_lower.contains(&t.lower)));
-        if defines_query_term || compiled.terms.is_empty() {
+        if compiled.terms.is_empty() {
             score += 32.0;
         } else {
-            score += 8.0;
+            let defined_lower = caps[1].to_ascii_lowercase();
+            let defines_query_term = compiled
+                .terms
+                .iter()
+                .any(|t| defined_lower == t.lower || (!t.word_only && defined_lower.contains(&t.lower)));
+            if defines_query_term {
+                score += 32.0;
+            } else {
+                score += 8.0;
+            }
         }
     } else if SEARCH_IMPL_DEF_RE.is_match(line_text) {
         score += 14.0;
@@ -4880,6 +5339,7 @@ struct SearchScanConfig<'a> {
     max_hunk_bytes: usize,
     max_regions_to_emit: usize,
     deadline_at: Instant,
+    caller_timed_out: &'a AtomicBool,
     cancel: &'a GrepCancel,
 }
 
@@ -5026,13 +5486,14 @@ fn build_hunk_from_region(
 }
 
 /// Reads up to `SEARCH_MAX_FILE_BYTES` from `disk_path` in bounded chunks while polling
-/// `deadline_at` and `cancel` between chunks.
+/// `deadline_at`, `caller_timed_out`, and `cancel` between chunks.
 fn read_file_bounded_with_budget(
     disk_path: &Path,
     deadline_at: Instant,
+    caller_timed_out: &AtomicBool,
     cancel: &GrepCancel,
 ) -> Result<Vec<u8>, FileScanResult> {
-    if let Err(abort) = check_scan_abort(deadline_at, cancel) {
+    if let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out), cancel) {
         return Err(match abort {
             ScanAbort::TimedOut => FileScanResult::TimedOut,
             ScanAbort::Cancelled => FileScanResult::Cancelled,
@@ -5053,7 +5514,7 @@ fn read_file_bounded_with_budget(
     let mut buf = Vec::with_capacity(cap);
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        if let Err(abort) = check_scan_abort(deadline_at, cancel) {
+        if let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out), cancel) {
             return Err(match abort {
                 ScanAbort::TimedOut => FileScanResult::TimedOut,
                 ScanAbort::Cancelled => FileScanResult::Cancelled,
@@ -5084,35 +5545,39 @@ fn scan_file_for_hunks(
     let context_lines = scan.context_lines;
     let max_regions_to_emit = scan.max_regions_to_emit;
     let deadline_at = scan.deadline_at;
+    let caller_timed_out = scan.caller_timed_out;
     let cancel = scan.cancel;
-    let bytes = match read_file_bounded_with_budget(disk_path, deadline_at, cancel) {
-        Ok(b) => b,
-        Err(early) => return early,
-    };
+    let bytes =
+        match read_file_bounded_with_budget(disk_path, deadline_at, caller_timed_out, cancel) {
+            Ok(b) => b,
+            Err(early) => return early,
+        };
     let probe = bytes.len().min(BINARY_PROBE_BYTES);
     if bytes[..probe].contains(&0) {
         return FileScanResult::Binary;
     }
-    if let Err(abort) = check_scan_abort(deadline_at, cancel) {
+    if let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out), cancel) {
         return match abort {
             ScanAbort::TimedOut => FileScanResult::TimedOut,
             ScanAbort::Cancelled => FileScanResult::Cancelled,
         };
     }
 
-    let text = String::from_utf8_lossy(&bytes);
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return FileScanResult::InvalidUtf8;
+    };
     // For literal mode, `compiled.matcher` contains only escaped non-whitespace terms with no
     // line anchors, so a whole-file prefilter is equivalent to line matching. For regex mode,
     // match directly per line so `^`, `$`, `\A`, `\z`, and CRLF line boundaries see the exact
     // same input used to select and rank result lines.
-    if !compiled.is_regex && !compiled.matcher.is_match(&text) {
+    if !compiled.is_regex && !compiled.matcher.is_match(text) {
         return FileScanResult::NoMatches;
     }
 
     let mut matched_indices: Vec<usize> = Vec::new();
     for (idx, line) in text.lines().enumerate() {
         if (idx & 255) == 0
-            && let Err(abort) = check_scan_abort(deadline_at, cancel)
+            && let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out), cancel)
         {
             return match abort {
                 ScanAbort::TimedOut => FileScanResult::TimedOut,
@@ -5134,7 +5599,7 @@ fn scan_file_for_hunks(
 
     let is_rust_file = rel_slash.ends_with(".rs");
     let cfg_test_ranges = if is_rust_file {
-        match find_cfg_test_mod_ranges(&lines, deadline_at, cancel) {
+        match find_cfg_test_mod_ranges(&lines, deadline_at, Some(caller_timed_out), cancel) {
             Ok(ranges) => ranges,
             Err(ScanAbort::TimedOut) => return FileScanResult::TimedOut,
             Err(ScanAbort::Cancelled) => return FileScanResult::Cancelled,
@@ -5163,7 +5628,7 @@ fn scan_file_for_hunks(
     let mut matched: Vec<MatchedLine> = Vec::with_capacity(matched_indices.len());
     for (hit_idx, &line_idx) in matched_indices.iter().enumerate() {
         if (hit_idx & 255) == 0
-            && let Err(abort) = check_scan_abort(deadline_at, cancel)
+            && let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out), cancel)
         {
             return match abort {
                 ScanAbort::TimedOut => FileScanResult::TimedOut,
@@ -5188,7 +5653,7 @@ fn scan_file_for_hunks(
         let mut right = 0usize;
         for (hit_idx, m) in matched.iter().enumerate() {
             if (hit_idx & 255) == 0
-                && let Err(abort) = check_scan_abort(deadline_at, cancel)
+                && let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out), cancel)
             {
                 return match abort {
                     ScanAbort::TimedOut => FileScanResult::TimedOut,
@@ -5238,7 +5703,7 @@ fn scan_file_for_hunks(
     let mut regions: Vec<CandidateRegion> = Vec::new();
     for (hit_idx, (sc, ln, mask)) in scored.into_iter().enumerate() {
         if (hit_idx & 255) == 0
-            && let Err(abort) = check_scan_abort(deadline_at, cancel)
+            && let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out), cancel)
         {
             return match abort {
                 ScanAbort::TimedOut => FileScanResult::TimedOut,
@@ -5303,7 +5768,7 @@ fn scan_file_for_hunks(
         if hunks.len() >= max_regions_to_emit {
             break;
         }
-        if let Err(abort) = check_scan_abort(deadline_at, cancel) {
+        if let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out), cancel) {
             return match abort {
                 ScanAbort::TimedOut => FileScanResult::TimedOut,
                 ScanAbort::Cancelled => FileScanResult::Cancelled,
@@ -5340,11 +5805,10 @@ fn scan_file_for_hunks(
         }
     }
 
-    if hunks.is_empty() {
-        FileScanResult::NoMatches
-    } else {
-        FileScanResult::Matched(hunks)
-    }
+    // `matched_indices` is guaranteed non-empty here, so return `Matched(hunks)` even when every
+    // hunk header exceeded `max_hunk_bytes` so the caller emits a budget-omitted notice rather
+    // than falsely reporting "No matches found".
+    FileScanResult::Matched(hunks)
 }
 
 fn format_hunk_block(hunk: &SearchHunk, byte_budget: Option<usize>) -> String {
@@ -5495,8 +5959,10 @@ struct CandidateScanCtx<'a> {
     glob_matcher: Option<&'a ignore::overrides::Override>,
     compiled: &'a CompiledSearchQuery,
     context_lines: usize,
+    max_hunks: usize,
     max_hunk_bytes: usize,
     deadline_at: Instant,
+    caller_timed_out: &'a AtomicBool,
     cancel: &'a GrepCancel,
     timed_out: &'a AtomicBool,
     cancelled: &'a AtomicBool,
@@ -5515,7 +5981,7 @@ fn maybe_scan_candidate_file(
         ctx.cancelled.store(true, Ordering::Relaxed);
         return WalkState::Quit;
     }
-    if Instant::now() >= ctx.deadline_at {
+    if ctx.caller_timed_out.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline_at {
         ctx.timed_out.store(true, Ordering::Relaxed);
         return WalkState::Quit;
     }
@@ -5536,14 +6002,17 @@ fn maybe_scan_candidate_file(
         SearchScanConfig {
             context_lines: ctx.context_lines,
             max_hunk_bytes: ctx.max_hunk_bytes,
-            max_regions_to_emit: 2,
+            max_regions_to_emit: ctx.max_hunks,
             deadline_at: ctx.deadline_at,
+            caller_timed_out: ctx.caller_timed_out,
             cancel: ctx.cancel,
         },
     ) {
         FileScanResult::Matched(hunks) => {
             ctx.candidate_files.fetch_add(1, Ordering::Relaxed);
-            ctx.top_hunks.lock().unwrap().extend(hunks);
+            if !hunks.is_empty() {
+                ctx.top_hunks.lock().unwrap().extend(hunks);
+            }
             WalkState::Continue
         }
         FileScanResult::TimedOut => {
@@ -5557,6 +6026,7 @@ fn maybe_scan_candidate_file(
         FileScanResult::NoMatches
         | FileScanResult::TooLarge(_)
         | FileScanResult::Binary
+        | FileScanResult::InvalidUtf8
         | FileScanResult::IoError(_) => WalkState::Continue,
     }
 }
@@ -5622,9 +6092,9 @@ fn format_budget_omitted_outcome(
     } else {
         String::new()
     };
+    let effective_budget = limits.max_total_bytes.min(limits.max_hunk_bytes);
     let mut content = format!(
-        "[search_code: matched {matched_files} files, but no hunk fit within {} bytes]{timeout_note}",
-        limits.max_total_bytes
+        "[search_code: matched {matched_files} files, but no hunk fit within {effective_budget} bytes]{timeout_note}"
     );
     if content.len() > limits.max_total_bytes {
         let cut = floor_char_boundary(&content, limits.max_total_bytes);
@@ -5647,7 +6117,8 @@ fn format_budget_omitted_outcome(
 }
 
 fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
-    let deadline_at = Instant::now() + req.limits.deadline;
+    let deadline_at = req.deadline_at;
+    let caller_timed_out = req.caller_timed_out;
     if req.cancel.is_cancelled() {
         return Err("search_code cancelled".into());
     }
@@ -5669,7 +6140,13 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
     let candidate_files = Arc::new(AtomicU64::new(0));
     let top_hunks: Arc<Mutex<TopHunks>> = Arc::new(Mutex::new(TopHunks::new(req.max_hunks)));
 
-    if let Some(file_path) = target.single_file.as_deref() {
+    if let Err(abort) = check_scan_abort(deadline_at, Some(caller_timed_out.as_ref()), &req.cancel)
+    {
+        match abort {
+            ScanAbort::TimedOut => timed_out.store(true, Ordering::Relaxed),
+            ScanAbort::Cancelled => return Err("search_code cancelled".into()),
+        }
+    } else if let Some(file_path) = target.single_file.as_deref() {
         let rel_slash = grep_display_path(&target.rel_root);
         if glob_allows_file(glob_matcher.as_deref(), &target.rel_root) {
             match scan_file_for_hunks(
@@ -5681,12 +6158,15 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                     max_hunk_bytes: req.limits.max_hunk_bytes,
                     max_regions_to_emit: req.max_hunks,
                     deadline_at,
+                    caller_timed_out: caller_timed_out.as_ref(),
                     cancel: &req.cancel,
                 },
             ) {
                 FileScanResult::Matched(hunks) => {
                     candidate_files.fetch_add(1, Ordering::Relaxed);
-                    top_hunks.lock().unwrap().extend(hunks);
+                    if !hunks.is_empty() {
+                        top_hunks.lock().unwrap().extend(hunks);
+                    }
                 }
                 FileScanResult::NoMatches => {}
                 FileScanResult::TimedOut => {
@@ -5703,6 +6183,11 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                 FileScanResult::Binary => {
                     return Err(format!("search_code skipped {rel_slash}: binary file"));
                 }
+                FileScanResult::InvalidUtf8 => {
+                    return Err(format!(
+                        "search_code skipped {rel_slash}: file is not valid UTF-8"
+                    ));
+                }
                 FileScanResult::IoError(err) => {
                     return Err(format!("failed to read {rel_slash}: {err}"));
                 }
@@ -5716,221 +6201,55 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                     .and_then(|mut it| it.next())
                     .is_some()
         });
-        let overlay_eval = if upper_has_changes {
-            target.upper_for_resolve.as_deref().map(|upper| {
-                Arc::new(OverlayIgnoreEvaluator::new(
-                    &target.canon_root,
-                    upper,
-                    target.root_is_opaque,
-                ))
-            })
-        } else {
-            None
+        let active_upper = upper_has_changes
+            .then_some(target.upper_for_resolve.as_deref())
+            .flatten();
+        let ignore_eval = match OverlayIgnoreEvaluator::new(
+            &target.canon_root,
+            active_upper,
+            target.root_is_opaque,
+            IgnoreLoadBudget::search(deadline_at, &req.cancel, caller_timed_out.as_ref()),
+        ) {
+            Ok(eval) => Some(Arc::new(eval)),
+            Err(ScanAbort::TimedOut) => {
+                timed_out.store(true, Ordering::Relaxed);
+                None
+            }
+            Err(ScanAbort::Cancelled) => return Err("search_code cancelled".into()),
         };
 
-        let boilerplate = Arc::new(BoilerplateFilter::new(
-            &target.rel_root,
-            &target.walk_rel,
-            req.glob.as_deref(),
-        ));
-        let prune_third_party = !boilerplate.targets_third_party;
-        let seen_walk_rels: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+        if let Some(ignore_eval) = ignore_eval {
+            let boilerplate = Arc::new(BoilerplateFilter::new(
+                &target.rel_root,
+                &target.walk_rel,
+                req.glob.as_deref(),
+            ));
+            let prune_third_party = !boilerplate.targets_third_party;
+            let seen_walk_rels: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
 
-        let lower_walk_dir = if !target.opaque_ancestor {
-            let candidate = target.canon_root.join(&target.walk_rel);
-            candidate.is_dir().then_some(candidate)
-        } else {
-            None
-        };
+            let lower_walk_dir = if !target.opaque_ancestor {
+                let candidate = target.canon_root.join(&target.walk_rel);
+                candidate.is_dir().then_some(candidate)
+            } else {
+                None
+            };
 
-        if let Some(lower_dir) = lower_walk_dir {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, SEARCH_MAX_WALKER_THREADS))
-                .unwrap_or(2);
-            let use_physical_ignore = overlay_eval.is_none();
-            let filter_lower_dir = lower_dir.clone();
-            let filter_walk_rel = target.walk_rel.clone();
-            let filter_rel_root = target.rel_root.clone();
-            let filter_glob = glob_matcher.clone();
-            let filter_overlay = overlay_eval.clone();
-            let filter_timed_out = Arc::clone(&timed_out);
-            let filter_cancelled = Arc::clone(&cancelled);
-            let filter_cancel = req.cancel.clone();
-
-            let mut lower_builder = WalkBuilder::new(&lower_dir);
-            lower_builder
-                .hidden(true)
-                .parents(use_physical_ignore)
-                .ignore(use_physical_ignore)
-                .git_ignore(use_physical_ignore)
-                .git_global(use_physical_ignore)
-                .git_exclude(use_physical_ignore)
-                .require_git(false)
-                .follow_links(false)
-                .threads(threads)
-                .filter_entry(move |entry| {
-                    if filter_cancel.is_cancelled() {
-                        filter_cancelled.store(true, Ordering::Relaxed);
-                        return false;
-                    }
-                    if Instant::now() >= deadline_at {
-                        filter_timed_out.store(true, Ordering::Relaxed);
-                        return false;
-                    }
-                    let Ok(rel) = entry.path().strip_prefix(&filter_lower_dir) else {
-                        return true;
-                    };
-                    if rel.as_os_str().is_empty() {
-                        return true;
-                    }
-                    let display_rel = filter_rel_root.join(rel);
-                    let ignore_rel = filter_walk_rel.join(rel);
-                    if path_has_git_segment(&display_rel) || path_has_git_segment(&ignore_rel) {
-                        return false;
-                    }
-                    let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                    if is_dir {
-                        let name = entry.file_name();
-                        if is_always_ignored_dir_name(name) {
-                            return false;
-                        }
-                        if prune_third_party && name.eq_ignore_ascii_case("third_party") {
-                            return false;
-                        }
-                        if let Some(ov) = filter_glob.as_deref()
-                            && matches!(ov.matched(&display_rel, true), ignore::Match::Ignore(_))
-                        {
-                            return false;
-                        }
-                        if let Some(eval) = filter_overlay.as_deref()
-                            && eval.lower_dir_hidden_by_upper(&ignore_rel)
-                        {
-                            return false;
-                        }
-                    }
-                    if let Some(eval) = filter_overlay.as_deref()
-                        && eval.is_ignored(&ignore_rel, is_dir)
-                    {
-                        return false;
-                    }
-                    true
-                });
-
-            let walker = lower_builder.build_parallel();
-            let canon_root = Arc::new(target.canon_root.clone());
-            let canon_upper_root = target.canon_upper_root.clone().map(Arc::new);
-            let upper_for_resolve = target.upper_for_resolve.clone().map(Arc::new);
-            let lower_dir_arc = Arc::new(lower_dir);
-            let walk_rel_arc = Arc::new(target.walk_rel.clone());
-            let rel_root_arc = Arc::new(target.rel_root.clone());
-            let root_is_opaque = target.root_is_opaque;
-            let active_upper_present = overlay_eval.is_some();
-
-            walker.run(|| {
-                let compiled = Arc::clone(&compiled);
-                let glob_matcher = glob_matcher.clone();
-                let boilerplate = Arc::clone(&boilerplate);
-                let timed_out = Arc::clone(&timed_out);
-                let cancelled = Arc::clone(&cancelled);
-                let candidate_files = Arc::clone(&candidate_files);
-                let top_hunks = Arc::clone(&top_hunks);
-                let seen_walk_rels = Arc::clone(&seen_walk_rels);
-                let canon_root = Arc::clone(&canon_root);
-                let canon_upper_root = canon_upper_root.clone();
-                let upper_for_resolve = upper_for_resolve.clone();
-                let lower_dir_arc = Arc::clone(&lower_dir_arc);
-                let walk_rel_arc = Arc::clone(&walk_rel_arc);
-                let rel_root_arc = Arc::clone(&rel_root_arc);
-                let cancel = req.cancel.clone();
-                let context_lines = req.context_lines;
-                let max_hunk_bytes = req.limits.max_hunk_bytes;
-
-                Box::new(move |entry_res| {
-                    if cancel.is_cancelled() {
-                        cancelled.store(true, Ordering::Relaxed);
-                        return WalkState::Quit;
-                    }
-                    if Instant::now() >= deadline_at {
-                        timed_out.store(true, Ordering::Relaxed);
-                        return WalkState::Quit;
-                    }
-                    let Ok(entry) = entry_res else {
-                        return WalkState::Continue;
-                    };
-                    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                        return WalkState::Continue;
-                    }
-                    let entry_path = entry.path();
-                    let Ok(rel) = entry_path.strip_prefix(lower_dir_arc.as_ref()) else {
-                        return WalkState::Continue;
-                    };
-                    if rel.as_os_str().is_empty() {
-                        return WalkState::Continue;
-                    }
-                    let display_rel = rel_root_arc.join(rel);
-                    let walk_file_rel = walk_rel_arc.join(rel);
-                    if path_has_git_segment(&display_rel) || path_has_git_segment(&walk_file_rel) {
-                        return WalkState::Continue;
-                    }
-                    let scan_ctx = CandidateScanCtx {
-                        boilerplate: &boilerplate,
-                        glob_matcher: glob_matcher.as_deref(),
-                        compiled: &compiled,
-                        context_lines,
-                        max_hunk_bytes,
-                        deadline_at,
-                        cancel: &cancel,
-                        timed_out: &timed_out,
-                        cancelled: &cancelled,
-                        candidate_files: &candidate_files,
-                        top_hunks: &top_hunks,
-                    };
-                    maybe_scan_candidate_file(&scan_ctx, &display_rel, || {
-                        if active_upper_present {
-                            if let Some(upper) = upper_for_resolve.as_deref()
-                                && fs::symlink_metadata(upper.join(&walk_file_rel)).is_ok()
-                            {
-                                seen_walk_rels.lock().unwrap().insert(walk_file_rel.clone());
-                            }
-                            resolve_candidate_file_for_search(
-                                canon_root.as_ref(),
-                                canon_upper_root.as_deref().map(PathBuf::as_path),
-                                upper_for_resolve.as_deref().map(PathBuf::as_path),
-                                root_is_opaque,
-                                &walk_file_rel,
-                                true,
-                            )
-                            .ok()
-                            .filter(|p| p.is_file())
-                        } else {
-                            Some(entry_path.to_path_buf())
-                        }
-                    })
-                })
-            });
-        }
-
-        // Walk files present in the writable overlay upper directory using the same merged-view
-        // ignore evaluator (`OverlayIgnoreEvaluator`) under the shared deadline and cancellation.
-        if let Some(eval) = overlay_eval.as_ref()
-            && !timed_out.load(Ordering::Relaxed)
-            && !cancelled.load(Ordering::Relaxed)
-            && let Some(upper_repo_root) = target.upper_for_resolve.as_deref()
-        {
-            let upper_walk_dir = upper_repo_root.join(&target.walk_rel);
-            if upper_walk_dir.is_dir() {
-                let seen_snapshot = seen_walk_rels.lock().unwrap().clone();
-                let filter_upper_dir = upper_walk_dir.clone();
+            if let Some(lower_dir) = lower_walk_dir {
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, SEARCH_MAX_WALKER_THREADS))
+                    .unwrap_or(2);
+                let filter_lower_dir = lower_dir.clone();
                 let filter_walk_rel = target.walk_rel.clone();
                 let filter_rel_root = target.rel_root.clone();
                 let filter_glob = glob_matcher.clone();
-                let filter_eval = Arc::clone(eval);
+                let filter_ignore = Arc::clone(&ignore_eval);
                 let filter_timed_out = Arc::clone(&timed_out);
                 let filter_cancelled = Arc::clone(&cancelled);
+                let filter_caller_timed_out = Arc::clone(&caller_timed_out);
                 let filter_cancel = req.cancel.clone();
 
-                let mut upper_builder = WalkBuilder::new(&upper_walk_dir);
-                upper_builder
+                let mut lower_builder = WalkBuilder::new(&lower_dir);
+                lower_builder
                     .hidden(true)
                     .parents(false)
                     .ignore(false)
@@ -5938,17 +6257,19 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                     .git_global(false)
                     .git_exclude(false)
                     .follow_links(false)
-                    .threads(1)
+                    .threads(threads)
                     .filter_entry(move |entry| {
                         if filter_cancel.is_cancelled() {
                             filter_cancelled.store(true, Ordering::Relaxed);
                             return false;
                         }
-                        if Instant::now() >= deadline_at {
+                        if filter_caller_timed_out.load(Ordering::Relaxed)
+                            || Instant::now() >= deadline_at
+                        {
                             filter_timed_out.store(true, Ordering::Relaxed);
                             return false;
                         }
-                        let Ok(rel) = entry.path().strip_prefix(&filter_upper_dir) else {
+                        let Ok(rel) = entry.path().strip_prefix(&filter_lower_dir) else {
                             return true;
                         };
                         if rel.as_os_str().is_empty() {
@@ -5969,73 +6290,291 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
                                 return false;
                             }
                             if let Some(ov) = filter_glob.as_deref()
-                                && matches!(
-                                    ov.matched(&display_rel, true),
-                                    ignore::Match::Ignore(_)
-                                )
+                                && matches!(ov.matched(&display_rel, true), ignore::Match::Ignore(_))
                             {
                                 return false;
                             }
+                            if filter_ignore.lower_dir_hidden_by_upper(&ignore_rel) {
+                                return false;
+                            }
                         }
-                        !filter_eval.is_ignored(&ignore_rel, is_dir)
+                        match filter_ignore.is_ignored_checked(
+                            &ignore_rel,
+                            is_dir,
+                            IgnoreLoadBudget::search(
+                                deadline_at,
+                                &filter_cancel,
+                                filter_caller_timed_out.as_ref(),
+                            ),
+                        ) {
+                            Ok(ignored) => !ignored,
+                            Err(ScanAbort::TimedOut) => {
+                                filter_timed_out.store(true, Ordering::Relaxed);
+                                false
+                            }
+                            Err(ScanAbort::Cancelled) => {
+                                filter_cancelled.store(true, Ordering::Relaxed);
+                                false
+                            }
+                        }
                     });
 
-                let scan_ctx = CandidateScanCtx {
-                    boilerplate: &boilerplate,
-                    glob_matcher: glob_matcher.as_deref(),
-                    compiled: &compiled,
-                    context_lines: req.context_lines,
-                    max_hunk_bytes: req.limits.max_hunk_bytes,
-                    deadline_at,
-                    cancel: &req.cancel,
-                    timed_out: &timed_out,
-                    cancelled: &cancelled,
-                    candidate_files: &candidate_files,
-                    top_hunks: &top_hunks,
-                };
-                for entry_res in upper_builder.build() {
-                    if req.cancel.is_cancelled() {
-                        cancelled.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    if Instant::now() >= deadline_at {
-                        timed_out.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let Ok(entry) = entry_res else {
-                        continue;
+                let walker = lower_builder.build_parallel();
+                let canon_root = Arc::new(target.canon_root.clone());
+                let canon_upper_root = target.canon_upper_root.clone().map(Arc::new);
+                let upper_for_resolve = target.upper_for_resolve.clone().map(Arc::new);
+                let lower_dir_arc = Arc::new(lower_dir);
+                let walk_rel_arc = Arc::new(target.walk_rel.clone());
+                let rel_root_arc = Arc::new(target.rel_root.clone());
+                let root_is_opaque = target.root_is_opaque;
+                let active_upper_present = active_upper.is_some();
+
+                walker.run(|| {
+                    let compiled = Arc::clone(&compiled);
+                    let glob_matcher = glob_matcher.clone();
+                    let boilerplate = Arc::clone(&boilerplate);
+                    let timed_out = Arc::clone(&timed_out);
+                    let cancelled = Arc::clone(&cancelled);
+                    let caller_timed_out = Arc::clone(&caller_timed_out);
+                    let candidate_files = Arc::clone(&candidate_files);
+                    let top_hunks = Arc::clone(&top_hunks);
+                    let seen_walk_rels = Arc::clone(&seen_walk_rels);
+                    let canon_root = Arc::clone(&canon_root);
+                    let canon_upper_root = canon_upper_root.clone();
+                    let upper_for_resolve = upper_for_resolve.clone();
+                    let lower_dir_arc = Arc::clone(&lower_dir_arc);
+                    let walk_rel_arc = Arc::clone(&walk_rel_arc);
+                    let rel_root_arc = Arc::clone(&rel_root_arc);
+                    let cancel = req.cancel.clone();
+                    let context_lines = req.context_lines;
+                    let max_hunks = req.max_hunks;
+                    let max_hunk_bytes = req.limits.max_hunk_bytes;
+
+                    Box::new(move |entry_res| {
+                        if cancel.is_cancelled() {
+                            cancelled.store(true, Ordering::Relaxed);
+                            return WalkState::Quit;
+                        }
+                        if caller_timed_out.load(Ordering::Relaxed)
+                            || Instant::now() >= deadline_at
+                        {
+                            timed_out.store(true, Ordering::Relaxed);
+                            return WalkState::Quit;
+                        }
+                        let Ok(entry) = entry_res else {
+                            return WalkState::Continue;
+                        };
+                        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                            return WalkState::Continue;
+                        }
+                        let entry_path = entry.path();
+                        let Ok(rel) = entry_path.strip_prefix(lower_dir_arc.as_ref()) else {
+                            return WalkState::Continue;
+                        };
+                        if rel.as_os_str().is_empty() {
+                            return WalkState::Continue;
+                        }
+                        let display_rel = rel_root_arc.join(rel);
+                        let walk_file_rel = walk_rel_arc.join(rel);
+                        if path_has_git_segment(&display_rel) || path_has_git_segment(&walk_file_rel)
+                        {
+                            return WalkState::Continue;
+                        }
+                        let scan_ctx = CandidateScanCtx {
+                            boilerplate: &boilerplate,
+                            glob_matcher: glob_matcher.as_deref(),
+                            compiled: &compiled,
+                            context_lines,
+                            max_hunks,
+                            max_hunk_bytes,
+                            deadline_at,
+                            caller_timed_out: caller_timed_out.as_ref(),
+                            cancel: &cancel,
+                            timed_out: &timed_out,
+                            cancelled: &cancelled,
+                            candidate_files: &candidate_files,
+                            top_hunks: &top_hunks,
+                        };
+                        maybe_scan_candidate_file(&scan_ctx, &display_rel, || {
+                            if active_upper_present {
+                                if let Some(upper) = upper_for_resolve.as_deref()
+                                    && fs::symlink_metadata(upper.join(&walk_file_rel)).is_ok()
+                                {
+                                    seen_walk_rels.lock().unwrap().insert(walk_file_rel.clone());
+                                }
+                                resolve_candidate_file_for_search(
+                                    canon_root.as_ref(),
+                                    canon_upper_root.as_deref().map(PathBuf::as_path),
+                                    upper_for_resolve.as_deref().map(PathBuf::as_path),
+                                    root_is_opaque,
+                                    &walk_file_rel,
+                                    true,
+                                )
+                                .ok()
+                                .filter(|p| p.is_file())
+                            } else {
+                                Some(entry_path.to_path_buf())
+                            }
+                        })
+                    })
+                });
+            }
+
+            // Walk files present in the writable overlay upper directory using the same
+            // merged-view ignore evaluator (`OverlayIgnoreEvaluator`) under the shared deadline
+            // and cancellation.
+            if let Some(upper_repo_root) = active_upper
+                && !timed_out.load(Ordering::Relaxed)
+                && !cancelled.load(Ordering::Relaxed)
+            {
+                let upper_walk_dir = upper_repo_root.join(&target.walk_rel);
+                if upper_walk_dir.is_dir() {
+                    let seen_snapshot = std::mem::take(&mut *seen_walk_rels.lock().unwrap());
+                    let filter_upper_dir = upper_walk_dir.clone();
+                    let filter_walk_rel = target.walk_rel.clone();
+                    let filter_rel_root = target.rel_root.clone();
+                    let filter_glob = glob_matcher.clone();
+                    let filter_eval = Arc::clone(&ignore_eval);
+                    let filter_timed_out = Arc::clone(&timed_out);
+                    let filter_cancelled = Arc::clone(&cancelled);
+                    let filter_caller_timed_out = Arc::clone(&caller_timed_out);
+                    let filter_cancel = req.cancel.clone();
+
+                    let mut upper_builder = WalkBuilder::new(&upper_walk_dir);
+                    upper_builder
+                        .hidden(true)
+                        .parents(false)
+                        .ignore(false)
+                        .git_ignore(false)
+                        .git_global(false)
+                        .git_exclude(false)
+                        .follow_links(false)
+                        .threads(1)
+                        .filter_entry(move |entry| {
+                            if filter_cancel.is_cancelled() {
+                                filter_cancelled.store(true, Ordering::Relaxed);
+                                return false;
+                            }
+                            if filter_caller_timed_out.load(Ordering::Relaxed)
+                                || Instant::now() >= deadline_at
+                            {
+                                filter_timed_out.store(true, Ordering::Relaxed);
+                                return false;
+                            }
+                            let Ok(rel) = entry.path().strip_prefix(&filter_upper_dir) else {
+                                return true;
+                            };
+                            if rel.as_os_str().is_empty() {
+                                return true;
+                            }
+                            let display_rel = filter_rel_root.join(rel);
+                            let ignore_rel = filter_walk_rel.join(rel);
+                            if path_has_git_segment(&display_rel)
+                                || path_has_git_segment(&ignore_rel)
+                            {
+                                return false;
+                            }
+                            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                            if is_dir {
+                                let name = entry.file_name();
+                                if is_always_ignored_dir_name(name) {
+                                    return false;
+                                }
+                                if prune_third_party && name.eq_ignore_ascii_case("third_party") {
+                                    return false;
+                                }
+                                if let Some(ov) = filter_glob.as_deref()
+                                    && matches!(
+                                        ov.matched(&display_rel, true),
+                                        ignore::Match::Ignore(_)
+                                    )
+                                {
+                                    return false;
+                                }
+                            }
+                            match filter_eval.is_ignored_checked(
+                                &ignore_rel,
+                                is_dir,
+                                IgnoreLoadBudget::search(
+                                    deadline_at,
+                                    &filter_cancel,
+                                    filter_caller_timed_out.as_ref(),
+                                ),
+                            ) {
+                                Ok(ignored) => !ignored,
+                                Err(ScanAbort::TimedOut) => {
+                                    filter_timed_out.store(true, Ordering::Relaxed);
+                                    false
+                                }
+                                Err(ScanAbort::Cancelled) => {
+                                    filter_cancelled.store(true, Ordering::Relaxed);
+                                    false
+                                }
+                            }
+                        });
+
+                    let scan_ctx = CandidateScanCtx {
+                        boilerplate: &boilerplate,
+                        glob_matcher: glob_matcher.as_deref(),
+                        compiled: &compiled,
+                        context_lines: req.context_lines,
+                        max_hunks: req.max_hunks,
+                        max_hunk_bytes: req.limits.max_hunk_bytes,
+                        deadline_at,
+                        caller_timed_out: caller_timed_out.as_ref(),
+                        cancel: &req.cancel,
+                        timed_out: &timed_out,
+                        cancelled: &cancelled,
+                        candidate_files: &candidate_files,
+                        top_hunks: &top_hunks,
                     };
-                    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                        continue;
-                    }
-                    let Ok(rel) = entry.path().strip_prefix(&upper_walk_dir) else {
-                        continue;
-                    };
-                    if rel.as_os_str().is_empty() {
-                        continue;
-                    }
-                    let walk_file_rel = target.walk_rel.join(rel);
-                    if seen_snapshot.contains(&walk_file_rel) {
-                        continue;
-                    }
-                    let display_rel = target.rel_root.join(rel);
-                    if path_has_git_segment(&display_rel) || path_has_git_segment(&walk_file_rel) {
-                        continue;
-                    }
-                    if maybe_scan_candidate_file(&scan_ctx, &display_rel, || {
-                        resolve_candidate_file_for_search(
-                            &target.canon_root,
-                            target.canon_upper_root.as_deref(),
-                            target.upper_for_resolve.as_deref(),
-                            target.root_is_opaque,
-                            &walk_file_rel,
-                            false,
-                        )
-                        .ok()
-                        .filter(|p| p.is_file())
-                    }) == WalkState::Quit
-                    {
-                        break;
+                    for entry_res in upper_builder.build() {
+                        if req.cancel.is_cancelled() {
+                            cancelled.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if caller_timed_out.load(Ordering::Relaxed)
+                            || Instant::now() >= deadline_at
+                        {
+                            timed_out.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        let Ok(entry) = entry_res else {
+                            continue;
+                        };
+                        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                            continue;
+                        }
+                        let Ok(rel) = entry.path().strip_prefix(&upper_walk_dir) else {
+                            continue;
+                        };
+                        if rel.as_os_str().is_empty() {
+                            continue;
+                        }
+                        let walk_file_rel = target.walk_rel.join(rel);
+                        if seen_snapshot.contains(&walk_file_rel) {
+                            continue;
+                        }
+                        let display_rel = target.rel_root.join(rel);
+                        if path_has_git_segment(&display_rel) || path_has_git_segment(&walk_file_rel)
+                        {
+                            continue;
+                        }
+                        if maybe_scan_candidate_file(&scan_ctx, &display_rel, || {
+                            resolve_candidate_file_for_search(
+                                &target.canon_root,
+                                target.canon_upper_root.as_deref(),
+                                target.upper_for_resolve.as_deref(),
+                                target.root_is_opaque,
+                                &walk_file_rel,
+                                false,
+                            )
+                            .ok()
+                            .filter(|p| p.is_file())
+                        }) == WalkState::Quit
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -6046,16 +6585,24 @@ fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
         return Err("search_code cancelled".into());
     }
 
-    let did_timeout = timed_out.load(Ordering::Relaxed);
+    let did_timeout = timed_out.load(Ordering::Relaxed) || caller_timed_out.load(Ordering::Relaxed);
     let matched_files = candidate_files.load(Ordering::Relaxed) as usize;
     let hunks = std::mem::replace(&mut *top_hunks.lock().unwrap(), TopHunks::new(0)).into_sorted();
 
     let display_query = clamp_chars(&req.query, SEARCH_MAX_HEADER_QUERY_CHARS);
-    if hunks.is_empty() {
+    if matched_files == 0 {
         return Ok(format_no_matches_outcome(
             &req.query,
             &display_query,
             &req.raw_path,
+            did_timeout,
+            req.limits,
+        ));
+    }
+    if hunks.is_empty() {
+        return Ok(format_budget_omitted_outcome(
+            &req.query,
+            matched_files,
             did_timeout,
             req.limits,
         ));
@@ -6712,7 +7259,7 @@ mod tests {
         let root_ignore = ignore::gitignore::Gitignore::empty();
         let eval = OverlayIgnoreEvaluator::with_ignores(
             repo.path(),
-            upper.path(),
+            Some(upper.path()),
             false,
             global_ignore,
             root_ignore,
@@ -6732,7 +7279,7 @@ mod tests {
         fs::write(repo.path().join("pkg/.gitignore"), "*.gen\n").unwrap();
         let opaque_eval = OverlayIgnoreEvaluator::with_ignores(
             repo.path(),
-            upper.path(),
+            Some(upper.path()),
             true,
             ignore::gitignore::Gitignore::empty(),
             ignore::gitignore::Gitignore::empty(),
@@ -8669,6 +9216,7 @@ mod tests {
         let ranges = find_cfg_test_mod_ranges(
             &lines,
             Instant::now() + Duration::from_secs(5),
+            None,
             &cancel,
         )
         .unwrap();
@@ -9546,6 +10094,7 @@ mod tests {
         let ranges = find_cfg_test_mod_ranges(
             &lines,
             Instant::now() + Duration::from_secs(5),
+            None,
             &cancel,
         )
         .unwrap();
@@ -9574,6 +10123,7 @@ pub fn prod_after() {}
         let comment_ranges = find_cfg_test_mod_ranges(
             &comment_lines,
             Instant::now() + Duration::from_secs(5),
+            None,
             &cancel,
         )
         .unwrap();
@@ -9603,6 +10153,604 @@ pub fn prod_after() {}
             cancelled.is_error && cancelled.content.contains("cancelled"),
             "cancelled search_code must return cancelled error:\n{}",
             cancelled.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ignore_file_reads_stay_confined_to_workspace_and_honor_overlay_git_exclude() {
+        let outside = TempDir::new().unwrap();
+        let outside_rules = outside.path().join("outside_rules.txt");
+        fs::write(&outside_rules, "*.rs\n").unwrap();
+
+        // 1) Non-overlay repo: root `.gitignore`, nested `.gitignore`, and `.git/info/exclude`
+        //    symlinks pointing outside the workspace must never be read as ignore rules.
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join(".git/info")).unwrap();
+        fs::create_dir_all(repo.path().join("src/sub")).unwrap();
+        fs::write(repo.path().join("src/visible.rs"), "pub fn confined_probe() {}\n").unwrap();
+        fs::write(
+            repo.path().join("src/sub/nested.rs"),
+            "pub fn confined_probe_nested() {}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_rules, repo.path().join(".gitignore")).unwrap();
+        std::os::unix::fs::symlink(&outside_rules, repo.path().join("src/sub/.gitignore"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside_rules, repo.path().join(".git/info/exclude"))
+            .unwrap();
+
+        let sc_non_ov = exec
+            .search_code("confined_probe", None, None, Some(5), Some(0), false)
+            .await;
+        assert!(!sc_non_ov.is_error, "{}", sc_non_ov.content);
+        assert!(
+            sc_non_ov.content.contains("src/visible.rs")
+                && sc_non_ov.content.contains("src/sub/nested.rs"),
+            "outside-workspace ignore symlinks must not suppress non-overlay search_code:\n{}",
+            sc_non_ov.content
+        );
+        let grep_non_ov = exec.grep("confined_probe", None, None, None, None).await;
+        assert!(!grep_non_ov.is_error, "{}", grep_non_ov.content);
+        assert!(
+            grep_non_ov.content.contains("src/visible.rs")
+                && grep_non_ov.content.contains("src/sub/nested.rs"),
+            "outside-workspace ignore symlinks must not suppress non-overlay grep:\n{}",
+            grep_non_ov.content
+        );
+
+        // 2) Writable overlay: lower-layer and upper-layer outside-workspace ignore symlinks are
+        //    blocked, while in-repo symlinks still work, and upper `.git/info/exclude`
+        //    replacements and opacity take precedence over lower `.git/info/exclude`.
+        let ov_repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let ov_logs = TempDir::new().unwrap();
+        fs::create_dir_all(ov_repo.path().join(".git/info")).unwrap();
+        fs::create_dir_all(ov_repo.path().join("src/sub")).unwrap();
+        fs::create_dir_all(ov_repo.path().join("rules")).unwrap();
+        fs::write(ov_repo.path().join("rules/local.ignore"), "locally_ignored.rs\n").unwrap();
+        fs::write(
+            ov_repo.path().join(".git/info/exclude"),
+            "lower_excluded.rs\n",
+        )
+        .unwrap();
+        fs::write(
+            ov_repo.path().join("src/lower_excluded.rs"),
+            "pub fn exclude_probe_lower() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            ov_repo.path().join("src/upper_excluded.rs"),
+            "pub fn exclude_probe_upper() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            ov_repo.path().join("src/locally_ignored.rs"),
+            "pub fn exclude_probe_local() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            ov_repo.path().join("src/sub/visible.rs"),
+            "pub fn exclude_probe_sub() {}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "rules/local.ignore",
+            ov_repo.path().join(".gitignore"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_rules, ov_repo.path().join("src/sub/.gitignore"))
+            .unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join(".git/info")).unwrap();
+        fs::create_dir_all(upper_dir.join("src")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        // Upper `.ignore` symlink pointing outside must be ignored.
+        std::os::unix::fs::symlink(&outside_rules, upper_dir.join(".ignore")).unwrap();
+        // Upper `.git/info/exclude` replaces lower `.git/info/exclude`.
+        fs::write(
+            upper_dir.join(".git/info/exclude"),
+            "upper_excluded.rs\n",
+        )
+        .unwrap();
+
+        let mut ov_exec = ToolExecutor::new_overlay(
+            ov_repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: ov_repo.path().to_path_buf(),
+                upper_dir: upper_dir.clone(),
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            ov_logs.path().to_path_buf(),
+        );
+
+        let sc_ov = ov_exec
+            .search_code("exclude_probe", None, None, Some(10), Some(0), false)
+            .await;
+        assert!(!sc_ov.is_error, "{}", sc_ov.content);
+        assert!(
+            sc_ov.content.contains("src/lower_excluded.rs")
+                && sc_ov.content.contains("src/sub/visible.rs")
+                && !sc_ov.content.contains("src/upper_excluded.rs")
+                && !sc_ov.content.contains("src/locally_ignored.rs"),
+            "overlay search_code must honor upper .git/info/exclude, in-repo symlink, and reject outside symlinks:\n{}",
+            sc_ov.content
+        );
+        let grep_ov = ov_exec.grep("exclude_probe", None, None, None, None).await;
+        assert!(!grep_ov.is_error, "{}", grep_ov.content);
+        assert!(
+            grep_ov.content.contains("src/lower_excluded.rs")
+                && grep_ov.content.contains("src/sub/visible.rs")
+                && !grep_ov.content.contains("src/upper_excluded.rs")
+                && !grep_ov.content.contains("src/locally_ignored.rs"),
+            "overlay grep must match search_code on .git/info/exclude and confined ignore files:\n{}",
+            grep_ov.content
+        );
+
+        // Removing upper `.git/info/exclude` and marking `upper/.git/info` opaque hides lower
+        // `.git/info/exclude` too, leaving both `lower_excluded.rs` and `upper_excluded.rs` visible.
+        fs::remove_file(upper_dir.join(".git/info/exclude")).unwrap();
+        mark_overlay_opaque_directory(&upper_dir.join(".git/info")).unwrap();
+        let sc_opaque = ov_exec
+            .search_code("exclude_probe", None, None, Some(10), Some(0), false)
+            .await;
+        assert!(!sc_opaque.is_error, "{}", sc_opaque.content);
+        assert!(
+            sc_opaque.content.contains("src/lower_excluded.rs")
+                && sc_opaque.content.contains("src/upper_excluded.rs"),
+            "opaque upper .git/info must hide lower .git/info/exclude in search_code:\n{}",
+            sc_opaque.content
+        );
+        let grep_opaque = ov_exec.grep("exclude_probe", None, None, None, None).await;
+        assert!(!grep_opaque.is_error, "{}", grep_opaque.content);
+        assert!(
+            grep_opaque.content.contains("src/lower_excluded.rs")
+                && grep_opaque.content.contains("src/upper_excluded.rs"),
+            "opaque upper .git/info must hide lower .git/info/exclude in grep:\n{}",
+            grep_opaque.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lower_symlink_target_reads_merged_overlay_edits_and_deletions() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(
+            repo.path().join("src/real.rs"),
+            "pub fn symlink_target_probe() { /* lower original */ }\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("src/real.rs", repo.path().join("alias.rs")).unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        fs::write(
+            upper_dir.join("src/real.rs"),
+            "pub fn symlink_target_probe() { /* upper edited */ }\n",
+        )
+        .unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir: upper_dir.clone(),
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let sc_edited = exec
+            .search_code(
+                "symlink_target_probe",
+                Some("alias.rs"),
+                None,
+                Some(3),
+                Some(0),
+                false,
+            )
+            .await;
+        assert!(!sc_edited.is_error, "{}", sc_edited.content);
+        assert!(
+            sc_edited.content.contains("upper edited")
+                && !sc_edited.content.contains("lower original"),
+            "search_code via lower symlink must read upper-edited target:\n{}",
+            sc_edited.content
+        );
+        let grep_edited = exec
+            .grep("symlink_target_probe", Some("alias.rs"), None, None, None)
+            .await;
+        assert!(!grep_edited.is_error, "{}", grep_edited.content);
+        assert!(
+            grep_edited.content.contains("upper edited")
+                && !grep_edited.content.contains("lower original"),
+            "grep via lower symlink must read upper-edited target:\n{}",
+            grep_edited.content
+        );
+
+        // Deleting `src/real.rs` via an opaque upper `src/` directory must make `alias.rs`
+        // resolve as missing instead of falling back to the original lower file.
+        fs::remove_file(upper_dir.join("src/real.rs")).unwrap();
+        mark_overlay_opaque_directory(&upper_dir.join("src")).unwrap();
+
+        let sc_deleted = exec
+            .search_code(
+                "symlink_target_probe",
+                Some("alias.rs"),
+                None,
+                Some(3),
+                Some(0),
+                false,
+            )
+            .await;
+        assert!(
+            sc_deleted.is_error && sc_deleted.content.contains("does not exist"),
+            "search_code via lower symlink to deleted target must fail cleanly:\n{}",
+            sc_deleted.content
+        );
+        let grep_deleted = exec
+            .grep("symlink_target_probe", Some("alias.rs"), None, None, None)
+            .await;
+        assert!(
+            grep_deleted.is_error && grep_deleted.content.contains("does not exist"),
+            "grep via lower symlink to deleted target must fail cleanly:\n{}",
+            grep_deleted.content
+        );
+    }
+
+    #[tokio::test]
+    async fn search_code_deadline_enforced_during_ignore_rule_loading() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join("src/sub")).unwrap();
+        fs::write(repo.path().join("src/sub/keep.rs"), "pub fn rule_deadline_probe() {}\n")
+            .unwrap();
+
+        // Build a large `.gitignore` with 120,000 patterns to exercise cooperative timeout during
+        // both root and nested ignore-file loading.
+        let mut huge_ignore = String::with_capacity(120_000 * 24);
+        for i in 0..120_000 {
+            huge_ignore.push_str(&format!("generated_pat_{i:06}/**/*.tmp\n"));
+        }
+        fs::write(repo.path().join(".gitignore"), &huge_ignore).unwrap();
+        fs::write(repo.path().join("src/sub/.gitignore"), &huge_ignore).unwrap();
+
+        let cancel = GrepCancel {
+            cancel_rx: None,
+            worker_terminate: None,
+        };
+        let caller_timed_out = AtomicBool::new(false);
+
+        // 1) Cooperative timeout during root rule loading (`OverlayIgnoreEvaluator::new`).
+        let root_started = Instant::now();
+        let root_res = OverlayIgnoreEvaluator::new(
+            repo.path(),
+            None,
+            false,
+            IgnoreLoadBudget::search(
+                Instant::now() + Duration::from_millis(5),
+                &cancel,
+                &caller_timed_out,
+            ),
+        );
+        assert!(
+            matches!(root_res, Err(ScanAbort::TimedOut)),
+            "expected cooperative TimedOut while parsing huge root .gitignore"
+        );
+        assert!(
+            root_started.elapsed() < Duration::from_millis(500),
+            "root ignore loading should stop promptly on deadline, took {:?}",
+            root_started.elapsed()
+        );
+
+        // 2) Cooperative timeout during nested cache-miss rule loading does not poison cache.
+        let eval = OverlayIgnoreEvaluator::with_ignores(
+            repo.path(),
+            None,
+            false,
+            ignore::gitignore::Gitignore::empty(),
+            ignore::gitignore::Gitignore::empty(),
+        );
+        let nested_started = Instant::now();
+        let nested_res = eval.is_ignored_checked(
+            Path::new("src/sub/keep.rs"),
+            false,
+            IgnoreLoadBudget::search(
+                Instant::now() + Duration::from_millis(5),
+                &cancel,
+                &caller_timed_out,
+            ),
+        );
+        assert!(
+            matches!(nested_res, Err(ScanAbort::TimedOut)),
+            "expected cooperative TimedOut while parsing huge nested .gitignore"
+        );
+        assert!(
+            nested_started.elapsed() < Duration::from_millis(500),
+            "nested ignore loading should stop promptly on deadline, took {:?}",
+            nested_started.elapsed()
+        );
+        assert!(
+            !eval.dir_cache.lock().unwrap().contains_key(Path::new("src/sub")),
+            "aborted rule load must not cache partial rules"
+        );
+
+        // 3) End-to-end `search_code_with_limits` starts and enforces the deadline at dispatch.
+        let call_started = Instant::now();
+        let timed = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: "rule_deadline_probe".into(),
+                    path: None,
+                    glob: None,
+                    max_hunks: Some(3),
+                    context_lines: Some(0),
+                    regex: Some(false),
+                },
+                SearchLimits {
+                    deadline: Duration::from_millis(20),
+                    max_total_bytes: SEARCH_CODE_MAX_TOTAL_BYTES,
+                    max_hunk_bytes: SEARCH_CODE_MAX_HUNK_BYTES,
+                },
+            )
+            .await;
+        assert!(!timed.is_error, "{}", timed.content);
+        assert!(
+            call_started.elapsed() < Duration::from_millis(500),
+            "search_code must return promptly when deadline expires during rule loading, took {:?}",
+            call_started.elapsed()
+        );
+        assert!(
+            timed.content.contains("deadline"),
+            "expected deadline notice on rule-loading timeout:\n{}",
+            timed.content
+        );
+    }
+
+    #[tokio::test]
+    async fn search_code_preserves_regex_whitespace_caps_errors_enforces_utf8_and_ranks_nested_tests() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join("src/multi")).unwrap();
+
+        // 1) Explicit regexes preserve leading and trailing whitespace.
+        fs::write(
+            repo.path().join("src/ws.rs"),
+            "fn top_level() {}\n    fn indented_fn() {}\nfn_joined() {}\n",
+        )
+        .unwrap();
+        let leading_ws = exec
+            .search_code(" +fn", Some("src/ws.rs"), None, Some(3), Some(0), true)
+            .await;
+        assert!(!leading_ws.is_error, "{}", leading_ws.content);
+        assert!(
+            leading_ws.content.contains("indented_fn")
+                && !leading_ws.content.contains("top_level"),
+            "leading whitespace in explicit regex must be preserved:\n{}",
+            leading_ws.content
+        );
+        let trailing_ws = exec
+            .search_code("fn ", Some("src/ws.rs"), None, Some(3), Some(0), true)
+            .await;
+        assert!(!trailing_ws.is_error, "{}", trailing_ws.content);
+        assert!(
+            trailing_ws.content.contains("top_level")
+                && !trailing_ws.content.contains("fn_joined"),
+            "trailing whitespace in explicit regex must be preserved:\n{}",
+            trailing_ws.content
+        );
+
+        // 2) Errors from oversized regex, glob, path, or JSON args stay <= 10 KiB on UTF-8 bounds.
+        let huge_bad_regex = "[".repeat(12_000);
+        let re_err = exec
+            .search_code(&huge_bad_regex, None, None, Some(3), Some(0), true)
+            .await;
+        assert!(re_err.is_error);
+        assert!(
+            re_err.content.len() <= SEARCH_CODE_MAX_TOTAL_BYTES
+                && re_err.content.contains("invalid search_code regex"),
+            "oversized regex error must be bounded (len={}):\n{}",
+            re_err.content.len(),
+            &re_err.content[..re_err.content.len().min(200)]
+        );
+        let huge_bad_glob = "[".repeat(12_000);
+        let glob_err = exec
+            .search_code("ws", None, Some(&huge_bad_glob), Some(3), Some(0), false)
+            .await;
+        assert!(glob_err.is_error && glob_err.content.len() <= SEARCH_CODE_MAX_TOTAL_BYTES);
+        let huge_utf8_path = format!("../{}", "é".repeat(6_000));
+        let path_err = exec
+            .search_code("ws", Some(&huge_utf8_path), None, Some(3), Some(0), false)
+            .await;
+        assert!(path_err.is_error && path_err.content.len() <= SEARCH_CODE_MAX_TOTAL_BYTES);
+        let huge_bad_json = format!("{{\"query\": \"{}\"", "é".repeat(6_000));
+        let json_err = exec
+            .execute_json(
+                "call-bad-json",
+                "search_code",
+                &huge_bad_json,
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(json_err.is_error && json_err.content.len() <= SEARCH_CODE_MAX_TOTAL_BYTES);
+
+        // 3) Strict UTF-8 contract: non-UTF-8 files without NUL bytes are skipped during walks
+        //    and return an explicit error when targeted directly.
+        fs::write(
+            repo.path().join("src/invalid_utf8.rs"),
+            b"pub fn utf8_probe() {}\n\xff\xfe\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("src/valid_utf8.rs"),
+            "pub fn utf8_probe() {}\n",
+        )
+        .unwrap();
+        let walk_utf8 = exec
+            .search_code("utf8_probe", Some("src"), None, Some(5), Some(0), false)
+            .await;
+        assert!(!walk_utf8.is_error, "{}", walk_utf8.content);
+        assert!(
+            walk_utf8.content.contains("src/valid_utf8.rs")
+                && !walk_utf8.content.contains("invalid_utf8.rs")
+                && !walk_utf8.content.contains('\u{fffd}'),
+            "directory walk must skip invalid UTF-8 files:\n{}",
+            walk_utf8.content
+        );
+        let direct_utf8 = exec
+            .search_code(
+                "utf8_probe",
+                Some("src/invalid_utf8.rs"),
+                None,
+                Some(3),
+                Some(0),
+                false,
+            )
+            .await;
+        assert!(
+            direct_utf8.is_error && direct_utf8.content.contains("not valid UTF-8"),
+            "direct target on invalid UTF-8 file must return explicit error:\n{}",
+            direct_utf8.content
+        );
+
+        // 4) Per-hunk cap smaller than hunk header reports budget omission instead of "No matches".
+        let per_hunk_omitted = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: "utf8_probe".into(),
+                    path: Some("src/valid_utf8.rs".into()),
+                    glob: None,
+                    max_hunks: Some(3),
+                    context_lines: Some(0),
+                    regex: Some(false),
+                },
+                SearchLimits {
+                    deadline: SEARCH_CODE_DEADLINE,
+                    max_total_bytes: SEARCH_CODE_MAX_TOTAL_BYTES,
+                    max_hunk_bytes: 20,
+                },
+            )
+            .await;
+        assert!(!per_hunk_omitted.is_error, "{}", per_hunk_omitted.content);
+        assert!(
+            !per_hunk_omitted.content.contains("No matches found")
+                && per_hunk_omitted.content.contains("matched 1 files"),
+            "per-hunk header overflow must report budget omission, not No matches:\n{}",
+            per_hunk_omitted.content
+        );
+
+        // 5) Directory search passes requested `max_hunks` (K=3) into candidate scanning so a
+        //    single file with 3 separated definitions returns all 3 hunks.
+        let mut three_defs = String::new();
+        three_defs.push_str("pub fn tri_def_alpha() {}\n");
+        for _ in 0..90 {
+            three_defs.push_str("// filler line\n");
+        }
+        three_defs.push_str("pub fn tri_def_beta() {}\n");
+        for _ in 0..90 {
+            three_defs.push_str("// filler line\n");
+        }
+        three_defs.push_str("pub fn tri_def_gamma() {}\n");
+        fs::write(repo.path().join("src/multi/three.rs"), &three_defs).unwrap();
+        let dir_three = exec
+            .search_code("tri_def", Some("src/multi"), None, Some(3), Some(1), false)
+            .await;
+        assert!(!dir_three.is_error, "{}", dir_three.content);
+        assert!(
+            dir_three.content.contains("tri_def_alpha")
+                && dir_three.content.contains("tri_def_beta")
+                && dir_three.content.contains("tri_def_gamma"),
+            "directory search with max_hunks=3 must return all 3 separated definitions:\n{}",
+            dir_three.content
+        );
+
+        // 6) Broad regex with no extracted scoring terms still ranks definitions above comments.
+        let broad_compiled = compile_search_query(r"\w+", true).unwrap();
+        assert!(broad_compiled.terms.is_empty() && broad_compiled.exact_phrase_lower.is_none());
+        let broad_res = exec
+            .search_code(r"\w+", Some("src/valid_utf8.rs"), None, Some(1), Some(0), true)
+            .await;
+        assert!(!broad_res.is_error && broad_res.content.contains("pub fn utf8_probe"));
+
+        // 7) Nested indented `#[cfg(test)] mod` blocks are recognized and demoted relative to
+        //    production definitions, while multiline raw strings and block comments are excluded.
+        let nested_src = "\
+mod outer {
+    const FAKE_DOC: &str = r#\"
+        #[cfg(test)]
+        mod fake_in_raw_string {
+            pub fn unrelated_raw_string_fn() {}
+        }
+    \"#;
+
+    /*
+        #[cfg(test)]
+        mod fake_in_comment {
+            pub fn unrelated_comment_fn() {}
+        }
+    */
+
+    #[cfg(test)]
+    mod nested_tests {
+        pub fn nested_rank_probe() {
+            // indented test helper
+        }
+    }
+
+    pub fn nested_rank_probe() {
+        // real production definition
+    }
+}
+";
+        fs::write(repo.path().join("src/nested_mod.rs"), nested_src).unwrap();
+        let nested_lines: Vec<&str> = nested_src.lines().collect();
+        let cancel = GrepCancel {
+            cancel_rx: None,
+            worker_terminate: None,
+        };
+        let nested_ranges = find_cfg_test_mod_ranges(
+            &nested_lines,
+            Instant::now() + Duration::from_secs(5),
+            None,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            nested_ranges,
+            vec![(16, 21)],
+            "only the real indented #[cfg(test)] mod block should be spanned: {nested_ranges:?}"
+        );
+        let nested_res = exec
+            .search_code(
+                "nested_rank_probe",
+                Some("src/nested_mod.rs"),
+                None,
+                Some(1),
+                Some(1),
+                false,
+            )
+            .await;
+        assert!(!nested_res.is_error, "{}", nested_res.content);
+        assert!(
+            nested_res.content.contains("real production definition")
+                && !nested_res.content.contains("indented test helper"),
+            "production definition must outrank nested #[cfg(test)] mod definition:\n{}",
+            nested_res.content
         );
     }
 }
