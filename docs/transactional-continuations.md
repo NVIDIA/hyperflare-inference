@@ -228,12 +228,15 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   tool-free `TOOL_CHOICE_ALLOWED([])` turn under `strict_tools`.
 - **Worker tools and streaming `Append`:** Workers execute `read` (capped at
   2,000 lines / 64 KiB, rejecting binary files), `search_code` (read-only
-  ranked code search respecting `.gitignore` across both the repository tree
-  and writable `modify` overlay upperdirs, pruning `.git/` and build/boilerplate
-  directories, supporting literal multi-term or explicit `regex: true` queries,
-  merging nearby matches into numbered hunks, and bounded at `max_hunks <= 10`,
-  `context_lines <= 50`, `10 KiB` total / `3 KiB` per-hunk output, and a `2 s`
-  wall-clock deadline), `view_image` on vision-capable
+  ranked code search sharing `grep`'s overlay target resolution, repository-relative
+  `glob` base, and merged-view `.gitignore`/`.ignore`/exclude filtering across
+  both layers, pruning `.git/` and build/boilerplate directories, scanning UTF-8
+  text files up to `1 MiB` each—reporting explicit errors on unreadable, binary,
+  or oversized direct-file targets—supporting literal multi-term or explicit
+  `regex: true` line queries, merging nearby matches into numbered hunks, and
+  bounded at `max_hunks <= 10`, `context_lines <= 50`, `10 KiB` total / `3 KiB`
+  per-hunk rendered output including headers, and a `2 s` wall-clock deadline),
+  `view_image` on vision-capable
   cores (loading PNG/JPEG/WebP/GIF files overlay-aware inside worker workspaces,
   rejecting `.git/`, gating out-of-repo paths through `/v1/systemone`, and
   returning `ToolResultPart.image_urls` data URLs ephemerally inside the

@@ -178,7 +178,7 @@ fn static_search_code_schema() -> Value {
             "glob",
             json!({
                 "type": "string",
-                "description": "Optional file glob filter such as \"*.rs\" or \"src/**/*.py\" (pass \"\" to search all non-ignored source files)."
+                "description": "Optional repository-relative file glob filter such as \"*.rs\" or \"src/**/*.py\" (pass \"\" to search all non-ignored source files)."
             }),
         ),
         (
@@ -462,7 +462,7 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
         },
         ToolDefinition {
             name: "search_code".into(),
-            description: "Search repository source files (respecting .gitignore) and return top-K ranked, merged numbered code hunks with path:line anchors in one bounded read-only call (prefer this over chaining shell rg/grep followed by multiple read calls).".into(),
+            description: "Search repository text files up to 1 MiB each (respecting ignore files and overlay visibility) and return top-K ranked, merged numbered code hunks with path:line anchors in one bounded read-only call (prefer this over chaining shell rg/grep followed by multiple read calls).".into(),
             parameters_json: serde_json::to_string(&static_search_code_schema())
                 .expect("serialize search_code schema"),
             strict,
