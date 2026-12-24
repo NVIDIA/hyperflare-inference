@@ -1464,25 +1464,23 @@ fn push_rel_components_front(queue: &mut VecDeque<OsString>, rel: &Path) -> std:
     Ok(())
 }
 
-/// Resolves a repository-relative path `rel` for reading against an `overlayfs` `upper_dir` and
-/// `repo_root` (`lowerdir`). Detects ancestor/leaf whiteouts and `user.overlay.opaque=y`
-/// directories so deleted subtrees never fall back to `repo_root`, and blocks symlinks inside
-/// `upper_dir` that escape `upper_dir` or target `.git/`.
-fn resolve_overlay_read_path(
-    repo_root: &Path,
-    upper_dir: &Path,
+/// Resolves a repository-relative path `rel` for reading against canonicalized `overlayfs`
+/// `upper_dir` and `repo_root` (`lowerdir`). Detects ancestor/leaf whiteouts and
+/// `user.overlay.opaque=y` directories so deleted subtrees never fall back to `repo_root`, and
+/// blocks symlinks inside `upper_dir` that escape `upper_dir` or target `.git/`.
+fn resolve_overlay_read_path_canonical(
+    canonical_root: &Path,
+    canonical_upper: &Path,
     rel: &Path,
 ) -> std::io::Result<PathBuf> {
-    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let canonical_upper = fs::canonicalize(upper_dir).unwrap_or_else(|_| upper_dir.to_path_buf());
     let mut queue = VecDeque::new();
     push_rel_components_front(&mut queue, rel)?;
     if queue.is_empty() {
-        return Ok(canonical_upper);
+        return Ok(canonical_upper.to_path_buf());
     }
 
     let mut current_rel = PathBuf::new();
-    let mut opaque_ancestor = is_overlay_opaque_directory(&canonical_upper);
+    let mut opaque_ancestor = is_overlay_opaque_directory(canonical_upper);
     let mut symlink_hops = 0usize;
     let mut followed_symlink = false;
 
@@ -1506,10 +1504,10 @@ fn resolve_overlay_read_path(
                     }
                     let target = fs::read_link(&upper_cur)?;
                     let resolved_rel =
-                        resolve_overlay_symlink_target(&canonical_upper, &current_rel, &target)?;
+                        resolve_overlay_symlink_target(canonical_upper, &current_rel, &target)?;
                     push_rel_components_front(&mut queue, &resolved_rel)?;
                     current_rel.clear();
-                    opaque_ancestor = is_overlay_opaque_directory(&canonical_upper);
+                    opaque_ancestor = is_overlay_opaque_directory(canonical_upper);
                     followed_symlink = true;
                     continue;
                 }
@@ -1526,7 +1524,7 @@ fn resolve_overlay_read_path(
                         ));
                     }
                     let canonical_file = fs::canonicalize(&upper_cur)?;
-                    if !canonical_file.starts_with(&canonical_upper) {
+                    if !canonical_file.starts_with(canonical_upper) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
                             "resolved overlay file escapes worker workspace",
@@ -1553,10 +1551,10 @@ fn resolve_overlay_read_path(
                     ));
                 }
                 let (_, lower_resolved) =
-                    resolve_target_path(&canonical_root, &full_rel).map_err(|e| {
+                    resolve_target_path(canonical_root, &full_rel).map_err(|e| {
                         std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
                     })?;
-                if !lower_resolved.starts_with(&canonical_root) {
+                if !lower_resolved.starts_with(canonical_root) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "resolved lower path escapes repository workspace",
@@ -1564,7 +1562,7 @@ fn resolve_overlay_read_path(
                 }
                 if followed_symlink
                     && lower_resolved
-                        .strip_prefix(&canonical_root)
+                        .strip_prefix(canonical_root)
                         .is_ok_and(path_has_git_segment)
                 {
                     return Err(std::io::Error::new(
@@ -1579,6 +1577,18 @@ fn resolve_overlay_read_path(
     }
 
     Ok(canonical_upper.join(&current_rel))
+}
+
+/// Resolves a repository-relative path `rel` for reading against an `overlayfs` `upper_dir` and
+/// `repo_root` (`lowerdir`).
+fn resolve_overlay_read_path(
+    repo_root: &Path,
+    upper_dir: &Path,
+    rel: &Path,
+) -> std::io::Result<PathBuf> {
+    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical_upper = fs::canonicalize(upper_dir).unwrap_or_else(|_| upper_dir.to_path_buf());
+    resolve_overlay_read_path_canonical(&canonical_root, &canonical_upper, rel)
 }
 
 /// Resolves a repository-relative path `rel` for writing strictly inside `upper_dir`.
@@ -2210,21 +2220,6 @@ pub fn strip_ansi(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Resolves a lower-layer repository path to the file an overlay-aware read must open.
-fn grep_read_path(
-    repo_root: &Path,
-    overlay: Option<&OverlayMountSpec>,
-    resolved: &Path,
-) -> Result<PathBuf, std::io::Error> {
-    let Some(ov) = overlay else {
-        return Ok(resolved.to_path_buf());
-    };
-    let Ok(rel) = resolved.strip_prefix(repo_root) else {
-        return Ok(resolved.to_path_buf());
-    };
-    resolve_overlay_read_path(repo_root, &ov.upper_dir, rel)
-}
-
 /// Returns at most `max_chars` leading characters of `text`, marking a clip with `…`.
 fn clip_chars(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
@@ -2679,9 +2674,25 @@ fn run_grep_with_cancel(
         .and(upper_path.as_ref());
     let upper_is_dir = writable_upper.is_some_and(|p| p.is_dir());
     let upper_is_file = writable_upper.is_some_and(|p| p.is_file());
+    let canon_upper_opt = overlay.and_then(|ov| fs::canonicalize(&ov.upper_dir).ok());
+    let canon_upper_for_resolve = overlay.map(|ov| {
+        canon_upper_opt
+            .clone()
+            .unwrap_or_else(|| ov.upper_dir.clone())
+    });
     let canon_upper_root = overlay
         .filter(|ov| !ov.read_only)
-        .and_then(|ov| fs::canonicalize(&ov.upper_dir).ok());
+        .and(canon_upper_opt.as_ref());
+
+    if !rel_root.as_os_str().is_empty()
+        && let Some(upper_dir) = canon_upper_for_resolve.as_deref()
+        && let Err(err) = resolve_overlay_read_path_canonical(&canon_root, upper_dir, &rel_root)
+        && err.kind() == std::io::ErrorKind::NotFound
+    {
+        return Err(format!(
+            "path {raw_path:?} does not exist inside the repository workspace"
+        ));
+    }
 
     let mut accumulator = GrepAccumulator {
         offset_remaining: offset,
@@ -2706,8 +2717,15 @@ fn run_grep_with_cancel(
         }
         // A path the overlay deleted resolves to nothing, and an unreadable file or directory is
         // skipped: one bad entry does not fail the search.
-        let Ok(read_path) = grep_read_path(repo_root, overlay, &canon_root.join(rel)) else {
-            return;
+        let read_path = match canon_upper_for_resolve.as_deref() {
+            Some(upper_dir) => {
+                let Ok(path) = resolve_overlay_read_path_canonical(&canon_root, upper_dir, rel)
+                else {
+                    return;
+                };
+                path
+            }
+            None => canon_root.join(rel),
         };
         let Ok(canon_read) = fs::canonicalize(&read_path) else {
             return;
@@ -2717,7 +2735,7 @@ fn run_grep_with_cancel(
         let within_lower = canon_read
             .strip_prefix(&canon_root)
             .is_ok_and(|sub| !path_has_git_segment(sub));
-        let within_upper = canon_upper_root.as_ref().is_some_and(|upper_root| {
+        let within_upper = canon_upper_root.is_some_and(|upper_root| {
             canon_read
                 .strip_prefix(upper_root)
                 .is_ok_and(|sub| !path_has_git_segment(sub))
@@ -3953,6 +3971,50 @@ mod tests {
             !found.content.contains("needle deleted"),
             "leaf whiteout must hide deleted lower file from grep: {}",
             found.content
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn grep_explicit_path_on_overlay_deleted_target_errors() {
+        let repo = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::create_dir_all(repo.path().join("deleted_dir")).unwrap();
+        fs::write(repo.path().join("src/gone.rs"), "needle deleted\n").unwrap();
+        fs::write(repo.path().join("deleted_dir/inner.rs"), "needle inner\n").unwrap();
+        if crate::workspace::OverlayfsBackend::is_available_for(repo.path()).is_err() {
+            return;
+        }
+        use crate::workspace::WorkspaceBackend as _;
+        let backend = crate::workspace::OverlayfsBackend;
+        let ws = backend.create_branch(repo.path(), 79).unwrap();
+        let mut exec = ws.tool_executor(logs.path().to_path_buf());
+        let rm_out = exec
+            .shell(
+                "rm-targets",
+                "rm src/gone.rs && rm -rf deleted_dir",
+                None,
+                Some(30),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!rm_out.is_error, "rm failed: {}", rm_out.content);
+
+        let file_res = exec.grep("needle", Some("src/gone.rs"), None, None, None).await;
+        assert!(
+            file_res.is_error && file_res.content.contains("does not exist"),
+            "explicit grep on deleted overlay file must error: {}",
+            file_res.content
+        );
+
+        let dir_res = exec.grep("needle", Some("deleted_dir"), None, None, None).await;
+        assert!(
+            dir_res.is_error && dir_res.content.contains("does not exist"),
+            "explicit grep on deleted overlay directory must error: {}",
+            dir_res.content
         );
     }
 

@@ -1157,9 +1157,12 @@ impl SessionStore {
         if self.read_current_manifest(&manifest_path, file_stem)?.is_some() {
             return Ok(None);
         }
-        let (_, log_bytes) = self.write_generation_log(file_stem, 1, record)?;
+        let (log_path, log_bytes) = self.write_generation_log(file_stem, 1, record)?;
         let manifest = SessionManifest::from_record(record, 1, 1, log_bytes);
-        self.write_manifest(&manifest_path, &manifest)?;
+        if let Err(err) = self.write_manifest(&manifest_path, &manifest) {
+            let _ = fs::remove_file(&log_path);
+            return Err(err);
+        }
         Ok(Some(manifest.revision_token()))
     }
 

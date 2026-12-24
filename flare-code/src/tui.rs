@@ -581,12 +581,23 @@ impl Composer {
         for (idx, (start, end)) in composer_visual_row_ranges(&self.text, width).enumerate() {
             if idx == target_row {
                 let row_slice = &self.text[start..end];
+                // Keep the cursor strictly inside `target_row` when `end` belongs to the next
+                // visual row (soft-wrap or full final row without a trailing newline).
+                let end_belongs_to_next_row = (end < self.text.len()
+                    && self.text.as_bytes().get(end) != Some(&b'\n'))
+                    || (end == self.text.len()
+                        && unicode_width::UnicodeWidthStr::width(row_slice) >= width
+                        && !self.text.ends_with('\n'));
                 let mut col = 0usize;
                 let mut offset = 0usize;
                 if target_col > 0 {
                     for (g_idx, g) in row_slice.grapheme_indices(true) {
                         let g_width = unicode_width::UnicodeWidthStr::width(g);
-                        if col + g_width > target_col && g_idx > 0 {
+                        if col + g_width > target_col {
+                            break;
+                        }
+                        if end_belongs_to_next_row && g_idx + g.len() == row_slice.len() {
+                            offset = g_idx;
                             break;
                         }
                         offset = g_idx + g.len();
@@ -10036,5 +10047,36 @@ mod tests {
         c.move_down_or_history_at(3);
         assert_eq!(c.cursor, 2);
         assert_eq!(c.visual_cursor(3), (1, 0));
+
+        // Up from a non-zero column on a soft-wrapped row must land strictly on the prior row,
+        // never at the soft-wrap byte boundary that visual_cursor maps back to the starting row.
+        c.set_text("a界b".into());
+        assert_eq!(c.visual_cursor(2), (2, 1));
+        c.move_up_or_history_at(2);
+        assert_eq!(c.visual_cursor(2), (1, 0));
+        assert_eq!(c.cursor, 1);
+
+        c.set_text("ab界c".into());
+        c.cursor = 5;
+        assert_eq!(c.visual_cursor(3), (1, 2));
+        c.move_up_or_history_at(3);
+        assert_eq!(c.visual_cursor(3), (0, 1));
+        assert_eq!(c.cursor, 1);
+
+        // Down from the end of a newline-terminated row into a soft-wrapped row must land on the
+        // middle row instead of skipping to the following row.
+        c.set_text("abc\ndefgh".into());
+        c.cursor = 3;
+        assert_eq!(c.visual_cursor(3), (0, 3));
+        c.move_down_or_history_at(3);
+        assert_eq!(c.visual_cursor(3), (1, 2));
+        assert_eq!(c.cursor, 6);
+
+        c.set_text("abcdef\nghi".into());
+        c.cursor = 6;
+        assert_eq!(c.visual_cursor(3), (1, 3));
+        c.move_up_or_history_at(3);
+        assert_eq!(c.visual_cursor(3), (0, 2));
+        assert_eq!(c.cursor, 2);
     }
 }
