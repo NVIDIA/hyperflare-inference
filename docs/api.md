@@ -641,7 +641,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 - **Responses dynamic tool loading.** `tools` accepts
   `{"type":"tool_search","execution":"client","description":...,"parameters":...}`
   to register a client `tool_search` function with `defer_loading: false` and
-  mark the request's client tool-search mode; `execution: "server"` or omitted
+  mark the request's client tool-search mode (`defer_loading: true` and
+  `strict: true` are rejected); `execution: "server"` or omitted
   `execution` remains a rejected hosted server tool. Input items may include
   `{"type":"tool_search_call","call_id":"...","arguments":...}` (lowered to a
   `tool_search` assistant tool call; omitted arguments become `{}`) and

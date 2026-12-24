@@ -5152,6 +5152,49 @@ fn responses_client_tool_search_registers_the_search_function() {
     assert_eq!(tool.parameters, json!({"type":"object","properties":{}}));
     assert!(!tool.declared_parameters);
 
+    let explicit_false = decode(
+        Protocol::Responses,
+        json!({"input":"Hi","tools":[{
+            "type":"tool_search",
+            "execution":"client",
+            "defer_loading":false,
+            "strict":false
+        }]}),
+        false,
+    )
+    .unwrap();
+    assert!(explicit_false.request.client_tool_search);
+    assert_eq!(explicit_false.request.tools.len(), 1);
+
+    for (invalid_tool, expected_message) in [
+        (
+            json!({"type":"tool_search","execution":"client","defer_loading":true}),
+            "defer_loading is only supported on /v1/messages",
+        ),
+        (
+            json!({"type":"tool_search","execution":"client","defer_loading":"yes"}),
+            "defer_loading must be boolean",
+        ),
+        (
+            json!({"type":"tool_search","execution":"client","strict":true,"parameters":{"type":"object"}}),
+            "strict tool schemas are not supported on Responses tool_search tools",
+        ),
+        (
+            json!({"type":"tool_search","execution":"client","strict":"yes"}),
+            "strict must be boolean",
+        ),
+    ] {
+        let error = decode(
+            Protocol::Responses,
+            json!({"input":"Hi","tools":[invalid_tool]}),
+            false,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(error, expected_message);
+    }
+
     for hosted in [
         json!({"type":"tool_search","execution":"server"}),
         json!({"type":"tool_search"}),
@@ -5834,7 +5877,52 @@ fn hosted_history_blocks_are_skipped_only_when_dropping_hosted_tools() {
         error.contains("unsupported content type web_search_tool_result"),
         "{error}"
     );
-    assert!(decode_with(Protocol::Messages, web_result_only, true).is_ok());
+    let decoded = decode_with(Protocol::Messages, web_result_only, true).unwrap();
+    assert!(
+        !decoded
+            .request
+            .options
+            .template
+            .contains_key("continue_final_message")
+    );
+    let Input::Conversation(empty_messages) = decoded.request.input else {
+        panic!()
+    };
+    assert!(empty_messages.is_empty());
+
+    let trailing_hosted_assistant = json!({
+        "max_tokens": 32,
+        "messages": [
+            {"role":"user","content":"Find news"},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"srv_mid","name":"web_search","input":{"query":"a"}}
+            ]},
+            {"role":"user","content":[
+                {"type":"web_search_tool_result","tool_use_id":"srv_mid","content":[]}
+            ]},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"srv_end","name":"web_search","input":{"query":"b"}}
+            ]}
+        ]
+    });
+    let decoded = decode_with(Protocol::Messages, trailing_hosted_assistant, true).unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 3);
+    assert!(
+        !decoded
+            .request
+            .options
+            .template
+            .contains_key("continue_final_message")
+    );
+    let Input::Conversation(trimmed_messages) = decoded.request.input else {
+        panic!()
+    };
+    assert_eq!(trimmed_messages.len(), 1);
+    assert_eq!(trimmed_messages[0].role, inference::Role::User);
+    assert_eq!(
+        trimmed_messages[0].parts,
+        vec![inference::Part::Text("Find news".into())]
+    );
 
     let responses = json!({
         "input": [
@@ -6111,6 +6199,17 @@ fn surviving_client_tool_with_dropped_hosted_name_retains_named_tool_choice() {
         decoded.request.tool_choice,
         ToolChoice::Named("search".into())
     );
+
+    let dated_type_choice = json!({
+        "max_tokens": 32,
+        "messages": [{"role":"user","content":"Hi"}],
+        "tools": [{"type":"web_search_20250305","name":"web_search"}],
+        "tool_choice": {"type":"tool","name":"web_search_20250305"}
+    });
+    let decoded = decode_with(Protocol::Messages, dated_type_choice, true).unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 1);
+    assert!(decoded.request.tools.is_empty());
+    assert_eq!(decoded.request.tool_choice, ToolChoice::Auto);
 }
 
 #[test]

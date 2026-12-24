@@ -14,6 +14,8 @@ pub(super) use decode::{
     DecodeOptions, attach_raw_strict_tool_parameters,
     decode, decode_with_options_and_prior,
 };
+#[cfg(test)]
+pub(super) use decode::test_native;
 pub(super) use encode::{Encoder, Frame, PromptUsage};
 use serde_json::Value;
 

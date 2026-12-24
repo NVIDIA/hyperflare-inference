@@ -350,6 +350,7 @@ fn anthropic_messages(
             _ => return Err("Messages roles must be user, assistant, or system".into()),
         };
         let mut parts = vec![];
+        let mut dropped_hosted_block = false;
         if let Some(blocks) = v["content"].as_array() {
             for block in blocks {
                 let kind = field(block, "type")?;
@@ -357,6 +358,7 @@ fn anthropic_messages(
                     && matches!(kind, "server_tool_use" | "web_search_tool_result")
                 {
                     *dropped_hosted_tools_count += 1;
+                    dropped_hosted_block = true;
                     continue;
                 }
                 parts.extend(match kind {
@@ -427,6 +429,9 @@ fn anthropic_messages(
                 continue;
             }
         }
+        if dropped_hosted_block && parts.is_empty() {
+            continue;
+        }
         messages.push(Message {
             role,
             parts,
@@ -487,7 +492,7 @@ fn parse_responses_tool_entries(
             }
         } else if allow_client_tool_search && is_client_tool_search(entry) {
             *client_tool_search = true;
-            parsed.push(tool_search_tool(entry));
+            parsed.push(tool_search_tool(entry)?);
         } else {
             if let Some(t) = parse_tool_entry(
                 entry,
@@ -672,11 +677,6 @@ fn responses_messages(
                         deferred.defer_loading = true;
                         tool_indices.insert(native_name.clone(), tools.len());
                         tools.push(deferred);
-                    }
-                    if !discovered_tool_names
-                        .iter()
-                        .any(|existing| existing == &native_name)
-                    {
                         discovered_tool_names.push(native_name.clone());
                     }
                     if loaded_so_far.insert(native_name.clone()) {
@@ -773,12 +773,22 @@ fn responses_messages(
     flush_pending_discovered_tools(&mut messages, &mut pending_discovered_tools);
     Ok((instructions, messages))
 }
-fn tool_search_tool(v: &Value) -> Tool {
+fn tool_search_tool(v: &Value) -> Result<Tool> {
+    if flag(v, "defer_loading", false)? {
+        return Err(unsupported(
+            "defer_loading is only supported on /v1/messages",
+        ));
+    }
+    if flag(v, "strict", false)? {
+        return Err(unsupported(
+            "strict tool schemas are not supported on Responses tool_search tools",
+        ));
+    }
     let declared = v.get("parameters").filter(|p| !p.is_null());
     let parameters = declared
         .cloned()
         .unwrap_or_else(|| json!({"type":"object","properties":{}}));
-    Tool {
+    Ok(Tool {
         name: "tool_search".into(),
         namespace: None,
         namespace_description: None,
@@ -794,7 +804,7 @@ fn tool_search_tool(v: &Value) -> Tool {
         custom: false,
         defer_loading: false,
         grammar: None,
-    }
+    })
 }
 fn parse_tool_entry(
     v: &Value,
@@ -806,12 +816,11 @@ fn parse_tool_entry(
 ) -> Result<Option<Tool>> {
     if is_hosted_tool(protocol, v) {
         if decode_options.drop_hosted_tools {
-            if let Some(name) = v
-                .get("name")
-                .and_then(Value::as_str)
-                .or_else(|| v.get("type").and_then(Value::as_str))
-            {
+            if let Some(name) = v.get("name").and_then(Value::as_str) {
                 dropped_hosted_tools.insert(name.to_owned());
+            }
+            if let Some(kind) = v.get("type").and_then(Value::as_str) {
+                dropped_hosted_tools.insert(kind.to_owned());
             }
             *dropped_hosted_tools_count += 1;
             return Ok(None);
@@ -1428,7 +1437,13 @@ pub(crate) fn decode_with_options_and_prior(
             }
         }
     }
-    if !tools.is_empty() && tools.iter().all(|tool| tool.defer_loading) {
+    // Messages rejects all-deferred top-level tool lists upfront. Chat and Responses
+    // reject top-level `defer_loading: true` above, while Responses `tool_search_output`
+    // discoveries validate through `Request::validate_with_prior_loaded` after input decoding.
+    if protocol == Protocol::Messages
+        && !tools.is_empty()
+        && tools.iter().all(|tool| tool.defer_loading)
+    {
         return Err("at least one tool must have defer_loading set to false".into());
     }
     let (mut options, text_format) = options(&body, protocol)?;
@@ -1812,6 +1827,17 @@ pub(crate) fn attach_raw_strict_tool_parameters(
 }
 
 #[cfg(test)]
+pub(in crate::server) fn test_native(
+    encoder: crate::frontend::PromptEncoder,
+) -> (
+    crate::frontend::Frontend,
+    crate::grammar::GrammarCompiler,
+    crate::model::ModelConfig,
+) {
+    native_prompt_tests::native(encoder)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn string_stops(value: Option<&Value>) -> Result<Vec<String>> {
@@ -1922,7 +1948,9 @@ mod native_prompt_tests {
     use sha2::{Digest, Sha256};
     use tokenizers::{AddedToken, Tokenizer};
 
-    fn native(encoder: PromptEncoder) -> (Frontend, GrammarCompiler, crate::model::ModelConfig) {
+    pub(super) fn native(
+        encoder: PromptEncoder,
+    ) -> (Frontend, GrammarCompiler, crate::model::ModelConfig) {
         renderer(encoder, None, TemplateEncoding::Text)
     }
 
@@ -6706,5 +6734,136 @@ SOURCE: /[\s\S]+/
             .find(|tool| tool["function"]["name"] == "undeclared")
             .expect("undeclared tool must be presented to the output grammar");
         assert!(undeclared["function"].get("parameters").is_none());
+    }
+
+    #[test]
+    fn messages_dropped_hosted_only_turns_do_not_set_continue_final_message_and_prepare_cleanly() {
+        use crate::model::contract::{ToolParser, ToolParserKind};
+
+        let raw = r#"{
+            "max_tokens": 32,
+            "tools": [
+                {"type":"web_search_20250305","name":"web_search"},
+                {"name":"lookup","description":"Lookup record","strict":true,"input_schema":{
+                    "type":"object",
+                    "additionalProperties":false,
+                    "required":["id"],
+                    "properties":{"id":{"type":"integer","minimum":1}}
+                }}
+            ],
+            "messages": [
+                {"role":"user","content":"Start"},
+                {"role":"assistant","content":[
+                    {"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"a"}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}
+                ]},
+                {"role":"user","content":"Now call lookup"},
+                {"role":"assistant","content":[
+                    {"type":"server_tool_use","id":"srv_2","name":"web_search","input":{"query":"b"}}
+                ]}
+            ]
+        }"#;
+        let decode_options = DecodeOptions {
+            drop_hosted_tools: true,
+        };
+        let mut decoded = decode_with_options_and_prior(
+            Protocol::Messages,
+            serde_json::from_str(raw).unwrap(),
+            false,
+            decode_options,
+            &[],
+        )
+        .unwrap();
+        attach_raw_strict_tool_parameters(
+            Protocol::Messages,
+            raw.as_bytes(),
+            &mut decoded.request.tools,
+            decode_options,
+        )
+        .unwrap();
+        assert_eq!(decoded.dropped_hosted_tools, 4);
+        assert!(
+            !decoded
+                .request
+                .options
+                .template
+                .contains_key("continue_final_message"),
+            "dropping a trailing hosted-only assistant turn must not set continue_final_message"
+        );
+        let Input::Conversation(messages) = &decoded.request.input else {
+            panic!("expected conversation input");
+        };
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|m| m.role == Role::User && !m.parts.is_empty()));
+
+        for (label, (frontend, compiler, config)) in [
+            ("deepseek_v41", native(PromptEncoder::DeepseekV41)),
+            ("deepseek_v4", native(PromptEncoder::DeepseekV4)),
+            ("tml_v0", native(PromptEncoder::TmlV0)),
+        ] {
+            let prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{label}: prepare_inference failed: {error}"));
+            assert!(
+                prepared.prompt.grammar.is_some(),
+                "{label}: strict client tool must compile a grammar"
+            );
+        }
+
+        let template = concat!(
+            "T={{ tools | default([]) | tojson }}{% mark %}",
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% mark %}{% endfor %}<assistant>"
+        );
+        let (jinja_frontend, jinja_compiler, mut jinja_config) = renderer(
+            PromptEncoder::Jinja,
+            Some(template),
+            TemplateEncoding::Text,
+        );
+        jinja_config.contract.frontend.rejected_tokens.clear();
+        jinja_config.contract.frontend.reasoning = None;
+        jinja_config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let (normalized, _, options) =
+            crate::server::request::template_inputs(&jinja_frontend, &decoded.request, 0).unwrap();
+        assert!(options.get("continue_final_message").is_none());
+        assert_eq!(options.get("add_generation_prompt"), None);
+        assert_eq!(normalized.len(), 2);
+        assert!(normalized.iter().all(|m| m["role"] == "user"));
+        let jinja_prepared = crate::server::request::prepare_inference(
+            &jinja_frontend,
+            None,
+            &jinja_compiler,
+            &jinja_config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(
+            jinja_prepared
+                .rendered_prompt
+                .ends_with("<user>Start</user><user>Now call lookup</user><assistant>"),
+            "{}",
+            jinja_prepared.rendered_prompt
+        );
+        assert!(!jinja_prepared.rendered_prompt.contains("<assistant></assistant>"));
+        assert!(!jinja_prepared.rendered_prompt.contains("<user></user>"));
+        assert!(jinja_prepared.prompt.grammar.is_some());
     }
 }

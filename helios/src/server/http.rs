@@ -174,7 +174,6 @@ fn decode_and_splice_request(
     let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
         .map_err(|(status, message)| PreparationError::Http(status, message))?;
     let mut previous_cache = None;
-    let mut prior_tools = Vec::new();
     if protocol == Protocol::Responses {
         if let Some(Value::String(prev_id)) = body.get("previous_response_id") {
             if !prev_id.is_empty() {
@@ -184,17 +183,19 @@ fn decode_and_splice_request(
                     .cloned()
                     .or_else(|| responses.get(prev_id.as_str()))
                     .ok_or_else(|| PreparationError::PreviousResponseNotFound(prev_id.clone()))?;
-                prior_tools = found.discovered_tools.clone();
                 previous_cache = Some(found);
             }
         }
     }
+    let prior_tools = previous_cache
+        .as_deref()
+        .map_or(&[][..], |found| found.discovered_tools.as_slice());
     let mut decoded = protocol::decode_with_options_and_prior(
         protocol,
         body,
         count,
         decode_options,
-        &prior_tools,
+        prior_tools,
     )
     .map_err(preparation_error)?;
     let own_tools = &mut decoded.request.tools[..decoded.own_tool_count];
@@ -2603,6 +2604,275 @@ mod tests {
                 }
             ])
         );
+    }
+
+    #[test]
+    fn responses_upfront_tool_echoed_in_tool_search_output_keeps_turn_two_continuation_valid() {
+        let empty_store = super::responses::ResponseStore::default();
+        let (frontend, compiler, config) =
+            protocol::test_native(crate::frontend::PromptEncoder::DeepseekV41);
+
+        // Case 1: Turn 1 declares `upfront` at top level and `tool_search_output` echoes only
+        // `upfront`. `upfront` must not be cached in `discovered_tools` without a ToolReference,
+        // so Turn 2 with omitted `tools` or only `tool_search` neither fails with HTTP 400 nor
+        // carries a ghosted deferred `upfront`.
+        let turn1_upfront_only_raw = r#"{
+            "store": true,
+            "tools": [
+                {"type": "function", "name": "upfront", "description": "Upfront tool", "strict": true, "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["x"],
+                    "properties": {"x": {"type": "integer", "minimum": 1}}
+                }}
+            ],
+            "input": [
+                {"role": "user", "content": "Find tools"},
+                {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+                {"type": "tool_search_output", "call_id": "c1", "tools": [
+                    {"type": "function", "name": "upfront", "description": "Upfront tool", "strict": true, "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["x"],
+                        "properties": {"x": {"type": "integer", "minimum": 1}}
+                    }}
+                ]}
+            ]
+        }"#;
+        let (turn1_decoded, turn1_conv, turn1_discovered, _) = decode_and_splice_request(
+            Protocol::Responses,
+            turn1_upfront_only_raw.as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions::default(),
+            false,
+            None,
+            &empty_store,
+        )
+        .ok()
+        .expect("Turn 1 upfront-only echo must decode");
+        assert!(turn1_decoded.discovered_tool_names.is_empty());
+        assert!(turn1_discovered.is_empty());
+        assert!(
+            !turn1_conv
+                .iter()
+                .flat_map(|message| message.parts.iter())
+                .any(|part| matches!(part, inference::Part::ToolReference(_)))
+        );
+        let turn1_cache = std::sync::Arc::new(CachedResponse::new(
+            "resp_upfront_only".into(),
+            turn1_conv,
+            turn1_discovered,
+            None,
+            None,
+        ));
+        let store = super::responses::ResponseStore::default();
+        assert!(store.insert(turn1_cache.clone()));
+
+        let turn2_no_tools_raw = r#"{
+            "previous_response_id": "resp_upfront_only",
+            "input": "Follow up without repeating tools"
+        }"#;
+        let (turn2_no_tools, _, _, _) = decode_and_splice_request(
+            Protocol::Responses,
+            turn2_no_tools_raw.as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions::default(),
+            false,
+            None,
+            &store,
+        )
+        .ok()
+        .expect("Turn 2 without top-level tools must not fail validation");
+        assert!(turn2_no_tools.request.tools.is_empty());
+        let prepared_no_tools = request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &turn2_no_tools.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(prepared_no_tools.output.unwrap().content.tools.is_empty());
+
+        let turn2_search_only_raw = r#"{
+            "previous_response_id": "resp_upfront_only",
+            "input": "Search again",
+            "tools": [{"type": "tool_search", "execution": "client"}]
+        }"#;
+        let (turn2_search_only, _, _, _) = decode_and_splice_request(
+            Protocol::Responses,
+            turn2_search_only_raw.as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions::default(),
+            false,
+            None,
+            &store,
+        )
+        .ok()
+        .expect("Turn 2 with tool_search must decode cleanly");
+        assert_eq!(
+            turn2_search_only
+                .request
+                .tools
+                .iter()
+                .map(inference::Tool::native_name)
+                .collect::<Vec<_>>(),
+            vec!["tool_search"]
+        );
+
+        // Case 2: Turn 1 declares `upfront` at top level and `tool_search_output` returns both
+        // `upfront` and a newly discovered strict tool `later`. Only `later` is cached in
+        // `discovered_tools` (matching its single `Part::ToolReference`), so Turn 2 keeps `later`
+        // active with its strict grammar and avoids ghosting `upfront`.
+        let turn1_mixed_raw = r#"{
+            "store": true,
+            "tools": [
+                {"type": "function", "name": "upfront", "description": "Upfront tool", "strict": true, "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["x"],
+                    "properties": {"x": {"type": "integer", "minimum": 1}}
+                }}
+            ],
+            "input": [
+                {"role": "user", "content": "Find tools"},
+                {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+                {"type": "tool_search_output", "call_id": "c1", "tools": [
+                    {"type": "function", "name": "upfront", "description": "Upfront tool", "strict": true, "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["x"],
+                        "properties": {"x": {"type": "integer", "minimum": 1}}
+                    }},
+                    {"type": "function", "name": "later", "description": "Discovered strict tool", "strict": true, "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["price"],
+                        "properties": {"price": {"type": "number", "minimum": 0.30}}
+                    }}
+                ]}
+            ]
+        }"#;
+        let (turn1_mixed, mixed_conv, mixed_discovered, _) = decode_and_splice_request(
+            Protocol::Responses,
+            turn1_mixed_raw.as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions::default(),
+            true,
+            None,
+            &empty_store,
+        )
+        .ok()
+        .expect("Turn 1 mixed upfront + discovered echo must decode");
+        assert_eq!(turn1_mixed.discovered_tool_names, vec!["later"]);
+        assert_eq!(
+            mixed_discovered
+                .iter()
+                .map(inference::Tool::native_name)
+                .collect::<Vec<_>>(),
+            vec!["later"]
+        );
+        let mixed_cache = std::sync::Arc::new(CachedResponse::new(
+            "resp_mixed".into(),
+            mixed_conv,
+            mixed_discovered,
+            None,
+            None,
+        ));
+
+        let turn2_mixed_omitted_raw = r#"{
+            "previous_response_id": "resp_mixed",
+            "input": "Use the discovered tool"
+        }"#;
+        let (turn2_omitted, _, _, _) = decode_and_splice_request(
+            Protocol::Responses,
+            turn2_mixed_omitted_raw.as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions::default(),
+            true,
+            Some(mixed_cache.clone()),
+            &empty_store,
+        )
+        .ok()
+        .expect("Turn 2 continuation with omitted top-level tools must keep later active");
+        assert_eq!(
+            turn2_omitted
+                .request
+                .tools
+                .iter()
+                .map(inference::Tool::native_name)
+                .collect::<Vec<_>>(),
+            vec!["later"]
+        );
+        let prepared_omitted = request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &turn2_omitted.request,
+            0,
+            false,
+        )
+        .unwrap();
+        let omitted_tools = prepared_omitted.output.unwrap().content.tools;
+        assert_eq!(omitted_tools.len(), 1);
+        assert_eq!(omitted_tools[0]["function"]["name"], "later");
+        assert!(prepared_omitted.prompt.grammar.is_some());
+
+        let turn2_mixed_repeated_raw = r#"{
+            "previous_response_id": "resp_mixed",
+            "input": "Use either tool",
+            "tools": [
+                {"type": "function", "name": "upfront", "description": "Upfront tool", "strict": true, "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["x"],
+                    "properties": {"x": {"type": "integer", "minimum": 1}}
+                }}
+            ]
+        }"#;
+        let (turn2_repeated, _, _, _) = decode_and_splice_request(
+            Protocol::Responses,
+            turn2_mixed_repeated_raw.as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions::default(),
+            true,
+            Some(mixed_cache),
+            &empty_store,
+        )
+        .ok()
+        .expect("Turn 2 continuation repeating upfront must keep both tools active");
+        let prepared_repeated = request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &turn2_repeated.request,
+            0,
+            false,
+        )
+        .unwrap();
+        let repeated_tools = prepared_repeated.output.unwrap().content.tools;
+        let repeated_names: Vec<&str> = repeated_tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(repeated_names, vec!["upfront", "later"]);
+        assert!(prepared_repeated.prompt.grammar.is_some());
     }
 }
 
