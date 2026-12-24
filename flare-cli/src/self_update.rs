@@ -1,0 +1,2101 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! Standalone host-side `flare update` and background auto-update for installations
+//! created by `install.sh` or `install.ps1` (identified by `install.json`).
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(any(windows, test))]
+use flate2::Crc;
+#[cfg(any(windows, test))]
+use flate2::read::DeflateDecoder;
+#[cfg(any(unix, test))]
+use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+/// Official GitHub repository publishing Flare binary release archives.
+pub const DEFAULT_RELEASE_REPO: &str = "NVIDIA/hyperflare-inference";
+/// Default base URL for GitHub Release redirects and downloads (avoids unauthenticated REST API rate limits).
+pub const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/NVIDIA/hyperflare-inference/releases";
+
+const AUTO_CHECK_COOLDOWN_SECS: u64 = 6 * 3600;
+const AUTO_ERROR_BACKOFF_SECS: u64 = 3600;
+const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SUMS_BYTES: u64 = 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 16_384;
+const MAX_PROBE_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// Metadata written by `install.sh` and `install.ps1` to identify a standalone installation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallMetadata {
+    pub schema_version: u32,
+    pub method: String,
+    #[serde(default = "default_repo")]
+    pub repo: String,
+    pub install_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_link: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub installed_version: String,
+}
+
+/// Persisted background update check state and one-shot startup swap notice.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_swap_notice: Option<SwapNotice>,
+}
+
+/// Records an automatic binary swap so the next startup displays an `[    OK    ]` notice once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwapNotice {
+    pub from: String,
+    pub to: String,
+}
+
+/// Options controlling `flare update`.
+#[derive(Clone, Debug, Default)]
+pub struct UpdateOptions {
+    pub version: Option<String>,
+    pub check: bool,
+    pub force: bool,
+    pub background: bool,
+}
+
+/// Outcome of an update or check invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    UpToDate { current: String, latest: String },
+    UpdateAvailable { current: String, latest: String },
+    Updated { from: String, to: String },
+    SkippedNotEligible,
+    SkippedBusy,
+}
+
+fn default_repo() -> String {
+    DEFAULT_RELEASE_REPO.to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn user_agent() -> String {
+    format!("flare/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn install_json_path(install_root: &Path) -> PathBuf {
+    install_root.join("install.json")
+}
+
+fn update_state_path(install_root: &Path) -> PathBuf {
+    install_root.join("update-state.json")
+}
+
+fn update_lock_path(install_root: &Path) -> PathBuf {
+    install_root.join(".update.lock")
+}
+
+/// Locate the standalone `install.json` governing `exe`, if any.
+///
+/// Only binaries inside an installation created by `install.sh` (versioned
+/// `<root>/versions/<ver>/flare`) or `install.ps1` (`<root>/flare.exe`) match.
+/// Package-managed binaries (`/usr/bin/flare`), Orbit agent copies
+/// (`~/.local/lib/flare-agent/flare`), manual extracts, and source builds return `None`.
+pub fn discover_install(exe: &Path) -> Option<(PathBuf, InstallMetadata)> {
+    let resolved = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let parent = resolved.parent()?;
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(parent.to_path_buf());
+    if let Some(grandparent) = parent.parent()
+        && grandparent.file_name().and_then(|n| n.to_str()) == Some("versions")
+        && let Some(root) = grandparent.parent()
+    {
+        candidates.push(root.to_path_buf());
+    }
+    for root in candidates {
+        let path = install_json_path(&root);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<InstallMetadata>(&raw) else {
+            continue;
+        };
+        if meta.schema_version == 1 && meta.method == "installer" {
+            return Some((root, meta));
+        }
+    }
+    None
+}
+
+fn read_update_state(install_root: &Path) -> UpdateState {
+    fs::read_to_string(update_state_path(install_root))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Failure> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("path {} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent)?;
+    let mut content = serde_json::to_string_pretty(value)?;
+    content.push('\n');
+    let nonce = random_nonce();
+    let temp = parent.join(format!(
+        ".{}.{}.{nonce}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("flare"),
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), Failure> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        replace_file_atomic(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if dst.exists() {
+            let _ = fs::remove_file(dst);
+        }
+    }
+    fs::rename(src, dst)
+}
+
+fn random_nonce() -> String {
+    let mut bytes = [0u8; 8];
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        bytes = (nanos as u64).to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Parse a stable `MAJOR.MINOR.PATCH` version (with optional leading `v`).
+pub fn parse_semver(text: &str) -> Option<(u64, u64, u64)> {
+    let stripped = strip_version_prefix(text.trim());
+    let mut parts = stripped.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Normalize a user-supplied release tag or version (for example `0.8.0` -> `v0.8.0`).
+pub fn normalize_tag(version: &str) -> Result<String, Failure> {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err(format!("invalid release version {version:?}").into());
+    }
+    if trimmed.as_bytes()[0].is_ascii_digit() {
+        Ok(format!("v{trimmed}"))
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+/// Strip a leading `v` when followed by a digit (`v0.8.0` -> `0.8.0`).
+pub fn strip_version_prefix(tag: &str) -> &str {
+    match tag.strip_prefix('v') {
+        Some(rest) if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => rest,
+        _ => tag,
+    }
+}
+
+/// Map `(os, arch)` to the GitHub Release archive published by `.github/workflows/release.yml`.
+pub fn asset_name_for_platform(os: &str, arch: &str) -> Result<&'static str, Failure> {
+    match (os, arch) {
+        ("linux", "x86_64") => Ok("flare-linux-amd64.tgz"),
+        ("linux", "aarch64") => Ok("flare-linux-arm64.tgz"),
+        ("windows", "x86_64") => Ok("flare-windows-amd64.zip"),
+        ("windows", "aarch64") => Ok("flare-windows-arm64.zip"),
+        _ => Err(format!("no published Flare release archive for {os}/{arch}").into()),
+    }
+}
+
+/// Parse `flare --version` output (`flare <VERSION>`).
+pub fn parse_flare_version_output(stdout: &str) -> Result<String, Failure> {
+    let trimmed = stdout.trim();
+    let version = trimmed
+        .strip_prefix("flare ")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("unexpected `flare --version` output: {trimmed:?}"))?;
+    Ok(version.to_owned())
+}
+
+fn http_agent(timeout: Duration, https_only: bool, follow_redirects: bool) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .https_only(https_only)
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false);
+    if !follow_redirects {
+        builder = builder.max_redirects(0);
+    }
+    builder.build().into()
+}
+
+/// Resolve the latest release tag via HTTP redirect on `<release_base_url>/latest`
+/// (avoiding unauthenticated GitHub REST API rate limits).
+pub fn resolve_latest_tag(release_base_url: &str) -> Result<String, Failure> {
+    let base = release_base_url.trim_end_matches('/');
+    let latest_url = format!("{base}/latest");
+    let https_only = base.starts_with("https://");
+    let agent = http_agent(METADATA_TIMEOUT, https_only, false);
+
+    let mut location: Option<String> = None;
+    for use_head in [true, false] {
+        let req = if use_head {
+            agent.head(&latest_url)
+        } else {
+            agent.get(&latest_url)
+        };
+        let response = req
+            .header("User-Agent", &user_agent())
+            .call()
+            .map_err(|e| format!("failed to resolve latest release from {latest_url}: {e}"))?;
+        let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            if let Some(loc) = response.headers().get("location").and_then(|v| v.to_str().ok()) {
+                location = Some(loc.to_owned());
+                break;
+            }
+            return Err(format!("redirect from {latest_url} lacked a Location header").into());
+        }
+        if use_head && status == 405 {
+            continue;
+        }
+        return Err(format!(
+            "latest release endpoint {latest_url} returned HTTP {status} instead of a tag redirect"
+        )
+        .into());
+    }
+
+    let loc = location.ok_or_else(|| format!("no redirect returned from {latest_url}"))?;
+    let (_, after_tag) = loc.rsplit_once("/tag/").ok_or_else(|| {
+        format!("latest release redirect {loc:?} did not point to a /tag/<VERSION> path")
+    })?;
+    let tag = after_tag
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    normalize_tag(tag)
+}
+
+/// Parse a `sha256sum`-formatted `SHA256SUMS` body and return the 32-byte digest for `asset_name`.
+pub fn parse_sha256sums(sums_text: &str, asset_name: &str) -> Result<[u8; 32], Failure> {
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hex_digest) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*').trim_start_matches("./");
+        if name == asset_name {
+            return unhex32(hex_digest)
+                .map_err(|e| format!("invalid SHA-256 digest for {asset_name} in SHA256SUMS: {e}").into());
+        }
+    }
+    Err(format!("SHA256SUMS does not contain an entry for {asset_name}").into())
+}
+
+fn unhex32(text: &str) -> Result<[u8; 32], String> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return Err(format!("expected 64 hex characters, got {}", bytes.len()));
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+        let hi = hex_nibble(pair[0]).ok_or_else(|| format!("invalid hex byte at {i}"))?;
+        let lo = hex_nibble(pair[1]).ok_or_else(|| format!("invalid hex byte at {i}"))?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn constant_time_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn download_bytes(url: &str, timeout: Duration, https_only: bool, max_bytes: u64) -> Result<Vec<u8>, Failure> {
+    let agent = http_agent(timeout, https_only, true);
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", &user_agent())
+        .call()
+        .map_err(|e| format!("failed to download {url}: {e}"))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(format!("download {url} returned HTTP {status}").into());
+    }
+    let mut data = Vec::new();
+    let mut reader = response
+        .body_mut()
+        .as_reader()
+        .take(max_bytes.saturating_add(1));
+    reader
+        .read_to_end(&mut data)
+        .map_err(|e| format!("failed reading {url}: {e}"))?;
+    if data.len() as u64 > max_bytes {
+        return Err(format!("download {url} exceeded {max_bytes}-byte limit").into());
+    }
+    Ok(data)
+}
+
+fn verify_official_download_url(release_base_url: &str, url: &str) -> Result<(), Failure> {
+    if release_base_url.trim_end_matches('/') == DEFAULT_RELEASE_BASE_URL {
+        let required_prefix = format!("{DEFAULT_RELEASE_BASE_URL}/download/");
+        if !url.starts_with(&required_prefix) {
+            return Err(format!("refusing release download from unexpected URL {url}").into());
+        }
+    }
+    Ok(())
+}
+
+/// Download `SHA256SUMS` and the platform archive for `tag`, enforcing strict SHA-256 verification.
+pub fn fetch_verified_archive(
+    release_base_url: &str,
+    tag: &str,
+    asset_name: &str,
+) -> Result<Vec<u8>, Failure> {
+    let base = release_base_url.trim_end_matches('/');
+    let https_only = base.starts_with("https://");
+    let sums_url = format!("{base}/download/{tag}/SHA256SUMS");
+    let archive_url = format!("{base}/download/{tag}/{asset_name}");
+    verify_official_download_url(base, &sums_url)?;
+    verify_official_download_url(base, &archive_url)?;
+
+    let sums_bytes = download_bytes(&sums_url, METADATA_TIMEOUT, https_only, MAX_SUMS_BYTES)?;
+    let sums_text = String::from_utf8(sums_bytes)
+        .map_err(|e| format!("SHA256SUMS is not valid UTF-8: {e}"))?;
+    let expected = parse_sha256sums(&sums_text, asset_name)?;
+
+    let archive = download_bytes(&archive_url, DOWNLOAD_TIMEOUT, https_only, MAX_ARCHIVE_BYTES)?;
+    let actual_slice = Sha256::digest(&archive);
+    let mut actual = [0u8; 32];
+    actual.copy_from_slice(&actual_slice);
+    if !constant_time_equal(&actual, &expected) {
+        return Err(format!(
+            "SHA-256 mismatch for {asset_name}: expected {}, got {}",
+            hex_encode(&expected),
+            hex_encode(&actual)
+        )
+        .into());
+    }
+    Ok(archive)
+}
+
+fn validate_archive_relpath(raw: &str) -> Result<Option<PathBuf>, Failure> {
+    let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "flare" {
+        return Ok(None);
+    }
+    let Some(stripped) = trimmed.strip_prefix("flare/") else {
+        return Err(format!("unexpected archive entry outside flare/: {raw:?}").into());
+    };
+    if stripped.is_empty() || stripped.contains('\\') || stripped.starts_with('/') {
+        return Err(format!("invalid archive entry path {raw:?}").into());
+    }
+    let mut rel = PathBuf::new();
+    for segment in stripped.split('/') {
+        if segment.is_empty() || matches!(segment, "." | "..") {
+            return Err(format!("invalid archive entry path {raw:?}").into());
+        }
+        if segment.chars().any(|c| c == '\0' || c < ' ' || c == ':') {
+            return Err(format!("invalid character in archive entry path {raw:?}").into());
+        }
+        rel.push(segment);
+    }
+    if matches!(
+        rel.to_str(),
+        Some("install.json" | "update-state.json" | ".update.lock")
+    ) {
+        return Err(format!("archive entry {raw:?} collides with installer metadata").into());
+    }
+    for comp in rel.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!("non-normal path component in archive entry {raw:?}").into());
+        }
+    }
+    Ok(Some(rel))
+}
+
+/// Extract a release `.tgz` archive into `dest_dir` (stripping the leading `flare/` directory)
+/// and validate the extracted ELF binary against `expected_arch`.
+#[cfg(any(unix, test))]
+pub fn extract_tgz_to_dir(
+    archive: &[u8],
+    dest_dir: &Path,
+    expected_arch: &str,
+) -> Result<(), Failure> {
+    fs::create_dir_all(dest_dir)?;
+    let mut decoder = GzDecoder::new(archive);
+    let mut header = [0u8; 512];
+    let mut gnu_long_name: Option<String> = None;
+    let mut pax_path: Option<String> = None;
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+
+    loop {
+        if !read_full_block(&mut decoder, &mut header)? {
+            break;
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        verify_tar_checksum(&header)?;
+        let size = parse_tar_octal(&header[124..136])?;
+        let typeflag = header[156];
+        let padded_size = size
+            .checked_add(511)
+            .ok_or("tar entry size overflow")?
+            / 512
+            * 512;
+
+        if typeflag == b'L' {
+            if size > 64 * 1024 {
+                return Err("tar GNU longname entry exceeds 64 KiB".into());
+            }
+            let mut raw = vec![0u8; size as usize];
+            decoder.read_exact(&mut raw)?;
+            discard_exact(&mut decoder, padded_size - size)?;
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            gnu_long_name = Some(String::from_utf8_lossy(&raw[..end]).into_owned());
+            continue;
+        }
+
+        if typeflag == b'x' || typeflag == b'g' {
+            if size > 64 * 1024 {
+                return Err("tar PAX header exceeds 64 KiB".into());
+            }
+            let mut raw = vec![0u8; size as usize];
+            decoder.read_exact(&mut raw)?;
+            discard_exact(&mut decoder, padded_size - size)?;
+            if typeflag == b'x' {
+                pax_path = parse_pax_path(&raw);
+            }
+            continue;
+        }
+
+        entries += 1;
+        if entries > MAX_ARCHIVE_ENTRIES {
+            return Err("release archive exceeds entry count limit".into());
+        }
+
+        let entry_path = if let Some(p) = pax_path.take() {
+            let _ = gnu_long_name.take();
+            p
+        } else if let Some(long) = gnu_long_name.take() {
+            long
+        } else {
+            let name = c_str_field(&header[0..100]);
+            let prefix = c_str_field(&header[345..500]);
+            if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        let Some(rel) = validate_archive_relpath(&entry_path)? else {
+            discard_exact(&mut decoder, padded_size)?;
+            continue;
+        };
+        let out_path = dest_dir.join(&rel);
+
+        match typeflag {
+            b'5' => {
+                fs::create_dir_all(&out_path)?;
+                discard_exact(&mut decoder, padded_size)?;
+            }
+            0 | b'0' => {
+                total_bytes = total_bytes
+                    .checked_add(size)
+                    .ok_or("release archive total extracted size overflow")?;
+                if total_bytes > MAX_EXTRACTED_BYTES {
+                    return Err("release archive exceeds maximum extracted size".into());
+                }
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&out_path)?;
+                copy_exact(&mut decoder, &mut file, size)?;
+                discard_exact(&mut decoder, padded_size - size)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = if rel == Path::new("flare") {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))?;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported tar entry type {other:?} for {entry_path:?} in release archive"
+                )
+                .into());
+            }
+        }
+    }
+
+    let cli_path = dest_dir.join("flare");
+    if !cli_path.is_file() {
+        return Err("release archive does not contain flare/flare".into());
+    }
+    let header_bytes = read_file_prefix(&cli_path, 64)?;
+    validate_elf_header(&header_bytes, expected_arch)?;
+    Ok(())
+}
+
+/// Extract a release `.zip` archive into `dest_dir` (stripping the leading `flare/` directory)
+/// and validate the extracted PE executable(s) against `expected_arch`.
+#[cfg(any(windows, test))]
+pub fn extract_zip_to_dir(
+    archive: &[u8],
+    dest_dir: &Path,
+    expected_arch: &str,
+) -> Result<(), Failure> {
+    fs::create_dir_all(dest_dir)?;
+    let eocd_pos = find_zip_eocd(archive)?;
+    let total_entries = u16::from_le_bytes([archive[eocd_pos + 10], archive[eocd_pos + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        archive[eocd_pos + 12],
+        archive[eocd_pos + 13],
+        archive[eocd_pos + 14],
+        archive[eocd_pos + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        archive[eocd_pos + 16],
+        archive[eocd_pos + 17],
+        archive[eocd_pos + 18],
+        archive[eocd_pos + 19],
+    ]) as usize;
+
+    if total_entries > MAX_ARCHIVE_ENTRIES {
+        return Err("release zip archive exceeds entry count limit".into());
+    }
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd_pos)
+        .ok_or("corrupt zip central directory bounds")?;
+
+    let mut pos = cd_offset;
+    let mut total_bytes = 0u64;
+    for _ in 0..total_entries {
+        if pos + 46 > cd_end || &archive[pos..pos + 4] != b"PK\x01\x02" {
+            return Err("corrupt zip central directory header".into());
+        }
+        let method = u16::from_le_bytes([archive[pos + 10], archive[pos + 11]]);
+        let expected_crc = u32::from_le_bytes([
+            archive[pos + 16],
+            archive[pos + 17],
+            archive[pos + 18],
+            archive[pos + 19],
+        ]);
+        let comp_size = u32::from_le_bytes([
+            archive[pos + 20],
+            archive[pos + 21],
+            archive[pos + 22],
+            archive[pos + 23],
+        ]) as usize;
+        let uncomp_size = u32::from_le_bytes([
+            archive[pos + 24],
+            archive[pos + 25],
+            archive[pos + 26],
+            archive[pos + 27],
+        ]) as u64;
+        let name_len = u16::from_le_bytes([archive[pos + 28], archive[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([archive[pos + 30], archive[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([archive[pos + 32], archive[pos + 33]]) as usize;
+        let ext_attrs = u32::from_le_bytes([
+            archive[pos + 38],
+            archive[pos + 39],
+            archive[pos + 40],
+            archive[pos + 41],
+        ]);
+        let local_offset = u32::from_le_bytes([
+            archive[pos + 42],
+            archive[pos + 43],
+            archive[pos + 44],
+            archive[pos + 45],
+        ]) as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        let next_pos = name_end + extra_len + comment_len;
+        if next_pos > cd_end {
+            return Err("truncated zip central directory entry".into());
+        }
+        let raw_name = std::str::from_utf8(&archive[name_start..name_end])
+            .map_err(|e| format!("non-UTF-8 zip entry name: {e}"))?;
+        pos = next_pos;
+
+        // Reject Unix symlinks recorded in external attributes.
+        let unix_mode = (ext_attrs >> 16) & 0o170000;
+        if unix_mode == 0o120000 {
+            return Err(format!("refusing symlink entry {raw_name:?} in release zip").into());
+        }
+
+        let is_dir = raw_name.ends_with('/');
+        let Some(rel) = validate_archive_relpath(raw_name)? else {
+            continue;
+        };
+        let out_path = dest_dir.join(&rel);
+        if is_dir {
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+
+        total_bytes = total_bytes
+            .checked_add(uncomp_size)
+            .ok_or("release zip total extracted size overflow")?;
+        if total_bytes > MAX_EXTRACTED_BYTES {
+            return Err("release zip exceeds maximum extracted size".into());
+        }
+
+        if local_offset + 30 > archive.len() || &archive[local_offset..local_offset + 4] != b"PK\x03\x04" {
+            return Err(format!("corrupt local file header for zip entry {raw_name:?}").into());
+        }
+        let local_name_len =
+            u16::from_le_bytes([archive[local_offset + 26], archive[local_offset + 27]]) as usize;
+        let local_extra_len =
+            u16::from_le_bytes([archive[local_offset + 28], archive[local_offset + 29]]) as usize;
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .filter(|&end| end <= archive.len())
+            .ok_or_else(|| format!("truncated zip data for entry {raw_name:?}"))?;
+        let compressed = &archive[data_start..data_end];
+
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)?;
+
+        let mut crc = Crc::new();
+        let written = match method {
+            0 => {
+                crc.update(compressed);
+                out_file.write_all(compressed)?;
+                compressed.len() as u64
+            }
+            8 => {
+                let mut decoder = DeflateDecoder::new(compressed).take(uncomp_size.saturating_add(1));
+                let mut buf = [0u8; 32 * 1024];
+                let mut total = 0u64;
+                loop {
+                    let n = decoder.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n as u64;
+                    if total > uncomp_size {
+                        return Err(format!(
+                            "zip entry {raw_name:?} decompressed beyond declared size"
+                        )
+                        .into());
+                    }
+                    crc.update(&buf[..n]);
+                    out_file.write_all(&buf[..n])?;
+                }
+                total
+            }
+            other => {
+                return Err(format!(
+                    "unsupported zip compression method {other} for entry {raw_name:?}"
+                )
+                .into());
+            }
+        };
+        if written != uncomp_size {
+            return Err(format!(
+                "zip entry {raw_name:?} size mismatch: expected {uncomp_size}, got {written}"
+            )
+            .into());
+        }
+        if crc.sum() != expected_crc {
+            return Err(format!(
+                "zip entry {raw_name:?} CRC-32 mismatch: expected {expected_crc:#010x}, got {:#010x}",
+                crc.sum()
+            )
+            .into());
+        }
+    }
+
+    let cli_path = dest_dir.join("flare.exe");
+    if !cli_path.is_file() {
+        return Err("release archive does not contain flare/flare.exe".into());
+    }
+    let cli_bytes = read_file_prefix(&cli_path, 4096)?;
+    validate_pe_header(&cli_bytes, expected_arch)?;
+    let app_path = dest_dir.join("flare-app.exe");
+    if app_path.is_file() {
+        let app_bytes = read_file_prefix(&app_path, 4096)?;
+        validate_pe_header(&app_bytes, expected_arch)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn find_zip_eocd(archive: &[u8]) -> Result<usize, Failure> {
+    if archive.len() < 22 {
+        return Err("release zip archive is truncated".into());
+    }
+    let min_pos = archive.len().saturating_sub(22 + 65_535);
+    for pos in (min_pos..=archive.len() - 22).rev() {
+        if &archive[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([archive[pos + 20], archive[pos + 21]]) as usize;
+            if pos + 22 + comment_len == archive.len() {
+                return Ok(pos);
+            }
+        }
+    }
+    Err("release zip archive lacks an end-of-central-directory record".into())
+}
+
+fn read_file_prefix(path: &Path, max_len: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let mut buf = vec![0u8; max_len];
+    let mut read = 0;
+    while read < max_len {
+        let n = file.read(&mut buf[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    buf.truncate(read);
+    Ok(buf)
+}
+
+/// Verify a 64-bit little-endian Linux ELF header matches `expected_arch`.
+#[cfg(any(unix, test))]
+pub fn validate_elf_header(bytes: &[u8], expected_arch: &str) -> Result<(), Failure> {
+    if bytes.len() < 20 || &bytes[0..4] != b"\x7fELF" {
+        return Err("extracted flare binary is not an ELF executable".into());
+    }
+    if bytes[4] != 2 || bytes[5] != 1 {
+        return Err("extracted flare binary is not a 64-bit little-endian ELF executable".into());
+    }
+    let expected_machine: u16 = match expected_arch {
+        "x86_64" => 62,
+        "aarch64" => 183,
+        _ => return Err(format!("unsupported Linux architecture {expected_arch:?}").into()),
+    };
+    let actual_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if actual_machine != expected_machine {
+        return Err(format!(
+            "extracted flare ELF architecture mismatch: expected {expected_arch} (e_machine={expected_machine}), got e_machine={actual_machine}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Verify a Windows PE executable header matches `expected_arch`.
+#[cfg(any(windows, test))]
+pub fn validate_pe_header(bytes: &[u8], expected_arch: &str) -> Result<(), Failure> {
+    if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+        return Err("extracted Windows binary is not a PE executable".into());
+    }
+    let pe_offset = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+    if pe_offset + 6 > bytes.len() || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return Err("extracted Windows binary has an invalid PE header".into());
+    }
+    let expected_machine: u16 = match expected_arch {
+        "x86_64" => 0x8664,
+        "aarch64" => 0xAA64,
+        _ => return Err(format!("unsupported Windows architecture {expected_arch:?}").into()),
+    };
+    let actual_machine = u16::from_le_bytes([bytes[pe_offset + 4], bytes[pe_offset + 5]]);
+    if actual_machine != expected_machine {
+        return Err(format!(
+            "extracted Windows PE architecture mismatch: expected {expected_arch} (machine={expected_machine:#x}), got {actual_machine:#x}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn read_full_block(reader: &mut impl Read, buf: &mut [u8; 512]) -> Result<bool, Failure> {
+    let mut read = 0;
+    while read < buf.len() {
+        let n = reader.read(&mut buf[read..])?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(false);
+            }
+            return Err("truncated tar header in release archive".into());
+        }
+        read += n;
+    }
+    Ok(true)
+}
+
+#[cfg(any(unix, test))]
+fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, mut remaining: u64) -> Result<(), Failure> {
+    let mut buf = [0u8; 32 * 1024];
+    while remaining > 0 {
+        let chunk = (remaining as usize).min(buf.len());
+        let n = reader.read(&mut buf[..chunk])?;
+        if n == 0 {
+            return Err("truncated tar file entry in release archive".into());
+        }
+        writer.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn discard_exact(reader: &mut impl Read, mut remaining: u64) -> Result<(), Failure> {
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let chunk = (remaining as usize).min(scratch.len());
+        let n = reader.read(&mut scratch[..chunk])?;
+        if n == 0 {
+            return Err("truncated tar entry in release archive".into());
+        }
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn c_str_field(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+#[cfg(any(unix, test))]
+fn parse_tar_octal(field: &[u8]) -> Result<u64, Failure> {
+    if field.first().copied() == Some(0x80) {
+        let mut value = 0u64;
+        for &b in &field[1..] {
+            value = value
+                .checked_mul(256)
+                .ok_or("tar binary size overflow")?
+                | u64::from(b);
+        }
+        return Ok(value);
+    }
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let text = std::str::from_utf8(&field[..end])
+        .map_err(|e| format!("invalid non-UTF-8 tar octal field: {e}"))?
+        .trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(text, 8)
+        .map_err(|e| format!("invalid tar octal field {text:?}: {e}").into())
+}
+
+#[cfg(any(unix, test))]
+fn verify_tar_checksum(header: &[u8; 512]) -> Result<(), Failure> {
+    let stored = parse_tar_octal(&header[148..156])?;
+    let mut unsigned_sum = 0u64;
+    let mut signed_sum = 0i64;
+    for (index, &byte) in header.iter().enumerate() {
+        let value = if (148..156).contains(&index) {
+            b' '
+        } else {
+            byte
+        };
+        unsigned_sum += u64::from(value);
+        signed_sum += i64::from(value as i8);
+    }
+    if stored != unsigned_sum && stored as i64 != signed_sum {
+        return Err("corrupt tar header checksum in release archive".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn parse_pax_path(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let space = rest.find(' ')?;
+        let len: usize = rest[..space].parse().ok()?;
+        if len == 0 || len > rest.len() {
+            break;
+        }
+        let record = &rest[space + 1..len];
+        if let Some(value) = record.strip_prefix("path=") {
+            return Some(value.trim_end_matches('\n').to_owned());
+        }
+        rest = &rest[len..];
+    }
+    None
+}
+
+fn spawn_bounded_pipe_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let remaining = MAX_PROBE_OUTPUT_BYTES.saturating_sub(out.len());
+            if remaining > 0 {
+                out.extend_from_slice(&buf[..n.min(remaining)]);
+            }
+        }
+        let _ = tx.send(out);
+    });
+    rx
+}
+
+fn probe_binary_version(binary: &Path) -> Result<String, Failure> {
+    let mut child = Command::new(binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to execute staged binary {}: {e}", binary.display()))?;
+    let stdout_rx = child.stdout.take().map(spawn_bounded_pipe_reader);
+    let stderr_rx = child.stderr.take().map(spawn_bounded_pipe_reader);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "staged binary {} --version timed out after {}s",
+                binary.display(),
+                PROBE_TIMEOUT.as_secs()
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let grace = Duration::from_millis(500);
+    let stdout_bytes = stdout_rx
+        .and_then(|rx| rx.recv_timeout(grace).ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_rx
+        .and_then(|rx| rx.recv_timeout(grace).ok())
+        .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    if !status.success() {
+        return Err(format!(
+            "staged binary {} --version exited with {status}{}",
+            binary.display(),
+            if stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr.trim())
+            }
+        )
+        .into());
+    }
+    parse_flare_version_output(&stdout)
+}
+
+struct UpdateLock {
+    #[allow(dead_code)]
+    file: fs::File,
+    #[cfg(windows)]
+    path: PathBuf,
+}
+
+impl UpdateLock {
+    fn try_acquire(install_root: &Path) -> Result<Option<Self>, Failure> {
+        fs::create_dir_all(install_root)?;
+        let path = update_lock_path(install_root);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                return Err(format!("failed locking {}: {err}", path.display()).into());
+            }
+            Ok(Some(Self { file }))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Exclusive share mode (0) guarantees single-flight lock across processes.
+            match fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&path)
+            {
+                Ok(file) => Ok(Some(Self { file, path })),
+                Err(err) if err.raw_os_error() == Some(32) || err.raw_os_error() == Some(33) => {
+                    Ok(None)
+                }
+                Err(err) => Err(format!("failed locking {}: {err}", path.display()).into()),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn apply_extracted_unix(
+    install_root: &Path,
+    meta: &InstallMetadata,
+    staged_dir: &Path,
+    target_version: &str,
+    previous_version: &str,
+) -> Result<(), Failure> {
+    use std::os::unix::fs::symlink;
+
+    let versions_dir = install_root.join("versions");
+    fs::create_dir_all(&versions_dir)?;
+
+    let previous_link_target = fs::read_link(install_root.join("current"))
+        .ok()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+
+    let target_dir = versions_dir.join(target_version);
+    let mut replaced_dir: Option<PathBuf> = None;
+    if target_dir.exists() {
+        let backup = versions_dir.join(format!(
+            ".replaced-{target_version}-{}-{}",
+            std::process::id(),
+            random_nonce()
+        ));
+        fs::rename(&target_dir, &backup)?;
+        replaced_dir = Some(backup);
+    }
+    if let Err(err) = fs::rename(staged_dir, &target_dir) {
+        if let Some(backup) = replaced_dir {
+            let _ = fs::rename(backup, &target_dir);
+        }
+        return Err(err.into());
+    }
+
+    let tmp_current = install_root.join(format!(".current.{}.{}", std::process::id(), random_nonce()));
+    symlink(Path::new("versions").join(target_version), &tmp_current)?;
+    if let Err(err) = fs::rename(&tmp_current, install_root.join("current")) {
+        let _ = fs::remove_file(&tmp_current);
+        return Err(err.into());
+    }
+
+    if let Some(bin_link) = &meta.bin_link
+        && !bin_link.exists()
+        && let Some(parent) = bin_link.parent()
+        && fs::create_dir_all(parent).is_ok()
+    {
+        let tmp_bin = parent.join(format!(".flare.link.{}.{}", std::process::id(), random_nonce()));
+        if symlink(install_root.join("current").join("flare"), &tmp_bin).is_ok() {
+            let _ = fs::rename(&tmp_bin, bin_link);
+        }
+    }
+
+    if let Some(backup) = replaced_dir {
+        let _ = fs::remove_dir_all(backup);
+    }
+
+    // Keep the new version and the immediately previous version on disk.
+    if let Ok(entries) = fs::read_dir(&versions_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str == target_version
+                || name_str == previous_version
+                || previous_link_target.as_deref() == Some(name_str)
+            {
+                continue;
+            }
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn cleanup_stale_backups_in(install_root: &Path) {
+    let Ok(entries) = fs::read_dir(install_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(".old.exe") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_extracted_windows(
+    install_root: &Path,
+    staged_dir: &Path,
+    previous_version: &str,
+) -> Result<(), Failure> {
+    cleanup_stale_backups_in(install_root);
+
+    let pid = std::process::id();
+    let nonce = random_nonce();
+    let mut moved_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    let swap_result = (|| -> Result<(), Failure> {
+        for exe_name in ["flare.exe", "flare-app.exe"] {
+            let existing = install_root.join(exe_name);
+            if existing.is_file() {
+                let stem = exe_name.trim_end_matches(".exe");
+                let backup =
+                    install_root.join(format!("{stem}.{previous_version}.{pid}.{nonce}.old.exe"));
+                fs::rename(&existing, &backup)?;
+                moved_backups.push((existing, backup));
+            }
+        }
+        for dir_name in ["licenses", "third_party"] {
+            let old_dir = install_root.join(dir_name);
+            if old_dir.exists() {
+                fs::remove_dir_all(&old_dir)?;
+            }
+        }
+        for entry in fs::read_dir(staged_dir)? {
+            let entry = entry?;
+            let src = entry.path();
+            let dst = install_root.join(entry.file_name());
+            if dst.exists() {
+                if dst.is_dir() {
+                    fs::remove_dir_all(&dst)?;
+                } else {
+                    fs::remove_file(&dst)?;
+                }
+            }
+            fs::rename(&src, &dst)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = swap_result {
+        for (original, backup) in moved_backups {
+            if !original.exists() && backup.exists() {
+                let _ = fs::rename(&backup, &original);
+            }
+        }
+        return Err(err);
+    }
+
+    for (_, backup) in moved_backups {
+        let _ = fs::remove_file(backup);
+    }
+    Ok(())
+}
+
+/// Remove any stale `*.old.exe` backups left behind by an earlier Windows self-update.
+pub fn cleanup_stale_backups() {
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some((root, _)) = discover_install(&exe)
+        {
+            cleanup_stale_backups_in(&root);
+        }
+    }
+}
+
+/// Return and atomically clear any pending automatic-swap notice for the running version.
+pub fn take_pending_swap_notice() -> Option<SwapNotice> {
+    let exe = std::env::current_exe().ok()?;
+    take_pending_swap_notice_for(&exe, env!("CARGO_PKG_VERSION"))
+}
+
+pub(crate) fn take_pending_swap_notice_for(exe: &Path, current_version: &str) -> Option<SwapNotice> {
+    let (install_root, _meta) = discover_install(exe)?;
+    let mut state = read_update_state(&install_root);
+    let notice = state.pending_swap_notice.take()?;
+    if notice.to != current_version || notice.from == notice.to {
+        // Clear stale notice pointing at a different version without displaying it.
+        let _ = write_json_atomic(&update_state_path(&install_root), &state);
+        return None;
+    }
+    let _ = write_json_atomic(&update_state_path(&install_root), &state);
+    Some(notice)
+}
+
+/// Decide whether a standalone installation is eligible for a background update check right now.
+pub(crate) fn should_spawn_background_check(
+    exe: &Path,
+    current_version: &str,
+    config_auto: Option<bool>,
+    now: u64,
+) -> bool {
+    if current_version == "0.0.0" || parse_semver(current_version).is_none() {
+        return false;
+    }
+    let Some((install_root, meta)) = discover_install(exe) else {
+        return false;
+    };
+    let auto_enabled = config_auto.unwrap_or(meta.auto_update);
+    if !auto_enabled {
+        return false;
+    }
+    let state = read_update_state(&install_root);
+    if let Some(last) = state.last_check_unix
+        && now.saturating_sub(last) < AUTO_CHECK_COOLDOWN_SECS
+    {
+        return false;
+    }
+    if let Some(last_err) = state.last_error_unix
+        && now.saturating_sub(last_err) < AUTO_ERROR_BACKOFF_SECS
+    {
+        return false;
+    }
+    true
+}
+
+/// Opportunistically spawn `flare update --background` without blocking the current command.
+pub fn maybe_spawn_background_update(config_auto: Option<bool>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if !should_spawn_background_check(&exe, env!("CARGO_PKG_VERSION"), config_auto, now_unix()) {
+        return;
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.args(["update", "--background"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
+}
+
+/// Execute `flare update` (foreground or background) for the current executable.
+pub fn run_update(options: &UpdateOptions, config_auto: Option<bool>) -> Result<UpdateOutcome, Failure> {
+    let exe = std::env::current_exe()?;
+    run_update_with_base(
+        &exe,
+        env!("CARGO_PKG_VERSION"),
+        DEFAULT_RELEASE_BASE_URL,
+        options,
+        config_auto,
+        probe_binary_version,
+    )
+}
+
+pub(crate) fn run_update_with_base<F>(
+    exe: &Path,
+    current_version: &str,
+    release_base_url: &str,
+    options: &UpdateOptions,
+    config_auto: Option<bool>,
+    probe: F,
+) -> Result<UpdateOutcome, Failure>
+where
+    F: Fn(&Path) -> Result<String, Failure>,
+{
+    let Some((install_root, mut meta)) = discover_install(exe) else {
+        if options.background {
+            return Ok(UpdateOutcome::SkippedNotEligible);
+        }
+        return Err(format!(
+            "cannot self-update {}: no installer install.json was found (update via your package manager, rebuild from source, or install with install.sh / install.ps1)",
+            exe.display()
+        )
+        .into());
+    };
+
+    if options.background {
+        let auto_enabled = config_auto.unwrap_or(meta.auto_update);
+        if !auto_enabled || current_version == "0.0.0" || parse_semver(current_version).is_none() {
+            return Ok(UpdateOutcome::SkippedNotEligible);
+        }
+    }
+
+    let Some(_lock) = UpdateLock::try_acquire(&install_root)? else {
+        if options.background {
+            return Ok(UpdateOutcome::SkippedBusy);
+        }
+        return Err("another flare update is already running for this installation".into());
+    };
+
+    let now = now_unix();
+    let mut state = read_update_state(&install_root);
+    if options.background {
+        if let Some(last) = state.last_check_unix
+            && now.saturating_sub(last) < AUTO_CHECK_COOLDOWN_SECS
+        {
+            return Ok(UpdateOutcome::SkippedNotEligible);
+        }
+        if let Some(last_err) = state.last_error_unix
+            && now.saturating_sub(last_err) < AUTO_ERROR_BACKOFF_SECS
+        {
+            return Ok(UpdateOutcome::SkippedNotEligible);
+        }
+    }
+
+    let result = perform_update_locked(
+        &install_root,
+        &mut meta,
+        &mut state,
+        current_version,
+        release_base_url,
+        options,
+        probe,
+        now,
+    );
+
+    if options.background && result.is_err() {
+        state.last_error_unix = Some(now);
+        let _ = write_json_atomic(&update_state_path(&install_root), &state);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_update_locked<F>(
+    install_root: &Path,
+    meta: &mut InstallMetadata,
+    state: &mut UpdateState,
+    current_version: &str,
+    release_base_url: &str,
+    options: &UpdateOptions,
+    probe: F,
+    now: u64,
+) -> Result<UpdateOutcome, Failure>
+where
+    F: Fn(&Path) -> Result<String, Failure>,
+{
+    let tag = match options.version.as_deref() {
+        Some(ver) => normalize_tag(ver)?,
+        None => resolve_latest_tag(release_base_url)?,
+    };
+    let target_version = strip_version_prefix(&tag).to_owned();
+
+    if options.background {
+        state.last_check_unix = Some(now);
+        state.last_error_unix = None;
+        let _ = write_json_atomic(&update_state_path(install_root), state);
+
+        // Background auto-updates strictly move forward across stable MAJOR.MINOR.PATCH releases.
+        let (Some(cur_sv), Some(tgt_sv)) = (parse_semver(current_version), parse_semver(&target_version))
+        else {
+            return Ok(UpdateOutcome::UpToDate {
+                current: current_version.to_owned(),
+                latest: target_version,
+            });
+        };
+        if tgt_sv <= cur_sv {
+            return Ok(UpdateOutcome::UpToDate {
+                current: current_version.to_owned(),
+                latest: target_version,
+            });
+        }
+    } else if !options.force && current_version == target_version {
+        return Ok(UpdateOutcome::UpToDate {
+            current: current_version.to_owned(),
+            latest: target_version,
+        });
+    }
+
+    if options.check {
+        return Ok(UpdateOutcome::UpdateAvailable {
+            current: current_version.to_owned(),
+            latest: target_version,
+        });
+    }
+
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let asset_name = asset_name_for_platform(os, arch)?;
+    let archive = fetch_verified_archive(release_base_url, &tag, asset_name)?;
+
+    let stage_parent = if cfg!(unix) {
+        install_root.join("versions")
+    } else {
+        install_root.to_path_buf()
+    };
+    fs::create_dir_all(&stage_parent)?;
+    let staged_dir = stage_parent.join(format!(
+        ".staging-{target_version}-{}-{}",
+        std::process::id(),
+        random_nonce()
+    ));
+
+    let apply_result = (|| -> Result<(), Failure> {
+        #[cfg(unix)]
+        {
+            extract_tgz_to_dir(&archive, &staged_dir, arch)?;
+            let staged_cli = staged_dir.join("flare");
+            let reported = probe(&staged_cli)?;
+            if reported != target_version {
+                return Err(format!(
+                    "downloaded binary reported version {reported:?}, expected {target_version:?}"
+                )
+                .into());
+            }
+            apply_extracted_unix(install_root, meta, &staged_dir, &target_version, current_version)?;
+        }
+        #[cfg(windows)]
+        {
+            extract_zip_to_dir(&archive, &staged_dir, arch)?;
+            let staged_cli = staged_dir.join("flare.exe");
+            let reported = probe(&staged_cli)?;
+            if reported != target_version {
+                return Err(format!(
+                    "downloaded binary reported version {reported:?}, expected {target_version:?}"
+                )
+                .into());
+            }
+            apply_extracted_windows(install_root, &staged_dir, current_version)?;
+        }
+        Ok(())
+    })();
+
+    if staged_dir.exists() {
+        let _ = fs::remove_dir_all(&staged_dir);
+    }
+    apply_result?;
+
+    meta.installed_version = target_version.clone();
+    write_json_atomic(&install_json_path(install_root), meta)?;
+
+    if options.background && current_version != target_version {
+        state.pending_swap_notice = Some(SwapNotice {
+            from: current_version.to_owned(),
+            to: target_version.clone(),
+        });
+    } else {
+        state.pending_swap_notice = None;
+    }
+    state.last_check_unix = Some(now);
+    state.last_error_unix = None;
+    write_json_atomic(&update_state_path(install_root), state)?;
+
+    Ok(UpdateOutcome::Updated {
+        from: current_version.to_owned(),
+        to: target_version,
+    })
+}
+
+/// Emit a short reminder on Linux when a local Orbit agent copy exists beside a host update.
+pub fn maybe_print_orbit_agent_note(home: &Path) {
+    #[cfg(unix)]
+    {
+        let agent_bin = home.join(".local/lib/flare-agent/flare");
+        if agent_bin.is_file() {
+            eprintln!(
+                "Note: an Orbit agent is installed at {}. Update paired agents with `flare orbit update`, or refresh a local agent with `flare agent install`.",
+                agent_bin.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::{DeflateEncoder, GzEncoder};
+    use std::net::TcpListener;
+
+    fn fake_elf(arch: &str, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        let machine: u16 = match arch {
+            "x86_64" => 62,
+            "aarch64" => 183,
+            other => panic!("unsupported arch {other}"),
+        };
+        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn fake_pe(arch: &str, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x80];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&(0x40u32).to_le_bytes());
+        bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let machine: u16 = match arch {
+            "x86_64" => 0x8664,
+            "aarch64" => 0xAA64,
+            other => panic!("unsupported arch {other}"),
+        };
+        bytes[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn build_tgz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (path, content) in entries {
+            let mut header = [0u8; 512];
+            let name_bytes = path.as_bytes();
+            header[..name_bytes.len()].copy_from_slice(name_bytes);
+            header[100..107].copy_from_slice(b"0000755");
+            header[108..115].copy_from_slice(b"0000000");
+            header[116..123].copy_from_slice(b"0000000");
+            let size_octal = format!("{:011o}", content.len());
+            header[124..135].copy_from_slice(size_octal.as_bytes());
+            header[136..147].copy_from_slice(b"00000000000");
+            header[148..156].fill(b' ');
+            header[156] = b'0';
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+            let checksum_octal = format!("{checksum:06o}\0 ");
+            header[148..156].copy_from_slice(checksum_octal.as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(content);
+            let rem = content.len() % 512;
+            if rem != 0 {
+                tar.resize(tar.len() + (512 - rem), 0);
+            }
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data, deflate) in entries {
+            let local_offset = out.len() as u32;
+            let mut crc = Crc::new();
+            crc.update(data);
+            let crc32 = crc.sum();
+            let (method, payload) = if *deflate {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(data).unwrap();
+                (8u16, enc.finish().unwrap())
+            } else {
+                (0u16, data.to_vec())
+            };
+            let name_bytes = name.as_bytes();
+            // Local file header
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&crc32.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&payload);
+
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc32.to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&cd);
+        // End of central directory
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn spawn_release_server(
+        tag: &'static str,
+        asset_name: &'static str,
+        archive: Vec<u8>,
+        sums_override: Option<String>,
+        requests_expected: usize,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sums = sums_override.unwrap_or_else(|| {
+            let digest = hex_encode(&Sha256::digest(&archive));
+            format!("{digest}  {asset_name}\n")
+        });
+        let handle = thread::spawn(move || {
+            for _ in 0..requests_expected {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                if path == "/releases/latest" {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/releases/tag/{tag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if path == format!("/releases/download/{tag}/SHA256SUMS") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sums.len(),
+                        sums
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if path == format!("/releases/download/{tag}/{asset_name}") && method == "GET" {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        archive.len()
+                    );
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(&archive).unwrap();
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                }
+            }
+        });
+        (format!("http://{addr}/releases"), handle)
+    }
+
+    #[test]
+    fn semver_and_sha256sums_parsing() {
+        assert_eq!(parse_semver("0.8.1"), Some((0, 8, 1)));
+        assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("v1.2.3-rc1"), None);
+        assert_eq!(parse_semver("1.2"), None);
+        assert!(parse_semver("0.8.0").unwrap() > parse_semver("0.7.11").unwrap());
+
+        let hash = "ab".repeat(32);
+        let sums = format!("{hash}  flare-linux-amd64.tgz\n{} *flare-windows-amd64.zip\n", "cd".repeat(32));
+        assert_eq!(
+            hex_encode(&parse_sha256sums(&sums, "flare-linux-amd64.tgz").unwrap()),
+            hash
+        );
+        assert_eq!(
+            hex_encode(&parse_sha256sums(&sums, "flare-windows-amd64.zip").unwrap()),
+            "cd".repeat(32)
+        );
+        assert!(parse_sha256sums(&sums, "missing.tgz").is_err());
+    }
+
+    #[test]
+    fn zip_extraction_verifies_deflate_crc_and_pe_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = fake_pe("x86_64", b"cli-payload");
+        let app = fake_pe("x86_64", b"app-payload");
+        let zip = build_zip(&[
+            ("flare/flare.exe", &cli, true),
+            ("flare/flare-app.exe", &app, true),
+            ("flare/LICENSE", b"Apache-2.0\n", false),
+            ("flare/licenses/PyTorch.txt", b"BSD\n", true),
+        ]);
+        let dest = dir.path().join("out");
+        extract_zip_to_dir(&zip, &dest, "x86_64").unwrap();
+        assert_eq!(fs::read(dest.join("flare.exe")).unwrap(), cli);
+        assert_eq!(fs::read(dest.join("flare-app.exe")).unwrap(), app);
+        assert_eq!(fs::read(dest.join("LICENSE")).unwrap(), b"Apache-2.0\n");
+        assert_eq!(fs::read(dest.join("licenses/PyTorch.txt")).unwrap(), b"BSD\n");
+
+        // Arch mismatch fails closed.
+        let bad_dest = dir.path().join("bad-arch");
+        let err = extract_zip_to_dir(&zip, &bad_dest, "aarch64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("PE architecture mismatch"), "got: {err}");
+
+        // Path traversal fails closed.
+        let evil_zip = build_zip(&[("flare/../evil.exe", &cli, false)]);
+        let evil_dest = dir.path().join("evil");
+        assert!(extract_zip_to_dir(&evil_zip, &evil_dest, "x86_64").is_err());
+    }
+
+    #[test]
+    fn non_installer_binary_is_never_eligible_for_auto_or_self_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("flare");
+        fs::write(&exe, b"binary").unwrap();
+
+        assert!(discover_install(&exe).is_none());
+        assert!(!should_spawn_background_check(&exe, "0.7.11", Some(true), 1_000_000));
+
+        let bg = run_update_with_base(
+            &exe,
+            "0.7.11",
+            "http://127.0.0.1:1/releases",
+            &UpdateOptions {
+                background: true,
+                ..Default::default()
+            },
+            Some(true),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(bg, UpdateOutcome::SkippedNotEligible);
+
+        let fg = run_update_with_base(
+            &exe,
+            "0.7.11",
+            "http://127.0.0.1:1/releases",
+            &UpdateOptions::default(),
+            None,
+            |_| unreachable!(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(fg.contains("install.json"), "got: {fg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_auto_update_swaps_symlink_and_records_one_shot_startup_notice() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("share/flare");
+        let v_old = install_root.join("versions/0.7.11");
+        fs::create_dir_all(&v_old).unwrap();
+        let old_exe = v_old.join("flare");
+        fs::write(&old_exe, fake_elf(std::env::consts::ARCH, b"old")).unwrap();
+        symlink("versions/0.7.11", install_root.join("current")).unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin_link = bin_dir.join("flare");
+        symlink(install_root.join("current/flare"), &bin_link).unwrap();
+
+        let meta = InstallMetadata {
+            schema_version: 1,
+            method: "installer".into(),
+            repo: DEFAULT_RELEASE_REPO.into(),
+            install_root: install_root.clone(),
+            bin_link: Some(bin_link.clone()),
+            auto_update: true,
+            installed_version: "0.7.11".into(),
+        };
+        write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
+
+        // Config opt-out suppresses background updates even with install.json present.
+        assert!(!should_spawn_background_check(&bin_link, "0.7.11", Some(false), 1_000_000));
+        assert!(should_spawn_background_check(&bin_link, "0.7.11", None, 1_000_000));
+        // Dev builds (0.0.0) never auto-update.
+        assert!(!should_spawn_background_check(&bin_link, "0.0.0", Some(true), 1_000_000));
+
+        let new_elf = fake_elf(std::env::consts::ARCH, b"new-0.8.0");
+        let asset_name = asset_name_for_platform("linux", std::env::consts::ARCH).unwrap();
+        let tgz = build_tgz(&[
+            ("flare/flare", &new_elf),
+            ("flare/LICENSE", b"Apache-2.0\n"),
+            ("flare/third_party/rust/README.md", b"notices\n"),
+        ]);
+        let (base_url, server) = spawn_release_server("v0.8.0", asset_name, tgz, None, 3);
+
+        let outcome = run_update_with_base(
+            &bin_link,
+            "0.7.11",
+            &base_url,
+            &UpdateOptions {
+                background: true,
+                ..Default::default()
+            },
+            None,
+            |_| Ok("0.8.0".into()),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Updated {
+                from: "0.7.11".into(),
+                to: "0.8.0".into(),
+            }
+        );
+        assert_eq!(
+            fs::read_link(install_root.join("current")).unwrap(),
+            PathBuf::from("versions/0.8.0")
+        );
+        assert_eq!(fs::read(&bin_link).unwrap(), new_elf);
+        assert_eq!(
+            fs::read(install_root.join("current/LICENSE")).unwrap(),
+            b"Apache-2.0\n"
+        );
+        // Previous version kept for active processes / rollback.
+        assert!(install_root.join("versions/0.7.11/flare").is_file());
+
+        // Pending startup swap notice fires once for 0.8.0, then clears.
+        let notice = take_pending_swap_notice_for(&bin_link, "0.8.0").unwrap();
+        assert_eq!(
+            notice,
+            SwapNotice {
+                from: "0.7.11".into(),
+                to: "0.8.0".into(),
+            }
+        );
+        assert!(take_pending_swap_notice_for(&bin_link, "0.8.0").is_none());
+
+        // Cooldown prevents an immediate second background check.
+        assert!(!should_spawn_background_check(&bin_link, "0.8.0", None, now_unix()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_mismatch_fails_closed_without_mutating_current_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("share/flare");
+        let v_old = install_root.join("versions/0.7.11");
+        fs::create_dir_all(&v_old).unwrap();
+        fs::write(v_old.join("flare"), fake_elf(std::env::consts::ARCH, b"old")).unwrap();
+        symlink("versions/0.7.11", install_root.join("current")).unwrap();
+        let meta = InstallMetadata {
+            schema_version: 1,
+            method: "installer".into(),
+            repo: DEFAULT_RELEASE_REPO.into(),
+            install_root: install_root.clone(),
+            bin_link: None,
+            auto_update: true,
+            installed_version: "0.7.11".into(),
+        };
+        write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
+
+        let asset_name = asset_name_for_platform("linux", std::env::consts::ARCH).unwrap();
+        let tgz = build_tgz(&[("flare/flare", &fake_elf(std::env::consts::ARCH, b"new"))]);
+        let bad_sums = format!("{}  {asset_name}\n", "00".repeat(32));
+        let (base_url, server) = spawn_release_server("v0.8.0", asset_name, tgz, Some(bad_sums), 3);
+
+        let err = run_update_with_base(
+            &install_root.join("current/flare"),
+            "0.7.11",
+            &base_url,
+            &UpdateOptions::default(),
+            None,
+            |_| Ok("0.8.0".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        server.join().unwrap();
+
+        assert!(err.contains("SHA-256 mismatch"), "got: {err}");
+        assert_eq!(
+            fs::read_link(install_root.join("current")).unwrap(),
+            PathBuf::from("versions/0.7.11")
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_backups_sweeps_only_old_exe_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("flare.exe");
+        let stale = dir.path().join("flare.0.7.11.42.abcd.old.exe");
+        fs::write(&keep, b"live").unwrap();
+        fs::write(&stale, b"old").unwrap();
+        cleanup_stale_backups_in(dir.path());
+        assert!(keep.is_file());
+        assert!(!stale.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_auto_update_never_downgrades_and_check_reports_available() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_root = dir.path().join("share/flare");
+        let v_cur = install_root.join("versions/0.9.0");
+        fs::create_dir_all(&v_cur).unwrap();
+        fs::write(v_cur.join("flare"), fake_elf(std::env::consts::ARCH, b"cur")).unwrap();
+        symlink("versions/0.9.0", install_root.join("current")).unwrap();
+        let meta = InstallMetadata {
+            schema_version: 1,
+            method: "installer".into(),
+            repo: DEFAULT_RELEASE_REPO.into(),
+            install_root: install_root.clone(),
+            bin_link: None,
+            auto_update: true,
+            installed_version: "0.9.0".into(),
+        };
+        write_json_atomic(&install_json_path(&install_root), &meta).unwrap();
+
+        let asset_name = asset_name_for_platform("linux", std::env::consts::ARCH).unwrap();
+        let (base_url, server) = spawn_release_server("v0.8.0", asset_name, Vec::new(), None, 2);
+
+        // Background auto-update sees 0.8.0 <= 0.9.0 and refuses to downgrade.
+        let bg = run_update_with_base(
+            &install_root.join("current/flare"),
+            "0.9.0",
+            &base_url,
+            &UpdateOptions {
+                background: true,
+                ..Default::default()
+            },
+            None,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(
+            bg,
+            UpdateOutcome::UpToDate {
+                current: "0.9.0".into(),
+                latest: "0.8.0".into(),
+            }
+        );
+
+        // Foreground --check reports when a newer version is available without mutating disk.
+        let check = run_update_with_base(
+            &install_root.join("current/flare"),
+            "0.7.11",
+            &base_url,
+            &UpdateOptions {
+                check: true,
+                ..Default::default()
+            },
+            None,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            check,
+            UpdateOutcome::UpdateAvailable {
+                current: "0.7.11".into(),
+                latest: "0.8.0".into(),
+            }
+        );
+    }
+}

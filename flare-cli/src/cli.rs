@@ -91,6 +91,8 @@ pub enum Command {
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
     Parallax(ParallaxArgs),
+    /// Update a standalone Flare installation created by install.sh or install.ps1.
+    Update(UpdateArgs),
     /// Run the interactive coding agent against a Flare server.
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Code {
@@ -98,6 +100,25 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARG")]
         args: Vec<std::ffi::OsString>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Release tag or version to install (for example `v0.8.0` or `0.8.0`); defaults to the latest release.
+    #[arg(long, value_name = "VERSION")]
+    pub version: Option<String>,
+
+    /// Check whether a newer release is available without modifying the installation.
+    #[arg(long)]
+    pub check: bool,
+
+    /// Reinstall even when the installed binary already matches the target version.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Internal detached background auto-update check spawned by installer-managed binaries.
+    #[arg(long, hide = true)]
+    pub background: bool,
 }
 
 #[derive(Debug, Args)]
@@ -4495,5 +4516,36 @@ mod cache_cli_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn update_cli_parses_defaults_and_options() {
+        let Command::Update(args) = Cli::try_parse_from(["flare", "update"]).unwrap().command
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(args.version, None);
+        assert!(!args.check);
+        assert!(!args.force);
+        assert!(!args.background);
+
+        let Command::Update(args) = Cli::try_parse_from([
+            "flare",
+            "update",
+            "--version",
+            "0.8.0",
+            "--check",
+            "--force",
+            "--background",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(args.version.as_deref(), Some("0.8.0"));
+        assert!(args.check);
+        assert!(args.force);
+        assert!(args.background);
     }
 }
