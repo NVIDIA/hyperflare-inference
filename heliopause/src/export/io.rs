@@ -805,18 +805,16 @@ fn direct_reopen(file: &File, write: bool) -> Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-struct DirectRing {
-    ring: Option<io_uring::IoUring>,
-    entries: u32,
+enum DirectRing {
+    Uninitialized,
+    Ready(io_uring::IoUring),
+    Synchronous,
 }
 
 #[cfg(target_os = "linux")]
 impl DirectRing {
     fn new() -> Self {
-        Self {
-            ring: None,
-            entries: 0,
-        }
+        Self::Uninitialized
     }
 
     fn transfer(
@@ -825,21 +823,51 @@ impl DirectRing {
         jobs: &[(*mut u8, usize, u64, usize)],
         write: bool,
     ) -> Result<()> {
-        if jobs.len() == 1 {
-            return transfer_single_direct(file, jobs[0], write);
+        self.transfer_with(file, jobs, write, io_uring::IoUring::new)
+    }
+
+    fn transfer_with(
+        &mut self,
+        file: &File,
+        jobs: &[(*mut u8, usize, u64, usize)],
+        write: bool,
+        create: impl FnOnce(u32) -> std::io::Result<io_uring::IoUring>,
+    ) -> Result<()> {
+        if jobs.len() <= 1 {
+            return jobs
+                .iter()
+                .try_for_each(|&job| transfer_single_direct(file, job, write));
         }
         let needed = (jobs.len().next_power_of_two() as u32).max(32);
-        if self.ring.is_none() || self.entries < needed {
-            self.ring = Some(io_uring::IoUring::new(needed)?);
-            self.entries = needed;
+        let setup = match self {
+            Self::Uninitialized => true,
+            Self::Ready(ring) => ring.params().sq_entries() < needed,
+            Self::Synchronous => false,
+        };
+        if setup {
+            *self = match create(needed) {
+                Ok(ring) => Self::Ready(ring),
+                // A denied setup has submitted no I/O. The direct descriptor is reusable.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EPERM | libc::EACCES | libc::ENOSYS)
+                    ) =>
+                {
+                    Self::Synchronous
+                }
+                Err(e) => return Err(e.into()),
+            };
         }
-        let ring = self.ring.as_mut().unwrap();
+        let Self::Ready(ring) = self else {
+            return jobs
+                .iter()
+                .try_for_each(|&job| transfer_single_direct(file, job, write));
+        };
         let result = transfer_batch_on_ring(ring, file, jobs, write);
         if result.is_err() {
-            // Drop any ring left in an error state so a subsequent call never
-            // reuses stale SQ/CQ state.
-            self.ring = None;
-            self.entries = 0;
+            // A submitted batch can leave unconsumed completions. Never replay it.
+            *self = Self::Uninitialized;
         }
         result
     }
@@ -862,6 +890,12 @@ impl DirectRing {
     ) -> Result<()> {
         transfer_batch(file, jobs, write)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn direct_transfer_error(write: bool, reason: &str) -> String {
+    let operation = if write { "write" } else { "read" };
+    format!("{reason} direct export {operation}")
 }
 
 #[cfg(target_os = "linux")]
@@ -898,14 +932,14 @@ fn transfer_single_direct(
             return Err(error.into());
         }
         if rc == 0 {
-            return Err("zero-length direct export write".into());
+            return Err(direct_transfer_error(write, "zero-length").into());
         }
         done += rc as usize;
         if done >= required && done <= length {
             return Ok(());
         }
         if done > length || done % ALIGNMENT != 0 {
-            return Err("unaligned partial direct export write".into());
+            return Err(direct_transfer_error(write, "unaligned partial").into());
         }
     }
     Ok(())
@@ -986,7 +1020,7 @@ fn transfer_batch_on_ring(
             if result <= 0 {
                 failure.get_or_insert_with(|| {
                     if result == 0 {
-                        "zero-length direct export write".to_owned()
+                        direct_transfer_error(write, "zero-length")
                     } else {
                         std::io::Error::from_raw_os_error(-result).to_string()
                     }
@@ -999,7 +1033,7 @@ fn transfer_batch_on_ring(
             if done[i] >= required && done[i] <= length {
                 pending -= 1;
             } else if failure.is_some() || done[i] > length || done[i] % ALIGNMENT != 0 {
-                failure.get_or_insert_with(|| "unaligned partial direct export write".to_owned());
+                failure.get_or_insert_with(|| direct_transfer_error(write, "unaligned partial"));
                 pending -= 1;
             } else {
                 let pointer = unsafe { pointer.add(done[i]) };
@@ -1181,6 +1215,114 @@ mod tests {
     #[test]
     fn direct_tail_reads_and_writes_preserve_exact_length() {
         check_tail_transfer(buffer_depths(1, 64 << 30, false).unwrap());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn denied_ring_setup_keeps_direct_reads_and_writes_on_the_worker() {
+        for errno in [libc::EPERM, libc::EACCES, libc::ENOSYS] {
+            check_denied_setup(errno);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn check_denied_setup(errno: i32) {
+        let file = tempfile::tempfile().unwrap();
+        let mut first = Aligned::new(ALIGNMENT).unwrap();
+        let mut last = Aligned::new(ALIGNMENT).unwrap();
+        first.bytes_mut().fill(0x25);
+        last.bytes_mut().fill(0xea);
+        let mut jobs = [
+            (
+                last.bytes_mut().as_mut_ptr(),
+                ALIGNMENT,
+                ALIGNMENT as u64,
+                ALIGNMENT,
+            ),
+            (first.bytes_mut().as_mut_ptr(), ALIGNMENT, 0, ALIGNMENT),
+        ];
+        let mut worker = DirectRing::new();
+        worker
+            .transfer_with(&direct_reopen(&file, true).unwrap(), &jobs, true, |_| {
+                Err(std::io::Error::from_raw_os_error(errno))
+            })
+            .unwrap();
+        file.set_len(ALIGNMENT as u64 + 37).unwrap();
+        first.bytes_mut().fill(0);
+        last.bytes_mut().fill(0);
+        jobs[0].0 = last.bytes_mut().as_mut_ptr();
+        jobs[1].0 = first.bytes_mut().as_mut_ptr();
+        jobs[0].3 = 37;
+        let input = direct_reopen(&file, false).unwrap();
+        worker
+            .transfer_with(&input, &jobs, false, |_| panic!("retried denied setup"))
+            .unwrap();
+        assert_eq!(first.bytes(), &[0x25; ALIGNMENT]);
+        assert_eq!(&last.bytes()[..37], &[0xea; 37]);
+        jobs[0].0 = last.bytes_mut().as_mut_ptr();
+        jobs[1].0 = first.bytes_mut().as_mut_ptr();
+        jobs[0].3 = 38;
+        let err = worker.transfer(&input, &jobs, false).unwrap_err();
+        assert_eq!(err.to_string(), "unaligned partial direct export read");
+        file.set_len(ALIGNMENT as u64).unwrap();
+        let err = worker.transfer(&input, &jobs, false).unwrap_err();
+        assert_eq!(err.to_string(), "zero-length direct export read");
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a kernel and sandbox that allow io_uring restrictions"]
+    fn denied_ring_writes_are_never_retried_synchronously() {
+        use io_uring::{IoUring, opcode, register::Restriction};
+
+        let file = tempfile::tempfile().unwrap();
+        let output = direct_reopen(&file, true).unwrap();
+        let mut source = Aligned::new(ALIGNMENT).unwrap();
+        let pointer = source.bytes_mut().as_mut_ptr();
+        let jobs = [0, ALIGNMENT as u64].map(|offset| (pointer, ALIGNMENT, offset, ALIGNMENT));
+        let mut worker = DirectRing::new();
+        // The file is writable. Only the submitted ring operations are denied.
+        let err = worker
+            .transfer_with(&output, &jobs, true, |entries| {
+                let ring = IoUring::builder().setup_r_disabled().build(entries)?;
+                ring.submitter()
+                    .register_restrictions(&mut [Restriction::sqe_op(opcode::Read::CODE)])?;
+                ring.submitter().register_enable_rings()?;
+                Ok(ring)
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            std::io::Error::from_raw_os_error(libc::EACCES).to_string()
+        );
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        // A later batch can create a fresh ring and use the same descriptor.
+        let mut recreated = false;
+        worker
+            .transfer_with(&output, &jobs, true, |entries| {
+                recreated = true;
+                IoUring::new(entries)
+            })
+            .unwrap();
+        assert!(recreated);
+        assert_eq!(file.metadata().unwrap().len(), 2 * ALIGNMENT as u64);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resource_exhaustion_during_ring_setup_fails_before_writing() {
+        let file = tempfile::tempfile().unwrap();
+        let mut source = Aligned::new(ALIGNMENT).unwrap();
+        let job = (source.bytes_mut().as_mut_ptr(), ALIGNMENT, 0, ALIGNMENT);
+        let err = DirectRing::new()
+            .transfer_with(
+                &direct_reopen(&file, true).unwrap(),
+                &[job; 2],
+                true,
+                |_| Err(std::io::Error::from_raw_os_error(libc::ENOMEM)),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENOMEM)
+        );
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
     #[test]
     fn one_buffer_without_scratch_transfers_exact_unaligned_tails() {
