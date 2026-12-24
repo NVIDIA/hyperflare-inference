@@ -242,6 +242,17 @@ impl SessionManifest {
         }
     }
 
+    fn matches_delta_base(
+        &self,
+        expected: &SessionRevision,
+        msg_base: usize,
+        cp_base: usize,
+    ) -> bool {
+        self.revision_token() == *expected
+            && self.message_count == msg_base
+            && self.checkpoint_count == cp_base
+    }
+
     fn summary(&self) -> SessionSummary {
         SessionSummary {
             session_id: self.session_id.clone(),
@@ -815,11 +826,7 @@ impl SessionStore {
         let try_append = delta.and_then(|(expected, msg_base, cp_base)| {
             let cur = current.as_ref()?;
             let known = expected?;
-            if cur.revision != known.revision
-                || cur.log_generation != known.log_generation
-                || cur.log_bytes != known.log_bytes
-                || cur.message_count != msg_base
-                || cur.checkpoint_count != cp_base
+            if !cur.matches_delta_base(known, msg_base, cp_base)
                 || record.transcript_fallback.len() < msg_base
                 || record.checkpoints.len() < cp_base
             {
@@ -1227,6 +1234,7 @@ impl SessionStore {
             manifests.push((stem.to_owned(), path));
         }
         let mut sessions = Vec::with_capacity(manifests.len());
+        let mut migrate_enabled = true;
         for (stem, path) in manifests {
             let Ok(bytes) = fs::read(&path) else {
                 continue;
@@ -1250,7 +1258,12 @@ impl SessionStore {
                     if record.session_id != stem {
                         continue;
                     }
-                    let _ = self.migrate_record(&stem, &record);
+                    if migrate_enabled
+                        && let Err(err) = self.migrate_record(&stem, &record)
+                        && is_read_only_store_error(&err)
+                    {
+                        migrate_enabled = false;
+                    }
                     sessions.push(record.summary());
                 }
             }
@@ -1265,6 +1278,17 @@ impl SessionStore {
 }
 
 struct TempIndexGuard(PathBuf);
+
+fn is_read_only_store_error(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Io { source, .. }
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            )
+    )
+}
 
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {

@@ -1535,12 +1535,13 @@ impl TuiState {
         }
         .saturating_sub(thinking_extra_rows);
         let target = self.worker_pane_rows.clamp(3, 12);
+        let floor = if thinking_extra_rows > 0 { 1 } else { 3 };
         if active_lanes <= 1 {
-            target.min(window.saturating_sub(2).max(3))
+            target.min(window.saturating_sub(2).max(floor))
         } else {
             (window / active_lanes)
                 .saturating_sub(1)
-                .clamp(3, target)
+                .clamp(floor, target)
         }
     }
 
@@ -4859,13 +4860,24 @@ pub async fn run_tui(
                     // A resolve that failed leaves the session unresolved. Retrying it here lets a
                     // later prompt recover without restarting the TUI, and its failure reaches the
                     // user as that turn's error.
-                    if session.continuation_pending()
-                        && let Err(err) = session.attach_continuation().await
-                    {
+                    if session.continuation_pending() {
+                        let res = session
+                            .attach_continuation()
+                            .await
+                            .map(|_| session.continuation_id().to_owned())
+                            .map_err(|e| e.to_string());
+                        let _ = btw_handle_tx.send(session.btw_handle());
                         let _ = worker_ui_tx
                             .send(UiUpdate::Capabilities(session.capabilities().clone()));
-                        let _ = worker_ui_tx.send(UiUpdate::TurnFinished(Err(err.to_string())));
-                        continue;
+                        match res {
+                            Ok(id) => {
+                                let _ = worker_ui_tx.send(UiUpdate::ContinuationReady(Ok(id)));
+                            }
+                            Err(err) => {
+                                let _ = worker_ui_tx.send(UiUpdate::TurnFinished(Err(err)));
+                                continue;
+                            }
+                        }
                     }
                     let tx_ev = worker_ui_tx.clone();
                     let res = session
@@ -5373,7 +5385,9 @@ fn finish_session_resume(
         Ok(continuation_id) => {
             state.resuming = None;
             state.continuation_id = continuation_id;
-            if let Some(prompt) = state.queued_prompt.take() {
+            if !state.working
+                && let Some(prompt) = state.queued_prompt.take()
+            {
                 start_turn(state, cmd_tx, active_cancel, prompt);
             }
         }

@@ -2682,6 +2682,7 @@ fn run_grep_with_cancel(
         .filter(|ov| !ov.read_only)
         .and(canon_upper_opt.as_ref());
 
+    let mut resolved_overlay_target: Option<PathBuf> = None;
     let mut resolved_overlay_is_file = false;
     let mut resolved_overlay_is_dir = false;
     if !rel_root.as_os_str().is_empty()
@@ -2691,6 +2692,7 @@ fn run_grep_with_cancel(
             Ok(resolved_target) => {
                 resolved_overlay_is_file = resolved_target.is_file();
                 resolved_overlay_is_dir = resolved_target.is_dir();
+                resolved_overlay_target = Some(resolved_target);
             }
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::NotFound {
@@ -2776,11 +2778,22 @@ fn run_grep_with_cancel(
             search_one(&rel_root, &mut accumulator, &mut searcher);
         }
     } else {
-        let mut lower_iter = if lower_path.is_dir() {
-            Some(build_grep_lower_walker(&lower_path, &rel_root, overrides.clone()).peekable())
+        let lower_walk_dir = if lower_path.is_dir() {
+            Some(lower_path.as_path())
+        } else if !upper_is_dir
+            && let Some(target) = resolved_overlay_target
+                .as_deref()
+                .filter(|p| p.is_dir())
+            && target
+                .strip_prefix(&canon_root)
+                .is_ok_and(|sub| !path_has_git_segment(sub))
+        {
+            Some(target)
         } else {
             None
         };
+        let mut lower_iter = lower_walk_dir
+            .map(|dir| build_grep_lower_walker(dir, &rel_root, overrides.clone()).peekable());
         let mut upper_iter = if upper_is_dir {
             let upper = writable_upper.unwrap();
             let upper_repo_root = &overlay.unwrap().upper_dir;
@@ -4118,6 +4131,47 @@ mod tests {
         assert!(
             res.content.contains("src/alias.rs:1:fn needle_hit() {}"),
             "expected match via overlay symlink to lower file, got: {}",
+            res.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_explicit_path_on_overlay_symlink_to_lower_dir_finds_matches() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src/real")).unwrap();
+        fs::write(repo.path().join("src/real/lib.rs"), "fn dir_needle() {}\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        std::os::unix::fs::symlink("real", upper_dir.join("src/alias")).unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let res = exec
+            .grep("dir_needle", Some("src/alias"), None, None, None)
+            .await;
+        assert!(!res.is_error, "unexpected error: {}", res.content);
+        assert!(
+            res.content.contains("src/alias/lib.rs:1:fn dir_needle() {}"),
+            "expected match via overlay symlink to lower directory, got: {}",
             res.content
         );
     }
