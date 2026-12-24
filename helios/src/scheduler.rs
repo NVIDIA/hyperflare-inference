@@ -166,6 +166,13 @@ pub fn prefill_capacities(chunk_size: usize) -> impl Iterator<Item = usize> {
 
 type GraphGeometry = (GraphKind, usize, usize, usize, usize, usize);
 
+/// Prompt-row conditioning inputs declared by a `GraphKind::Mixed` shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MixedPromptConditioning {
+    pub vision: bool,
+    pub audio: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SchedulerCapabilities {
     pub completion_token_capacity: usize,
@@ -958,6 +965,9 @@ pub struct RequestScheduler {
     /// `mixed_catalog` as (prompt capacity, physical rows, decode width), ascending. Prefill
     /// normalizers read it in this order to apply padding dominance across shapes.
     mixed_prefill_catalog: Vec<(usize, usize, usize)>,
+    /// Conditioning inputs declared by each `(batch, width, prefill)` Mixed shape.
+    /// Shapes absent from this table are treated as text-only for their prompt row.
+    mixed_prompt_conditioning: Vec<((usize, usize, usize), MixedPromptConditioning)>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
     snapshot_discovery: Option<RequestHandle>,
@@ -1079,6 +1089,7 @@ impl RequestScheduler {
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
             mixed_prefill_catalog: Vec::new(),
+            mixed_prompt_conditioning: Vec::new(),
             forecasts,
             costs: cost::ActionCosts::default(),
             snapshot_discovery: None,
@@ -1447,6 +1458,14 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Record declared prompt-row conditioning inputs for registered Mixed shapes.
+    pub fn set_mixed_prompt_conditioning(
+        &mut self,
+        entries: &[((usize, usize, usize), MixedPromptConditioning)],
+    ) {
+        self.mixed_prompt_conditioning = entries.to_vec();
+    }
+
     pub fn enable_speculation(&mut self, widths: &[usize]) -> Result<()> {
         speculation::validate_widths(widths)?;
         if widths.iter().any(|&width| width > self.capabilities.completion_token_capacity) {
@@ -1775,6 +1794,35 @@ impl RequestScheduler {
                     .any(|&(kind, b, _, w, _, p)| {
                         kind == GraphKind::Mixed && b == batch && w == width && p == prefill
                     }))
+    }
+
+    /// Whether `Mixed(batch, width, prefill)` can serve `request` as its prompt row.
+    pub(super) fn mixed_allows_prompt(
+        &self,
+        request: &LiveRequest,
+        batch: usize,
+        width: usize,
+        prefill: usize,
+    ) -> bool {
+        if request.prompt_logprobs
+            || request.deferred_prefill
+            || !self.mixed_allows_request(request, batch, width, prefill)
+        {
+            return false;
+        }
+        let needs_vision = request.image_slot.is_some()
+            || !request.vision_patches.is_empty()
+            || !request.conditioned_windows.is_empty();
+        let needs_audio = request.audio_slot.is_some() || request.audio_encode_pending;
+        if !needs_vision && !needs_audio {
+            return true;
+        }
+        self.mixed_prompt_conditioning
+            .iter()
+            .find(|&&((b, w, p), _)| b == batch && w == width && p == prefill)
+            .is_some_and(|&(_, cond)| {
+                (!needs_vision || cond.vision) && (!needs_audio || cond.audio)
+            })
     }
 
     /// Whether the execution queue must drain before submitting `plan`.

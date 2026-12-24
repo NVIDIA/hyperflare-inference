@@ -430,6 +430,9 @@ impl RequestScheduler {
                     let mut narrowest = [usize::MAX; REQUEST_LANES + 1];
                     let mut counted_work = 0;
                     for &(capacity, batch, width) in &self.mixed_prefill_catalog {
+                        if !self.mixed_allows_prompt(request, batch, width, capacity) {
+                            continue;
+                        }
                         let work = self.prefill_work_from(request, start, capacity, cut);
                         if work == 0 {
                             continue;

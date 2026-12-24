@@ -431,6 +431,61 @@ pub fn scheduler_capabilities_with_manifest(
     Ok(capabilities)
 }
 
+/// Derive each `GraphKind::Mixed` shape's declared prompt-row conditioning inputs from the
+/// validated model contract so the scheduler only routes multimodal prompts to Mixed shapes
+/// that explicitly bind their conditioning tensors.
+pub fn mixed_prompt_conditioning(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+) -> Result<Vec<((usize, usize, usize), crate::scheduler::MixedPromptConditioning)>> {
+    use contract::ValueSource;
+    const VISION_INDEX: u8 = 1 << 0;
+    const VISION_SLOT: u8 = 1 << 1;
+    const VISION_LEFT: u8 = 1 << 2;
+    const VISION_RIGHT: u8 = 1 << 3;
+    let vision_bits = |semantics: &contract::GraphContract| -> u8 {
+        let mut bits = 0u8;
+        for input in &semantics.inputs {
+            match input.source {
+                ValueSource::ImageFeatureIndex => bits |= VISION_INDEX,
+                ValueSource::ImageFeatureSlot => bits |= VISION_SLOT,
+                ValueSource::ImageLeftContext => bits |= VISION_LEFT,
+                ValueSource::ImageRightContext => bits |= VISION_RIGHT,
+                _ => {}
+            }
+        }
+        bits
+    };
+    let mut required_vision_bits = 0u8;
+    for graph in &manifest.graphs {
+        if graph.kind.is_prefill() {
+            let semantics = config.contract.graph(&graph.name)?;
+            required_vision_bits |= vision_bits(semantics);
+        }
+    }
+    let mut entries = Vec::new();
+    for graph in &manifest.graphs {
+        if graph.kind != GraphKind::Mixed {
+            continue;
+        }
+        let semantics = config.contract.graph(&graph.name)?;
+        let bits = vision_bits(semantics);
+        let has_vision_anchor = (bits & (VISION_INDEX | VISION_SLOT)) != 0;
+        let vision = has_vision_anchor && (bits & required_vision_bits) == required_vision_bits;
+        let audio = semantics
+            .inputs
+            .iter()
+            .any(|input| input.source == ValueSource::AudioFeatureSlot);
+        if vision || audio {
+            entries.push((
+                (graph.batch_capacity, graph.token_capacity, graph.prefill_capacity),
+                crate::scheduler::MixedPromptConditioning { vision, audio },
+            ));
+        }
+    }
+    Ok(entries)
+}
+
 pub fn validate_completion(
     config: &ModelConfig,
     contract: &contract::GraphContract,

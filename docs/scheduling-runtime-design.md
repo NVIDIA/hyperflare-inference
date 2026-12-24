@@ -189,7 +189,9 @@ clears `prefill_rate`, and leaves equal or downward transitions unchanged
 (later decode timing/acceptance updates leave physical prices intact until
 service occurs). Prefill normalizers read only the eligible prefill catalog
 (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`), excluding `MIXED` for
-`prompt_logprobs` and `deferred_prefill` requests. Among capacities giving a
+`prompt_logprobs` and `deferred_prefill` requests as well as any `MIXED` shape
+that does not declare the conditioning inputs required by a vision- or
+audio-conditioned prompt. Among capacities giving a
 request the same kind and prefill work, only the smallest measured capacity
 contributes. Among `MIXED` shapes giving it the same prefill work, a measured
 shape contributes only if no other measured shape with at most its rows,

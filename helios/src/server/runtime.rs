@@ -2089,7 +2089,13 @@ impl ModelRuntime {
                                 .filter(|g| g.kind == GraphKind::Mixed)
                                 .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
                                 .collect::<Vec<_>>(),
-                        )
+                        )?;
+                        let mixed_conditioning = crate::model::mixed_prompt_conditioning(
+                            &worker_config,
+                            executor.manifest(),
+                        )?;
+                        scheduler.set_mixed_prompt_conditioning(&mixed_conditioning);
+                        Ok(())
                     })
                     .and_then(|()| {
                         let mut scored = Vec::new();
