@@ -411,7 +411,13 @@ separators, assistant boundaries, and reasoning terminal markers (matching the
 declared tool opener) are explicit data. Single-token reasoning delimiters act
 only when emitted as that token (the first close token ends reasoning, later
 close tokens drop as protocol markup, plain-text spellings stay text, and
-structured answers stay opaque).
+structured answers stay opaque). In an `XTML` response channel, genuine
+control-token sequences other than `<|close|>response<|sep|>` (and a dropped
+stray `<|close|>think<|sep|>`) fail output parsing without emitting control
+bytes, natural EOS rejects trailing incomplete control sequences, output limits
+and user stops discard partial trailing control prefixes, and string stops
+matching inside a declared protocol control token omit the clipped control
+prefix and its logprob entry while preserving ordinary text.
 
 `FrontendContract.reasoning_effort` (`EnumValues`) declares the strings the core
 accepts for the request `reasoning_effort` option and, through `default_value`,

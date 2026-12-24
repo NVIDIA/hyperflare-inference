@@ -1801,6 +1801,20 @@ impl Frontend {
         self
     }
 
+    /// Returns the decoded token text when `token` is a declared protocol control
+    /// (a special token, template marker, or syntax delimiter).
+    #[cfg(feature = "server")]
+    pub(crate) fn control_text(&self, token: u32) -> Option<String> {
+        self.controls
+            .contains(&token)
+            .then(|| {
+                self.decode(&[token], false)
+                    .ok()
+                    .filter(|text| !text.is_empty())
+            })
+            .flatten()
+    }
+
     fn load_encoder(
         assets: FrontendAssets,
         template_defaults: Map<String, Json>,
