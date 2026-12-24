@@ -2120,7 +2120,7 @@ async fn cancelled_turn_after_modify_keeps_rewind_checkpoint_and_rewinds_files()
     cfg.session_store_dir = Some(store_dir.path().to_path_buf());
     cfg.allow_unsafe = true;
 
-    let mut session = AgentSession::connect_with_client(cfg, client)
+    let mut session = AgentSession::connect_with_client(cfg.clone(), client.clone())
         .await
         .unwrap()
         .with_workspace_backend(Arc::from(
@@ -2156,12 +2156,54 @@ async fn cancelled_turn_after_modify_keeps_rewind_checkpoint_and_rewinds_files()
         1,
         "cancelled turn that already wrote repo edits must retain its pre-turn checkpoint for /rewind"
     );
+    assert!(
+        session.touched_files.contains("lib.rs"),
+        "live session must track merged edits from the cancelled turn"
+    );
+    assert!(
+        session.checkpoints()[0]
+            .uncommitted_modified_files
+            .iter()
+            .any(|e| e.path == "lib.rs"),
+        "recovery checkpoint must persist merged edit facts from the cancelled turn"
+    );
 
-    session.rewind(None).await.unwrap();
+    // Reopen the session from disk BEFORE rewinding and confirm the interrupted edit remains
+    // recoverable in both the persisted checkpoint and reconstructed `touched_files`.
+    let mut reopen_cfg = cfg;
+    reopen_cfg.resume_session_id = Some(session.session_id().to_owned());
+    let mut reopened = AgentSession::connect_with_client(reopen_cfg.clone(), client.clone())
+        .await
+        .unwrap();
+    assert!(
+        reopened.touched_files.contains("lib.rs"),
+        "reopened session must recover merged edits from the cancelled turn's checkpoint"
+    );
+    assert!(
+        reopened.checkpoints()[0]
+            .uncommitted_modified_files
+            .iter()
+            .any(|e| e.path == "lib.rs")
+    );
+
+    reopened.rewind(None).await.unwrap();
     assert_eq!(
         fs::read_to_string(repo.path().join("lib.rs")).unwrap(),
         original_lib
     );
+    assert!(
+        !reopened.touched_files.contains("lib.rs"),
+        "rewinding past the cancelled turn must remove its uncommitted edit from touched_files"
+    );
+
+    let after_rewind = AgentSession::connect_with_client(reopen_cfg, client)
+        .await
+        .unwrap();
+    assert!(
+        !after_rewind.touched_files.contains("lib.rs"),
+        "reopening after rewind must keep the reverted edit removed"
+    );
+    assert!(after_rewind.checkpoints().is_empty());
 
     server_task.abort();
 }
@@ -7004,6 +7046,7 @@ async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or
                 transcript_len: 0,
                 prefix_fingerprint: None,
                 cache_salt: None,
+                uncommitted_modified_files: Vec::new(),
             }],
             pending_rewind: None,
         })
@@ -9589,7 +9632,12 @@ async fn rewind_rejects_unreplayable_checkpoints_on_both_paths_and_clears_on_com
             tokio::spawn(async move {
                 while let Some(Ok(msg)) = inbound.next().await {
                     if matches!(msg.event, Some(session_client_event::Event::Start(_))) {
-                        send_text_turn(&tx, "cont-summary", "handoff summary", 900);
+                        send_text_turn(
+                            &tx,
+                            "cont-summary",
+                            r#"{"goal":"handoff summary","completed_edits":[],"open_issues":[],"touched_files":[]}"#,
+                            900,
+                        );
                     }
                 }
             });
@@ -9633,6 +9681,7 @@ async fn rewind_rejects_unreplayable_checkpoints_on_both_paths_and_clears_on_com
         created_unix_ms: 1,
         prefix_fingerprint: Some(fp),
         cache_salt: None,
+        uncommitted_modified_files: Vec::new(),
     }];
     let err = session.rewind(Some(1)).await.unwrap_err();
     assert!(
@@ -9774,6 +9823,7 @@ async fn rewind_persists_before_worktree_restore_and_repersists_on_git_error() {
         created_unix_ms: 1,
         prefix_fingerprint: Some(fp),
         cache_salt: None,
+        uncommitted_modified_files: Vec::new(),
     }];
     let (_, rev) = session
         .store
@@ -9912,6 +9962,7 @@ async fn rewind_fast_path_persists_checkpoint_matched_fingerprint() {
         created_unix_ms: 1,
         prefix_fingerprint: Some(expected_fp.clone()),
         cache_salt: None,
+        uncommitted_modified_files: Vec::new(),
     }];
     let (_, rev) = session
         .store
@@ -10155,6 +10206,7 @@ async fn rewind_rejects_legacy_checkpoint_against_compacted_transcript() {
         created_unix_ms: 1,
         prefix_fingerprint: None,
         cache_salt: None,
+        uncommitted_modified_files: Vec::new(),
     }];
     let err = session.rewind(Some(1)).await.unwrap_err();
     match err {
@@ -10270,6 +10322,7 @@ async fn rewind_rebuild_uses_target_tree_agents_md_for_message_zero() {
         created_unix_ms: 1,
         prefix_fingerprint: None,
         cache_salt: None,
+        uncommitted_modified_files: Vec::new(),
     }];
     let (_, rev) = session
         .store
@@ -10736,27 +10789,40 @@ async fn partial_compaction_retains_recent_tail_summarizes_evicted_prefix_only_a
         !compact_del.evict_stop_continuation_id.is_empty(),
         "compaction summary eviction must anchor stop_continuation_id at the pre-compaction trunk"
     );
-    // Partial compaction summarizes ONLY the evicted prefix (no parent_continuation_id,
-    // session tools + cache_salt preserved for prefix cache reuse, ephemeral_prefix_cache=true).
-    assert!(
-        comp_start.parent_continuation_id.is_empty(),
-        "partial compaction must summarize evicted prefix standalone, not full live continuation"
+    // Partial compaction summarizes ONLY the evicted prefix. When a live prefix checkpoint
+    // exists at `split_idx`, it parents off that earlier prefix continuation (inheriting tools
+    // and salt with a safe `ephemeral_prefix_cache=true` abort boundary); otherwise it replays the
+    // evicted slice standalone with `ephemeral_prefix_cache=false`.
+    assert_ne!(
+        comp_start.parent_continuation_id, "t-6",
+        "partial compaction must never summarize the full active trunk continuation"
     );
-    assert!(!comp_start.tools.is_empty());
-    assert_eq!(comp_start.cache_salt, session.session_id());
-    assert!(comp_start.ephemeral_prefix_cache);
+    if comp_start.parent_continuation_id.is_empty() {
+        assert!(!comp_start.tools.is_empty());
+        assert_eq!(comp_start.cache_salt, session.session_id());
+        assert!(!comp_start.ephemeral_prefix_cache);
+        let comp_delta = extract_delta_text(comp_start);
+        assert!(
+            comp_delta.contains("Turn 1:"),
+            "evicted prefix sent to summarizer must contain earliest turn"
+        );
+        assert!(
+            !comp_delta.contains("RECENT_TAIL_MARKER_TURN6"),
+            "summarizer must NOT receive the verbatim retained tail turns"
+        );
+    } else {
+        assert!(comp_start.tools.is_empty());
+        assert!(comp_start.cache_salt.is_empty());
+        assert!(comp_start.ephemeral_prefix_cache);
+        let comp_delta = extract_delta_text(comp_start);
+        assert!(
+            comp_delta.contains("ONLY the earlier turns above"),
+            "partial summary prompt must target evicted prefix only"
+        );
+        assert!(!comp_delta.contains("RECENT_TAIL_MARKER_TURN6"));
+    }
     // default_max_tokens=512 clamps thinking_token_budget from 256 to 512/4 = 128.
     assert_eq!(comp_start.thinking_token_budget, Some(128));
-
-    let comp_delta = extract_delta_text(comp_start);
-    assert!(
-        comp_delta.contains("Turn 1:"),
-        "evicted prefix sent to summarizer must contain earliest turn"
-    );
-    assert!(
-        !comp_delta.contains("RECENT_TAIL_MARKER_TURN6"),
-        "summarizer must NOT receive the verbatim retained tail turns"
-    );
 
     // Inspect the fresh compacted continuation created after summarization.
     let fresh_req = st.created_requests.last().unwrap();
@@ -11352,8 +11418,9 @@ async fn multi_turn_18_turn_compaction_stress_test_verifies_tail_recall_zero_orp
         "every compaction round must tear down its summary continuation with evict_prefix_cache=true"
     );
     for (idx, start) in st.compaction_starts.iter().enumerate() {
+        let comp_delta = extract_delta_text(start);
         assert!(
-            start.parent_continuation_id.is_empty(),
+            comp_delta.contains("ONLY the earlier turns above"),
             "round {} must summarize evicted prefix only",
             idx + 1
         );
@@ -11363,7 +11430,13 @@ async fn multi_turn_18_turn_compaction_stress_test_verifies_tail_recall_zero_orp
             "round {} must clamp thinking_token_budget to 256 (default_max_tokens=1024)",
             idx + 1
         );
-        assert!(start.ephemeral_prefix_cache);
+        if start.parent_continuation_id.is_empty() {
+            assert!(
+                !start.ephemeral_prefix_cache,
+                "parentless partial summary on round {} must not arm a zero-token abort boundary",
+                idx + 1
+            );
+        }
     }
 
     // Verify every compacted continuation created after initial session creation (index >= 1).
@@ -11641,10 +11714,13 @@ async fn partial_compaction_falls_back_to_full_wipe_when_tail_exceeds_headroom_a
     {
         let st = state.lock().unwrap();
         assert_eq!(st.compaction_parents.len(), 2);
-        assert!(st.compaction_parents[0].is_empty(), "first pass was partial");
-        assert!(
-            !st.compaction_parents[1].is_empty(),
-            "second pass fell back to full-history compaction"
+        assert_ne!(
+            st.compaction_parents[0], "t-4",
+            "first pass was partial (earlier prefix checkpoint or standalone, never full trunk)"
+        );
+        assert_eq!(
+            st.compaction_parents[1], "t-4",
+            "second pass fell back to full-history compaction off the active trunk"
         );
         // The discarded partial continuation must have been evicted via delete_continuation_evicting.
         assert!(
@@ -12804,7 +12880,7 @@ async fn compaction_recovers_from_partial_context_exceeded_and_preserves_history
                             let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
                             (st.mode, seq)
                         };
-                        let is_partial = start.parent_continuation_id.is_empty();
+                        let is_partial = delta.contains("ONLY the earlier turns above");
                         match mode {
                             Mode::PartialContextExceededRecoverable if is_partial => {
                                 let _ = tx.try_send(Ok(SessionServerEvent {
@@ -13010,23 +13086,33 @@ async fn compaction_recovers_from_partial_context_exceeded_and_preserves_history
     {
         let st = state.lock().unwrap();
         assert_eq!(st.compaction_parents.len(), 2);
-        assert!(st.compaction_parents[0].is_empty());
-        assert!(!st.compaction_parents[1].is_empty());
+        assert_ne!(st.compaction_parents[0], "t-4");
+        assert_eq!(st.compaction_parents[1], "t-4");
     }
     assert_eq!(session.session_record().transcript_fallback.len(), 1);
     task.abort();
 
-    // 2. When both partial and full hit `context_length_exceeded`, preserve the diagnostic error
-    //    and leave the saved transcript and checkpoints intact.
+    // 2. When both partial and full summary prompts hit `context_length_exceeded`, return the
+    //    completed `TurnResult` with a compaction warning carrying the server diagnostic while
+    //    preserving the already-saved transcript and checkpoints.
     let (res, session, state, events, task) =
         run_four_turns(Mode::BothContextExceededUnrecoverable).await;
-    assert!(matches!(
-        res,
-        Err(HarnessError::Session { ref code, ref message })
-            if code == "context_length_exceeded" && message.contains("full also exceeded context")
-    ));
+    assert!(
+        res.is_ok(),
+        "completed turn must still succeed when full summary prompt exceeds context: {res:?}"
+    );
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::ContextCompacted { .. })));
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Warning { message }
+                if message.contains("exceeded model context")
+                    && message.contains("full also exceeded context")
+        )),
+        "expected compaction warning with server diagnostic: {events:?}"
+    );
     assert_eq!(state.lock().unwrap().compaction_parents.len(), 2);
+    assert_eq!(session.session_record().continuation_id, "t-4");
     assert_eq!(session.session_record().transcript_fallback.len(), 8);
     assert_eq!(session.session_record().checkpoints.len(), 4);
     task.abort();
@@ -13889,11 +13975,14 @@ async fn resumed_fork_partial_compaction_uses_active_trunk_cache_salt() {
             &self,
             req: Request<GetContinuationRequest>,
         ) -> Result<Response<ContinuationInfo>, Status> {
-            Ok(Response::new(cont_info(
-                &req.into_inner().continuation_id,
-                "",
-                600,
-            )))
+            // Only keep the fork's attached trunk `"t-3"` live so partial compaction exercises the
+            // parentless cache-salt replay path when earlier prefix checkpoints have been evicted.
+            let id = req.into_inner().continuation_id;
+            if id == "t-3" {
+                Ok(Response::new(cont_info(&id, "", 600)))
+            } else {
+                Err(Status::not_found(format!("evicted {id}")))
+            }
         }
 
         async fn delete_continuation(
@@ -14006,7 +14095,7 @@ async fn resumed_fork_partial_compaction_uses_active_trunk_cache_salt() {
 
     let forked_rec = parent.fork(Some("forked branch".into())).unwrap();
     assert_ne!(forked_rec.session_id, parent_id);
-    assert_eq!(forked_rec.active_cache_salt(), parent_id);
+    assert_eq!(forked_rec.known_cache_salt(), Some(parent_id.as_str()));
 
     // Resume the fork via fast attach (server still holds parent's continuation; no rebuild).
     let mut fork_cfg = cfg;
@@ -14015,7 +14104,10 @@ async fn resumed_fork_partial_compaction_uses_active_trunk_cache_salt() {
         .await
         .unwrap();
     assert_eq!(fork_session.session_id(), forked_rec.session_id);
-    assert_eq!(fork_session.session_record().active_cache_salt(), parent_id);
+    assert_eq!(
+        fork_session.session_record().known_cache_salt(),
+        Some(parent_id.as_str())
+    );
     assert_eq!(
         state.lock().unwrap().create_salts.len(),
         1,
@@ -14057,8 +14149,8 @@ async fn resumed_fork_partial_compaction_uses_active_trunk_cache_salt() {
     // After an explicit rebuild, the fork switches to its own session_id salt.
     fork_session.rebuild_trunk_continuation().await.unwrap();
     assert_eq!(
-        fork_session.session_record().active_cache_salt(),
-        forked_rec.session_id
+        fork_session.session_record().known_cache_salt(),
+        Some(forked_rec.session_id.as_str())
     );
 
     server_task.abort();
@@ -14283,6 +14375,1115 @@ async fn compaction_touched_file_allowlist_and_schema_stay_identical_across_resu
         live_schema,
         "compaction schema must be identical before and after reopening"
     );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn compaction_rejects_non_strict_prose_refusal_and_preserves_history_and_checkpoints() {
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        trunk_turns: usize,
+        create_calls: usize,
+        deleted_ids: Vec<String>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-non-strict-refusal".into(),
+                max_model_len: 1000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: false,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.create_calls += 1;
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", 80)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                120,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            self.0
+                .lock()
+                .unwrap()
+                .deleted_ids
+                .push(req.into_inner().continuation_id);
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    if delta.contains("Summarize our session so far") {
+                        let seq = state
+                            .lock()
+                            .unwrap()
+                            .next_id
+                            .fetch_add(1, AtomicOrdering::Relaxed);
+                        // Non-strict model replies with a refusal in plain prose (finish_reason=stop,
+                        // zero tool calls). Must be rejected before replacing history or clearing checkpoints.
+                        send_text_turn(
+                            &tx,
+                            &format!("compact-refusal-{seq}"),
+                            "I can't summarize this conversation.",
+                            920,
+                        );
+                        continue;
+                    }
+                    let turn_num = {
+                        let mut st = state.lock().unwrap();
+                        st.trunk_turns += 1;
+                        st.trunk_turns
+                    };
+                    let tokens = if turn_num == 2 { 900 } else { 200 };
+                    send_text_turn(&tx, &format!("t-{turn_num}"), "Done.", tokens);
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+    // Partial retention disabled: full replacement path only.
+    cfg.compaction_keep_recent_ratio = 0.0;
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    session
+        .run_turn("Turn 1", AnswerFormat::None, cancel_rx.clone(), |_| {}, &AutoAllowApproval)
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    let res = session
+        .run_turn(
+            "Turn 2",
+            AnswerFormat::None,
+            cancel_rx,
+            |ev| events.push(ev),
+            &AutoAllowApproval,
+        )
+        .await;
+    assert!(res.is_ok(), "turn must succeed despite refusal summary: {res:?}");
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::ContextCompacted { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Warning { message } if message.contains("unusable summary"))),
+        "expected unusable-summary warning: {events:?}"
+    );
+    assert_eq!(session.session_record().continuation_id, "t-2");
+    assert_eq!(session.session_record().transcript_fallback.len(), 4);
+    assert_eq!(session.session_record().checkpoints.len(), 2);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.create_calls, 1, "refusal must never create a replacement continuation");
+        assert!(
+            st.deleted_ids
+                .iter()
+                .any(|id| id.starts_with("compact-refusal-"))
+        );
+    }
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn partial_compaction_preserves_unrelated_invalid_argument_diagnostic_and_tail() {
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        turn_count: usize,
+        compaction_starts: usize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-invalid-arg".into(),
+                max_model_len: 1000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let st = self.0.lock().unwrap();
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            if seq == 0 {
+                return Ok(Response::new(cont_info("c-0", "", 80)));
+            }
+            // Simulate Helios rejecting malformed saved tool arguments in the retained tail.
+            Err(Status::invalid_argument(
+                r#"invalid tool_call arguments_json for "scout": expected value at line 1 column 1"#,
+            ))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                120,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    if delta.contains("Summarize our session so far") {
+                        let seq = {
+                            let mut st = state.lock().unwrap();
+                            st.compaction_starts += 1;
+                            st.next_id.fetch_add(1, AtomicOrdering::Relaxed)
+                        };
+                        send_text_turn(
+                            &tx,
+                            &format!("compact-{seq}"),
+                            &json!({
+                                "goal": "Continue work",
+                                "completed_edits": [],
+                                "open_issues": [],
+                                "touched_files": []
+                            })
+                            .to_string(),
+                            350,
+                        );
+                        continue;
+                    }
+                    let turn_num = {
+                        let mut st = state.lock().unwrap();
+                        st.turn_count += 1;
+                        st.turn_count
+                    };
+                    let tokens = if turn_num == 4 { 900 } else { 200 * turn_num as u64 };
+                    send_text_turn(
+                        &tx,
+                        &format!("t-{turn_num}"),
+                        &format!("Reply {turn_num} {}", "r".repeat(300)),
+                        tokens,
+                    );
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    for t in 1..=3 {
+        session
+            .run_turn(
+                &format!("Turn {t} {}", "p".repeat(300)),
+                AnswerFormat::None,
+                cancel_rx.clone(),
+                |_| {},
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+    }
+    let mut events = Vec::new();
+    let res = session
+        .run_turn(
+            &format!("Turn 4 RETAINED_TAIL_MARKER {}", "p".repeat(300)),
+            AnswerFormat::None,
+            cancel_rx,
+            |ev| events.push(ev),
+            &AutoAllowApproval,
+        )
+        .await;
+
+    assert!(
+        matches!(
+            res,
+            Err(HarnessError::Client(ClientError::Grpc(ref status)))
+                if status.code() == tonic::Code::InvalidArgument
+                    && status.message().contains("invalid tool_call arguments_json")
+        ),
+        "unrelated InvalidArgument on partial replacement must surface its original diagnostic: {res:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::ContextCompacted { .. })));
+    assert_eq!(
+        state.lock().unwrap().compaction_starts,
+        1,
+        "unrelated InvalidArgument must NOT trigger a silent parented full-compaction fallback"
+    );
+    assert_eq!(session.session_record().continuation_id, "t-4");
+    assert_eq!(session.session_record().transcript_fallback.len(), 8);
+    assert!(
+        session
+            .session_record()
+            .transcript_fallback
+            .iter()
+            .any(|m| m.text.contains("RETAINED_TAIL_MARKER")),
+        "retained tail history must survive untouched"
+    );
+    assert_eq!(session.session_record().checkpoints.len(), 4);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn cancelled_partial_compaction_protects_shared_cache_leaf_checkpoint() {
+    struct State {
+        next_id: AtomicUsize,
+        turn_count: usize,
+        hold_prefix_checkpoints: bool,
+        shared_leaf_tokens: u64,
+        shared_leaf_alive: bool,
+        compaction_starts: Vec<StartTurn>,
+        compaction_started_notify: Arc<tokio::sync::Notify>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-cancel-leaf".into(),
+                max_model_len: 1000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let seq = self
+                .0
+                .lock()
+                .unwrap()
+                .next_id
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", 80)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let hold = self.0.lock().unwrap().hold_prefix_checkpoints;
+            if hold {
+                Ok(Response::new(cont_info(&id, "", 300)))
+            } else {
+                Err(Status::not_found(format!("evicted {id}")))
+            }
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                let mut active_ephemeral_retain: Option<u64> = None;
+                while let Some(Ok(msg)) = inbound.next().await {
+                    match msg.event {
+                        Some(session_client_event::Event::Start(start)) => {
+                            let delta = extract_delta_text(&start);
+                            if delta.contains("Summarize our session so far") {
+                                // Model Helios `run_session_turn` + `BranchAbortCleanup`:
+                                // parentless `StartTurn` computes `parent_prefix_tokens = 0`;
+                                // checkpoint-parented `StartTurn` retains up to the parent's
+                                // token length (300 >= shared_leaf_tokens = 250).
+                                let parent_prefix_tokens =
+                                    if start.parent_continuation_id.is_empty() {
+                                        0
+                                    } else {
+                                        300
+                                    };
+                                if start.ephemeral_prefix_cache {
+                                    active_ephemeral_retain = Some(parent_prefix_tokens);
+                                }
+                                let notify = {
+                                    let mut st = state.lock().unwrap();
+                                    st.compaction_starts.push(start.clone());
+                                    st.compaction_started_notify.clone()
+                                };
+                                let _ = tx.try_send(Ok(SessionServerEvent {
+                                    sequence: 1,
+                                    event: Some(session_server_event::Event::Started(
+                                        TurnStarted {
+                                            turn_id: "compact-cancel-hold".into(),
+                                            prompt_tokens: 450,
+                                            reused_tokens: parent_prefix_tokens,
+                                            speculative_grammar_active: true,
+                                            parent_prefix_tokens,
+                                        },
+                                    )),
+                                }));
+                                notify.notify_one();
+                                continue;
+                            }
+                            let turn_num = {
+                                let mut st = state.lock().unwrap();
+                                st.turn_count += 1;
+                                st.turn_count
+                            };
+                            let tokens = if turn_num == 4 { 900 } else { 200 * turn_num as u64 };
+                            send_text_turn(
+                                &tx,
+                                &format!("t-{turn_num}"),
+                                &format!("Reply {turn_num} {}", "r".repeat(300)),
+                                tokens,
+                            );
+                        }
+                        Some(session_client_event::Event::Cancel(_)) => {
+                            // Model Helios `PrefixCache::evict_branch`: any unpinned ready leaf
+                            // strictly above `retain_up_to_tokens` is retired on abort.
+                            if let Some(retain_up_to) = active_ephemeral_retain.take() {
+                                let mut st = state.lock().unwrap();
+                                if st.shared_leaf_tokens > retain_up_to {
+                                    st.shared_leaf_alive = false;
+                                }
+                            }
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    for hold_prefix_checkpoints in [true, false] {
+        let repo = TempDir::new().unwrap();
+        let store_dir = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(Mutex::new(State {
+            next_id: AtomicUsize::new(0),
+            turn_count: 0,
+            hold_prefix_checkpoints,
+            shared_leaf_tokens: 250,
+            shared_leaf_alive: true,
+            compaction_starts: Vec::new(),
+            compaction_started_notify: notify.clone(),
+        }));
+        let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+        let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+        cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+        cfg.allow_unsafe = true;
+        let mut session = AgentSession::connect_with_client(cfg, client)
+            .await
+            .unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        for t in 1..=3 {
+            session
+                .run_turn(
+                    &format!("Turn {t} {}", "p".repeat(300)),
+                    AnswerFormat::None,
+                    cancel_rx.clone(),
+                    |_| {},
+                    &AutoAllowApproval,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Trigger cancel as soon as partial compaction starts streaming.
+        let cancel_trigger = cancel_tx.clone();
+        let cancel_task = tokio::spawn(async move {
+            notify.notified().await;
+            let _ = cancel_trigger.send(true);
+        });
+
+        let mut events = Vec::new();
+        let res = session
+            .run_turn(
+                &format!("Turn 4 {}", "p".repeat(300)),
+                AnswerFormat::None,
+                cancel_rx,
+                |ev| events.push(ev),
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+        let _ = cancel_task.await;
+        assert!(!res.cancelled, "user turn 4 completed before compaction cancellation");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::ContextCompacted { .. })));
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.compaction_starts.len(), 1);
+        let start = &st.compaction_starts[0];
+        if hold_prefix_checkpoints {
+            assert!(
+                !start.parent_continuation_id.is_empty()
+                    && start.parent_continuation_id != "t-4",
+                "with live prefix checkpoint, partial summary must parent off the prefix checkpoint: {:?}",
+                start.parent_continuation_id
+            );
+            assert!(start.ephemeral_prefix_cache);
+        } else {
+            assert!(start.parent_continuation_id.is_empty());
+            assert!(
+                !start.ephemeral_prefix_cache,
+                "parentless partial summary must not arm a zero-token abort boundary"
+            );
+        }
+        assert!(
+            st.shared_leaf_alive,
+            "cancelling partial compaction must never evict a pre-existing shared trunk leaf (hold_prefix_checkpoints={hold_prefix_checkpoints})"
+        );
+        server_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn legacy_fork_without_cache_salt_preserves_unknown_and_uses_parented_compaction() {
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        turn_count: usize,
+        compaction_starts: Vec<StartTurn>,
+        create_salts: Vec<String>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-legacy-fork".into(),
+                max_model_len: 1000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let inner = req.into_inner();
+            let mut st = self.0.lock().unwrap();
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            st.create_salts.push(inner.cache_salt);
+            let tokens = if seq == 0 { 80 } else { 220 };
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", tokens)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            // Only the parent's latest trunk continuation `"t-3"` is live (earlier prefix
+            // checkpoints were evicted), forcing fast attach to reuse `"t-3"` with unknown salt.
+            let id = req.into_inner().continuation_id;
+            if id == "t-3" {
+                Ok(Response::new(cont_info(&id, "", 600)))
+            } else {
+                Err(Status::not_found(format!("evicted {id}")))
+            }
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let delta = extract_delta_text(&start);
+                    if delta.contains("Summarize our session so far") {
+                        let seq = {
+                            let mut st = state.lock().unwrap();
+                            st.compaction_starts.push(start.clone());
+                            st.next_id.fetch_add(1, AtomicOrdering::Relaxed)
+                        };
+                        send_text_turn(
+                            &tx,
+                            &format!("compact-{seq}"),
+                            &json!({
+                                "goal": "Continue legacy fork",
+                                "completed_edits": [],
+                                "open_issues": [],
+                                "touched_files": []
+                            })
+                            .to_string(),
+                            400,
+                        );
+                        continue;
+                    }
+                    let turn_num = {
+                        let mut st = state.lock().unwrap();
+                        st.turn_count += 1;
+                        st.turn_count
+                    };
+                    let tokens = if turn_num == 4 { 900 } else { 200 * turn_num as u64 };
+                    send_text_turn(
+                        &tx,
+                        &format!("t-{turn_num}"),
+                        &format!("Reply {turn_num} {}", "r".repeat(300)),
+                        tokens,
+                    );
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+    let mut parent = AgentSession::connect_with_client(cfg.clone(), client.clone())
+        .await
+        .unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    for t in 1..=3 {
+        parent
+            .run_turn(
+                &format!("Parent turn {t} {}", "p".repeat(300)),
+                AnswerFormat::None,
+                cancel_rx.clone(),
+                |_| {},
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Persist a legacy fork with `cache_salt: None` (as written before the field existed).
+    let mut legacy_fork = parent.fork(Some("legacy fork".into())).unwrap();
+    legacy_fork.cache_salt = None;
+    for cp in &mut legacy_fork.checkpoints {
+        cp.cache_salt = None;
+    }
+    let store = SessionStore::with_base_dir(store_dir.path().to_path_buf(), repo.path());
+    store.save_session(&legacy_fork).unwrap();
+
+    // Fast attach must reuse `"t-3"` without rebuilding and preserve unknown (`None`) cache_salt.
+    let mut fork_cfg = cfg;
+    fork_cfg.resume_session_id = Some(legacy_fork.session_id.clone());
+    let mut fork_session = AgentSession::connect_with_client(fork_cfg, client)
+        .await
+        .unwrap();
+    assert_eq!(fork_session.session_record().continuation_id, "t-3");
+    assert_eq!(fork_session.session_record().known_cache_salt(), None);
+    assert_eq!(
+        state.lock().unwrap().create_salts.len(),
+        1,
+        "legacy fork fast attach must not rebuild"
+    );
+
+    // Forking a session whose salt is unknown must preserve `None` rather than substituting its ID.
+    let grandchild = fork_session.fork(Some("grandchild".into())).unwrap();
+    assert_eq!(grandchild.known_cache_salt(), None);
+
+    // Trigger compaction: with unknown salt and no live prefix checkpoint, compaction must use
+    // the parented path (`parent_continuation_id == "t-4"`, empty `cache_salt`) and never
+    // cold-replay parentless under `legacy_fork.session_id`.
+    let mut compacted = false;
+    fork_session
+        .run_turn(
+            &format!("Legacy fork turn 4 {}", "f".repeat(300)),
+            AnswerFormat::None,
+            cancel_rx,
+            |ev| {
+                if matches!(ev, AgentEvent::ContextCompacted { .. }) {
+                    compacted = true;
+                }
+            },
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert!(compacted);
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.compaction_starts.len(), 1);
+        assert_eq!(st.compaction_starts[0].parent_continuation_id, "t-4");
+        assert!(
+            st.compaction_starts[0].cache_salt.is_empty(),
+            "parented summary must inherit the parent's salt instead of guessing"
+        );
+        assert_eq!(
+            st.create_salts.last().map(String::as_str),
+            Some(legacy_fork.session_id.as_str()),
+            "replacement continuation establishes the fork's own known cache_salt"
+        );
+    }
+    assert_eq!(
+        fork_session.session_record().known_cache_salt(),
+        Some(legacy_fork.session_id.as_str())
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn worker_rejected_shell_requests_are_labeled_skipped_or_denied_not_failed() {
+    struct DenyApproval;
+    impl ApprovalHandler for DenyApproval {
+        fn approve<'a>(&'a self, _request: ApprovalRequest) -> BoxFuture<'a, ApprovalDecision> {
+            Box::pin(async { ApprovalDecision::Deny })
+        }
+    }
+
+    #[derive(Default)]
+    struct State {
+        next_id: AtomicUsize,
+        worker_step: usize,
+        trunk_round: usize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-shell-disposition".into(),
+                max_model_len: 4000,
+                default_max_tokens: 1024,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                allow_logprobs: false,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let seq = self
+                .0
+                .lock()
+                .unwrap()
+                .next_id
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(Response::new(cont_info(&format!("c-{seq}"), "", 80)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                120,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            while let Some(Ok(_)) = s.next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app-0", "", 110)),
+                prompt_tokens: 110,
+                reused_tokens: 100,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let tools = allowed_tools(&start);
+                    if tools.contains(&"shell") {
+                        let (step, seq) = {
+                            let mut st = state.lock().unwrap();
+                            st.worker_step += 1;
+                            (st.worker_step, st.next_id.fetch_add(1, AtomicOrdering::Relaxed))
+                        };
+                        match step {
+                            1 => {
+                                // Pre-launch rejection #1: nonexistent cwd.
+                                send_tool_call_turn(
+                                    &tx,
+                                    &format!("w-{seq}"),
+                                    vec![(
+                                        0,
+                                        "sh-missing-cwd",
+                                        "shell",
+                                        json!({
+                                            "command": "cargo test --lib",
+                                            "cwd": "nonexistent_subdir"
+                                        })
+                                        .to_string(),
+                                    )],
+                                    130,
+                                );
+                            }
+                            2 => {
+                                // Pre-launch rejection #2: authorization denied (allow_logprobs=false
+                                // fails closed to DenyApproval).
+                                send_tool_call_turn(
+                                    &tx,
+                                    &format!("w-{seq}"),
+                                    vec![(
+                                        0,
+                                        "sh-denied",
+                                        "shell",
+                                        json!({
+                                            "command": "cargo test --workspace"
+                                        })
+                                        .to_string(),
+                                    )],
+                                    150,
+                                );
+                            }
+                            _ => {
+                                send_finish_turn(
+                                    &tx,
+                                    &format!("w-{seq}"),
+                                    json!({
+                                        "success": true,
+                                        "summary": "Checked test commands",
+                                        "pins": []
+                                    }),
+                                    170,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    let (round, seq) = {
+                        let mut st = state.lock().unwrap();
+                        st.trunk_round += 1;
+                        (st.trunk_round, st.next_id.fetch_add(1, AtomicOrdering::Relaxed))
+                    };
+                    if round == 1 {
+                        send_tool_call_turn(
+                            &tx,
+                            &format!("t-{seq}"),
+                            vec![(
+                                0,
+                                "sc-1",
+                                "scout",
+                                json!({"question": "Run tests"}).to_string(),
+                            )],
+                            120,
+                        );
+                    } else {
+                        send_text_turn(&tx, &format!("t-{seq}"), "Done.", 180);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state)).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = false;
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let res = session
+        .run_turn(
+            "Check tests",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &DenyApproval,
+        )
+        .await
+        .unwrap();
+    assert!(res.denied_unsafe_action);
+
+    let scout_msg = session
+        .session_record()
+        .transcript_fallback
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("scout"))
+        .expect("scout tool result persisted");
+    let cmds = &scout_msg
+        .metadata
+        .as_ref()
+        .expect("scout metadata persisted")
+        .executed_commands;
+
+    let missing_cwd = cmds
+        .iter()
+        .find(|c| c.command == "cargo test --lib")
+        .expect("missing-cwd command recorded");
+    assert!(
+        missing_cwd.status.starts_with("skipped (not run):"),
+        "nonexistent cwd must be labeled skipped, not FAILED: {:?}",
+        missing_cwd.status
+    );
+    assert!(!missing_cwd.status.starts_with("FAILED"));
+
+    let denied = cmds
+        .iter()
+        .find(|c| c.command == "cargo test --workspace")
+        .expect("denied command recorded");
+    assert!(
+        denied.status.starts_with("denied (not run):"),
+        "denied shell request must be labeled denied, not FAILED: {:?}",
+        denied.status
+    );
+    assert!(!denied.status.starts_with("FAILED"));
+
+    let ledger = extract_removed_step_ledger(
+        &session.session_record().transcript_fallback,
+        &[],
+        &BTreeSet::new(),
+    );
+    let rendered = ledger.format_bounded(MAX_DETERMINISTIC_LEDGER_BYTES);
+    assert!(rendered.contains("`cargo test --lib` -> skipped (not run):"));
+    assert!(rendered.contains("`cargo test --workspace` -> denied (not run):"));
+    assert!(!rendered.contains("FAILED"));
 
     server_task.abort();
 }

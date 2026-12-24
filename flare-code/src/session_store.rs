@@ -69,6 +69,12 @@ pub struct TurnCheckpoint {
     /// and reuses its parent's continuation; absent on older checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_salt: Option<String>,
+    /// Verified repository file edits merged onto disk during an interrupted (cancelled or
+    /// failed) turn whose transcript messages were not committed. Retained on the turn's recovery
+    /// checkpoint so reopening preserves verified edit attribution until `/rewind` reverts those
+    /// disk changes (truncating this checkpoint) or compaction absorbs them into a handoff ledger.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncommitted_modified_files: Vec<StoredFileEdit>,
 }
 
 /// Persisted assistant tool call inside [`StoredMessage`] for clean session rebuilds.
@@ -210,13 +216,11 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
-    /// Returns the server `cache_salt` namespace owning `self.continuation_id`, falling back to
-    /// `self.session_id` when unset (older records or fresh un-forked sessions).
-    pub fn active_cache_salt(&self) -> &str {
-        self.cache_salt
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.session_id)
+    /// Returns the known server `cache_salt` namespace owning `self.continuation_id`, or `None`
+    /// when unknown (for example, a legacy session or fork created before `cache_salt` was
+    /// persisted and fast-attached without rebuilding).
+    pub fn known_cache_salt(&self) -> Option<&str> {
+        self.cache_salt.as_deref().filter(|s| !s.is_empty())
     }
 
     /// Listing metadata for this record, without the fallback transcript.
@@ -1817,6 +1821,7 @@ mod tests {
                 transcript_len: 0,
                 prefix_fingerprint: None,
                 cache_salt: None,
+                uncommitted_modified_files: Vec::new(),
             }],
             pending_rewind: None,
         };
@@ -1928,6 +1933,7 @@ mod tests {
             transcript_len: 3,
             prefix_fingerprint: None,
             cache_salt: None,
+            uncommitted_modified_files: Vec::new(),
         });
         record.updated_unix_ms = 2000;
         store
@@ -2230,6 +2236,7 @@ mod tests {
             transcript_len: 0,
             prefix_fingerprint: None,
             cache_salt: None,
+            uncommitted_modified_files: Vec::new(),
         });
         let manifest_path = store.record_path("legacy").unwrap();
         // A session written with its transcript inline in `{session_id}.json`, and no log.

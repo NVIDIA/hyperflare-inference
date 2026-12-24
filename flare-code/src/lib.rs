@@ -71,13 +71,14 @@ use crate::{
         DEFAULT_COMPACTION_THRESHOLD, MAX_DETERMINISTIC_LEDGER_BYTES, MAX_LOOP_BREAKS_PER_TURN,
         MIN_KEPT_REASONING_CHARS, RemovedStepLedger, build_compaction_answer_constraint,
         build_compaction_schema, canonical_structured_path, clamp_compaction_keep_recent_ratio,
-        clamp_compaction_thinking_budget, collect_verified_modified_paths,
-        extract_json_raw_string_field, extract_removed_step_ledger,
+        clamp_compaction_thinking_budget, collect_checkpoint_uncommitted_edits,
+        collect_record_verified_modified_paths, extract_json_raw_string_field,
+        extract_removed_step_ledger, first_meaningful_line,
         format_compaction_handoff_with_ledger, format_conflicts_section, format_diff_section,
         format_image_pins_block, format_pins_block, format_scout_output_with_images,
         is_usable_compaction_summary, parse_audit_args, parse_modify_args, parse_scout_args,
-        parse_worker_return_json, record_worker_command, split_compaction_transcript,
-        summarize_command_outcome,
+        parse_worker_return_json, record_worker_command, sanitize_ledger_line,
+        split_compaction_transcript, summarize_command_outcome,
     },
     proto::{
         AnswerConstraint, AppendChunk, AppendHeader, AppendRequest, CapabilitiesResponse,
@@ -93,8 +94,9 @@ use crate::{
         capture_git_tree_oid, generate_session_id, now_unix_ms, restore_git_tree_oid,
     },
     tools::{
-        ActionAuthorizer, ShellStreamHooks, ToolExecutor, effective_max_image_bytes,
-        hydrate_conflict_pins, hydrate_image_pins, hydrate_image_pins_in_workspace, hydrate_pins,
+        ActionAuthorizer, ShellExecutionDisposition, ShellStreamHooks, ToolExecutor,
+        effective_max_image_bytes, hydrate_conflict_pins, hydrate_image_pins,
+        hydrate_image_pins_in_workspace, hydrate_pins,
     },
 };
 
@@ -1382,7 +1384,7 @@ impl AgentSession {
             continuation_pending,
         }));
 
-        let touched_files = collect_verified_modified_paths(&record.transcript_fallback);
+        let touched_files = collect_record_verified_modified_paths(&record);
 
         Ok(Self {
             config,
@@ -1820,7 +1822,7 @@ impl AgentSession {
         self.record = record.clone();
         self.persisted_revision = rev;
         self.last_prompt_tokens = 0;
-        self.touched_files = collect_verified_modified_paths(&self.record.transcript_fallback);
+        self.touched_files = collect_record_verified_modified_paths(&self.record);
         let mut st = self.live_trunk.lock().unwrap();
         st.continuation_pending = true;
         st.anchor = LiveTrunkAnchor {
@@ -1864,7 +1866,7 @@ impl AgentSession {
         self.record = candidate.clone();
         self.persisted_revision = candidate_rev;
         self.last_prompt_tokens = tokens;
-        self.touched_files = collect_verified_modified_paths(&self.record.transcript_fallback);
+        self.touched_files = collect_record_verified_modified_paths(&self.record);
         let mut st = self.live_trunk.lock().unwrap();
         st.continuation_pending = false;
         st.anchor = LiveTrunkAnchor {
@@ -2061,7 +2063,7 @@ impl AgentSession {
         self.record = candidate;
         self.persisted_revision = Some(new_revision);
         self.last_prompt_tokens = restored_tokens;
-        self.touched_files = collect_verified_modified_paths(&self.record.transcript_fallback);
+        self.touched_files = collect_record_verified_modified_paths(&self.record);
         self.set_live_trunk_anchor(self.record.continuation_id.clone(), Vec::new());
         Ok(checkpoint)
     }
@@ -2087,7 +2089,7 @@ impl AgentSession {
                 .or_else(|| self.record.git_tree_oid.clone()),
             model_id: self.record.model_id.clone(),
             prefix_fingerprint: self.record.prefix_fingerprint.clone(),
-            cache_salt: Some(self.record.active_cache_salt().to_owned()),
+            cache_salt: self.record.known_cache_salt().map(str::to_owned),
             created_unix_ms: now,
             updated_unix_ms: now,
             title,
@@ -2277,7 +2279,8 @@ impl AgentSession {
             created_unix_ms: now_unix_ms(),
             transcript_len: pre_turn_transcript_len,
             prefix_fingerprint: self.record.prefix_fingerprint.clone(),
-            cache_salt: Some(self.record.active_cache_salt().to_owned()),
+            cache_salt: self.record.known_cache_salt().map(str::to_owned),
+            uncommitted_modified_files: Vec::new(),
         });
 
         let defer_lark_answer =
@@ -2305,6 +2308,7 @@ impl AgentSession {
 
         let denied_flag = Arc::new(AtomicBool::new(false));
         let mut all_tool_cards: Vec<ToolCard> = Vec::new();
+        let mut turn_merged_edits: BTreeMap<String, String> = BTreeMap::new();
         let mut final_text = String::new();
         let mut final_reasoning = String::new();
         let mut final_finish_reason = String::new();
@@ -2399,6 +2403,7 @@ impl AgentSession {
                             if let Some(cp) = self.record.checkpoints.last_mut() {
                                 cp.continuation_id = rebuilt_id.clone();
                                 cp.prefix_fingerprint = self.record.prefix_fingerprint.clone();
+                                cp.cache_salt = self.record.cache_salt.clone();
                             }
                             on_event(AgentEvent::Warning {
                                 message: format!(
@@ -3001,6 +3006,13 @@ impl AgentSession {
                                 Err(err) => break Err(err),
                             };
                             for (card, image_urls, metadata) in cards {
+                                if let Some(meta) = &metadata {
+                                    for edit in &meta.modified_files {
+                                        if let Some(path) = canonical_structured_path(&edit.path) {
+                                            turn_merged_edits.insert(path, edit.op.clone());
+                                        }
+                                    }
+                                }
                                 results_by_call_id
                                     .insert(card.call_id.clone(), (card, image_urls, metadata));
                             }
@@ -3070,6 +3082,12 @@ impl AgentSession {
             if capture_git_tree_oid(&self.config.repo_root) == pre_turn_tree {
                 let _ = self.record.checkpoints.pop();
             } else {
+                if let Some(cp) = self.record.checkpoints.last_mut() {
+                    cp.uncommitted_modified_files = turn_merged_edits
+                        .into_iter()
+                        .map(|(path, op)| StoredFileEdit { path, op })
+                        .collect();
+                }
                 self.record.updated_unix_ms = now_unix_ms();
                 if let Ok((_, rev)) = self.store.save_session_delta(
                     &self.record,
@@ -3080,6 +3098,7 @@ impl AgentSession {
                     self.persisted_revision = Some(rev);
                 }
             }
+            self.touched_files = collect_record_verified_modified_paths(&self.record);
             return Err(err);
         }
 
@@ -3091,10 +3110,17 @@ impl AgentSession {
                 self.retire_ephemeral_continuation(ephemeral).await;
             }
             // Keep the pre-turn checkpoint on cancel only when an earlier modify round
-            // actually altered files on disk so `/rewind` can undo those partial edits.
+            // actually altered files on disk so `/rewind` can undo those partial edits, and
+            // persist the verified merged edit facts on that checkpoint so reopen retains them.
             if capture_git_tree_oid(&self.config.repo_root) == pre_turn_tree {
                 let _ = self.record.checkpoints.pop();
             } else {
+                if let Some(cp) = self.record.checkpoints.last_mut() {
+                    cp.uncommitted_modified_files = turn_merged_edits
+                        .into_iter()
+                        .map(|(path, op)| StoredFileEdit { path, op })
+                        .collect();
+                }
                 self.record.updated_unix_ms = now_unix_ms();
                 let (_, rev) = self.store.save_session_delta(
                     &self.record,
@@ -3104,6 +3130,7 @@ impl AgentSession {
                 )?;
                 self.persisted_revision = Some(rev);
             }
+            self.touched_files = collect_record_verified_modified_paths(&self.record);
         } else {
             self.record.continuation_id = current_continuation_id.clone();
             self.record.transcript_fallback.extend(pending_transcript);
@@ -3901,6 +3928,48 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         Ok(all_cards)
     }
 
+    /// Finds the deepest live prefix checkpoint (`cp.transcript_len <= split_idx`) whose
+    /// `prefix_fingerprint` and `model_id` match the active session and whose continuation is
+    /// still held by the server.
+    async fn find_live_partial_summary_parent(&self, split_idx: usize) -> Option<(String, usize)> {
+        if self.record.model_id != self.capabilities.model_id {
+            return None;
+        }
+        let current_fp = Self::prefix_fingerprint(&self.config, &self.capabilities);
+        if self.record.prefix_fingerprint.as_deref() != Some(current_fp.as_str()) {
+            return None;
+        }
+        let mut candidates: Vec<(usize, usize, String)> = self
+            .record
+            .checkpoints
+            .iter()
+            .enumerate()
+            .filter_map(|(order, cp)| {
+                if cp.transcript_len <= split_idx
+                    && !cp.continuation_id.is_empty()
+                    && cp.continuation_id != self.record.continuation_id
+                    && cp.prefix_fingerprint.as_deref() == Some(current_fp.as_str())
+                {
+                    Some((cp.transcript_len, order, cp.continuation_id.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut probed: HashSet<String> = HashSet::new();
+        for (transcript_len, _, cont_id) in candidates {
+            if !probed.insert(cont_id.clone()) {
+                continue;
+            }
+            if self.client.get_continuation(cont_id.clone()).await.is_ok() {
+                return Some((cont_id, transcript_len));
+            }
+        }
+        None
+    }
+
     async fn execute_compaction_pass(
         &self,
         split_idx: usize,
@@ -3914,7 +3983,17 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
 
         // Extract deterministic evicted-step facts before summarizing so verified file edits,
         // reads, and command failures cannot be lost if the language model omits them.
-        let ledger = extract_removed_step_ledger(evicted, retained, &self.touched_files);
+        let mut ledger = extract_removed_step_ledger(evicted, retained, &self.touched_files);
+        let uncommitted_edits = collect_checkpoint_uncommitted_edits(&self.record.checkpoints);
+        if !uncommitted_edits.is_empty() {
+            for entry in &mut ledger.modified_files {
+                if entry.op == "modified"
+                    && let Some(exact_op) = uncommitted_edits.get(&entry.path)
+                {
+                    entry.op = exact_op.clone();
+                }
+            }
+        }
         let mut effective_touched_files = self.touched_files.clone();
         for edit in &ledger.modified_files {
             effective_touched_files.insert(edit.path.clone());
@@ -3939,16 +4018,48 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         );
         let system_prompt = Self::main_system_prompt_text(&self.config, &self.capabilities);
         let session_tools = Self::session_tools(&self.capabilities);
-        let active_cache_salt = self.record.active_cache_salt().to_owned();
+        let known_cache_salt = self.record.known_cache_salt().map(str::to_owned);
+        let replacement_cache_salt = known_cache_salt
+            .clone()
+            .unwrap_or_else(|| self.record.session_id.clone());
         let min_handoff_headroom = MAX_DETERMINISTIC_LEDGER_BYTES + 16 * 1024;
+
+        // For partial compaction, prefer parenting off a live prefix checkpoint at or before
+        // `split_idx`. An exact-prefix checkpoint (`parent_len == split_idx`) sets Helios's
+        // `parent_prefix_tokens` to the full evicted prefix so cancelling an ephemeral summary
+        // never evicts shared trunk checkpoints, and inherits the server's true cache salt even on
+        // legacy forks with unknown `cache_salt`. When no live prefix checkpoint exists:
+        // - If `cache_salt` is unknown (legacy fork), fall back to the parented full-history path
+        //   instead of cold-replaying under a guessed salt.
+        // - If `cache_salt` is known, disable `ephemeral_prefix_cache` on the parentless replay so
+        //   cancellation cannot arm a zero-token abort boundary against shared trunk leaves (while
+        //   normal completion still calls `delete_continuation_evicting` anchored at the trunk).
+        let partial_parent = if is_partial {
+            self.find_live_partial_summary_parent(split_idx).await
+        } else {
+            None
+        };
+        if is_partial && partial_parent.is_none() && known_cache_salt.is_none() {
+            return Ok(CompactionPassOutcome::FallbackToFull(
+                HarnessError::Session {
+                    code: "unknown_cache_salt".into(),
+                    message: "partial compaction requires a live prefix continuation or known cache_salt".into(),
+                },
+            ));
+        }
 
         // Short-circuit known-oversized partial replay sides before cloning stored message
         // payloads (such as multi-megabyte data URLs) into protobuf frames.
         if is_partial {
-            let evicted_payload_bytes = system_prompt
-                .len()
-                .saturating_add(compaction_prompt.len())
-                .saturating_add(stored_slice_payload_bytes(evicted));
+            let evicted_payload_bytes = match &partial_parent {
+                Some((_, parent_len)) => compaction_prompt
+                    .len()
+                    .saturating_add(stored_slice_payload_bytes(&evicted[*parent_len..])),
+                None => system_prompt
+                    .len()
+                    .saturating_add(compaction_prompt.len())
+                    .saturating_add(stored_slice_payload_bytes(evicted)),
+            };
             if evicted_payload_bytes > MAX_GRPC_MESSAGE_BYTES {
                 return Ok(CompactionPassOutcome::FallbackToFull(
                     HarnessError::Client(ClientError::Grpc(tonic::Status::out_of_range(format!(
@@ -3974,28 +4085,60 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 .then(|| build_compaction_answer_constraint(&effective_touched_files));
             let tool_choice = strict_tools_active.then(|| allowed_tool_choice(&[], false));
             if is_partial {
-                let mut msgs = Vec::with_capacity(evicted.len() + 2);
-                msgs.push(text_message(Role::System, &system_prompt));
-                for stored in evicted {
-                    msgs.push(stored_to_proto_message(stored));
+                if let Some((parent_id, parent_len)) = &partial_parent {
+                    let delta_evicted = &evicted[*parent_len..];
+                    let mut msgs = Vec::with_capacity(delta_evicted.len() + 1);
+                    for stored in delta_evicted {
+                        msgs.push(stored_to_proto_message(stored));
+                    }
+                    msgs.push(text_message(Role::User, &compaction_prompt));
+                    self.build_start_turn_event(
+                        parent_id,
+                        msgs,
+                        tool_choice,
+                        false,
+                        constraint,
+                        None,
+                        String::new(),
+                        false,
+                        SingleTurnOverrides {
+                            tools: Vec::new(),
+                            cache_salt: String::new(),
+                            thinking_token_budget: budget,
+                            // Only arm Helios's abort branch eviction when `parent_id` covers the
+                            // entire evicted prefix; otherwise a cancelled summary could evict a
+                            // shared trunk leaf lying between `parent_len` and `split_idx`.
+                            ephemeral_prefix_cache: *parent_len == split_idx,
+                        },
+                    )
+                } else {
+                    let mut msgs = Vec::with_capacity(evicted.len() + 2);
+                    msgs.push(text_message(Role::System, &system_prompt));
+                    for stored in evicted {
+                        msgs.push(stored_to_proto_message(stored));
+                    }
+                    msgs.push(text_message(Role::User, &compaction_prompt));
+                    self.build_start_turn_event(
+                        "",
+                        msgs,
+                        tool_choice,
+                        false,
+                        constraint,
+                        None,
+                        String::new(),
+                        false,
+                        SingleTurnOverrides {
+                            tools: session_tools.clone(),
+                            cache_salt: known_cache_salt.clone().unwrap_or_default(),
+                            thinking_token_budget: budget,
+                            // Parentless replay has `parent_prefix_tokens = 0` in Helios; leaving
+                            // `ephemeral_prefix_cache` false avoids abort-time branch eviction from
+                            // token 0 against shared trunk leaves, while completed summaries still
+                            // run `delete_continuation_evicting` anchored at the trunk.
+                            ephemeral_prefix_cache: false,
+                        },
+                    )
                 }
-                msgs.push(text_message(Role::User, &compaction_prompt));
-                self.build_start_turn_event(
-                    "",
-                    msgs,
-                    tool_choice,
-                    false,
-                    constraint,
-                    None,
-                    String::new(),
-                    false,
-                    SingleTurnOverrides {
-                        tools: session_tools.clone(),
-                        cache_salt: active_cache_salt.clone(),
-                        thinking_token_budget: budget,
-                        ephemeral_prefix_cache: true,
-                    },
-                )
             } else {
                 self.build_start_turn_event(
                     &self.record.continuation_id,
@@ -4040,7 +4183,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 messages: retained_probe,
                 tools: session_tools.clone(),
                 core_parameters: BTreeMap::new().into_iter().collect(),
-                cache_salt: active_cache_salt.clone(),
+                cache_salt: replacement_cache_salt.clone(),
                 prefill: true,
                 reasoning_effort: self.config.reasoning_effort.clone(),
             };
@@ -4083,8 +4226,21 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
 
         let outcome = match turn_result {
             Ok(outcome) => outcome,
-            Err(err) if is_partial && is_partial_fallback_error(&err) => {
+            Err(err)
+                if is_partial
+                    && (is_partial_fallback_error(&err)
+                        || (partial_parent.is_some()
+                            && matches!(
+                                &err,
+                                HarnessError::Session { code, .. } if code == "not_found"
+                            ))) =>
+            {
                 return Ok(CompactionPassOutcome::FallbackToFull(err));
+            }
+            Err(HarnessError::Session { code, message })
+                if !is_partial && code == "context_length_exceeded" =>
+            {
+                return Ok(CompactionPassOutcome::ContextExceeded { message });
             }
             Err(err) => return Err(err),
         };
@@ -4134,7 +4290,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                 messages: fresh_messages,
                 tools: session_tools.clone(),
                 core_parameters: BTreeMap::new().into_iter().collect(),
-                cache_salt: active_cache_salt.clone(),
+                cache_salt: replacement_cache_salt.clone(),
                 prefill: true,
                 reasoning_effort: self.config.reasoning_effort.clone(),
             }
@@ -4154,10 +4310,8 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
             Ok(fresh) => fresh,
             Err(ClientError::Grpc(status))
                 if is_partial
-                    && matches!(
-                        status.code(),
-                        tonic::Code::InvalidArgument | tonic::Code::OutOfRange
-                    ) =>
+                    && (status.code() == tonic::Code::OutOfRange
+                        || is_context_length_status(&status)) =>
             {
                 return Ok(CompactionPassOutcome::FallbackToFull(
                     HarnessError::Client(ClientError::Grpc(status)),
@@ -4350,7 +4504,7 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
                     CompactionPassOutcome::ContextExceeded { message } => {
                         on_event(AgentEvent::Warning {
                             message: format!(
-                                "Context compaction skipped: replacement continuation exceeded model context ({message}); preserving existing session history."
+                                "Context compaction skipped: compaction exceeded model context ({message}); preserving existing session history."
                             ),
                         });
                         return Ok(());
@@ -4361,14 +4515,18 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         };
 
         let retained_owned = self.record.transcript_fallback.split_off(split_idx);
-        let active_cache_salt = self.record.active_cache_salt().to_owned();
+        let replacement_cache_salt = self
+            .record
+            .known_cache_salt()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.record.session_id.clone());
         self.record.continuation_id = fresh.continuation_id;
         self.record.model_id = self.capabilities.model_id.clone();
         self.record.prefix_fingerprint = Some(Self::prefix_fingerprint(
             &self.config,
             &self.capabilities,
         ));
-        self.record.cache_salt = Some(active_cache_salt);
+        self.record.cache_salt = Some(replacement_cache_salt);
         let mut new_transcript = Vec::with_capacity(1 + retained_owned.len());
         new_transcript.push(StoredMessage {
             role: "user".into(),
@@ -4388,10 +4546,10 @@ You are an autonomous builder whom the coordinator trusts to own this assignment
         });
         new_transcript.extend(retained_owned);
         self.record.transcript_fallback = new_transcript;
-        self.touched_files = collect_verified_modified_paths(&self.record.transcript_fallback);
         // Pre-compaction checkpoints reference the discarded transcript layout and cannot safely
         // replay against the compacted transcript.
         self.record.checkpoints.clear();
+        self.touched_files = collect_record_verified_modified_paths(&self.record);
         self.record.updated_unix_ms = now_unix_ms();
         self.last_prompt_tokens = fresh.consumed_tokens;
         let (_, rev) = self.store.save_session_with_revision(&self.record)?;
@@ -6003,7 +6161,23 @@ async fn run_single_worker(
             if tc.name == "shell" {
                 let cmd = extract_json_raw_string_field(&tc.arguments_json, "command")
                     .unwrap_or_else(|| "shell".into());
-                let status = summarize_command_outcome(&model_content, model_is_error);
+                let status = match outcome.shell_disposition {
+                    Some(ShellExecutionDisposition::Denied) => {
+                        let reason = first_meaningful_line(&model_content)
+                            .map(|l| sanitize_ledger_line(l, 80))
+                            .unwrap_or_else(|| "authorization denied".into());
+                        format!("denied (not run): {reason}")
+                    }
+                    Some(ShellExecutionDisposition::Skipped) => {
+                        let reason = first_meaningful_line(&model_content)
+                            .map(|l| sanitize_ledger_line(l, 80))
+                            .unwrap_or_else(|| "rejected before launch".into());
+                        format!("skipped (not run): {reason}")
+                    }
+                    Some(ShellExecutionDisposition::Executed) | None => {
+                        summarize_command_outcome(&model_content, model_is_error)
+                    }
+                };
                 record_worker_command(&mut executed_commands, cmd, status);
             }
 

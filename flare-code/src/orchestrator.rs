@@ -20,7 +20,8 @@ pub use crate::grammar::{
 };
 use crate::{
     session_store::{
-        StoredCommandRecord, StoredCompactionLedger, StoredFileEdit, StoredMessage,
+        SessionRecord, StoredCommandRecord, StoredCompactionLedger, StoredFileEdit, StoredMessage,
+        TurnCheckpoint,
     },
     tools::{CodePin, HydratedImagePin, HydratedPin, ImagePin, format_binary_size},
     workspace::{MergeConflict, WorkspaceDiff},
@@ -464,24 +465,18 @@ impl RemovedStepLedger {
         const MAX_STORED_READ_FILES: usize = 64;
         const MAX_STORED_COMMANDS: usize = 32;
 
-        // Prioritize failed commands before passing commands when bounding stored history.
-        let mut stored_commands: Vec<StoredCommandRecord> = Vec::new();
-        for cmd in &self.commands {
-            if cmd.status.starts_with("FAILED") && stored_commands.len() < MAX_STORED_COMMANDS {
-                stored_commands.push(StoredCommandRecord {
-                    command: cmd.command.clone(),
-                    status: cmd.status.clone(),
-                });
-            }
-        }
-        for cmd in &self.commands {
-            if !cmd.status.starts_with("FAILED") && stored_commands.len() < MAX_STORED_COMMANDS {
-                stored_commands.push(StoredCommandRecord {
-                    command: cmd.command.clone(),
-                    status: cmd.status.clone(),
-                });
-            }
-        }
+        // Persist only failed commands for multi-round carry-forward; successful or skipped
+        // commands remain in the current round's rendered ledger only.
+        let stored_commands: Vec<StoredCommandRecord> = self
+            .commands
+            .iter()
+            .filter(|cmd| cmd.status.starts_with("FAILED"))
+            .take(MAX_STORED_COMMANDS)
+            .map(|cmd| StoredCommandRecord {
+                command: cmd.command.clone(),
+                status: cmd.status.clone(),
+            })
+            .collect();
 
         StoredCompactionLedger {
             modified_files: self
@@ -857,8 +852,8 @@ pub fn extract_removed_step_ledger(
     let mut read_set: BTreeSet<String> = BTreeSet::new();
     let mut commands: Vec<LedgerCommand> = Vec::new();
     let mut command_seen: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut user_requests: Vec<String> = Vec::new();
-    let mut request_seen: BTreeSet<String> = BTreeSet::new();
+    let mut current_requests: Vec<&str> = Vec::new();
+    let mut prior_requests: Vec<&str> = Vec::new();
 
     let mut push_command = |command: String, status: String| {
         let cmd = bound_command_literal(&command, 80);
@@ -871,16 +866,6 @@ pub fn extract_removed_step_ledger(
                 command: cmd,
                 status: st,
             });
-        }
-    };
-
-    let mut push_request = |raw: &str| {
-        if user_requests.len() >= 8 {
-            return;
-        }
-        let cleaned = sanitize_ledger_line(raw, 120);
-        if !cleaned.is_empty() && request_seen.insert(cleaned.clone()) {
-            user_requests.push(cleaned);
         }
     };
 
@@ -920,6 +905,13 @@ pub fn extract_removed_step_ledger(
                 if let Some(meta) = &msg.metadata {
                     for rec in &meta.executed_commands {
                         push_command(rec.command.clone(), rec.status.clone());
+                    }
+                    // Hydrated pins are verified against disk by the harness, so retain them
+                    // even when the worker reported `success: false`.
+                    for raw_path in &meta.inspected_files {
+                        if let Some(path) = canonical_structured_path(raw_path) {
+                            read_set.insert(path);
+                        }
                     }
                 }
 
@@ -965,15 +957,6 @@ pub fn extract_removed_step_ledger(
                                 }
                             }
                         }
-                        if !msg.is_error
-                            && let Some(meta) = &msg.metadata
-                        {
-                            for raw_path in &meta.inspected_files {
-                                if let Some(path) = canonical_structured_path(raw_path) {
-                                    read_set.insert(path);
-                                }
-                            }
-                        }
                         if failed {
                             let task = extract_json_string_field(args_json, "task")
                                 .unwrap_or_else(|| "modify".into());
@@ -989,17 +972,7 @@ pub fn extract_removed_step_ledger(
                             read_set.insert(path);
                         }
                     }
-                    "scout" | "audit" => {
-                        if !msg.is_error
-                            && let Some(meta) = &msg.metadata
-                        {
-                            for raw_path in &meta.inspected_files {
-                                if let Some(path) = canonical_structured_path(raw_path) {
-                                    read_set.insert(path);
-                                }
-                            }
-                        }
-                    }
+                    "scout" | "audit" => {}
                     "shell" => {
                         if let Some(id) = msg.tool_call_id.as_deref() {
                             handled_shell_ids.insert(id);
@@ -1021,11 +994,6 @@ pub fn extract_removed_step_ledger(
                                     modified_map
                                         .entry(path)
                                         .or_insert_with(|| edit.op.clone());
-                                }
-                            }
-                            for raw_path in &meta.inspected_files {
-                                if let Some(path) = canonical_structured_path(raw_path) {
-                                    read_set.insert(path);
                                 }
                             }
                         }
@@ -1058,7 +1026,7 @@ pub fn extract_removed_step_ledger(
                         }
                     }
                     for req in &prior.user_requests {
-                        push_request(req);
+                        prior_requests.push(req.as_str());
                     }
                 } else {
                     let trimmed = msg.text.trim_start();
@@ -1069,12 +1037,36 @@ pub fn extract_removed_step_ledger(
                     } else {
                         let request_body = strip_steer_notice_prefix(trimmed);
                         if let Some(first) = first_meaningful_line(request_body) {
-                            push_request(first);
+                            current_requests.push(first);
                         }
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    const MAX_LEDGER_USER_REQUESTS: usize = 8;
+    let mut user_requests: Vec<String> = Vec::with_capacity(MAX_LEDGER_USER_REQUESTS);
+    let mut request_seen: BTreeSet<String> = BTreeSet::new();
+    // Prioritize requests evicted in the current round (newest first) ahead of older
+    // carry-forward entries so recent user corrections are never crowded out after round 1.
+    for raw in current_requests.iter().rev() {
+        if user_requests.len() >= MAX_LEDGER_USER_REQUESTS {
+            break;
+        }
+        let cleaned = sanitize_ledger_line(raw, 120);
+        if !cleaned.is_empty() && request_seen.insert(cleaned.clone()) {
+            user_requests.push(cleaned);
+        }
+    }
+    for raw in &prior_requests {
+        if user_requests.len() >= MAX_LEDGER_USER_REQUESTS {
+            break;
+        }
+        let cleaned = sanitize_ledger_line(raw, 120);
+        if !cleaned.is_empty() && request_seen.insert(cleaned.clone()) {
+            user_requests.push(cleaned);
         }
     }
 
@@ -1133,34 +1125,15 @@ pub fn parse_compaction_summary(raw: &str) -> Option<CompactionSummary> {
     serde_json::from_str::<CompactionSummary>(candidate).ok()
 }
 
-/// Returns `true` when a completed compaction summarization response is usable to replace
-/// conversation history.
+/// Returns `true` when a completed compaction summarization response parses as a complete
+/// [`CompactionSummary`] without requesting tool calls.
 ///
 /// Rejects tool-call completions (`finish_reason == "tool_calls"`), empty text, `length`-truncated
-/// outputs that did not parse as a complete [`CompactionSummary`], and non-summary or malformed
-/// JSON values (`{...`, `[...]`, `null`, booleans, numbers, quoted strings, or code-fenced blocks)
-/// instead of persisting broken payloads into the recovery transcript.
+/// outputs that did not parse as a complete [`CompactionSummary`], arbitrary prose/refusals, and
+/// malformed or non-summary JSON values instead of replacing conversation history and clearing
+/// checkpoints with unvalidated output.
 pub fn is_usable_compaction_summary(raw: &str, finish_reason: &str) -> bool {
-    if finish_reason == "tool_calls" {
-        return false;
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if parse_compaction_summary(trimmed).is_some() {
-        return true;
-    }
-    if finish_reason == "length" {
-        return false;
-    }
-    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with("```") {
-        return false;
-    }
-    if serde_json::from_str::<Value>(trimmed).is_ok() {
-        return false;
-    }
-    true
+    finish_reason != "tool_calls" && parse_compaction_summary(raw).is_some()
 }
 
 /// Parses a structured compaction JSON answer, filters `touched_files` against verified repo paths,
@@ -1232,21 +1205,45 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..idx]
 }
 
-fn sanitize_ledger_line(raw: &str, max_chars: usize) -> String {
-    let mut collapsed = String::new();
-    for word in raw.split_whitespace() {
-        if !collapsed.is_empty() {
-            collapsed.push(' ');
+pub(crate) fn sanitize_ledger_line(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return if raw.chars().any(|c| !c.is_whitespace()) {
+            "...".to_owned()
+        } else {
+            String::new()
+        };
+    }
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut in_whitespace = true;
+    let mut pending_space = false;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !in_whitespace {
+                pending_space = true;
+                in_whitespace = true;
+            }
+            continue;
         }
-        collapsed.push_str(word);
+        in_whitespace = false;
+        if pending_space {
+            if emitted == max_chars {
+                out.push_str("...");
+                return out;
+            }
+            out.push(' ');
+            emitted += 1;
+            pending_space = false;
+        }
+        if emitted == max_chars {
+            out.push_str("...");
+            return out;
+        }
+        out.push(ch);
+        emitted += 1;
     }
-    let mut chars = collapsed.chars();
-    let collected: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{collected}...")
-    } else {
-        collected
-    }
+    out
 }
 
 fn bound_command_literal(raw: &str, max_chars: usize) -> String {
@@ -1421,7 +1418,7 @@ fn strip_steer_notice_prefix(text: &str) -> &str {
     text
 }
 
-fn first_meaningful_line(text: &str) -> Option<&str> {
+pub(crate) fn first_meaningful_line(text: &str) -> Option<&str> {
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty()
@@ -1510,6 +1507,35 @@ pub(crate) fn collect_verified_modified_paths(messages: &[StoredMessage]) -> BTr
             }
             _ => {}
         }
+    }
+    paths
+}
+
+/// Collects verified file edits recorded on interrupted-turn recovery checkpoints
+/// (`TurnCheckpoint::uncommitted_modified_files`), preserving the latest diff-stat operation label
+/// per canonical path.
+pub(crate) fn collect_checkpoint_uncommitted_edits(
+    checkpoints: &[TurnCheckpoint],
+) -> BTreeMap<String, String> {
+    let mut edits = BTreeMap::new();
+    for cp in checkpoints {
+        for edit in &cp.uncommitted_modified_files {
+            if is_valid_ledger_edit_op(&edit.op)
+                && let Some(path) = canonical_structured_path(&edit.path)
+            {
+                edits.insert(path, edit.op.clone());
+            }
+        }
+    }
+    edits
+}
+
+/// Collects verified modified repository paths across both committed fallback transcript metadata
+/// and interrupted-turn recovery checkpoints on `record`.
+pub(crate) fn collect_record_verified_modified_paths(record: &SessionRecord) -> BTreeSet<String> {
+    let mut paths = collect_verified_modified_paths(&record.transcript_fallback);
+    for path in collect_checkpoint_uncommitted_edits(&record.checkpoints).into_keys() {
+        paths.insert(path);
     }
     paths
 }
@@ -2409,11 +2435,24 @@ Evicted requests:\n\
     }
 
     #[test]
-    fn compaction_summary_usability_rejects_empty_length_truncated_and_incomplete_json() {
+    fn compaction_summary_usability_rejects_empty_prose_length_truncated_and_incomplete_json() {
         let valid_json = r#"{"goal":"ship fix","completed_edits":["a"],"open_issues":[],"touched_files":[]}"#;
         assert!(is_usable_compaction_summary(valid_json, "stop"));
         assert!(is_usable_compaction_summary(valid_json, "length"));
-        assert!(is_usable_compaction_summary("Concise plain-text summary.", "stop"));
+        assert!(is_usable_compaction_summary(
+            &format!("```json\n{valid_json}\n```"),
+            "stop"
+        ));
+
+        // Arbitrary prose and refusals are unusable even on finish_reason="stop".
+        assert!(!is_usable_compaction_summary(
+            "Concise plain-text summary.",
+            "stop"
+        ));
+        assert!(!is_usable_compaction_summary(
+            "I can't summarize this conversation.",
+            "stop"
+        ));
 
         // Empty text is unusable regardless of finish_reason.
         assert!(!is_usable_compaction_summary("", "length"));
@@ -2649,5 +2688,178 @@ Evicted requests:\n\
             split_compaction_transcript(&transcript, 0.25),
             transcript.len()
         );
+    }
+
+    #[test]
+    fn failed_workers_retain_disk_hydrated_inspected_pins_without_promoting_edits() {
+        use crate::session_store::{StoredFileEdit, StoredMessageMetadata};
+
+        let evicted = vec![
+            stored_assistant(
+                "",
+                vec![
+                    ("sc-fail", "scout", r#"{"question":"find lock"}"#),
+                    ("au-fail", "audit", r#"{"question":"verify safety"}"#),
+                    ("mo-fail", "modify", r#"{"task":"patch lock"}"#),
+                ],
+            ),
+            StoredMessage {
+                role: "tool".into(),
+                text: "success: false\nSummary: Incomplete search\n\nPins (verbatim from disk):\n--- src/lock.rs:1-5 ---".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("sc-fail".into()),
+                tool_name: Some("scout".into()),
+                is_error: true,
+                image_urls: Vec::new(),
+                metadata: Some(StoredMessageMetadata {
+                    modified_files: Vec::new(),
+                    inspected_files: vec!["src/lock.rs".into()],
+                    executed_commands: Vec::new(),
+                    compaction_handoff: None,
+                }),
+            },
+            StoredMessage {
+                role: "tool".into(),
+                text: "success: false\nSummary: Audit found blocker".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("au-fail".into()),
+                tool_name: Some("audit".into()),
+                is_error: true,
+                image_urls: Vec::new(),
+                metadata: Some(StoredMessageMetadata {
+                    modified_files: Vec::new(),
+                    inspected_files: vec!["src/audit_target.rs".into()],
+                    executed_commands: Vec::new(),
+                    compaction_handoff: None,
+                }),
+            },
+            StoredMessage {
+                role: "tool".into(),
+                text: "success: false\nSummary: Build failed after reading file".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("mo-fail".into()),
+                tool_name: Some("modify".into()),
+                is_error: true,
+                image_urls: Vec::new(),
+                metadata: Some(StoredMessageMetadata {
+                    modified_files: vec![StoredFileEdit {
+                        path: "src/should_not_promote.rs".into(),
+                        op: "modify (+1 -0)".into(),
+                    }],
+                    inspected_files: vec!["src/mod_pin.rs".into()],
+                    executed_commands: Vec::new(),
+                    compaction_handoff: None,
+                }),
+            },
+        ];
+
+        let ledger = extract_removed_step_ledger(&evicted, &[], &BTreeSet::new());
+        assert!(ledger.read_files.contains(&"src/lock.rs".to_owned()));
+        assert!(ledger.read_files.contains(&"src/audit_target.rs".to_owned()));
+        assert!(ledger.read_files.contains(&"src/mod_pin.rs".to_owned()));
+        assert!(
+            ledger.modified_files.is_empty(),
+            "failed modify must still never promote modified_files: {:?}",
+            ledger.modified_files
+        );
+    }
+
+    #[test]
+    fn multi_round_evicted_requests_prioritize_new_correction_over_eight_old_requests() {
+        use crate::session_store::StoredMessageMetadata;
+
+        // Round 1: eight user requests evicted into a persisted handoff ledger.
+        let round1_evicted: Vec<StoredMessage> = (1..=8)
+            .map(|i| stored_user(&format!("Old request {i}")))
+            .collect();
+        let ledger_r1 = extract_removed_step_ledger(&round1_evicted, &[], &BTreeSet::new());
+        assert_eq!(ledger_r1.user_requests.len(), 8);
+
+        let handoff_r1 = StoredMessage {
+            role: "user".into(),
+            text: format_compaction_handoff_with_ledger(
+                r#"{"goal":"r1","completed_edits":[],"open_issues":[],"touched_files":[]}"#,
+                &BTreeSet::new(),
+                Some(&ledger_r1),
+            ),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            image_urls: Vec::new(),
+            metadata: Some(StoredMessageMetadata {
+                modified_files: Vec::new(),
+                inspected_files: Vec::new(),
+                executed_commands: Vec::new(),
+                compaction_handoff: Some(ledger_r1.to_stored()),
+            }),
+        };
+
+        // Round 2: prior handoff (8 old requests) + 1 new critical user correction.
+        let round2_evicted = vec![
+            handoff_r1,
+            stored_user("Correction: keep all public structs backwards compatible"),
+        ];
+        let ledger_r2 = extract_removed_step_ledger(&round2_evicted, &[], &BTreeSet::new());
+        assert_eq!(ledger_r2.user_requests.len(), 8);
+        assert_eq!(
+            ledger_r2.user_requests[0],
+            "Correction: keep all public structs backwards compatible"
+        );
+        // The oldest request ("Old request 1") rolls off while newer prior requests remain.
+        assert!(!ledger_r2.user_requests.contains(&"Old request 1".to_owned()));
+        assert!(ledger_r2.user_requests.contains(&"Old request 8".to_owned()));
+
+        let stored_r2 = ledger_r2.to_stored();
+        assert_eq!(stored_r2.user_requests.len(), 8);
+        assert_eq!(
+            stored_r2.user_requests[0],
+            "Correction: keep all public structs backwards compatible"
+        );
+    }
+
+    #[test]
+    fn to_stored_omits_passing_commands_and_sanitize_ledger_line_bounds_scan() {
+        let ledger = RemovedStepLedger {
+            evicted_message_count: 3,
+            modified_files: Vec::new(),
+            read_files: Vec::new(),
+            commands: vec![
+                LedgerCommand {
+                    command: "cargo check".into(),
+                    status: "ok (exit 0)".into(),
+                },
+                LedgerCommand {
+                    command: "cargo test --lib".into(),
+                    status: "FAILED (exit 101)".into(),
+                },
+                LedgerCommand {
+                    command: "cargo test denied".into(),
+                    status: "denied (not run): safety policy".into(),
+                },
+            ],
+            user_requests: Vec::new(),
+        };
+        let rendered = ledger.format_bounded(MAX_DETERMINISTIC_LEDGER_BYTES);
+        assert!(rendered.contains("`cargo check` -> ok (exit 0)"));
+        assert!(rendered.contains("`cargo test --lib` -> FAILED (exit 101)"));
+        assert!(rendered.contains("`cargo test denied` -> denied (not run): safety policy"));
+
+        let stored = ledger.to_stored();
+        assert_eq!(stored.commands.len(), 1);
+        assert_eq!(stored.commands[0].command, "cargo test --lib");
+
+        // Bounded whitespace normalization matches exact boundary semantics without trailing space.
+        assert_eq!(sanitize_ledger_line("   \t\n  ", 10), "");
+        assert_eq!(sanitize_ledger_line("  hello   world  ", 11), "hello world");
+        assert_eq!(sanitize_ledger_line("hello   ", 5), "hello");
+        assert_eq!(sanitize_ledger_line("hello world", 5), "hello...");
+        assert_eq!(sanitize_ledger_line("hello world", 6), "hello ...");
+        let huge = format!("  {}  ", "a".repeat(200_000));
+        assert_eq!(sanitize_ledger_line(&huge, 8), "aaaaaaaa...");
     }
 }
