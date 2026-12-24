@@ -2608,6 +2608,8 @@ mod cuda_tests {
     });
     static OBSERVED_BATCH_CALLS: AtomicUsize = AtomicUsize::new(0);
     static OBSERVED_MAX_BATCH_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+    static OBSERVED_LAST_BATCH_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+    static OBSERVED_LAST_BATCH_BYTES: AtomicU64 = AtomicU64::new(0);
 
     /// Forward to the driver's `cuMemcpyBatchAsync_v2` and record each successful call and its
     /// entry count, so a live test can confirm that the worker coalesced H2D commands.
@@ -2635,8 +2637,14 @@ mod cuda_tests {
             )
         };
         if status == 0 {
+            let total_bytes: u64 = unsafe { std::slice::from_raw_parts(sizes, count) }
+                .iter()
+                .map(|&n| n as u64)
+                .sum();
             OBSERVED_BATCH_CALLS.fetch_add(1, Ordering::AcqRel);
             OBSERVED_MAX_BATCH_ENTRIES.fetch_max(count, Ordering::AcqRel);
+            OBSERVED_LAST_BATCH_ENTRIES.store(count, Ordering::Release);
+            OBSERVED_LAST_BATCH_BYTES.store(total_bytes, Ordering::Release);
         }
         status
     }
@@ -3504,6 +3512,148 @@ mod cuda_tests {
             }
             rt.stop().unwrap();
             assert_eq!(rt.state(), ChannelState::Stopped);
+        }
+
+        // 2b. Widened Demand pair (>16 MiB): two disjoint 9 MiB same-epoch Demand `HostToDev`
+        // copies (18 MiB total, comfortably within a 64 MiB memlock cap) must succeed in one
+        // live `cuMemcpyBatchAsync_v2` call without falling back to per-copy uploads.
+        if driver.memcpy_batch.is_some() && driver.stream_get_green_ctx.is_some() {
+            let op_bytes = 9usize << 20;
+            let large_pool_bytes = 2 * op_bytes;
+            let mut large_dev_pool = 0u64;
+            unsafe {
+                driver
+                    .check(
+                        "cuMemAlloc_v2(large_pool)",
+                        (driver.allocate)(&mut large_dev_pool, large_pool_bytes),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemsetD8_v2(comp)",
+                        (driver.zero)(dev_comp, 0, completion_slots as usize * 8),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemsetD8_v2(large_pool)",
+                        (driver.zero)(large_dev_pool, 0, large_pool_bytes),
+                    )
+                    .unwrap();
+            }
+            let cfg = ChannelConfig {
+                name: "cuda-batched-demand-pair-18m".into(),
+                rank: 0,
+                device_pool_base: large_dev_pool,
+                device_pool_bytes: large_pool_bytes as u64,
+                host_pool_bytes: large_pool_bytes as u64,
+                control_address: ctrl_ptr as usize,
+                control_bytes: ctrl_alloc_bytes,
+                device_completions_base: dev_comp,
+                completion_slots,
+                ring_capacity,
+                alignment: 4096,
+                extents: extents.clone(),
+            };
+            let mut rt = unsafe {
+                AsyncTransferRuntime::new(
+                    cfg,
+                    driver.clone(),
+                    context,
+                    device,
+                    make_backend(open_direct_file()),
+                )
+                .unwrap()
+            };
+            let runtime =
+                Arc::get_mut(&mut rt).expect("runtime is uniquely owned before start");
+            assert!(runtime.cuda.memcpy_batch.is_some());
+            runtime.cuda.memcpy_batch = Some(observed_memcpy_batch);
+
+            let expected: Vec<Vec<u8>> = (0..2usize)
+                .map(|op| {
+                    (0..op_bytes)
+                        .map(|i| (op as u8).wrapping_mul(53).wrapping_add(((i >> 12) ^ i) as u8))
+                        .collect()
+                })
+                .collect();
+            let host_pool = rt.inner.lock().unwrap().host_pool.ptr;
+            for (op, bytes) in expected.iter().enumerate() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        host_pool.add(op * op_bytes),
+                        op_bytes,
+                    );
+                }
+            }
+            rt.start().unwrap();
+            let calls_before = OBSERVED_BATCH_CALLS.load(Ordering::Acquire);
+            OBSERVED_LAST_BATCH_ENTRIES.store(0, Ordering::Release);
+            OBSERVED_LAST_BATCH_BYTES.store(0, Ordering::Release);
+
+            let header = unsafe { &*(ctrl_ptr as *const ControlHeader) };
+            let ring_base = (ctrl_ptr as usize + HEADER_BYTES) as *mut TransferCommand;
+            let tail = header.cmd_tail.load(Ordering::Relaxed);
+            for op in 0..2usize {
+                let idx = ((tail + op as u64) & (ring_capacity as u64 - 1)) as usize;
+                let cmd = TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: 20 + op as u32,
+                    host_offset: (op * op_bytes) as u64,
+                    device_offset: (op * op_bytes) as u64,
+                    nbytes: op_bytes as u64,
+                    epoch: 1,
+                    signal_value: 9500 + op as u64,
+                    _reserved: 0,
+                };
+                unsafe { std::ptr::write_volatile(ring_base.add(idx), cmd) };
+            }
+            header.cmd_tail.store(tail + 2, Ordering::Release);
+
+            for op in 0..2usize {
+                let slot = 20 + op as u32;
+                wait_dev_comp(slot, 9500 + op as u64);
+                wait_host_comp(ctrl_ptr as usize, slot, 9500 + op as u64);
+            }
+            let mut readback = vec![0u8; op_bytes];
+            for (op, bytes) in expected.iter().enumerate() {
+                unsafe {
+                    driver
+                        .check(
+                            "cuMemcpyDtoH_v2(batched-18m)",
+                            (driver.download)(
+                                readback.as_mut_ptr().cast(),
+                                large_dev_pool + (op * op_bytes) as u64,
+                                op_bytes,
+                            ),
+                        )
+                        .unwrap();
+                }
+                assert_eq!(&readback, bytes, "device bytes of >16 MiB demand pair op {op}");
+            }
+            assert_eq!(
+                OBSERVED_BATCH_CALLS.load(Ordering::Acquire) - calls_before,
+                1,
+                "two 9 MiB same-epoch Demand H2D copies must succeed in one batched driver call"
+            );
+            assert_eq!(OBSERVED_LAST_BATCH_ENTRIES.load(Ordering::Acquire), 2);
+            assert_eq!(
+                OBSERVED_LAST_BATCH_BYTES.load(Ordering::Acquire),
+                large_pool_bytes as u64
+            );
+            let snap = rt.snapshot();
+            assert_eq!(snap.completed_cmds, 2);
+            assert_eq!(snap.bytes_host_to_dev, large_pool_bytes as u64);
+            assert_eq!(snap.last_error, ErrorCode::Ok as u32);
+            rt.stop().unwrap();
+            assert_eq!(rt.state(), ChannelState::Stopped);
+            drop(rt);
+            unsafe {
+                let _ = (driver.free)(large_dev_pool);
+            }
         }
 
         // 3. Test RAM=0 fused DISK_TO_DEV using internal pinned bounce pool (BOUNCE_HOST_OFFSET),
@@ -4951,11 +5101,12 @@ mod unit_tests {
             let mut rig = TestRig::new(8, 1);
             for cmd in cmds {
                 if cmd.opcode == Opcode::HostToDev as u32 {
-                    let end = (cmd.host_offset + cmd.nbytes) as usize;
-                    rig.host_pool.resize(rig.host_pool.len().max(end), 0);
-                    rig.host_pool[cmd.host_offset as usize..end]
+                    let host_end = (cmd.host_offset + cmd.nbytes) as usize;
+                    let dev_end = (cmd.device_offset + cmd.nbytes) as usize;
+                    rig.host_pool.resize(rig.host_pool.len().max(host_end), 0);
+                    rig.host_pool[cmd.host_offset as usize..host_end]
                         .fill(cmd.completion_slot as u8 + 1);
-                    rig.dev_pool.resize(rig.dev_pool.len().max(end), 0);
+                    rig.dev_pool.resize(rig.dev_pool.len().max(dev_end), 0);
                 }
                 rig.push_cmd(*cmd);
             }
