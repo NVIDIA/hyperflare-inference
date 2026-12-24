@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Worker workspace tools (`read`, `edit`, `write`, `shell`), PTY-to-`Append` background output
-//! streaming, and disk-backed verbatim code pin hydration.
+//! Worker workspace tools (`read`, `search_code`, `view_image`, `edit`, `write`, `shell`),
+//! PTY-to-`Append` background output streaming, and disk-backed verbatim code pin hydration.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs::{self, File},
     future::Future,
@@ -15,20 +15,27 @@ use std::{
     path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     time::{Duration, Instant, SystemTime},
 };
 
+use ignore::{
+    WalkBuilder, WalkState,
+    gitignore::{Gitignore, GitignoreBuilder},
+    overrides::OverrideBuilder,
+};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
     proto::AppendChunk,
     safety::{SafetyAction, has_git_component, is_within_repo, resolve_target_path},
-    workspace::MergeConflict,
+    workspace::{MergeConflict, is_always_ignored_dir_name},
 };
 
 /// Default maximum lines returned by one `read` call.
@@ -64,6 +71,26 @@ pub const GREP_MAX_LINE_CHARS: usize = 500;
 
 /// Context lines added above and below each conflict-marker span during auto-pinning.
 pub const CONFLICT_PIN_CONTEXT_LINES: usize = 5;
+
+/// Default maximum ranked hunks returned by one `search_code` call.
+pub const DEFAULT_SEARCH_MAX_HUNKS: usize = 3;
+/// Hard ceiling on ranked hunks returned by one `search_code` call.
+pub const MAX_SEARCH_MAX_HUNKS: usize = 10;
+/// Default context lines included above and below each match in `search_code`.
+pub const DEFAULT_SEARCH_CONTEXT_LINES: usize = 25;
+/// Hard ceiling on context lines included above and below each match in `search_code`.
+pub const MAX_SEARCH_CONTEXT_LINES: usize = 50;
+/// Hard wall-clock deadline for one `search_code` call (`2 s`).
+pub const SEARCH_CODE_DEADLINE: Duration = Duration::from_millis(2_000);
+/// Hard total UTF-8 output byte ceiling for one `search_code` call (`10 KiB`).
+pub const SEARCH_CODE_MAX_TOTAL_BYTES: usize = 10 * 1024;
+/// Hard per-hunk UTF-8 output byte ceiling for one `search_code` call (`3 KiB`).
+pub const SEARCH_CODE_MAX_HUNK_BYTES: usize = 3 * 1024;
+
+const SEARCH_MAX_FILE_BYTES: u64 = 1024 * 1024;
+const SEARCH_MAX_LINE_DISPLAY_CHARS: usize = 240;
+const SEARCH_MAX_HEADER_QUERY_CHARS: usize = 128;
+const SEARCH_MAX_WALKER_THREADS: usize = 4;
 
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
 
@@ -431,6 +458,38 @@ struct GrepArgs {
 }
 
 #[derive(Deserialize)]
+struct SearchCodeArgs {
+    query: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    glob: Option<String>,
+    #[serde(default)]
+    max_hunks: Option<i64>,
+    #[serde(default)]
+    context_lines: Option<i64>,
+    #[serde(default)]
+    regex: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SearchLimits {
+    deadline: Duration,
+    max_total_bytes: usize,
+    max_hunk_bytes: usize,
+}
+
+impl Default for SearchLimits {
+    fn default() -> Self {
+        Self {
+            deadline: SEARCH_CODE_DEADLINE,
+            max_total_bytes: SEARCH_CODE_MAX_TOTAL_BYTES,
+            max_hunk_bytes: SEARCH_CODE_MAX_HUNK_BYTES,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct ViewImageArgs {
     path: String,
 }
@@ -579,8 +638,8 @@ impl ToolExecutor {
         self.file_cache.clear();
     }
 
-    /// Dispatches only read-only worker tools (`read`, `grep`, `view_image`, and `shell`) for
-    /// `scout` workers.
+    /// Dispatches only read-only worker tools (`read`, `grep`, `search_code`, `view_image`, and
+    /// `shell`) for `scout` and `audit` workers.
     pub async fn execute_readonly_json(
         &mut self,
         call_id: &str,
@@ -590,14 +649,14 @@ impl ToolExecutor {
         shell_hooks: ShellStreamHooks,
     ) -> ToolOutcome {
         match name {
-            "read" | "grep" | "view_image" | "shell" => {
+            "read" | "grep" | "search_code" | "view_image" | "shell" => {
                 self.execute_json(call_id, name, arguments_json, authorizer, shell_hooks)
                     .await
             }
             other => err_outcome(
                 other,
                 format!(
-                    "tool {other:?} is not permitted in scout workers (allowed: read, grep, view_image, shell)"
+                    "tool {other:?} is not permitted in scout workers (allowed: read, grep, search_code, view_image, shell)"
                 ),
             ),
         }
@@ -618,8 +677,8 @@ impl ToolExecutor {
         }
     }
 
-    /// Dispatches a JSON worker tool call by name (`read`, `grep`, `view_image`, `edit`, `write`,
-    /// `shell`).
+    /// Dispatches a JSON worker tool call by name (`read`, `grep`, `search_code`, `view_image`,
+    /// `edit`, `write`, `shell`).
     pub async fn execute_json(
         &mut self,
         call_id: &str,
@@ -648,6 +707,16 @@ impl ToolExecutor {
                     .await
                 }
                 Err(err) => err_outcome("grep", format!("invalid grep arguments: {err}")),
+            },
+            "search_code" => match serde_json::from_str::<SearchCodeArgs>(arguments_json) {
+                Ok(args) => {
+                    self.search_code_with_limits(&args, SearchLimits::default())
+                        .await
+                }
+                Err(err) => err_outcome(
+                    "search_code",
+                    format!("invalid search_code arguments: {err}"),
+                ),
             },
             "view_image" => match serde_json::from_str::<ViewImageArgs>(arguments_json) {
                 Ok(args) => self.view_image(&args.path, authorizer).await,
@@ -935,6 +1004,143 @@ impl ToolExecutor {
             },
             Ok(Err(err)) => err_outcome(&label, err),
             Err(join) => err_outcome(&label, format!("grep search task failed: {join}")),
+        }
+    }
+
+    /// Scans repository source files (respecting `.gitignore` and sandbox boundaries), ranks hits
+    /// favoring symbol definitions over tests/boilerplate, merges overlapping match spans, and
+    /// returns top-K numbered hunks under hard time and byte caps.
+    pub async fn search_code(
+        &mut self,
+        query: &str,
+        path: Option<&str>,
+        glob: Option<&str>,
+        max_hunks: Option<i64>,
+        context_lines: Option<i64>,
+        use_regex: bool,
+    ) -> ToolOutcome {
+        let args = SearchCodeArgs {
+            query: query.to_owned(),
+            path: path.map(str::to_owned),
+            glob: glob.map(str::to_owned),
+            max_hunks,
+            context_lines,
+            regex: Some(use_regex),
+        };
+        self.search_code_with_limits(&args, SearchLimits::default())
+            .await
+    }
+
+    async fn search_code_with_limits(
+        &mut self,
+        args: &SearchCodeArgs,
+        limits: SearchLimits,
+    ) -> ToolOutcome {
+        let query_trimmed = args.query.trim();
+        if query_trimmed.is_empty() {
+            return err_outcome("Search", "query must not be empty");
+        }
+        let path_trimmed = args
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
+        let target = Path::new(path_trimmed);
+        if has_git_component(&self.repo_root, target).unwrap_or(true) {
+            return err_outcome(
+                &format!("Search {}", clamp_chars(query_trimmed, 48)),
+                "refusing to search inside .git/ internals",
+            );
+        }
+        if !is_within_repo(&self.repo_root, target).unwrap_or(false) {
+            return err_outcome(
+                &format!("Search {}", clamp_chars(query_trimmed, 48)),
+                format!("search_code path escapes repository sandbox: {path_trimmed}"),
+            );
+        }
+        let (canon_root, resolved) = match resolve_target_path(&self.repo_root, target) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return err_outcome(
+                    &format!("Search {}", clamp_chars(query_trimmed, 48)),
+                    err.to_string(),
+                );
+            }
+        };
+        if !resolved.starts_with(&canon_root) {
+            return err_outcome(
+                &format!("Search {}", clamp_chars(query_trimmed, 48)),
+                format!("search_code path escapes repository sandbox: {path_trimmed}"),
+            );
+        }
+
+        let writable_upper = self
+            .overlay
+            .as_ref()
+            .filter(|ov| !ov.read_only)
+            .map(|ov| ov.upper_dir.clone());
+
+        let mapped_exists = if let Some(upper) = writable_upper.as_deref() {
+            match resolved.strip_prefix(&canon_root) {
+                Ok(rel) if !rel.as_os_str().is_empty() => {
+                    resolve_overlay_read_path(&canon_root, upper, rel)
+                        .map(|p| p.exists())
+                        .unwrap_or(false)
+                }
+                _ => canon_root.exists(),
+            }
+        } else {
+            resolved.exists()
+        };
+        if !mapped_exists {
+            return err_outcome(
+                &format!("Search {}", clamp_chars(query_trimmed, 48)),
+                format!("search_code path does not exist: {path_trimmed}"),
+            );
+        }
+
+        let clamped_hunks = args
+            .max_hunks
+            .map(|v| v.clamp(1, MAX_SEARCH_MAX_HUNKS as i64) as usize)
+            .unwrap_or(DEFAULT_SEARCH_MAX_HUNKS);
+        let clamped_context = args
+            .context_lines
+            .map(|v| v.clamp(0, MAX_SEARCH_CONTEXT_LINES as i64) as usize)
+            .unwrap_or(DEFAULT_SEARCH_CONTEXT_LINES);
+        let glob_owned = args
+            .glob
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let use_regex = args.regex.unwrap_or(false);
+        let query_owned = query_trimmed.to_owned();
+        let path_display = path_trimmed.to_owned();
+
+        let task = tokio::task::spawn_blocking(move || {
+            run_search_code(SearchCodeRequest {
+                repo_root: canon_root,
+                search_root: resolved,
+                writable_upper,
+                query: query_owned,
+                use_regex,
+                path_display,
+                glob: glob_owned,
+                max_hunks: clamped_hunks,
+                context_lines: clamped_context,
+                limits,
+            })
+        })
+        .await;
+
+        match task {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(msg)) => err_outcome(&format!("Search {}", clamp_chars(query_trimmed, 48)), msg),
+            Err(join_err) => err_outcome(
+                &format!("Search {}", clamp_chars(query_trimmed, 48)),
+                format!("search_code task failed: {join_err}"),
+            ),
         }
     }
 
@@ -3674,6 +3880,1548 @@ fn clamp_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+static SEARCH_PRIMARY_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|type|mod|class|def|interface|func)\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+    )
+    .expect("compile primary definition regex")
+});
+
+static SEARCH_IMPL_DEF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:unsafe\s+)?impl\b").expect("compile impl regex"));
+
+static SEARCH_PUB_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*pub(?:\([^)]*\))?\s+(?:static|const)\b").expect("compile pub item regex")
+});
+
+static SEARCH_TEST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:async\s+)?(?:fn|def)\s+test_|#\[(?:tokio::)?test\]")
+        .expect("compile test fn regex")
+});
+
+static SEARCH_CFG_TEST_MOD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\b")
+        .expect("compile cfg(test) mod regex")
+});
+
+static SEARCH_WANT_TEST_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:tests?|fixtures?)\b").expect("compile want_test regex")
+});
+
+static SEARCH_WANT_DOC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:docs?|readme)\b").expect("compile want_doc regex"));
+
+static SEARCH_IDENT_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_]{2,}").expect("compile ident token regex"));
+
+struct SearchCodeRequest {
+    repo_root: PathBuf,
+    search_root: PathBuf,
+    writable_upper: Option<PathBuf>,
+    query: String,
+    use_regex: bool,
+    path_display: String,
+    glob: Option<String>,
+    max_hunks: usize,
+    context_lines: usize,
+    limits: SearchLimits,
+}
+
+struct QueryTerm {
+    lower: String,
+    word_re: Option<Regex>,
+    weight: f64,
+}
+
+struct CompiledSearchQuery {
+    matcher: Regex,
+    terms: Vec<QueryTerm>,
+    exact_phrase_lower: Option<String>,
+    want_test: bool,
+    want_doc: bool,
+}
+
+struct SearchHunk {
+    path: String,
+    start_line: usize,
+    end_line: usize,
+    match_line: usize,
+    score: f64,
+    lines: Vec<(usize, String)>,
+}
+
+struct CandidateRegion {
+    primary_line: usize,
+    min_line: usize,
+    max_line: usize,
+    score: f64,
+    term_mask: u64,
+}
+
+struct MatchedLine {
+    line_no: usize,
+    base_score: f64,
+    term_mask: u64,
+}
+
+fn strip_regex_escapes(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('p' | 'P') => {
+                    if chars.peek() == Some(&'{') {
+                        for c in chars.by_ref() {
+                            if c == '}' {
+                                break;
+                            }
+                        }
+                    }
+                    out.push(' ');
+                }
+                Some('x') => {
+                    if chars.peek() == Some(&'{') {
+                        for c in chars.by_ref() {
+                            if c == '}' {
+                                break;
+                            }
+                        }
+                    } else {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                    }
+                    out.push(' ');
+                }
+                Some('u' | 'U') => {
+                    if chars.peek() == Some(&'{') {
+                        for c in chars.by_ref() {
+                            if c == '}' {
+                                break;
+                            }
+                        }
+                    }
+                    out.push(' ');
+                }
+                Some(c) if c.is_ascii_alphabetic() => {
+                    out.push(' ');
+                }
+                Some(c) => {
+                    out.push(c);
+                }
+                None => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn build_query_term(raw: &str) -> QueryTerm {
+    let lower = raw.to_ascii_lowercase();
+    let is_ident = raw.contains('_') || raw.chars().any(|c| c.is_ascii_uppercase());
+    let weight = if is_ident { 14.0 } else { 10.0 };
+    let word_re = if raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Regex::new(&format!(r"\b{}\b", regex::escape(raw))).ok()
+    } else {
+        Regex::new(&regex::escape(raw)).ok()
+    };
+    QueryTerm {
+        lower,
+        word_re,
+        weight,
+    }
+}
+
+fn compile_search_query(query: &str, use_regex: bool) -> Result<CompiledSearchQuery, String> {
+    let want_test = SEARCH_WANT_TEST_RE.is_match(query);
+    let want_doc = SEARCH_WANT_DOC_RE.is_match(query);
+
+    if use_regex {
+        let re = RegexBuilder::new(query)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|err| format!("invalid search_code regex {query:?}: {err}"))?;
+        if re.is_match("") {
+            return Err(format!(
+                "search_code regex {query:?} matches empty lines; narrow the pattern"
+            ));
+        }
+        let cleaned = strip_regex_escapes(query);
+        let mut seen = HashSet::new();
+        let mut raw_terms: Vec<String> = SEARCH_IDENT_TOKEN_RE
+            .find_iter(&cleaned)
+            .map(|m| m.as_str().to_owned())
+            .filter(|t| seen.insert(t.to_ascii_lowercase()))
+            .collect();
+        raw_terms.sort_by(|a, b| {
+            let a_id = a.contains('_') || a.chars().any(|c| c.is_ascii_uppercase());
+            let b_id = b.contains('_') || b.chars().any(|c| c.is_ascii_uppercase());
+            b_id.cmp(&a_id)
+                .then_with(|| b.len().cmp(&a.len()))
+                .then_with(|| a.cmp(b))
+        });
+        let terms = raw_terms
+            .into_iter()
+            .take(6)
+            .map(|t| build_query_term(&t))
+            .collect();
+        return Ok(CompiledSearchQuery {
+            matcher: re,
+            terms,
+            exact_phrase_lower: None,
+            want_test,
+            want_doc,
+        });
+    }
+
+    let mut seen = HashSet::new();
+    let mut raw_terms: Vec<String> = query
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .filter(|t| seen.insert(t.to_ascii_lowercase()))
+        .collect();
+    if raw_terms.len() > 1 {
+        let non_tiny: Vec<String> = raw_terms.iter().filter(|t| t.len() >= 2).cloned().collect();
+        if !non_tiny.is_empty() {
+            raw_terms = non_tiny;
+        }
+    }
+    raw_terms.sort_by(|a, b| {
+        let a_id = a.contains('_') || a.chars().any(|c| c.is_ascii_uppercase());
+        let b_id = b.contains('_') || b.chars().any(|c| c.is_ascii_uppercase());
+        b_id.cmp(&a_id)
+            .then_with(|| b.len().cmp(&a.len()))
+            .then_with(|| a.cmp(b))
+    });
+    if raw_terms.is_empty() {
+        return Err("query must contain at least one non-whitespace term".into());
+    }
+
+    let alt = raw_terms
+        .iter()
+        .take(6)
+        .map(|t| regex::escape(t))
+        .collect::<Vec<_>>()
+        .join("|");
+    let matcher = RegexBuilder::new(&alt)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|err| format!("failed to compile search query: {err}"))?;
+    let terms = raw_terms
+        .into_iter()
+        .take(6)
+        .map(|t| build_query_term(&t))
+        .collect();
+    let exact_phrase_lower = query
+        .contains(char::is_whitespace)
+        .then(|| query.to_ascii_lowercase());
+    Ok(CompiledSearchQuery {
+        matcher,
+        terms,
+        exact_phrase_lower,
+        want_test,
+        want_doc,
+    })
+}
+
+fn path_has_segment_ci(path_slash: &str, seg: &str) -> bool {
+    path_slash
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case(seg))
+}
+
+fn explicitly_targets_dir(search_rel_slash: &str, glob: Option<&str>, dir_name: &str) -> bool {
+    if path_has_segment_ci(search_rel_slash, dir_name) {
+        return true;
+    }
+    glob.is_some_and(|g| {
+        let normalized = g.replace('\\', "/");
+        path_has_segment_ci(&normalized, dir_name)
+    })
+}
+
+/// Returns true when `rel_slash` is a build/dependency/generated/lockfile boilerplate path that
+/// should be skipped unless the caller's `path` or `glob` explicitly targets that directory or
+/// file pattern. Always-ignored build/VCS directories (`.git`, `target`, `node_modules`, `.venv`,
+/// `__pycache__`) are unconditionally skipped.
+fn should_skip_boilerplate(rel_slash: &str, search_rel_slash: &str, glob: Option<&str>) -> bool {
+    let lower = rel_slash.to_ascii_lowercase();
+    let glob_lower = glob.map(|g| g.replace('\\', "/").to_ascii_lowercase());
+    for seg in lower.split('/') {
+        if matches!(
+            seg,
+            "target" | "node_modules" | ".git" | "__pycache__" | ".venv"
+        ) {
+            return true;
+        }
+        if seg == "third_party" && !explicitly_targets_dir(search_rel_slash, glob, "third_party") {
+            return true;
+        }
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        file_name,
+        "cargo.lock"
+            | "package-lock.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "uv.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "flake.lock"
+    ) {
+        let search_targets = search_rel_slash
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(file_name));
+        let glob_targets = glob_lower.as_deref().is_some_and(|g| g.contains(file_name));
+        return !(search_targets || glob_targets);
+    }
+    for suffix in [
+        "_pb2.py",
+        "_pb2_grpc.py",
+        ".pb.go",
+        ".min.js",
+        ".min.css",
+        ".map",
+    ] {
+        if file_name.ends_with(suffix) {
+            let search_targets = search_rel_slash.to_ascii_lowercase().ends_with(suffix);
+            let glob_targets = glob_lower.as_deref().is_some_and(|g| g.contains(suffix));
+            return !(search_targets || glob_targets);
+        }
+    }
+    false
+}
+
+/// Returns the 1-indexed line number of the first unindented `#[cfg(test)]` attribute that
+/// directly precedes an inline `mod <name> { ... }` declaration (skipping blank lines, comments,
+/// and other attributes). Indented string literals, standalone `#[cfg(test)]` imports/fields/fns,
+/// and external `mod foo;` declarations are ignored so production code below them stays unpenalized.
+fn find_cfg_test_mod_line(lines: &[&str]) -> Option<usize> {
+    for (idx, &raw_line) in lines.iter().enumerate() {
+        if raw_line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(rest) = raw_line.strip_prefix("#[cfg(test)]") else {
+            continue;
+        };
+        let rest_trimmed = rest.trim();
+        if !rest_trimmed.is_empty()
+            && !rest_trimmed.starts_with("//")
+            && !rest_trimmed.starts_with("/*")
+            && !rest_trimmed.starts_with("#[")
+        {
+            if SEARCH_CFG_TEST_MOD_RE.is_match(rest_trimmed) {
+                let before_comment = rest_trimmed
+                    .split("//")
+                    .next()
+                    .unwrap_or(rest_trimmed)
+                    .trim_end();
+                if before_comment.contains('{')
+                    && !before_comment.split('{').next().unwrap_or("").contains(';')
+                {
+                    return Some(idx + 1);
+                }
+            }
+            continue;
+        }
+
+        let mut in_block_comment = false;
+        let mut saw_mod_without_brace = false;
+        for &next_raw in &lines[idx + 1..] {
+            let trimmed = next_raw.trim();
+            if in_block_comment {
+                if trimmed.contains("*/") {
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.starts_with("/*") {
+                if !trimmed.contains("*/") {
+                    in_block_comment = true;
+                }
+                continue;
+            }
+            if saw_mod_without_brace {
+                if trimmed.starts_with('{') {
+                    return Some(idx + 1);
+                }
+                break;
+            }
+            if trimmed.starts_with("#[") {
+                continue;
+            }
+            if SEARCH_CFG_TEST_MOD_RE.is_match(trimmed) {
+                let before_comment = trimmed.split("//").next().unwrap_or(trimmed).trim_end();
+                if before_comment.contains('{')
+                    && !before_comment.split('{').next().unwrap_or("").contains(';')
+                {
+                    return Some(idx + 1);
+                }
+                if !before_comment.contains(';') {
+                    saw_mod_without_brace = true;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn classify_test_or_doc(rel_slash: &str) -> (bool, bool) {
+    let lower = rel_slash.to_ascii_lowercase();
+    let is_doc = lower.starts_with("docs/")
+        || lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".rst");
+    let padded = format!("/{lower}");
+    let is_test = padded.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.ends_with("_tests.rs")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("_test.py")
+        || lower.ends_with("tests.rs")
+        || padded.contains("/test_");
+    (is_test, is_doc)
+}
+
+#[derive(Clone, Copy)]
+struct FileScoreCtx {
+    is_rust_file: bool,
+    path_bonus: f64,
+    cfg_test_line: Option<usize>,
+    is_test_file: bool,
+    is_doc_file: bool,
+}
+
+/// Computes the per-line base score and matched-term bitmask in a single pass without quadratic
+/// neighbor scans. Multi-term proximity within `±40` lines is applied afterward via an `O(H·T)`
+/// sliding window over the precomputed bitmasks.
+fn score_match_line_base(
+    file: FileScoreCtx,
+    line_no: usize,
+    line_text: &str,
+    compiled: &CompiledSearchQuery,
+) -> (f64, u64) {
+    let mut score = 0.0_f64;
+    let line_lower = line_text.to_ascii_lowercase();
+    let mut same_line_hits = 0usize;
+    let mut term_mask = 0u64;
+
+    for (idx, term) in compiled.terms.iter().enumerate() {
+        let exact = term
+            .word_re
+            .as_ref()
+            .is_some_and(|re| re.is_match(line_text));
+        if exact {
+            score += term.weight * 1.5;
+            same_line_hits += 1;
+            if idx < 64 {
+                term_mask |= 1u64 << idx;
+            }
+        } else if line_lower.contains(&term.lower) {
+            score += term.weight;
+            same_line_hits += 1;
+            if idx < 64 {
+                term_mask |= 1u64 << idx;
+            }
+        }
+    }
+
+    if compiled.terms.is_empty() {
+        score += 12.0;
+    }
+    if same_line_hits >= 2 {
+        score += (same_line_hits as f64) * 14.0;
+    }
+    if compiled
+        .exact_phrase_lower
+        .as_deref()
+        .is_some_and(|phrase| line_lower.contains(phrase))
+    {
+        score += 24.0;
+    }
+
+    let trimmed_line = line_text.trim_start();
+    let is_comment = trimmed_line.starts_with("//")
+        || trimmed_line.starts_with("/*")
+        || trimmed_line.starts_with("* ")
+        || (trimmed_line.starts_with('#') && !trimmed_line.starts_with("#["));
+    if is_comment {
+        score -= 16.0;
+    }
+
+    if SEARCH_PRIMARY_DEF_RE.is_match(line_text)
+        && let Some(caps) = SEARCH_PRIMARY_DEF_RE.captures(line_text)
+    {
+        let defined_lower = caps[1].to_ascii_lowercase();
+        let defines_query_term = compiled
+            .terms
+            .iter()
+            .any(|t| defined_lower == t.lower || defined_lower.contains(&t.lower));
+        if defines_query_term || compiled.terms.is_empty() {
+            score += 32.0;
+        } else {
+            score += 8.0;
+        }
+    } else if SEARCH_IMPL_DEF_RE.is_match(line_text) {
+        score += 14.0;
+    } else if SEARCH_PUB_ITEM_RE.is_match(line_text) {
+        score += 12.0;
+    }
+
+    score += file.path_bonus;
+
+    if file.is_doc_file && !compiled.want_doc {
+        score -= 14.0;
+    }
+    if (file.is_test_file || SEARCH_TEST_FN_RE.is_match(line_text)) && !compiled.want_test {
+        score -= 24.0;
+    }
+    if !compiled.want_test
+        && file.is_rust_file
+        && file.cfg_test_line.is_some_and(|cut| line_no > cut)
+    {
+        score -= 20.0;
+    }
+
+    (score, term_mask)
+}
+
+fn format_hunk_line(line_no: usize, raw_line: &str) -> String {
+    let clamped = clamp_chars(raw_line, SEARCH_MAX_LINE_DISPLAY_CHARS);
+    format!("L{line_no}: {clamped}\n")
+}
+
+fn build_hunk_from_region(
+    rel_slash: &str,
+    lines: &[&str],
+    region: &CandidateRegion,
+    context_lines: usize,
+    max_hunk_bytes: usize,
+    compiled: &CompiledSearchQuery,
+) -> Option<SearchHunk> {
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return None;
+    }
+
+    let span = region.max_line.saturating_sub(region.min_line);
+    let (win_start, win_end) = if span >= context_lines.saturating_mul(2) {
+        let margin = 3.min(context_lines);
+        (
+            region.min_line.saturating_sub(margin).max(1),
+            region.max_line.saturating_add(margin).min(total_lines),
+        )
+    } else {
+        (
+            region.min_line.saturating_sub(context_lines).max(1),
+            region.max_line.saturating_add(context_lines).min(total_lines),
+        )
+    };
+
+    let formatted_window: Vec<(usize, String)> = (win_start..=win_end)
+        .map(|ln| (ln, format_hunk_line(ln, lines[ln - 1])))
+        .collect();
+
+    let primary_idx = region.primary_line.saturating_sub(win_start);
+    if primary_idx >= formatted_window.len() {
+        return None;
+    }
+    let min_idx = region.min_line.saturating_sub(win_start);
+    let max_idx = region
+        .max_line
+        .saturating_sub(win_start)
+        .min(formatted_window.len() - 1);
+
+    // Expand outward from the primary match line, prioritizing merged match lines first so the
+    // highest-value lines are never dropped when a hunk hits `max_hunk_bytes`.
+    let mut lo = primary_idx;
+    let mut hi = primary_idx;
+    let mut used = formatted_window[primary_idx].1.len();
+
+    let expand_step = |lo: &mut usize, hi: &mut usize, used: &mut usize, min_bound: usize, max_bound: usize| {
+        loop {
+            let mut progressed = false;
+            if *hi < max_bound {
+                let next_len = formatted_window[*hi + 1].1.len();
+                if *used + next_len <= max_hunk_bytes {
+                    *hi += 1;
+                    *used += next_len;
+                    progressed = true;
+                }
+            }
+            if *lo > min_bound {
+                let prev_len = formatted_window[*lo - 1].1.len();
+                if *used + prev_len <= max_hunk_bytes {
+                    *lo -= 1;
+                    *used += prev_len;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    };
+
+    expand_step(&mut lo, &mut hi, &mut used, min_idx, max_idx);
+    expand_step(&mut lo, &mut hi, &mut used, 0, formatted_window.len() - 1);
+
+    let mut chosen: Vec<(usize, String)> = formatted_window[lo..=hi].to_vec();
+    if chosen.len() == 1 && chosen[0].1.len() > max_hunk_bytes {
+        let cut = floor_char_boundary(&chosen[0].1, max_hunk_bytes.saturating_sub(4));
+        let mut single = chosen[0].1[..cut].to_owned();
+        if !single.ends_with('\n') {
+            single.push('\n');
+        }
+        chosen[0].1 = single;
+    }
+
+    let mut final_score = region.score;
+    if compiled.terms.len() > 1 {
+        let joined_lower: String = chosen
+            .iter()
+            .map(|(_, row)| row.to_ascii_lowercase())
+            .collect();
+        for term in &compiled.terms {
+            if joined_lower.contains(&term.lower) {
+                final_score += 10.0;
+            }
+        }
+    }
+
+    Some(SearchHunk {
+        path: rel_slash.to_owned(),
+        start_line: chosen.first()?.0,
+        end_line: chosen.last()?.0,
+        match_line: region.primary_line,
+        score: final_score,
+        lines: chosen,
+    })
+}
+
+fn scan_file_for_hunks(
+    rel_slash: &str,
+    disk_path: &Path,
+    compiled: &CompiledSearchQuery,
+    context_lines: usize,
+    max_hunk_bytes: usize,
+) -> Option<Vec<SearchHunk>> {
+    let meta = fs::metadata(disk_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > SEARCH_MAX_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(disk_path).ok()?;
+    let probe = bytes.len().min(BINARY_PROBE_BYTES);
+    if bytes[..probe].contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if !compiled.matcher.is_match(&text) {
+        return None;
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let is_rust_file = rel_slash.ends_with(".rs");
+    let cfg_test_line = if is_rust_file {
+        find_cfg_test_mod_line(&lines)
+    } else {
+        None
+    };
+    let (is_test_file, is_doc_file) = classify_test_or_doc(rel_slash);
+    let rel_lower = rel_slash.to_ascii_lowercase();
+    let path_bonus = compiled
+        .terms
+        .iter()
+        .filter(|term| rel_lower.contains(&term.lower))
+        .count() as f64
+        * 6.0;
+    let file_ctx = FileScoreCtx {
+        is_rust_file,
+        path_bonus,
+        cfg_test_line,
+        is_test_file,
+        is_doc_file,
+    };
+
+    // Scan the entire file (bounded at 1 MiB) so common terms near the top cannot mask
+    // definitions further down.
+    let mut matched: Vec<MatchedLine> = Vec::new();
+    for (idx, &line) in lines.iter().enumerate() {
+        if compiled.matcher.is_match(line) {
+            let line_no = idx + 1;
+            let (base_score, term_mask) = score_match_line_base(file_ctx, line_no, line, compiled);
+            matched.push(MatchedLine {
+                line_no,
+                base_score,
+                term_mask,
+            });
+        }
+    }
+    if matched.is_empty() {
+        return None;
+    }
+
+    let mut scored: Vec<(f64, usize, u64)> = Vec::with_capacity(matched.len());
+    if compiled.terms.len() > 1 {
+        let term_count = compiled.terms.len().min(6);
+        let mut counts = [0usize; 6];
+        let mut left = 0usize;
+        let mut right = 0usize;
+        for m in &matched {
+            while right < matched.len() && matched[right].line_no <= m.line_no + 40 {
+                let mask = matched[right].term_mask;
+                for (bit, slot) in counts.iter_mut().take(term_count).enumerate() {
+                    if (mask & (1u64 << bit)) != 0 {
+                        *slot += 1;
+                    }
+                }
+                right += 1;
+            }
+            while left < right && matched[left].line_no + 40 < m.line_no {
+                let mask = matched[left].term_mask;
+                for (bit, slot) in counts.iter_mut().take(term_count).enumerate() {
+                    if (mask & (1u64 << bit)) != 0 {
+                        *slot -= 1;
+                    }
+                }
+                left += 1;
+            }
+            let distinct = counts.iter().take(term_count).filter(|&&c| c > 0).count();
+            let mut total = m.base_score + (distinct as f64) * 12.0;
+            if distinct == compiled.terms.len() {
+                total += 16.0;
+            }
+            scored.push((total, m.line_no, m.term_mask));
+        }
+    } else {
+        for m in &matched {
+            scored.push((m.base_score, m.line_no, m.term_mask));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    let merge_distance = context_lines.saturating_mul(2).max(1);
+    let mut regions: Vec<CandidateRegion> = Vec::new();
+    for (sc, ln, mask) in scored {
+        if let Some(existing) = regions.iter_mut().find(|r| {
+            ln + merge_distance >= r.min_line && ln <= r.max_line + merge_distance
+        }) {
+            let new_terms = (mask & !existing.term_mask).count_ones();
+            let close_in_score = if existing.score >= 0.0 {
+                sc >= existing.score * 0.65
+            } else {
+                sc >= existing.score * 1.35
+            };
+            if new_terms > 0 || close_in_score {
+                existing.min_line = existing.min_line.min(ln);
+                existing.max_line = existing.max_line.max(ln);
+                existing.term_mask |= mask;
+                if new_terms > 0 {
+                    existing.score += f64::from(new_terms) * 10.0;
+                }
+            }
+        } else if regions.len() < 2 {
+            regions.push(CandidateRegion {
+                primary_line: ln,
+                min_line: ln,
+                max_line: ln,
+                score: sc,
+                term_mask: mask,
+            });
+        }
+    }
+
+    let hunks: Vec<SearchHunk> = regions
+        .iter()
+        .filter_map(|region| {
+            build_hunk_from_region(
+                rel_slash,
+                &lines,
+                region,
+                context_lines,
+                max_hunk_bytes,
+                compiled,
+            )
+        })
+        .collect();
+
+    if hunks.is_empty() { None } else { Some(hunks) }
+}
+
+fn format_hunk_block(hunk: &SearchHunk, byte_budget: Option<usize>) -> String {
+    if let Some(limit) = byte_budget {
+        // Budget against the worst-case narrowed header (`end_line..end_line`): narrowing a hunk
+        // can increase the digit width of `start_line` up to `hunk.end_line`, so reserving the
+        // maximum possible header width guarantees the rendered block never exceeds `limit`.
+        let max_header_len = format!(
+            "--- {}:{}-{} (match L{}) ---\n",
+            hunk.path, hunk.end_line, hunk.end_line, hunk.match_line
+        )
+        .len();
+        if limit <= max_header_len {
+            return String::new();
+        }
+        let body_budget = limit - max_header_len;
+        let primary_pos = hunk
+            .lines
+            .iter()
+            .position(|(ln, _)| *ln == hunk.match_line)
+            .unwrap_or(0);
+        let mut lo = primary_pos;
+        let mut hi = primary_pos;
+        let mut used = hunk.lines[primary_pos].1.len();
+        if used > body_budget {
+            let primary_ln = hunk.lines[primary_pos].0;
+            let exact_header = format!(
+                "--- {}:{}-{} (match L{}) ---\n",
+                hunk.path, primary_ln, primary_ln, hunk.match_line
+            );
+            let single_budget = limit.saturating_sub(exact_header.len());
+            if single_budget == 0 {
+                return String::new();
+            }
+            let cut = floor_char_boundary(
+                &hunk.lines[primary_pos].1,
+                single_budget.saturating_sub(1),
+            );
+            let mut single = hunk.lines[primary_pos].1[..cut].to_owned();
+            if !single.ends_with('\n') && single.len() < single_budget {
+                single.push('\n');
+            }
+            let out = format!("{exact_header}{single}");
+            debug_assert!(out.len() <= limit);
+            return out;
+        }
+        loop {
+            let mut progressed = false;
+            if hi + 1 < hunk.lines.len() && used + hunk.lines[hi + 1].1.len() <= body_budget {
+                hi += 1;
+                used += hunk.lines[hi].1.len();
+                progressed = true;
+            }
+            if lo > 0 && used + hunk.lines[lo - 1].1.len() <= body_budget {
+                lo -= 1;
+                used += hunk.lines[lo].1.len();
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        let start_line = hunk.lines[lo].0;
+        let end_line = hunk.lines[hi].0;
+        let mut out = format!(
+            "--- {}:{}-{} (match L{}) ---\n",
+            hunk.path, start_line, end_line, hunk.match_line
+        );
+        for (_, row) in &hunk.lines[lo..=hi] {
+            out.push_str(row);
+        }
+        debug_assert!(out.len() <= limit);
+        out
+    } else {
+        let mut out = format!(
+            "--- {}:{}-{} (match L{}) ---\n",
+            hunk.path, hunk.start_line, hunk.end_line, hunk.match_line
+        );
+        for (_, row) in &hunk.lines {
+            out.push_str(row);
+        }
+        out
+    }
+}
+
+fn compare_search_hunks(a: &SearchHunk, b: &SearchHunk) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.path.cmp(&b.path))
+        .then_with(|| a.start_line.cmp(&b.start_line))
+}
+
+struct TopHunks {
+    hunks: Vec<SearchHunk>,
+    retain_limit: usize,
+}
+
+impl TopHunks {
+    fn new(max_hunks: usize) -> Self {
+        let retain_limit = max_hunks.saturating_mul(4).max(32);
+        Self {
+            hunks: Vec::new(),
+            retain_limit,
+        }
+    }
+
+    fn extend(&mut self, incoming: Vec<SearchHunk>) {
+        self.hunks.extend(incoming);
+        if self.hunks.len() > self.retain_limit.saturating_mul(2) {
+            self.hunks.sort_by(compare_search_hunks);
+            self.hunks.truncate(self.retain_limit);
+        }
+    }
+
+    fn into_sorted(mut self) -> Vec<SearchHunk> {
+        self.hunks.sort_by(compare_search_hunks);
+        self.hunks
+    }
+}
+
+struct CandidateScanCtx<'a> {
+    search_rel_slash: &'a str,
+    glob_raw: Option<&'a str>,
+    glob_matcher: Option<&'a ignore::overrides::Override>,
+    compiled: &'a CompiledSearchQuery,
+    context_lines: usize,
+    max_hunk_bytes: usize,
+    candidate_files: &'a AtomicU64,
+    top_hunks: &'a Mutex<TopHunks>,
+}
+
+fn maybe_scan_candidate_file(
+    ctx: &CandidateScanCtx<'_>,
+    rel_from_repo: &Path,
+    rel_from_search: &Path,
+    resolve_disk_path: impl FnOnce() -> Option<PathBuf>,
+) {
+    let rel_slash = rel_from_repo.to_string_lossy().replace('\\', "/");
+    if should_skip_boilerplate(&rel_slash, ctx.search_rel_slash, ctx.glob_raw) {
+        return;
+    }
+    if let Some(gm) = ctx.glob_matcher
+        && !gm.matched(rel_from_search, false).is_whitelist()
+    {
+        return;
+    }
+    let Some(disk_path) = resolve_disk_path() else {
+        return;
+    };
+    if let Some(hunks) = scan_file_for_hunks(
+        &rel_slash,
+        &disk_path,
+        ctx.compiled,
+        ctx.context_lines,
+        ctx.max_hunk_bytes,
+    ) {
+        ctx.candidate_files.fetch_add(1, Ordering::Relaxed);
+        ctx.top_hunks.lock().unwrap().extend(hunks);
+    }
+}
+
+fn add_gitignore_lines(
+    builder: &mut GitignoreBuilder,
+    source_path: &Path,
+    text: &str,
+) {
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = if idx == 0 {
+            raw_line.trim_start_matches('\u{feff}')
+        } else {
+            raw_line
+        };
+        let _ = builder.add_line(Some(source_path.to_path_buf()), line);
+    }
+}
+
+/// Loads `.gitignore` rules anchored strictly to `repo_root.join(rel_dir)` by reading through the
+/// overlay view (`upper` falling back to `repo_root`, rejecting symlink escapes). For the root
+/// directory, also loads `.git/info/exclude` below `.gitignore` precedence when present.
+fn load_dir_gitignore(
+    repo_root: &Path,
+    upper: &Path,
+    rel_dir: &Path,
+    include_git_exclude: bool,
+) -> Option<Gitignore> {
+    let base_dir = if rel_dir.as_os_str().is_empty() {
+        repo_root.to_path_buf()
+    } else {
+        repo_root.join(rel_dir)
+    };
+    let mut builder = GitignoreBuilder::new(&base_dir);
+    let mut added_any = false;
+
+    if include_git_exclude {
+        let exclude_path = repo_root.join(".git/info/exclude");
+        if exclude_path.is_file()
+            && let Ok(text) = fs::read_to_string(&exclude_path)
+        {
+            add_gitignore_lines(&mut builder, &exclude_path, &text);
+            added_any = true;
+        }
+    }
+
+    let gi_rel = rel_dir.join(".gitignore");
+    if let Ok(resolved) = resolve_overlay_read_path_canonical(repo_root, upper, &gi_rel)
+        && resolved.path.is_file()
+        && let Ok(text) = fs::read_to_string(&resolved.path)
+    {
+        add_gitignore_lines(&mut builder, &base_dir.join(".gitignore"), &text);
+        added_any = true;
+    }
+
+    if added_any {
+        builder.build().ok()
+    } else {
+        None
+    }
+}
+
+fn is_upper_rel_ignored(
+    repo_root: &Path,
+    rel: &Path,
+    is_dir: bool,
+    scopes: &[Gitignore],
+) -> bool {
+    if rel
+        .components()
+        .any(|c| matches!(c, Component::Normal(name) if is_always_ignored_dir_name(name)))
+    {
+        return true;
+    }
+    let abs = repo_root.join(rel);
+    for gi in scopes.iter().rev() {
+        match gi.matched_path_or_any_parents(&abs, is_dir) {
+            ignore::Match::Ignore(_) => return true,
+            ignore::Match::Whitelist(_) => return false,
+            ignore::Match::None => continue,
+        }
+    }
+    false
+}
+
+/// Loads ancestor `.gitignore` files along the chain from `repo_root` down to `search_rel`
+/// (inclusive). Returns `Ok(false)` if an ancestor directory is itself ignored (meaning nothing
+/// under `search_rel` can be unignored), `Ok(true)` when traversal should continue, or `Err(())`
+/// if `deadline_at` expires while loading.
+fn load_ancestor_gitignores(
+    repo_root: &Path,
+    upper: &Path,
+    search_rel: &Path,
+    deadline_at: Instant,
+    scopes: &mut Vec<Gitignore>,
+) -> Result<bool, ()> {
+    if Instant::now() >= deadline_at {
+        return Err(());
+    }
+    if let Some(root_gi) = load_dir_gitignore(repo_root, upper, Path::new(""), true) {
+        scopes.push(root_gi);
+    }
+    let mut cur_rel = PathBuf::new();
+    for comp in search_rel.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        if Instant::now() >= deadline_at {
+            return Err(());
+        }
+        cur_rel.push(seg);
+        if is_upper_rel_ignored(repo_root, &cur_rel, true, scopes) {
+            return Ok(false);
+        }
+        if let Some(gi) = load_dir_gitignore(repo_root, upper, &cur_rel, false) {
+            scopes.push(gi);
+        }
+    }
+    Ok(true)
+}
+
+struct UpperWalkFrame {
+    rel_dir: PathBuf,
+    read_dir: fs::ReadDir,
+    pushed_gitignore: bool,
+}
+
+/// Walks newly created files under a writable overlay `upper_scan_root` using scoped per-directory
+/// `.gitignore` loading (strictly along ancestor and visited upper directories—never a full-repo
+/// walk) and checks `deadline_at` throughout.
+#[allow(clippy::too_many_arguments)]
+fn walk_overlay_upper_dir(
+    repo_root: &Path,
+    upper: &Path,
+    search_rel: &Path,
+    upper_scan_root: &Path,
+    prune_third_party: bool,
+    seen_snapshot: &HashSet<PathBuf>,
+    scan_ctx: &CandidateScanCtx<'_>,
+    deadline_at: Instant,
+    timed_out: &AtomicBool,
+) {
+    if Instant::now() >= deadline_at {
+        timed_out.store(true, Ordering::Relaxed);
+        return;
+    }
+    let Ok(root_rd) = fs::read_dir(upper_scan_root) else {
+        return;
+    };
+
+    let mut scopes: Vec<Gitignore> = Vec::new();
+    let mut ancestor_gitignores_loaded = false;
+    let mut stack = vec![UpperWalkFrame {
+        rel_dir: search_rel.to_path_buf(),
+        read_dir: root_rd,
+        pushed_gitignore: false,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if Instant::now() >= deadline_at {
+            timed_out.store(true, Ordering::Relaxed);
+            break;
+        }
+        let next_entry = frame.read_dir.next();
+        let Some(entry_res) = next_entry else {
+            let popped = stack.pop().expect("stack is non-empty");
+            if popped.pushed_gitignore {
+                scopes.pop();
+            }
+            continue;
+        };
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name();
+        if name == ".git" || name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = ft.is_dir();
+        let is_file = ft.is_file();
+        if !is_dir && !is_file {
+            continue;
+        }
+        if is_dir {
+            if is_always_ignored_dir_name(&name) {
+                continue;
+            }
+            if prune_third_party && name.eq_ignore_ascii_case("third_party") {
+                continue;
+            }
+        }
+
+        if !ancestor_gitignores_loaded {
+            match load_ancestor_gitignores(repo_root, upper, search_rel, deadline_at, &mut scopes) {
+                Ok(true) => ancestor_gitignores_loaded = true,
+                Ok(false) => break,
+                Err(()) => {
+                    timed_out.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+
+        let rel_from_repo = frame.rel_dir.join(&name);
+        if path_has_git_segment(&rel_from_repo)
+            || is_upper_rel_ignored(repo_root, &rel_from_repo, is_dir, &scopes)
+        {
+            continue;
+        }
+
+        if is_dir {
+            if Instant::now() >= deadline_at {
+                timed_out.store(true, Ordering::Relaxed);
+                break;
+            }
+            let Ok(child_rd) = fs::read_dir(entry.path()) else {
+                continue;
+            };
+            let pushed_gitignore =
+                if let Some(gi) = load_dir_gitignore(repo_root, upper, &rel_from_repo, false) {
+                    scopes.push(gi);
+                    true
+                } else {
+                    false
+                };
+            stack.push(UpperWalkFrame {
+                rel_dir: rel_from_repo,
+                read_dir: child_rd,
+                pushed_gitignore,
+            });
+        } else {
+            if seen_snapshot.contains(&rel_from_repo) {
+                continue;
+            }
+            let rel_from_search = rel_from_repo
+                .strip_prefix(search_rel)
+                .unwrap_or(&rel_from_repo);
+            maybe_scan_candidate_file(scan_ctx, &rel_from_repo, rel_from_search, || {
+                resolve_overlay_read_path_canonical(repo_root, upper, &rel_from_repo)
+                    .ok()
+                    .map(|r| r.path)
+            });
+        }
+    }
+}
+
+fn run_search_code(req: SearchCodeRequest) -> Result<ToolOutcome, String> {
+    let deadline_at = Instant::now() + req.limits.deadline;
+    let compiled = Arc::new(compile_search_query(&req.query, req.use_regex)?);
+
+    let canonical_upper = req
+        .writable_upper
+        .as_deref()
+        .map(|u| fs::canonicalize(u).unwrap_or_else(|_| u.to_path_buf()));
+    let upper_has_entries = canonical_upper.as_deref().is_some_and(|u| {
+        fs::read_dir(u)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some()
+    });
+    let active_upper = if upper_has_entries {
+        canonical_upper
+    } else {
+        None
+    };
+
+    let single_file_target = if let Some(upper) = active_upper.as_deref() {
+        if let Ok(rel) = req.search_root.strip_prefix(&req.repo_root)
+            && !rel.as_os_str().is_empty()
+        {
+            resolve_overlay_read_path_canonical(&req.repo_root, upper, rel)
+                .ok()
+                .map(|r| r.path)
+                .filter(|p| p.is_file())
+        } else {
+            None
+        }
+    } else if req.search_root.is_file() {
+        Some(req.search_root.clone())
+    } else {
+        None
+    };
+
+    let override_root = if single_file_target.is_some() {
+        &req.repo_root
+    } else {
+        &req.search_root
+    };
+    let glob_matcher = if let Some(pattern) = req.glob.as_deref() {
+        let mut ob = OverrideBuilder::new(override_root);
+        ob.add(pattern)
+            .map_err(|err| format!("invalid glob pattern {pattern:?}: {err}"))?;
+        Some(Arc::new(
+            ob.build()
+                .map_err(|err| format!("invalid glob pattern {pattern:?}: {err}"))?,
+        ))
+    } else {
+        None
+    };
+
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let candidate_files = Arc::new(AtomicU64::new(0));
+    let top_hunks: Arc<Mutex<TopHunks>> = Arc::new(Mutex::new(TopHunks::new(req.max_hunks)));
+    let seen_rels: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+
+    if let Some(file_path) = single_file_target {
+        let rel_from_repo = req
+            .search_root
+            .strip_prefix(&req.repo_root)
+            .unwrap_or(req.search_root.as_path());
+        let glob_allows = glob_matcher
+            .as_deref()
+            .is_none_or(|gm| gm.matched(rel_from_repo, false).is_whitelist());
+        if glob_allows {
+            let rel_slash = format_display_path(&req.repo_root, &req.search_root);
+            if let Some(hunks) = scan_file_for_hunks(
+                &rel_slash,
+                &file_path,
+                &compiled,
+                req.context_lines,
+                req.limits.max_hunk_bytes,
+            ) {
+                candidate_files.fetch_add(1, Ordering::Relaxed);
+                top_hunks.lock().unwrap().extend(hunks);
+            }
+        }
+    } else {
+        let search_rel = req
+            .search_root
+            .strip_prefix(&req.repo_root)
+            .unwrap_or_else(|_| Path::new(""));
+        let search_rel_slash = Arc::new(search_rel.to_string_lossy().replace('\\', "/"));
+        let glob_raw = req.glob.clone().map(Arc::new);
+        let prune_third_party =
+            !explicitly_targets_dir(&search_rel_slash, req.glob.as_deref(), "third_party");
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, SEARCH_MAX_WALKER_THREADS))
+            .unwrap_or(2);
+        let mut lower_builder = WalkBuilder::new(&req.search_root);
+        lower_builder
+            .hidden(true)
+            .parents(true)
+            .ignore(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .require_git(false)
+            .follow_links(false)
+            .threads(threads)
+            .filter_entry(move |entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                let name = entry.file_name();
+                if name == ".git" {
+                    return false;
+                }
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    if is_always_ignored_dir_name(name) {
+                        return false;
+                    }
+                    if prune_third_party && name.eq_ignore_ascii_case("third_party") {
+                        return false;
+                    }
+                }
+                true
+            });
+        let walker = lower_builder.build_parallel();
+
+        let repo_root = Arc::new(req.repo_root.clone());
+        let search_root = Arc::new(req.search_root.clone());
+        let active_upper_arc = active_upper.clone().map(Arc::new);
+
+        walker.run(|| {
+            let compiled = Arc::clone(&compiled);
+            let glob_matcher = glob_matcher.clone();
+            let glob_raw = glob_raw.clone();
+            let search_rel_slash = Arc::clone(&search_rel_slash);
+            let timed_out = Arc::clone(&timed_out);
+            let candidate_files = Arc::clone(&candidate_files);
+            let top_hunks = Arc::clone(&top_hunks);
+            let seen_rels = Arc::clone(&seen_rels);
+            let repo_root = Arc::clone(&repo_root);
+            let search_root = Arc::clone(&search_root);
+            let active_upper_arc = active_upper_arc.clone();
+            let context_lines = req.context_lines;
+            let max_hunk_bytes = req.limits.max_hunk_bytes;
+
+            Box::new(move |entry_res| {
+                if Instant::now() >= deadline_at {
+                    timed_out.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+                let Ok(entry) = entry_res else {
+                    return WalkState::Continue;
+                };
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    return WalkState::Continue;
+                }
+                let entry_path = entry.path();
+                let Ok(rel_from_repo) = entry_path.strip_prefix(repo_root.as_ref()) else {
+                    return WalkState::Continue;
+                };
+                if path_has_git_segment(rel_from_repo) {
+                    return WalkState::Continue;
+                }
+                let rel_from_search = entry_path
+                    .strip_prefix(search_root.as_ref())
+                    .unwrap_or(rel_from_repo);
+                let scan_ctx = CandidateScanCtx {
+                    search_rel_slash: search_rel_slash.as_str(),
+                    glob_raw: glob_raw.as_deref().map(String::as_str),
+                    glob_matcher: glob_matcher.as_deref(),
+                    compiled: &compiled,
+                    context_lines,
+                    max_hunk_bytes,
+                    candidate_files: &candidate_files,
+                    top_hunks: &top_hunks,
+                };
+                maybe_scan_candidate_file(&scan_ctx, rel_from_repo, rel_from_search, || {
+                    if let Some(upper) = active_upper_arc.as_deref() {
+                        if upper.join(rel_from_repo).exists() {
+                            seen_rels.lock().unwrap().insert(rel_from_repo.to_path_buf());
+                        }
+                        resolve_overlay_read_path_canonical(
+                            repo_root.as_ref(),
+                            upper.as_ref(),
+                            rel_from_repo,
+                        )
+                        .ok()
+                        .map(|r| r.path)
+                    } else {
+                        Some(entry_path.to_path_buf())
+                    }
+                });
+                WalkState::Continue
+            })
+        });
+
+        // Also scan newly created files in a writable overlay upper_dir that are not in lowerdir,
+        // loading only `.gitignore` files along ancestor and visited upper directories under the
+        // shared `deadline_at`.
+        if let Some(upper) = active_upper.as_deref()
+            && !timed_out.load(Ordering::Relaxed)
+        {
+            let upper_scan_root = if search_rel.as_os_str().is_empty() {
+                upper.to_path_buf()
+            } else {
+                upper.join(search_rel)
+            };
+            if upper_scan_root.is_dir() {
+                let seen_snapshot = seen_rels.lock().unwrap().clone();
+                let scan_ctx = CandidateScanCtx {
+                    search_rel_slash: search_rel_slash.as_str(),
+                    glob_raw: req.glob.as_deref(),
+                    glob_matcher: glob_matcher.as_deref(),
+                    compiled: &compiled,
+                    context_lines: req.context_lines,
+                    max_hunk_bytes: req.limits.max_hunk_bytes,
+                    candidate_files: &candidate_files,
+                    top_hunks: &top_hunks,
+                };
+                walk_overlay_upper_dir(
+                    &req.repo_root,
+                    upper,
+                    search_rel,
+                    &upper_scan_root,
+                    prune_third_party,
+                    &seen_snapshot,
+                    &scan_ctx,
+                    deadline_at,
+                    &timed_out,
+                );
+            }
+        }
+    }
+
+    let did_timeout = timed_out.load(Ordering::Relaxed);
+    let matched_files = candidate_files.load(Ordering::Relaxed) as usize;
+    let hunks = std::mem::replace(
+        &mut *top_hunks.lock().unwrap(),
+        TopHunks::new(0),
+    )
+    .into_sorted();
+
+    let display_query = clamp_chars(&req.query, SEARCH_MAX_HEADER_QUERY_CHARS);
+    if hunks.is_empty() {
+        let timeout_note = if did_timeout {
+            format!(
+                " (search deadline {}ms reached)",
+                req.limits.deadline.as_millis()
+            )
+        } else {
+            String::new()
+        };
+        return Ok(ToolOutcome {
+            content: format!(
+                "No matches found for query {:?} in {}.{timeout_note}",
+                display_query, req.path_display
+            ),
+            image_urls: Vec::new(),
+            is_error: false,
+            summary: format!("{} (0 hunks)", clamp_chars(&req.query, 48)),
+            diff: None,
+            spill_log_path: None,
+            elapsed_ms: 0,
+            inspected_paths: Vec::new(),
+        });
+    }
+
+    let footer = if did_timeout {
+        "[search deadline reached; returning best partial matches]\n"
+    } else {
+        ""
+    };
+    let mut header_prefix = format!(
+        "[search_code: query={:?}, files={matched_files}]\n",
+        display_query
+    );
+    if header_prefix.len() + footer.len() > req.limits.max_total_bytes {
+        let compact = format!("[search_code: files={matched_files}]\n");
+        if compact.len() + footer.len() <= req.limits.max_total_bytes {
+            header_prefix = compact;
+        } else {
+            let max_hdr = req.limits.max_total_bytes.saturating_sub(footer.len());
+            let cut = floor_char_boundary(&header_prefix, max_hdr);
+            header_prefix.truncate(cut);
+        }
+    }
+    let envelope_bytes = header_prefix.len() + footer.len();
+
+    let mut selected: Vec<(String, usize, usize)> = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut inspected: Vec<String> = Vec::new();
+    let mut used_bytes = envelope_bytes;
+
+    for hunk in &hunks {
+        if selected.len() >= req.max_hunks {
+            break;
+        }
+        let overlaps = selected.iter().any(|(path, s, e)| {
+            path == &hunk.path && !(hunk.end_line < *s || hunk.start_line > *e)
+        });
+        if overlaps {
+            continue;
+        }
+        let remaining = req.limits.max_total_bytes.saturating_sub(used_bytes);
+        if remaining == 0 {
+            break;
+        }
+        let full_block = format_hunk_block(hunk, None);
+        let block = if full_block.len() <= remaining {
+            full_block
+        } else if selected.is_empty() {
+            format_hunk_block(hunk, Some(remaining))
+        } else {
+            break;
+        };
+        if block.is_empty() {
+            break;
+        }
+        used_bytes += block.len();
+        selected.push((hunk.path.clone(), hunk.start_line, hunk.end_line));
+        if !inspected.contains(&hunk.path) {
+            inspected.push(hunk.path.clone());
+        }
+        blocks.push(block);
+    }
+
+    let mut rendered = String::with_capacity(used_bytes);
+    rendered.push_str(&header_prefix);
+    for block in blocks {
+        rendered.push_str(&block);
+    }
+    rendered.push_str(footer);
+    debug_assert!(
+        rendered.len() <= req.limits.max_total_bytes || footer.len() > req.limits.max_total_bytes
+    );
+
+    Ok(ToolOutcome {
+        content: rendered,
+        image_urls: Vec::new(),
+        is_error: false,
+        summary: format!(
+            "{} ({} hunks in {matched_files} files)",
+            clamp_chars(&req.query, 48),
+            selected.len()
+        ),
+        diff: None,
+        spill_log_path: None,
+        elapsed_ms: 0,
+        inspected_paths: inspected,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5615,5 +7363,961 @@ mod tests {
                 .content
                 .contains("interrupted by user steering")
         );
+    }
+
+    #[tokio::test]
+    async fn search_code_ranks_definitions_merges_hunks_respects_gitignore_and_globs() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::create_dir_all(repo.path().join("tests")).unwrap();
+        fs::create_dir_all(repo.path().join("ignored_dir")).unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+
+        fs::write(repo.path().join(".gitignore"), "ignored_dir/\n").unwrap();
+        fs::write(
+            repo.path().join("ignored_dir/secret.rs"),
+            "pub fn route_packet() { /* ignored */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join(".git/config"),
+            "route_packet = QuantumRouter\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("Cargo.lock"),
+            "name = \"QuantumRouter\"\n# route_packet\n",
+        )
+        .unwrap();
+
+        // Production definition file with two related symbols 10 lines apart (should merge).
+        let mut engine_src = String::from("// core engine\n");
+        for i in 0..8 {
+            engine_src.push_str(&format!("const PAD_{i}: usize = {i};\n"));
+        }
+        engine_src.push_str("pub struct QuantumRouter {\n    pub lanes: usize,\n}\n");
+        for i in 0..8 {
+            engine_src.push_str(&format!("// filler {i}\n"));
+        }
+        engine_src.push_str(
+            "impl QuantumRouter {\n    pub fn route_packet(&self, id: u64) -> u64 {\n        id % self.lanes as u64\n    }\n}\n",
+        );
+        engine_src.push_str("#[cfg(test)]\nmod tests {\n    #[test]\n    fn test_route_packet() {\n        let _ = 1;\n    }\n}\n");
+        fs::write(repo.path().join("src/engine.rs"), &engine_src).unwrap();
+
+        // Call-site file (not a definition).
+        fs::write(
+            repo.path().join("src/caller.rs"),
+            "fn dispatch(r: &crate::engine::QuantumRouter) -> u64 {\n    r.route_packet(7)\n}\n",
+        )
+        .unwrap();
+
+        // Separate test file (demoted below production definition).
+        fs::write(
+            repo.path().join("tests/engine_test.rs"),
+            "#[test]\nfn test_quantum_router_route_packet() {\n    // QuantumRouter route_packet\n}\n",
+        )
+        .unwrap();
+
+        // Python file for glob filtering.
+        fs::write(
+            repo.path().join("src/helper.py"),
+            "def route_packet(x):\n    return x\n",
+        )
+        .unwrap();
+
+        // Multi-term query via read-only dispatch: production definition ranks #1 and merges both
+        // symbols into one hunk.
+        let res = exec
+            .execute_readonly_json(
+                "sc-1",
+                "search_code",
+                r#"{"query":"QuantumRouter route_packet","path":".","glob":"","max_hunks":3,"context_lines":15,"regex":false}"#,
+                &DenyAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!res.is_error, "search_code failed: {}", res.content);
+        assert!(res.content.starts_with("[search_code: "));
+        assert!(!res.content.contains("<<<END_UNTRUSTED_CODE_SEARCH>>>"));
+        let first_hunk_header = res
+            .content
+            .lines()
+            .find(|l| l.starts_with("--- "))
+            .expect("expected at least one hunk header");
+        assert!(
+            first_hunk_header.starts_with("--- src/engine.rs:"),
+            "expected src/engine.rs definition to rank #1, got {first_hunk_header}\nfull:\n{}",
+            res.content
+        );
+        // Merged hunk includes both the struct definition and the method definition.
+        assert!(res.content.contains("pub struct QuantumRouter"));
+        assert!(res.content.contains("pub fn route_packet"));
+        // Ignored, lockfile, and .git entries must never appear.
+        assert!(!res.content.contains("ignored_dir/secret.rs"));
+        assert!(!res.content.contains("Cargo.lock"));
+        assert!(!res.content.contains(".git/config"));
+
+        // Glob filter restricts to Python files only while respecting .gitignore.
+        let py_only = exec
+            .execute_json(
+                "sc-2",
+                "search_code",
+                r#"{"query":"route_packet","glob":"*.py"}"#,
+                &DenyAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!py_only.is_error, "{}", py_only.content);
+        assert!(py_only.content.contains("--- src/helper.py:"));
+        assert!(!py_only.content.contains("src/engine.rs"));
+
+        // Out-of-schema `pattern` alias is rejected cleanly.
+        let bad_alias = exec
+            .execute_json(
+                "sc-bad",
+                "search_code",
+                r#"{"pattern":"route_packet"}"#,
+                &DenyAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(bad_alias.is_error);
+
+        // Empty / no-match returns non-error summary cleanly.
+        let miss = exec
+            .search_code(
+                "definitely_nonexistent_symbol_xyz_987",
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await;
+        assert!(!miss.is_error);
+        assert!(miss.content.contains("No matches found"));
+        assert!(miss.inspected_paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_code_enforces_sandbox_and_byte_and_time_caps() {
+        let (repo, _logs, mut exec) = make_executor();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("leak.rs"), "pub fn secret_token() {}\n").unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/secret_token\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.path(), repo.path().join("escape_link")).unwrap();
+        }
+
+        // Sandbox rejections: parent traversal, absolute external path, .git, symlink escape.
+        for bad_path in [
+            "../outside",
+            outside.path().to_str().unwrap(),
+            ".git",
+            ".git/HEAD",
+            #[cfg(unix)]
+            "escape_link",
+        ] {
+            let out = exec
+                .search_code("secret_token", Some(bad_path), None, None, None, false)
+                .await;
+            assert!(
+                out.is_error,
+                "search_code must reject out-of-sandbox path {bad_path:?}, got: {}",
+                out.content
+            );
+            assert!(!out.content.contains("pub fn secret_token"));
+        }
+
+        // Hard byte-cap truncation test with multibyte UTF-8 lines, multi-digit line-number
+        // growth (`start_line` 9 -> `match_line` 100), and a query longer than 128 chars.
+        let mut big = String::new();
+        for i in 1..=140 {
+            big.push_str(&format!(
+                "pub fn mega_symbol_{i}() {{ let s = \"café世界{}\"; }}\n",
+                "x".repeat(90)
+            ));
+        }
+        fs::write(repo.path().join("big.rs"), &big).unwrap();
+
+        // First verify the untruncated output is much larger than the tight cap we will apply.
+        let uncapped = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: "mega_symbol_100".into(),
+                    path: None,
+                    glob: None,
+                    max_hunks: Some(5),
+                    context_lines: Some(50),
+                    regex: Some(false),
+                },
+                SearchLimits::default(),
+            )
+            .await;
+        assert!(!uncapped.is_error);
+        assert!(
+            uncapped.content.len() > 1_500,
+            "expected uncapped hunk to exceed tight test cap, got {} bytes",
+            uncapped.content.len()
+        );
+
+        let tight_cap = 320;
+        let capped = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: "mega_symbol_100".into(),
+                    path: None,
+                    glob: None,
+                    max_hunks: Some(5),
+                    context_lines: Some(50),
+                    regex: Some(false),
+                },
+                SearchLimits {
+                    deadline: SEARCH_CODE_DEADLINE,
+                    max_total_bytes: tight_cap,
+                    max_hunk_bytes: 2_048,
+                },
+            )
+            .await;
+        assert!(!capped.is_error, "{}", capped.content);
+        assert!(
+            capped.content.len() <= tight_cap,
+            "output exceeded {tight_cap}B hard cap: {} bytes\n{}",
+            capped.content.len(),
+            capped.content
+        );
+        assert!(
+            capped.content.contains("mega_symbol_100"),
+            "primary match line must stay present under tight byte cap:\n{}",
+            capped.content
+        );
+        assert!(capped.content.ends_with('\n'));
+        assert!(!capped.content.contains("<<<END_UNTRUSTED_CODE_SEARCH>>>"));
+
+        // Directly verify `format_hunk_block` respects `limit` when narrowing grows `start_line`
+        // from 1 digit (L9) to 3 digits (L100).
+        let synthetic_hunk = SearchHunk {
+            path: "big.rs".into(),
+            start_line: 9,
+            end_line: 110,
+            match_line: 100,
+            score: 50.0,
+            lines: (9..=110)
+                .map(|ln| (ln, format!("L{ln}: payload_{ln:03}_padding\n")))
+                .collect(),
+        };
+        let exact_limit = "--- big.rs:9-110 (match L100) ---\n".len() + "L100: payload_100_padding\n".len();
+        let trimmed = format_hunk_block(&synthetic_hunk, Some(exact_limit));
+        assert!(
+            trimmed.len() <= exact_limit,
+            "narrowed hunk block exceeded byte budget {exact_limit}: {} bytes\n{trimmed}",
+            trimmed.len()
+        );
+
+        // Long query is clamped in the header so it cannot blow the total byte budget.
+        let long_query = format!("mega_symbol_100 {}", "extra_term_".repeat(40));
+        let long_capped = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: long_query,
+                    path: None,
+                    glob: None,
+                    max_hunks: Some(2),
+                    context_lines: Some(10),
+                    regex: Some(false),
+                },
+                SearchLimits {
+                    deadline: SEARCH_CODE_DEADLINE,
+                    max_total_bytes: 512,
+                    max_hunk_bytes: 512,
+                },
+            )
+            .await;
+        assert!(!long_capped.is_error);
+        assert!(long_capped.content.len() <= 512);
+        assert!(long_capped.content.contains("mega_symbol_100"));
+
+        // Hard deadline enforcement: zero-duration deadline terminates cleanly without hanging.
+        for idx in 0..20 {
+            fs::write(
+                repo.path().join(format!("file_{idx:02}.rs")),
+                format!("pub fn deadline_probe_{idx}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let started = Instant::now();
+        let timed = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: "deadline_probe".into(),
+                    path: None,
+                    glob: None,
+                    max_hunks: Some(3),
+                    context_lines: Some(5),
+                    regex: Some(false),
+                },
+                SearchLimits {
+                    deadline: Duration::from_nanos(1),
+                    max_total_bytes: SEARCH_CODE_MAX_TOTAL_BYTES,
+                    max_hunk_bytes: SEARCH_CODE_MAX_HUNK_BYTES,
+                },
+            )
+            .await;
+        assert!(!timed.is_error);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            timed.content.contains("deadline"),
+            "expected deadline notice when zero budget expires, got:\n{}",
+            timed.content
+        );
+    }
+
+    #[tokio::test]
+    async fn read_preserves_literal_control_markers_for_byte_exact_edit() {
+        let (repo, _logs, mut exec) = make_executor();
+        let src = "pub fn template_markers() -> (&'static str, &'static str) {\n    (\"<think>\", \"<|im_end|>\")\n}\n";
+        fs::write(repo.path().join("markers.rs"), src).unwrap();
+
+        let read_out = exec
+            .read("markers.rs", None, None, &DenyAllAuthorizer)
+            .await;
+        assert!(!read_out.is_error, "{}", read_out.content);
+        assert!(read_out.content.contains("L2:     (\"<think>\", \"<|im_end|>\")"));
+
+        // Copy the exact line returned by `read()` into `edit()` and verify exact-match works
+        // without corrupting literal markers into Unicode lookalikes.
+        let edited = exec
+            .edit(
+                "markers.rs",
+                "    (\"<think>\", \"<|im_end|>\")",
+                "    (\"<think>\", \"<|endoftext|>\")",
+                &DenyAllAuthorizer,
+            )
+            .await;
+        assert!(!edited.is_error, "exact edit failed: {}", edited.content);
+        let on_disk = fs::read_to_string(repo.path().join("markers.rs")).unwrap();
+        assert!(on_disk.contains("\"<think>\""));
+        assert!(on_disk.contains("\"<|endoftext|>\""));
+        assert!(!on_disk.contains('‹'));
+    }
+
+    #[tokio::test]
+    async fn search_code_overlay_upper_walk_respects_gitignore_prunes_build_dirs_and_filters_boilerplate() {
+        let repo = TempDir::new().unwrap();
+        let upper = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::create_dir_all(repo.path().join("third_party/vendored")).unwrap();
+        fs::write(
+            repo.path().join(".gitignore"),
+            "ignored_upper/\n*.generated.rs\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("src/base.rs"),
+            "pub fn base_only() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("third_party/vendored/lib.rs"),
+            "pub fn overlay_probe_sym() { /* vendored */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("src/proto_pb2.py"),
+            "def overlay_probe_sym(): pass\n",
+        )
+        .unwrap();
+
+        // Populate writable modify overlay `upper_dir` with:
+        // - a newly created non-ignored source file (must be found)
+        // - build artifacts under `target/` (must be pruned even with `glob: "*.rs"`)
+        // - gitignored directory and pattern files (must be excluded)
+        // - `node_modules/` file (must be pruned)
+        fs::create_dir_all(upper.path().join("src")).unwrap();
+        fs::create_dir_all(upper.path().join("target/debug/build/gen/out")).unwrap();
+        fs::create_dir_all(upper.path().join("ignored_upper")).unwrap();
+        fs::create_dir_all(upper.path().join("node_modules/pkg")).unwrap();
+
+        fs::write(
+            upper.path().join("src/new_worker_file.rs"),
+            "pub fn overlay_probe_sym() -> usize { 42 }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper.path().join("target/debug/build/gen/out/generated.rs"),
+            "pub fn overlay_probe_sym() -> usize { 999 }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper.path().join("ignored_upper/secret.rs"),
+            "pub fn overlay_probe_sym() -> usize { 777 }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper.path().join("src/foo.generated.rs"),
+            "pub fn overlay_probe_sym() -> usize { 888 }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper.path().join("node_modules/pkg/index.rs"),
+            "pub fn overlay_probe_sym() -> usize { 666 }\n",
+        )
+        .unwrap();
+
+        let overlay = OverlayMountSpec {
+            lower_dir: repo.path().to_path_buf(),
+            merged_dir: upper.path().to_path_buf(),
+            upper_dir: upper.path().to_path_buf(),
+            work_dir: upper.path().to_path_buf(),
+            read_only: false,
+        };
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            overlay,
+            logs.path().to_path_buf(),
+        );
+
+        // Even with `glob: "*.rs"`, `upper_walk` must respect `.gitignore`, prune `target/` and
+        // `node_modules/`, and keep `third_party/` boilerplate filtering active.
+        let res = exec
+            .search_code(
+                "overlay_probe_sym",
+                Some("."),
+                Some("*.rs"),
+                Some(10),
+                Some(5),
+                false,
+            )
+            .await;
+        assert!(!res.is_error, "{}", res.content);
+        assert!(res.content.contains("--- src/new_worker_file.rs:"));
+        assert!(!res.content.contains("target/debug/build/gen/out/generated.rs"));
+        assert!(!res.content.contains("ignored_upper/secret.rs"));
+        assert!(!res.content.contains("foo.generated.rs"));
+        assert!(!res.content.contains("node_modules/pkg/index.rs"));
+        assert!(!res.content.contains("third_party/vendored/lib.rs"));
+
+        // `*.py` glob still skips `*_pb2.py` boilerplate unless explicitly targeted.
+        let py_res = exec
+            .search_code(
+                "overlay_probe_sym",
+                Some("."),
+                Some("*.py"),
+                Some(5),
+                Some(5),
+                false,
+            )
+            .await;
+        assert!(!py_res.is_error);
+        assert!(py_res.content.contains("No matches found"));
+
+        // Explicitly targeting `third_party` via `path` or path-scoped `glob` is permitted.
+        let tp_via_path = exec
+            .search_code(
+                "overlay_probe_sym",
+                Some("third_party"),
+                Some("*.rs"),
+                Some(5),
+                Some(5),
+                false,
+            )
+            .await;
+        assert!(!tp_via_path.is_error);
+        assert!(tp_via_path.content.contains("--- third_party/vendored/lib.rs:"));
+
+        let tp_via_glob = exec
+            .search_code(
+                "overlay_probe_sym",
+                Some("."),
+                Some("third_party/**/*.rs"),
+                Some(5),
+                Some(5),
+                false,
+            )
+            .await;
+        assert!(!tp_via_glob.is_error);
+        assert!(tp_via_glob.content.contains("--- third_party/vendored/lib.rs:"));
+    }
+
+    #[tokio::test]
+    async fn search_code_scans_past_80_hits_and_only_penalizes_inline_cfg_test_modules() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+
+        // Large file with:
+        // - a `#[cfg(test)]` import near the top (must NOT penalize production code below it)
+        // - a literal `"#[cfg(test)]"` string inside a function (must NOT penalize code below it)
+        // - 120 occurrences of the common term `worker` before the actual target definition
+        // - an inline `#[cfg(test)]\nmod tests { ... }` at the bottom (MUST be penalized)
+        let mut big_rs = String::from("#[cfg(test)]\nuse std::collections::HashMap;\n\n");
+        big_rs.push_str("fn inspect_attr(s: &str) -> bool {\n    s.contains(\"#[cfg(test)]\")\n}\n\n");
+        for i in 0..120 {
+            big_rs.push_str(&format!("// worker comment noise {i}\n"));
+        }
+        big_rs.push_str(
+            "pub async fn run_single_worker(worker_id: usize) -> usize {\n    worker_id + 1\n}\n\n",
+        );
+        big_rs.push_str(
+            "#[cfg(test)]\n#[allow(unused)]\nmod tests {\n    #[test]\n    fn test_worker() {\n        let _ = \"run_single_worker\";\n    }\n}\n",
+        );
+        fs::write(repo.path().join("src/runtime.rs"), &big_rs).unwrap();
+
+        // Separate file with a non-definition mention to verify production code below the early
+        // `#[cfg(test)]` import in `src/runtime.rs` is NOT penalized below it.
+        fs::write(
+            repo.path().join("src/caller.rs"),
+            "pub fn invoke_runtime() {\n    // calls run_single_worker on worker\n}\n",
+        )
+        .unwrap();
+
+        let res = exec
+            .search_code(
+                "worker run_single_worker",
+                None,
+                None,
+                Some(2),
+                Some(5),
+                false,
+            )
+            .await;
+        assert!(!res.is_error, "{}", res.content);
+        let first_hdr = res
+            .content
+            .lines()
+            .find(|l| l.starts_with("--- "))
+            .expect("expected hunk header");
+        assert!(
+            first_hdr.starts_with("--- src/runtime.rs:"),
+            "late definition past 80 hits must rank #1, got {first_hdr}\n{}",
+            res.content
+        );
+        assert!(res.content.contains("pub async fn run_single_worker"));
+
+        // Verify `find_cfg_test_mod_line` identifies only the inline `mod tests {` line.
+        let lines: Vec<&str> = big_rs.lines().collect();
+        let cfg_line = find_cfg_test_mod_line(&lines).expect("expected trailing cfg(test) mod");
+        assert_eq!(lines[cfg_line - 1], "#[cfg(test)]");
+        assert!(
+            cfg_line > 125,
+            "cfg(test) import/string literal must not trigger early cfg_test_line={cfg_line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_code_handles_literal_punctuation_explicit_regex_word_boundaries_and_context_lines() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::create_dir_all(repo.path().join("tests")).unwrap();
+        fs::create_dir_all(repo.path().join("docs")).unwrap();
+
+        fs::write(
+            repo.path().join("src/expr.rs"),
+            "fn one() {}\nfn two() {}\nfn eval(a: bool, b: bool, args: &[i32], idx: usize) -> Result<i32, ()> {\n    if a || b {\n        let f = |x| x + 1;\n        let v = foo(x)?;\n        return Ok(f(args[idx]) + v);\n    }\n    Ok(0)\n}\nfn nine() {}\nfn ten() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("src/unrelated.rs"),
+            "pub fn argsi() {}\npub fn foo() {}\npub fn plain_line() {}\n",
+        )
+        .unwrap();
+
+        // Default literal mode matches Rust punctuation literally without regex misfires.
+        for (query, expected) in [
+            ("a || b", "if a || b {"),
+            ("|x|", "let f = |x| x + 1;"),
+            ("foo(x)?", "let v = foo(x)?;"),
+            ("args[idx]", "return Ok(f(args[idx]) + v);"),
+        ] {
+            let res = exec
+                .search_code(query, None, None, Some(3), Some(0), false)
+                .await;
+            assert!(!res.is_error, "query {query:?} failed: {}", res.content);
+            assert!(
+                res.content.contains("--- src/expr.rs:") && res.content.contains(expected),
+                "literal query {query:?} missed {expected:?}:\n{}",
+                res.content
+            );
+            assert!(
+                !res.content.contains("src/unrelated.rs"),
+                "literal query {query:?} matched unrelated file:\n{}",
+                res.content
+            );
+        }
+
+        // `context_lines: 0` returns strictly the matched line without ±3 expansion.
+        let ctx0 = exec
+            .search_code("foo(x)?", None, None, Some(1), Some(0), false)
+            .await;
+        assert!(!ctx0.is_error);
+        assert!(ctx0.content.contains("--- src/expr.rs:6-6 (match L6) ---"));
+        assert!(!ctx0.content.contains("L5:"));
+        assert!(!ctx0.content.contains("L7:"));
+
+        // `context_lines: 1` returns at most ±1 line around the match.
+        let ctx1 = exec
+            .search_code("foo(x)?", None, None, Some(1), Some(1), false)
+            .await;
+        assert!(!ctx1.is_error);
+        assert!(ctx1.content.contains("--- src/expr.rs:5-7 (match L6) ---"));
+        assert!(!ctx1.content.contains("L4:"));
+        assert!(!ctx1.content.contains("L8:"));
+
+        // Explicit `regex: true` supports regex patterns, strips escapes from scoring terms, and
+        // rejects empty-matching patterns.
+        let rx_ok = exec
+            .search_code(r"\bfn\s+eval\b", None, None, Some(2), Some(0), true)
+            .await;
+        assert!(!rx_ok.is_error, "{}", rx_ok.content);
+        assert!(rx_ok.content.contains("fn eval("));
+
+        let compiled_rx = compile_search_query(r"\bfn\s+eval\b", true).unwrap();
+        let term_names: Vec<&str> = compiled_rx.terms.iter().map(|t| t.lower.as_str()).collect();
+        assert!(
+            term_names.contains(&"eval") && term_names.contains(&"fn") && !term_names.contains(&"bfn"),
+            "regex escapes leaked into scoring terms: {term_names:?}"
+        );
+
+        for empty_rx in ["a|", ".*", "|x|"] {
+            let rx_err = exec
+                .search_code(empty_rx, None, None, Some(2), Some(0), true)
+                .await;
+            assert!(
+                rx_err.is_error,
+                "empty-matching regex {empty_rx:?} must be rejected, got: {}",
+                rx_err.content
+            );
+        }
+
+        // Word-boundary `want_test` / `want_doc`: `latest_closed_gop_keyframe` and `protocol` do
+        // not disable test/doc demotion, whereas whole words `tests` and `docs` do.
+        let latest_q = compile_search_query("latest_closed_gop_keyframe", false).unwrap();
+        assert!(!latest_q.want_test);
+        let proto_q = compile_search_query("protocol docker document", false).unwrap();
+        assert!(!proto_q.want_doc);
+        let test_q = compile_search_query("unit tests fixture", false).unwrap();
+        assert!(test_q.want_test);
+        let doc_q = compile_search_query("readme docs", false).unwrap();
+        assert!(doc_q.want_doc);
+
+        fs::write(
+            repo.path().join("src/video.rs"),
+            "pub fn latest_closed_gop_keyframe() -> u64 { 0 }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("tests/video_test.rs"),
+            "pub fn latest_closed_gop_keyframe() -> u64 { 1 }\n",
+        )
+        .unwrap();
+        let prod_first = exec
+            .search_code("latest_closed_gop_keyframe", None, None, Some(2), Some(0), false)
+            .await;
+        let first_hdr = prod_first
+            .content
+            .lines()
+            .find(|l| l.starts_with("--- "))
+            .unwrap();
+        assert!(
+            first_hdr.starts_with("--- src/video.rs:"),
+            "expected production definition ahead of test file, got {first_hdr}\n{}",
+            prod_first.content
+        );
+    }
+
+    #[tokio::test]
+    async fn search_code_applies_glob_on_single_file_target_and_respects_hidden_path_targeting() {
+        let (repo, _logs, mut exec) = make_executor();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::create_dir_all(repo.path().join(".github/workflows")).unwrap();
+        fs::write(
+            repo.path().join("src/main.rs"),
+            "pub fn single_target_probe() -> usize { 7 }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join(".github/workflows/ci.yml"),
+            "name: hidden_ci_probe\n",
+        )
+        .unwrap();
+
+        // Single-file `path` with mismatched `glob` must return no matches instead of ignoring `glob`.
+        let mismatched = exec
+            .search_code(
+                "single_target_probe",
+                Some("src/main.rs"),
+                Some("*.py"),
+                Some(3),
+                Some(2),
+                false,
+            )
+            .await;
+        assert!(!mismatched.is_error, "{}", mismatched.content);
+        assert!(
+            mismatched.content.contains("No matches found"),
+            "expected glob mismatch on single-file target to return no matches, got:\n{}",
+            mismatched.content
+        );
+
+        let mismatched_dir_glob = exec
+            .search_code(
+                "single_target_probe",
+                Some("src/main.rs"),
+                Some("other/*.rs"),
+                Some(3),
+                Some(2),
+                false,
+            )
+            .await;
+        assert!(!mismatched_dir_glob.is_error);
+        assert!(mismatched_dir_glob.content.contains("No matches found"));
+
+        // Matching basename and repo-relative path globs return the single-file match.
+        for matching_glob in ["*.rs", "src/*.rs", "main.rs"] {
+            let matched = exec
+                .search_code(
+                    "single_target_probe",
+                    Some("src/main.rs"),
+                    Some(matching_glob),
+                    Some(3),
+                    Some(2),
+                    false,
+                )
+                .await;
+            assert!(
+                !matched.is_error && matched.content.contains("--- src/main.rs:"),
+                "glob {matching_glob:?} should match src/main.rs, got:\n{}",
+                matched.content
+            );
+        }
+
+        // Hidden dot-paths are skipped on repo-root search, but found when targeted via `path`.
+        let root_hidden = exec
+            .search_code("hidden_ci_probe", Some("."), None, Some(3), Some(2), false)
+            .await;
+        assert!(!root_hidden.is_error);
+        assert!(root_hidden.content.contains("No matches found"));
+
+        let targeted_hidden = exec
+            .search_code(
+                "hidden_ci_probe",
+                Some(".github"),
+                None,
+                Some(3),
+                Some(2),
+                false,
+            )
+            .await;
+        assert!(!targeted_hidden.is_error, "{}", targeted_hidden.content);
+        assert!(targeted_hidden.content.contains("--- .github/workflows/ci.yml:"));
+    }
+
+    #[tokio::test]
+    async fn search_code_overlay_respects_nested_gitignores_single_file_glob_and_deadline() {
+        let repo = TempDir::new().unwrap();
+        let upper = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+
+        fs::create_dir_all(repo.path().join("src/sub")).unwrap();
+        fs::create_dir_all(repo.path().join("unrelated_big")).unwrap();
+        fs::write(repo.path().join(".gitignore"), "*.gen.rs\n").unwrap();
+        // Nested lowerdir `.gitignore` unignores `keep.gen.rs` and ignores `local_drop.rs`.
+        fs::write(
+            repo.path().join("src/sub/.gitignore"),
+            "!keep.gen.rs\nlocal_drop.rs\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("src/base.rs"), "pub fn base_fn() {}\n").unwrap();
+        // Unrelated directories in lowerdir should never be walked by overlay `.gitignore` loading.
+        for i in 0..40 {
+            let dir = repo.path().join(format!("unrelated_big/pkg_{i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(".gitignore"), "*.tmp\n").unwrap();
+            fs::write(dir.join("lib.rs"), format!("pub fn unrelated_{i}() {{}}\n")).unwrap();
+        }
+
+        // Populate writable `upper_dir` with nested files and an upper-created `.gitignore`.
+        fs::create_dir_all(upper.path().join("src/sub")).unwrap();
+        fs::create_dir_all(upper.path().join("src/upper_pkg")).unwrap();
+        fs::write(
+            upper.path().join("src/sub/keep.gen.rs"),
+            "pub fn nested_overlay_probe() -> usize { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper.path().join("src/sub/drop.gen.rs"),
+            "pub fn nested_overlay_probe() -> usize { 2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper.path().join("src/sub/local_drop.rs"),
+            "pub fn nested_overlay_probe() -> usize { 3 }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper.path().join("src/upper_pkg/.gitignore"),
+            "upper_ignored.rs\n",
+        )
+        .unwrap();
+        fs::write(
+            upper.path().join("src/upper_pkg/upper_ignored.rs"),
+            "pub fn nested_overlay_probe() -> usize { 4 }\n",
+        )
+        .unwrap();
+        fs::write(
+            upper.path().join("src/upper_pkg/upper_kept.rs"),
+            "pub fn nested_overlay_probe() -> usize { 5 }\n",
+        )
+        .unwrap();
+
+        let overlay = OverlayMountSpec {
+            lower_dir: repo.path().to_path_buf(),
+            merged_dir: upper.path().to_path_buf(),
+            upper_dir: upper.path().to_path_buf(),
+            work_dir: upper.path().to_path_buf(),
+            read_only: false,
+        };
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            overlay,
+            logs.path().to_path_buf(),
+        );
+
+        let scoped = exec
+            .search_code(
+                "nested_overlay_probe",
+                Some("src"),
+                Some("*.rs"),
+                Some(10),
+                Some(2),
+                false,
+            )
+            .await;
+        assert!(!scoped.is_error, "{}", scoped.content);
+        assert!(scoped.content.contains("--- src/sub/keep.gen.rs:"));
+        assert!(scoped.content.contains("--- src/upper_pkg/upper_kept.rs:"));
+        assert!(!scoped.content.contains("src/sub/drop.gen.rs"));
+        assert!(!scoped.content.contains("src/sub/local_drop.rs"));
+        assert!(!scoped.content.contains("src/upper_pkg/upper_ignored.rs"));
+
+        // Single-file `path` targeting an upper-only file also honors `glob`.
+        let upper_single_miss = exec
+            .search_code(
+                "nested_overlay_probe",
+                Some("src/upper_pkg/upper_kept.rs"),
+                Some("*.py"),
+                Some(3),
+                Some(2),
+                false,
+            )
+            .await;
+        assert!(!upper_single_miss.is_error);
+        assert!(upper_single_miss.content.contains("No matches found"));
+
+        let upper_single_hit = exec
+            .search_code(
+                "nested_overlay_probe",
+                Some("src/upper_pkg/upper_kept.rs"),
+                Some("*.rs"),
+                Some(3),
+                Some(2),
+                false,
+            )
+            .await;
+        assert!(!upper_single_hit.is_error);
+        assert!(upper_single_hit.content.contains("--- src/upper_pkg/upper_kept.rs:"));
+
+        // Active `modify` overlay respects `deadline` cleanly instead of blocking in an unbounded
+        // `.gitignore` walk.
+        let started = Instant::now();
+        let timed = exec
+            .search_code_with_limits(
+                &SearchCodeArgs {
+                    query: "nested_overlay_probe".into(),
+                    path: Some("src".into()),
+                    glob: None,
+                    max_hunks: Some(3),
+                    context_lines: Some(2),
+                    regex: Some(false),
+                },
+                SearchLimits {
+                    deadline: Duration::from_nanos(1),
+                    max_total_bytes: SEARCH_CODE_MAX_TOTAL_BYTES,
+                    max_hunk_bytes: SEARCH_CODE_MAX_HUNK_BYTES,
+                },
+            )
+            .await;
+        assert!(!timed.is_error, "{}", timed.content);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            timed.content.contains("deadline"),
+            "expected deadline notice in active modify overlay, got:\n{}",
+            timed.content
+        );
+
+        // Directly verify `walk_overlay_upper_dir` enforces an already-expired deadline without
+        // scanning upper files.
+        let compiled = compile_search_query("nested_overlay_probe", false).unwrap();
+        let candidate_files = AtomicU64::new(0);
+        let top_hunks = Mutex::new(TopHunks::new(3));
+        let upper_timed_out = AtomicBool::new(false);
+        let scan_ctx = CandidateScanCtx {
+            search_rel_slash: "src",
+            glob_raw: None,
+            glob_matcher: None,
+            compiled: &compiled,
+            context_lines: 2,
+            max_hunk_bytes: SEARCH_CODE_MAX_HUNK_BYTES,
+            candidate_files: &candidate_files,
+            top_hunks: &top_hunks,
+        };
+        let canon_repo = fs::canonicalize(repo.path()).unwrap();
+        let canon_upper = fs::canonicalize(upper.path()).unwrap();
+        walk_overlay_upper_dir(
+            &canon_repo,
+            &canon_upper,
+            Path::new("src"),
+            &canon_upper.join("src"),
+            true,
+            &HashSet::new(),
+            &scan_ctx,
+            Instant::now(),
+            &upper_timed_out,
+        );
+        assert!(upper_timed_out.load(Ordering::Relaxed));
+        assert_eq!(candidate_files.load(Ordering::Relaxed), 0);
+
+        // An `upper_dir` containing solely a pruned `target/` directory returns lowerdir matches
+        // cleanly without surfacing `target/` build artifacts.
+        let target_only_upper = TempDir::new().unwrap();
+        fs::create_dir_all(target_only_upper.path().join("target/debug")).unwrap();
+        fs::write(
+            target_only_upper.path().join("target/debug/gen.rs"),
+            "pub fn base_fn() { /* build artifact */ }\n",
+        )
+        .unwrap();
+        let mut target_only_exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                merged_dir: target_only_upper.path().to_path_buf(),
+                upper_dir: target_only_upper.path().to_path_buf(),
+                work_dir: target_only_upper.path().to_path_buf(),
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+        let target_only_res = target_only_exec
+            .search_code("base_fn", Some("."), None, Some(5), Some(2), false)
+            .await;
+        assert!(!target_only_res.is_error, "{}", target_only_res.content);
+        assert!(target_only_res.content.contains("--- src/base.rs:"));
+        assert!(!target_only_res.content.contains("target/debug/gen.rs"));
     }
 }

@@ -104,8 +104,9 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 
 - **Single-prefix pure-orchestrator trunk and direct full-context forks:**
   Session creation declares all tools once at token 0 (`scout`, `audit`,
-  `modify`, `read`, `grep`, `edit`, `write`, `shell`, `finish`, plus `view_image`
-  and `finish.image_pins` when `GetCapabilities.supports_vision == true`). The default
+  `modify`, `read`, `grep`, `search_code`, `edit`, `write`, `shell`, `finish`,
+  plus `view_image` and `finish.image_pins` when
+  `GetCapabilities.supports_vision == true`). The default
   orchestrator system prompt names each specialist's callable tools from the same
   capabilities, so a text-only core is never offered `view_image` or `image_pins`.
   It also carries the working agreements the harness keeps with the user — an
@@ -138,8 +139,9 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
     argument is strict-grammar bounded at `maxLength: 600` characters so trunk
     delegation stays concise rather than duplicating inherited KV context):
     - `scout(question)`: forks the live trunk continuation directly
-      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep", "shell",
-      "finish"]`, `require_tool_call = true`) inside a kernel-enforced read-only
+      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep",
+      "search_code", "shell", "finish"]`, `require_tool_call = true`) inside a
+      kernel-enforced read-only
       bind mount over the repository source tree (with only `target/` writable
       via a discarded per-worker overlay so test builds still run without
       mutating source files). Multiple `scout` calls in
@@ -149,15 +151,17 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
       `pins`.
     - `audit(question)`: shares the same kernel-enforced read-only fork
       primitive as `scout` (`require_exact_prefix = true`, `allowed_tools =
-      ["read", "grep", "shell", "finish"]`, `require_tool_call = true`), paired with a
+      ["read", "grep", "search_code", "shell", "finish"]`, `require_tool_call =
+      true`), paired with a
       dedicated audit sub-mission prompt for targeted code review and invariant
       checking across named files, symbols, or stages, returning structured
       `file:line` findings and targeted `pins` without dumping whole files,
       editing, or prototyping. Multiple `audit` calls in one turn run
       concurrently off the same trunk continuation.
     - `modify(task)`: forks the live trunk continuation directly
-      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep", "edit",
-      "write", "shell", "finish"]`, `require_tool_call = true`) inside an
+      (`require_exact_prefix = true`, `allowed_tools = ["read", "grep",
+      "search_code", "edit", "write", "shell", "finish"]`, `require_tool_call =
+      true`) inside an
       isolated copy-on-write overlay. When a single worker succeeds
       (`success: true`), its accepted CoW overlay is applied to `repo_root`
       as-is (including build caches, `.git/` operations, gitignored config or
@@ -223,7 +227,13 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   rather than mutating message 0, and custom Lark grammars defer to a final
   tool-free `TOOL_CHOICE_ALLOWED([])` turn under `strict_tools`.
 - **Worker tools and streaming `Append`:** Workers execute `read` (capped at
-  2,000 lines / 64 KiB, rejecting binary files), `view_image` on vision-capable
+  2,000 lines / 64 KiB, rejecting binary files), `search_code` (read-only
+  ranked code search respecting `.gitignore` across both the repository tree
+  and writable `modify` overlay upperdirs, pruning `.git/` and build/boilerplate
+  directories, supporting literal multi-term or explicit `regex: true` queries,
+  merging nearby matches into numbered hunks, and bounded at `max_hunks <= 10`,
+  `context_lines <= 50`, `10 KiB` total / `3 KiB` per-hunk output, and a `2 s`
+  wall-clock deadline), `view_image` on vision-capable
   cores (loading PNG/JPEG/WebP/GIF files overlay-aware inside worker workspaces,
   rejecting `.git/`, gating out-of-repo paths through `/v1/systemone`, and
   returning `ToolResultPart.image_urls` data URLs ephemerally inside the

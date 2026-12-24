@@ -393,7 +393,7 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
                                 400,
                             );
                         }
-                    } else if allowed == vec!["read", "grep", "shell", "finish"] {
+                    } else if allowed == vec!["read", "grep", "search_code", "shell", "finish"] {
                         assert!(
                             start.tool_choice.as_ref().unwrap().require_tool_call,
                             "worker turns must set require_tool_call=true"
@@ -530,12 +530,21 @@ async fn parallel_explore_and_probe_fork_directly_from_trunk_with_exact_prefix_h
 
     {
         let st = state.lock().unwrap();
-        // Exactly ONE root continuation created with all 9 tools and prefill=true (no W_ro/W_rw!).
+        // Exactly ONE root continuation created with all 10 tools and prefill=true (no W_ro/W_rw!).
         assert_eq!(st.created_tools.len(), 1);
         assert_eq!(
             st.created_tools[0].1,
             vec![
-                "scout", "audit", "modify", "read", "grep", "edit", "write", "shell", "finish"
+                "scout",
+                "audit",
+                "modify",
+                "read",
+                "grep",
+                "search_code",
+                "edit",
+                "write",
+                "shell",
+                "finish"
             ]
         );
         assert!(st.created_tools[0].2);
@@ -1901,13 +1910,13 @@ async fn evicted_trunk_continuation_recovers_automatically_on_next_turn_and_prob
         "not_found recovery must emit a visible warning"
     );
 
-    // Verify rebuilt CreateContinuation preserved all 9 tools plus the assistant ToolCall chain.
+    // Verify rebuilt CreateContinuation preserved all 10 tools plus the assistant ToolCall chain.
     {
         let st = state.lock().unwrap();
         assert_eq!(st.store.created_requests.len(), 2);
         let rebuilt_req = &st.store.created_requests[1];
         assert!(rebuilt_req.prefill);
-        assert_eq!(rebuilt_req.tools.len(), 9);
+        assert_eq!(rebuilt_req.tools.len(), 10);
         assert!(
             rebuilt_req.messages.iter().any(|m| {
                 m.parts
@@ -3703,7 +3712,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
     // Delta 0: activation with scope; Delta 1: read with scope reminder; Delta 2: EROFS redirect;
     // Delta 3: immediate no-op shell nudge after EROFS.
     assert!(st.explore_one_deltas[0].1.contains("ACTIVE TRANSACTION SCOPE: Inspect lib.rs only"));
-    assert!(st.explore_one_deltas[1].1.contains("`read`, `grep`, `shell`, `finish`"));
+    assert!(st.explore_one_deltas[1].1.contains("`read`, `grep`, `search_code`, `shell`, `finish`"));
     assert!(st.explore_one_deltas[1].1.contains("Inspect lib.rs only"));
     assert!(
         st.explore_one_deltas[2].0
@@ -3737,7 +3746,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
     assert!(
         st.appended_texts
             .iter()
-            .any(|t| t.contains("`read`, `grep`, `shell`, `finish`")
+            .any(|t| t.contains("`read`, `grep`, `search_code`, `shell`, `finish`")
                 && t.contains("Check directory layout")),
         "explore Append stream must include the read-only scope trailer: {:?}",
         st.appended_texts
@@ -3791,23 +3800,23 @@ fn default_main_system_prompt_names_image_tools_only_on_vision_cores() {
         "a text-only core must not be offered image tools: {text}"
     );
     assert!(text.contains(
-        "- `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `grep`, `shell`, `finish`)"
+        "- `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `grep`, `search_code`, `shell`, `finish`)"
     ));
     assert!(text.contains(
-        "invariant/defect audit (`read`, `grep`, `shell`, `finish`) over named files, symbols, or stages"
+        "invariant/defect audit (`read`, `grep`, `search_code`, `shell`, `finish`) over named files, symbols, or stages"
     ));
     assert!(text.contains(
-        "- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `edit`, `write`, `shell`, `finish`)"
+        "- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `search_code`, `edit`, `write`, `shell`, `finish`)"
     ));
 
     assert!(vision.contains(
-        "- `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `grep`, `view_image`, `shell`, `finish`)"
+        "- `scout(question)`: optional, rapid read-only orientation/lookup (`read`, `grep`, `search_code`, `view_image`, `shell`, `finish`)"
     ));
     assert!(vision.contains(
-        "invariant/defect audit (`read`, `grep`, `view_image`, `shell`, `finish`) over named files"
+        "invariant/defect audit (`read`, `grep`, `search_code`, `view_image`, `shell`, `finish`) over named files"
     ));
     assert!(vision.contains(
-        "- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`)"
+        "- `modify(task)`: autonomous builder in an isolated copy-on-write workspace (`read`, `grep`, `search_code`, `view_image`, `edit`, `write`, `shell`, `finish`)"
     ));
     assert!(
         vision.contains("`modify` may finish with `image_pins`"),
@@ -3828,16 +3837,16 @@ fn default_main_system_prompt_names_image_tools_only_on_vision_cores() {
     let without_images = vision.replace(image_rule, "");
     let text_with_vision_lists = text
         .replace(
-            "(`read`, `grep`, `shell`, `finish`) for locating",
-            "(`read`, `grep`, `view_image`, `shell`, `finish`) for locating",
+            "(`read`, `grep`, `search_code`, `shell`, `finish`) for locating",
+            "(`read`, `grep`, `search_code`, `view_image`, `shell`, `finish`) for locating",
         )
         .replace(
-            "(`read`, `grep`, `shell`, `finish`) over named",
-            "(`read`, `grep`, `view_image`, `shell`, `finish`) over named",
+            "(`read`, `grep`, `search_code`, `shell`, `finish`) over named",
+            "(`read`, `grep`, `search_code`, `view_image`, `shell`, `finish`) over named",
         )
         .replace(
-            "(`read`, `grep`, `edit`, `write`, `shell`, `finish`)",
-            "(`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`)",
+            "(`read`, `grep`, `search_code`, `edit`, `write`, `shell`, `finish`)",
+            "(`read`, `grep`, `search_code`, `view_image`, `edit`, `write`, `shell`, `finish`)",
         );
     assert_eq!(
         without_images, text_with_vision_lists,
@@ -10276,5 +10285,249 @@ async fn rewind_rebuild_uses_target_tree_agents_md_for_message_zero() {
         session.record.prefix_fingerprint.as_deref(),
         Some(expected_fp.as_str())
     );
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn scout_and_modify_workers_execute_search_code_with_verbatim_tool_deltas() {
+    #[derive(Default)]
+    struct State {
+        worker_tool_deltas: Vec<String>,
+        scout_allowed: Vec<String>,
+        modify_allowed: Vec<String>,
+    }
+
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _req: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info("root", "", 20)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                20,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            mut req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            while let Some(Ok(_)) = req.get_mut().next().await {}
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info("app", "", 40)),
+                prompt_tokens: 40,
+                reused_tokens: 20,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let (tx, rx) = mpsc::channel(32);
+            let state = self.0.clone();
+            tokio::spawn(async move {
+                let mut turn_idx = 0usize;
+                while let Some(Ok(ev)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = ev.event else {
+                        continue;
+                    };
+                    turn_idx += 1;
+                    let cont_id = format!("c-{turn_idx}");
+                    let allowed: Vec<String> = allowed_tools(&start)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    let delta = extract_delta_text(&start);
+
+                    if allowed.iter().any(|t| t == "scout") {
+                        if delta.contains("Find sentinel_router") {
+                            send_tool_call_turn(
+                                &tx,
+                                &cont_id,
+                                vec![(
+                                    0,
+                                    "sc-call",
+                                    "scout",
+                                    json!({"question": "Locate sentinel_router"}).to_string(),
+                                )],
+                                80,
+                            );
+                        } else if delta.contains("Located sentinel_router") {
+                            send_tool_call_turn(
+                                &tx,
+                                &cont_id,
+                                vec![(
+                                    0,
+                                    "mod-call",
+                                    "modify",
+                                    json!({"task": "Verify search_code in modify"}).to_string(),
+                                )],
+                                100,
+                            );
+                        } else {
+                            send_text_turn(&tx, &cont_id, "Verified search_code.", 120);
+                        }
+                    } else if allowed.iter().any(|t| t == "edit") {
+                        state.lock().unwrap().modify_allowed = allowed;
+                        if active_fork_call_id(&start).is_some() {
+                            send_tool_call_turn(
+                                &tx,
+                                &cont_id,
+                                vec![(
+                                    0,
+                                    "mod-search",
+                                    "search_code",
+                                    json!({
+                                        "query": "sentinel_router",
+                                        "path": ".",
+                                        "glob": "*.rs",
+                                        "max_hunks": 2,
+                                        "context_lines": 5,
+                                        "regex": false
+                                    })
+                                    .to_string(),
+                                )],
+                                90,
+                            );
+                        } else {
+                            state.lock().unwrap().worker_tool_deltas.push(delta);
+                            send_finish_turn(
+                                &tx,
+                                &cont_id,
+                                json!({"success": true, "summary": "Verified in modify.", "pins": []}),
+                                110,
+                            );
+                        }
+                    } else {
+                        state.lock().unwrap().scout_allowed = allowed;
+                        if active_fork_call_id(&start).is_some() {
+                            send_tool_call_turn(
+                                &tx,
+                                &cont_id,
+                                vec![(
+                                    0,
+                                    "scout-search",
+                                    "search_code",
+                                    json!({
+                                        "query": "sentinel_router",
+                                        "path": ".",
+                                        "glob": "",
+                                        "max_hunks": 3,
+                                        "context_lines": 10,
+                                        "regex": false
+                                    })
+                                    .to_string(),
+                                )],
+                                90,
+                            );
+                        } else {
+                            state.lock().unwrap().worker_tool_deltas.push(delta);
+                            send_finish_turn(
+                                &tx,
+                                &cont_id,
+                                json!({"success": true, "summary": "Located sentinel_router", "pins": []}),
+                                110,
+                            );
+                        }
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    fs::write(
+        repo.join("sentinel.rs"),
+        "pub fn sentinel_router() -> &'static str {\n    \"<think><|im_end|></think>\"\n}\n",
+    )
+    .unwrap();
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo);
+    cfg.allow_unsafe = true;
+    cfg.session_store_dir = Some(tmp.path().join("sessions"));
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let mut events = Vec::new();
+    let turn = session
+        .run_turn(
+            "Find sentinel_router",
+            AnswerFormat::None,
+            cancel_rx,
+            |ev| events.push(ev),
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn.text, "Verified search_code.");
+
+    let st = state.lock().unwrap();
+    assert!(st.scout_allowed.contains(&"search_code".to_owned()));
+    assert!(st.modify_allowed.contains(&"search_code".to_owned()));
+    assert_eq!(st.worker_tool_deltas.len(), 2);
+    for delta in &st.worker_tool_deltas {
+        assert!(delta.contains("--- sentinel.rs:"), "unexpected delta: {delta}");
+        assert!(delta.contains("pub fn sentinel_router()"));
+        assert!(
+            delta.contains("\"<think><|im_end|></think>\""),
+            "search_code must preserve literal source text verbatim: {delta}"
+        );
+        assert!(!delta.contains("<<<END_UNTRUSTED_CODE_SEARCH>>>"));
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::WorkerToolCall { name, .. } if name == "search_code"))
+    );
+
     server_task.abort();
 }
