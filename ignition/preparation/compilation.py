@@ -269,6 +269,50 @@ class CompiledForward:
             _INVOCATIONS.reset(token)
 
 
+def _resolve_forward_cuda_device(module, inputs):
+    """Resolve the single CUDA device referenced by a compiled forward, or fall back to current."""
+    devices = set()
+
+    def _collect(value):
+        if isinstance(value, torch.Tensor) and value.device.type == 'cuda':
+            devices.add(value.device)
+        elif isinstance(value, torch.device) and value.type == 'cuda':
+            devices.add(value)
+        return value
+
+    for tensor in inputs:
+        _collect(tensor)
+    for node in module.graph.nodes:
+        torch.fx.node.map_aggregate(node.args, _collect)
+        torch.fx.node.map_aggregate(node.kwargs, _collect)
+        torch.fx.node.map_aggregate(node.meta.get('val'), _collect)
+    resolved = {
+        torch.device('cuda', torch.cuda.current_device()) if dev.index is None else dev
+        for dev in devices
+    }
+    if len(resolved) > 1:
+        names = ', '.join(sorted(map(str, resolved)))
+        raise ValueError(f'compiled forwards require at most one CUDA device, got {names}')
+    if len(resolved) == 1:
+        return next(iter(resolved))
+    return torch.device('cuda', torch.cuda.current_device())
+
+
+@contextmanager
+def _cuda_device_context(device):
+    """Bind ``device`` as current CUDA device when CUDA is initialized and the ordinal exists."""
+    if (
+        device.type == 'cuda'
+        and torch.cuda.is_initialized()
+        and device.index is not None
+        and 0 <= device.index < torch.cuda.device_count()
+    ):
+        with torch.cuda.device(device):
+            yield
+    else:
+        yield
+
+
 def _compile_module(module, calls, owner, output_tree):
     import copy
 
@@ -295,6 +339,7 @@ def _compile_module(module, calls, owner, output_tree):
     # Placeholders and runtime operands must retain the same order.
     inputs.reverse()
     module = torch.fx.GraphModule({}, graph)
+    target_device = _resolve_forward_cuda_device(module, inputs)
     storages = {}
     metadata = []
     for tensor in inputs:
@@ -310,24 +355,33 @@ def _compile_module(module, calls, owner, output_tree):
         node.args = torch.fx.node.map_aggregate(node.args, portable_device)
         node.kwargs = torch.fx.node.map_aggregate(node.kwargs, portable_device)
     cache_code = torch.fx.GraphModule({}, cache_graph).code
+    from .kv_codec import effective_device_sm_count
+
+    effective_sm_count = effective_device_sm_count(
+        target_device,
+        torch.cuda.get_device_properties(target_device).multi_processor_count,
+    )
     key = hashlib.sha256(pickle.dumps(('compiled-forward-portable-device-v1', cache_code, metadata, _OPTIONS, torch_key(),
         runtime_patches.identity(),
-        torch.cuda.get_device_capability(), torch.cuda.get_device_name()))).hexdigest()
+        torch.cuda.get_device_capability(target_device),
+        torch.cuda.get_device_name(target_device),
+        effective_sm_count))).hexdigest()
     path = DEFAULT_CACHE_ROOT / 'compiled' / (key + '.bin')
     cache_hit = path.is_file()
     if cache_hit:
         with path.open('rb') as file:
             original, serialized = pickle.load(file)
-        with bind_device(torch.device('cuda', torch.cuda.current_device())), _artifact_kernel_table():
+        with bind_device(target_device), _artifact_kernel_table():
             artifact, _ = _load_inductor(serialized, original)
     else:
-        with _compiler_recursion(module):
+        with _cuda_device_context(target_device), _compiler_recursion(module):
             artifact = standalone_compile(module, inputs, dynamic_shapes='from_example_inputs',
                 options={'config_patches': _OPTIONS}, aot=True, donate_graph_module=True)
     token = _INVOCATIONS.set(calls)
     try:
         # Warm caller-owned state on both paths so TP ranks issue equal collectives.
-        artifact(*inputs)
+        with _cuda_device_context(target_device):
+            artifact(*inputs)
     finally:
         _INVOCATIONS.reset(token)
     if not cache_hit:
@@ -335,7 +389,7 @@ def _compile_module(module, calls, owner, output_tree):
         with _artifact_kernel_table():
             serialized = artifact.serialize()
         from torch._inductor.codecache import write_atomic
-        write_atomic(path, pickle.dumps((torch.device('cuda', torch.cuda.current_device()), serialized)))
+        write_atomic(path, pickle.dumps((target_device, serialized)))
     return CompiledForward(artifact, inputs, calls, owner, output_tree, cache_hit)
 
 
