@@ -48,13 +48,48 @@ impl<O> Stream for PermitStream<O> {
 pub struct PoolService {
     handle: PoolHandle,
     session_permits: Arc<Semaphore>,
+    /// BLAKE2b-256 digest of `--auth-token-file`, enforced on non-Unix (`--listen`) RPCs.
+    auth_token: Option<Arc<[u8; 32]>>,
 }
 
 impl PoolService {
     pub fn new(handle: PoolHandle) -> Self {
+        Self::with_auth(handle, None)
+    }
+
+    pub fn with_auth(handle: PoolHandle, auth_token: Option<[u8; 32]>) -> Self {
         Self {
             handle,
             session_permits: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            auth_token: auth_token.map(Arc::new),
+        }
+    }
+
+    /// Authenticate network (`!peer.unix`) RPCs against the configured bearer token digest.
+    /// Unix-socket peers authenticate through kernel `SO_PEERCRED` UID/GID and socket permissions.
+    fn authorize<T>(&self, request: &Request<T>, peer: &OpenPeer) -> Result<(), Status> {
+        if peer.unix {
+            return Ok(());
+        }
+        let Some(expected) = &self.auth_token else {
+            return Ok(());
+        };
+        let authorized = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|header| header.split_once(' '))
+            .is_some_and(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("bearer")
+                    && !token.is_empty()
+                    && flare_selene::pool::verify_auth_token_hash(expected, token)
+            });
+        if authorized {
+            Ok(())
+        } else {
+            Err(Status::unauthenticated(
+                "missing or invalid pool authentication token",
+            ))
         }
     }
     async fn forward<I: Send + 'static, O: Send + 'static>(
@@ -121,12 +156,13 @@ impl Pool for PoolService {
         &self,
         request: Request<Streaming<v2::RankClientMessage>>,
     ) -> Result<Response<Self::RankStream>, Status> {
+        let peer = peer(&request);
+        self.authorize(&request, &peer)?;
         let Ok(permit) = self.session_permits.clone().try_acquire_owned() else {
             return Err(Status::resource_exhausted(
                 "too many concurrent pool sessions",
             ));
         };
-        let peer = peer(&request);
         let mut inbound = request.into_inner();
         let first = inbound
             .message()
@@ -158,6 +194,7 @@ impl Pool for PoolService {
     async fn hello(&self, request: Request<HelloRequest>) -> Result<Response<HelloReply>, Status> {
         let shared = &self.handle.shared;
         let peer = peer(&request);
+        self.authorize(&request, &peer)?;
         let message = request.into_inner();
         if message.protocol != 2 {
             return Ok(Response::new(HelloReply {
@@ -185,12 +222,13 @@ impl Pool for PoolService {
         &self,
         request: Request<Streaming<ClientMessage>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
+        let peer = peer(&request);
+        self.authorize(&request, &peer)?;
         let Ok(permit) = self.session_permits.clone().try_acquire_owned() else {
             return Err(Status::resource_exhausted(
                 "too many concurrent pool sessions",
             ));
         };
-        let peer = peer(&request);
         let mut inbound = request.into_inner();
         let first = inbound
             .message()
@@ -240,6 +278,72 @@ mod tests {
         assert!(svc.session_permits.clone().try_acquire_owned().is_err());
         drop(held.pop());
         assert!(svc.session_permits.clone().try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn pool_service_authorizes_network_rpcs_and_exempts_unix_peers() {
+        let (_core, handle, _rx) = Core::new(
+            PoolConfig::default(),
+            v2::SharedMemory::default(),
+            Arena::new(4096).unwrap(),
+            None,
+        );
+        let secret = "shared-pool-secret-token";
+        let svc = PoolService::with_auth(handle, Some(flare_selene::pool::hash_auth_token(secret)));
+
+        // Unix peer succeeds without any authorization metadata.
+        use tonic::transport::server::Connected;
+        let (unix_a, _unix_b) = tokio::net::UnixStream::pair().unwrap();
+        let mut unix_req = Request::new(HelloRequest { protocol: 2 });
+        unix_req.extensions_mut().insert(UnixConnectInfo {
+            uds: unix_a.connect_info(),
+            pidfd: None,
+        });
+        assert!(svc.hello(unix_req).await.is_ok());
+
+        // Network peer without metadata is rejected with Unauthenticated.
+        let err = svc
+            .hello(Request::new(HelloRequest { protocol: 2 }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // Wrong token / wrong scheme / empty bearer are rejected.
+        for bad in ["Bearer wrong", "Basic shared-pool-secret-token", "Bearer ", ""] {
+            let mut req = Request::new(HelloRequest { protocol: 2 });
+            req.metadata_mut()
+                .insert("authorization", bad.parse().unwrap());
+            let err = svc.hello(req).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Unauthenticated, "{bad:?}");
+        }
+
+        // Valid bearer token (case-insensitive scheme) succeeds.
+        for good in [
+            format!("Bearer {secret}"),
+            format!("bearer {secret}"),
+            format!("BEARER {secret}"),
+        ] {
+            let mut req = Request::new(HelloRequest { protocol: 2 });
+            req.metadata_mut()
+                .insert("authorization", good.parse().unwrap());
+            assert!(svc.hello(req).await.is_ok(), "{good:?}");
+        }
+
+        // Authorization runs before permit acquisition, so unauthenticated requests never
+        // consume or race against session permits.
+        let net_peer = OpenPeer {
+            unix: false,
+            pid: 0,
+            uid: 0,
+            gid: 0,
+            pidfd: None,
+        };
+        let req = Request::new(());
+        assert_eq!(
+            svc.authorize(&req, &net_peer).unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(svc.session_permits.available_permits(), MAX_SESSIONS);
     }
 
     #[tokio::test]

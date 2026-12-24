@@ -140,6 +140,9 @@ pub trait RankRecords: Send + 'static {
 pub struct AgentConfig {
     pub address: PoolAddress,
     pub ca: Option<PathBuf>,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub token_file: Option<PathBuf>,
     pub scope: Scope,
     pub rank: usize,
     pub world: usize,
@@ -191,6 +194,13 @@ impl RankAgent {
                 ));
             }
         }
+        let (client_identity, auth_token) = super::options::validate_network_auth(
+            &config.address,
+            config.ca.as_deref(),
+            config.cert.as_deref(),
+            config.key.as_deref(),
+            config.token_file.as_deref(),
+        )?;
         let wake = Arc::new(Notify::new());
         let stop = Arc::new(AtomicBool::new(false));
         let startup = Arc::new(Startup::new());
@@ -199,6 +209,8 @@ impl RankAgent {
         let agent = Agent {
             address: config.address,
             ca: config.ca,
+            client_identity,
+            auth_token,
             roots,
             page_tokens: config.scope.geometry.page_tokens,
             fingerprint: config.scope.layout_fingerprint,
@@ -378,6 +390,8 @@ struct Agent {
     page_tokens: u64,
     address: PoolAddress,
     ca: Option<PathBuf>,
+    client_identity: Option<net::ClientIdentity>,
+    auth_token: Option<net::AuthToken>,
     roots: net::Roots,
     fingerprint: [u8; 16],
     layout: Arc<SliceLayout>,
@@ -722,6 +736,8 @@ impl Agent {
         conn::Link {
             address: self.address.clone(),
             ca: self.ca.clone(),
+            client_identity: self.client_identity.clone(),
+            auth_token: self.auth_token.clone(),
             roots: self.roots.clone(),
             wake: self.wake.clone(),
             stop: self.stop.clone(),
@@ -835,11 +851,17 @@ impl Agent {
                 m: Some(rc::M::Attach(attach)),
             })
             .await;
-        let response =
-            tokio::time::timeout(ATTACH_TIMEOUT, client.rank(ReceiverStream::new(rx))).await;
+        let response = tokio::time::timeout(
+            ATTACH_TIMEOUT,
+            client.rank(conn::authorized(
+                ReceiverStream::new(rx),
+                self.auth_token.as_ref(),
+            )),
+        )
+        .await;
         let mut stream = match response {
             Ok(Ok(response)) => response.into_inner(),
-            Ok(Err(status)) => return Attempt::Retry(format!("attach failed: {status}")),
+            Ok(Err(status)) => return conn::status_attempt("attach failed", status),
             Err(_) => return Attempt::Retry("attaching timed out".into()),
         };
         let attached = match tokio::time::timeout(ATTACH_TIMEOUT, stream.message()).await {
@@ -847,7 +869,7 @@ impl Agent {
                 m: Some(rs::M::Attached(attached)),
             }))) => attached,
             Ok(Ok(other)) => return Attempt::Retry(format!("unexpected answer {other:?}")),
-            Ok(Err(status)) => return Attempt::Retry(format!("attach failed: {status}")),
+            Ok(Err(status)) => return conn::status_attempt("attach failed", status),
             Err(_) => return Attempt::Retry("the manager did not answer the attach".into()),
         };
         use wire::RankAttachStatus as S;
@@ -2266,6 +2288,8 @@ mod tests {
             page_tokens: 64,
             address: PoolAddress::Unix(PathBuf::from("/dev/null")),
             ca: None,
+            client_identity: None,
+            auth_token: None,
             roots: net::Roots::System,
             fingerprint: [0; 16],
             layout: slice_layout,
@@ -2394,6 +2418,8 @@ mod tests {
             page_tokens: 16,
             address: PoolAddress::Unix(PathBuf::from("/tmp/unused.sock")),
             ca: None,
+            client_identity: None,
+            auth_token: None,
             roots: net::Roots::System,
             fingerprint: [0; 16],
             layout: slice_layout,
@@ -2563,6 +2589,8 @@ mod tests {
             page_tokens: 64,
             address: PoolAddress::Unix(PathBuf::from("/dev/null")),
             ca: None,
+            client_identity: None,
+            auth_token: None,
             roots: net::Roots::System,
             fingerprint: [0; 16],
             layout: slice_layout,
@@ -2840,6 +2868,8 @@ mod tests {
             page_tokens: 64,
             address: PoolAddress::Unix(PathBuf::from("/dev/null")),
             ca: None,
+            client_identity: None,
+            auth_token: None,
             roots: net::Roots::System,
             fingerprint: [0; 16],
             layout: slice_layout,
@@ -3317,6 +3347,8 @@ mod tests {
             page_tokens: 64,
             address: PoolAddress::Unix(PathBuf::from("/dev/null")),
             ca: None,
+            client_identity: None,
+            auth_token: None,
             roots: net::Roots::System,
             fingerprint: [0; 16],
             layout: slice_layout,
