@@ -623,7 +623,6 @@ fn validate_archive_relpath(raw: &str) -> Result<Option<PathBuf>, Failure> {
         s.eq_ignore_ascii_case("install.json")
             || s.eq_ignore_ascii_case("update-state.json")
             || s.eq_ignore_ascii_case("pending-commit.json")
-            || s.eq_ignore_ascii_case(".update.lock")
     }) {
         return Err(format!("archive entry {raw:?} collides with installer metadata").into());
     }
@@ -1395,22 +1394,29 @@ where
 }
 
 #[cfg(any(windows, test))]
-fn cleanup_stale_backups_in(install_root: &Path) {
+fn cleanup_stale_backups_in(install_root: &Path, preserve_dir: Option<&Path>) {
     let Ok(entries) = fs::read_dir(install_root) else {
         return;
     };
     for entry in entries.flatten() {
+        let path = entry.path();
+        if preserve_dir.is_some_and(|preserve| path == preserve) {
+            continue;
+        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
         if name_str.ends_with(".old.exe") {
-            let _ = fs::remove_file(entry.path());
-        } else if name_str.starts_with('.') && name_str.ends_with(".old") {
-            if entry.path().is_dir() {
-                let _ = fs::remove_dir_all(entry.path());
+            let _ = fs::remove_file(&path);
+        } else if (name_str.starts_with('.') && name_str.ends_with(".old"))
+            || name_str.starts_with(".staging-")
+            || name_str.ends_with(".failed")
+        {
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
             } else {
-                let _ = fs::remove_file(entry.path());
+                let _ = fs::remove_file(&path);
             }
         }
     }
@@ -1438,7 +1444,7 @@ fn apply_extracted_windows_with_hook<H>(
 where
     H: FnMut(&str) -> Result<(), Failure>,
 {
-    cleanup_stale_backups_in(install_root);
+    cleanup_stale_backups_in(install_root, Some(staged_dir));
 
     let pid = std::process::id();
     let nonce = random_nonce();
@@ -1538,7 +1544,7 @@ where
 #[cfg(any(windows, test))]
 fn cleanup_stale_backups_locked(install_root: &Path) {
     if let Ok(Some(_lock)) = UpdateLock::try_acquire(install_root) {
-        cleanup_stale_backups_in(install_root);
+        cleanup_stale_backups_in(install_root, None);
     }
 }
 
@@ -2427,23 +2433,44 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_stale_backups_sweeps_only_old_exe_files() {
+    fn cleanup_stale_backups_sweeps_stale_artifacts_and_preserves_active_stage() {
         let dir = tempfile::tempdir().unwrap();
         let keep = dir.path().join("flare.exe");
-        let stale = dir.path().join("flare.0.7.11.42.abcd.old.exe");
+        let stale_exe = dir.path().join("flare.0.7.11.42.abcd.old.exe");
+        let stale_dir = dir.path().join(".licenses.0.7.11.42.abcd.old");
+        let stale_stage = dir.path().join(".staging-0.7.12-42-abcd");
+        let active_stage = dir.path().join(".staging-0.8.0-99-efgh");
+        let stale_failed = dir.path().join(".flare.exe.42.abcd.failed");
         fs::write(&keep, b"live").unwrap();
-        fs::write(&stale, b"old").unwrap();
+        fs::write(&stale_exe, b"old").unwrap();
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::create_dir_all(&stale_stage).unwrap();
+        fs::create_dir_all(&active_stage).unwrap();
+        fs::write(&stale_failed, b"failed").unwrap();
 
         // While UpdateLock is held, concurrent startup cleanup must leave rollback backups alone.
         let lock = UpdateLock::try_acquire(dir.path()).unwrap().unwrap();
         cleanup_stale_backups_locked(dir.path());
         assert!(keep.is_file());
-        assert!(stale.is_file());
+        assert!(stale_exe.is_file());
+        assert!(stale_dir.is_dir());
+        assert!(stale_stage.is_dir());
+        assert!(active_stage.is_dir());
+        assert!(stale_failed.is_file());
+
+        // Passing preserve_dir protects the active staging directory during apply.
+        cleanup_stale_backups_in(dir.path(), Some(&active_stage));
+        assert!(keep.is_file());
+        assert!(!stale_exe.exists());
+        assert!(!stale_dir.exists());
+        assert!(!stale_stage.exists());
+        assert!(active_stage.is_dir());
+        assert!(!stale_failed.exists());
 
         drop(lock);
         cleanup_stale_backups_locked(dir.path());
         assert!(keep.is_file());
-        assert!(!stale.exists());
+        assert!(!active_stage.exists());
     }
 
     #[test]

@@ -58,11 +58,14 @@ license notices intact:
   `install.json`. Supports `-Version`, `-InstallDir`, `-NoAutoUpdate`,
   `-NoShortcut`, `-NoPath`, and `-Uninstall`.
 
-Only installations carrying `install.json` (`"method": "installer"`) participate
+Only installations carrying `install.json` (`"schema_version": 1`, `"method": "installer"`) participate
 in standalone self-updates (`flare update`) and opportunistic background
 auto-updates; `.deb` packages (`/usr/bin/flare`), Orbit-managed agents
 (`~/.local/lib/flare-agent/flare`), Docker images, manual archive extracts, and
-`0.0.0` development builds never auto-update.
+`0.0.0` development builds never auto-update. Both installers refuse populated
+non-installer-owned destinations, and `install.sh` requires `flock` and refuses
+to overwrite an existing `bin/flare` entry that is not a symlink resolving
+inside the install directory.
 
 On installer-managed hosts, normal CLI invocations (and `flare-app.exe`
 launches on Windows, excluding `flare agent`, `flare update`, and `--offline`)

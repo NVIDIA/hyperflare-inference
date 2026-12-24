@@ -209,7 +209,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     } else {
         None
     };
-    if update_policy.background_update {
+    let is_run_command = matches!(&parsed.command, cli::Command::Run(_));
+    if update_policy.background_update && !is_run_command {
         self_update::maybe_spawn_background_update(
             configuration.updates.auto,
             parsed.config.as_deref(),
@@ -447,9 +448,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let core_parameter_defaults = args.core_parameter_defaults();
     let mut progress = StartupProgress::stderr();
     // Claim the one-shot swap notice after fallible setup (such as API key loading)
-    // so a startup error cannot consume the notice before it is displayed.
+    // and before spawning the background updater so neither a startup error nor
+    // lock contention with the child hides or defers the notice.
     if let Some(notice) = self_update::take_pending_swap_notice() {
         progress.ok("Updated Flare", format!("{} -> {}", notice.from, notice.to));
+    }
+    if update_policy.background_update {
+        self_update::maybe_spawn_background_update(
+            configuration.updates.auto,
+            parsed.config.as_deref(),
+        );
     }
     #[cfg(unix)]
     let mut launched = None;

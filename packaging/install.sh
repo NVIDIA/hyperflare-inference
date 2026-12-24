@@ -288,7 +288,9 @@ abspath() {
 
 is_installer_owned_dir() {
     install_meta="${1%/}/install.json"
-    [ -f "$install_meta" ] && grep -Eq '"method"[[:space:]]*:[[:space:]]*"installer"' "$install_meta"
+    [ -f "$install_meta" ] \
+        && grep -Eq '"schema_version"[[:space:]]*:[[:space:]]*1([^0-9]|$)' "$install_meta" \
+        && grep -Eq '"method"[[:space:]]*:[[:space:]]*"installer"' "$install_meta"
 }
 
 is_dir_empty() {
@@ -453,17 +455,6 @@ if [ "$actual_sha" != "$expected_sha" ]; then
     die "SHA-256 mismatch for ${asset}: expected ${expected_sha}, got ${actual_sha}"
 fi
 
-acquire_update_lock
-check_install_dir_ownership
-check_bin_link_ownership
-mkdir -p "${INSTALL_DIR}/versions" "$BIN_DIR"
-
-previous_target=""
-if [ -L "${INSTALL_DIR}/current" ]; then
-    previous_target=$(readlink "${INSTALL_DIR}/current" || true)
-    previous_target="${previous_target#versions/}"
-fi
-
 extract_dir="${tmp_dir}/extract"
 mkdir -p "$extract_dir"
 tar -xzf "$archive_path" -C "$extract_dir"
@@ -477,6 +468,22 @@ reported=$("${extract_dir}/flare/flare" --version 2>&1) \
     || die "downloaded flare --version failed: $reported"
 if [ "$reported" != "flare ${resolved_version}" ]; then
     die "downloaded binary reported '${reported}'; expected 'flare ${resolved_version}'"
+fi
+
+acquire_update_lock
+check_install_dir_ownership
+check_bin_link_ownership
+
+install_dir_existed="false"
+if [ -d "$INSTALL_DIR" ]; then
+    install_dir_existed="true"
+fi
+mkdir -p "${INSTALL_DIR}/versions" "$BIN_DIR"
+
+previous_target=""
+if [ -L "${INSTALL_DIR}/current" ]; then
+    previous_target=$(readlink "${INSTALL_DIR}/current" || true)
+    previous_target="${previous_target#versions/}"
 fi
 
 stage_dir="${INSTALL_DIR}/versions/.staging-${resolved_version}-$$"
@@ -499,6 +506,13 @@ restore_version_dir() {
         fi
     fi
     rm -rf "$stage_dir" 2>/dev/null || true
+    if [ -z "$previous_target" ]; then
+        rm -f "${INSTALL_DIR}/current" 2>/dev/null || true
+        rmdir "${INSTALL_DIR}/versions" 2>/dev/null || true
+        if [ "$install_dir_existed" = "false" ]; then
+            rmdir "$INSTALL_DIR" 2>/dev/null || true
+        fi
+    fi
 }
 
 if [ -e "$version_dir" ]; then
@@ -509,6 +523,13 @@ fi
 if ! mv "$stage_dir" "$version_dir"; then
     if [ -n "$replaced_dir" ] && [ -e "$replaced_dir" ]; then
         mv "$replaced_dir" "$version_dir" 2>/dev/null || true
+    fi
+    if [ -z "$previous_target" ]; then
+        rm -f "${INSTALL_DIR}/current" 2>/dev/null || true
+        rmdir "${INSTALL_DIR}/versions" 2>/dev/null || true
+        if [ "$install_dir_existed" = "false" ]; then
+            rmdir "$INSTALL_DIR" 2>/dev/null || true
+        fi
     fi
     die "failed to stage version directory ${version_dir}"
 fi
@@ -530,6 +551,8 @@ if ! ln -s "${INSTALL_DIR}/current/flare" "$tmp_bin_link" || ! mv -Tf "$tmp_bin_
     if [ -n "$previous_target" ]; then
         rm -f "$tmp_current" 2>/dev/null || true
         ln -s "versions/${previous_target}" "$tmp_current" 2>/dev/null && mv -Tf "$tmp_current" "${INSTALL_DIR}/current" 2>/dev/null || true
+    else
+        rm -f "${INSTALL_DIR}/current" 2>/dev/null || true
     fi
     restore_version_dir
     die "failed to update binary link ${bin_link}"
@@ -566,8 +589,8 @@ cat >"$tmp_install_json" <<EOF
 EOF
 mv -f "$tmp_install_json" "${INSTALL_DIR}/install.json"
 
-# Clear any stale background-swap notice after an explicit installer run.
-rm -f "${INSTALL_DIR}/update-state.json"
+# Clear any stale background-swap notice or pending commit after an explicit installer run.
+rm -f "${INSTALL_DIR}/update-state.json" "${INSTALL_DIR}/pending-commit.json"
 
 printf 'Installed Flare %s to %s\n' "$resolved_version" "$bin_link"
 

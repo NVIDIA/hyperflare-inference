@@ -420,3 +420,104 @@ def test_install_sh_refuses_populated_destination_and_unmanaged_bin_link(tmp_pat
         assert "not a symlink into" in refused_bin.stderr
         assert existing_bin.read_text() == "#!/bin/sh\necho unmanaged\n"
         assert not (fresh_dir / "install.json").exists()
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="install.sh targets Linux")
+def test_install_sh_failed_first_install_does_not_lock_out_retry_and_clears_pending_commit(
+    tmp_path: pathlib.Path,
+):
+    install_dir = tmp_path / "share/flare"
+    bin_dir = tmp_path / "bin"
+    releases = {
+        "v0.7.9": (_build_release_tgz("0.0.0"), None),
+        "v0.8.0": (_build_release_tgz("0.8.0"), None),
+    }
+
+    with _ReleaseServer(releases, latest_tag="v0.8.0") as server:
+        # Probe failure on first install must not leave versions/ or lock out retries.
+        failed = subprocess.run(
+            [
+                "sh",
+                str(INSTALL_SH),
+                "--version",
+                "0.7.9",
+                "--install-dir",
+                str(install_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--release-base-url",
+                server.base_url,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert failed.returncode != 0
+        assert not install_dir.exists()
+
+        # Subsequent valid install succeeds cleanly.
+        subprocess.run(
+            [
+                "sh",
+                str(INSTALL_SH),
+                "--version",
+                "0.8.0",
+                "--install-dir",
+                str(install_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--release-base-url",
+                server.base_url,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        # Seed stale update-state.json and pending-commit.json, then reinstall.
+        (install_dir / "update-state.json").write_text('{"pending_swap_notice":{"from":"0.7.9","to":"0.8.0"}}\n')
+        (install_dir / "pending-commit.json").write_text(
+            '{"from":"0.7.9","to":"0.8.0","background":true,"checked_unix":1}\n'
+        )
+        subprocess.run(
+            [
+                "sh",
+                str(INSTALL_SH),
+                "--version",
+                "0.8.0",
+                "--install-dir",
+                str(install_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--release-base-url",
+                server.base_url,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert not (install_dir / "update-state.json").exists()
+        assert not (install_dir / "pending-commit.json").exists()
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="install.sh targets Linux")
+def test_install_sh_requires_schema_version_1_for_ownership(tmp_path: pathlib.Path):
+    bad_owner = tmp_path / "wrong-schema"
+    bad_owner.mkdir()
+    (bad_owner / "install.json").write_text(
+        json.dumps({"schema_version": 2, "method": "installer"})
+    )
+    result = subprocess.run(
+        [
+            "sh",
+            str(INSTALL_SH),
+            "--install-dir",
+            str(bad_owner),
+            "--uninstall",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "missing installer install.json" in result.stderr
+    assert (bad_owner / "install.json").is_file()

@@ -25,7 +25,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     }
     $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Flare'
 }
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $ShortcutPath = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
     Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Flare.lnk'
 } else {
@@ -352,6 +352,19 @@ function Lookup-Sha256 {
     throw "SHA256SUMS does not contain an entry for $AssetName."
 }
 
+function Get-FileSha256Hex {
+    param([string]$Path)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $hashBytes = $sha256.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha256.Dispose()
+    }
+}
+
 function Write-Utf8NoBom {
     param([string]$Path, [string]$Content)
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -383,7 +396,7 @@ try {
     Invoke-WebRequest -UseBasicParsing -Uri "$downloadBase/$asset" -OutFile $archivePath
 
     $expectedSha = Lookup-Sha256 -SumsPath $sumsPath -AssetName $asset
-    $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualSha = Get-FileSha256Hex -Path $archivePath
     if ($actualSha -ne $expectedSha) {
         throw "SHA-256 mismatch for ${asset}: expected $expectedSha, got $actualSha."
     }
@@ -412,11 +425,19 @@ try {
     try {
         Assert-InstallDirAvailable -Directory $InstallDir
         $existingMeta = Read-InstallMetadata -Directory $InstallDir
+        $installDirExisted = Test-Path -LiteralPath $InstallDir
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
-        # Best-effort sweep of prior backup executables.
-        Get-ChildItem -LiteralPath $InstallDir -Filter '*.old.exe' -File -ErrorAction SilentlyContinue | ForEach-Object {
-            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {}
+        # Best-effort sweep of prior backup executables, staging dirs, and failed rollback entries.
+        Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $entryName = $_.Name
+            $isStaleBackup = $entryName.EndsWith('.old.exe', [StringComparison]::OrdinalIgnoreCase) -or
+                ($entryName.StartsWith('.', [StringComparison]::Ordinal) -and $entryName.EndsWith('.old', [StringComparison]::OrdinalIgnoreCase)) -or
+                $entryName.StartsWith('.staging-', [StringComparison]::OrdinalIgnoreCase) -or
+                $entryName.EndsWith('.failed', [StringComparison]::OrdinalIgnoreCase)
+            if ($isStaleBackup) {
+                try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop } catch {}
+            }
         }
 
         $nonce = [Guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -452,8 +473,8 @@ try {
             }
             foreach ($item in $stagedItems) {
                 $destPath = Join-Path $InstallDir $item.Name
-                Copy-Item -LiteralPath $item.FullName -Destination $destPath -Recurse -Force
                 $placedPaths.Add($destPath)
+                Copy-Item -LiteralPath $item.FullName -Destination $destPath -Recurse -Force
             }
         } catch {
             for ($i = $placedPaths.Count - 1; $i -ge 0; $i--) {
@@ -462,7 +483,8 @@ try {
                     try {
                         Remove-Item -LiteralPath $placed -Recurse -Force -ErrorAction Stop
                     } catch {
-                        $failedPath = "$placed.$PID.$nonce.failed"
+                        $placedName = [System.IO.Path]::GetFileName($placed)
+                        $failedPath = Join-Path $InstallDir ".$placedName.$PID.$nonce.failed"
                         try { Move-Item -LiteralPath $placed -Destination $failedPath -Force } catch {}
                     }
                 }
@@ -471,10 +493,17 @@ try {
                 $entry = $movedBackups[$i]
                 if (Test-Path -LiteralPath $entry.Backup) {
                     if (Test-Path -LiteralPath $entry.Original) {
-                        $failedPath = "$($entry.Original).$PID.$nonce.failed"
+                        $origName = [System.IO.Path]::GetFileName($entry.Original)
+                        $failedPath = Join-Path $InstallDir ".$origName.$PID.$nonce.failed"
                         try { Move-Item -LiteralPath $entry.Original -Destination $failedPath -Force } catch {}
                     }
                     try { Move-Item -LiteralPath $entry.Backup -Destination $entry.Original -Force } catch {}
+                }
+            }
+            if (-not $installDirExisted -and (Test-Path -LiteralPath $InstallDir)) {
+                $remaining = Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($null -eq $remaining) {
+                    Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
                 }
             }
             throw
@@ -487,11 +516,6 @@ try {
         $addedToPath = $false
         if ($null -ne $existingMeta -and $existingMeta.added_to_path -eq $true) {
             $addedToPath = $true
-        }
-        if (-not $NoPath) {
-            if (Add-ToUserPath -Directory $InstallDir) {
-                $addedToPath = $true
-            }
         }
 
         $installMeta = [ordered]@{
@@ -507,10 +531,24 @@ try {
         Write-Utf8NoBom -Path $installJsonTmp -Content (($installMeta | ConvertTo-Json -Depth 4) + "`n")
         Move-Item -LiteralPath $installJsonTmp -Destination $installJsonPath -Force
 
-        # Clear any stale background-swap notice after an explicit installer run.
-        $updateState = Join-Path $InstallDir 'update-state.json'
-        if (Test-Path -LiteralPath $updateState) {
-            Remove-Item -LiteralPath $updateState -Force -ErrorAction SilentlyContinue
+        # Clear any stale background-swap notice or pending commit after an explicit installer run.
+        foreach ($stateName in @('update-state.json', 'pending-commit.json')) {
+            $statePath = Join-Path $InstallDir $stateName
+            if (Test-Path -LiteralPath $statePath) {
+                Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        if (-not $NoPath) {
+            try {
+                if (Add-ToUserPath -Directory $InstallDir) {
+                    $installMeta.added_to_path = $true
+                    Write-Utf8NoBom -Path $installJsonTmp -Content (($installMeta | ConvertTo-Json -Depth 4) + "`n")
+                    Move-Item -LiteralPath $installJsonTmp -Destination $installJsonPath -Force
+                }
+            } catch {
+                Write-Warning "Could not update User PATH: $($_.Exception.Message)"
+            }
         }
     } finally {
         $updateLock.Dispose()
