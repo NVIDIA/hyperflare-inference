@@ -64,7 +64,7 @@ pub(crate) mod host_wait {
     use std::{
         sync::{
             OnceLock,
-            atomic::{AtomicU32, AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -72,6 +72,9 @@ pub(crate) mod host_wait {
     /// CPUID leaf 1 ECX bit 31: hypervisor present.
     const HYPERVISOR_PRESENT_ECX_BIT: u32 = 1 << 31;
     const WAITPKG_ECX_BIT: u32 = 1 << 5;
+    /// CPUID leaf 7 sub-leaf 2 EDX bit 7 (`MONITOR_MITG_NO`): processor and loaded microcode are
+    /// not affected by `MONITOR`/`UMONITOR` tracking-table overflow or `IGN_UMONITOR` mitigation.
+    const MONITOR_MITG_NO_EDX_BIT: u32 = 1 << 7;
     /// AMD CPUID extended leaf `0x80000001` ECX bit 29: `MONITORX`/`MWAITX` support.
     const MWAITX_EXT_ECX_BIT: u32 = 1 << 29;
     /// C0.1 state for UMWAIT: shallow power-saving state with sub-microsecond store wakeup.
@@ -82,6 +85,16 @@ pub(crate) mod host_wait {
     /// AMD MWAITX ECX extension bit 1: enable bounded timer using `EBX` TSC cycles (bit 0 MUST
     /// remain 0 in ring 3 to avoid `#GP`).
     const MWAITX_TIMER_ENABLE: u32 = 1 << 1;
+    /// Minimum wait limit (microseconds) sampled by the Intel `UMWAIT` runtime circuit breaker so
+    /// sub-5 us deadline tails do not trigger false positives.
+    const MIN_CIRCUIT_BREAKER_LIMIT_US: u64 = 5;
+    /// Tumbling window and trip count for missed store wakes (`UMWAIT` `CF == 1` with `word != old`).
+    const MISSED_WAKE_WINDOW: u32 = 16;
+    const MISSED_WAKE_THRESHOLD: u32 = 4;
+    /// Tumbling window and trip count for degenerate immediate exits (`UMWAIT` `CF == 0`,
+    /// unchanged word, elapsed < 500 ns while `limit_us >= 5`).
+    const IMMEDIATE_EXIT_WINDOW: u32 = 64;
+    const IMMEDIATE_EXIT_THRESHOLD: u32 = 32;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(super) enum WaitMode {
@@ -121,13 +134,37 @@ pub(crate) mod host_wait {
         })
     }
 
+    pub(super) fn waitpkg_supported(
+        hypervisor: bool,
+        max_leaf: u32,
+        leaf7_0_eax: u32,
+        leaf7_0_ecx: u32,
+        leaf7_2_edx: u32,
+    ) -> bool {
+        if hypervisor || max_leaf < 7 {
+            return false;
+        }
+        if (leaf7_0_ecx & WAITPKG_ECX_BIT) == 0 {
+            return false;
+        }
+        leaf7_0_eax >= 2 && (leaf7_2_edx & MONITOR_MITG_NO_EDX_BIT) != 0
+    }
+
     pub(super) fn waitpkg_available() -> bool {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| {
-            if hypervisor_present() || cpuid(0).eax < 7 {
+            let hypervisor = hypervisor_present();
+            let max_leaf = cpuid(0).eax;
+            if hypervisor || max_leaf < 7 {
                 return false;
             }
-            (cpuid_count(7, 0).ecx & WAITPKG_ECX_BIT) != 0
+            let leaf7_0 = cpuid_count(7, 0);
+            let leaf7_2_edx = if leaf7_0.eax >= 2 {
+                cpuid_count(7, 2).edx
+            } else {
+                0
+            };
+            waitpkg_supported(hypervisor, max_leaf, leaf7_0.eax, leaf7_0.ecx, leaf7_2_edx)
         })
     }
 
@@ -173,11 +210,141 @@ pub(crate) mod host_wait {
         }
     }
 
-    fn active_mode() -> WaitMode {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum UmwaitOutcome {
+        /// Post-`UMONITOR` re-check observed a changed word before `UMWAIT` executed.
+        ChangedBeforeWait,
+        /// `UMWAIT` executed and exited before its TSC deadline (`CF == 0`).
+        WokeEarly,
+        /// `UMWAIT` executed and exited at its TSC deadline or `IA32_UMWAIT_CONTROL` cap (`CF == 1`).
+        TimedOut,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum UmwaitTripReason {
+        MissedStoreWake { missed: u32, samples: u32 },
+        ImmediateSpuriousExit { immediate: u32, samples: u32 },
+    }
+
+    /// Lock-free tumbling-window ratio tracker packed into one `AtomicU64`:
+    /// upper 32 bits = samples in current window, lower 32 bits = anomaly count.
+    struct WindowCounter(AtomicU64);
+
+    impl WindowCounter {
+        const fn new() -> Self {
+            Self(AtomicU64::new(0))
+        }
+
+        fn record(&self, anomaly: bool, window: u32, threshold: u32) -> Option<(u32, u32)> {
+            let mut cur = self.0.load(Ordering::Relaxed);
+            loop {
+                let total = (cur >> 32) as u32;
+                let anomalies = cur as u32;
+                let next_total = total.saturating_add(1);
+                let next_anomalies = anomalies.saturating_add(u32::from(anomaly));
+                let tripped = next_anomalies >= threshold;
+                let next = if tripped || next_total >= window {
+                    0u64
+                } else {
+                    ((next_total as u64) << 32) | (next_anomalies as u64)
+                };
+                match self.0.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return tripped.then_some((next_anomalies, next_total)),
+                    Err(observed) => cur = observed,
+                }
+            }
+        }
+    }
+
+    /// Runtime circuit breaker for Intel `UMONITOR`/`UMWAIT`.
+    /// Disables `WaitMode::Waitpkg` if `UMWAIT` repeatedly misses store wakes (`CF == 1` while the
+    /// monitored word changed) or returns immediately without parking (`CF == 0`, unchanged word,
+    /// `< 500 ns`). AMD `MWAITX` never touches this breaker.
+    pub(super) struct WaitpkgCircuitBreaker {
+        tripped: AtomicBool,
+        missed_wakes: WindowCounter,
+        immediate_exits: WindowCounter,
+    }
+
+    impl WaitpkgCircuitBreaker {
+        pub(super) const fn new() -> Self {
+            Self {
+                tripped: AtomicBool::new(false),
+                missed_wakes: WindowCounter::new(),
+                immediate_exits: WindowCounter::new(),
+            }
+        }
+
+        #[inline]
+        pub(super) fn is_tripped(&self) -> bool {
+            self.tripped.load(Ordering::Relaxed)
+        }
+
+        pub(super) fn observe(
+            &self,
+            outcome: UmwaitOutcome,
+            changed: bool,
+            limit_us: u64,
+            elapsed_tsc: u64,
+            ticks_per_us: u64,
+        ) -> Option<UmwaitTripReason> {
+            if outcome == UmwaitOutcome::ChangedBeforeWait
+                || limit_us < MIN_CIRCUIT_BREAKER_LIMIT_US
+                || self.is_tripped()
+            {
+                return None;
+            }
+            let reason = if changed {
+                let missed = outcome == UmwaitOutcome::TimedOut;
+                self.missed_wakes
+                    .record(missed, MISSED_WAKE_WINDOW, MISSED_WAKE_THRESHOLD)
+                    .map(|(missed, samples)| UmwaitTripReason::MissedStoreWake { missed, samples })
+            } else {
+                let immediate_threshold_tsc = (ticks_per_us / 2).max(1);
+                let immediate = outcome == UmwaitOutcome::WokeEarly
+                    && elapsed_tsc < immediate_threshold_tsc;
+                self.immediate_exits
+                    .record(immediate, IMMEDIATE_EXIT_WINDOW, IMMEDIATE_EXIT_THRESHOLD)
+                    .map(|(immediate, samples)| UmwaitTripReason::ImmediateSpuriousExit {
+                        immediate,
+                        samples,
+                    })
+            };
+            if let Some(reason) = reason
+                && !self.tripped.swap(true, Ordering::Relaxed)
+            {
+                return Some(reason);
+            }
+            None
+        }
+    }
+
+    static WAITPKG_BREAKER: WaitpkgCircuitBreaker = WaitpkgCircuitBreaker::new();
+
+    pub(super) fn effective_mode(base: WaitMode, waitpkg_tripped: bool) -> WaitMode {
+        match base {
+            WaitMode::Waitpkg if waitpkg_tripped => WaitMode::Pause,
+            mode => mode,
+        }
+    }
+
+    fn base_mode() -> WaitMode {
         static MODE: OnceLock<WaitMode> = OnceLock::new();
         *MODE.get_or_init(|| {
             select_wait_mode(hypervisor_present(), waitpkg_available(), mwaitx_available())
         })
+    }
+
+    fn active_mode() -> WaitMode {
+        match base_mode() {
+            WaitMode::Waitpkg => effective_mode(WaitMode::Waitpkg, WAITPKG_BREAKER.is_tripped()),
+            mode => mode,
+        }
     }
 
     #[cfg(test)]
@@ -293,19 +460,26 @@ pub(crate) mod host_wait {
             /// Arm UMONITOR on `word`, re-check its value against `old`, and execute UMWAIT
             /// in C0.1 until a store touches the cache line or TSC reaches `deadline`.
             ///
+            /// Returns whether `word` changed before `UMWAIT`, or whether `UMWAIT` exited early
+            /// (`CF == 0`) versus on timeout (`CF == 1`).
+            ///
             /// # Safety
             /// `word` must point to a live, naturally aligned value and WAITPKG must be available.
-            unsafe fn $name(word: *const $ty, old: $ty, deadline: u64) {
+            unsafe fn $name(word: *const $ty, old: $ty, deadline: u64) -> UmwaitOutcome {
                 let lo = deadline as u32;
                 let hi = (deadline >> 32) as u32;
+                let status: u8;
                 unsafe {
                     std::arch::asm!(
+                        "mov {status}, 0",
                         ".byte 0xf3, 0x0f, 0xae, 0xf0", // umonitor rax
                         $mov,
                         $cmp,
                         "jne 2f",
                         "mov eax, {lo:e}",
                         ".byte 0xf2, 0x0f, 0xae, 0xf1", // umwait ecx
+                        "setc {status}",
+                        "add {status}, 1",
                         "2:",
                         inout("rax") word => _,
                         in("ecx") UMWAIT_C01,
@@ -313,8 +487,14 @@ pub(crate) mod host_wait {
                         lo = in(reg) lo,
                         old = in(reg) old,
                         tmp = out(reg) _,
+                        status = out(reg_byte) status,
                         options(nostack),
                     );
+                }
+                match status {
+                    0 => UmwaitOutcome::ChangedBeforeWait,
+                    1 => UmwaitOutcome::WokeEarly,
+                    _ => UmwaitOutcome::TimedOut,
                 }
             }
         };
@@ -373,7 +553,7 @@ pub(crate) mod host_wait {
         load: impl Fn() -> T,
         old: T,
         limit_us: u64,
-        umwait: impl FnOnce(u64),
+        umwait: impl FnOnce(u64) -> UmwaitOutcome,
         mwaitx: impl FnOnce(u32),
     ) -> bool {
         if load() != old {
@@ -383,11 +563,40 @@ pub(crate) mod host_wait {
             WaitMode::Waitpkg => {
                 // Read/calibrate TSC rate before sampling RDTSC so the first cold call on CPUs
                 // lacking CPUID leaf 0x15 does not expire immediately against a stale TSC.
-                let delta = tsc_ticks_per_us().saturating_mul(limit_us);
+                let ticks_per_us = tsc_ticks_per_us();
+                let delta = ticks_per_us.saturating_mul(limit_us);
                 // SAFETY: RDTSC is always available on x86_64; WAITPKG checked via active_mode.
-                let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(delta);
-                umwait(deadline);
-                load() != old
+                let start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                let deadline = start_tsc.wrapping_add(delta);
+                let outcome = umwait(deadline);
+                let changed = load() != old;
+                let end_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                let elapsed_tsc = end_tsc.wrapping_sub(start_tsc);
+                if let Some(reason) = WAITPKG_BREAKER.observe(
+                    outcome,
+                    changed,
+                    limit_us,
+                    elapsed_tsc,
+                    ticks_per_us,
+                ) {
+                    match reason {
+                        UmwaitTripReason::MissedStoreWake { missed, samples } => {
+                            eprintln!(
+                                "Disabling x86_64 UMONITOR/UMWAIT host wait after \
+                                 {missed}/{samples} timed-out store wakes; falling back to \
+                                 spin/yield."
+                            );
+                        }
+                        UmwaitTripReason::ImmediateSpuriousExit { immediate, samples } => {
+                            eprintln!(
+                                "Disabling x86_64 UMONITOR/UMWAIT host wait after \
+                                 {immediate}/{samples} immediate no-change exits; falling back \
+                                 to spin/yield."
+                            );
+                        }
+                    }
+                }
+                changed
             }
             WaitMode::Mwaitx => {
                 mwaitx(mwaitx_cycles(limit_us));
@@ -409,8 +618,10 @@ pub(crate) mod host_wait {
     }
 
     /// Whether hardware user-space cache-line monitoring (`MWAITX` or `WAITPKG`) is active.
-    /// Returns `false` on hypervisor guests (`CPUID.1:ECX[31] == 1`) and CPUs lacking those
-    /// extensions so callers remain on cooperative spin/yield backoff.
+    /// Returns `false` on hypervisor guests (`CPUID.1:ECX[31] == 1`), Intel `WAITPKG` CPUs
+    /// lacking `MONITOR_MITG_NO` (`CPUID.(7,2).EDX[7]`) or whose runtime `UMWAIT` circuit breaker
+    /// tripped, and CPUs lacking those extensions so callers remain on cooperative spin/yield
+    /// backoff.
     pub(crate) fn has_hw_wait() -> bool {
         mode_has_hw_wait(active_mode())
     }
@@ -4019,6 +4230,141 @@ mod confidence_tests {
         assert!(!mode_has_hw_wait(WaitMode::Pause));
         assert!(!mode_has_hw_wait(select_wait_mode(true, true, true)));
         assert!(!mode_has_hw_wait(select_wait_mode(false, false, false)));
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn waitpkg_requires_monitor_mitg_no_and_bare_metal() {
+        use host_wait::waitpkg_supported;
+
+        const WAITPKG: u32 = 1 << 5;
+        const MONITOR_MITG_NO: u32 = 1 << 7;
+
+        assert!(waitpkg_supported(false, 7, 2, WAITPKG, MONITOR_MITG_NO));
+        assert!(waitpkg_supported(false, 0x20, 3, WAITPKG, MONITOR_MITG_NO));
+        // Missing MONITOR_MITG_NO (for example Sapphire/Emerald Rapids affected by overflow/IGN_UMONITOR).
+        assert!(!waitpkg_supported(false, 7, 2, WAITPKG, 0));
+        // Leaf 7 sub-leaf 2 not enumerated.
+        assert!(!waitpkg_supported(false, 7, 1, WAITPKG, MONITOR_MITG_NO));
+        assert!(!waitpkg_supported(false, 7, 0, WAITPKG, MONITOR_MITG_NO));
+        // Missing WAITPKG bit, leaf 7, or running under a hypervisor.
+        assert!(!waitpkg_supported(false, 7, 2, 0, MONITOR_MITG_NO));
+        assert!(!waitpkg_supported(false, 6, 2, WAITPKG, MONITOR_MITG_NO));
+        assert!(!waitpkg_supported(true, 7, 2, WAITPKG, MONITOR_MITG_NO));
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn waitpkg_circuit_breaker_trips_on_missed_store_wakes_and_leaves_mwaitx_untouched() {
+        use host_wait::{
+            UmwaitOutcome, UmwaitTripReason, WaitMode, WaitpkgCircuitBreaker, effective_mode,
+        };
+
+        let breaker = WaitpkgCircuitBreaker::new();
+        assert!(!breaker.is_tripped());
+
+        // Healthy store wakes, idle timeouts, pre-wait changes, and sub-5 us waits never trip.
+        // Run an exact multiple of MISSED_WAKE_WINDOW (16) so the next phase starts on a fresh window.
+        for _ in 0..96 {
+            assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, true, 25, 2_000, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, false, 25, 50_000, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::ChangedBeforeWait, true, 25, 100, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, true, 4, 8_000, 2_000), None);
+        }
+        assert!(!breaker.is_tripped());
+
+        // Sparse races below threshold (3/16 across multiple windows) reset cleanly without tripping.
+        for _ in 0..3 {
+            for _ in 0..3 {
+                assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000), None);
+            }
+            for _ in 0..13 {
+                assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, true, 25, 2_000, 2_000), None);
+            }
+        }
+        assert!(!breaker.is_tripped());
+
+        // Four missed store wakes within one 16-sample window trip the breaker exactly once.
+        for _ in 0..3 {
+            assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000), None);
+            assert!(!breaker.is_tripped());
+        }
+        assert_eq!(
+            breaker.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000),
+            Some(UmwaitTripReason::MissedStoreWake {
+                missed: 4,
+                samples: 4,
+            })
+        );
+        assert!(breaker.is_tripped());
+        assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000), None);
+
+        // Tripping disables Waitpkg while leaving Mwaitx and Pause untouched.
+        assert_eq!(effective_mode(WaitMode::Waitpkg, false), WaitMode::Waitpkg);
+        assert_eq!(effective_mode(WaitMode::Waitpkg, true), WaitMode::Pause);
+        assert_eq!(effective_mode(WaitMode::Mwaitx, true), WaitMode::Mwaitx);
+        assert_eq!(effective_mode(WaitMode::Pause, true), WaitMode::Pause);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn waitpkg_circuit_breaker_trips_on_immediate_spurious_exits_and_reports_once_concurrently() {
+        use host_wait::{UmwaitOutcome, UmwaitTripReason, WaitpkgCircuitBreaker};
+        use std::sync::{Arc, Barrier};
+
+        let breaker = WaitpkgCircuitBreaker::new();
+        // Normal spurious wakes (>= 500 ns) and sub-5 us waits never trip.
+        // Run an exact multiple of IMMEDIATE_EXIT_WINDOW (64) so the next phase starts on a fresh window.
+        for _ in 0..128 {
+            assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, false, 25, 1_000, 2_000), None);
+            assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, false, 4, 100, 2_000), None);
+        }
+        // Below threshold (31/64 across two windows) resets cleanly.
+        for _ in 0..2 {
+            for _ in 0..31 {
+                assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, false, 25, 100, 2_000), None);
+            }
+            for _ in 0..33 {
+                assert_eq!(breaker.observe(UmwaitOutcome::TimedOut, false, 25, 50_000, 2_000), None);
+            }
+        }
+        assert!(!breaker.is_tripped());
+
+        // 32 immediate (< 500 ns) no-change exits trip the breaker.
+        for _ in 0..31 {
+            assert_eq!(breaker.observe(UmwaitOutcome::WokeEarly, false, 25, 100, 2_000), None);
+            assert!(!breaker.is_tripped());
+        }
+        assert_eq!(
+            breaker.observe(UmwaitOutcome::WokeEarly, false, 25, 100, 2_000),
+            Some(UmwaitTripReason::ImmediateSpuriousExit {
+                immediate: 32,
+                samples: 32,
+            })
+        );
+        assert!(breaker.is_tripped());
+
+        // Concurrent threads racing into a trip observe the transition exactly once.
+        let shared = Arc::new(WaitpkgCircuitBreaker::new());
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = shared.clone();
+            let start = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let mut trips = 0usize;
+                for _ in 0..16 {
+                    if b.observe(UmwaitOutcome::TimedOut, true, 25, 50_000, 2_000).is_some() {
+                        trips += 1;
+                    }
+                }
+                trips
+            }));
+        }
+        let total_trips: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_trips, 1);
+        assert!(shared.is_tripped());
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
