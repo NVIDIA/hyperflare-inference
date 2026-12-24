@@ -1535,7 +1535,7 @@ impl TuiState {
         }
         .saturating_sub(thinking_extra_rows);
         let target = self.worker_pane_rows.clamp(3, 12);
-        let floor = if thinking_extra_rows > 0 { 1 } else { 3 };
+        let floor = if thinking_extra_rows > 0 { 2 } else { 3 };
         if active_lanes <= 1 {
             target.min(window.saturating_sub(2).max(floor))
         } else {

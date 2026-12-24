@@ -1465,6 +1465,14 @@ fn push_rel_components_front(queue: &mut VecDeque<OsString>, rel: &Path) -> std:
 }
 
 /// Resolves a repository-relative path `rel` for reading against canonicalized `overlayfs`
+/// Outcome of resolving a repository-relative path against an overlay workspace.
+struct ResolvedOverlayRead {
+    path: PathBuf,
+    followed_symlink: bool,
+    opaque_ancestor: bool,
+}
+
+/// Resolves a repository-relative path `rel` for reading against an `overlayfs`
 /// `upper_dir` and `repo_root` (`lowerdir`). Detects ancestor/leaf whiteouts and
 /// `user.overlay.opaque=y` directories so deleted subtrees never fall back to `repo_root`, and
 /// blocks symlinks inside `upper_dir` that escape `upper_dir` or target `.git/`.
@@ -1472,11 +1480,15 @@ fn resolve_overlay_read_path_canonical(
     canonical_root: &Path,
     canonical_upper: &Path,
     rel: &Path,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<ResolvedOverlayRead> {
     let mut queue = VecDeque::new();
     push_rel_components_front(&mut queue, rel)?;
     if queue.is_empty() {
-        return Ok(canonical_upper.to_path_buf());
+        return Ok(ResolvedOverlayRead {
+            path: canonical_upper.to_path_buf(),
+            followed_symlink: false,
+            opaque_ancestor: is_overlay_opaque_directory(canonical_upper),
+        });
     }
 
     let mut current_rel = PathBuf::new();
@@ -1530,7 +1542,11 @@ fn resolve_overlay_read_path_canonical(
                             "resolved overlay file escapes worker workspace",
                         ));
                     }
-                    return Ok(canonical_file);
+                    return Ok(ResolvedOverlayRead {
+                        path: canonical_file,
+                        followed_symlink,
+                        opaque_ancestor,
+                    });
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1570,13 +1586,21 @@ fn resolve_overlay_read_path_canonical(
                         "refusing to follow overlay symlink into .git/ internals",
                     ));
                 }
-                return Ok(lower_resolved);
+                return Ok(ResolvedOverlayRead {
+                    path: lower_resolved,
+                    followed_symlink,
+                    opaque_ancestor: false,
+                });
             }
             Err(err) => return Err(err),
         }
     }
 
-    Ok(canonical_upper.join(&current_rel))
+    Ok(ResolvedOverlayRead {
+        path: canonical_upper.join(&current_rel),
+        followed_symlink,
+        opaque_ancestor,
+    })
 }
 
 /// Resolves a repository-relative path `rel` for reading against an `overlayfs` `upper_dir` and
@@ -1588,7 +1612,7 @@ fn resolve_overlay_read_path(
 ) -> std::io::Result<PathBuf> {
     let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let canonical_upper = fs::canonicalize(upper_dir).unwrap_or_else(|_| upper_dir.to_path_buf());
-    resolve_overlay_read_path_canonical(&canonical_root, &canonical_upper, rel)
+    resolve_overlay_read_path_canonical(&canonical_root, &canonical_upper, rel).map(|r| r.path)
 }
 
 /// Resolves a repository-relative path `rel` for writing strictly inside `upper_dir`.
@@ -2664,14 +2688,6 @@ fn run_grep_with_cancel(
     let overrides = grep_overrides(&canon_root, globs)?;
 
     let lower_path = canon_root.join(&rel_root);
-    let upper_path = overlay.map(|ov| ov.upper_dir.join(&rel_root));
-    // A read-only overlay holds only its discarded build overlay, so no source file can exist
-    // there that the lower layer does not also hold.
-    let writable_upper = overlay
-        .filter(|ov| !ov.read_only)
-        .and(upper_path.as_ref());
-    let upper_is_dir = writable_upper.is_some_and(|p| p.is_dir());
-    let upper_is_file = writable_upper.is_some_and(|p| p.is_file());
     let canon_upper_opt = overlay.and_then(|ov| fs::canonicalize(&ov.upper_dir).ok());
     let canon_upper_for_resolve = overlay.map(|ov| {
         canon_upper_opt
@@ -2682,17 +2698,13 @@ fn run_grep_with_cancel(
         .filter(|ov| !ov.read_only)
         .and(canon_upper_opt.as_ref());
 
-    let mut resolved_overlay_target: Option<PathBuf> = None;
-    let mut resolved_overlay_is_file = false;
-    let mut resolved_overlay_is_dir = false;
+    let mut resolved_overlay: Option<ResolvedOverlayRead> = None;
     if !rel_root.as_os_str().is_empty()
         && let Some(upper_dir) = canon_upper_for_resolve.as_deref()
     {
         match resolve_overlay_read_path_canonical(&canon_root, upper_dir, &rel_root) {
-            Ok(resolved_target) => {
-                resolved_overlay_is_file = resolved_target.is_file();
-                resolved_overlay_is_dir = resolved_target.is_dir();
-                resolved_overlay_target = Some(resolved_target);
+            Ok(resolved_info) => {
+                resolved_overlay = Some(resolved_info);
             }
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::NotFound {
@@ -2732,32 +2744,37 @@ fn run_grep_with_cancel(
         }
         // A path the overlay deleted resolves to nothing, and an unreadable file or directory is
         // skipped: one bad entry does not fail the search.
-        let read_path = match canon_upper_for_resolve.as_deref() {
+        let (read_path, followed_symlink) = match canon_upper_for_resolve.as_deref() {
             Some(upper_dir) => {
-                let Ok(path) = resolve_overlay_read_path_canonical(&canon_root, upper_dir, rel)
+                let Ok(info) = resolve_overlay_read_path_canonical(&canon_root, upper_dir, rel)
                 else {
                     return;
                 };
-                path
+                (info.path, info.followed_symlink)
             }
-            None => canon_root.join(rel),
+            None => (canon_root.join(rel), false),
         };
-        let Ok(canon_read) = fs::canonicalize(&read_path) else {
-            return;
+        let canon_read = if followed_symlink {
+            let Ok(canon) = fs::canonicalize(&read_path) else {
+                return;
+            };
+            // Enforce containment and the .git metadata boundary on the resolved candidate path
+            // whenever a symlink was followed during resolution.
+            let within_lower = canon
+                .strip_prefix(&canon_root)
+                .is_ok_and(|sub| !path_has_git_segment(sub));
+            let within_upper = canon_upper_root.is_some_and(|upper_root| {
+                canon
+                    .strip_prefix(upper_root)
+                    .is_ok_and(|sub| !path_has_git_segment(sub))
+            });
+            if !within_lower && !within_upper {
+                return;
+            }
+            canon
+        } else {
+            read_path
         };
-        // Enforce containment and the .git metadata boundary on the resolved candidate path
-        // regardless of whether a symlink was followed during resolution.
-        let within_lower = canon_read
-            .strip_prefix(&canon_root)
-            .is_ok_and(|sub| !path_has_git_segment(sub));
-        let within_upper = canon_upper_root.is_some_and(|upper_root| {
-            canon_read
-                .strip_prefix(upper_root)
-                .is_ok_and(|sub| !path_has_git_segment(sub))
-        });
-        if !within_lower && !within_upper {
-            return;
-        }
         if !canon_read.is_file() {
             return;
         }
@@ -2770,40 +2787,58 @@ fn run_grep_with_cancel(
         let _ = searcher.search_path(&matcher, &canon_read, sink);
     };
 
-    if upper_is_file
-        || resolved_overlay_is_file
-        || (!upper_is_dir && !resolved_overlay_is_dir && lower_path.is_file())
-    {
+    let target_is_file = match resolved_overlay.as_ref() {
+        Some(info) => info.path.is_file(),
+        None => lower_path.is_file(),
+    };
+    if target_is_file {
         if glob_allows_file(overrides.as_ref(), &rel_root) {
             search_one(&rel_root, &mut accumulator, &mut searcher);
         }
     } else {
-        let lower_walk_dir = if lower_path.is_dir() {
-            Some(lower_path.as_path())
-        } else if !upper_is_dir
-            && let Some(target) = resolved_overlay_target
-                .as_deref()
-                .filter(|p| p.is_dir())
-            && target
-                .strip_prefix(&canon_root)
-                .is_ok_and(|sub| !path_has_git_segment(sub))
-        {
-            Some(target)
+        // When an overlay symlink resolves to a directory, derive its canonical
+        // repository-relative path so both layers are walked under the same target directory while
+        // keeping `rel_root` as the display prefix.
+        let (walk_rel, opaque_ancestor) = match resolved_overlay.as_ref() {
+            Some(info) if info.followed_symlink && info.path.is_dir() => {
+                let target_rel = canon_upper_for_resolve
+                    .as_deref()
+                    .and_then(|upper_dir| info.path.strip_prefix(upper_dir).ok())
+                    .or_else(|| info.path.strip_prefix(&canon_root).ok());
+                match target_rel {
+                    Some(sub) if !path_has_git_segment(sub) => {
+                        (sub.to_path_buf(), info.opaque_ancestor)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "path {raw_path:?} cannot be searched: resolved symlink escapes repository workspace or enters .git/"
+                        ));
+                    }
+                }
+            }
+            Some(info) => (rel_root.clone(), info.opaque_ancestor),
+            None => (rel_root.clone(), false),
+        };
+        let lower_walk_dir = if !opaque_ancestor {
+            let candidate = canon_root.join(&walk_rel);
+            candidate.is_dir().then_some(candidate)
         } else {
             None
         };
+        let writable_upper_root = overlay
+            .filter(|ov| !ov.read_only)
+            .map(|ov| ov.upper_dir.as_path());
+        let upper_walk_dir = writable_upper_root.and_then(|upper_repo_root| {
+            let candidate = upper_repo_root.join(&walk_rel);
+            candidate.is_dir().then_some((upper_repo_root, candidate))
+        });
         let mut lower_iter = lower_walk_dir
+            .as_deref()
             .map(|dir| build_grep_lower_walker(dir, &rel_root, overrides.clone()).peekable());
-        let mut upper_iter = if upper_is_dir {
-            let upper = writable_upper.unwrap();
-            let upper_repo_root = &overlay.unwrap().upper_dir;
-            Some(
-                build_grep_upper_walker(repo_root, upper_repo_root, upper, &rel_root, overrides)
-                    .peekable(),
-            )
-        } else {
-            None
-        };
+        let mut upper_iter = upper_walk_dir.as_ref().map(|(upper_repo_root, upper)| {
+            build_grep_upper_walker(repo_root, upper_repo_root, upper, &rel_root, overrides)
+                .peekable()
+        });
         if lower_iter.is_none() && upper_iter.is_none() {
             return Err(format!(
                 "path {raw_path:?} does not exist inside the repository workspace"
@@ -4172,6 +4207,93 @@ mod tests {
         assert!(
             res.content.contains("src/alias/lib.rs:1:fn dir_needle() {}"),
             "expected match via overlay symlink to lower directory, got: {}",
+            res.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_explicit_path_on_overlay_symlink_to_merged_dir_finds_both_layers() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src/real")).unwrap();
+        fs::write(repo.path().join("src/real/old.rs"), "fn needle_old() {}\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src/real")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        fs::write(upper_dir.join("src/real/new.rs"), "fn needle_new() {}\n").unwrap();
+        std::os::unix::fs::symlink("real", upper_dir.join("src/alias")).unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let res = exec
+            .grep("needle_", Some("src/alias"), None, None, None)
+            .await;
+        assert!(!res.is_error, "unexpected error: {}", res.content);
+        assert!(
+            res.content.contains("src/alias/old.rs:1:fn needle_old() {}")
+                && res.content.contains("src/alias/new.rs:1:fn needle_new() {}"),
+            "expected matches from both lower and upper layers through symlink, got: {}",
+            res.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_explicit_path_on_overlay_symlink_shadowing_lower_dir_follows_target() {
+        let repo = TempDir::new().unwrap();
+        let ov_root = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join("src/item")).unwrap();
+        fs::create_dir_all(repo.path().join("src/real")).unwrap();
+        fs::write(repo.path().join("src/item/old.rs"), "fn needle_shadowed() {}\n").unwrap();
+        fs::write(repo.path().join("src/real/new.rs"), "fn needle_target() {}\n").unwrap();
+
+        let upper_dir = ov_root.path().join("upper");
+        let work_dir = ov_root.path().join("work");
+        let merged_dir = ov_root.path().join("merged");
+        fs::create_dir_all(upper_dir.join("src")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&merged_dir).unwrap();
+        std::os::unix::fs::symlink("real", upper_dir.join("src/item")).unwrap();
+
+        let mut exec = ToolExecutor::new_overlay(
+            repo.path().to_path_buf(),
+            OverlayMountSpec {
+                lower_dir: repo.path().to_path_buf(),
+                upper_dir,
+                work_dir,
+                merged_dir,
+                read_only: false,
+            },
+            logs.path().to_path_buf(),
+        );
+
+        let res = exec
+            .grep("needle_", Some("src/item"), None, None, None)
+            .await;
+        assert!(!res.is_error, "unexpected error: {}", res.content);
+        assert!(
+            res.content.contains("src/item/new.rs:1:fn needle_target() {}")
+                && !res.content.contains("needle_shadowed"),
+            "expected symlink target matches without shadowed lower directory, got: {}",
             res.content
         );
     }

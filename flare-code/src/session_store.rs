@@ -393,6 +393,7 @@ enum VersionField {
     Absent,
     U64(u64),
     Invalid(String),
+    NonObject,
 }
 
 struct LayoutProbe(VersionField);
@@ -409,6 +410,38 @@ impl<'de> Deserialize<'de> for LayoutProbe {
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a JSON session object")
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(LayoutProbe(VersionField::NonObject))
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(LayoutProbe(VersionField::NonObject))
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(LayoutProbe(VersionField::NonObject))
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(LayoutProbe(VersionField::NonObject))
+            }
+
+            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(LayoutProbe(VersionField::NonObject))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LayoutProbe(VersionField::NonObject))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LayoutProbe(VersionField::NonObject))
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -436,17 +469,12 @@ impl<'de> Deserialize<'de> for LayoutProbe {
 }
 
 fn classify_layout(path: &Path, bytes: &[u8]) -> Result<LayoutKind, StoreError> {
-    let probe: LayoutProbe = match serde_json::from_slice(bytes) {
-        Ok(probe) => probe,
-        Err(err) if err.to_string().contains("expected a JSON session object") => {
-            return Err(StoreError::CorruptSession {
-                path: path.to_path_buf(),
-                reason: "session file root is not a JSON object".into(),
-            });
-        }
-        Err(err) => return Err(StoreError::Json(err)),
-    };
+    let probe: LayoutProbe = serde_json::from_slice(bytes)?;
     match probe.0 {
+        VersionField::NonObject => Err(StoreError::CorruptSession {
+            path: path.to_path_buf(),
+            reason: "session file root is not a JSON object".into(),
+        }),
         VersionField::Absent => Ok(LayoutKind::Legacy),
         VersionField::Invalid(raw) => Ok(LayoutKind::InvalidVersion(raw)),
         VersionField::U64(version_u64) => {
