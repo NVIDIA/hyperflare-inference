@@ -218,8 +218,10 @@ from a mapped host alias into a `cuMemMap` VMM range on a Green Context stream.
 When batching is available, the worker coalesces consecutive eligible H2D
 transfers of the same priority with pairwise disjoint `DEVICE_POOL` destinations
 into one stream-ordered `cuMemcpyBatchAsync_v2` call behind one CUDA event.
-The CUDA wrapper limits batches to 16 MiB and 4096 entries. The channel's
-in-flight limit further restricts each batch to at most 16 commands. Every
+The worker batches up to 16 MiB within the channel's in-flight limit of 16
+commands. Two ready `DEMAND` copies from the same epoch may total up to
+40 MiB. Both signals follow the entire batch, so a batch above 16 MiB
+cannot take a third copy. The worker never waits for a partner. Every
 coalesced command keeps its own completion slot, signal cookie, byte telemetry,
 and fault reporting. Coalescing stops at the first DMA with a different
 priority, an overlapping destination, or a size that would exceed the batch
