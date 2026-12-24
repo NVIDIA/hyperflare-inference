@@ -1481,18 +1481,35 @@ fn resolve_overlay_read_path_canonical(
     canonical_upper: &Path,
     rel: &Path,
 ) -> std::io::Result<ResolvedOverlayRead> {
+    let root_is_opaque = is_overlay_opaque_directory(canonical_upper);
+    resolve_overlay_read_path_canonical_inner(
+        canonical_root,
+        canonical_upper,
+        rel,
+        root_is_opaque,
+        false,
+    )
+}
+
+fn resolve_overlay_read_path_canonical_inner(
+    canonical_root: &Path,
+    canonical_upper: &Path,
+    rel: &Path,
+    root_is_opaque: bool,
+    lower_is_canonical_no_symlinks: bool,
+) -> std::io::Result<ResolvedOverlayRead> {
     let mut queue = VecDeque::new();
     push_rel_components_front(&mut queue, rel)?;
     if queue.is_empty() {
         return Ok(ResolvedOverlayRead {
             path: canonical_upper.to_path_buf(),
             followed_symlink: false,
-            opaque_ancestor: is_overlay_opaque_directory(canonical_upper),
+            opaque_ancestor: root_is_opaque,
         });
     }
 
     let mut current_rel = PathBuf::new();
-    let mut opaque_ancestor = is_overlay_opaque_directory(canonical_upper);
+    let mut opaque_ancestor = root_is_opaque;
     let mut symlink_hops = 0usize;
     let mut followed_symlink = false;
 
@@ -1519,7 +1536,7 @@ fn resolve_overlay_read_path_canonical(
                         resolve_overlay_symlink_target(canonical_upper, &current_rel, &target)?;
                     push_rel_components_front(&mut queue, &resolved_rel)?;
                     current_rel.clear();
-                    opaque_ancestor = is_overlay_opaque_directory(canonical_upper);
+                    opaque_ancestor = root_is_opaque;
                     followed_symlink = true;
                     continue;
                 }
@@ -1565,6 +1582,13 @@ fn resolve_overlay_read_path_canonical(
                         std::io::ErrorKind::PermissionDenied,
                         "refusing to follow overlay symlink into .git/ internals",
                     ));
+                }
+                if !followed_symlink && lower_is_canonical_no_symlinks {
+                    return Ok(ResolvedOverlayRead {
+                        path: canonical_root.join(&full_rel),
+                        followed_symlink: false,
+                        opaque_ancestor: false,
+                    });
                 }
                 let (_, lower_resolved) =
                     resolve_target_path(canonical_root, &full_rel).map_err(|e| {
@@ -2246,13 +2270,18 @@ pub fn strip_ansi(input: &str) -> String {
 
 /// Returns at most `max_chars` leading characters of `text`, marking a clip with `…`.
 fn clip_chars(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
+    let mut indices = text.char_indices();
+    let keep = max_chars.saturating_sub(1);
+    let Some((keep_end, _)) = indices.nth(keep) else {
         return text.to_owned();
+    };
+    if max_chars == 0 || indices.next().is_some() {
+        let mut clipped = String::with_capacity(keep_end + '…'.len_utf8());
+        clipped.push_str(&text[..keep_end]);
+        clipped.push('…');
+        return clipped;
     }
-    let mut clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    clipped.push('…');
-    clipped
+    text.to_owned()
 }
 
 /// Match text of one `grep` result line: the matched line with its terminator and trailing
@@ -2696,12 +2725,19 @@ fn run_grep_with_cancel(
     let upper_for_resolve = canon_upper_root
         .as_deref()
         .or_else(|| active_overlay.map(|ov| ov.upper_dir.as_path()));
+    let root_is_opaque = upper_for_resolve.is_some_and(is_overlay_opaque_directory);
 
     let mut resolved_overlay: Option<ResolvedOverlayRead> = None;
     if !rel_root.as_os_str().is_empty()
         && let Some(upper_dir) = upper_for_resolve
     {
-        match resolve_overlay_read_path_canonical(&canon_root, upper_dir, &rel_root) {
+        match resolve_overlay_read_path_canonical_inner(
+            &canon_root,
+            upper_dir,
+            &rel_root,
+            root_is_opaque,
+            false,
+        ) {
             Ok(resolved_info) => {
                 resolved_overlay = Some(resolved_info);
             }
@@ -2736,6 +2772,7 @@ fn run_grep_with_cancel(
         .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
         .build();
     let search_one = |rel: &Path,
+                      lower_is_canonical_no_symlinks: bool,
                       accumulator: &mut GrepAccumulator,
                       searcher: &mut grep_searcher::Searcher| {
         if accumulator.stop || cancel.is_cancelled() || path_has_git_segment(rel) {
@@ -2745,8 +2782,13 @@ fn run_grep_with_cancel(
         // skipped: one bad entry does not fail the search.
         let (read_path, followed_symlink) = match upper_for_resolve {
             Some(upper_dir) => {
-                let Ok(info) = resolve_overlay_read_path_canonical(&canon_root, upper_dir, rel)
-                else {
+                let Ok(info) = resolve_overlay_read_path_canonical_inner(
+                    &canon_root,
+                    upper_dir,
+                    rel,
+                    root_is_opaque,
+                    lower_is_canonical_no_symlinks,
+                ) else {
                     return;
                 };
                 (info.path, info.followed_symlink)
@@ -2792,7 +2834,7 @@ fn run_grep_with_cancel(
     };
     if target_is_file {
         if glob_allows_file(overrides.as_ref(), &rel_root) {
-            search_one(&rel_root, &mut accumulator, &mut searcher);
+            search_one(&rel_root, false, &mut accumulator, &mut searcher);
         }
     } else {
         if resolved_overlay
@@ -2862,26 +2904,26 @@ fn run_grep_with_cancel(
             if cancel.is_cancelled() {
                 return Err("grep search cancelled".into());
             }
-            let next_rel = match (
+            let (next_rel, from_lower_only) = match (
                 lower_iter.as_mut().and_then(|it| it.peek()),
                 upper_iter.as_mut().and_then(|it| it.peek()),
             ) {
                 (Some(l), Some(u)) => match l.cmp(u) {
-                    std::cmp::Ordering::Less => lower_iter.as_mut().unwrap().next(),
-                    std::cmp::Ordering::Greater => upper_iter.as_mut().unwrap().next(),
+                    std::cmp::Ordering::Less => (lower_iter.as_mut().unwrap().next(), true),
+                    std::cmp::Ordering::Greater => (upper_iter.as_mut().unwrap().next(), false),
                     std::cmp::Ordering::Equal => {
                         let _ = upper_iter.as_mut().unwrap().next();
-                        lower_iter.as_mut().unwrap().next()
+                        (lower_iter.as_mut().unwrap().next(), false)
                     }
                 },
-                (Some(_), None) => lower_iter.as_mut().unwrap().next(),
-                (None, Some(_)) => upper_iter.as_mut().unwrap().next(),
+                (Some(_), None) => (lower_iter.as_mut().unwrap().next(), true),
+                (None, Some(_)) => (upper_iter.as_mut().unwrap().next(), false),
                 (None, None) => break,
             };
             let Some(rel) = next_rel else {
                 break;
             };
-            search_one(&rel, &mut accumulator, &mut searcher);
+            search_one(&rel, from_lower_only, &mut accumulator, &mut searcher);
         }
     }
     if cancel.is_cancelled() {

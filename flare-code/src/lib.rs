@@ -1860,7 +1860,7 @@ impl AgentSession {
                     info.consumed_tokens,
                     self.capabilities.clone(),
                     self.record.model_id.clone(),
-                    self.record.prefix_fingerprint.clone(),
+                    Some(expected_fp),
                 )
             } else {
                 let latest_caps = self

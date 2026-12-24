@@ -9798,3 +9798,125 @@ async fn rewind_persists_before_worktree_restore_and_repersists_on_git_error() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn rewind_fast_path_persists_checkpoint_matched_fingerprint() {
+    struct MockSvc;
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 1000,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info("cont-init", "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc).await;
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    let expected_fp = AgentSession::prefix_fingerprint(&session.config, &session.capabilities);
+    let stale_fp = "stale-fingerprint-from-prior-agents-md".to_owned();
+    assert_ne!(expected_fp, stale_fp);
+
+    let make_msg = |text: &str| StoredMessage {
+        role: "user".into(),
+        text: text.into(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+        image_urls: Vec::new(),
+    };
+    session.record.transcript_fallback = vec![make_msg("turn-1"), make_msg("turn-2")];
+    session.record.prefix_fingerprint = Some(stale_fp);
+    session.record.checkpoints = vec![TurnCheckpoint {
+        turn_index: 1,
+        continuation_id: "cont-cp-1".into(),
+        transcript_len: 1,
+        git_tree_oid: None,
+        summary: "turn-1".into(),
+        created_unix_ms: 1,
+        prefix_fingerprint: Some(expected_fp.clone()),
+    }];
+    let (_, rev) = session
+        .store
+        .save_session_with_revision(&session.record)
+        .unwrap();
+    session.persisted_revision = Some(rev);
+
+    session.rewind(Some(1)).await.unwrap();
+    assert_eq!(session.record.continuation_id, "cont-cp-1");
+    assert_eq!(
+        session.record.prefix_fingerprint.as_deref(),
+        Some(expected_fp.as_str())
+    );
+    let reloaded = session
+        .store
+        .load_session(&session.record.session_id)
+        .unwrap();
+    assert_eq!(
+        reloaded.prefix_fingerprint.as_deref(),
+        Some(expected_fp.as_str())
+    );
+
+    server_task.abort();
+}

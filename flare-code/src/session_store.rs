@@ -703,6 +703,8 @@ impl SessionStore {
 
     /// Writes the whole transcript log of `record` to a distinct generation filename through a
     /// temporary file and rename, leaving any previous generation intact until the manifest commits.
+    /// Deliberately omits `sync_all` (unlike `tools.rs::atomic_write_file`) because the store
+    /// targets interactive process-crash recovery rather than power-loss durability.
     fn write_generation_log(
         &self,
         session_id: &str,
