@@ -2270,12 +2270,15 @@ pub fn strip_ansi(input: &str) -> String {
 
 /// Returns at most `max_chars` leading characters of `text`, marking a clip with `…`.
 fn clip_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut indices = text.char_indices();
-    let keep = max_chars.saturating_sub(1);
+    let keep = max_chars - 1;
     let Some((keep_end, _)) = indices.nth(keep) else {
         return text.to_owned();
     };
-    if max_chars == 0 || indices.next().is_some() {
+    if indices.next().is_some() {
         let mut clipped = String::with_capacity(keep_end + '…'.len_utf8());
         clipped.push_str(&text[..keep_end]);
         clipped.push('…');
@@ -3591,6 +3594,16 @@ mod tests {
         assert!(!regex.is_error, "{}", regex.content);
         assert!(regex.content.contains("src/alpha.rs:2:fn alpha() {}"));
         assert!(regex.content.contains("src/beta.rs:1:fn beta() {}"));
+    }
+
+    #[test]
+    fn clip_chars_handles_zero_and_boundary_lengths() {
+        assert_eq!(clip_chars("", 0), "");
+        assert_eq!(clip_chars("abc", 0), "");
+        assert_eq!(clip_chars("abc", 1), "…");
+        assert_eq!(clip_chars("a", 1), "a");
+        assert_eq!(clip_chars("abc", 3), "abc");
+        assert_eq!(clip_chars("abcd", 3), "ab…");
     }
 
     #[tokio::test]

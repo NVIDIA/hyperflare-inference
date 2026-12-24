@@ -345,7 +345,11 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   row sits outside the lane's row budget and is never elided; while thinking is
   expanded with Ctrl-T, the newest three wrapped rows of that worker's
   reasoning follow it in the run-log scrollback style, and leaving the phase
-  drops both. When settled, each lane collapses to its four newest compact tool
+  drops both. On `exec --json` streams, the same reasoning feed emits additive
+  `{"type":"worker_reasoning","fork_id":...,"worker_index":...,"tail":...}`
+  NDJSON records, each carrying at most `512` trailing characters at most once
+  every `100 ms` per reasoning worker alongside `worker_thinking` phase
+  transitions. When settled, each lane collapses to its four newest compact tool
   rows plus any older failed row and a single `… N earlier tool call(s)` marker.
   Recorded worker rows stay intact, so the bounds apply to rendering only. The
   TUI streams nested live worker tool cards (`Read`, inline colored `Edit`
