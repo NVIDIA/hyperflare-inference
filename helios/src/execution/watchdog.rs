@@ -15,7 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Error, ExecutionError, Result};
+use super::{ExecutionManifest, GraphKind};
+use crate::{Error, ExecutionError, Result, engram};
 
 pub(super) const WATCHDOG_GRACE: Duration = Duration::from_secs(30);
 pub(super) const WATCHDOG_POLL: Duration = Duration::from_secs(1);
@@ -46,8 +47,87 @@ pub(super) enum WedgeReason {
     },
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum RenewOutcome {
+    Renewed,
+    Expired,
+    Ineligible,
+}
+
+/// Queue time counts toward wall time, but only the head consumes its stall and total budgets.
+pub(super) struct GraphDeadline {
+    pub(super) dispatched: Instant,
+    active_since: Instant,
+    last_progress: Duration,
+    reads: Option<u64>,
+}
+
+impl GraphDeadline {
+    pub(super) fn new(dispatched: Instant) -> Self {
+        Self { dispatched, active_since: dispatched, last_progress: Duration::ZERO, reads: None }
+    }
+
+    pub(super) fn promote(&mut self, now: Instant, watchdog: &WatchdogState) {
+        self.active_since = self.active_since.max(now);
+        self.last_progress = Duration::ZERO;
+        if self.reads.is_some() {
+            self.reads = Some(watchdog.disk_progress());
+        }
+    }
+
+    /// Snapshot before submission, not during preparation or on the first poll.
+    pub(super) fn arm(&mut self, kind: GraphKind, watchdog: &WatchdogState) {
+        self.reads = engram::consumes(kind).then(|| watchdog.disk_progress());
+    }
+
+    pub(super) fn stalled(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.active_since).saturating_sub(self.last_progress)
+    }
+
+    pub(super) fn expired(&self, now: Instant, timeout: Duration) -> bool {
+        now.saturating_duration_since(self.active_since) >= timeout.saturating_mul(5)
+            || self.stalled(now) >= timeout
+    }
+
+    pub(super) fn observe_disk(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+        watchdog: &WatchdogState,
+    ) -> bool {
+        let Some(previous) = self.reads else { return false };
+        let reads = watchdog.disk_progress();
+        if reads <= previous || self.renew(now, timeout, watchdog) != RenewOutcome::Renewed {
+            return false;
+        }
+        self.reads = Some(reads);
+        true
+    }
+
+    /// Only a fresh local completion or a validated rank report may renew a live frame.
+    pub(super) fn renew(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+        watchdog: &WatchdogState,
+    ) -> RenewOutcome {
+        if self.reads.is_none() {
+            return RenewOutcome::Ineligible;
+        }
+        if self.expired(now, timeout) {
+            return RenewOutcome::Expired;
+        }
+        self.last_progress = self.last_progress.max(now.saturating_duration_since(self.active_since));
+        watchdog.record_progress();
+        RenewOutcome::Renewed
+    }
+}
+
 /// Lock-free heartbeat state observed by [`RankWedgeWatchdog`].
 pub(super) struct WatchdogState {
+    engram: Vec<Arc<engram::Stats>>,
+    #[cfg(test)]
+    pub(super) graph_clock: std::sync::OnceLock<Arc<Mutex<Instant>>>,
     pub(super) activity: CacheAligned<AtomicU64>,
     busy: CacheAligned<AtomicBool>,
     closing: CacheAligned<AtomicBool>,
@@ -57,8 +137,16 @@ pub(super) struct WatchdogState {
 }
 
 impl WatchdogState {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::for_ranks([])
+    }
+
+    pub(super) fn for_ranks<'a>(ranks: impl IntoIterator<Item = &'a ExecutionManifest>) -> Self {
         Self {
+            engram: engram::local_stats(ranks),
+            #[cfg(test)]
+            graph_clock: std::sync::OnceLock::new(),
             activity: CacheAligned(AtomicU64::new(0)),
             busy: CacheAligned(AtomicBool::new(false)),
             closing: CacheAligned(AtomicBool::new(false)),
@@ -66,6 +154,18 @@ impl WatchdogState {
             wake_lock: Mutex::new(()),
             wake: Condvar::new(),
         }
+    }
+
+    pub(super) fn graph_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = self.graph_clock.get() {
+            return *clock.lock().unwrap();
+        }
+        Instant::now()
+    }
+
+    fn disk_progress(&self) -> u64 {
+        self.engram.iter().fold(0u64, |sum, stats| sum.saturating_add(stats.disk_progress()))
     }
 
     pub(super) fn wake(&self) {
@@ -249,5 +349,81 @@ impl Drop for RankWedgeWatchdog {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engram::{Binding, Index, Shared};
+
+    #[test]
+    fn promotion_starts_fresh_stall_and_ceiling_windows_without_replaying_reads() {
+        let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
+        let stats = shared.stats();
+        let mut manifest = crate::execution::tests::manifest();
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        let watchdog = WatchdogState::for_ranks([&manifest]);
+        let timeout = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut tail = GraphDeadline::new(start);
+        tail.arm(GraphKind::Prefill, &watchdog);
+        stats.record_disk_progress(1);
+        assert!(tail.observe_disk(start + timeout / 2, timeout, &watchdog));
+        stats.record_disk_progress(1);
+        let head = start + timeout * 3;
+        tail.promote(head, &watchdog);
+        assert_eq!(tail.dispatched, start);
+        assert_eq!(tail.stalled(head + timeout / 2), timeout / 2);
+        assert!(!tail.observe_disk(head + timeout / 2, timeout, &watchdog));
+        assert!(tail.expired(head + timeout, timeout));
+        for tick in 1..10 {
+            stats.record_disk_progress(1);
+            assert!(tail.observe_disk(head + timeout * tick / 2, timeout, &watchdog));
+        }
+        assert!(!tail.expired(head + timeout * 5 - Duration::from_millis(1), timeout));
+        assert!(tail.expired(head + timeout * 5, timeout));
+    }
+
+    #[test]
+    fn only_fresh_disk_completions_renew_a_live_graph() {
+        let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
+        let stats = shared.stats();
+        let mut manifest = crate::execution::tests::manifest();
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        let watchdog = WatchdogState::for_ranks([&manifest]);
+        let activity = || watchdog.activity.0.load(Ordering::Acquire);
+        let start = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut deadline = GraphDeadline::new(start);
+        stats.record_disk_progress(50);
+        assert!(!deadline.observe_disk(at(1), timeout, &watchdog));
+        deadline.arm(GraphKind::Prefill, &watchdog);
+        assert!(!deadline.observe_disk(at(2), timeout, &watchdog));
+        assert_eq!(activity(), 0);
+        stats.record_disk_progress(1);
+        assert!(deadline.observe_disk(at(90), timeout, &watchdog));
+        assert_eq!(activity(), 1);
+        assert!(!deadline.observe_disk(at(180), timeout, &watchdog));
+        assert!(!deadline.expired(at(189), timeout));
+        assert!(deadline.expired(at(190), timeout));
+        stats.record_disk_progress(1);
+        assert!(!deadline.observe_disk(at(191), timeout, &watchdog));
+        assert_eq!(activity(), 1);
+
+        let mut continuous = GraphDeadline::new(start);
+        continuous.arm(GraphKind::Decode, &watchdog);
+        for tick in 1..10 {
+            stats.record_disk_progress(1);
+            assert!(continuous.observe_disk(at(50 * tick), timeout, &watchdog));
+        }
+        let before = activity();
+        assert!(!continuous.expired(at(499), timeout));
+        assert!(continuous.expired(at(500), timeout));
+        stats.record_disk_progress(1);
+        assert!(!continuous.observe_disk(at(500), timeout, &watchdog));
+        assert_eq!(continuous.renew(at(501), timeout, &watchdog), RenewOutcome::Expired);
+        assert_eq!(activity(), before);
     }
 }

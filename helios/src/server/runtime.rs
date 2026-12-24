@@ -1588,24 +1588,11 @@ fn collect_engram_stats(
     manifest: &ExecutionManifest,
     peers: Option<&crate::execution::RankPeers>,
 ) -> Vec<Arc<crate::engram::Stats>> {
-    let mut stats: Vec<Arc<crate::engram::Stats>> = Vec::new();
-    let mut push_unique = |binding: &crate::engram::Binding| {
-        let store = binding.shared.stats();
-        if !stats.iter().any(|existing| Arc::ptr_eq(existing, &store)) {
-            stats.push(store);
-        }
+    let local = match peers {
+        Some(crate::execution::RankPeers::Threads(ranks)) => ranks.as_slice(),
+        _ => &[],
     };
-    if let Some(binding) = &manifest.engram {
-        push_unique(binding);
-    }
-    if let Some(crate::execution::RankPeers::Threads(peer_manifests)) = peers {
-        for peer in peer_manifests {
-            if let Some(binding) = &peer.engram {
-                push_unique(binding);
-            }
-        }
-    }
-    stats
+    crate::engram::local_stats(std::iter::once(manifest).chain(local))
 }
 
 fn collect_async_transfer_health(

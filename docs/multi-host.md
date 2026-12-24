@@ -29,7 +29,17 @@ readiness, and graph replay begins only after every rank is ready. Each peer's `
 digest)` entry (40 bytes per binding, preceded by an 8-byte count word) so rank zero can
 verify cross-rank output agreement without shipping raw payloads over the control socket; the
 records and digest trailer of one frame must fit the 64 MiB packet. Ranks must match the
-rank-control protocol version (`15`); packet-framing changes do not require core re-export. When idle (no
+rank-control protocol version (`16`); packet-framing changes do not require core re-export.
+
+Each frame's completion deadline starts when it reaches the head of the queue.
+For graphs that consume Engram (`Prefill`, including `TerminalPrefill` and
+`ScoredPrefill`, `Decode`, `Mixed`, and `Speculative`), successful Engram disk reads
+renew the 120-second stall limit, up to 600 seconds at the head of the queue.
+Other graph kinds have a fixed 120-second limit. Ranks coalesce reads into `DISK_PROGRESS` (`25`)
+reports carrying the fence, graph index, and increasing report sequence. Rank zero
+relays progress to other waiting ranks. Reports do not acknowledge graph completion.
+
+When idle (no
 outstanding frames or KV migrations on any rank), rank zero coordinates GPU VMM sleep and
 wake over `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing
 local and peer CUDA streams before any rank unmaps physical VMM backing and re-creating
@@ -39,8 +49,8 @@ the cross-host `WAKE`/`WOKEN` remap and channel-start barrier with barrier-synch
 per-graph `TUNE` (`11`) / `TUNED` (`12`) replay (concurrent across ranks per graph,
 sequential across graphs), polling collective and async-transfer health before marking the
 runtime awake. Rank zero also coordinates non-blocking two-tier KV page
-migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV` (`19`) while graph frames execute—each
-rank copies on its dedicated lowest-priority `KvMigrationWorker` stream—and between-frame
+migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV` (`19`) while graph frames execute (each
+rank copies on its dedicated lowest-priority `KvMigrationWorker` stream) and between-frame
 RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10, 11, and 14) over
 `PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and `RESUMED_ROCE` (`23`)
 once outstanding frames and KV migrations drain.
@@ -309,7 +319,7 @@ mutually exclusive, and ranks reject shape mismatches before route planning:
   with `--roce-proxy`) so Orbit agents fail fast against pre-hairpin executables.
 - **Host CPU proxy relay (`--roce-ring --roce-proxy` / `--roce-chain --roce-proxy`,
   `Shape::Ring` / `Shape::Chain`, `2..=16` ranks):** Connects neighboring queue pairs only
-  (even on a switch) and forwards non-neighbor transfers on host CPUs—following the shorter
+  (even on a switch) and forwards non-neighbor transfers on host CPUs, following the shorter
   cycle path in ring mode (equal-length ties toward increasing rank modulo `N`; two ranks
   have one neighbor, three or more have two) or along the single chain path (end ranks relay
   nothing). Bulk TCP core distribution (`flare-cli/src/fabric.rs`) retains neighbor-relayed
@@ -331,13 +341,13 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
 - **Pacing and rank cap:** `plan_shape_routes` caps hardware hairpin at `2..=4` ranks
   (`5..=16` requires `--roce-proxy`). Startup marks non-neighbor peers lacking direct/switched
   end-to-end rails via `roce_set_hairpin_peers` (`hairpin_transit[peer] == true`; switched
-  end-to-end peers stay unpaced). Inline start-of-op credits (4-byte on ABIs 9–14, 8-byte on
+  end-to-end peers stay unpaced). Inline start-of-op credits (4-byte on ABIs 9-14, 8-byte on
   ABI 15) and small `KIND_ONESHOT` writes whose aggregate per-egress-HCA multi-hop footprint
   stays within the `128 KiB` budget run unpaced. Over-budget `KIND_ONESHOT` (`post_op`),
   pipelined (`run_pipe_op`), and variable-length (`run_varlen_op`) collectives post unpaced
   peers first, then interleave hairpin-transit writes across rails in `<= 64 KiB` signaled
   segments capped at `128 KiB` in flight per egress HCA across all multi-hop peers and lanes
-  (with an inline `seq` flag on each rail's final segment: 4 bytes on ABIs 9–14, 8 bytes on
+  (with an inline `seq` flag on each rail's final segment: 4 bytes on ABIs 9-14, 8 bytes on
   ABI 15), targeting intermediate ConnectX-7 hairpin RQ occupancy below the `512 KiB` hairpin RQ
   SRAM budget on `mode legacy` with Global Pause (see Qualification below for hardware
   coverage of over-budget `KIND_ONESHOT` and multi-peer per-HCA pacing).
@@ -415,7 +425,7 @@ Helios enforces three runtime safety boundaries around the proxy:
    ring buffer with `IBV_ACCESS_LOCAL_WRITE` only (discarding their `rkey`s) and grants
    `IBV_ACCESS_REMOTE_WRITE` only on disjoint sub-ranges covering receive/flag slots,
    control-page credits, optional pipelined/variable-length receive tail, and the ring
-   inbox+ack prefix (3–4 region MRs and 2 ring MRs per HCA), excluding send buffers, the
+   inbox+ack prefix (3-4 region MRs and 2 ring MRs per HCA), excluding send buffers, the
    control-page header, `pipe_send`, and outgoing ring descriptors from remote writes.
 2. **Running and post-frame health and poisoning:** Polls CPU proxy liveness while a frame
    is in flight so proxy failure poisons the executor immediately without waiting for GPU kernel
@@ -439,7 +449,7 @@ prevent sequence exhaustion during long-running serving, Helios triggers an auto
 coordinated between-frame rollover once rank zero's control sequence reaches `2^30`
 (`1,073,741,824`, leaving over one billion collectives of headroom):
 
-- Rank zero stops submitting additional frames until the 1–2 in-flight frames complete.
+- Rank zero stops submitting additional frames until the 1-2 in-flight frames complete.
 - Once all ranks are idle, rank zero broadcasts `PAUSE_ROCE` (`20`); every rank synchronizes its
   model CUDA stream, stops its RoCE proxy thread, posts 0-byte signaled flushes for any
   unsignaled batched two-step ring writes, drains all RDMA completions and CPU ring relay

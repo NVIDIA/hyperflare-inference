@@ -470,7 +470,9 @@ fn spawn_coordinator(
         local.manifest.input_frame_bytes.max(64),
         16,
     ));
-    let watchdog_state = Arc::new(WatchdogState::new());
+    let watchdog_state = Arc::new(WatchdogState::for_ranks(
+        std::iter::once(&local.manifest).chain(peer_engines.iter().map(|peer| &peer.manifest)),
+    ));
     let mut peers = Vec::with_capacity(peer_engines.len());
     for (index, engine) in peer_engines.into_iter().enumerate() {
         let (sender, commands) = mpsc::channel();
@@ -538,6 +540,138 @@ fn assert_err_contains<T: std::fmt::Debug>(result: Result<T>, needle: &str) {
         err.to_string().contains(needle),
         "expected error containing {needle:?}, got: {err}"
     );
+}
+
+fn disk_ranks(
+    partitioned: bool,
+    timeout: Duration,
+) -> (ThreadedCoordinator<FakeRankEngine>, [Arc<crate::engram::Stats>; 2], Arc<AtomicU64>) {
+    use crate::engram::{Binding, Index, Shared};
+
+    let release = Arc::new(AtomicU64::new(0));
+    let barrier = Arc::new(TimedBarrier::new(2));
+    let group = || Shared::layout_fixture(Index { tables: vec![] }, if partitioned { 1 } else { 2 });
+    let root = group();
+    let other = if partitioned { group() } else { root.clone() };
+    let stats = [root.stats(), other.stats()];
+    let rank = |shared, rank| {
+        let mut manifest = test_manifest();
+        let mut init = manifest.graphs[0].clone();
+        init.kind = GraphKind::Init;
+        init.name = "init".into();
+        manifest.graphs.push(init);
+        manifest.engram = Some(Binding { shared, rank, events: vec![] });
+        let (mut engine, _) = FakeRankEngine::new(manifest, release.clone());
+        let barrier = barrier.clone();
+        engine.on_submit = Some(Box::new(move |_, fence, _, _| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(Some(fence))
+        }));
+        engine
+    };
+    let local = rank(root, 0);
+    let peer = rank(other, usize::from(!partitioned));
+    let mut coord = spawn_coordinator(local, vec![peer], timeout);
+    coord.watchdog_state.graph_clock.set(Arc::new(Mutex::new(Instant::now()))).unwrap();
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    (coord, stats, release)
+}
+
+fn advance_disk(
+    coord: &mut ThreadedCoordinator<FakeRankEngine>,
+    reader: &crate::engram::Stats,
+    step: Duration,
+) {
+    let watchdog = coord.watchdog_state.clone();
+    let before = watchdog.activity.0.load(Ordering::Acquire);
+    *watchdog.graph_clock.get().unwrap().lock().unwrap() += step;
+    reader.record_disk_progress(1);
+    let limit = Instant::now() + TEST_TIMEOUT;
+    // Both observers must consume this sample before advancing the clock again.
+    while watchdog.activity.0.load(Ordering::Acquire) < before + 2 {
+        assert!(coord.poll().unwrap().is_none());
+        assert!(Instant::now() < limit, "rank missed a disk completion");
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn threaded_disk_progress_reaches_every_rank_for_shared_and_partitioned_readers() {
+    let timeout = Duration::from_millis(200);
+    for (partitioned, source) in [(false, 0), (true, 0), (true, 1)] {
+        let (mut coord, stats, release) = disk_ranks(partitioned, timeout);
+        for _ in 0..6 {
+            advance_disk(&mut coord, &stats[source], timeout / 4);
+        }
+        if partitioned {
+            assert_eq!(stats[1 - source].disk_progress(), 0);
+        }
+        release.store(1, Ordering::Release);
+        let completion = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+        assert_eq!(completion.fence, Fence(1));
+        assert!(completion.timing.wall_ns >= timeout.as_nanos() as u64);
+        let shutdown = coord.close();
+        assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+    }
+}
+
+#[test]
+fn threaded_disk_progress_keeps_a_queued_init_alive_until_promotion() {
+    let timeout = Duration::from_millis(200);
+    let (mut coord, stats, release) = disk_ranks(true, timeout);
+    let init = coord.local.manifest.graphs.len() - 1;
+    assert_eq!(coord.submit_step(init, &[], false, true).unwrap(), Some(Fence(2)));
+    for _ in 0..6 {
+        advance_disk(&mut coord, &stats[1], timeout / 4);
+    }
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    *coord.watchdog_state.graph_clock.get().unwrap().lock().unwrap() += timeout / 2;
+    assert!(coord.poll().unwrap().is_none());
+    release.store(2, Ordering::Release);
+    let tail = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+    assert_eq!(tail.fence, Fence(2));
+    assert_eq!(tail.timing.wall_ns, (timeout * 2).as_nanos() as u64);
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn threaded_disk_stall_expires_without_further_completions() {
+    let (mut coord, stats, release) = disk_ranks(true, TEST_TIMEOUT);
+    coord.timeout = Duration::from_millis(100);
+    advance_disk(&mut coord, &stats[1], Duration::from_millis(25));
+    let clock = coord.watchdog_state.graph_clock.get().unwrap().clone();
+    *clock.lock().unwrap() += Duration::from_millis(99);
+    assert!(coord.poll().unwrap().is_none());
+    *clock.lock().unwrap() += Duration::from_millis(1);
+    assert_err_contains(coord.poll(), "graph completion deadline expired");
+    assert!(coord.poison.is_some());
+    release.store(1, Ordering::Release);
+    assert!(!coord.close().drained);
+}
+
+#[test]
+fn continuous_disk_reads_cannot_extend_either_threaded_dispatch_ceiling() {
+    let timeout = Duration::from_millis(150);
+    for peer_expires in [false, true] {
+        let peer_timeout = if peer_expires { timeout } else { TEST_TIMEOUT };
+        let (mut coord, stats, release) = disk_ranks(true, peer_timeout);
+        coord.timeout = if peer_expires { TEST_TIMEOUT } else { timeout };
+        for _ in 1..20 {
+            advance_disk(&mut coord, &stats[0], timeout / 4);
+        }
+        *coord.watchdog_state.graph_clock.get().unwrap().lock().unwrap() += timeout / 4;
+        let error = poll_until(&mut coord, TEST_TIMEOUT).unwrap_err().to_string();
+        let expected = if peer_expires {
+            "rank graph completion deadline expired"
+        } else {
+            "tensor-parallel graph completion deadline expired"
+        };
+        assert!(error.contains(expected), "{error}");
+        assert!(coord.poison.is_some());
+        release.store(1, Ordering::Release);
+        assert!(!coord.close().drained);
+    }
 }
 
 #[test]
@@ -1058,11 +1192,8 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
         assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
         coord.timeout = Duration::from_millis(20);
-        if let Some(past) = Instant::now().checked_sub(Duration::from_millis(50)) {
-            coord.pending[0].dispatched = past;
-        } else {
-            thread::sleep(Duration::from_millis(30));
-        }
+        let now = coord.pending[0].deadline.dispatched + Duration::from_millis(50);
+        coord.watchdog_state.graph_clock.set(Arc::new(Mutex::new(now))).unwrap();
         let err = coord
             .poll()
             .expect_err("expected completion deadline error");

@@ -170,17 +170,20 @@ impl Lane {
                     let read = &batch[index];
                     match result {
                         Ok(count) if count >= read.required => {
-                            for fragment in &fragments[read.fragments.clone()] {
-                                // SAFETY: This lane exclusively owns each fragment;
-                                // read_all waits until copying ends before slot reuse.
-                                unsafe {
-                                    output.copy(
-                                        fragment,
-                                        self.staging
-                                            .at(slot)
-                                            .add((fragment.source - read.offset) as usize),
-                                    );
+                            if failure.is_none() {
+                                for fragment in &fragments[read.fragments.clone()] {
+                                    // SAFETY: This lane exclusively owns each fragment;
+                                    // read_all waits until copying ends before slot reuse.
+                                    unsafe {
+                                        output.copy(
+                                            fragment,
+                                            self.staging
+                                                .at(slot)
+                                                .add((fragment.source - read.offset) as usize),
+                                        );
+                                    }
                                 }
+                                stats.record_disk_progress(1);
                             }
                         }
                         result => {
@@ -292,6 +295,7 @@ mod tests {
                     check(&mut reader, &ids[..count]);
                 }
                 let count = stats.disk_reads.load(Ordering::Relaxed);
+                assert_eq!(stats.disk_progress(), count);
                 if let Some(expected) = baseline_reads {
                     assert_eq!(count, expected);
                 } else {
@@ -305,6 +309,7 @@ mod tests {
                     .unwrap();
                 let mut output = vec![0; ids.len() * (width + scale)];
                 assert!(reader.gather(&planes, &ids, &mut output).is_err());
+                assert_eq!(stats.disk_progress(), count);
                 std::fs::write(&path, &bytes).unwrap();
                 check(&mut reader, &ids);
                 check(&mut reader, &[rows as i64 - 1, -1, 0, rows as i64 - 1]);

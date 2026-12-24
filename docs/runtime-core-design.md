@@ -839,7 +839,7 @@ permitted by the core's memory layout, joining rank threads at each barrier and
 before relocations, async-transfer setup, or graph execution) within the
 process-wide `16–128 MiB` device pinned staging cap
 (`min(128 MiB, max(16 MiB, MemAvailable / 200))` divided across ranks), and a
-120-second collective deadline. See
+120-second graph stall limit with a 600-second ceiling during Engram disk reads. See
 [tensor-parallel ranks in one process](same-process-tp.md) for peer-access
 grants, `cuMemSetAccess` diagnostics, coordination, and failure/shutdown rules.
 

@@ -1473,6 +1473,7 @@ impl UnixLane {
                     return Err(reason.into());
                 }
             }
+            let mut completed = 0;
             for entry in self.ring.completion() {
                 self.in_flight -= 1;
                 let slot = entry.user_data() as usize;
@@ -1486,6 +1487,7 @@ impl UnixLane {
                         )
                     });
                 } else if failure.is_none() {
+                    completed += 1;
                     for fragment in &fragments[read.fragments.clone()] {
                         // SAFETY: This lane exclusively owns each fragment; the
                         // staging slot stays untouched until returned to `free_slots`.
@@ -1501,6 +1503,7 @@ impl UnixLane {
                 }
                 self.free_slots.push(slot as u16);
             }
+            stats.record_disk_progress(completed);
             timing.complete += after_wait.elapsed().as_nanos() as u64;
         }
         // Flush once per lane to avoid cross-worker atomic contention while keeping
@@ -4914,7 +4917,9 @@ mod tests {
         assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 3);
         let reads = stats.disk_reads.load(Ordering::Relaxed);
         assert!(reads > 0);
+        assert_eq!(stats.disk_progress(), reads);
         check(&mut reader, &planes, &bytes, &[17, 9, -1, 2, 17]);
+        assert_eq!(stats.disk_progress(), reads);
         assert_eq!(stats.hits.load(Ordering::Relaxed), 3);
         assert_eq!(stats.disk_reads.load(Ordering::Relaxed), reads);
         assert!(reader.gather(&planes, &[128], &mut [0; 90]).is_err());
@@ -4928,6 +4933,7 @@ mod tests {
             .unwrap();
         check(&mut reader, &planes, &bytes, &[9, 2]);
         assert!(reader.gather(&planes, &[20], &mut [0; 90]).is_err());
+        assert_eq!(stats.disk_progress(), reads, "EOF is not read progress");
         assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 3);
         std::fs::write(&path, &bytes).unwrap();
         check(&mut reader, &planes, &bytes, &[20]);
@@ -4970,19 +4976,23 @@ mod tests {
             }
         }
         for (resident, cache_bytes) in [(false, 0), (true, 0), (false, 3 << 20)] {
+            let stats = Arc::new(Stats::default());
             let mut reader = Reader::open(
                 &path,
                 &planes,
                 resident,
                 cache_bytes,
                 ids.len(),
-                Arc::default(),
+                stats.clone(),
             )
             .unwrap();
+            assert_eq!(stats.disk_progress(), 0);
             for _ in 0..3 {
                 let mut actual = vec![0xA5; expected.len()];
                 reader.gather(&planes, &ids, &mut actual).unwrap();
                 assert_eq!(actual, expected);
+                assert_eq!(stats.disk_progress(), stats.disk_reads.load(Ordering::Relaxed));
+                assert_eq!(stats.disk_progress() == 0, resident);
             }
             assert!(
                 reader
@@ -5203,6 +5213,7 @@ mod tests {
             reader.gather(&planes, &ids, &mut actual).unwrap();
             assert_eq!(actual, expected, "worker count {workers} corrupted rows");
             assert!(stats.disk_reads.load(Ordering::Relaxed) > DEPTH as u64);
+            assert_eq!(stats.disk_progress(), stats.disk_reads.load(Ordering::Relaxed));
         }
         assert!(Reader::from_files(&files, &planes, false, 0, ids.len(), Arc::default(), 3, false).is_err());
         let mut reader =
@@ -5284,6 +5295,16 @@ mod tests {
         assert_eq!(lane.in_flight, 0);
         assert_eq!(lane.free_slots.len(), 8);
         assert!(lane.broken.is_none());
+
+        // With one slot, the first batch must publish before a copy fault in the
+        // second batch prevents the lane from flushing its submission totals.
+        let partial = Stats::default();
+        let short = UnixOutput { len: BLOCK, ..output };
+        assert!(UnixLane::new(1, &files).unwrap()
+            .gather(&reads[..2], &fragments, short, &partial).is_err());
+        assert_eq!(partial.disk_progress(), 1);
+        assert_eq!(partial.disk_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(partial.disk_bytes.load(Ordering::Relaxed), 0);
 
         // Trigger a panic inside `output.copy` on the first completion while the
         // remaining 7 slots of the depth-8 window are still in flight in the kernel.
