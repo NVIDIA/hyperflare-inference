@@ -2308,6 +2308,8 @@ impl ActionCosts {
         let bin = spec_bin.min(1);
         self.entry(key).is_some_and(|estimate| {
             key.kind == GraphKind::Speculative
+                && estimate.spec_bin_nanos[bin] != 0
+                && !estimate.spec_bin_seeded[bin]
                 && estimate.spec_bin_state[bin] == ObservationState::StaleSingleSample
                 && self.now_ns.saturating_sub(estimate.spec_bin_observed_at_ns[bin]) < self.ttl_ns
         })

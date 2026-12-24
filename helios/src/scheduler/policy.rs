@@ -4163,6 +4163,7 @@ impl RequestScheduler {
                             && Some(bin) == ordinary_spec_bin)
                             || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
                             || self.costs.is_fresh_for_spec_bin(target, bin)
+                            // `idx >= ordinary_count` is `prune_padding`'s padding-dominated tail.
                             || (idx >= ordinary_count
                                 && self.costs.is_stale_single_sample_for_spec_bin(target, bin))
                         {

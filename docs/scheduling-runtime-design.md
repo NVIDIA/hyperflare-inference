@@ -403,7 +403,10 @@ sample, the same draft depth and width, equal packed capacity per row
 duration per row (`T_large * B_small > T_small * B_large`). Marking this sample
 `StaleSingleSample` preserves its duration and observation time. An ordinary
 replay or a funded refresh can replace it; a smaller batch supplies no price
-for a larger one.
+for a larger one. For any fresh-window `StaleSingleSample` speculative entry,
+funded refresh skips padding-dominated candidates (candidates placed past
+`prune_padding`'s partition boundary `ordinary_count`), deferring the funded
+retry until the active cohort fills past smaller matching batches.
 
 Cold pure-prefill discovery (no active age-priced stream) restricts unmeasured
 graphs to natural fit: the smallest catalog capacity achieving max single-step
