@@ -5,6 +5,7 @@
 """Rank zero admits each peer rank once, from its own host, running rank zero's sources."""
 
 import atexit
+import contextlib
 import os
 import shutil
 import tempfile
@@ -27,6 +28,43 @@ def _write_token(path: Path, secret: bytes) -> Path:
     path.write_bytes(secret)
     os.chmod(path, 0o600)
     return path
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_peer_payload_files_have_independent_lifetimes(tmp_path, failure):
+    from flare_heliopause import NativeExportStage
+
+    staging, cache = tmp_path / "graphs", tmp_path / "weights"
+    stage = NativeExportStage(None, staging, cache)
+    try:
+        graph = Path(stage.path) / "module.cubin"
+        graph.write_bytes(b"compiled")
+        assert graph.parent.parent == staging
+        with host_ranks._peer_payload_cache(stage, cached=False, core_cache=cache, export_staging=staging) as raw:
+            assert raw is None
+        with host_ranks._peer_payload_cache(stage, cached=True, core_cache=cache, export_staging=staging) as left:
+            assert left.parent == cache and (left.stat().st_mode & 0o077) == 0
+            (left / "payload").write_bytes(b"one")
+            try:
+                disconnect = contextlib.ExitStack()
+                with host_ranks._peer_payload_cache(stage, cached=True, core_cache=cache, export_staging=staging,
+                                                    disconnect=disconnect) as right:
+                    assert right != left
+                    (right / "payload").write_bytes(b"two")
+                    if failure:
+                        disconnect.close()
+                        assert not right.exists()
+                        raise InterruptedError("peer disconnected")
+            except InterruptedError:
+                assert failure
+            assert not right.exists() and (left / "payload").read_bytes() == b"one"
+            right.mkdir()
+            disconnect.close()
+            assert right.exists()
+        assert not left.exists() and graph.read_bytes() == b"compiled"
+    finally:
+        stage.close()
+    assert not graph.exists()
 
 
 def topology(boot):
